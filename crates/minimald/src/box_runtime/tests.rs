@@ -1184,20 +1184,166 @@ async fn an_unrequested_kill_still_warns_abnormal() {
     );
 }
 
+/// On Linux a read on the pty master fails with `EIO` once the last slave fd
+/// closes: the ordinary end of a session, logged at debug. A write, a
+/// readiness error or another errno stays a warning.
+#[test]
+fn eio_on_a_master_read_is_not_a_warning() {
+    let eio = std::io::Error::from_raw_os_error(EIO_ON_EXIT);
+    assert_eq!(pty_err_log_level(PtyOp::Read, &eio), tracing::Level::DEBUG);
+    for op in [PtyOp::Readable, PtyOp::Writable, PtyOp::Write] {
+        assert_eq!(
+            pty_err_log_level(op, &eio),
+            tracing::Level::WARN,
+            "{}",
+            op.as_str()
+        );
+    }
+    let eintr = std::io::Error::from_raw_os_error(libc::EINTR);
+    assert_eq!(pty_err_log_level(PtyOp::Read, &eintr), tracing::Level::WARN);
+}
+
+/// A master read's `EIO` is logged at debug, and the reap after it has no
+/// bound. A reap still blocked at its notice is reported once, and a reap
+/// that returns first is not reported. Neither changes what the reap returns.
+#[test]
+fn a_reap_still_blocked_at_its_notice_is_reported_once() {
+    let (fired_tx, fired_rx) = std::sync::mpsc::channel::<()>();
+    let reaped = reap_with_slow_notice(
+        Duration::from_millis(20),
+        move || fired_tx.send(()).expect("the reap is still waiting"),
+        // Blocks until the notice fires, as a process that keeps running
+        // with its terminal closed blocks `wait`.
+        || fired_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+    );
+    assert!(reaped, "the notice fired while the reap was blocked");
+
+    let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&fired);
+    let code = reap_with_slow_notice(
+        Duration::from_secs(30),
+        move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+        || 7,
+    );
+    assert_eq!(code, 7);
+    assert_eq!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a reap that returned before its notice is not reported",
+    );
+}
+
+/// The reap after a pty error nobody asked for is info only for the
+/// ordinary end: a master read's `EIO` and an exit the process made itself,
+/// zero or not. A signal, another errno, the same `EIO` from a write or a
+/// readiness wait, or a failed reap stays a warning.
+#[test]
+fn the_reap_after_eio_and_an_own_exit_is_info() {
+    let eio = std::io::Error::from_raw_os_error(EIO_ON_EXIT);
+    let eintr = std::io::Error::from_raw_os_error(libc::EINTR);
+    let sigkill = signalled("container received signal SIGKILL");
+    assert_eq!(
+        pty_reap_log_level(Some((PtyOp::Read, &eio)), Some(&exited(0))),
+        tracing::Level::INFO
+    );
+    assert_eq!(
+        pty_reap_log_level(Some((PtyOp::Read, &eio)), Some(&exited(1))),
+        tracing::Level::INFO
+    );
+    assert_eq!(
+        pty_reap_log_level(Some((PtyOp::Read, &eio)), Some(&sigkill)),
+        tracing::Level::WARN
+    );
+    assert_eq!(
+        pty_reap_log_level(Some((PtyOp::Read, &eio)), None),
+        tracing::Level::WARN
+    );
+    assert_eq!(
+        pty_reap_log_level(Some((PtyOp::Read, &eintr)), Some(&exited(0))),
+        tracing::Level::WARN
+    );
+    // A write into the pty can fail with `EIO` when the process exits with
+    // input still buffered. That error is a warning on its own line, so the
+    // reap after it is one too, even after an exit the process made itself.
+    for op in [PtyOp::Readable, PtyOp::Writable, PtyOp::Write] {
+        assert_eq!(
+            pty_reap_log_level(Some((op, &eio)), Some(&exited(0))),
+            tracing::Level::WARN,
+            "{}",
+            op.as_str()
+        );
+    }
+    assert_eq!(
+        pty_reap_log_level(None, Some(&exited(0))),
+        tracing::Level::WARN
+    );
+}
+
+/// A shell that exits on its own ends its session with no warning: neither
+/// the master's `EIO` nor the reap after it is a WARN line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_that_exits_on_its_own_logs_no_warning() {
+    let capture = captured_log();
+    let (mut host, _handle) = reap_log_host("reap-own-exit").await;
+    let _rx = watch_binding(&mut host);
+    let stdin = host.remote_tx.clone();
+    let task = crate::traced::spawn(host.mainloop());
+
+    stdin
+        .send(stdin_bytes(format!("{MOCK_EXIT_LINE}\n").into_bytes()))
+        .await
+        .expect("failed to send the exit line");
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("host mainloop should terminate after the shell exits")
+        .expect("host task should not panic during teardown")
+        .expect("mainloop should return the reaped exit status");
+
+    let warned: Vec<String> = capture
+        .contents()
+        .lines()
+        .filter(|l| l.contains("session=reap-own-exit ") && l.contains(" WARN "))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        warned.is_empty(),
+        "a session that ended the ordinary way logs no warning: {warned:?}"
+    );
+}
+
 /// The level a box's exit is logged at. A box the daemon killed reaps with
 /// the same SIGKILL account an out-of-memory kill gives, so only the kill
 /// the daemon sent turns it into a debug line; the same account with no kill
-/// sent stays a warning, and so does a non-zero exit the command made itself.
+/// sent stays a warning.
 #[test]
 fn a_box_the_daemon_killed_logs_its_exit_at_debug() {
     let sigkill = signalled("container received signal SIGKILL");
     assert_eq!(exit_log_level(&sigkill, true), tracing::Level::DEBUG);
     assert_eq!(exit_log_level(&sigkill, false), tracing::Level::WARN);
-    assert_eq!(exit_log_level(&exited(1), false), tracing::Level::WARN);
-    // The command exited before the kill reached it: its own failure.
-    assert_eq!(exit_log_level(&exited(1), true), tracing::Level::WARN);
     assert_eq!(exit_log_level(&exited(0), false), tracing::Level::INFO);
     assert_eq!(exit_log_level(&exited(0), true), tracing::Level::INFO);
+}
+
+/// A command or task that exits with a code of its own, zero or not, has
+/// given the user its result: the exit is info, not a warning, whether or
+/// not a kill was sent after it ended.
+#[test]
+fn a_non_zero_exit_the_command_made_itself_logs_at_info() {
+    for code in [1, 2, 127, 130] {
+        assert_eq!(
+            exit_log_level(&exited(code), false),
+            tracing::Level::INFO,
+            "exit {code}"
+        );
+        // The command exited before the kill reached it: its own result.
+        assert_eq!(
+            exit_log_level(&exited(code), true),
+            tracing::Level::INFO,
+            "exit {code} after a kill was sent"
+        );
+    }
 }
 
 /// The kill flag the level rests on is set by the process handle's own
@@ -3131,7 +3277,8 @@ fn launcher_with(
         publications: Default::default(),
         // The test's own state directory, the one its context builds under.
         state_dir: state_path.to_path_buf(),
-        root_certificate: None,
+        trust_cas: Vec::new(),
+        system_cas: Vec::new(),
         // A box filed with no spec: its launch starts the shell.
         spec: LaunchSpec::default(),
     }
@@ -7591,12 +7738,12 @@ fn sealed_value_reaches_the_shell_launch_environment() {
     );
 }
 
-// BEP-011: a box with the proxy's root and its own bundle gets the three
-// trust variables, at its own bundle and root. A box whose packages ship no
+// BEP-011: a box with added CAs and its own bundle gets the three
+// trust variables, at its own bundle and its CA file. A box whose packages ship no
 // bundle gets NODE_EXTRA_CA_CERTS alone, so a tool that reads the bundle
-// variables keeps its public roots. A box without the root gets none.
+// variables keeps its public roots. A box with no added CA gets none.
 #[test]
-fn trust_env_points_at_bundle_and_root() {
+fn trust_env_points_at_bundle_and_cas() {
     let vars = launch_trust_env(true, true);
     let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, boxes::core::bep::TRUST_ENV_VARIABLES);
@@ -7607,17 +7754,14 @@ fn trust_env_points_at_bundle_and_root() {
     };
     assert_eq!(get("SSL_CERT_FILE"), Some(BOX_CA_BUNDLE));
     assert_eq!(get("REQUESTS_CA_BUNDLE"), Some(BOX_CA_BUNDLE));
-    assert_eq!(get("NODE_EXTRA_CA_CERTS"), Some(BOX_ROOT_CERTIFICATE));
+    assert_eq!(get("NODE_EXTRA_CA_CERTS"), Some(BOX_CAS));
     assert!(BOX_CA_BUNDLE.starts_with(BOX_CA_DIR));
-    assert!(BOX_ROOT_CERTIFICATE.starts_with(BOX_CA_DIR));
+    assert!(BOX_CAS.starts_with(BOX_CA_DIR));
 
     assert_eq!(
         launch_trust_env(true, false),
-        vec![(
-            "NODE_EXTRA_CA_CERTS".to_string(),
-            BOX_ROOT_CERTIFICATE.to_string()
-        )],
-        "with no bundle only the root is named"
+        vec![("NODE_EXTRA_CA_CERTS".to_string(), BOX_CAS.to_string())],
+        "with no bundle only the CA file is named"
     );
     assert!(launch_trust_env(false, true).is_empty());
     assert!(launch_trust_env(false, false).is_empty());
@@ -7638,7 +7782,88 @@ fn trust_env_keeps_a_spec_value() {
     layer_trust_env(&mut env, true, true);
     assert_eq!(env["SSL_CERT_FILE"], "/spec/roots.pem");
     assert_eq!(env["REQUESTS_CA_BUNDLE"], BOX_CA_BUNDLE);
-    assert_eq!(env["NODE_EXTRA_CA_CERTS"], BOX_ROOT_CERTIFICATE);
+    assert_eq!(env["NODE_EXTRA_CA_CERTS"], BOX_CAS);
+}
+
+// A launch reads the box's CAs from its stored spec: `trusted_cas`, then
+// `infrastructure_cas`, into the box's store. A box whose spec trusts a CA
+// and carries no proxy anchor still gets every trust variable. Only the
+// `trusted_cas` of a box with no parent join the VM's own store.
+#[test]
+fn launch_cas_come_from_the_stored_spec() {
+    use mfile::spec::{BoxSpec, SpecCa, SpecFlags};
+    let ca = |pem: &str| SpecCa {
+        pem: pem.to_owned(),
+    };
+    let plain = BoxSpec::for_session(None, SpecFlags::default());
+    let trusting = BoxSpec {
+        trusted_cas: Some(vec![ca("trusted")]),
+        ..plain.clone()
+    };
+    let anchored = BoxSpec {
+        infrastructure_cas: Some(vec![ca("anchor")]),
+        ..trusting.clone()
+    };
+
+    let mut record = stored_record(boxes::SessionId::nil());
+    assert!(launch_trust_cas(&record, None).is_empty());
+    assert!(launch_trust_cas(&record, Some(&plain)).is_empty());
+    let cas = launch_trust_cas(&record, Some(&trusting));
+    assert_eq!(cas, ["trusted"]);
+    assert_eq!(
+        launch_trust_env(!cas.is_empty(), false),
+        vec![("NODE_EXTRA_CA_CERTS".to_string(), BOX_CAS.to_string())]
+    );
+    assert_eq!(
+        launch_trust_cas(&record, Some(&anchored)),
+        ["trusted", "anchor"]
+    );
+    // The anchor a record holds joins the launch of a box with no spec,
+    // and of a record written while the anchor was `root_certificate`, only
+    // while the box has a credentialed upstream that steering does not
+    // turn off. An older record kept the root for every box.
+    use boxes::core::bep::{BepSettings, Steering};
+    let grant = |steering: Steering| boxes::BoxPolicy {
+        credentialed_upstream: Some(boxes::CredentialedUpstream {
+            bep: BepSettings {
+                steering: Some(steering),
+                ..BepSettings::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    record.infrastructure_cas = vec![ca("anchor").pem];
+    assert!(launch_trust_cas(&record, None).is_empty(), "no grant");
+    record.policy = grant(Steering::Off);
+    assert!(launch_trust_cas(&record, None).is_empty(), "steering off");
+    assert_eq!(
+        launch_trust_cas(&record, Some(&trusting)),
+        ["trusted"],
+        "steering off"
+    );
+    record.policy = grant(Steering::ProxyEnv);
+    assert_eq!(launch_trust_cas(&record, None), ["anchor"]);
+    assert_eq!(launch_trust_cas(&record, Some(&plain)), ["anchor"]);
+    assert_eq!(
+        launch_trust_cas(&record, Some(&trusting)),
+        ["trusted", "anchor"]
+    );
+    record.infrastructure_cas.clear();
+
+    // Only the client configuration's CAs reach the VM's own store: never
+    // a CA that only the spec's `trusted_cas` names, which a project or a
+    // loadout can add, and never the anchor.
+    record.host_trusted_cas = vec![ca("client").pem];
+    record.infrastructure_cas = vec![ca("anchor").pem];
+    assert!(
+        launch_system_cas(&record).is_empty(),
+        "a nested box adds nothing around itself"
+    );
+    record.parent = None;
+    assert_eq!(launch_system_cas(&record), ["client"]);
+    record.host_trusted_cas.clear();
+    assert!(launch_system_cas(&record).is_empty());
 }
 
 /// BEP-018: a blocking member's admit that runs after `injection_leaf`
@@ -8458,12 +8683,17 @@ fn stored_record(parent: boxes::SessionId) -> boxes::Record {
         host_row_bound: false,
         bound_ports: std::collections::BTreeSet::new(),
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
+        infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         ends_with_run: false,
         box_type: None,
         parent: Some(parent),
         project_root: None,
         attrs: BTreeMap::new(),
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 

@@ -472,6 +472,73 @@ pub fn write_unaudited_listen_ports(
     Ok(())
 }
 
+/// When a refused name's time prints: UTC, to the second.
+fn refused_at(unix_secs: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(unix_secs, 0).map_or_else(
+        || unix_secs.to_string(),
+        |at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
+/// Writes the names the box looked up that its egress refused (NET-172),
+/// one row a name, the most recent refusal first, as the daemon gave them:
+/// the name, how many lookups of it were refused, and when the last one
+/// was. A last row counts the names the daemon no longer keeps for the box.
+/// Writes nothing when the box was refused no name.
+///
+/// # Errors
+///
+/// Fails when `out` fails.
+pub fn write_refused_names(
+    out: &mut impl std::io::Write,
+    names: &[minimald_rpc::RefusedName],
+    not_kept: u64,
+) -> Result<(), anyhow::Error> {
+    if names.is_empty() && not_kept == 0 {
+        return Ok(());
+    }
+    writeln!(out, "refused names (looked up, not in allow_dns_hosts)")?;
+    for refused in names {
+        let times = if refused.count == 1 { "time" } else { "times" };
+        writeln!(
+            out,
+            "  {}  refused {} {times}, last at {}",
+            refused.name,
+            refused.count,
+            refused_at(refused.last_refused)
+        )?;
+    }
+    match not_kept {
+        0 => {}
+        1 => writeln!(out, "  1 older refused name is not kept")?,
+        n => writeln!(out, "  {n} older refused names are not kept")?,
+    }
+    Ok(())
+}
+
+/// One refused name as the document carries it (NET-172): the wire's row,
+/// with its times in RFC 3339, UTC.
+#[derive(serde::Serialize)]
+struct RefusedNameJson<'a> {
+    name: &'a str,
+    query_type: &'a str,
+    count: u64,
+    first_refused: String,
+    last_refused: String,
+}
+
+impl<'a> RefusedNameJson<'a> {
+    fn from_wire(refused: &'a minimald_rpc::RefusedName) -> Self {
+        Self {
+            name: &refused.name,
+            query_type: &refused.query_type,
+            count: refused.count,
+            first_refused: refused_at(refused.first_refused),
+            last_refused: refused_at(refused.last_refused),
+        }
+    }
+}
+
 /// The schema string of the document `min session policy -o json` writes:
 /// the stamp a client checks before it reads anything else, held as a
 /// constant so the renderer and the tests that pin the document cite one
@@ -678,6 +745,19 @@ struct PolicyJson<'a> {
     /// order. Absent when the box keeps no names.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     vpn_network_names: &'a [String],
+    /// NET-172: the names the box looked up that its egress refused, the
+    /// most recent refusal first. Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    refused_names: Vec<RefusedNameJson<'a>>,
+    /// NET-172: how many refused names the daemon no longer keeps for the
+    /// box. Absent when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    refused_names_not_kept: u64,
+}
+
+/// Serde helper: leave a zero count out.
+const fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// Serde helper: leave [`PolicyJson::shared_port_collisions`] out when empty.
@@ -754,6 +834,8 @@ pub fn write_policy_json(
         shared_port_collisions,
         &[],
         &[],
+        &[],
+        0,
     )
 }
 
@@ -774,6 +856,8 @@ pub fn write_policy_json_noting(
     shared_port_collisions: &[minimald_rpc::SharedPortCollision],
     unaudited_listen_ports: &[u16],
     vpn_network_names: &[String],
+    refused_names: &[minimald_rpc::RefusedName],
+    refused_names_not_kept: u64,
 ) -> Result<(), anyhow::Error> {
     // A none box has no policy to describe; the text rendering's one-line
     // note is prose for a person, so the document carries the schema, the
@@ -794,6 +878,8 @@ pub fn write_policy_json_noting(
             unaudited_listen_ports: &[],
             shared_port_collisions: &[],
             vpn_network_names,
+            refused_names: Vec::new(),
+            refused_names_not_kept: 0,
         }
     } else {
         // The baseline set is a switch-fabric surface, held to the same
@@ -856,6 +942,11 @@ pub fn write_policy_json_noting(
                 shared_port_collisions
             },
             vpn_network_names,
+            refused_names: refused_names
+                .iter()
+                .map(RefusedNameJson::from_wire)
+                .collect(),
+            refused_names_not_kept,
         }
     };
     let encoded =
@@ -961,6 +1052,7 @@ async fn box_policy_json_inputs(
         Result<Vec<minimald_rpc::LiveMapping>, String>,
         Vec<u16>,
         Vec<minimald_rpc::SharedPortCollision>,
+        (Vec<minimald_rpc::RefusedName>, u64),
     ),
     PolicyJsonFailure,
 > {
@@ -987,20 +1079,28 @@ async fn box_policy_json_inputs(
         SessionLookup::Id(id) => minimald_rpc::GetSessionRuntimeFactsRequest::Id(id),
         SessionLookup::Name(n) => minimald_rpc::GetSessionRuntimeFactsRequest::Name(n),
     };
-    let (unaudited_listen_ports, shared_port_collisions) = match client
+    let (unaudited_listen_ports, shared_port_collisions, refused) = match client
         .oneshot_rpc::<minimald_rpc::GetSessionRuntimeFacts>(facts_lookup)
         .await
     {
-        Ok(minimald_rpc::Errorable::Ok(facts)) => {
-            (facts.unaudited_listen_ports, facts.shared_port_collisions)
+        Ok(minimald_rpc::Errorable::Ok(facts)) => (
+            facts.unaudited_listen_ports,
+            facts.shared_port_collisions,
+            (facts.refused_names, facts.refused_names_not_kept),
+        ),
+        Ok(minimald_rpc::Errorable::Err { .. }) | Err(_) => {
+            (Vec::new(), Vec::new(), (Vec::new(), 0))
         }
-        Ok(minimald_rpc::Errorable::Err { .. }) | Err(_) => (Vec::new(), Vec::new()),
     };
 
     match resp {
-        minimald_rpc::Errorable::Ok(policy) => {
-            Ok((policy, live, unaudited_listen_ports, shared_port_collisions))
-        }
+        minimald_rpc::Errorable::Ok(policy) => Ok((
+            policy,
+            live,
+            unaudited_listen_ports,
+            shared_port_collisions,
+            refused,
+        )),
         minimald_rpc::Errorable::Err { error } => {
             Err(PolicyJsonFailure::PolicyUnavailable(error.to_string()))
         }
@@ -1021,7 +1121,7 @@ pub(crate) async fn write_box_policy_json(
     host_kind: paths::HostKind,
     vpn_network_names: &[String],
 ) -> Result<(), anyhow::Error> {
-    let (policy, live, unaudited_listen_ports, shared_port_collisions) =
+    let (policy, live, unaudited_listen_ports, shared_port_collisions, refused) =
         box_policy_json_inputs(client, record)
             .await
             .map_err(|failure| failure.machine_failure())?;
@@ -1040,6 +1140,8 @@ pub(crate) async fn write_box_policy_json(
         &shared_port_collisions,
         &unaudited_listen_ports,
         vpn_network_names,
+        &refused.0,
+        refused.1,
     )
     .context(OutputWriteError)?;
     out.flush().context(OutputWriteError)?;
@@ -1627,6 +1729,8 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
+                0,
             )
             .unwrap();
             serde_json_lenient::from_slice::<serde_json_lenient::Value>(&out).unwrap()
@@ -1689,6 +1793,8 @@ mod tests {
             deny_all_opt_out: None,
             classifier_advisory: advisory.map(str::to_string),
             host_ip_enforcement: host_ip_enforcement.map(str::to_string),
+            name: None,
+            name_not_taken: None,
         }
     }
 
@@ -1934,6 +2040,93 @@ mod tests {
         );
     }
 
+    /// NET-172: the names a box's egress refused show under its policy in
+    /// `min box show <box> --network`, one row a name with its count and
+    /// last time, and in the `-o json` document. Nothing shows when the box
+    /// was refused no name.
+    #[test]
+    fn box_show_network_lists_refused_names() {
+        let names = [
+            minimald_rpc::RefusedName {
+                name: "telemetry.example.com".to_string(),
+                query_type: "AAAA".to_string(),
+                count: 12,
+                first_refused: 1_796_292_000,
+                last_refused: 1_796_292_900,
+            },
+            minimald_rpc::RefusedName {
+                name: "api.example.com".to_string(),
+                query_type: "A".to_string(),
+                count: 1,
+                first_refused: 1_796_292_060,
+                last_refused: 1_796_292_060,
+            },
+        ];
+        let mut out = Vec::new();
+        write_refused_names(&mut out, &names, 3).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "refused names (looked up, not in allow_dns_hosts)\n\
+             \x20 telemetry.example.com  refused 12 times, last at 2026-12-03T10:15:00Z\n\
+             \x20 api.example.com  refused 1 time, last at 2026-12-03T10:01:00Z\n\
+             \x20 3 older refused names are not kept\n",
+        );
+        let mut out = Vec::new();
+        write_refused_names(&mut out, &names[1..], 1).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .ends_with("  1 older refused name is not kept\n")
+        );
+        let mut out = Vec::new();
+        write_refused_names(&mut out, &[], 0).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "",
+            "nothing refused, nothing said"
+        );
+
+        let policy = EffectiveBoxPolicy {
+            egress: EffectiveEgress::DenyAll,
+            ingress: None,
+            credentialed_upstream: None,
+        };
+        let document = |names: &[minimald_rpc::RefusedName], not_kept: u64| {
+            let mut out = Vec::new();
+            write_policy_json_noting(
+                &mut out,
+                &policy,
+                NetworkMode::OwnIp,
+                paths::HostKind::Minvmd,
+                None,
+                Ok(Vec::new()),
+                &[],
+                &[],
+                &[],
+                names,
+                not_kept,
+            )
+            .unwrap();
+            serde_json_lenient::from_slice::<serde_json_lenient::Value>(&out).unwrap()
+        };
+        let doc = document(&names, 3);
+        assert_eq!(
+            doc["refused_names"][0],
+            serde_json_lenient::json!({
+                "name": "telemetry.example.com",
+                "query_type": "AAAA",
+                "count": 12,
+                "first_refused": "2026-12-03T10:00:00Z",
+                "last_refused": "2026-12-03T10:15:00Z",
+            })
+        );
+        assert_eq!(doc["refused_names"][1]["name"], "api.example.com");
+        assert_eq!(doc["refused_names_not_kept"], 3);
+        let doc = document(&[], 0);
+        assert!(doc.get("refused_names").is_none(), "{doc}");
+        assert!(doc.get("refused_names_not_kept").is_none(), "{doc}");
+    }
+
     /// A listen-publish the audit log refused (NET-046) reaches the user
     /// as one warning line per port in `min session policy`, naming the
     /// log; an empty list prints nothing.
@@ -1979,6 +2172,8 @@ mod tests {
                 &[],
                 ports,
                 &[],
+                &[],
+                0,
             )
             .unwrap();
             serde_json_lenient::from_slice::<serde_json_lenient::Value>(&out).unwrap()

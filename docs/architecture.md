@@ -53,14 +53,15 @@ from the same cached artifacts a build produces.
 ## 1. Running sessions and tasks
 
 Sessions are isolated developer environments. The vernacular: the
-isolation environment is a **session**; the daemon that creates and hosts
-sessions is a **provider**.
+isolation environment is a **session**. The daemon that creates and hosts
+sessions, `minimald`, is a **host**, as in `min host list`. How `min`
+reaches a host is its **provider**: `local` or `local-minvmd`.
 
 ### Control path: min → minimald → minvmd
 
-- **min** (the `minimal` crate) is the session CLI. It discovers provider
-  sockets, auto-spawns a provider when none is running, and speaks SSH to
-  `minimald` over a UNIX domain socket.
+- **min** (the `minimal` crate) is the session CLI. It speaks SSH to
+  `minimald` over the host's UNIX domain socket, and it starts a host daemon
+  when none is running.
 - **minimald** is the session daemon: an SSH server that hosts sessions and
   task/sandbox executions within them. On Linux it runs natively on the host.
   Oneshot RPCs (create session, list, sftp, …) share a wire contract defined
@@ -207,7 +208,7 @@ execution:
 and inside the microVM:
 
 `async-dialog`, `bep`, `boxes`, `minimal`, `minimal-client`, `minimald`,
-`minimald-rpc`, `minvmd`, `minzoned`, `switch`
+`minimald-rpc`, `minvmd`, `minzoned`, `netcore`, `switch`
 
 **shared** covers the utilities the other planes draw on:
 

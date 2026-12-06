@@ -105,29 +105,58 @@ so trust both. They never enter a VM or a box.
 
 The OpenTelemetry library reads other standard variables too, such as
 `OTEL_RESOURCE_ATTRIBUTES` and the batch settings. They apply to `min` and
-to the daemons on your machine once telemetry is on.
+to the daemons on your machine once telemetry is on. Your
+`OTEL_RESOURCE_ATTRIBUTES` labels also reach the records of a daemon in a
+microVM, within the limits below.
 
 ### Sessions in a microVM
 
-When your sessions run in a microVM, the guest daemon receives the on/off
-switches on its kernel command line and nothing else. It does not get your
-endpoint or headers. Its records travel to `minvmd` on your machine over a
-VM channel (vsock port 7353). `minvmd` sends them to your collector with
+When your sessions run in a microVM, the guest daemon gets its telemetry
+settings on its kernel command line. They are `MINIMAL_TELEMETRY=1`, the
+spool and per-signal off switches, your `MINIMAL_OTEL_FILTER`, the forward
+address and `TRACEPARENT`. It does not get your endpoint or headers. Its
+records travel to `minvmd` on your machine over a VM channel (vsock port
+7353). `minvmd` sends them to your collector with
 the same settings and headers as its own records. The guest needs no
 network for this, and a box inside the VM cannot open that channel.
 
-`minvmd` also keeps a copy of the guest's records in its own spool file
-(`minvmd-<pid>-*.jsonl`), marked `minimal.forwarded_by=minvmd`, so `min
-bug` and the local spool show them beside the host's. The guest daemon
-keeps its own spool on the VM's state volume as well.
+`minvmd` also keeps a copy of the guest's records in a spool of its own for
+each VM, `<spool>/guest/<vm>/`. `minvmd` marks each guest record with
+`minimal.forwarded_by=minvmd` and `minimal.vm=<vm>` before it spools or
+forwards the record. Both the spool copy and the records in your collector
+carry these attributes. Use `minimal.vm` to tell VMs apart in the
+collector. `min bug` collects that directory beside the host's spool. The guest daemon keeps its own spool on
+the VM's state volume as well.
+
+After those two attributes, `minvmd` adds the labels from your
+`OTEL_RESOURCE_ATTRIBUTES`, so a guest record carries the same labels as a
+record from your machine. The guest never receives them. A label is left
+out when:
+
+- its key is in `minimal.*`, or is one the guest's own records set
+  (`service.name`, `service.instance.id`, `service.version`, `os.type`,
+  `host.arch`, `process.pid`);
+- its key has a character other than a letter, a digit, `.`, `_` or `-`,
+  or is longer than 128 bytes;
+- its value has a character other than printable ASCII, or is longer than
+  256 bytes;
+- its key or its value looks like a credential, by the rules `min bug`
+  masks by.
+
+At most 16 labels are added, and at most 1 KiB of them as written in a
+record. The first label past 1 KiB ends the set. When a label is left out,
+`minvmd` logs one line with the counts when the first guest connects, which
+is when it reads the labels; until then there is no such line, and
+`host_attr_bytes` reads 0. The labels count toward
+the VM's limit below, so keep them few and short: `host_attr_bytes` in the
+`guest telemetry door counts` line is what they add to every record.
 
 A VM's records may use up to 64 KiB a second of that path, after a 4 MiB
 burst, counted as the larger of what the guest sent and what `minvmd`
 spools. `minvmd` refuses and counts records past that, and they stay in the
-guest's own spool. This keeps a VM that writes too much from pushing your
-own records out of the host spool, whose size bound the two share. The
-limit is per VM: several VMs that each write at the limit fill the shared
-spool that many times faster.
+guest's own spool. Each VM's copy on your machine has its own size bound
+of 8 MiB, pruned apart from the host spool. A VM that writes too much
+replaces only its own older records, never yours or another VM's.
 
 The guest's records carry the guest's clock, which can run up to about a
 tenth of a second behind your machine's. In a trace, a guest span under a
@@ -160,7 +189,7 @@ process crashes or a signal kills it, what already finished is on disk.
 - A daemon started with `--minimal-state-dir` keeps its spool under that
   directory, unless you set `MINIMAL_OTEL_SPOOL_DIR`.
 
-Nothing uploads the spool today. The files stay on your disk until the limits
+Nothing uploads the spool. The files stay on your disk until the limits
 above delete them. `min bug` includes the daemon's spool (the newest files,
 redacted) in its bundle, and the CLI's and `minvmd`'s spools too. On macOS
 the daemon is the microVM guest's, so the bundle holds the guest's spool.
@@ -209,9 +238,10 @@ environment. An interactive attach shell gets nothing. The daemon's span for
 a request from a box names the box and session as the daemon knows them,
 not as the box says.
 
-The guest's kernel command line holds the on/off switches and
-`TRACEPARENT`. Every process in the VM, boxes included, can read the kernel
-command line. Endpoints, headers and resource attributes never go there.
+The guest's kernel command line holds the telemetry settings listed in
+[Sessions in a microVM](#sessions-in-a-microvm), `TRACEPARENT` among
+them. Every process in the VM, boxes included, can read the kernel command
+line. Endpoints, headers and resource attributes never go there.
 
 ### Diagnostic bundles
 
@@ -256,7 +286,7 @@ min 0.7.1: the stable channel is now at 0.7.2. How to update: https://docs.minim
 The line goes to stderr only when stderr is a terminal, and it waits for a
 short command whose output leaves it in view, such as `min ls`, `min dirs`
 or `min init`. A command that takes the terminal (bare `min`,
-`min run`, `min session attach`, `min task`, `min box`, the dashboard) never
+`min session attach`, `min task`, `min box`, the dashboard) never
 prints it, so if you only use those, the line is not shown. stdout, the exit
 code and the command's timing are never touched: the request is made by a
 detached `min update-check --background` with a 2 second budget and no
@@ -269,9 +299,9 @@ same for every install:
 | field | value |
 |---|---|
 | channel | `stable`, `unstable`, `nightly`; `pinned` for an install made with `--version`; `source` for a binary that no install record describes (a development build, or a copy of `min` other than the one the installer put in place). Only a channel install is ever notified |
-| key | the channel pointer this build was installed from, written by the installer to `<state>/minimal/install.toml`; for a build without one, the commit hash in `min version` |
+| key | The channel pointer for this build. The installer writes it to `<state>/minimal/install.toml`, and a package writes it to `<prefix>/share/minimal/install.toml`. A build without either file sends the commit hash in `min version`, or the version itself when it does not hold a hash |
 | os, arch | `linux`/`macos`, `x86_64`/`aarch64` |
-| install | `installer`, or the package that shipped `<prefix>/share/minimal/install.toml` |
+| install | `installer`, the package that installed `<prefix>/share/minimal/install.toml`, or `source` for a build that no install record describes |
 | id | a random UUID minted on the first run, stored in `<state>/minimal/update-check.json`; delete the file to rotate it |
 
 The endpoint also sees the country and network (ASN) of the request, as any
@@ -378,14 +408,33 @@ telemetry on: traces -> http://localhost:4318, logs -> http://localhost:4318, sp
 - `min`: run the command with `RUST_LOG=info` (the terminal shows only
   warnings by default). The line is also in the command's spool file.
 - `minimald` on your machine: in its spool file, `minimald-<pid>-*.jsonl`.
-- `minvmd`: in `~/.local/state/minimal/logs/minvmd.log`.
+- `minvmd`: in `~/.local/state/minimal/logs/minvmd.log.<date>`, which a
+  `minvmd run --detach` writes. The file rotates daily, and 14 files stay.
 - The guest daemon writes it to the VM's console log,
   `~/.local/state/minimal/providers/local-minvmd0/boot.log` for the default
   VM.
 
-No line at all means telemetry is off for that process: check
-`MINIMAL_TELEMETRY`, `DO_NOT_TRACK` and `OTEL_SDK_DISABLED`, and for a daemon,
-the environment of the command that started it.
+No line at all means telemetry is off for that process, or no signal has
+an endpoint and no signal spools. A signal set to `none` does not spool.
+With `MINIMAL_OTEL_SPOOL=0` and no endpoint, the process does not log the
+line either. Check `MINIMAL_TELEMETRY`, `DO_NOT_TRACK`, `OTEL_SDK_DISABLED`,
+`MINIMAL_OTEL_SPOOL`, the `*_EXPORTER` variables and the `*_ENDPOINT`
+variables. For a daemon, also check the environment of the command that
+started it.
+
+**"is not an absolute http:// or https:// URL".** The endpoint variable that
+the warning names is not a full URL, so that signal is not exported. Set
+the variable to a URL such as `http://localhost:4318`.
+
+**`has a query or fragment, so the signal path cannot be appended to
+it`.** The base endpoint that the warning names ends in a query or a
+fragment, so minimal cannot add `/v1/traces` or `/v1/logs` to it. That
+signal is not exported. Remove the query or fragment, or set the
+per-signal endpoint variable to the full URL.
+
+**"names an exporter this build does not have".** An `*_EXPORTER` variable
+holds a value other than `otlp` or `none`. minimal exports that signal over
+OTLP as if the variable were unset.
 
 **"the OTLP exporter for traces could not be built".** The warning ends with
 the whole error chain, and export of that signal is off for the process while
@@ -404,9 +453,9 @@ present in that process's environment and the endpoint came from a
 
 **Nothing from the VM.** Look in the VM's `boot.log` for the start-up line
 (`traces -> vsock:7353`) and any warning. A guest that cannot reach the
-host's receiver says so once and keeps spooling. Then look in `minvmd.log`
-for "bound the guest telemetry door" and for "guest telemetry door counts":
-the guest's records reach your collector through `minvmd`, so a collector
+host's receiver says so once and keeps spooling. Then look in the `minvmd.log`
+files for `bound the guest telemetry door` and `guest telemetry door counts`.
+The guest's records reach your collector through `minvmd`, so a collector
 problem shows on the host side.
 
 **Records reach the spool but not the collector.** A base endpoint gets

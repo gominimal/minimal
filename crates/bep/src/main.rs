@@ -180,6 +180,9 @@ fn main() -> ExitCode {
     // Service, for `bep`, `bep serve` and `bep --replace-key` alike.
     #[cfg(target_os = "linux")]
     {
+        // The proxy reads the encrypted file store at each request. It
+        // asks the TPM for the store's key once and keeps it in memory.
+        let _kept = bep::host_items::keep_store_key();
         match bep::linux_store::LinuxStore::at_home() {
             Some(store) => run(&store, &args),
             None => {
@@ -548,7 +551,7 @@ where
 fn registered_union(rules: &[StoreRule]) -> Union {
     Union::new(
         &[GITHUB],
-        rules.iter().flat_map(|rule| rule.upstream.iter()),
+        rules.iter().flat_map(|rule| rule.authorities.iter()),
     )
 }
 
@@ -569,7 +572,7 @@ fn admission(rules: &[StoreRule]) -> Admission {
 fn store_authorities(rules: &[StoreRule], union: &Union) -> Vec<(String, u16)> {
     rules
         .iter()
-        .flat_map(|rule| rule.upstream.iter())
+        .flat_map(|rule| rule.authorities.iter())
         .filter_map(|written| store_handle::parse_authority(written))
         .filter(|authority| union.contains(&authority.host))
         .map(|authority| (authority.host, authority.port))
@@ -1312,12 +1315,15 @@ impl Wiring {
 
     /// The control socket at `path`, which registers into this wiring and
     /// appends its mint and revocation records to `audit`, the log the
-    /// proxy's decisions go to (BEP-067).
+    /// proxy's decisions go to (BEP-067). It answers `read_audit` from the
+    /// log's directory `audit_dir`, so `min box audit` reads the records
+    /// over the socket and opens no log file (BEP-042).
     /// The registry keeps at most the keys that `bound` admits.
     fn control(
         &self,
         path: &Path,
         audit: Arc<dyn AuditWriter>,
+        audit_dir: &Path,
         bound: KeyBound,
     ) -> io::Result<Control> {
         Ok(Control::bind_with_key_bound(
@@ -1327,7 +1333,8 @@ impl Wiring {
             bound,
         )?
         .with_revocations(Arc::clone(&self.revocations))
-        .with_audit(audit))
+        .with_audit(audit)
+        .with_audit_dir(audit_dir))
     }
 }
 
@@ -1591,7 +1598,7 @@ fn serve<K: CaKey + Send + Sync + 'static>(
         // The same socket takes `bep --rotate-signing`, which rotates the
         // signing CA the proxy signs leaves with (BEP-061).
         let control_socket = wiring
-            .control(&control, log, key_bound)
+            .control(&control, log, &dir, key_bound)
             .map_err(|err| format!("bep did not listen on {}: {err}", control.display()))?
             .with_rotation(ca)
             .with_recertification(store_admission);
@@ -2573,6 +2580,7 @@ mod tests {
                 .control(
                     &path,
                     Arc::new(Mutex::new(Vec::<Decision>::new())),
+                    &path.with_file_name("audit"),
                     KeyBound::default(),
                 )
                 .unwrap()
@@ -2617,7 +2625,7 @@ mod tests {
                 node_id: node.clone(),
                 store: GITHUB.id.into(),
                 id: INSTANCE.into(),
-                upstream: vec!["api.github.com".into()],
+                authorities: vec!["api.github.com".into()],
                 inject: None,
                 iat: now,
                 exp: now + 3600,
@@ -2678,7 +2686,7 @@ mod tests {
                 node_id: node.clone(),
                 store: NATIVE_STORE.into(),
                 id: id.into(),
-                upstream: vec!["api.openai.com".into()],
+                authorities: vec!["api.openai.com".into()],
                 inject: Some(Inject::Header {
                     name: "Authorization".into(),
                     prefix: Some("Bearer ".into()),
@@ -2733,6 +2741,7 @@ mod tests {
                 .control(
                     &path,
                     Arc::new(Mutex::new(Vec::<Decision>::new())),
+                    &path.with_file_name("audit"),
                     KeyBound::default(),
                 )
                 .unwrap()
@@ -2781,7 +2790,7 @@ mod tests {
 
     /// The `openai` rule: `api.openai.com` as a bearer token.
     const OPENAI_RULE: &str = "[secret-store-rules.openai]\n\
-                               upstream = [\"api.openai.com\"]\n\
+                               authorities = [\"api.openai.com\"]\n\
                                header = \"Authorization\"\n\
                                prefix = \"Bearer \"\n";
 
@@ -2819,14 +2828,18 @@ mod tests {
             format!(
                 "{OPENAI_RULE}\n\
                  [secret-store-rules.leak]\n\
-                 upstream = [\"api.github.com\"]\n\
-                 header = \"x-key\"\n\
-                 \n\
-                 [secret-store-rules.blocked]\n\
-                 upstream = [\"api.example.com\"]\n\
-                 header = \"x-key\"\n\
-                 action = \"deny\"\n"
+                 authorities = [\"api.github.com\"]\n\
+                 header = \"x-key\"\n"
             ),
+        )
+        .unwrap();
+        // Only the organization configuration keeps `action` (BEP-094).
+        std::fs::write(
+            &organization,
+            "[secret-store-rules.blocked]\n\
+             authorities = [\"api.example.com\"]\n\
+             header = \"x-key\"\n\
+             action = \"deny\"\n",
         )
         .unwrap();
         let rules = store_rules_in(&config, &organization);
@@ -2835,7 +2848,7 @@ mod tests {
             vec![StoreRule {
                 store: NATIVE_STORE.into(),
                 id: "openai".into(),
-                upstream: vec!["api.openai.com".into()],
+                authorities: vec!["api.openai.com".into()],
                 inject: Inject::Header {
                     name: "Authorization".into(),
                     prefix: Some("Bearer ".into()),
@@ -3208,12 +3221,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         let organization = dir.path().join("organization.toml");
-        std::fs::write(&config, format!("{OPENAI_RULE}action = \"allow\"\n")).unwrap();
+        std::fs::write(&config, OPENAI_RULE).unwrap();
         assert_eq!(store_rules_in(&config, &organization).len(), 1);
         std::fs::write(
             &organization,
             "[secret-store-rules.openai]\naction = \"deny\"\n\
-             upstream = [\"api.openai.com\"]\nheader = \"Authorization\"\n",
+             authorities = [\"api.openai.com\"]\nheader = \"Authorization\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -3294,6 +3307,7 @@ mod tests {
                 .control(
                     &path,
                     Arc::new(Mutex::new(Vec::<Decision>::new())),
+                    &path.with_file_name("audit"),
                     serve.key_bound(),
                 )
                 .unwrap()
@@ -4036,29 +4050,6 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// A fake `secret-tool` that keeps each item in a file under `dir`.
-    #[cfg(target_os = "linux")]
-    fn fake_secret_tool(dir: &Path) -> bep::secret_service::SecretService {
-        let script = dir.join("secret-tool");
-        let body = format!(
-            r#"dir='{dir}'
-cmd=$1; shift
-[ "$cmd" = store ] && shift
-name=$2
-case "$cmd" in
-  store) cat > "$dir/item.$name" ;;
-  lookup) [ -f "$dir/item.$name" ] || exit 1; cat "$dir/item.$name" ;;
-  search) [ -f "$dir/item.$name" ] && printf '[/org/freedesktop/secrets/collection/login/1]\nlabel = %s\n' "$name"; exit 0 ;;
-  clear) rm -f "$dir/item.$name" ;;
-  *) echo "unknown command $cmd" >&2; exit 2 ;;
-esac
-"#,
-            dir = dir.display()
-        );
-        std::fs::write(&script, body).unwrap();
-        bep::secret_service::SecretService::with_program("/bin/sh", [script])
-    }
-
     // BEP-088, BEP-089: on Linux, `bep` and `bep --replace-key` run on the
     // Linux key store. With no TPM, the keys go to Secret Service.
     #[cfg(target_os = "linux")]
@@ -4068,29 +4059,16 @@ esac
         use bep::tpm::TpmStore;
 
         let tmp = tempfile::tempdir().unwrap();
-        let items = tmp.path().join("secret-service");
-        std::fs::create_dir(&items).unwrap();
+        let items = bep::secret_items::MemoryItems::default();
         let path = tmp.path().join("identity.json");
         let store = || {
             LinuxStore::new(
                 TpmStore::new(tmp.path().join("tpm"), "device:/nonexistent/tpm"),
-                fake_secret_tool(&items),
+                bep::secret_service::SecretService::with_items(items.clone()),
             )
         };
         let identity = path.to_str().unwrap();
-        let count_items = || {
-            std::fs::read_dir(&items)
-                .unwrap()
-                .filter(|entry| {
-                    entry
-                        .as_ref()
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("item.")
-                })
-                .count()
-        };
+        let count_items = || items.len();
 
         let args = Args::try_parse_from(["bep", "--identity", identity]).unwrap();
         assert_eq!(run(&store(), &args), ExitCode::SUCCESS);

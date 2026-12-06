@@ -313,6 +313,7 @@ mod kani_proofs {
             len == RECORD && bytes[32] == 0 && bytes[33] == 0 && bytes[34] == 0 && bytes[35] == 0;
         assert_eq!(res.is_ok(), full_and_zero_flags);
         if res.is_ok() {
+            kani::cover!(true);
             assert_eq!(cur.position(), WIRE_RECORD_LEN);
         }
     }

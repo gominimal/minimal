@@ -65,7 +65,7 @@ This runs the `test` task from your `minimal.toml`; define one with `[tasks.test
 By default, each task invocation starts from a clean state. To cache build artifacts across runs (like `node_modules` or `target/`), set a `state_key`:
 
 ```toml
-[defaults]
+[defaults.task]
 state_key = "dev"
 ```
 

@@ -12,7 +12,7 @@ use graph::{BuildDep, BuildSpec, BuildSpecRef, SubsetInput, Transitives};
 use lcache::{CacheErr, MetaInner, PendingDir};
 use ot::{OpTracker, Operation};
 use sandbox::config::SandboxMapped;
-use tracing::info;
+use tracing::{Instrument, info, info_span};
 
 /// The return value of a successful build of a build-spec.
 pub struct SpecBuildResult {
@@ -455,8 +455,18 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             )));
         }
 
-        let inputs = self.build_deps_mapped(build, opts, &build_op).await?;
-        let (rootfs, needs_dns, needs_internet) = self.rootfs_mapped(build, opts).await?;
+        // The phases of a build, each a span under the orchestrator's "build"
+        // span: inputs, box, exec, outputs.
+        let hydrate = info_span!("build.inputs.hydrate");
+        let inputs = self
+            .build_deps_mapped(build, opts, &build_op)
+            .instrument(hydrate.clone())
+            .await?;
+        let (rootfs, needs_dns, needs_internet) = self
+            .rootfs_mapped(build, opts)
+            .instrument(hydrate.clone())
+            .await?;
+        drop(hydrate);
 
         // A build that declares no network has fetched all it will: its
         // grant ends here, and its steps run with no address (NET-167). A
@@ -483,13 +493,22 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             needs_internet,
             opts.daemon_id.as_ref(),
         )?;
-        let mut sandbox = config.build(&opts.exec_base, channel).await?;
+        let mut sandbox = config
+            .build(&opts.exec_base, channel)
+            .instrument(info_span!("build.box.setup"))
+            .await?;
         sandbox.keep_dir(true);
 
         info!("Building package: {}", build.name);
         let start = Instant::now();
-        self.execute_in_sandbox(&mut sandbox, build).await?;
+        self.execute_in_sandbox(&mut sandbox, build)
+            .instrument(info_span!("build.exec"))
+            .await?;
         let build_ms = Instant::now().duration_since(start).as_millis() as usize;
+
+        // Nothing below awaits, so the entered span is never held across an
+        // await point.
+        let _commit = info_span!("build.outputs.commit").entered();
 
         let out_dir = opts
             .cache

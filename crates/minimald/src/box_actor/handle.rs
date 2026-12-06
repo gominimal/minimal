@@ -317,9 +317,9 @@ impl BoxHandle {
     }
 
     /// Returns the workspace's at-risk report (what a destroy would lose),
-    /// or `Unavailable` when it cannot be computed — no running host, no
-    /// baseline, failed bounded computation, or a dead actor. Never an
-    /// error: the destroy confirm renders with or without the listing.
+    /// running host or not. `Unchecked` with what failed when it cannot be
+    /// computed, and `Unavailable` for a `Draft` box or a dead actor. Never
+    /// an error: the removal gate renders with or without the listing.
     pub async fn workspace_at_risk(&self) -> minimald_rpc::SessionDeltaResponse {
         let (send, recv) = oneshot::channel();
         // Ignore send errors - the recv will also fail.

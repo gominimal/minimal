@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod composables;
 mod handle;
+mod upgrade;
 #[cfg(test)]
 use composables::{
     ProjectResolution, build_composables, resolve_project_ctx_and_graph, run_compose, run_composer,
@@ -320,13 +321,15 @@ fn build_record(
         // BEP-007: the grants' sealed values ride the record, so every host
         // launch of the box, after a daemon restart included, places them.
         sealed_deliveries: config.sealed_deliveries,
-        // BEP-011: the proxy's root rides the record beside them, so every
-        // host launch of the box, after a daemon restart included, adds it
-        // to the box's own trust store.
-        root_certificate: config.root_certificate,
+        host_trusted_cas: config.host_trusted_cas,
+        infrastructure_cas: Vec::new(),
         box_type: Some(box_type.to_string()),
         parent,
         attrs: config.attrs,
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     };
     record
         .validate_new_policy()
@@ -381,20 +384,27 @@ struct CreateBoxMsg {
     /// Where a created box's host-address fact goes: the one the create's
     /// own gate read ([`create_host_ip_fact`]), so the reply states what
     /// this create saw rather than whatever the global fact reads later.
-    fact: Option<tokio::sync::oneshot::Sender<crate::box_runtime::HostIpEnforcementFact>>,
+    fact: Option<
+        tokio::sync::oneshot::Sender<(crate::box_runtime::HostIpEnforcementFact, CreatedName)>,
+    >,
 }
 
-/// The refusal of a create whose name a running box holds (BOX-163). It
-/// names the holder, as a rename's refusal does (BOX-010), and the
-/// rename command that frees the name.
+/// The refusal of a create whose name another box has, in any state
+/// (BOX-007, BOX-163). It names the holder, as a rename's refusal does
+/// (BOX-010), and the rename command that frees the name. The reply
+/// names the holder only to a caller who may read it ([`Self::creator`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldNameRefusal {
     /// The name the create asked for.
     pub(crate) name: String,
-    /// The running box that holds it.
+    /// The box that has it.
     pub(crate) holder: SessionId,
     /// The holder's name, with the case it was given.
     pub(crate) holder_name: String,
+    /// The holder's state word (`running`, `stopped`, ...).
+    pub(crate) state: &'static str,
+    /// The holder's creator, as read from its record.
+    pub(crate) creator: HolderCreator,
 }
 
 impl HeldNameRefusal {
@@ -410,67 +420,192 @@ impl std::fmt::Display for HeldNameRefusal {
             name,
             holder,
             holder_name,
+            state,
+            ..
         } = self;
         write!(
             f,
-            "A running session named `{holder_name}` ({holder}) already exists, so a new \
+            "A {state} session named `{holder_name}` ({holder}) already exists, so a new \
              box cannot take the name `{name}`. Rename it with \
-             `min session rename {holder} <new-name>`, or choose another name."
+             `min box rename {holder} <new-name>`, or choose another name."
         )
     }
 }
 
 impl std::error::Error for HeldNameRefusal {}
 
-/// Where a new box's name came from (BOX-163), for the create's log.
+/// The name a create gave its box, for the create's reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreatedName {
+    /// The name the box took.
+    pub(crate) name: Option<String>,
+    /// The derived name the box did not get, when it was taken.
+    pub(crate) not_taken: Option<NotTakenName>,
+}
+
+/// A derived name a create did not get (BOX-163), with the reason, and
+/// the creator of the box that has it. The reply names that box only to
+/// a caller who may read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotTakenName {
+    /// The name the create derived first.
+    pub(crate) name: String,
+    /// Why the box did not get it.
+    pub(crate) reason: boxes::box_name::DerivedNameTaken,
+    /// The creator of the box that has the name, as read from its record.
+    pub(crate) holder_creator: HolderCreator,
+}
+
+/// The creator of the box that holds a derived name, as the create read
+/// it back. A record that was not read is kept apart from one that records
+/// no creator, so the reply never names a holder it could not check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HolderCreator {
+    /// The record was read and names this SSH user as its creator.
+    User(String),
+    /// The record was read and records no creator.
+    NoCreator,
+    /// The record is gone or could not be read, or the name has no holder.
+    Unread,
+}
+
+/// Where a new box's name came from (BOX-211), for the create's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NameSource {
-    /// The spec's `[box] name`.
-    SpecName,
-    /// The request's name, from a client that sends one beside the spec.
+    /// The request's name, as the client wrote it.
     Request,
-    /// The spec's entry.
-    Entry,
-    /// No name at all: no spec and no name on the request.
-    None,
+    /// Derived from the project name and the entry.
+    Derived,
 }
 
 impl NameSource {
     fn word(self) -> &'static str {
         match self {
-            Self::SpecName => "spec box name",
             Self::Request => "request name",
-            Self::Entry => "entry",
-            Self::None => "none",
+            Self::Derived => "project and entry",
         }
     }
 }
 
-/// The name a create gives its box (BOX-163): the expanded spec's
-/// `[box] name`, else the request's name, else the entry's name as a
-/// valid label ([`boxes::box_name::entry_box_name`]). `min` sends a
-/// request name only for `--name`. A spec the daemon cannot read as a v0 spec names nothing.
-fn creation_name(
-    requested: Option<&str>,
+impl NameSource {
+    /// The origin a record keeps for a name from this source.
+    const fn origin(self) -> boxes::NameOrigin {
+        match self {
+            Self::Request => boxes::NameOrigin::Written,
+            Self::Derived => boxes::NameOrigin::Derived,
+        }
+    }
+}
+
+/// The name fields a create stamps on its record (BOX-158, BOX-159,
+/// BOX-164): the name's origin, the project name and the entry. The
+/// daemon reads them from the request and the stored spec at creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordNaming {
+    project_name: String,
+    entry: Option<String>,
+    origin: boxes::NameOrigin,
+}
+
+impl RecordNaming {
+    /// The fields for a create of `config` with `spec`, named from
+    /// `source`. The project name is the one a derived name uses, also
+    /// when the request wrote the name.
+    fn of(
+        config: &minimald_rpc::BoxConfig,
+        spec: Option<&serde_json_lenient::Value>,
+        source: NameSource,
+    ) -> Self {
+        let entry = spec
+            .and_then(|spec| spec.get("entry"))
+            .and_then(serde_json_lenient::Value::as_str)
+            .map(str::to_string);
+        Self {
+            project_name: request_project(config),
+            entry,
+            origin: source.origin(),
+        }
+    }
+
+    /// Writes the fields onto `record`.
+    fn stamp(self, record: &mut boxes::Record) {
+        record.project_name = Some(self.project_name);
+        record.entry = self.entry;
+        record.name_origin = self.origin;
+    }
+}
+
+/// What a derived box name comes from (BOX-211, BOX-214): the project
+/// name the request carries, else the project root directory's name, and
+/// the stored spec, whose `entry` names the entry. A sent project name is
+/// never overridden by a path, and the spec's `[box] name` is never read.
+/// The client derives the same name through the same functions.
+fn derived_name_of(
+    config: &minimald_rpc::BoxConfig,
     spec: Option<&serde_json_lenient::Value>,
-) -> (Option<String>, NameSource) {
-    let spec = spec.and_then(|value| {
-        serde_json_lenient::from_value::<mfile::spec::BoxSpec>(value.clone()).ok()
-    });
-    if let Some(name) = spec.as_ref().and_then(|spec| spec.name.clone()) {
-        return (Some(name), NameSource::SpecName);
+) -> boxes::box_name::DerivedName {
+    boxes::box_name::DerivedName::new(&request_project(config), spec)
+}
+
+/// The project name a create's derived name uses: the name the request
+/// carries, else the project root directory's name, else `box`.
+fn request_project(config: &minimald_rpc::BoxConfig) -> String {
+    // A client that predates `project_root` sends none, and the record
+    // takes `project_path` as the root, so the name does too.
+    let root = config.project_root.as_ref().unwrap_or(&config.project_path);
+    boxes::box_name::request_project_name(config.project_name.as_deref(), Some(root.as_str()))
+}
+
+/// The refusal of a create whose project name is not a DNS label
+/// (BOX-216). The name is never converted. Exits 3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectNameRefusal {
+    /// The project name the request carried, as written.
+    pub(crate) value: String,
+}
+
+impl ProjectNameRefusal {
+    /// The exit code of the refusal: 3, a configuration error.
+    pub(crate) const EXIT_CODE: i32 = 3;
+
+    /// The refusal of `config`'s project name, when it carries one that is
+    /// not a DNS label.
+    fn of(config: &minimald_rpc::BoxConfig) -> Option<Self> {
+        let value = config.project_name.as_deref()?;
+        (!boxes::box_name::is_dns_label(value)).then(|| Self {
+            value: value.to_string(),
+        })
     }
-    if let Some(name) = requested {
-        return (Some(name.to_string()), NameSource::Request);
+}
+
+impl std::fmt::Display for ProjectNameRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[project] name = {:?} in minimal.toml is not a DNS label, so no box was \
+             created. A DNS label holds 1 to 63 ASCII letters, digits and `-`, with no \
+             `-` at either end. Change [project] name to a DNS label.",
+            self.value
+        )
     }
-    match spec {
-        // Only the entry is cleaned. A spec that sets `[box] name` returned
-        // above, unchanged, so the store still refuses an invalid one.
-        Some(spec) => (
-            Some(boxes::box_name::entry_box_name(&spec.entry)),
-            NameSource::Entry,
+}
+
+impl std::error::Error for ProjectNameRefusal {}
+
+/// The name a create gives its box (BOX-211): the request's name exactly
+/// as written, else the name derived from the project and the entry. A
+/// box's name is never read from its spec, and every creator gets the
+/// same rule.
+fn creation_name(
+    config: &minimald_rpc::BoxConfig,
+    spec: Option<&serde_json_lenient::Value>,
+) -> (String, NameSource) {
+    match config.name.as_deref() {
+        Some(name) => (name.to_string(), NameSource::Request),
+        None => (
+            derived_name_of(config, spec).name(None),
+            NameSource::Derived,
         ),
-        None => (None, NameSource::None),
     }
 }
 
@@ -547,15 +682,22 @@ impl BoxManagerHandle {
         fresh: bool,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<(SessionId, crate::box_runtime::HostIpEnforcementFact), BoxManagerError> {
+    ) -> Result<
+        (
+            SessionId,
+            crate::box_runtime::HostIpEnforcementFact,
+            CreatedName,
+        ),
+        BoxManagerError,
+    > {
         let (send, recv) = tokio::sync::oneshot::channel();
         let id = self
             .send_create_box(config, spec, fresh, username, creator, Some(send))
             .await?;
-        let fact = recv
+        let (fact, created_name) = recv
             .await
             .expect("a created box's manager sends its fact before its id");
-        Ok((id, fact))
+        Ok((id, fact, created_name))
     }
 
     async fn send_create_box(
@@ -565,7 +707,9 @@ impl BoxManagerHandle {
         fresh: bool,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-        fact: Option<tokio::sync::oneshot::Sender<crate::box_runtime::HostIpEnforcementFact>>,
+        fact: Option<
+            tokio::sync::oneshot::Sender<(crate::box_runtime::HostIpEnforcementFact, CreatedName)>,
+        >,
     ) -> Result<SessionId, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
@@ -590,9 +734,10 @@ impl BoxManagerHandle {
 impl BoxManagerHandle {
     /// Every retained box record on this host, in any state, in box id
     /// order (BOX-158). With `project_root`, only the records whose
-    /// project root, as the create recorded it, is that one. A record that
-    /// predates the field has no project root and is never in a scoped
-    /// listing.
+    /// project root, as the create recorded it, is that one. The daemon
+    /// start gives a record that predates the field the project path it
+    /// carries as its project root, so such a box is in its project's
+    /// scoped listing too.
     pub async fn list_boxes(
         &self,
         project_root: Option<&paths::HostAbsPath>,
@@ -617,7 +762,12 @@ impl BoxManagerHandle {
                     project_root.is_none_or(|root| record.project_root.as_ref() == Some(root))
                 })
                 .map(|(record, traits)| {
-                    box_listing_entry(record, traits.pty, traits.lifetime.clone())
+                    box_listing_entry(
+                        record,
+                        traits.pty,
+                        traits.lifetime.clone(),
+                        traits.type_root.clone(),
+                    )
                 })
                 .collect();
             boxes.sort_by_key(|entry| entry.box_id);
@@ -627,6 +777,34 @@ impl BoxManagerHandle {
         }
         .instrument(span)
         .await
+    }
+
+    /// The record id of each box in `listed`, in order. A listing reports
+    /// a record's `box_id` where it has one (a VM guest's differs from its
+    /// `id`), so each id resolves as a `box_id` first and as an `id` second,
+    /// as [`show_box`](Self::show_box) resolves it. An id no record names
+    /// stays as it is. The registry and the live attributes are keyed by the
+    /// record id (gominimal/minimal#3937).
+    pub async fn record_ids(
+        &self,
+        listed: &[SessionId],
+    ) -> Result<Vec<SessionId>, BoxManagerError> {
+        let (send, recv) = Responder::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.sender.send(ManagerMessage::Listing(send)).await;
+        let records = recv
+            .await
+            .expect("corresponding sessions manager is dead")?;
+        Ok(listed
+            .iter()
+            .map(|id| {
+                records
+                    .iter()
+                    .find(|(record, _)| record.box_id == Some(*id))
+                    .or_else(|| records.iter().find(|(record, _)| record.id == *id))
+                    .map_or(*id, |(record, _)| record.id)
+            })
+            .collect())
     }
 
     /// One box record with its state, the identity the box runs under and
@@ -671,7 +849,12 @@ impl BoxManagerHandle {
             };
             tracing::Span::current().record("disk", disk_bytes.is_some());
             Ok(Some(minimald_rpc::ShowBoxResponse {
-                record: box_listing_entry(record, traits.pty, traits.lifetime.clone()),
+                record: box_listing_entry(
+                    record,
+                    traits.pty,
+                    traits.lifetime.clone(),
+                    traits.type_root.clone(),
+                ),
                 // BOX-140: no host this daemon runs on is enrolled with a
                 // Gatehouse, so every box reports the identity none.
                 identity: minimald_rpc::BoxIdentity::None,
@@ -684,6 +867,8 @@ impl BoxManagerHandle {
                 // the box's next attach or restart.
                 missing_build_row: record.network == boxes::NetworkMode::HostNet
                     && record.task_addresses.is_empty(),
+                // #3936: a box from before 0.8 has no stored spec.
+                created_before_0_8: record.created_before_0_8,
             }))
         }
         .instrument(span)
@@ -736,6 +921,48 @@ impl BoxManagerHandle {
 }
 
 impl BoxManagerHandle {
+    /// The built-in root of `record`'s type, as a listing reports it
+    /// ([`listed_type_root`]), reading the box's stored spec for a project
+    /// type. A built-in type needs no read. A spec that cannot be read
+    /// gives `None`, and the detail goes to the log.
+    async fn stored_type_root(&self, record: &boxes::Record) -> Option<String> {
+        if let Some(root) = listed_type_root(record, None) {
+            return Some(root);
+        }
+        record.box_type.as_ref()?;
+        let (send, recv) = Responder::channel();
+        // A send error means the manager is gone: the recv fails as well,
+        // and the match below reports it.
+        if self
+            .sender
+            .send(ManagerMessage::EventsSource(record.id, send))
+            .await
+            .is_err()
+        {
+            tracing::debug!(session_id = %record.id, "the manager is gone");
+        }
+        let stored = match recv.await {
+            Ok(Ok(Some(object))) => object.load_spec(),
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                minimald_rpc::SHUTDOWN_REFUSAL,
+            )),
+        };
+        match stored {
+            Ok(stored) => listed_type_root(record, stored.as_deref()),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %record.id,
+                    %error,
+                    "could not read the box's stored spec; its type's root is not reported"
+                );
+                None
+            }
+        }
+    }
+
     /// The spec box `id` was created with: the stored copy beside its
     /// record (BOX-068), for `GetBoxSpec` (BCLI-022). `id` resolves as
     /// [`Self::show_box`] resolves it. `None` for an id no retained record
@@ -931,7 +1158,8 @@ impl BoxManagerHandle {
                     .ok_or_else(|| unknown_box(key))?;
             }
             // The reaped box has no terminal left to attach to.
-            let reaped = box_listing_entry(&record, false, None);
+            let type_root = self.stored_type_root(&record).await;
+            let reaped = box_listing_entry(&record, false, None, type_root);
             let (send, recv) = Responder::channel();
             // A send error means the manager is gone: the recv fails as well.
             let _ = self.sender.send(ManagerMessage::ReapEnded(key, send)).await;
@@ -1187,9 +1415,10 @@ impl BoxManagerHandle {
             let mut reply = minimald_rpc::PreviewPruneResponse::default();
             for record in matched {
                 let disk_bytes = self.box_disk_bytes(&record).await;
+                let type_root = self.stored_type_root(&record).await;
                 reply.matched.push(minimald_rpc::PrunePreviewEntry {
                     // As a prune reports a reaped box: no terminal is left.
-                    record: box_listing_entry(&record, false, None),
+                    record: box_listing_entry(&record, false, None, type_root),
                     disk_bytes,
                 });
             }
@@ -1262,10 +1491,13 @@ fn unknown_box(id: SessionId) -> BoxManagerError {
 /// ending is not a row of the BOX-011 table reports its status with the
 /// stored `reason`, `exit_code` and `signal` as they are.
 /// `pty_enabled` is whether the box has a terminal ([`record_has_pty`]).
+/// `type_root` is the built-in type its type is built on
+/// ([`listed_type_root`]).
 fn box_listing_entry(
     record: &boxes::Record,
     pty_enabled: bool,
     lifetime: Option<String>,
+    type_root: Option<String>,
 ) -> minimald_rpc::BoxListingEntry {
     let (state, reason, exit_code, signal) = match record.state() {
         Ok(state) => (
@@ -1291,11 +1523,19 @@ fn box_listing_entry(
         ),
     };
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: record.box_id.unwrap_or(record.id),
         name: record.name.clone(),
         box_type: record.box_type.clone(),
+        type_root,
         parent: record.parent,
         project_root: record.project_root.clone(),
+        project_name: record.project_name.clone(),
+        entry: record.entry.clone(),
+        name_origin: record.name_origin,
         state: state.to_string(),
         reason,
         exit_code,
@@ -1327,6 +1567,28 @@ pub(crate) struct ListedTraits {
     pub pty: bool,
     /// The `box.lifetime` its stored spec sets ([`stored_spec_lifetime`]).
     pub lifetime: Option<String>,
+    /// The built-in type the box's type is built on ([`listed_type_root`]).
+    pub type_root: Option<String>,
+}
+
+/// The built-in type a box's type is built on (BOX-059), so a type noun
+/// lists the boxes of the types that extend it (BCLI-030; owner ruling
+/// 2026-12-03, gominimal/minimal#3997). A built-in type is its own root.
+/// A project type takes the root its stored spec names, as admission read
+/// it (BOX-160). `None` for a record with no type, and for a project type
+/// whose stored spec is missing or names no built-in root.
+pub(crate) fn listed_type_root(
+    record: &boxes::Record,
+    stored_spec: Option<&[u8]>,
+) -> Option<String> {
+    let box_type = record.box_type.as_deref()?;
+    if let Some(root) = mfile::box_types::builtin(box_type) {
+        return Some(root.to_owned());
+    }
+    let spec = serde_json_lenient::from_slice::<serde_json_lenient::Value>(stored_spec?).ok()?;
+    spec_type_root(&spec, box_type)
+        .ok()
+        .map(|(_, root)| root.to_owned())
 }
 
 /// The `box.lifetime` a box's stored spec sets, such as `until_stopped`
@@ -1493,6 +1755,86 @@ impl std::fmt::Display for UnknownRootRefusal {
 
 impl std::error::Error for UnknownRootRefusal {}
 
+/// The refusal of a create whose spec names a type built on another
+/// built-in type than the creating verb's (BOX-001). The record takes the
+/// spec's type, so without this check a `session` create could file a
+/// box of the `task` root, or the reverse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerbRootRefusal {
+    /// The type the spec names.
+    pub(crate) box_type: String,
+    /// The built-in type the spec's type is built on.
+    pub(crate) root: &'static str,
+    /// The built-in type of the creating verb.
+    pub(crate) verb_type: &'static str,
+    /// The entry the spec names, when it names one.
+    pub(crate) entry: Option<String>,
+}
+
+impl VerbRootRefusal {
+    /// The exit code of the refusal: 3, a configuration error, as for the
+    /// other refusals of a spec at admission.
+    pub(crate) const EXIT_CODE: i32 = RootConstraintRefusal::EXIT_CODE;
+
+    /// The exit code of the refusal.
+    pub(crate) fn exit_code(&self) -> i32 {
+        Self::EXIT_CODE
+    }
+}
+
+impl std::fmt::Display for VerbRootRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            box_type,
+            root,
+            verb_type,
+            entry,
+        } = self;
+        let kind = if box_type == root {
+            format!("the built-in type `{root}`")
+        } else {
+            format!("the type `{box_type}`, which extends the built-in type `{root}`")
+        };
+        write!(
+            f,
+            "The box spec names {kind}, and this command creates `{verb_type}` boxes. \
+             No box was created."
+        )?;
+        let entry = entry.as_deref().unwrap_or("<entry>");
+        match *root {
+            boxes::SESSION_BOX_TYPE => write!(
+                f,
+                " Run `min session start {entry}` to start a box of that type."
+            ),
+            boxes::TASK_BOX_TYPE => {
+                write!(f, " Run `min task run {entry}` to run a box of that type.")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for VerbRootRefusal {}
+
+/// The refusal of a create whose spec's type is built on another built-in
+/// type than `verb_type`, the creating verb's (BOX-001, BOX-160). `None`
+/// when the roots match, when `verb_type` is not a built-in type, and when
+/// the spec names no built-in root, which [`root_constraint_refusal`]
+/// refuses.
+fn verb_root_refusal(spec: &serde_json_lenient::Value, verb_type: &str) -> Option<VerbRootRefusal> {
+    let verb_root = mfile::box_types::builtin(verb_type)?;
+    let (box_type, root) = spec_type_root(spec, verb_type).ok()?;
+    (root != verb_root).then(|| VerbRootRefusal {
+        box_type,
+        root,
+        verb_type: verb_root,
+        entry: spec
+            .get("entry")
+            .and_then(serde_json_lenient::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
 /// Why the admission check of BOX-160 refuses a create.
 #[derive(Debug)]
 enum AdmissionRootRefusal {
@@ -1618,6 +1960,134 @@ impl std::fmt::Display for ProjectionDigestRefusal {
 
 impl std::error::Error for ProjectionDigestRefusal {}
 
+/// The refusal of a create whose spec carries CAs the daemon does not take
+/// from a client: an `infrastructure_cas` list, which only this daemon
+/// adds, or a `trusted_cas` item that is not one CA certificate in
+/// canonical PEM, within its validity. The refusal comes before the record
+/// exists, so it leaves nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrustedCaRefusal {
+    /// The spec carries `infrastructure_cas`.
+    InfrastructureCas,
+    /// The spec's `trusted_cas` is not a list.
+    NotAList,
+    /// The item at `index` (from 0) of the spec's `trusted_cas` is refused,
+    /// for the reason `why`.
+    Item { index: usize, why: String },
+    /// The item at `index` (from 0) of the create's `host_trusted_cas` is
+    /// refused, for the reason `why`.
+    HostItem { index: usize, why: String },
+}
+
+impl TrustedCaRefusal {
+    /// The exit code of the refusal: 3, a configuration error.
+    pub(crate) const EXIT_CODE: i32 = 3;
+
+    /// The refusal of `spec`, a create's spec, at `now` (Unix seconds), or
+    /// `None` when the daemon takes its CAs.
+    pub(crate) fn of(spec: &serde_json_lenient::Value, now: i64) -> Option<Self> {
+        if spec.get("infrastructure_cas").is_some() {
+            return Some(Self::InfrastructureCas);
+        }
+        let Some(items) = spec.get("trusted_cas")?.as_array() else {
+            return Some(Self::NotAList);
+        };
+        items.iter().enumerate().find_map(|(index, item)| {
+            let pem = item
+                .as_object()
+                .filter(|item| item.len() == 1)
+                .and_then(|item| item.get("pem"))
+                .and_then(serde_json_lenient::Value::as_str);
+            let why = match pem {
+                None => "it is not a table with one `pem` string".to_owned(),
+                Some(pem) => mfile::trusted_ca::check_canonical(pem, now)
+                    .err()?
+                    .to_string(),
+            };
+            Some(Self::Item { index, why })
+        })
+    }
+
+    /// The refusal of `cas`, a create's `host_trusted_cas`, at `now` (Unix
+    /// seconds), or `None` when each is one CA certificate in canonical
+    /// PEM, within its validity.
+    pub(crate) fn of_host(cas: &[String], now: i64) -> Option<Self> {
+        cas.iter().enumerate().find_map(|(index, pem)| {
+            let why = mfile::trusted_ca::check_canonical(pem, now)
+                .err()?
+                .to_string();
+            Some(Self::HostItem { index, why })
+        })
+    }
+}
+
+impl std::fmt::Display for TrustedCaRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InfrastructureCas => f.write_str(
+                "No box was created. The box spec carries `infrastructure_cas`. \
+                 Only the host that runs the box adds that list, and a box spec \
+                 that `min` sends never carries it.",
+            ),
+            Self::NotAList => {
+                f.write_str("No box was created. The box spec's `trusted_cas` is not a list.")
+            }
+            Self::Item { index, why } => write!(
+                f,
+                "No box was created. Item {n} of the box spec's `trusted_cas` is not \
+                 a CA the box can trust: {why}.",
+                n = index + 1,
+            ),
+            Self::HostItem { index, why } => write!(
+                f,
+                "No box was created. Item {n} of the CAs from the client configuration \
+                 is not a CA the host can trust: {why}.",
+                n = index + 1,
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TrustedCaRefusal {}
+
+/// The current time in Unix seconds, for the validity check of
+/// [`TrustedCaRefusal::of`].
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The BEP interception anchor the box takes (BEP-011), in canonical PEM:
+/// the root certificate the create carries, when it passed the
+/// published-root check (`proxy_serves`), the box declares a credentialed
+/// upstream, and its steering is not `off`. `None` for every other box, so
+/// a box with no grant gets no anchor.
+fn interception_anchor(config: &minimald_rpc::BoxConfig, proxy_serves: bool) -> Option<String> {
+    use boxes::core::bep::Steering;
+    if !proxy_serves {
+        return None;
+    }
+    let upstream = config.policy.credentialed_upstream.as_ref()?;
+    if upstream.bep.resolved_steering() == Steering::Off {
+        return None;
+    }
+    let der = certificate_der(config.root_certificate.as_deref()?)?;
+    Some(mfile::trusted_ca::canonical_pem(&der))
+}
+
+/// Adds `anchor` to the `infrastructure_cas` of `spec`, the spec the
+/// daemon stores, as its one `{ pem }` item. A spec that is not an object
+/// is left as it is: [`spec_bytes`] refuses it.
+fn add_infrastructure_ca(spec: &mut serde_json_lenient::Value, anchor: String) {
+    if let Some(object) = spec.as_object_mut() {
+        object.insert(
+            "infrastructure_cas".to_owned(),
+            serde_json_lenient::json!([{ "pem": anchor }]),
+        );
+    }
+}
+
 impl ProjectionDigests {
     /// Whether the create must be refused (BOX-072): the client sent a
     /// digest, or a value that is not one, and it differs from the
@@ -1696,6 +2166,14 @@ fn spec_type_root(
     }
 }
 
+/// The Box Type a create files its record under (BOX-001): the type the
+/// received `spec` names, else `verb_type`, the creating verb's type, for a
+/// create with no spec or a spec that names no type.
+fn record_box_type(spec: Option<&serde_json_lenient::Value>, verb_type: &str) -> String {
+    spec.and_then(|spec| spec_type_root(spec, verb_type).ok())
+        .map_or_else(|| verb_type.to_owned(), |(box_type, _)| box_type)
+}
+
 /// The values a constraint that is not a table admits: a list's items, or
 /// the value itself.
 fn admitted(constraint: &serde_json_lenient::Value) -> &[serde_json_lenient::Value] {
@@ -1749,11 +2227,14 @@ fn first_excluded(
 /// key and under each section that carries it. The check reads the spec
 /// and never changes it.
 ///
-/// A spec with no `box.type` is of `verb_type`, the type the creating
-/// verb files the box under. The daemon files the record under
-/// `verb_type` whatever `box.type` says, so the spec is also checked
-/// against the constraints of `verb_type`. A spec cannot pass as one type
-/// and be filed as another that excludes its values.
+/// A spec with no `box.type` is of `verb_type`: the creating verb's type
+/// for a create, and the record's type for a start from a stored spec
+/// ([`stored_spec_root_refusal`]). When `verb_type` is a built-in type
+/// whose root differs from the spec's, the spec is also checked against
+/// the constraints of `verb_type`, so a spec cannot pass as one type and
+/// run as another that excludes its values. A create files the record
+/// under the spec's type, and refuses a spec whose root is not the
+/// creating verb's ([`verb_root_refusal`]) after this check.
 ///
 /// # Errors
 ///
@@ -1999,28 +2480,140 @@ fn unenrolled_broker_refusal(
     ))
 }
 
+/// Where the node-local proxy publishes its identity, under `home`:
+/// `.minimal/bep/identity.json`, the path `min` reads it from.
+/// [`BoxManager::init`] passes the daemon's home. A test passes its own
+/// directory, so a proxy on the test host does not change what it sees.
+fn published_identity_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".minimal/bep/identity.json")
+}
+
+/// What the daemon found where the node-local proxy publishes its
+/// identity, for the create gate of BOX-081.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PublishedRoot {
+    /// No identity file is there, or the daemon has no path to look at.
+    /// That is the case on a microVM guest, where the proxy publishes on
+    /// the host. The gate checks only the certificate's shape.
+    Absent,
+    /// The root certificate in the published identity.
+    Root(String),
+    /// An identity file is there, but the daemon cannot use it: another
+    /// user can change it, it is not valid JSON, it was not read, or it
+    /// carries no root certificate. The gate does not fall back to the
+    /// shape check, so nothing matches.
+    Unusable,
+}
+
+impl PublishedRoot {
+    /// A short name for the log, without the certificate itself.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Root(_) => "root",
+            Self::Unusable => "unusable",
+        }
+    }
+}
+
+/// What the node-local proxy published at `path`. Only a missing file
+/// (or no path) makes the gate advisory. Any other read error makes the
+/// identity [`PublishedRoot::Unusable`], so a damaged file or one with the
+/// wrong owner does not let a made-up certificate through. An identity with
+/// no root certificate is unusable too: it names no root, so no
+/// certificate can match it.
+fn published_root_certificate(path: Option<&std::path::Path>) -> PublishedRoot {
+    let Some(path) = path else {
+        return PublishedRoot::Absent;
+    };
+    match bep::publish::Identity::read(path) {
+        Ok(identity) => match identity.root_certificate {
+            Some(root) => PublishedRoot::Root(root),
+            None => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "the published identity carries no root certificate, so the create \
+                     gate counts no root certificate as the proxy's"
+                );
+                PublishedRoot::Unusable
+            }
+        },
+        Err(bep::publish::PublishError::Io { ref source, .. }) if source.kind() == NotFound => {
+            PublishedRoot::Absent
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not use the published identity, so the create gate counts no root \
+                 certificate as the proxy's"
+            );
+            PublishedRoot::Unusable
+        }
+    }
+}
+
+/// The DER bytes of the one certificate in `pem`, or `None` when `pem` is
+/// not one PEM certificate.
+fn certificate_der(pem: &str) -> Option<Vec<u8>> {
+    bep::publish::Identity {
+        root_certificate: Some(pem.to_owned()),
+        ..Default::default()
+    }
+    .root_certificate_der()
+    .ok()
+}
+
 /// Whether `certificate` counts as the node-local proxy's root
-/// certificate for the BOX-081 gate. This daemon has no fact of its own
-/// about the proxy: on a microVM host the proxy runs beside the host
-/// daemon, outside this guest. So the gate takes the certificate the
-/// caller read from the proxy's published identity, and it accepts only
-/// one well-formed certificate block. An empty or malformed value counts
-/// as no certificate, and the brokered secret is refused.
+/// certificate for the BOX-081 gate. On a microVM host the proxy runs
+/// beside the host daemon, outside this guest. So the gate takes the
+/// certificate the caller read from the proxy's published identity, and
+/// it accepts only one well-formed certificate block. An empty or
+/// malformed value counts as no certificate, and the brokered secret is
+/// refused.
 ///
-/// The daemon cannot compare the value with a proxy root it knows, so the
-/// check is advisory: it trusts the caller. A caller that sends a made-up
-/// certificate passes it. Even then, only a GitHub grant passes, because
-/// a node-local proxy serves no other brokered secret.
-fn proxy_root_certificate(certificate: Option<&str>) -> bool {
-    certificate.is_some_and(crate::env::is_one_certificate)
+/// `published` is what this daemon found where the proxy publishes its
+/// identity. When it reads a root (a native host), the certificate counts
+/// only when it is that root, and a made-up certificate is refused. When
+/// an identity file is there but unusable, or it carries no root, no
+/// certificate counts. Only with no published identity file is the check
+/// advisory: it trusts the caller, and a made-up certificate passes it.
+/// Even then, only a GitHub grant passes, because a node-local proxy
+/// serves no other brokered secret.
+fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) -> bool {
+    let Some(certificate) = certificate.filter(|c| crate::trust_store::is_one_certificate(c))
+    else {
+        return false;
+    };
+    match published {
+        // An identity with a root that is not one PEM certificate names
+        // no root to match, so nothing matches it.
+        PublishedRoot::Root(root) => {
+            certificate_der(root).is_some_and(|root| Some(root) == certificate_der(certificate))
+        }
+        PublishedRoot::Unusable => false,
+        PublishedRoot::Absent => true,
+    }
 }
 
 /// The exit code of a create that the admission check of BOX-160 refused:
 /// the error carries a [`RootConstraintRefusal`] or an
-/// [`UnknownRootRefusal`]. `None` for any other error.
+/// [`UnknownRootRefusal`]. A [`VerbRootRefusal`], a spec whose type is
+/// built on another built-in type than the creating verb's (BOX-001),
+/// gives its exit code too. So do a [`ProjectNameRefusal`] (BOX-216), a
+/// requested name that breaks a naming rule (BOX-007) and a
+/// [`TrustedCaRefusal`]. `None` for any other error.
 pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     let inner = error.get_ref()?;
     let code = if let Some(refusal) = inner.downcast_ref::<RootConstraintRefusal>() {
+        refusal.exit_code()
+    } else if let Some(refusal) = inner.downcast_ref::<VerbRootRefusal>() {
+        refusal.exit_code()
+    } else if inner.is::<ProjectNameRefusal>() {
+        ProjectNameRefusal::EXIT_CODE
+    } else if inner.is::<TrustedCaRefusal>() {
+        TrustedCaRefusal::EXIT_CODE
+    } else if let Some(refusal) = inner.downcast_ref::<boxes::box_name::NameRuleRefusal>() {
         refusal.exit_code()
     } else {
         inner.downcast_ref::<UnknownRootRefusal>()?.exit_code()
@@ -2255,6 +2848,12 @@ pub struct BoxManager {
     /// so each one resolves its own effective egress (NET-074) the same way
     /// the RPC path does.
     deny_all_opt_out: bool,
+
+    /// Where the node-local proxy publishes its identity, or `None` when
+    /// the daemon has no home to look in. On a microVM guest the path
+    /// names no file, because the proxy publishes on the host. The create
+    /// gate of BOX-081 reads it (see [`proxy_root_certificate`]).
+    bep_identity: Option<std::path::PathBuf>,
 }
 
 impl BoxManager {
@@ -2266,6 +2865,28 @@ impl BoxManager {
         daemon_ctx: Arc<mctx::DaemonContext>,
         net_switch: Arc<Mutex<crate::net::SwitchClient>>,
         deny_all_opt_out: bool,
+    ) -> Result<BoxManagerHandle, std::io::Error> {
+        let bep_identity = std::env::home_dir().map(|home| published_identity_path(&home));
+        Self::init_with_bep_identity(
+            minimal_state_dir,
+            minimal_cache_dir,
+            daemon_ctx,
+            net_switch,
+            deny_all_opt_out,
+            bep_identity,
+        )
+        .await
+    }
+
+    /// [`BoxManager::init`], with the path where the node-local proxy
+    /// publishes its identity given by the caller, or `None` for no path.
+    async fn init_with_bep_identity(
+        minimal_state_dir: DaemonAbsPath,
+        minimal_cache_dir: DaemonAbsPath,
+        daemon_ctx: Arc<mctx::DaemonContext>,
+        net_switch: Arc<Mutex<crate::net::SwitchClient>>,
+        deny_all_opt_out: bool,
+        bep_identity: Option<std::path::PathBuf>,
     ) -> Result<BoxManagerHandle, std::io::Error> {
         let store = Store::init(minimal_state_dir.clone()).await?;
 
@@ -2295,6 +2916,18 @@ impl BoxManager {
             tracing::info!(
                 stopped,
                 "restart: set running records with no process left to stopped"
+            );
+        }
+
+        // A box that Minimal 0.7 created has no project root, project name
+        // or entry. Fill them once from what its record carries, so the
+        // listing, the read and an attach see the same values. A failure
+        // leaves a field absent and never stops the start.
+        let completed = upgrade::complete_upgraded_records(&store).await;
+        if completed > 0 {
+            tracing::info!(
+                completed,
+                "upgrade: completed the records of boxes created before Minimal 0.8"
             );
         }
 
@@ -2696,6 +3329,7 @@ impl BoxManager {
             #[cfg(target_os = "linux")]
             loopback,
             deny_all_opt_out,
+            bep_identity,
         };
 
         // The manager's mainloop runs in its root (see above). Each
@@ -4451,11 +5085,31 @@ impl BoxManager {
         fresh: bool,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<(SessionId, crate::box_runtime::HostIpEnforcementFact), BoxManagerError> {
+    ) -> Result<
+        (
+            SessionId,
+            crate::box_runtime::HostIpEnforcementFact,
+            CreatedName,
+        ),
+        BoxManagerError,
+    > {
         if self.in_shutdown.is_cancelled() {
             return Err(BoxManagerError::new(
                 std::io::ErrorKind::ConnectionRefused,
                 minimald_rpc::SHUTDOWN_REFUSAL,
+            ));
+        }
+        // BOX-216: a project name that is not a DNS label is refused before
+        // any name is derived, and before anything is allocated.
+        if let Some(refusal) = ProjectNameRefusal::of(&config) {
+            tracing::info!(
+                project_name = %refusal.value,
+                exit_code = ProjectNameRefusal::EXIT_CODE,
+                "create refused: the project name is not a DNS label"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refusal,
             ));
         }
         // NET-079: a host that decides per box refuses a host-address
@@ -4499,8 +5153,8 @@ impl BoxManager {
             );
             return Err(refusal);
         }
-        // BOX-163: the box takes the spec's `[box] name`, else its entry's
-        // name. The span keeps the name the request gave, so a refusal
+        // BOX-211: the box takes the request's name, else the name derived
+        // from its project and entry. The span keeps the name the request gave, so a refusal
         // reads against what the client asked for.
         let span = tracing::Span::current();
         span.record(
@@ -4510,14 +5164,45 @@ impl BoxManager {
                 .as_deref()
                 .unwrap_or(crate::rpc::ANONYMOUS_SESSION),
         );
-        let (name, source) = creation_name(config.name.as_deref(), spec.as_ref());
-        // BEP-082: only a fresh instance registered under a creation key,
-        // and only a key for its own base. See `host_ip_mint_name`.
-        let fresh_base = name.clone().filter(|_| fresh);
-        let name = match name {
-            Some(base) if fresh => {
+        let (base, source) = creation_name(&config, spec.as_ref());
+        // BOX-007: a requested name is a written name. One that breaks a
+        // naming rule refuses the create with exit 3, before any name is
+        // assigned and before any record is read. A fresh instance's name
+        // is `<base>-<n>`, which nobody wrote: `min task run` sends an
+        // interactive task's entry name this way. Only a base that is not
+        // one DNS label refuses it. A reserved or box-id-form base takes a
+        // number, as any name the form rule excludes does.
+        if source == NameSource::Request
+            && let Err(refusal) = boxes::box_name::check_written_name(&base)
+            && (!fresh || refusal.rule == boxes::box_name::NameRule::NotDnsLabel)
+        {
+            tracing::info!(
+                rule = refusal.rule.word(),
+                exit_code = refusal.exit_code(),
+                fresh,
+                "refused a create: the requested name breaks a naming rule"
+            );
+            return Err(refusal.into());
+        }
+        // The record keeps where its name came from, the project name and
+        // the entry, stamped here from the request and the spec. Nothing the
+        // box itself runs writes them.
+        let naming = RecordNaming::of(&config, spec.as_ref(), source);
+        // BEP-082: a fresh instance and a derived-name create registered
+        // under a creation key, and only a key for their own base counts.
+        // A derived name's base is its first candidate: the store can give
+        // the box `<base>-<n>` after the mint. See `host_ip_mint_name`.
+        let key_base = (fresh || source == NameSource::Derived).then(|| base.clone());
+        // A derived name goes to the store, which walks its candidates
+        // against every retained record and files the record in one step.
+        // Until then the box carries the first candidate.
+        let derived =
+            (source == NameSource::Derived).then(|| derived_name_of(&config, spec.as_ref()));
+        let name = match base {
+            base if fresh && derived.is_none() => {
                 let retained = self.retained_names().await?;
-                let (name, n) = fresh_instance_name(&base, retained.iter().map(String::as_str));
+                let retained_names = retained.iter().map(String::as_str);
+                let (name, n) = fresh_instance_name(&base, retained_names);
                 tracing::info!(
                     base = %base,
                     name = %name,
@@ -4527,14 +5212,14 @@ impl BoxManager {
                 );
                 Some(name)
             }
-            name => name,
+            name => Some(name),
         };
         if config.name != name {
             tracing::info!(
                 name_given = ?config.name,
                 name = ?name,
                 source = source.word(),
-                "named the box from its spec"
+                "named the box from its project and entry"
             );
         }
         span.record(
@@ -4553,15 +5238,24 @@ impl BoxManager {
         // box and the secret is a GitHub grant. The refusal comes before the record exists, so it leaves no
         // record, id or name behind. A certificate that is not one
         // well-formed block does not count as the proxy's.
-        let proxy_serves = proxy_root_certificate(config.root_certificate.as_deref());
+        // Where this daemon can read the proxy's published identity, the
+        // certificate must also be that identity's root. An identity file
+        // that is there but unusable counts no certificate as the root.
+        let published = match config.root_certificate {
+            Some(_) => published_root_certificate(self.bep_identity.as_deref()),
+            None => PublishedRoot::Absent,
+        };
+        let proxy_serves = proxy_root_certificate(config.root_certificate.as_deref(), &published);
         if config.root_certificate.is_some() && !proxy_serves {
             tracing::info!(
                 session_name = config
                     .name
                     .as_deref()
                     .unwrap_or(crate::rpc::ANONYMOUS_SESSION),
+                published_identity = published.label(),
                 "the create carries a root certificate that is not one well-formed \
-                 certificate block, so no node-local proxy counts as serving the box"
+                 certificate block, or not the root in the proxy's published identity, \
+                 so no node-local proxy counts as serving the box"
             );
         }
         if let Some((refusal, grants)) = spec
@@ -4580,6 +5274,29 @@ impl BoxManager {
             );
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
+                refusal,
+            ));
+        }
+        // A client never sets `infrastructure_cas`, and every `trusted_cas`
+        // item must be one CA certificate in canonical PEM, within its
+        // validity, whatever the client checked. The refusal comes before
+        // the record exists, so it leaves nothing.
+        if let Some(refusal) = spec
+            .as_ref()
+            .and_then(|spec| TrustedCaRefusal::of(spec, unix_now()))
+            .or_else(|| TrustedCaRefusal::of_host(&config.host_trusted_cas, unix_now()))
+        {
+            span.record("refusal", tracing::field::display(&refusal));
+            tracing::info!(
+                session_name = config
+                    .name
+                    .as_deref()
+                    .unwrap_or(crate::rpc::ANONYMOUS_SESSION),
+                refusal = %refusal,
+                "refused a create: the box spec carries CAs the daemon does not take"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
                 refusal,
             ));
         }
@@ -4633,6 +5350,27 @@ impl BoxManager {
             }
             Some(Ok(())) | None => {}
         }
+        // BOX-001: the record takes the spec's type, so a spec whose type is
+        // built on another built-in type than the creating verb's is
+        // refused, before the record exists.
+        if let Some(refusal) = spec
+            .as_ref()
+            .and_then(|spec| verb_root_refusal(spec, verb_type))
+        {
+            span.record("refusal", tracing::field::display(&refusal));
+            tracing::info!(
+                session_name,
+                box_type = %refusal.box_type,
+                root = refusal.root,
+                verb_type = refusal.verb_type,
+                exit_code = refusal.exit_code(),
+                "refused a create: the box spec's type is built on another built-in type than the creating verb's"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refusal,
+            ));
+        }
         // BOX-071: the daemon recomputes the projection digest from the
         // spec it received, and the record stores it beside the client's.
         // The daemon's key is its own: a client that sends it has it
@@ -4678,6 +5416,36 @@ impl BoxManager {
         // policy against the projection. The span's `policy` field says so.
         // BOX-068: the spec is checked before the record exists, so a
         // refused spec leaves no record, id or name behind.
+        // BOX-001: the record's type is the one the received spec names,
+        // such as a project type built on `session` or `task`. A create with
+        // no spec, or a spec that names no type, takes the creating verb's
+        // type. A client that predates the verb sends none, which reads as
+        // the session verb. Admission above refused a spec with no built-in
+        // root, so the spec's type always has one.
+        let box_type = record_box_type(spec.as_ref(), verb_type);
+        // BEP-011: the proxy's interception anchor joins the stored spec's
+        // `infrastructure_cas`, after the digest check: the projection
+        // never holds it. Every launch of the box reads it from there.
+        // A create with no spec keeps the anchor on the record instead.
+        let mut spec = spec;
+        let mut record_cas = Vec::new();
+        match (spec.as_mut(), interception_anchor(&config, proxy_serves)) {
+            (Some(spec), Some(anchor)) => {
+                add_infrastructure_ca(spec, anchor);
+                tracing::debug!(
+                    session_name,
+                    "added the Box Egress Proxy's root to the stored spec's infrastructure_cas"
+                );
+            }
+            (None, Some(anchor)) => {
+                record_cas.push(anchor);
+                tracing::debug!(
+                    session_name,
+                    "kept the Box Egress Proxy's root on the record of a box with no spec"
+                );
+            }
+            (_, None) => {}
+        }
         let spec = match spec.as_ref().map(spec_bytes).transpose() {
             Ok(spec) => spec,
             Err(refusal) => {
@@ -4702,7 +5470,7 @@ impl BoxManager {
         let switch_address = config.box_addresses.as_ref().map(|a| a.switch_address);
         // BEP-082: a `host_ip` grant box has no row, and its registration
         // minted its id under the box's name. See `host_ip_mint_name`.
-        let host_ip_name = host_ip_mint_name(&config, fresh_base.as_deref());
+        let host_ip_name = host_ip_mint_name(&config, key_base.as_deref());
         let control = crate::box_actor::switch_control_of(&self.net_switch).await;
         let minted = match crate::net::listeners::mint_box_id(
             &control,
@@ -4762,14 +5530,17 @@ impl BoxManager {
         // creating connection once one can carry that identity, never from
         // the request body.
         let parent = None;
-        // BOX-001: the type is the creating verb's. A client that predates
-        // the field sends none, which reads as the session verb.
-        let box_type = match config.creating_verb {
-            minimald_rpc::CreatingVerb::Session => boxes::SESSION_BOX_TYPE,
-            minimald_rpc::CreatingVerb::Task => boxes::TASK_BOX_TYPE,
-        };
-        let record = build_record(config, username, boxes::BoxState::Pending, box_type, parent)?;
-        tracing::Span::current().record("box_type", box_type);
+        // BOX-001: the record takes the type read from the spec above.
+        let mut record = build_record(
+            config,
+            username,
+            boxes::BoxState::Pending,
+            &box_type,
+            parent,
+        )?;
+        record.infrastructure_cas = record_cas;
+        naming.stamp(&mut record);
+        tracing::Span::current().record("box_type", box_type.as_str());
         let project_root = record.project_root.clone();
         let name = record.name.clone();
         let retry = record.clone();
@@ -4783,43 +5554,67 @@ impl BoxManager {
                 }
             }
         };
-        let handle = match create(record).await {
-            Ok(handle) => handle,
-            // The name may be held by a session whose destroy is still
-            // running (its record outlives its actor by the length of the
-            // teardown task, a stalled clone's connect timeout at worst):
-            // say so, rather than report a plain collision the user cannot
-            // see in `min ls`, where that session is no longer listed.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // The teardown runs beside this mainloop, so it can end
-                // between the collision and the re-read: a record gone by
-                // then was a session destroyed meanwhile, and the name is
-                // free now, so take it. Once: a second collision is a
-                // session created meanwhile, which is a plain collision.
-                let Some(name) = name else { return Err(e) };
-                match self.name_is_being_destroyed(&name).await {
-                    Some(true) => {
-                        return Err(BoxManagerError::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            format!(
-                                "a session named `{name}` is still being destroyed; run \
-                                 `min session activate --name {name}` again once it is gone"
-                            ),
-                        ));
-                    }
-                    None => match create(retry).await {
-                        Ok(handle) => handle,
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            return Err(self.held_name_refusal(&name, e).await);
-                        }
-                        Err(e) => return Err(e),
-                    },
-                    // BOX-163: a running box holds the name, so the create
-                    // is refused, naming the holder, and files nothing.
-                    Some(false) => return Err(self.held_name_refusal(&name, e).await),
-                }
+        let (handle, created_name) = if let Some(derived) = derived {
+            // BOX-163, BOX-211: a derived name is never refused. A taken
+            // one gives the smallest free `<name>-<n>`.
+            let (handle, assigned) = store.create_derived(record, minted, derived, fresh).await?;
+            tracing::Span::current().record("name", assigned.name.as_str());
+            if fresh && let Some(n) = assigned.instance {
+                tracing::info!(
+                    base = ?key_base,
+                    name = %assigned.name,
+                    suffix = n,
+                    "named a fresh box with the smallest suffix no retained record uses"
+                );
             }
-            Err(e) => return Err(e),
+            let created_name = self.created_name(assigned).await;
+            (handle, created_name)
+        } else {
+            let handle = match create(record).await {
+                Ok(handle) => handle,
+                // The name may be held by a session whose destroy is still
+                // running (its record outlives its actor by the length of the
+                // teardown task, a stalled clone's connect timeout at worst):
+                // say so, rather than report a plain collision the user cannot
+                // see in `min ls`, where that session is no longer listed.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // The teardown runs beside this mainloop, so it can end
+                    // between the collision and the re-read: a record gone by
+                    // then was a session destroyed meanwhile, and the name is
+                    // free now, so take it. Once: a second collision is a
+                    // session created meanwhile, which is a plain collision.
+                    let Some(name) = name.clone() else {
+                        return Err(e);
+                    };
+                    match self.name_is_being_destroyed(&name).await {
+                        Some(true) => {
+                            return Err(BoxManagerError::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "a session named `{name}` is still being destroyed; run \
+                                 `min session activate --name {name}` again once it is gone"
+                                ),
+                            ));
+                        }
+                        None => match create(retry).await {
+                            Ok(handle) => handle,
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                return Err(self.held_name_refusal(&name, e).await);
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        // BOX-163: a running box holds the name, so the create
+                        // is refused, naming the holder, and files nothing.
+                        Some(false) => return Err(self.held_name_refusal(&name, e).await),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            let created_name = CreatedName {
+                name,
+                not_taken: None,
+            };
+            (handle, created_name)
         };
         let session_id = *handle.id();
         let box_id = session_id;
@@ -4909,7 +5704,7 @@ impl BoxManager {
         match BoxActor::run(seed).await {
             Ok(session) => {
                 self.running.insert(session_id, session);
-                Ok((session_id, host_ip_fact))
+                Ok((session_id, host_ip_fact, created_name))
             }
             // The actor never started, so no one else will delete the
             // record. Best-effort: the spawn error is what the client needs
@@ -4928,6 +5723,42 @@ impl BoxManager {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// What a create's reply says about the name the store assigned: the
+    /// name, and the name not taken with its holder's creator, read back
+    /// from the holder's record. A holder gone since, or a record that
+    /// cannot be read, is `Unread`, and the reply then hides the holder.
+    async fn created_name(&self, assigned: boxes::box_name::DerivedAssignment) -> CreatedName {
+        let not_taken = match assigned.not_taken {
+            None => None,
+            Some((name, reason)) => {
+                let holder_creator = match &reason {
+                    boxes::box_name::DerivedNameTaken::Held(holder) => {
+                        match self.store.find(RecordPredicate::Id(holder.id)).await {
+                            Ok(Some(handle)) => match handle.record().await {
+                                Ok(record) => match record.username {
+                                    Some(user) => HolderCreator::User(user),
+                                    None => HolderCreator::NoCreator,
+                                },
+                                Err(_) => HolderCreator::Unread,
+                            },
+                            _ => HolderCreator::Unread,
+                        }
+                    }
+                    _ => HolderCreator::Unread,
+                };
+                Some(NotTakenName {
+                    name,
+                    reason,
+                    holder_creator,
+                })
+            }
+        };
+        CreatedName {
+            name: Some(assigned.name),
+            not_taken,
         }
     }
 
@@ -4954,49 +5785,53 @@ impl BoxManager {
         Ok(names)
     }
 
-    /// The refusal of a create whose name `name` a running box holds
-    /// (BOX-163), naming the holder, with exit code 2 in the log. `store`
-    /// is the store's own refusal, answered as it is when the holder is
-    /// gone by the time this reads the records.
+    /// The refusal of a create whose name `name` another box has, in any
+    /// state (BOX-007, BOX-163): the running box of the name, else the
+    /// latest, with its state and its creator. `store` is the store's own
+    /// refusal, answered as it is when the holder is gone by the time this
+    /// reads the records.
     async fn held_name_refusal(&self, name: &str, store: std::io::Error) -> BoxManagerError {
-        let holder = match self.store.handles().await {
-            Ok(handles) => {
-                let mut found = None;
-                for handle in handles {
-                    let Ok(record) = handle.record().await else {
-                        continue;
+        let mut named = Vec::new();
+        let mut creators = std::collections::BTreeMap::new();
+        if let Ok(handles) = self.store.handles().await {
+            for handle in handles {
+                let Ok(record) = handle.record().await else {
+                    continue;
+                };
+                if let Some(found) = boxes::box_name::NamedBox::from_record(&record)
+                    && found.name.eq_ignore_ascii_case(name)
+                {
+                    let creator = match record.username {
+                        Some(user) => HolderCreator::User(user),
+                        None => HolderCreator::NoCreator,
                     };
-                    if boxes::box_name::holds_name(record.status)
-                        && let Some(held) = record.name
-                        && held.eq_ignore_ascii_case(name)
-                    {
-                        found = Some((*handle.id(), held));
-                        break;
-                    }
+                    creators.insert(found.id, creator);
+                    named.push(found);
                 }
-                found
             }
-            Err(_) => None,
-        };
-        let Some((holder, holder_name)) = holder else {
+        }
+        let Some(holder) = boxes::box_name::name_holder(&named, name, None) else {
             tracing::info!(
                 name,
                 error = %store,
-                "refused a create whose name a running box holds; the holder is gone since"
+                "refused a create whose name another box has; the holder is gone since"
             );
             return store;
         };
         let refusal = HeldNameRefusal {
             name: name.to_string(),
-            holder,
-            holder_name,
+            holder: holder.id,
+            holder_name: holder.name.clone(),
+            state: holder.state_word(),
+            creator: creators.remove(&holder.id).unwrap_or(HolderCreator::Unread),
         };
         tracing::info!(
             name,
             holder = %refusal.holder,
             holder_name = %refusal.holder_name,
+            holder_state = refusal.state,
             exit_code = refusal.exit_code(),
-            "refused a create: a running box holds its name"
+            "refused a create: another box has its name"
         );
         std::io::Error::new(std::io::ErrorKind::AlreadyExists, refusal)
     }
@@ -5102,6 +5937,7 @@ impl BoxManager {
                         let traits = ListedTraits {
                             pty: record_has_pty(&record, stored.as_deref()),
                             lifetime: stored_spec_lifetime(stored.as_deref()),
+                            type_root: listed_type_root(&record, stored.as_deref()),
                         };
                         records.push((record, traits));
                     }
@@ -5268,7 +6104,7 @@ impl BoxManager {
                 let created = self
                     .create_session(config, None, false, username, creator)
                     .await
-                    .map(|(id, _)| id);
+                    .map(|(id, _, _)| id);
                 responder.handle(async move { created }).await;
             }
             ManagerMessage::CreateBox(msg) => {
@@ -5287,9 +6123,9 @@ impl BoxManager {
                 let created = self
                     .create_session(config, spec, fresh, username, creator)
                     .await
-                    .map(|(id, host_ip_fact)| {
+                    .map(|(id, host_ip_fact, created_name)| {
                         if let Some(fact) = fact {
-                            let _ = fact.send(host_ip_fact);
+                            let _ = fact.send((host_ip_fact, created_name));
                         }
                         id
                     });
@@ -6766,15 +7602,16 @@ impl Drop for TearingDown {
 /// Only a `host_ip` box with no box addresses and a declared credentialed
 /// upstream registered, so only that box sends a name. It sends the name
 /// it registered under: the config's `host_ip_registration`, else the
-/// box's name. A fresh instance registered under a creation key, because
-/// this daemon names it `<base>-<n>` only after the registration.
-/// `fresh_base` is that base, and `None` when the create is not a fresh
-/// instance. The key counts only as `<fresh_base>~<hex>`. Any other value
+/// box's name. A fresh instance and a derived-name create registered
+/// under a creation key, because this daemon names them `<base>` or
+/// `<base>-<n>` only after the registration. `key_base` is that base: the
+/// first derived candidate for a derived name. It is `None` for a create
+/// with a written name. The key counts only as `<key_base>~<hex>`. Any other value
 /// is ignored, so a client cannot name another box's registration and
 /// take its id. A `host_ip` box with no grant registered nothing. If it
 /// sent its name, it could take the id of another live box that
 /// registered the same name.
-fn host_ip_mint_name(config: &minimald_rpc::BoxConfig, fresh_base: Option<&str>) -> Option<String> {
+fn host_ip_mint_name(config: &minimald_rpc::BoxConfig, key_base: Option<&str>) -> Option<String> {
     let grant_box = matches!(config.network, boxes::NetworkMode::HostNet)
         && config.box_addresses.is_none()
         && config.policy.credentialed_upstream.is_some();
@@ -6782,15 +7619,15 @@ fn host_ip_mint_name(config: &minimald_rpc::BoxConfig, fresh_base: Option<&str>)
         return None;
     }
     if let Some(key) = config.host_ip_registration.as_deref() {
-        if fresh_base.is_some_and(|base| is_creation_key_of(key, base)) {
+        if key_base.is_some_and(|base| is_creation_key_of(key, base)) {
             return Some(key.to_string());
         }
         tracing::warn!(
             host_ip_registration = %key,
-            fresh_base = ?fresh_base,
+            key_base = ?key_base,
             box_name = ?config.name,
             "ignored a host_ip registration key that is not a creation key \
-             for this fresh box's base; the mint asks by the box's name"
+             for this box's base; the mint asks by the box's name"
         );
     }
     config.name.clone()
@@ -6831,9 +7668,11 @@ mod host_ip_mint_name_tests {
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
+            project_name: None,
         }
     }
 
@@ -6870,8 +7709,8 @@ mod host_ip_mint_name_tests {
         assert_eq!(host_ip_mint_name(&config, None), None);
     }
 
-    // BEP-082: the mint asks by a creation key only on a fresh instance,
-    // and only by a key for the box's own base.
+    // BEP-082: the mint asks by a creation key only on a fresh instance or
+    // a derived-name create, and only by a key for the box's own base.
     #[test]
     fn host_ip_box_record_takes_the_registration_key_only_for_its_own_fresh_base() {
         let key = "agent~00112233445566778899aabbccddeeff";
@@ -6884,7 +7723,7 @@ mod host_ip_mint_name_tests {
         assert_eq!(
             host_ip_mint_name(&config, None),
             Some("agent".to_string()),
-            "a create that is not a fresh instance asks by its name"
+            "a create with a written name asks by its name"
         );
         assert_eq!(
             host_ip_mint_name(&config, Some("other")),
@@ -6933,12 +7772,13 @@ mod create_stamp_tests {
             .build()
             .unwrap();
         let daemon_ctx = Arc::new(mctx::DaemonContext::init(mctx_config).unwrap());
-        let mngr = BoxManager::init(
+        let mngr = BoxManager::init_with_bep_identity(
             daemon_abs(state.path()),
             daemon_abs(cache.path()),
             daemon_ctx,
             switch,
             false,
+            Some(published_identity_path(state.path())),
         )
         .await
         .unwrap();
@@ -6966,9 +7806,11 @@ mod create_stamp_tests {
             .collect(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
+            project_name: None,
         }
     }
 
@@ -7130,6 +7972,169 @@ mod create_stamp_tests {
         }
     }
 
+    /// BOX-001: a create whose spec names a project type records that
+    /// type, and the stored spec keeps it with its built-in root. A listing
+    /// reports the root, so the type nouns list the box (BCLI-030; owner
+    /// ruling 2026-12-03, gominimal/minimal#3997). A built-in type is its
+    /// own root, and a create with no spec takes the verb's type.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_records_the_project_type_its_spec_names() {
+        let (state, _cache, mngr) = manager().await;
+        let spec = |box_type: &str, root: Option<&str>| {
+            let mut spec = serde_json_lenient::json!({
+                "v": 0,
+                "entry": "net",
+                "box": {"type": box_type},
+                "install": {"packages": []},
+                "network": {"mode": "host_ip"},
+            });
+            if let Some(root) = root {
+                spec["type"] = serde_json_lenient::json!({"root": root});
+            }
+            spec
+        };
+        let mut created = Vec::new();
+        for (name, verb, box_type, root) in [
+            (
+                "netsess-box",
+                minimald_rpc::CreatingVerb::Session,
+                "netsess",
+                Some("session"),
+            ),
+            (
+                "ci-box",
+                minimald_rpc::CreatingVerb::Task,
+                "ci",
+                Some("task"),
+            ),
+            (
+                "plain-session",
+                minimald_rpc::CreatingVerb::Session,
+                "session",
+                None,
+            ),
+        ] {
+            let mut config = config(name, "/home/dev/proj");
+            config.creating_verb = verb;
+            let sent = spec(box_type, root);
+            let id = mngr
+                .create_box_with_spec(config, Some(sent.clone()), None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                record(&mngr, id).await.box_type.as_deref(),
+                Some(box_type),
+                "{name}"
+            );
+            let stored: serde_json_lenient::Value =
+                serde_json_lenient::from_slice(&stored_spec(&state, id).unwrap()).unwrap();
+            assert_eq!(stored["box"]["type"], box_type, "{name}");
+            assert_eq!(stored, sent, "{name}");
+            created.push((id, root.unwrap_or(box_type)));
+        }
+        let mut legacy = config("legacy-task", "/home/dev/proj");
+        legacy.creating_verb = minimald_rpc::CreatingVerb::Task;
+        let legacy = mngr.create_session(legacy, None).await.unwrap();
+        created.push((legacy, boxes::TASK_BOX_TYPE));
+
+        let listed = mngr.list_boxes(None).await.unwrap();
+        for (id, root) in created {
+            let entry = listed
+                .iter()
+                .find(|entry| entry.box_id == id)
+                .expect("the box is listed");
+            assert_eq!(entry.type_root.as_deref(), Some(root), "{entry:?}");
+            assert!(entry.is_of_type_noun(root), "{entry:?}");
+            let other = if root == boxes::SESSION_BOX_TYPE {
+                boxes::TASK_BOX_TYPE
+            } else {
+                boxes::SESSION_BOX_TYPE
+            };
+            assert!(!entry.is_of_type_noun(other), "{entry:?}");
+        }
+    }
+
+    /// BOX-001: a create whose spec's type is built on another built-in
+    /// type than the creating verb's is refused with exit 3, and files no
+    /// record. A spec whose root is the verb's is accepted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_refuses_a_spec_rooted_at_another_verbs_type() {
+        let (_state, _cache, mngr) = manager().await;
+        let spec = |box_type: &str, root: Option<&str>| {
+            let mut spec = serde_json_lenient::json!({
+                "v": 0,
+                "entry": "check",
+                "box": {"type": box_type},
+                "install": {"packages": []},
+                "network": {"mode": "host_ip"},
+            });
+            if let Some(root) = root {
+                spec["type"] = serde_json_lenient::json!({"root": root});
+            }
+            spec
+        };
+        for (name, verb, box_type, root, message) in [
+            (
+                "task-as-session",
+                minimald_rpc::CreatingVerb::Session,
+                "task",
+                None,
+                "The box spec names the built-in type `task`, and this command creates \
+                 `session` boxes. No box was created. Run `min task run check` to run a box \
+                 of that type.",
+            ),
+            (
+                "ci-as-session",
+                minimald_rpc::CreatingVerb::Session,
+                "ci",
+                Some("task"),
+                "The box spec names the type `ci`, which extends the built-in type `task`, \
+                 and this command creates `session` boxes. No box was created. Run \
+                 `min task run check` to run a box of that type.",
+            ),
+            (
+                "netsess-as-task",
+                minimald_rpc::CreatingVerb::Task,
+                "netsess",
+                Some("session"),
+                "The box spec names the type `netsess`, which extends the built-in type \
+                 `session`, and this command creates `task` boxes. No box was created. Run \
+                 `min session start check` to start a box of that type.",
+            ),
+        ] {
+            let mut config = config(name, "/home/dev/proj");
+            config.creating_verb = verb;
+            let err = mngr
+                .create_box_with_spec(config, Some(spec(box_type, root)), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+            let refusal = err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<VerbRootRefusal>())
+                .unwrap_or_else(|| panic!("{name}: a verb root refusal: {err}"));
+            assert_eq!(refusal.exit_code(), 3);
+            assert_eq!(refusal.to_string(), message, "{name}");
+            // The reply to the client carries the exit code (rpc.rs).
+            assert_eq!(admission_refusal(&err), Some(3), "{name}");
+            assert!(
+                mngr.get_record(BoxKeyPredicate::Name(name.to_string()))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{name}: a refused create files no record"
+            );
+        }
+
+        let mut config = config("ci-as-task", "/home/dev/proj");
+        config.creating_verb = minimald_rpc::CreatingVerb::Task;
+        let id = mngr
+            .create_box_with_spec(config, Some(spec("ci", Some("task"))), None, None)
+            .await
+            .expect("a spec rooted at the verb's type is accepted");
+        assert_eq!(record(&mngr, id).await.box_type.as_deref(), Some("ci"));
+    }
+
     /// BOX-001: the record holds the project root the client resolved, not
     /// the working path. A client that sends no root gets the working path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7184,12 +8189,13 @@ mod ended_box_tests {
             .build()
             .unwrap();
         let daemon_ctx = Arc::new(mctx::DaemonContext::init(mctx_config).unwrap());
-        let mngr = BoxManager::init(
+        let mngr = BoxManager::init_with_bep_identity(
             daemon_abs(state.path()),
             daemon_abs(cache.path()),
             daemon_ctx,
             switch,
             false,
+            Some(published_identity_path(state.path())),
         )
         .await
         .unwrap();
@@ -7210,9 +8216,11 @@ mod ended_box_tests {
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
+            project_name: None,
         }
     }
 

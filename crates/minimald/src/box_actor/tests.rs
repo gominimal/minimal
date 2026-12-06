@@ -962,17 +962,20 @@ async fn session_delta_rpc_falls_back_to_activation_delta_without_a_repo() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let req = crate::test_harness::create_session_req("shell-test", "/uwu");
+    let session_id = create_box_from(&mut client, req, Default::default(), false).await;
 
-    // Seed a file before the host launches, so the baseline snapshot
-    // includes it and the in-session edit below reads as `M`. The
-    // empty `.git` marker makes VCS mode decline, not fail.
+    // Seed a file before the box is finalized, as the workspace upload
+    // does, so the baseline snapshot includes it and the in-session edit
+    // below reads as `M`. The empty `.git` marker makes VCS mode decline,
+    // not fail.
     let paths = session_paths(&server, session_id).await;
     let working = paths.working.as_utf8_path();
     tokio::fs::create_dir(working.join(".git")).await.unwrap();
     tokio::fs::write(working.join("seeded.txt"), b"v1")
         .await
         .unwrap();
+    finalize_session(&mut client, session_id).await;
 
     let mut channel = client.open_shell(session_id).await;
     await_echo(&mut channel).await;
@@ -1230,23 +1233,161 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
     );
 }
 
-/// A session without a running host cannot say what is at risk: the RPC
-/// answers `Unavailable` (never an error), and the client gates the
-/// destroy conservatively without a listing.
+/// A box started detached and never attached has its baseline from
+/// finalize, so its tree reads against the files it was created with even
+/// though no host ever launched. Stopped and unchanged, it reads clean, and
+/// a plain `min box rm` removes it. A change made with no host, as `min box
+/// exec` makes one, reads as changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_delta_rpc_is_unavailable_without_a_running_host() {
+async fn session_delta_rpc_reads_a_never_attached_box_against_its_creation() {
     use minimald_rpc::{SessionDelta, SessionDeltaRequest, SessionDeltaResponse};
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    // Configured but never attached: no host was minted, as for a
-    // stopped session or one recovered after a daemon restart.
+    // Finalized but never attached: no host was minted.
     let session_id = create_session(&mut client).await;
+    stop_box(&mut client, session_id).await;
+
+    let delta = async |client: &mut TestClient| {
+        client
+            .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+            .await
+    };
+    assert_eq!(
+        delta(&mut client).await,
+        SessionDeltaResponse::ChangedSinceActivation { rows: vec![] },
+        "an unchanged never-attached box reads clean"
+    );
+
+    let paths = session_paths(&server, session_id).await;
+    tokio::fs::write(
+        paths.working.as_utf8_path().join("made-by-exec.txt"),
+        b"no host ran",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delta(&mut client).await,
+        SessionDeltaResponse::ChangedSinceActivation {
+            rows: vec!["A made-by-exec.txt".to_owned()]
+        },
+        "a change made with no host reads as changed"
+    );
+}
+
+/// Stops the box `id` through the `StopBox` RPC, forced, and fails the test
+/// on a refusal.
+async fn stop_box(client: &mut TestClient, id: SessionId) {
+    use minimald_rpc::{Errorable, StopBox, StopBoxRequest};
+    match client
+        .call::<StopBox>(&StopBoxRequest { id, force: true })
+        .await
+    {
+        Errorable::Ok(_) => {}
+        Errorable::Err { error } => panic!("StopBox failed: {error}"),
+    }
+}
+
+/// gominimal/minimal#3991: a stopped box keeps its tree, so the RPC reads
+/// it against the baseline of its first launch, with no host running. An
+/// unchanged box reads clean, which lets `min box rm` remove it without
+/// `--force`. A change made after the stop still reads as changed, and so
+/// does it after a daemon restart, which reads the persisted baseline and
+/// never arms a fresh one against the changed tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_delta_rpc_reads_a_stopped_box_against_its_first_launch() {
+    use minimald_rpc::{SessionDelta, SessionDeltaRequest, SessionDeltaResponse};
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let req = crate::test_harness::create_session_req("shell-test", "/uwu");
+    let session_id =
+        create_box_from(&mut client, until_stopped(req), Default::default(), false).await;
+    let paths = session_paths(&server, session_id).await;
+    let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
+    // Seeded before finalize, as the workspace upload is.
+    tokio::fs::write(working.join("seeded.txt"), b"v1")
+        .await
+        .unwrap();
+    finalize_session(&mut client, session_id).await;
+
+    let mut channel = client.open_shell(session_id).await;
+    await_echo(&mut channel).await;
+    stop_box(&mut client, session_id).await;
+
+    let delta = async |client: &mut TestClient| {
+        client
+            .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+            .await
+    };
+    assert_eq!(
+        delta(&mut client).await,
+        SessionDeltaResponse::ChangedSinceActivation { rows: vec![] },
+        "an unchanged stopped box reads clean"
+    );
+
+    tokio::fs::write(working.join("scratch.txt"), b"made after the stop")
+        .await
+        .unwrap();
+    let changed = SessionDeltaResponse::ChangedSinceActivation {
+        rows: vec!["A scratch.txt".to_owned()],
+    };
+    assert_eq!(delta(&mut client).await, changed);
+
+    // The restart: the fresh actor never launched this box, so only the
+    // persisted baseline can answer.
+    server
+        .state
+        .sessions_manager()
+        .await
+        .shutdown(true)
+        .await
+        .expect("a forced shutdown has nothing left to refuse it");
+    drop(client);
+    let server = TestServer::new_in(server.into_state_dir()).await;
+    let mut client = server.connect().await;
+    assert_eq!(delta(&mut client).await, changed);
+}
+
+/// gominimal/minimal#3991: when the tree of a stopped box cannot be read,
+/// the RPC names the path that failed and the failure in plain words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_delta_rpc_names_the_path_it_could_not_read() {
+    use minimald_rpc::{SessionDelta, SessionDeltaRequest, SessionDeltaResponse};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let session_id = create_until_stopped_session(&mut client).await;
+    let paths = session_paths(&server, session_id).await;
+    let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
+
+    let mut channel = client.open_shell(session_id).await;
+    await_echo(&mut channel).await;
+    stop_box(&mut client, session_id).await;
+
+    let locked = working.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("inside.txt"), b"x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // A privileged runner reads it anyway: nothing fails to check.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: this user reads a directory with mode 000");
+        return;
+    }
 
     let resp = client
         .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
         .await;
-    assert_eq!(resp, SessionDeltaResponse::Unavailable);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        resp,
+        SessionDeltaResponse::Unchecked {
+            path: locked.display().to_string(),
+            error: "permission denied".to_owned(),
+        }
+    );
 }
 
 /// Selecting "delete" on the shell-exit prompt must tear the connection down
@@ -6154,6 +6295,29 @@ async fn restart(server: TestServer, client: TestClient) -> TestServer {
     TestServer::new_in(server.into_state_dir()).await
 }
 
+/// [`restart`], with the record of `id` renamed to `name` on disk while
+/// the daemon is down. A create or a rename never gives a box the name
+/// another box keeps (BOX-007), but a store written before that rule can
+/// hold two boxes of one name, and the restart reads the name from the
+/// record.
+async fn restart_renaming(
+    server: TestServer,
+    client: TestClient,
+    id: SessionId,
+    name: &str,
+) -> TestServer {
+    server
+        .state
+        .sessions_manager()
+        .await
+        .shutdown(true)
+        .await
+        .expect("a forced shutdown has nothing left to refuse it");
+    drop(client);
+    rewrite_record(&server, id, |record| record.name = Some(name.to_string())).await;
+    TestServer::new_in(server.into_state_dir()).await
+}
+
 /// A restarted daemon does not route the names of the boxes it found
 /// `running`: its start set each one `stopped` (BOX-154), and the resume at
 /// start brings none back. An attach resumes a box (BOX-025), and its name
@@ -6458,9 +6622,11 @@ async fn a_restored_session_that_fails_to_resume_does_not_stop_the_others() {
     );
 }
 
-/// Two restored sessions whose box names fold to one hostname (two unnamed
-/// sessions whose project directories' basenames differ only in case). The
-/// restart sets both `stopped` (BOX-154). The first attach resumes its box
+/// Two restored sessions whose box names fold to one hostname: the first
+/// takes the name derived from its project, `foldapp`, and the second is
+/// `FoldApp`, as a store written before BOX-007 can hold it. The restart
+/// sets both
+/// `stopped` (BOX-154). The first attach resumes its box
 /// and routes the name. The second attach is refused with exit status 2
 /// (BOX-025), so the name does not move.
 #[cfg(target_os = "linux")]
@@ -6470,12 +6636,20 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
     use minimald_rpc::{CreateSession, Errorable, FinalizeSession, FinalizeSessionRequest};
 
     let capture = crate::test_harness::captured_log();
-    let server = TestServer::new().await;
+    let mut server = TestServer::new().await;
     let mut client = server.connect().await;
     let mut ids = Vec::new();
-    for project in ["/x/FoldApp", "/y/foldapp"] {
+    for (project, name) in [("/x/FoldApp", None), ("/y/foldapp", Some("fold-b"))] {
+        // The store refuses a name a running box holds, so the first box
+        // stops in a restart before the second takes the same name.
+        if !ids.is_empty() {
+            server = restart(server, client).await;
+            client = server.connect().await;
+            let manager = server.state.sessions_manager().await;
+            assert_eq!(manager.resume_active_sessions().await.unwrap(), 0);
+        }
         let mut request = crate::test_harness::create_session_req("unused", project);
-        request.config.name = None;
+        request.config.name = name.map(str::to_string);
         let id = client.call::<CreateSession>(&request).await.unwrap().id;
         crate::test_harness::unwrap_ready(
             client
@@ -6499,7 +6673,7 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         ids.push(id);
     }
 
-    let server = restart(server, client).await;
+    let server = restart_renaming(server, client, ids[1], "FoldApp").await;
     let mut client = server.connect().await;
     let manager = server.state.sessions_manager().await;
     assert_eq!(
@@ -6513,7 +6687,7 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         .expect("the first attach resumes its box");
     assert_eq!(
         route_owner(&server, "foldapp.min.internal").await,
-        Some("FoldApp".to_owned()),
+        Some("foldapp".to_owned()),
         "the name routes for the resumed box"
     );
     assert_resume_refused(
@@ -6521,13 +6695,13 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         &mut client,
         ids[1],
         RecordState::Stopped(StopEnding::AtDaemonStart),
-        &["The running session `FoldApp` holds the name `foldapp`"],
+        &["The running session `foldapp` holds the name `FoldApp`"],
         2,
     )
     .await;
     assert_eq!(
         route_owner(&server, "foldapp.min.internal").await,
-        Some("FoldApp".to_owned()),
+        Some("foldapp".to_owned()),
         "the refused resume does not move the name"
     );
     let logged = capture.contents();
@@ -6535,14 +6709,15 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         logged
             .lines()
             .any(|line| line.contains("resume: a running box holds the name")
-                && line.contains("holder=FoldApp")),
+                && line.contains("holder=foldapp")),
         "the refusal is logged naming the holder, got: {logged}"
     );
 }
 /// Two restored sessions that share one registry name outright: two unnamed
-/// sessions whose project directories share a basename, the pair the
-/// store's name-uniqueness check never sees. The restart sets both
-/// `stopped` (BOX-154). The first attach resumes its box and routes the
+/// sessions named `twins`: the first derives it from its project
+/// directory, and the second has it as a store written before BOX-007 can
+/// hold it. A requested name never takes a kept box's name. The restart
+/// sets both `stopped` (BOX-154). The first attach resumes its box and routes the
 /// name. The second attach is refused with exit status 2 (BOX-025), so the
 /// name does not move.
 #[cfg(target_os = "linux")]
@@ -6552,12 +6727,22 @@ async fn a_restored_session_sharing_another_sessions_registry_name_is_refused_on
     use minimald_rpc::{CreateSession, Errorable, FinalizeSession, FinalizeSessionRequest};
 
     let capture = crate::test_harness::captured_log();
-    let server = TestServer::new().await;
+    let mut server = TestServer::new().await;
     let mut client = server.connect().await;
     let mut ids = Vec::new();
-    for project in ["/a/twins", "/b/twins"] {
+    // Neither a derived nor a requested name reuses a kept box's name, so
+    // the second takes `twins` on disk while the daemon is down.
+    for (project, name) in [("/a/twins", None), ("/b/twins", Some("twins-b"))] {
+        // The store refuses a name a running box holds, so the first box
+        // stops in a restart before the second takes the same name.
+        if !ids.is_empty() {
+            server = restart(server, client).await;
+            client = server.connect().await;
+            let manager = server.state.sessions_manager().await;
+            assert_eq!(manager.resume_active_sessions().await.unwrap(), 0);
+        }
         let mut request = crate::test_harness::create_session_req("unused", project);
-        request.config.name = None;
+        request.config.name = name.map(str::to_string);
         let id = client.call::<CreateSession>(&request).await.unwrap().id;
         crate::test_harness::unwrap_ready(
             client
@@ -6581,7 +6766,7 @@ async fn a_restored_session_sharing_another_sessions_registry_name_is_refused_on
         ids.push(id);
     }
 
-    let server = restart(server, client).await;
+    let server = restart_renaming(server, client, ids[1], "twins").await;
     let mut client = server.connect().await;
     let manager = server.state.sessions_manager().await;
     assert_eq!(
@@ -14656,11 +14841,16 @@ fn build_record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -
         bound_ports: std::collections::BTreeSet::new(),
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
+        infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         box_type: None,
         parent: None,
         project_root: None,
         attrs: Default::default(),
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 /// Spawns a stand-in box: `/bin/sh` sets `trap`, then loops on `sleep`.
@@ -14765,6 +14955,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
         SessionId::mint(),
         Some(processes),
         entrypoint,
+        super::EntrypointKind::Program,
         false,
         Duration::from_millis(500),
         &std::sync::atomic::AtomicBool::new(false),
@@ -14836,6 +15027,94 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     assert!(!exited.data.contains_key("exit_code"));
 }
 
+/// BOX-013, #3429: a graceful stop of a box whose entrypoint is its shell
+/// reaches a shell that ignores SIGTERM. The stop sends SIGHUP after the
+/// SIGTERM, the shell ends inside the grace period, no SIGKILL is sent, and
+/// the ending records SIGHUP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_box_stop_ends_within_grace() {
+    use boxes::core::record::StopEnding;
+
+    // An interactive shell's posture: it ignores TERM and ends on HUP.
+    let child = spawn_stand_in_box("trap '' TERM");
+    let processes = crate::box_runtime::BoxProcesses::of_container(child.id());
+    let entrypoint = stand_in_entrypoint(child);
+    let grace = Duration::from_secs(10);
+
+    let started = std::time::Instant::now();
+    let outcome = super::stop_box_processes(
+        SessionId::mint(),
+        Some(processes),
+        entrypoint,
+        super::EntrypointKind::Shell,
+        false,
+        grace,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the shell ends well inside the grace period: {elapsed:?}"
+    );
+    assert_eq!(outcome.sent, vec![libc::SIGTERM, libc::SIGHUP]);
+    assert!(!outcome.sent.contains(&libc::SIGKILL));
+    assert_eq!(
+        outcome.ending,
+        StopEnding::Signalled {
+            signal: libc::SIGHUP
+        }
+    );
+    assert!(outcome.unfinished.is_none());
+    assert!(
+        processes.pids().is_empty(),
+        "no process of the box outlives the stop"
+    );
+
+    let exited = super::stopped_event_data(outcome.ending);
+    assert_eq!(exited["reason"], "stopped");
+    assert_eq!(exited["signal"], libc::SIGHUP);
+    assert!(!exited.contains_key("exit_code"));
+}
+
+/// gominimal/arch#201: a box whose spec was never read is not taken for a
+/// shell. Its stop sends the design's SIGTERM, grace period, SIGKILL and no
+/// interim SIGHUP. A box filed with no spec still starts its shell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unread_spec_box_stop_sends_no_sighup() {
+    use boxes::core::record::StopEnding;
+
+    assert_eq!(
+        super::EntrypointKind::of_held(Some(None)),
+        super::EntrypointKind::Shell
+    );
+    let kind = super::EntrypointKind::of_held(None);
+    assert_eq!(kind, super::EntrypointKind::Program);
+
+    // A stand-in that ignores TERM: only SIGKILL ends it.
+    let child = spawn_stand_in_box("trap '' TERM");
+    let processes = crate::box_runtime::BoxProcesses::of_container(child.id());
+    let entrypoint = stand_in_entrypoint(child);
+    let outcome = super::stop_box_processes(
+        SessionId::mint(),
+        Some(processes),
+        entrypoint,
+        kind,
+        false,
+        Duration::from_millis(1500),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    assert_eq!(outcome.sent, vec![libc::SIGTERM, libc::SIGKILL]);
+    assert_eq!(
+        outcome.ending,
+        StopEnding::Signalled {
+            signal: libc::SIGKILL
+        }
+    );
+    assert!(processes.pids().is_empty());
+}
+
 /// BOX-013: a forced stop kills every process in the box at once, without
 /// the grace period.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14851,6 +15130,7 @@ async fn stop_force_kills_at_once() {
         SessionId::mint(),
         Some(processes),
         entrypoint,
+        super::EntrypointKind::Program,
         true,
         Duration::from_secs(60),
         &std::sync::atomic::AtomicBool::new(false),
@@ -14897,6 +15177,7 @@ async fn stop_forced_during_a_graceful_stop_kills_at_once() {
         SessionId::mint(),
         Some(processes),
         entrypoint,
+        super::EntrypointKind::Program,
         false,
         Duration::from_secs(60),
         &forced,
@@ -14939,6 +15220,7 @@ async fn stop_records_an_entrypoint_exit_125_as_its_exit_code() {
         SessionId::mint(),
         Some(processes),
         entrypoint,
+        super::EntrypointKind::Program,
         false,
         Duration::from_secs(5),
         &std::sync::atomic::AtomicBool::new(false),
@@ -16446,8 +16728,30 @@ async fn resume_refuses_when_name_held_by_running_box() {
     let stopped =
         create_session_with_spec(&mut client, Some("proj"), "/a/x", Some(resume_spec(true))).await;
     let ending = stop_through_daemon(&server, stopped).await;
-    // An unnamed box answers to its project directory's name.
-    let holder = create_session_with_spec(&mut client, None, "/b/proj", None).await;
+    // A requested name never takes the name of a stopped box (BOX-007).
+    let refused = client
+        .call::<minimald_rpc::CreateSession>(&crate::test_harness::create_session_req(
+            "proj", "/b/proj",
+        ))
+        .await;
+    match refused {
+        minimald_rpc::CreateSessionReply::Err { error, .. } => {
+            let refusal = minimald_rpc::HeldNameRefusal::from_error(&error)
+                .unwrap_or_else(|| panic!("a held-name refusal: {error}"));
+            assert_eq!(refusal.name, "proj");
+            assert_eq!(minimald_rpc::HeldNameRefusal::EXIT_CODE, 2);
+        }
+        minimald_rpc::CreateSessionReply::Ok(created) => {
+            panic!("a stopped box's name is taken: {created:?}")
+        }
+    }
+    // A store written before that rule can hold a running `proj` beside
+    // the stopped one.
+    let holder = create_session_with_spec(&mut client, Some("proj-b"), "/b/proj", None).await;
+    rewrite_record(&server, holder, |record| {
+        record.name = Some("proj".to_string());
+    })
+    .await;
     assert_eq!(
         read_record(&server, holder).await.state().unwrap(),
         RecordState::Running
@@ -16482,14 +16786,17 @@ async fn resume_concurrent_same_name_runs_exactly_one() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let mut boxes_ = Vec::new();
-    // Unnamed boxes answer to their project directory's name, a pair the
-    // store's name-uniqueness check never sees.
-    for project in ["/a/pair", "/b/pair"] {
+    // The first box derives `pair` from its project directory. Neither a
+    // derived nor a requested name reuses a kept box's name (BOX-007), so
+    // the second takes `pair` on disk while the daemon is down, as a store
+    // written before that rule can hold it.
+    for (project, name) in [("/a/pair", None), ("/b/pair", Some("pair-b"))] {
         let id =
-            create_session_with_spec(&mut client, None, project, Some(resume_spec(true))).await;
+            create_session_with_spec(&mut client, name, project, Some(resume_spec(true))).await;
         let ending = stop_through_daemon(&server, id).await;
         boxes_.push((id, ending));
     }
+    let server = restart_renaming(server, client, boxes_[1].0, "pair").await;
     let mut first = server.connect().await;
     let mut second = server.connect().await;
     let (a, b) = tokio::join!(
@@ -16520,6 +16827,78 @@ async fn resume_concurrent_same_name_runs_exactly_one() {
             .all(|e| e.kind != boxes::events::BoxEventType::Resumed),
         "a refused resume writes no resumed event"
     );
+}
+
+/// BOX-007, BOX-163: a store written before the name rule can hold two
+/// boxes of one name. A daemon that opens it acts on each box by id: each
+/// resumes and stops, each is removed, and a rename to a free name goes
+/// through. A third box cannot take the name, as the rule refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgraded_store_with_two_boxes_of_one_name_acts_by_id() {
+    use minimald_rpc::{
+        CreateSession, CreateSessionReply, Errorable, HeldNameRefusal, RenameSession,
+        RenameSessionRequest, RenameSessionResponse,
+    };
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let mut ids = Vec::new();
+    for (name, project) in [("pair", "/a/pair"), ("pair-b", "/b/pair")] {
+        let id =
+            create_session_with_spec(&mut client, Some(name), project, Some(resume_spec(true)))
+                .await;
+        stop_through_daemon(&server, id).await;
+        ids.push(id);
+    }
+    let (first, second) = (ids[0], ids[1]);
+    let server = restart_renaming(server, client, second, "pair").await;
+    let mut client = server.connect().await;
+    for id in [first, second] {
+        assert_eq!(read_record(&server, id).await.name.as_deref(), Some("pair"));
+    }
+
+    // (a) Each box resumes and stops by id, one at a time.
+    for id in [first, second] {
+        attach_and_echo(&mut client, id)
+            .await
+            .unwrap_or_else(|out| panic!("{id} resumes by id: {out:?}"));
+        stop_through_daemon(&server, id).await;
+    }
+
+    // (c) A third box cannot take the name either box has.
+    let req = crate::test_harness::create_session_req("pair", "/c/pair");
+    match client.call::<CreateSession>(&req).await {
+        CreateSessionReply::Err { error, .. } => {
+            let refusal = HeldNameRefusal::from_error(&error)
+                .unwrap_or_else(|| panic!("a held-name refusal: {error}"));
+            assert_eq!(refusal.name, "pair");
+            assert_eq!(HeldNameRefusal::EXIT_CODE, 2);
+        }
+        CreateSessionReply::Ok(created) => panic!("a held name is taken: {created:?}"),
+    }
+
+    // (d) The box whose name came from the rewritten record goes first,
+    // while the other still has the name.
+    destroy_session(&mut client, second).await;
+    let manager = server.state.sessions_manager().await;
+    let gone = manager.get_record(crate::box_manager::BoxKeyPredicate::Id(second));
+    assert!(gone.await.unwrap().is_none(), "the second box is removed");
+
+    // (b) The other box renames to a free name, and is then removed.
+    let resp = client
+        .call::<RenameSession>(&RenameSessionRequest {
+            id: first,
+            new_name: "pair-a".to_string(),
+        })
+        .await;
+    assert_eq!(resp, Errorable::Ok(RenameSessionResponse));
+    assert_eq!(
+        read_record(&server, first).await.name.as_deref(),
+        Some("pair-a")
+    );
+    destroy_session(&mut client, first).await;
+    let gone = manager.get_record(crate::box_manager::BoxKeyPredicate::Id(first));
+    assert!(gone.await.unwrap().is_none(), "the first box is removed");
 }
 
 /// BOX-025: a record the name check cannot read can belong to a running
@@ -18601,6 +18980,129 @@ async fn restart_refuses_stored_spec_its_root_excludes_keeps_state() {
     assert_eq!(
         read_record(&server, id).await.state().unwrap(),
         RecordState::Running
+    );
+}
+
+/// The spec a create of an entry of the project type `box_type`, built on
+/// the built-in `root`, sends (BOX-001, BOX-059): `box.type` names the
+/// project type and `type.root` its root. The lifetime is `until_stopped`,
+/// so the box restarts.
+fn project_type_spec(box_type: &str, root: &str, pty_enabled: bool) -> serde_json_lenient::Value {
+    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    spec.lifetime = mfile::spec::Lifetime::UntilStopped;
+    spec.pty_enabled = pty_enabled;
+    spec.box_type = box_type.to_string();
+    spec.type_root = Some(root.to_string());
+    serde_json_lenient::to_value(&spec).expect("a spec serializes")
+}
+
+/// BOX-001, BOX-025, BOX-160, BOX-176: a box filed under a project type,
+/// with `[type] root` in its stored spec, launches from that spec, resumes
+/// on attach after a stop, and restarts, running or stopped. The stored
+/// spec reads back with its type and root on each path. The admission
+/// check of a restart reads the project type's root: a `ci` box, built on
+/// `task`, whose stored spec sets a terminal is refused as a `task` box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_typed_boxes_launch_resume_and_restart_from_stored_spec() {
+    use boxes::core::record::RecordState;
+    use minimald_rpc::RestartRefusalKind;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+
+    // A `netsess` box, built on `session`.
+    let net = create_session_with_spec(
+        &mut client,
+        Some("netsess-box"),
+        "/uwu",
+        Some(project_type_spec("netsess", "session", true)),
+    )
+    .await;
+    assert_eq!(
+        read_record(&server, net).await.box_type.as_deref(),
+        Some("netsess")
+    );
+    let stored = std::fs::read(record_dir(&server, net).await.join("spec.json")).unwrap();
+    let read = crate::box_runtime::stored_spec(&stored).expect("the daemon reads the stored spec");
+    assert_eq!(
+        (read.box_type.as_str(), read.type_root.as_deref()),
+        ("netsess", Some("session"))
+    );
+    // The first launch reads the stored spec (`held_spec`).
+    launch_host_for(&server, net).await;
+    // A stopped `netsess` box resumes on attach (`checked_stored_spec`).
+    stop_through_daemon(&server, net).await;
+    attach_and_echo(&mut client, net)
+        .await
+        .expect("an attach to a stopped netsess box resumes it");
+    assert_eq!(
+        read_record(&server, net).await.state().unwrap(),
+        RecordState::Running
+    );
+    // A running `netsess` box restarts.
+    assert!(
+        restart_box_in(&server, net)
+            .await
+            .expect("a running netsess box restarts"),
+        "the box was running"
+    );
+    let record = read_record(&server, net).await;
+    assert_eq!(record.state().unwrap(), RecordState::Running);
+    assert_eq!(record.box_type.as_deref(), Some("netsess"));
+
+    // A `ci` box, built on `task`.
+    let ci = create_task_with_spec(
+        &mut client,
+        Some("ci-box"),
+        "/ci",
+        Some(project_type_spec("ci", "task", false)),
+    )
+    .await;
+    assert_eq!(
+        read_record(&server, ci).await.box_type.as_deref(),
+        Some("ci")
+    );
+    launch_host_for(&server, ci).await;
+    assert!(
+        restart_box_in(&server, ci)
+            .await
+            .expect("a running ci box restarts"),
+        "the box was running"
+    );
+    stop_through_daemon(&server, ci).await;
+    assert!(
+        !restart_box_in(&server, ci)
+            .await
+            .expect("a stopped ci box restarts"),
+        "the box was stopped"
+    );
+    assert_eq!(
+        read_record(&server, ci).await.state().unwrap(),
+        RecordState::Running
+    );
+
+    // The root check reads the project type's root: a terminal is refused
+    // for a `ci` box, as for a `task` box.
+    let ending = stop_through_daemon(&server, ci).await;
+    rewrite_spec(&server, ci, &project_type_spec("ci", "task", true)).await;
+    let refusal = restart_refusal(&server, ci).await;
+    assert_eq!(
+        (refusal.kind, refusal.exit_code),
+        (RestartRefusalKind::Spec, 3),
+        "{refusal}"
+    );
+    for words in [
+        "`io.pty_enabled` to `true`",
+        "type `ci`, which extends the built-in type `task`",
+    ] {
+        assert!(
+            refusal.message.contains(words),
+            "{words:?} not in {refusal}"
+        );
+    }
+    assert_eq!(
+        read_record(&server, ci).await.state().unwrap(),
+        RecordState::Stopped(ending)
     );
 }
 

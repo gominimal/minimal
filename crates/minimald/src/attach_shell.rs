@@ -205,8 +205,8 @@ pub(crate) fn resolve(requested: Option<&str>, rootfs: &Path) -> ShellChoice {
     // the same directory's `bash`.
     if !rootfs.join(BIN_DIR).join(shell.binary).exists() {
         return ShellChoice::bash(Some(format!(
-            "SHELL names `{requested}`, which is not installed in this session — \
-             starting bash instead. Add it with: min add --session {}",
+            "SHELL names `{requested}`, which is not installed in this box. \
+             Starting bash instead. Add it with: min add --box {}",
             shell.package,
         )));
     }
@@ -309,11 +309,11 @@ mod tests {
         assert_eq!(choice.program, "/usr/bin/bash");
         let notice = choice.fallback.expect("an absent shell must be reported");
         assert!(notice.contains("/usr/bin/zsh"), "got: {notice}");
-        assert!(notice.contains("min add --session zsh"), "got: {notice}");
+        assert!(notice.contains("min add --box zsh"), "got: {notice}");
     }
 
     /// The package name is not always the binary name: nushell installs
-    /// `nu`, so `min add --session nu` would fail. The notice has to
+    /// `nu`, so `min add --box nu` would fail. The notice has to
     /// name the package.
     #[test]
     fn the_notice_names_the_package_not_the_binary() {
@@ -321,10 +321,7 @@ mod tests {
         let notice = resolve(Some("nu"), rootfs.path())
             .fallback
             .expect("an absent shell must be reported");
-        assert!(
-            notice.contains("min add --session nushell"),
-            "got: {notice}"
-        );
+        assert!(notice.contains("min add --box nushell"), "got: {notice}");
     }
 
     /// Nushell takes no interactive flag — it is interactive when given

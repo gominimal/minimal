@@ -125,6 +125,9 @@ grep -q '^# mock min (pre-provider)' "$0" && _pre_provider=1
 # host, the box `min` runs in, always runs, and the installer never stops it.
 _host_stop=0
 grep -q '^# mock min (host-stop)' "$0" && _host_stop=1
+# $HOME/host_stop.enabled: this case's min, the one the swap installs
+# included, has `min host stop`.
+[ -f "$HOME/host_stop.enabled" ] && _host_stop=1
 _on_vm=0
 if [ "$_pre_provider" -eq 0 ]; then
     case "${MIN_PROVIDER:-}" in
@@ -182,7 +185,12 @@ case "${1:-}" in
         # when a daemon answers. $HOME/minver.client / minver.server override
         # the reported versions (default: matching, so ordinary scenarios
         # stop nothing); an empty minver.server means "no daemon answered".
-        if [ -s "$HOME/minver.client" ]; then
+        # $HOME/minver.download overrides it for a `min` that runs from
+        # anywhere but $HOME/bin: the copy the installer downloads to place
+        # a version named by a commit hash.
+        if [ -f "$HOME/minver.download" ] && [ "$0" != "$HOME/bin/min" ]; then
+            _vc="$(cat "$HOME/minver.download")"
+        elif [ -s "$HOME/minver.client" ]; then
             _vc="$(cat "$HOME/minver.client")"
         else
             _vc=v1
@@ -203,6 +211,11 @@ case "${1:-}" in
     ls)
         # `ls --raw` prints one session id per line: those in
         # $HOME/sessions.ids, else session-alpha while sessions are live.
+        # $HOME/ls_raw.gone: a min from after #3937, which has no `--raw`.
+        if [ "${2:-}" = --raw ] && [ -f "$HOME/ls_raw.gone" ]; then
+            echo "error: unexpected argument '--raw' found" >&2
+            exit 2
+        fi
         if [ "${2:-}" = --raw ]; then
             if [ -f "$HOME/sessions.ids" ]; then
                 cat "$HOME/sessions.ids"
@@ -240,6 +253,18 @@ case "${1:-}" in
                 # `min host stop` stops every running box, then the daemon.
                 rm -f "$HOME/host.running" "$HOME/daemon.running" \
                     "$HOME/sessions.live" "$HOME/sessions.ids"
+                # $HOME/daemon.reconnect: a client respawns the daemon from
+                # the binary on disk, as for bare `min stop`, and
+                # $HOME/respawn.sessions opens sessions in it.
+                if [ -f "$HOME/daemon.reconnect" ] && [ -f "$HOME/bin/minimald" ]; then
+                    cat "$HOME/bin/minimald" >"$HOME/daemon.running"
+                    : >"$HOME/host.running"
+                    if [ -f "$HOME/respawn.sessions" ]; then
+                        : >"$HOME/sessions.live"
+                        [ -s "$HOME/respawn.sessions" ] \
+                            && cp "$HOME/respawn.sessions" "$HOME/sessions.ids"
+                    fi
+                fi
                 ;;
             *) echo "mock min: no such host verb: ${2:-}" >&2; exit 2 ;;
         esac
@@ -256,7 +281,35 @@ case "${1:-}" in
         if [ -f "$HOME/boxlist.unreached" ]; then
             echo "Could not reach host local1; its boxes are not listed." >&2
         fi
-        if [ -f "$HOME/sessions.live" ]; then
+        # $HOME/boxlist.compact: a min whose JSON is on one line, a layout
+        # the installer's parser does not know.
+        # $HOME/boxlist.only_build_box: the only live box is a build box,
+        # whose id is null.
+        if [ -f "$HOME/boxlist.only_build_box" ]; then
+            printf '[\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
+        elif [ -f "$HOME/boxlist.compact" ] && [ -f "$HOME/sessions.live" ]; then
+            printf '[{"id":"session-alpha","state":"running"}]\n'
+        elif [ -f "$HOME/sessions.live" ] && [ -s "$HOME/sessions.ids" ]; then
+            # The ids in $HOME/sessions.ids, each a running box, with a
+            # stopped box (a stopped VM's) and a build box whose id is null
+            # beside them: neither is a live session.
+            # $HOME/boxlist.state: the state each listed session reports,
+            # for example `materializing`, a live state that is not `running`.
+            _bstate=running
+            [ -f "$HOME/boxlist.state" ] && _bstate="$(cat "$HOME/boxlist.state")"
+            printf '['
+            while read -r _sid; do
+                printf '\n  {\n    "id": "%s",\n    "state": "%s"\n  },' "$_sid" "$_bstate"
+            done <"$HOME/sessions.ids"
+            # $HOME/boxlist.no_build_box: no build box runs, so the only
+            # live boxes are the sessions above.
+            if [ -f "$HOME/boxlist.no_build_box" ]; then
+                printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  }\n]\n'
+            else
+                printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  },'
+                printf '\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
+            fi
+        elif [ -f "$HOME/sessions.live" ]; then
             printf '[\n  {\n    "id": "session-alpha",\n    "state": "running"\n  }\n]\n'
         else
             printf '[\n  {\n    "id": "session-beta",\n    "state": "stopped"\n  }\n]\n'
@@ -293,6 +346,15 @@ case "${1:-}" in
             if [ -f "$HOME/respawn.sessions" ]; then
                 : >"$HOME/sessions.live"
                 [ -s "$HOME/respawn.sessions" ] && cp "$HOME/respawn.sessions" "$HOME/sessions.ids"
+            fi
+            # $HOME/ls_raw.gone_after_respawn: the min on disk after the swap
+            # is one from after #3937, with no `ls --raw`, while the one before
+            # the swap had it.
+            if [ -f "$HOME/ls_raw.gone_after_respawn" ]; then : >"$HOME/ls_raw.gone"; fi
+            # $HOME/boxlist.unreached.after_respawn: after the swap, a host
+            # does not answer the box listing.
+            if [ -f "$HOME/boxlist.unreached.after_respawn" ]; then
+                : >"$HOME/boxlist.unreached"
             fi
             # $HOME/respawn.notty names a terminal file that goes away at the
             # respawn: the user answered once, then left.
@@ -658,6 +720,12 @@ FORCE_STOP=
 # already reached.
 BIN_ON_PATH=
 
+# A directory put first on the installer's PATH, for stubs one scenario needs
+# (the state-archive cases stub cp and df). SKIP_ARCHIVE fills
+# MINIMAL_INSTALL_SKIP_STATE_ARCHIVE.
+EXTRA_BIN=
+SKIP_ARCHIVE=
+
 # XDG_CACHE_HOME the installer sees. Empty means $hp/xdg-cache; a scenario sets
 # a relative value (from inside its own home, so nothing resolves outside it)
 # to drive the purge's absolute-path rule.
@@ -670,13 +738,13 @@ run() {
     OUT="$root/out.$label"
     set +e
     env -i \
-        PATH="${BIN_ON_PATH:+$hp/bin:}$stubbin:/usr/bin:/bin" \
+        PATH="${EXTRA_BIN:+$EXTRA_BIN:}${BIN_ON_PATH:+$hp/bin:}$stubbin:/usr/bin:/bin" \
         TERM=xterm-256color \
         HOME="$hp" \
         SHELL="${TEST_SHELL:-/bin/sh}" \
         MINIMAL_BIN="$hp/bin" \
         XDG_DATA_HOME="$hp/xdg-data" \
-        XDG_STATE_HOME="$hp/xdg-state" \
+        XDG_STATE_HOME="${STATE_HOME:-$hp/xdg-state}" \
         XDG_CACHE_HOME="${CACHE_HOME:-$hp/xdg-cache}" \
         XDG_CONFIG_HOME="$hp/xdg-config" \
         MINIMAL_OVERRIDE_INSTALLER_BUCKET="$BUCKET_HOST" \
@@ -686,6 +754,8 @@ run() {
         MINIMAL_OVERRIDE_FINALIZE_INSTALL_ROOT="${FINALIZE_INSTALL_ROOT:-$root/no-such-finalize-install-root}" \
         MINIMAL_OVERRIDE_TTY="${TTY_FILE:-$root/no-such-tty}" \
         MINIMAL_INSTALL_FORCE_STOP="${FORCE_STOP:-}" \
+        MINIMAL_INSTALL_SKIP_STATE_ARCHIVE="${SKIP_ARCHIVE:-}" \
+        MINIMAL_INSTALL_TARGET_OVERRIDE="${TARGET_OVERRIDE:-}" \
         "$SH" "$installer" "$@" </dev/null >"$OUT" 2>&1
     rc=$?
     set -e
@@ -1052,7 +1122,7 @@ EOF
     want_err "darwin: the remedy keeps the lo0 aliases while a VM is running" \
         grep -q "^ifconfig " "$remedy_calls"
     case "$_vm_err" in
-        *"the loopback IPs boxes use stay on lo0 while a VM is running"*) _vm_said=1 ;;
+        *"a VM is running, so the loopback IPs boxes use stay on lo0"*) _vm_said=1 ;;
         *) _vm_said=0 ;;
     esac
     check 1 "$_vm_said" "darwin: the remedy says the aliases stay while a VM is running"
@@ -1236,6 +1306,26 @@ EOF
         test -e "$fake_ns5/var/lib/minimal/finalize-install-kvm-group"
     want_ok "the remedy takes the recorded membership back" \
         grep -qx "gpasswd -d alice kvm" "$remedy_calls"
+
+    # The TPM device group membership, by its record: the group and the user.
+    HNS5T="$root/hns5t"; mkdir -p "$HNS5T"
+    run ns5t_seed "$HNS5T"
+    fake_ns5t="$root/fake net root-5t \$HOME"
+    mkdir -p "$fake_ns5t/var/lib/minimal"
+    printf 'tss alice\n' >"$fake_ns5t/var/lib/minimal/finalize-install-tpm-group"
+    FINALIZE_INSTALL_ROOT="$fake_ns5t"
+    run ns5t_run "$HNS5T" --uninstall
+    FINALIZE_INSTALL_ROOT=
+    check 0 "$rc" "uninstall with the TPM group record exits 0"
+    want_ok "the TPM device group membership is advised" \
+        grep -q "still installed on this host.*TPM device group membership" "$OUT"
+    want_ok "non-interactive uninstall never elevates (the TPM record survives)" \
+        test -f "$fake_ns5t/var/lib/minimal/finalize-install-tpm-group"
+    apply_remedies 1
+    want_err "the printed remedy removes the TPM group record" \
+        test -e "$fake_ns5t/var/lib/minimal/finalize-install-tpm-group"
+    want_ok "the remedy takes the recorded TPM group membership back" \
+        grep -qx "gpasswd -d alice tss" "$remedy_calls"
 
     # Everything at once, an unrecorded profile included: one advisory, one list.
     HNS6="$root/hns6"; mkdir -p "$HNS6"
@@ -1717,6 +1807,19 @@ case_target_validation() {
     run versionboth "$HV" unstable --version v1
     check 1 "$rc" "a target plus --version exits non-zero (R2.5)"
     want_ok "the conflict is named (R2.5)" grep -q "not both" "$OUT"
+    # go.minimal.dev injects MINIMAL_INSTALL_TARGET_OVERRIDE into every script
+    # it serves. `--version` replaces it: no pointer is fetched, and the
+    # install is pinned, not on the injected channel.
+    HVC="$root/hvchan"; mkdir -p "$HVC"
+    TARGET_OVERRIDE=unstable run versionchan "$HVC" --version v1
+    check 0 "$rc" "--version under an injected channel installs (R2.5)"
+    check "$h_minimald" "$(hash_file "$HVC/bin/minimald")" "--version under an injected channel installs that version's bytes (R2.5)"
+    want_err "--version under an injected channel fetches no pointer (R2.5)" grep -q "target 'unstable'" "$OUT"
+    want_ok "--version under an injected channel records a pinned install (R2.5)" \
+        grep -qx 'channel = "pinned"' "$HVC/xdg-state/minimal/install.toml"
+    TARGET_OVERRIDE=unstable run versionchanboth "$HV" unstable --version v1
+    check 1 "$rc" "a target plus --version under an injected channel exits non-zero (R2.5)"
+    want_ok "the conflict under an injected channel is named (R2.5)" grep -q "not both" "$OUT"
     run versionmissing "$HV" --version v9
     check 1 "$rc" "--version with no staged manifest exits non-zero (R2.5)"
 }
@@ -1996,6 +2099,27 @@ stop --force" "$(cat "$HL7/stop.calls")" \
         "the daemon the run leaves is the one just installed (R5.5)"
     check "$h_minimald" "$(hash_file "$HL7/bin/minimald")" "the upgrade still completes (R5.5)"
 
+    # The same upgrade where the min before the swap has `ls --raw` and the
+    # one after has not (#3937): the closing check reads the box listing,
+    # which also lists a stopped box. A stopped box is no live session and
+    # was in no question, so the pre-swap yes still covers the closing stop,
+    # which is forced as in the case above.
+    HL7R="$root/hl7r"; mkdir -p "$HL7R"
+    stage_live_upgrade "$HL7R" livereconnectnoraw
+    printf 'stale\n' >"$HL7R/daemon.running"
+    : >"$HL7R/daemon.reconnect"
+    : >"$HL7R/ls_raw.gone_after_respawn"
+    printf 'y\n' >"$root/tty-yes7r"
+    TTY_FILE="$root/tty-yes7r"
+    run livereconnectnoraw "$HL7R"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose new min has no ls --raw exits 0 (#3937)"
+    want_ok "the min after the swap has no ls --raw (#3937)" test -f "$HL7R/ls_raw.gone"
+    check "stop
+stop --force
+stop --force" "$(cat "$HL7R/stop.calls")" \
+        "a stopped box in the box listing does not undo the pre-swap yes (#3937)"
+
     # A session opened in the respawned daemon while the run is still going
     # (a `min new`, an unattended job) is never ended unasked. Without
     # --force-stop or a yes on the terminal, the closing stop is graceful.
@@ -2085,6 +2209,94 @@ stop --force" "$(cat "$HL10/stop.calls")" \
         "the closing stop is graceful first, then forced on the second yes (R5.5)"
     check "$h_minimald" "$(hash_file "$HL10/daemon.running")" \
         "the daemon the run leaves is the one just installed (R5.5)"
+
+    # The same upgrade with a min from after #3937, which has no
+    # `ls --raw`: the installer reads the ids from `min box list --all -o json`
+    # instead, and the closing stop still asks about the new session.
+    HL10R="$root/hl10r"; mkdir -p "$HL10R"
+    stage_live_upgrade "$HL10R" livenewsessionyesnoraw
+    printf 'stale\n' >"$HL10R/daemon.running"
+    : >"$HL10R/daemon.reconnect"
+    : >"$HL10R/ls_raw.gone"
+    printf 'session-beta\n' >"$HL10R/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10r"
+    TTY_FILE="$root/tty-yes10r"
+    run livenewsessionyesnoraw "$HL10R"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose min has no ls --raw exits 0 (#3937)"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "with no ls --raw, a session opened after the pre-swap yes is asked about again (#3937)"
+    check "stop
+stop --force
+stop
+stop --force" "$(cat "$HL10R/stop.calls")" \
+        "with no ls --raw, the closing stop is graceful first, then forced on the second yes (#3937)"
+    # The question lists the live boxes a yes covers, and not a stopped one.
+    want_ok "the closing question lists the live session (#3937)" grep -q '^  session-beta$' "$OUT"
+    want_err "the closing question does not list a stopped box (#3937)" \
+        grep -q 'stopped-on-a-stopped-vm' "$OUT"
+
+    # The same upgrade with a min whose `box list -o json` has a layout the
+    # installer does not know: the listing proves nothing, so the closing
+    # stop does not take the pre-swap yes as covering the live session and
+    # asks again, never reading the unknown layout as no live box.
+    HL10C="$root/hl10c"; mkdir -p "$HL10C"
+    stage_live_upgrade "$HL10C" livecompactjson
+    printf 'stale\n' >"$HL10C/daemon.running"
+    : >"$HL10C/daemon.reconnect"
+    : >"$HL10C/ls_raw.gone"
+    : >"$HL10C/boxlist.compact"
+    # The session the pre-swap yes covered is live again after the swap.
+    printf 'session-alpha\n' >"$HL10C/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10c"
+    TTY_FILE="$root/tty-yes10c"
+    run livecompactjson "$HL10C"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose min lists boxes in an unknown JSON layout exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "an unknown JSON layout is no proof the live session was approved, so the closing stop asks again"
+
+    # The approved session is live again after the swap, but the listing
+    # also says a host did not answer: a session there could be one no yes
+    # covered, so the closing stop asks again.
+    HL10U="$root/hl10u"; mkdir -p "$HL10U"
+    stage_live_upgrade "$HL10U" liveunreachedhost
+    printf 'stale\n' >"$HL10U/daemon.running"
+    : >"$HL10U/daemon.reconnect"
+    : >"$HL10U/ls_raw.gone"
+    printf 'session-alpha\n' >"$HL10U/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10u"
+    TTY_FILE="$root/tty-yes10u"
+    : >"$HL10U/boxlist.unreached.after_respawn"
+    run liveunreachedhost "$HL10U"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose closing listing missed a host exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "a listing that missed a host proves no yes covers its sessions, so the closing stop asks again"
+
+    # A session opened after the yes that is still materializing is live,
+    # as the daemon counts it: the closing stop asks about it instead of
+    # missing it because its state is not `running`.
+    HL10M="$root/hl10m"; mkdir -p "$HL10M"
+    stage_live_upgrade "$HL10M" livematerializing
+    printf 'stale\n' >"$HL10M/daemon.running"
+    : >"$HL10M/daemon.reconnect"
+    : >"$HL10M/ls_raw.gone"
+    printf 'session-beta\n' >"$HL10M/respawn.sessions"
+    printf 'materializing\n' >"$HL10M/boxlist.state"
+    # Every min of this run has `min host stop`, as every 0.8 min does, so
+    # the closing stop takes the host-stop path that reads the box list.
+    : >"$HL10M/host_stop.enabled"
+    : >"$HL10M/host.running"
+    # No build box runs, so only the materializing session is live.
+    : >"$HL10M/boxlist.no_build_box"
+    printf 'y\n' >"$root/tty-yes10m"
+    TTY_FILE="$root/tty-yes10m"
+    run livematerializing "$HL10M"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade with a materializing session exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "a materializing session opened after the yes is asked about again"
 
     # The same session, but the terminal is gone after the pre-swap yes: the
     # closing stop never forces it. The session survives, and the user is
@@ -2279,6 +2491,20 @@ stop" "$(cat "$HL12/stop.calls")" \
         test -e "$HS8/stop.calls"
     check "stale" "$(cat "$HS8/bin/minimald")" \
         "nothing is installed when a host's boxes are not listed (BCLI-042)"
+
+    # The only live box is a build box, whose id is null: the graceful stop
+    # refuses, and the question cannot name it by id, so it shows the
+    # `min ls` rows rather than an empty list.
+    HS8B="$root/hs8b"; mkdir -p "$HS8B"
+    stage_host_stop_upgrade "$HS8B" hoststoponlybuild
+    : >"$HS8B/boxlist.only_build_box"
+    : >"$HS8B/ls_raw.gone"
+    run hoststoponlybuild "$HS8B"
+    check 1 "$rc" "an upgrade with only a build box running aborts without a terminal"
+    want_ok "the question shows the min ls rows when no session id is listed" \
+        grep -q '^session-alpha  running$' "$OUT"
+    check "stale" "$(cat "$HS8B/bin/minimald")" \
+        "nothing is installed when only a build box runs and no one confirms"
 
     # A failed `min host list` names no host to stop. The upgrade aborts
     # before it replaces an executable, says why, and stops nothing, with or
@@ -2675,7 +2901,7 @@ case_uninstall() {
     run u5_plain "$HU5" --uninstall
     want_ok "plain uninstall leaves the build cache (R8.2)" test -f "$stray"
     run u5_reinstall "$HU5"
-    run u5_purge "$HU5" --uninstall --purge
+    run u5_purge "$HU5" --uninstall --purge --yes
     check 0 "$rc" "uninstall --purge exits 0"
     want_err "purge removes the cache tree (R8.2)" test -e "$HU5/xdg-cache/minimal"
     want_err "purge removes the data tree (R8.2)" test -e "$HU5/xdg-data/minimal"
@@ -2700,7 +2926,7 @@ case_uninstall() {
     want_ok "darwin: dry-run names the platform cache tree" \
         grep -qF "would purge $HU5D/Library/Caches/minimal" "$OUT"
     want_ok "darwin: dry-run keeps the platform cache tree" test -f "$mac_stray"
-    run u5d_purge "$HU5D" --uninstall --purge
+    run u5d_purge "$HU5D" --uninstall --purge --yes
     check 0 "$rc" "darwin: uninstall --purge exits 0"
     want_err "darwin: purge removes ~/Library/Caches/minimal (R8.2)" \
         test -e "$HU5D/Library/Caches/minimal"
@@ -2722,7 +2948,7 @@ case_uninstall() {
     _u5r_cwd="$(pwd)"
     cd "$HU5R" || exit 1
     CACHE_HOME=rel-cache
-    run u5r_purge "$HU5R" --uninstall --purge
+    run u5r_purge "$HU5R" --uninstall --purge --yes
     CACHE_HOME=
     cd "$_u5r_cwd" || exit 1
     check 0 "$rc" "relative XDG_CACHE_HOME: uninstall --purge exits 0"
@@ -2958,6 +3184,110 @@ case_uninstall() {
     want_err "an unreachable daemon is not asked about" grep -q "Continue?" "$OUT"
     want_err "no version probe fires without a server line" \
         grep -q "stopping a daemon still running" "$OUT"
+
+    # #3912 / R8.2 — --purge deletes every box with the state tree, so it
+    # lists the trees and asks on the terminal. Without a terminal it refuses
+    # unless --yes answers. A refusal or a "no" removes nothing.
+    HP1="$root/hp1"; mkdir -p "$HP1"
+    run p1_install "$HP1"
+    check 0 "$rc" "purge: seed install exits 0"
+    mkdir -p "$HP1/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run p1_notty "$HP1" --uninstall --purge
+    check 1 "$rc" "purge: no terminal and no --yes is refused (R8.2)"
+    want_ok "purge: the refusal names --yes (R8.2)" \
+        grep -qxF "there is no terminal to confirm on; run again with --yes to delete them." "$OUT"
+    want_ok "purge: the refusal says nothing was removed (R8.2)" grep -q "aborted: nothing was removed" "$OUT"
+    want_ok "purge: it says it deletes every box (R8.2)" \
+        grep -qxF -- "--purge deletes every box and its files, and these directories:" "$OUT"
+    want_ok "purge: it lists the state tree (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    want_ok "purge: a refusal keeps min (R8.2)" test -e "$HP1/bin/min"
+    want_ok "purge: a refusal keeps the box state (R8.2)" \
+        test -f "$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+
+    printf 'n\n' >"$root/tty-purge-n"
+    TTY_FILE="$root/tty-purge-n"
+    run p1_no "$HP1" --uninstall --purge
+    TTY_FILE=
+    check 1 "$rc" "purge: answering no aborts (R8.2)"
+    want_ok "purge: it asks (R8.2)" grep -qF "Delete every box and these directories? [y/N]" "$OUT"
+    want_ok "purge: a no keeps the box state (R8.2)" \
+        test -f "$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    want_ok "purge: a no keeps min (R8.2)" test -e "$HP1/bin/min"
+
+    printf 'y\n' >"$root/tty-purge-y"
+    TTY_FILE="$root/tty-purge-y"
+    run p1_yes "$HP1" --uninstall --purge
+    TTY_FILE=
+    check 0 "$rc" "purge: answering yes purges (R8.2)"
+    want_err "purge: the state tree is gone (R8.2)" test -e "$HP1/xdg-state/minimal"
+    want_ok "purge: each removed tree is printed (R8.2)" grep -qxF "  purged ~/xdg-state/minimal" "$OUT"
+    _p1_listed="$(sed -n 's/^      \(~.*\)$/\1/p' "$OUT" | sort)"
+    _p1_purged="$(sed -n 's/^  purged //p' "$OUT" | sort)"
+    check "$_p1_listed" "$_p1_purged" "purge: it deletes exactly the trees it listed (R8.2)"
+
+    HP2="$root/hp2"; mkdir -p "$HP2"
+    run p2_install "$HP2"
+    run p2_yes "$HP2" --uninstall --purge --yes
+    check 0 "$rc" "purge: --yes purges without a terminal (R8.2)"
+    want_err "purge: --yes asks nothing (R8.2)" grep -q "Delete every box" "$OUT"
+    want_ok "purge: --yes still lists the trees (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    want_err "purge: --yes removes the state tree (R8.2)" test -e "$HP2/xdg-state/minimal"
+
+    # A purge root with a line break in it would read back as two paths, and
+    # the first here is outside the minimal-owned tree. --purge refuses
+    # before it asks or stops anything, and removes nothing.
+    HP2N="$root/hp2n"; mkdir -p "$HP2N"
+    run p2n_install "$HP2N"
+    check 0 "$rc" "purge: seed install for the line-break case exits 0"
+    mkdir -p "$HP2N/keep" "$HP2N/cache/minimal"
+    printf 'not ours\n' >"$HP2N/keep/file"
+    CACHE_HOME="$(printf '%s/keep\n%s/cache' "$HP2N" "$HP2N")"
+    run p2n_yes "$HP2N" --uninstall --purge --yes
+    CACHE_HOME=
+    check 1 "$rc" "purge: a root with a line break is refused (R8.2)"
+    want_ok "purge: the refusal names the directory (R8.2)" \
+        grep -qxF "uninstall: the path of the Minimal cache directory has a line break in it, so --purge cannot list it safely." "$OUT"
+    want_ok "purge: the refusal names the variables (R8.2)" \
+        grep -qxF "Set XDG_CACHE_HOME and HOME to paths without a line break, then run the uninstall again." "$OUT"
+    want_ok "purge: the line-break refusal says nothing was removed (R8.2)" \
+        grep -q "aborted: nothing was removed" "$OUT"
+    want_ok "purge: the line-break refusal keeps the other directory (R8.2)" test -f "$HP2N/keep/file"
+    want_ok "purge: the line-break refusal keeps min (R8.2)" test -e "$HP2N/bin/min"
+    want_ok "purge: the line-break refusal keeps the state tree (R8.2)" test -d "$HP2N/xdg-state/minimal"
+
+    # A dry run asks nothing and removes nothing.
+    HP3="$root/hp3"; mkdir -p "$HP3"
+    run p3_install "$HP3"
+    run p3_dry "$HP3" --uninstall --purge --dry-run
+    check 0 "$rc" "purge: a dry run exits 0 without --yes (R8.3)"
+    want_err "purge: a dry run asks nothing (R8.3)" grep -q "Delete every box" "$OUT"
+    want_ok "purge: a dry run keeps the state tree (R8.3)" test -d "$HP3/xdg-state/minimal"
+
+    # A plain uninstall that has to end live sessions says the boxes are
+    # kept before it asks. A --purge run does not say it.
+    HP4="$root/hp4"; mkdir -p "$HP4"
+    run p4_install "$HP4"
+    write_min_stub "$HP4/bin/min"
+    : >"$HP4/sessions.live"
+    printf 'y\n' >"$root/tty-p4"
+    TTY_FILE="$root/tty-p4"
+    run p4_plain "$HP4" --uninstall
+    TTY_FILE=
+    check 0 "$rc" "plain uninstall over live sessions exits 0 when confirmed"
+    want_ok "the stop question says the boxes are kept (R8.2)" \
+        grep -qxF "The uninstall keeps your boxes and their files. Only --purge deletes them." "$OUT"
+    want_ok "the stop question still asks (R5.5)" grep -q "Continue?" "$OUT"
+
+    HP5="$root/hp5"; mkdir -p "$HP5"
+    run p5_install "$HP5"
+    write_min_stub "$HP5/bin/min"
+    : >"$HP5/sessions.live"
+    printf 'y\ny\n' >"$root/tty-p5"
+    TTY_FILE="$root/tty-p5"
+    run p5_purge "$HP5" --uninstall --purge --yes
+    TTY_FILE=
+    want_err "a purge never says the boxes are kept (R8.2)" grep -q "keeps your boxes" "$OUT"
 }
 
 case_gvproxy_rename_migration() {
@@ -4392,6 +4722,832 @@ case_apparmor_profile_installer() {
     want_ok "--check reports the parse" grep -q "profile parses" "$OUT"
 }
 
+# --- Box state across the 0.8 line (R5.7, R2.6, R10.5) ----------------------
+
+# The mock bucket serves 0.7.3, 0.8.0 and 9b763dd5 (a nightly named by its
+# commit hash) as copies of the v1 manifest. The installer reads a semver
+# version only from the pointer or --version, so the component rows can stay
+# the v1 ones. It places 9b763dd5 from the downloaded `min version`, which
+# reports $HOME/minver.download.
+seed_0_8_versions() {
+    for _sv in 0.7.3 0.8.0 9b763dd5; do
+        mkdir -p "$mock/versions/$_sv"
+        cp "$mock/versions/v1/components" "$mock/versions/$_sv/components"
+    done
+}
+
+# tilde_of <home> <path> — <path> as the installer prints it for a run with
+# HOME=<home>: a ~ in place of <home>, or of <home>'s physical path, when
+# <path> is under it.
+tilde_of() {
+    _to_p="$(cd -P "$1" 2>/dev/null && pwd -P)" || _to_p=
+    case "$2" in
+        "$1"/*)    printf '~%s\n' "${2#"$1"}" ;;
+        "$_to_p"/*) printf '~%s\n' "${2#"$_to_p"}" ;;
+        *)         printf '%s\n' "$2" ;;
+    esac
+}
+
+# stage_0_7_upgrade <home> <label> — a completed install whose on-disk `min`
+# reports 0.7.3, one stale executable so the next run swaps, and box state
+# in the state directory: an index without format_version and a record.
+stage_0_7_upgrade() {
+    run "$2_seed" "$1"
+    check 0 "$rc" "$2: seed install exits 0"
+    printf 'stale\n' >"$1/bin/minimald"
+    write_min_stub "$1/bin/min"
+    printf '0.7.3\n' >"$1/minver.client"
+    mkdir -p "$1/xdg-state/minimal/sessions/abc"
+    printf '{"short_to_id":{},"name_to_id":{}}\n' >"$1/xdg-state/minimal/sessions/index.json"
+    printf '{"id":"abc"}\n' >"$1/xdg-state/minimal/sessions/abc/record.json"
+}
+
+# Space stubs. `cp` refuses a copy-on-write clone (as on ext4 or tmpfs) and
+# runs the real cp otherwise. `df` reports $STUB_DF_FREE KB free.
+space_bin="$root/space-bin"
+mkdir -p "$space_bin"
+real_cp="$(command -v cp)"
+cat >"$space_bin/cp" <<STUB
+#!/bin/sh
+for _a in "\$@"; do
+    case "\$_a" in --reflink*|-c) exit 1 ;; esac
+done
+exec "$real_cp" "\$@"
+STUB
+cat >"$space_bin/df" <<'STUB'
+#!/bin/sh
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf 'stubfs 999999999 0 %s 1%% /\n' "$(cat "$HOME/df.free")"
+STUB
+chmod +x "$space_bin/cp" "$space_bin/df"
+# A `cp` that fails every copy into a state copy, after it leaves a partial
+# file behind. Other copies (the mock download) run the real cp.
+cpfail_bin="$root/cpfail-bin"
+mkdir -p "$cpfail_bin"
+cat >"$cpfail_bin/cp" <<STUB
+#!/bin/sh
+for _a in "\$@"; do _last="\$_a"; done
+case "\$_last" in
+    */minimal.0.7.*) ;;
+    *) exec "$real_cp" "\$@" ;;
+esac
+[ -d "\$_last" ] && : >"\$_last/partial"
+echo "cp: some earlier line" >&2
+echo "cp: cannot create regular file: Permission denied" >&2
+exit 1
+STUB
+chmod +x "$cpfail_bin/cp"
+
+case_state_archive_on_upgrade_from_0_7() {
+    seed_0_8_versions
+
+    # 0.7.3 -> 0.8.0: the state is copied beside itself, byte for byte, and
+    # the card names the box commands and the copy.
+    HSA="$root/sa1"; mkdir -p "$HSA"
+    stage_0_7_upgrade "$HSA" sa1
+    cp -Rp "$HSA/xdg-state/minimal" "$root/sa1.before"
+    run sa1 "$HSA" --version 0.8.0
+    check 0 "$rc" "an upgrade from 0.7.3 to 0.8.0 exits 0 (R5.7)"
+    want_ok "the upgrade leaves a state copy beside the state directory (R5.7)" \
+        test -d "$HSA/xdg-state/minimal.0.7.3"
+    want_ok "the state copy is byte-identical to the state before the upgrade (R5.7)" \
+        diff -r "$root/sa1.before" "$HSA/xdg-state/minimal.0.7.3"
+    want_ok "the table shows the saved copy (R5.7)" \
+        grep -q "box state  *saved  *~/xdg-state/minimal.0.7.3" "$OUT"
+    want_ok "the card says the boxes are kept (R10.5)" \
+        grep -qF "Your boxes from Minimal 0.7.3 are kept." "$OUT"
+    want_ok "the card names min box list --all (R10.5)" grep -q "> min box list --all  *list your boxes in every project" "$OUT"
+    want_ok "the card names min box attach (R10.5)" \
+        grep -q "> min box attach <box>  *open a shell in a box, and start it again if it stopped" "$OUT"
+    want_ok "the card names min box rm (R10.5)" grep -q "> min box rm <box>  *remove a box" "$OUT"
+    _sa1_cols="$(awk '/> min box list --all /{print index($0, "list your boxes")}
+        /> min box attach <box> /{print index($0, "open a shell")}
+        /> min box rm <box> /{print index($0, "remove a box")}' "$OUT" | sort -u)"
+    check 1 "$(printf '%s\n' "$_sa1_cols" | wc -l | tr -d ' ')" \
+        "the card's box rows start their descriptions in one column (R10.5)"
+    want_ok "the card says where the copy is (R10.5)" \
+        grep -qF "A copy of the box state from Minimal 0.7.3 is in ~/xdg-state/minimal.0.7.3." "$OUT"
+    check "$h_minimald" "$(hash_file "$HSA/bin/minimald")" "the upgrade still swaps the binaries (R5.7)"
+    want_card_last "the card is still the last block (R10.4)"
+
+    # 0.8.0 -> 0.8.0 with a stale binary: install.toml and the on-disk `min`
+    # both say 0.8, so nothing is copied and the card has no box rows.
+    printf 'stale\n' >"$HSA/bin/minimald"
+    write_min_stub "$HSA/bin/min"
+    printf '0.8.0\n' >"$HSA/minver.client"
+    run sa1_noop "$HSA" --version 0.8.0
+    check 0 "$rc" "an upgrade within 0.8 exits 0 (R5.7)"
+    check 1 "$(find "$HSA/xdg-state" -maxdepth 1 -name 'minimal.0.7.3*' | wc -l | tr -d ' ')" \
+        "an upgrade within 0.8 makes no second copy (R5.7)"
+    want_err "an upgrade within 0.8 prints no box rows (R10.5)" grep -q "min box list" "$OUT"
+    want_err "an upgrade within 0.8 says nothing about kept boxes (R10.5)" grep -q "are kept" "$OUT"
+
+    # The on-disk `min` alone decides when install.toml names no 0.8 version.
+    HSB="$root/sa2"; mkdir -p "$HSB"
+    stage_0_7_upgrade "$HSB" sa2
+    printf '0.8.1\n' >"$HSB/minver.client"
+    run sa2 "$HSB" --version 0.8.0
+    check 0 "$rc" "an upgrade from a min that reports 0.8.1 exits 0 (R5.7)"
+    want_err "a min that reports 0.8.1 gets no state copy (R5.7)" \
+        test -e "$HSB/xdg-state/minimal.0.8.1"
+    want_err "a min that reports 0.8.1 gets no box rows (R10.5)" grep -q "min box list" "$OUT"
+
+    # --skip-state-archive, and its environment form, upgrade without the copy.
+    HSC="$root/sa3"; mkdir -p "$HSC"
+    stage_0_7_upgrade "$HSC" sa3
+    run sa3 "$HSC" --version 0.8.0 --skip-state-archive
+    check 0 "$rc" "--skip-state-archive upgrades from 0.7.3 (R5.7)"
+    want_err "--skip-state-archive makes no copy (R5.7)" test -e "$HSC/xdg-state/minimal.0.7.3"
+    want_ok "--skip-state-archive still names min box list (R10.5)" grep -q "min box list" "$OUT"
+    want_err "--skip-state-archive names no copy (R10.5)" grep -q "A copy of the box state" "$OUT"
+    check "$h_minimald" "$(hash_file "$HSC/bin/minimald")" "--skip-state-archive swaps the binaries"
+
+    HSD="$root/sa4"; mkdir -p "$HSD"
+    stage_0_7_upgrade "$HSD" sa4
+    SKIP_ARCHIVE=1
+    run sa4 "$HSD" --version 0.8.0
+    SKIP_ARCHIVE=
+    check 0 "$rc" "MINIMAL_INSTALL_SKIP_STATE_ARCHIVE upgrades from 0.7.3 (R5.7)"
+    want_err "MINIMAL_INSTALL_SKIP_STATE_ARCHIVE makes no copy (R5.7)" \
+        test -e "$HSD/xdg-state/minimal.0.7.3"
+
+    # A version named by a commit hash is placed from the downloaded `min`:
+    # one that reports 0.8.0 gets the copy and the box rows.
+    HSE="$root/sa5"; mkdir -p "$HSE"
+    stage_0_7_upgrade "$HSE" sa5
+    printf '0.8.0\n' >"$HSE/minver.download"
+    run sa5 "$HSE" --version 9b763dd5
+    check 0 "$rc" "an upgrade from 0.7.3 to a hash-named 0.8.0 exits 0 (R5.7)"
+    want_ok "a hash-named 0.8 version gets the state copy (R5.7)" \
+        test -d "$HSE/xdg-state/minimal.0.7.3"
+    want_ok "a hash-named 0.8 version gets the box rows (R10.5)" grep -q "min box list --all" "$OUT"
+
+    # A hash-named version that the downloaded `min` cannot place counts as
+    # 0.8 or later: an extra copy is safe.
+    HSF="$root/sa6"; mkdir -p "$HSF"
+    stage_0_7_upgrade "$HSF" sa6
+    : >"$HSF/minver.download"
+    cp -Rp "$HSF/xdg-state/minimal" "$root/sa6.before"
+    run sa6 "$HSF" --version 9b763dd5
+    check 0 "$rc" "an upgrade to a version that cannot be placed exits 0 (R5.7)"
+    want_ok "a version that cannot be placed gets the state copy (R5.7)" \
+        diff -r "$root/sa6.before" "$HSF/xdg-state/minimal.0.7.3"
+
+    # A symlinked state directory: the copy is a real directory beside the
+    # link's target, it holds the data, and the link is left as it was.
+    HSG="$root/sa7"; mkdir -p "$HSG"
+    stage_0_7_upgrade "$HSG" sa7
+    mv "$HSG/xdg-state/minimal" "$HSG/real-state"
+    ln -s ../real-state "$HSG/xdg-state/minimal"
+    _sa7_real="$(cd -P "$HSG/real-state" && pwd -P)"
+    cp -Rp "$HSG/real-state" "$root/sa7.before"
+    run sa7 "$HSG" --version 0.8.0
+    check 0 "$rc" "an upgrade with a symlinked state directory exits 0 (R5.7)"
+    want_ok "the copy of a symlinked state is beside the target (R5.7)" test -d "$HSG/real-state.0.7.3"
+    want_err "the copy of a symlinked state is not a link (R5.7)" test -L "$HSG/real-state.0.7.3"
+    want_err "no copy is made beside the link (R5.7)" test -e "$HSG/xdg-state/minimal.0.7.3"
+    want_ok "the copy of a symlinked state holds the target's files (R5.7)" \
+        diff -r "$root/sa7.before" "$HSG/real-state.0.7.3"
+    check "../real-state" "$(readlink "$HSG/xdg-state/minimal")" \
+        "the link to the state is unchanged (R5.7)"
+    want_ok "the card says the copy is beside the target (R10.5)" \
+        grep -qF "is in $(tilde_of "$HSG" "$_sa7_real.0.7.3")." "$OUT"
+
+    # A copy from an earlier run is left alone: the new copy gets a suffix.
+    HSH="$root/sa8"; mkdir -p "$HSH"
+    stage_0_7_upgrade "$HSH" sa8
+    mkdir -p "$HSH/xdg-state/minimal.0.7.3"
+    printf 'earlier\n' >"$HSH/xdg-state/minimal.0.7.3/marker"
+    cp -Rp "$HSH/xdg-state/minimal" "$root/sa8.before"
+    cp -Rp "$HSH/xdg-state/minimal.0.7.3" "$root/sa8.earlier"
+    run sa8 "$HSH" --version 0.8.0
+    check 0 "$rc" "an upgrade beside an earlier copy exits 0 (R5.7)"
+    want_ok "the earlier copy is left untouched (R5.7)" \
+        diff -r "$root/sa8.earlier" "$HSH/xdg-state/minimal.0.7.3"
+    _sa8_new="$(find "$HSH/xdg-state" -maxdepth 1 -name 'minimal.0.7.3.*' | head -n 1)"
+    want_ok "the new copy gets a suffix (R5.7)" test -n "$_sa8_new"
+    want_ok "the suffixed copy is byte-identical (R5.7)" diff -r "$root/sa8.before" "$_sa8_new"
+}
+
+case_state_archive_refuses_short_space() {
+    seed_0_8_versions
+
+    # No clone, and less free space than the state uses: the run stops
+    # before the first executable swap and names the skip flag.
+    HSS="$root/ss1"; mkdir -p "$HSS"
+    stage_0_7_upgrade "$HSS" ss1
+    printf '1\n' >"$HSS/df.free"
+    EXTRA_BIN="$space_bin"
+    run ss1 "$HSS" --version 0.8.0
+    check 1 "$rc" "short space refuses the upgrade (R5.7)"
+    want_ok "the refusal says the space is short (R5.7)" \
+        grep -qF "install: not enough free space to save a copy of the box state before the upgrade." "$OUT"
+    want_ok "the refusal says what the state uses and what is free (R5.7)" \
+        grep -q "^~/xdg-state/minimal uses .*, and 1 KB is free beside it\.$" "$OUT"
+    want_ok "the refusal says no executable was replaced (R5.7)" \
+        grep -qF "No executables were replaced. Free some space, then run this installer again." "$OUT"
+    want_ok "the refusal names --skip-state-archive (R5.7)" \
+        grep -qF "To upgrade without the copy, run this installer with --skip-state-archive." "$OUT"
+    want_ok "the refusal says the daemon stays stopped (R5.7)" \
+        grep -qxF "This run stopped the daemon, if one was running. It did not start it again." "$OUT"
+    check stale "$(cat "$HSS/bin/minimald")" "short space replaces no executable (R5.7)"
+    want_err "short space leaves no partial copy (R5.7)" test -e "$HSS/xdg-state/minimal.0.7.3"
+    check 0 "$(find "$HSS/bin" -name '*.tmp.*' | wc -l | tr -d ' ')" \
+        "short space leaves no temp file (R5.7)"
+
+    # The flag gets past the refusal.
+    run ss1_skip "$HSS" --version 0.8.0 --skip-state-archive
+    check 0 "$rc" "--skip-state-archive upgrades past short space (R5.7)"
+    check "$h_minimald" "$(hash_file "$HSS/bin/minimald")" "--skip-state-archive swaps the binaries"
+    want_err "--skip-state-archive makes no copy on short space (R5.7)" \
+        test -e "$HSS/xdg-state/minimal.0.7.3"
+
+    # No clone and enough space: the plain copy is made and is identical.
+    HST="$root/ss2"; mkdir -p "$HST"
+    stage_0_7_upgrade "$HST" ss2
+    printf '99999999\n' >"$HST/df.free"
+    cp -Rp "$HST/xdg-state/minimal" "$root/ss2.before"
+    run ss2 "$HST" --version 0.8.0
+    EXTRA_BIN=
+    check 0 "$rc" "enough space upgrades without a clone (R5.7)"
+    want_ok "the plain copy is byte-identical (R5.7)" \
+        diff -r "$root/ss2.before" "$HST/xdg-state/minimal.0.7.3"
+
+    # Every copy fails: the partial copy is removed, nothing is replaced,
+    # and the refusal says what cp said.
+    HSU="$root/ss3"; mkdir -p "$HSU"
+    stage_0_7_upgrade "$HSU" ss3
+    EXTRA_BIN="$cpfail_bin"
+    run ss3 "$HSU" --version 0.8.0
+    EXTRA_BIN=
+    check 1 "$rc" "a failed copy refuses the upgrade (R5.7)"
+    want_ok "the refusal says the copy failed (R5.7)" \
+        grep -qxF "install: could not save a copy of ~/xdg-state/minimal before the upgrade." "$OUT"
+    check "cp said: cp: cannot create regular file: Permission denied" \
+        "$(awk '/^install: could not save a copy/ {getline; print; exit}' "$OUT")" \
+        "the refusal prints the last line of cp's error after its first sentence (R5.7)"
+    want_ok "the refusal says no executable was replaced (R5.7)" \
+        grep -qxF "No executables were replaced." "$OUT"
+    want_ok "a failed copy says the daemon stays stopped (R5.7)" \
+        grep -qxF "This run stopped the daemon, if one was running. It did not start it again." "$OUT"
+    check stale "$(cat "$HSU/bin/minimald")" "a failed copy replaces no executable (R5.7)"
+    want_err "a failed copy leaves no partial copy (R5.7)" test -e "$HSU/xdg-state/minimal.0.7.3"
+}
+
+case_refuses_0_7_over_0_8_state() {
+    seed_0_8_versions
+
+    # install.toml names 0.8.0: --version 0.7.3 is refused before a download.
+    HRA="$root/rd1"; mkdir -p "$HRA"
+    run rd1_seed "$HRA" --version 0.8.0
+    check 0 "$rc" "a 0.8.0 install exits 0"
+    h_before="$(hash_file "$HRA/bin/min")"
+    reset_dl
+    run rd1 "$HRA" --version 0.7.3
+    check 1 "$rc" "0.7.3 over install.toml from 0.8.0 is refused (R2.6)"
+    check 0 "$(downloads)" "the refusal downloads nothing (R2.6)"
+    check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "the refusal says what was refused (R2.6)"
+    want_ok "the refusal says why (R2.6)" \
+        grep -qxF "Minimal 0.8 or later wrote that state, and 0.7.3 cannot read it." "$OUT"
+    want_ok "the refusal says to stop the hosts first (R2.6)" \
+        grep -qxF "Stop every Minimal host first, so that no daemon writes to the state while it moves." "$OUT"
+    want_ok "the refusal names the stop by the min on disk (R2.6)" \
+        grep -qxF "      '$HRA/bin/min' stop" "$OUT"
+    want_ok "the refusal says the next step (R2.6)" \
+        grep -qxF "Then move the state aside, and run this installer again:" "$OUT"
+    want_ok "the refusal prints the move (R2.6)" \
+        grep -qxF "      mv '$HRA/xdg-state/minimal' '$HRA/xdg-state/minimal.0.8'" "$OUT"
+    want_err "with no saved copy the refusal names none (R2.6)" grep -q "saved the earlier state" "$OUT"
+    check "$h_before" "$(hash_file "$HRA/bin/min")" "the refusal replaces nothing (R2.6)"
+
+    # A move target an earlier refusal left is never reused: `mv` would nest
+    # the state inside it.
+    mkdir -p "$HRA/xdg-state/minimal.0.8"
+    run rd1_taken "$HRA" --version 0.7.3
+    check 1 "$rc" "0.7.3 is refused with the move target taken (R2.6)"
+    _rd_mv="$(awk '/^      mv / {sub(/^      /, ""); print; exit}' "$OUT")"
+    want_err "the printed move skips the taken target (R2.6)" \
+        test "$_rd_mv" = "mv '$HRA/xdg-state/minimal' '$HRA/xdg-state/minimal.0.8'"
+    want_ok "the printed move runs (R2.6)" sh -c "$_rd_mv"
+    want_ok "the moved state is not nested in the taken target (R2.6)" \
+        test ! -e "$HRA/xdg-state/minimal.0.8/minimal"
+
+    # The box index alone is enough: no install.toml, format_version 1.
+    HRB="$root/rd2"; mkdir -p "$HRB/xdg-state/minimal/sessions"
+    printf '{"format_version": 1, "short_to_id": {}}\n' >"$HRB/xdg-state/minimal/sessions/index.json"
+    reset_dl
+    run rd2 "$HRB" --version 0.7.3
+    check 1 "$rc" "0.7.3 over an index from 0.8 is refused (R2.6)"
+    check 0 "$(downloads)" "the index-only refusal downloads nothing (R2.6)"
+    want_err "the index-only refusal installs nothing (R2.6)" test -e "$HRB/bin/min"
+    want_ok "with no min on disk the refusal starts at the move (R2.6)" \
+        grep -qxF "Move the state aside, then run this installer again:" "$OUT"
+    want_err "with no min on disk the refusal names no stop (R2.6)" grep -q "Stop every Minimal host" "$OUT"
+
+    # An index with no format_version is 0.7 state: 0.7.3 installs.
+    HRC="$root/rd3"; mkdir -p "$HRC/xdg-state/minimal/sessions"
+    printf '{"short_to_id": {}}\n' >"$HRC/xdg-state/minimal/sessions/index.json"
+    run rd3 "$HRC" --version 0.7.3
+    check 0 "$rc" "0.7.3 over 0.7 state installs (R2.6)"
+
+    # 0.7.3 -> 0.8.0 saves a copy. Back to 0.7.3 is refused and names the
+    # copy. The printed restore runs, and then 0.7.3 installs.
+    HRD="$root/rd4"; mkdir -p "$HRD"
+    stage_0_7_upgrade "$HRD" rd4
+    run rd4_up "$HRD" --version 0.8.0
+    check 0 "$rc" "rd4: the upgrade to 0.8.0 exits 0"
+    run rd4 "$HRD" --version 0.7.3
+    check 1 "$rc" "0.7.3 after the 0.8.0 upgrade is refused (R2.6)"
+    want_ok "the refusal names the saved copy (R2.6)" \
+        grep -qxF "An upgrade to 0.8 saved the earlier state in ~/xdg-state/minimal.0.7.3." "$OUT"
+    _rd_restore="$(awk '/^      mv .*&&/ {sub(/^      /, ""); l=$0} END {print l}' "$OUT")"
+    want_ok "the printed restore runs (R2.6)" sh -c "$_rd_restore"
+    want_ok "the restore puts the 0.7 state back (R2.6)" \
+        test -f "$HRD/xdg-state/minimal/sessions/abc/record.json"
+    run rd4_restored "$HRD" --version 0.7.3
+    check 0 "$rc" "0.7.3 over the restored 0.7 state installs (R2.6)"
+
+    # A relative XDG_STATE_HOME: install.toml goes to the relative directory,
+    # and the box state is ~/.local/state/minimal. The refusal's move clears
+    # the refusal, because the key outside the box state does not count.
+    HRE="$root/rd5"; mkdir -p "$HRE/cwd" "$HRE/.local/state/minimal/sessions"
+    printf '{"format_version": 1, "short_to_id": {}}\n' >"$HRE/.local/state/minimal/sessions/index.json"
+    _rd_cwd="$(pwd)"
+    cd "$HRE/cwd"
+    STATE_HOME=rel-state run rd5_seed "$HRE" --version 0.8.0
+    check 0 "$rc" "rd5: a 0.8.0 install with a relative XDG_STATE_HOME exits 0"
+    want_ok "rd5: install.toml is outside the box state" test -f "$HRE/cwd/rel-state/minimal/install.toml"
+    STATE_HOME=rel-state run rd5 "$HRE" --version 0.7.3
+    check 1 "$rc" "rd5: 0.7.3 over the 0.8 index is refused (R2.6)"
+    _rd_mv="$(awk '/^      mv / {sub(/^      /, ""); print; exit}' "$OUT")"
+    want_ok "rd5: the printed move runs (R2.6)" sh -c "$_rd_mv"
+    STATE_HOME=rel-state run rd5_moved "$HRE" --version 0.7.3
+    check 0 "$rc" "rd5: 0.7.3 installs after the printed move (R2.6)"
+    cd "$_rd_cwd"
+
+    # A 0.8 daemon runs at refusal time: the printed steps stop its host
+    # before any move, with the min on disk named by its path.
+    HRF="$root/rd6"; mkdir -p "$HRF"
+    run rd6_seed "$HRF" --version 0.8.0
+    check 0 "$rc" "rd6: a 0.8.0 install exits 0"
+    write_min_stub "$HRF/bin/min" host-stop
+    : >"$HRF/host.running"
+    run rd6 "$HRF" --version 0.7.3
+    check 1 "$rc" "rd6: 0.7.3 with a 0.8 daemon running is refused (R2.6)"
+    awk '/^      / {sub(/^      /, ""); print}' "$OUT" >"$root/rd6.steps"
+    check "'$HRF/bin/min' host list" "$(sed -n 1p "$root/rd6.steps")" \
+        "rd6: the first step lists the hosts (R2.6)"
+    check "'$HRF/bin/min' host stop <host>" "$(sed -n 2p "$root/rd6.steps")" \
+        "rd6: the second step stops each host (R2.6)"
+    check "mv '$HRF/xdg-state/minimal' '$HRF/xdg-state/minimal.0.8'" "$(sed -n 3p "$root/rd6.steps")" \
+        "rd6: the move comes after the stop (R2.6)"
+    want_err "rd6: the refusal itself stops nothing (R2.6)" test -e "$HRF/stop.calls"
+    BIN_ON_PATH=1
+    run rd6_path "$HRF" --version 0.7.3
+    BIN_ON_PATH=
+    want_ok "rd6: with the bin dir on PATH the step names min (R2.6)" \
+        grep -qxF "      min host list" "$OUT"
+
+    # Two saved copies: the newest by modification time is named, not the
+    # first in glob order, and one line says where the other one is.
+    HRG="$root/rd7"; mkdir -p "$HRG"
+    run rd7_seed "$HRG" --version 0.8.0
+    check 0 "$rc" "rd7: a 0.8.0 install exits 0"
+    mkdir -p "$HRG/xdg-state/minimal.0.7.2" "$HRG/xdg-state/minimal.0.7.3"
+    touch -t 202001010000 "$HRG/xdg-state/minimal.0.7.2"
+    run rd7 "$HRG" --version 0.7.3
+    check 1 "$rc" "rd7: 0.7.3 beside two copies is refused (R2.6)"
+    want_ok "rd7: the refusal names the newest copy (R2.6)" \
+        grep -qxF "An upgrade to 0.8 saved the earlier state in ~/xdg-state/minimal.0.7.3." "$OUT"
+    want_ok "rd7: one line says where the other copy is (R2.6)" \
+        grep -qxF "1 older copy is beside it, in ~/xdg-state/minimal.0.7.*." "$OUT"
+    want_ok "rd7: the restore puts back the newest copy (R2.6)" \
+        grep -qF "mv '$HRG/xdg-state/minimal.0.7.3' '$HRG/xdg-state/minimal'" "$OUT"
+
+    # A symlinked state: 0.7.3 -> 0.8.0 saves the copy beside the target.
+    # Back to 0.7.3 is refused. The printed steps move the target, the
+    # restore runs, and the link points at the restored 0.7 state.
+    HRJ="$root/rd10"; mkdir -p "$HRJ"
+    stage_0_7_upgrade "$HRJ" rd10
+    mkdir -p "$HRJ/other"
+    mv "$HRJ/xdg-state/minimal" "$HRJ/other/minimal"
+    ln -s ../other/minimal "$HRJ/xdg-state/minimal"
+    _rd10_real="$(cd -P "$HRJ/other/minimal" && pwd -P)"
+    run rd10_up "$HRJ" --version 0.8.0
+    check 0 "$rc" "rd10: the upgrade over a symlinked state exits 0"
+    want_ok "rd10: the copy is beside the target (R5.7)" test -d "$HRJ/other/minimal.0.7.3"
+    reset_dl
+    run rd10 "$HRJ" --version 0.7.3
+    check 1 "$rc" "rd10: 0.7.3 over a symlinked 0.8 state is refused (R2.6)"
+    check 0 "$(downloads)" "rd10: the refusal downloads nothing (R2.6)"
+    check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "rd10: the refusal names the state the user knows (R2.6)"
+    want_ok "rd10: the refusal says the state is a link (R2.6)" \
+        grep -qxF "$(tilde_of "$HRJ" "$HRJ/xdg-state/minimal") is a link to $(tilde_of "$HRJ" "$_rd10_real"). The steps below move $(tilde_of "$HRJ" "$_rd10_real") and keep the link." "$OUT"
+    want_ok "rd10: the refusal prints the move of the target (R2.6)" \
+        grep -qxF "      mv '$_rd10_real' '$_rd10_real.0.8'" "$OUT"
+    want_ok "rd10: the refusal names the copy beside the target (R2.6)" \
+        grep -qxF "An upgrade to 0.8 saved the earlier state in $(tilde_of "$HRJ" "$_rd10_real.0.7.3")." "$OUT"
+    _rd_restore="$(awk '/^      mv .*&&/ {sub(/^      /, ""); l=$0} END {print l}' "$OUT")"
+    check "mv '$_rd10_real' '$_rd10_real.0.8' && mv '$_rd10_real.0.7.3' '$_rd10_real'" "$_rd_restore" \
+        "rd10: the restore moves the target and the copy beside it (R2.6)"
+    want_ok "rd10: the printed restore runs (R2.6)" sh -c "$_rd_restore"
+    check "../other/minimal" "$(readlink "$HRJ/xdg-state/minimal")" \
+        "rd10: the restore keeps the link (R2.6)"
+    want_ok "rd10: the link points at the restored 0.7 state (R2.6)" \
+        test -f "$HRJ/xdg-state/minimal/sessions/abc/record.json"
+    want_ok "rd10: the 0.8 state is moved aside beside the target (R2.6)" \
+        test -d "$HRJ/other/minimal.0.8"
+    run rd10_restored "$HRJ" --version 0.7.3
+    check 0 "$rc" "rd10: 0.7.3 over the restored 0.7 state installs (R2.6)"
+
+    # HOME runs through a link (/home -> /var/home on Fedora Atomic), so the
+    # link's resolved target starts with the physical HOME, not with $HOME.
+    # The table, the card and the refusal still print it from ~.
+    mkdir -p "$root/rd12-real"
+    ln -s rd12-real "$root/rd12"
+    HRL="$root/rd12"
+    stage_0_7_upgrade "$HRL" rd12
+    mkdir -p "$HRL/other"
+    mv "$HRL/xdg-state/minimal" "$HRL/other/minimal"
+    ln -s ../other/minimal "$HRL/xdg-state/minimal"
+    run rd12_up "$HRL" --version 0.8.0
+    check 0 "$rc" "rd12: the upgrade with HOME through a link exits 0 (R5.7)"
+    want_ok "rd12: the table names the copy from ~ (R5.7)" \
+        grep -q "box state  *saved  *~/other/minimal.0.7.3" "$OUT"
+    want_ok "rd12: the card names the copy from ~ (R10.5)" \
+        grep -qF "A copy of the box state from Minimal 0.7.3 is in ~/other/minimal.0.7.3." "$OUT"
+    reset_dl
+    run rd12 "$HRL" --version 0.7.3
+    check 1 "$rc" "rd12: 0.7.3 over the 0.8 state is refused (R2.6)"
+    # shellcheck disable=SC2088 # the installer's printed ~, matched literally
+    want_ok "rd12: the refusal names the link's target from ~ (R2.6)" \
+        grep -qxF "~/xdg-state/minimal is a link to ~/other/minimal. The steps below move ~/other/minimal and keep the link." "$OUT"
+
+    # A copy that an earlier installer saved beside the link, not beside the
+    # target. The restore copies it back to the target, and keeps the link.
+    HRK="$root/rd11"; mkdir -p "$HRK"
+    run rd11_seed "$HRK" --version 0.8.0
+    check 0 "$rc" "rd11: a 0.8.0 install exits 0"
+    mkdir -p "$HRK/other"
+    mv "$HRK/xdg-state/minimal" "$HRK/other/minimal"
+    ln -s ../other/minimal "$HRK/xdg-state/minimal"
+    _rd11_real="$(cd -P "$HRK/other/minimal" && pwd -P)"
+    mkdir -p "$HRK/xdg-state/minimal.0.7.3/sessions/abc"
+    printf '{"short_to_id":{},"name_to_id":{}}\n' >"$HRK/xdg-state/minimal.0.7.3/sessions/index.json"
+    printf '{"id":"abc"}\n' >"$HRK/xdg-state/minimal.0.7.3/sessions/abc/record.json"
+    run rd11 "$HRK" --version 0.7.3
+    check 1 "$rc" "rd11: 0.7.3 over a symlinked 0.8 state is refused (R2.6)"
+    want_ok "rd11: the refusal names the copy beside the link (R2.6)" \
+        grep -qxF "An upgrade to 0.8 saved the earlier state in ~/xdg-state/minimal.0.7.3." "$OUT"
+    _rd_restore="$(awk '/^      mv .*&&/ {sub(/^      /, ""); l=$0} END {print l}' "$OUT")"
+    check "mv '$_rd11_real' '$_rd11_real.0.8' && cp -Rp '$HRK/xdg-state/minimal.0.7.3' '$_rd11_real'" \
+        "$_rd_restore" "rd11: the restore copies the copy beside the link to the target (R2.6)"
+    want_ok "rd11: the printed restore runs (R2.6)" sh -c "$_rd_restore"
+    check "../other/minimal" "$(readlink "$HRK/xdg-state/minimal")" \
+        "rd11: the restore keeps the link (R2.6)"
+    want_ok "rd11: the link points at the restored 0.7 state (R2.6)" \
+        test -f "$HRK/xdg-state/minimal/sessions/abc/record.json"
+    want_ok "rd11: the copy beside the link stays (R2.6)" \
+        test -f "$HRK/xdg-state/minimal.0.7.3/sessions/abc/record.json"
+    run rd11_restored "$HRK" --version 0.7.3
+    check 0 "$rc" "rd11: 0.7.3 over the restored 0.7 state installs (R2.6)"
+
+    # A version named by a commit hash is placed from the downloaded `min`.
+    # One that reports 0.7.3 is refused before any component is replaced.
+    HRH="$root/rd8"; mkdir -p "$HRH"
+    run rd8_seed "$HRH" --version 0.8.0
+    check 0 "$rc" "rd8: a 0.8.0 install exits 0"
+    # The min on disk is another build, so the shipped one is downloaded.
+    write_min_stub "$HRH/bin/min"
+    printf '0.8.0\n' >"$HRH/minver.client"
+    h_before="$(hash_file "$HRH/bin/min")"
+    printf '0.7.3\n' >"$HRH/minver.download"
+    reset_dl
+    run rd8 "$HRH" --version 9b763dd5
+    check 1 "$rc" "rd8: a hash-named 0.7.3 over 0.8 state is refused (R2.6)"
+    check "install: refused to install Minimal 9b763dd5 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "rd8: the refusal names the version as given (R2.6)"
+    check 1 "$(downloads)" "rd8: only the version probe is downloaded (R2.6)"
+    check "$h_before" "$(hash_file "$HRH/bin/min")" "rd8: the refusal replaces nothing (R2.6)"
+
+    # A hash-named version that cannot be placed is not refused on that
+    # version alone.
+    HRI="$root/rd9"; mkdir -p "$HRI/xdg-state/minimal/sessions"
+    printf '{"format_version": 1, "short_to_id": {}}\n' >"$HRI/xdg-state/minimal/sessions/index.json"
+    : >"$HRI/minver.download"
+    run rd9 "$HRI" --version 9b763dd5
+    check 0 "$rc" "rd9: a version that cannot be placed is not refused (R2.6)"
+
+    # #3876: a nightly installed by its commit hash writes the hash as the
+    # install.toml key. With the VM provider the box index is inside the
+    # VM's volume, so the host has none. The `min` that install placed says
+    # 0.8, so 0.7.3 over that state is refused before any download.
+    HRL="$root/rd13"; mkdir -p "$HRL"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HRL/minver.client"
+    run rd13_seed "$HRL" --version 9b763dd5
+    check 0 "$rc" "rd13: a hash-named 0.8 install exits 0"
+    check 'key = "9b763dd5"' "$(grep '^key = ' "$HRL/xdg-state/minimal/install.toml")" \
+        "rd13: the install records the hash as its key"
+    want_err "rd13: the state has no box index" test -e "$HRL/xdg-state/minimal/sessions/index.json"
+    write_min_stub "$HRL/bin/min"
+    h_before="$(hash_file "$HRL/bin/min")"
+    reset_dl
+    run rd13 "$HRL" --version 0.7.3
+    check 1 "$rc" "rd13: 0.7.3 over a hash-named 0.8 install is refused (R2.6)"
+    check 0 "$(downloads)" "rd13: the refusal downloads nothing (R2.6)"
+    check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "rd13: the refusal says what was refused (R2.6)"
+    check "$h_before" "$(hash_file "$HRL/bin/min")" "rd13: the refusal replaces nothing (R2.6)"
+    # A hash-named install whose `min` reports 0.7 is 0.7 state. It is
+    # seeded on its own: a hash install of a 0.7 build leaves no state
+    # version marker, and the one above left a 0.8 marker (#3911).
+    HRM="$root/rd13s"; mkdir -p "$HRM"
+    printf '0.7.3\n' >"$HRM/minver.client"
+    run rd13s_seed "$HRM" --version 9b763dd5
+    check 0 "$rc" "rd13: a hash-named 0.7 install exits 0"
+    want_err "rd13: a hash-named 0.7 install leaves no marker (R2.6)" \
+        test -e "$HRM/xdg-state/minimal/state-version"
+    write_min_stub "$HRM/bin/min"
+    run rd13_seven "$HRM" --version 0.7.3
+    check 0 "$rc" "rd13: 0.7.3 over a hash-named 0.7 install installs (R2.6)"
+}
+
+case_refuses_0_7_after_uninstall() {
+    # #3911: --uninstall removes install.toml and min, and with the VM
+    # provider the box index is inside the VM's data volume. The marker an
+    # install of 0.8 or later leaves in the box state directory is not in
+    # the install record, so it outlives the uninstall and the R2.6 guard
+    # still refuses 0.7 over that state.
+    seed_0_8_versions
+    HUA="$root/ru1"; mkdir -p "$HUA"
+    run ru1_seed "$HUA" --version 0.8.0
+    check 0 "$rc" "ru1: a 0.8.0 install exits 0"
+    check 0.8.0 "$(cat "$HUA/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru1: the install leaves the state's version marker (R2.6)"
+    want_err "ru1: the marker is not in the install record (R2.6)" \
+        grep -q 'state-version' "$HUA/xdg-state/minimal/installed"
+    # Box state as the VM provider keeps it: no index on the host.
+    mkdir -p "$HUA/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUA/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru1_uninstall "$HUA" --uninstall
+    check 0 "$rc" "ru1: the uninstall exits 0"
+    want_err "ru1: the uninstall removed min" test -e "$HUA/bin/min"
+    want_err "ru1: the uninstall removed install.toml" test -e "$HUA/xdg-state/minimal/install.toml"
+    want_ok "ru1: the uninstall keeps the marker beside box state (R2.6)" \
+        test -f "$HUA/xdg-state/minimal/state-version"
+    reset_dl
+    run ru1 "$HUA" --version 0.7.3
+    check 1 "$rc" "ru1: 0.7.3 after an uninstall of 0.8.0 is refused (R2.6)"
+    check 0 "$(downloads)" "ru1: the refusal downloads nothing (R2.6)"
+    want_err "ru1: the refusal installs nothing (R2.6)" test -e "$HUA/bin/min"
+    check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "ru1: the refusal says what was refused (R2.6)"
+    want_ok "ru1: the box state is untouched (R2.6)" \
+        test -f "$HUA/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    # Installing 0.8 again is not refused, and the marker stays.
+    run ru1_again "$HUA" --version 0.8.0
+    check 0 "$rc" "ru1: 0.8.0 over its own state installs (R2.6)"
+
+    # A nightly installed by its commit hash: the marker takes the version
+    # the installed min reports.
+    HUB="$root/ru2"; mkdir -p "$HUB"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HUB/minver.client"
+    run ru2_seed "$HUB" --version 9b763dd5
+    check 0 "$rc" "ru2: a hash-named 0.8 install exits 0"
+    check 0.8.0 "$(cat "$HUB/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru2: the marker names the version min reports (R2.6)"
+    mkdir -p "$HUB/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUB/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru2_uninstall "$HUB" --uninstall
+    check 0 "$rc" "ru2: the uninstall exits 0"
+    reset_dl
+    run ru2 "$HUB" --version 0.7.3
+    check 1 "$rc" "ru2: 0.7.3 after an uninstall of a hash-named 0.8 is refused (R2.6)"
+    check 0 "$(downloads)" "ru2: the refusal downloads nothing (R2.6)"
+
+    # A 0.8 install from before the marker has none. The uninstall reads the
+    # version from install.toml, or from the `min` on disk for a hash key,
+    # and writes the marker before it removes them.
+    HUD="$root/ru4"; mkdir -p "$HUD"
+    run ru4_seed "$HUD" --version 0.8.0
+    check 0 "$rc" "ru4: a 0.8.0 install exits 0"
+    rm -f "$HUD/xdg-state/minimal/state-version"
+    mkdir -p "$HUD/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUD/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru4_uninstall "$HUD" --uninstall
+    check 0 "$rc" "ru4: the uninstall of a marker-less 0.8.0 exits 0"
+    check 0.8.0 "$(cat "$HUD/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru4: the uninstall writes the marker from install.toml (R2.6)"
+    reset_dl
+    run ru4 "$HUD" --version 0.7.3
+    check 1 "$rc" "ru4: 0.7.3 after that uninstall is refused (R2.6)"
+    check 0 "$(downloads)" "ru4: the refusal downloads nothing (R2.6)"
+
+    HUE="$root/ru5"; mkdir -p "$HUE"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HUE/minver.client"
+    run ru5_seed "$HUE" --version 9b763dd5
+    check 0 "$rc" "ru5: a hash-named 0.8 install exits 0"
+    rm -f "$HUE/xdg-state/minimal/state-version"
+    mkdir -p "$HUE/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUE/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru5_uninstall "$HUE" --uninstall
+    check 0 "$rc" "ru5: the uninstall of a marker-less hash-named 0.8 exits 0"
+    check 0.8.0 "$(cat "$HUE/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru5: the uninstall writes the marker from the min on disk (R2.6)"
+    reset_dl
+    run ru5 "$HUE" --version 0.7.3
+    check 1 "$rc" "ru5: 0.7.3 after that uninstall is refused (R2.6)"
+
+    # A relative XDG_STATE_HOME puts install.toml outside the box state. The
+    # uninstall reads the key where the installer wrote it, so a marker-less
+    # install whose `min` is already gone still gets its marker.
+    HUG="$root/ru7"; mkdir -p "$HUG/cwd"
+    _ru_cwd="$(pwd)"
+    cd "$HUG/cwd"
+    STATE_HOME=rel-state run ru7_seed "$HUG" --version 0.8.0
+    check 0 "$rc" "ru7: a 0.8.0 install with a relative XDG_STATE_HOME exits 0"
+    want_ok "ru7: install.toml is outside the box state" test -f "$HUG/cwd/rel-state/minimal/install.toml"
+    rm -f "$HUG/.local/state/minimal/state-version" "$HUG/bin/min"
+    mkdir -p "$HUG/.local/state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUG/.local/state/minimal/providers/local-minvmd0/data-vol.raw"
+    STATE_HOME=rel-state run ru7_uninstall "$HUG" --uninstall
+    check 0 "$rc" "ru7: the uninstall exits 0"
+    check 0.8.0 "$(cat "$HUG/.local/state/minimal/state-version" 2>/dev/null)" \
+        "ru7: the marker comes from install.toml outside the box state (R2.6)"
+    cd "$_ru_cwd"
+
+    # An upgrade that stopped after it replaced `min` can leave install.toml
+    # naming 0.7. The uninstall asks `min` then too.
+    HUH="$root/ru8"; mkdir -p "$HUH"
+    printf '0.8.0\n' >"$HUH/minver.client"
+    run ru8_seed "$HUH" --version 0.8.0
+    check 0 "$rc" "ru8: a 0.8.0 install exits 0"
+    rm -f "$HUH/xdg-state/minimal/state-version"
+    sed 's/^key = .*/key = "0.7.3"/' "$HUH/xdg-state/minimal/install.toml" >"$HUH/install.toml.tmp"
+    mv "$HUH/install.toml.tmp" "$HUH/xdg-state/minimal/install.toml"
+    mkdir -p "$HUH/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUH/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru8_uninstall "$HUH" --uninstall --force
+    check 0 "$rc" "ru8: the uninstall exits 0"
+    check 0.8.0 "$(cat "$HUH/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru8: a 0.7 key with a 0.8 min still gets the marker (R2.6)"
+    reset_dl
+    run ru8 "$HUH" --version 0.7.3
+    check 1 "$rc" "ru8: 0.7.3 after that uninstall is refused (R2.6)"
+
+    # 0.7 state that carries a 0.8 marker: an uninstall kept it, and an
+    # installer from before the marker check then put 0.7 on it. The upgrade
+    # to 0.8 saves a copy of that state, without the marker, so the restore
+    # that the 0.7 refusal prints is not refused again.
+    HUI="$root/ru9"; mkdir -p "$HUI"
+    stage_0_7_upgrade "$HUI" ru9
+    printf '0.8.0\n' >"$HUI/xdg-state/minimal/state-version"
+    run ru9_up "$HUI" --version 0.8.0
+    check 0 "$rc" "ru9: the upgrade to 0.8.0 exits 0"
+    want_ok "ru9: the upgrade saved a copy (R5.7)" test -d "$HUI/xdg-state/minimal.0.7.3"
+    want_err "ru9: the saved 0.7 copy has no 0.8 marker (R2.6, R5.7)" \
+        test -e "$HUI/xdg-state/minimal.0.7.3/state-version"
+    run ru9_back "$HUI" --version 0.7.3
+    check 1 "$rc" "ru9: 0.7.3 over the 0.8 state is refused (R2.6)"
+    _ru_restore="$(awk '/^      mv .*&&/ {sub(/^      /, ""); l=$0} END {print l}' "$OUT")"
+    want_ok "ru9: the printed restore runs (R2.6)" sh -c "$_ru_restore"
+    run ru9_restored "$HUI" --version 0.7.3
+    check 0 "$rc" "ru9: 0.7.3 installs over the restored copy (R2.6)"
+
+    # A marker that cannot be written ends the uninstall before anything is
+    # stopped or removed, so install.toml and min still say 0.8. The write
+    # target is a directory here, which no write can replace.
+    HUJ="$root/ru10"; mkdir -p "$HUJ"
+    run ru10_seed "$HUJ" --version 0.8.0
+    check 0 "$rc" "ru10: a 0.8.0 install exits 0"
+    rm -f "$HUJ/xdg-state/minimal/state-version"
+    mkdir -p "$HUJ/xdg-state/minimal/state-version.tmp" "$HUJ/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUJ/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    rm -f "$HUJ/stop.calls"
+    run ru10_uninstall "$HUJ" --uninstall
+    check 1 "$rc" "ru10: an unwritable marker ends the uninstall (R2.6)"
+    want_ok "ru10: it names the file it could not write (R2.6)" \
+        grep -qxF "uninstall: could not write ~/xdg-state/minimal/state-version." "$OUT"
+    want_ok "ru10: it says what to do (R2.6)" \
+        grep -qxF "Free some space or fix the permissions of ~/xdg-state/minimal, then run the uninstall again." "$OUT"
+    want_ok "ru10: min stays (R2.6)" test -e "$HUJ/bin/min"
+    want_ok "ru10: install.toml stays (R2.6)" test -f "$HUJ/xdg-state/minimal/install.toml"
+    want_err "ru10: no daemon stop ran (R2.6)" test -e "$HUJ/stop.calls"
+    rmdir "$HUJ/xdg-state/minimal/state-version.tmp"
+    run ru10_retry "$HUJ" --uninstall
+    check 0 "$rc" "ru10: the uninstall runs once the marker can be written (R2.6)"
+    check 0.8.0 "$(cat "$HUJ/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru10: the retry writes the marker (R2.6)"
+
+    # A dry run writes nothing.
+    HUF="$root/ru6"; mkdir -p "$HUF"
+    run ru6_seed "$HUF" --version 0.8.0
+    rm -f "$HUF/xdg-state/minimal/state-version"
+    run ru6_dry "$HUF" --uninstall --dry-run
+    check 0 "$rc" "ru6: the dry run exits 0"
+    want_err "ru6: a dry run writes no marker (R2.6)" test -e "$HUF/xdg-state/minimal/state-version"
+
+    # With no box state beside it the marker guards nothing: the uninstall
+    # removes it, the emptied state directory is pruned, and 0.7.3 installs.
+    HUC="$root/ru3"; mkdir -p "$HUC"
+    run ru3_seed "$HUC" --version 0.8.0
+    check 0 "$rc" "ru3: a 0.8.0 install exits 0"
+    run ru3_uninstall "$HUC" --uninstall
+    check 0 "$rc" "ru3: the uninstall exits 0"
+    want_err "ru3: a marker alone is removed with the state dir (R2.6, R8.1)" \
+        test -d "$HUC/xdg-state/minimal"
+    run ru3 "$HUC" --version 0.7.3
+    check 0 "$rc" "ru3: 0.7.3 over no box state installs (R2.6)"
+
+    # A 0.7 install writes no marker.
+    want_err "ru3: a 0.7.3 install leaves no marker (R2.6)" \
+        test -e "$HUC/xdg-state/minimal/state-version"
+}
+
+case_shim_links_removed() {
+    # R9.5 — the pre-rewrite installer linked `minimal` and `minctl` in the
+    # bin dir into ~/.minimal/shim/. Install and uninstall remove such a link
+    # only while it points there; a link to anywhere else is the user's.
+    HSL="$root/hsl"; mkdir -p "$HSL/bin"
+    ln -s "$HSL/.minimal/shim/bin/minimal" "$HSL/bin/minimal"
+    ln -s /usr/bin/true "$HSL/bin/minctl"
+    run sl_install "$HSL"
+    check 0 "$rc" "sl: install with shim links exits 0"
+    want_err "sl: dangling shim link to minimal removed on install (R9.5)" test -L "$HSL/bin/minimal"
+    want_ok "sl: removal announced (R9.5)" grep -qE "old minimal link +removed" "$OUT"
+    want_ok "sl: minctl linked elsewhere is kept (R9.5)" test -L "$HSL/bin/minctl"
+    check /usr/bin/true "$(readlink "$HSL/bin/minctl")" "sl: kept link keeps its target (R9.5)"
+    want_err "sl: nothing announced for the kept link (R9.5)" grep -q "old minctl link" "$OUT"
+    run sl_rerun "$HSL"
+    check 0 "$rc" "sl: rerun exits 0"
+    want_err "sl: rerun announces no removal (R9.5)" grep -q "old minimal link" "$OUT"
+
+    # Uninstall: --dry-run announces and keeps the link, the real run removes it.
+    ln -s "$HSL/.minimal/shim/bin/minimal" "$HSL/bin/minimal"
+    run sl_uninstall_dry "$HSL" --uninstall --dry-run
+    check 0 "$rc" "sl: uninstall --dry-run exits 0"
+    want_ok "sl: dry run announces the shim link (R9.5)" grep -qE "old minimal link +would remove" "$OUT"
+    want_ok "sl: dry run keeps the shim link (R9.5)" test -L "$HSL/bin/minimal"
+    run sl_uninstall "$HSL" --uninstall
+    check 0 "$rc" "sl: uninstall exits 0"
+    want_err "sl: uninstall removes the shim link (R9.5)" test -L "$HSL/bin/minimal"
+    want_ok "sl: uninstall announces the removal (R9.5)" grep -qE "old minimal link +removed" "$OUT"
+    want_ok "sl: uninstall keeps minctl linked elsewhere (R9.5)" test -L "$HSL/bin/minctl"
+
+    # A relative target is read from the bin dir, and `..` is folded before
+    # the match: a link that only spells the shim path but leaves it is kept.
+    HSR="$root/hsr"; mkdir -p "$HSR/bin"
+    ln -s ../.minimal/shim/bin/minimal "$HSR/bin/minimal"
+    ln -s "$HSR/.minimal/shim/../../outside/minctl" "$HSR/bin/minctl"
+    run sl_relative "$HSR"
+    check 0 "$rc" "sl: install with a relative shim link exits 0"
+    want_err "sl: relative link into the shim removed (R9.5)" test -L "$HSR/bin/minimal"
+    want_ok "sl: link that leaves the shim through .. is kept (R9.5)" test -L "$HSR/bin/minctl"
+    want_err "sl: nothing announced for the escaping link (R9.5)" grep -q "old minctl link" "$OUT"
+
+    # $HOME spelled through a symlink: a link that names the physical home
+    # still points into the shim.
+    # The target is built from the physical path: $root itself can sit
+    # under a symlinked ancestor (macOS /var -> /private/var).
+    mkdir -p "$root/hsp-real/bin"
+    ln -s "$root/hsp-real" "$root/hsp"
+    _hsp_phys="$(cd "$root/hsp-real" && pwd -P)"
+    ln -s "$_hsp_phys/.minimal/shim/bin/minimal" "$root/hsp-real/bin/minimal"
+    run sl_physical "$root/hsp"
+    check 0 "$rc" "sl: install with HOME behind a symlink exits 0"
+    want_err "sl: link naming the physical home removed (R9.5)" test -L "$root/hsp-real/bin/minimal"
+
+    # A bin dir that is itself a symlink: a relative target climbs from where
+    # the bin dir really is. Read from the spelled path, ../.minimal/shim
+    # would land in this home's shim; read physically, it lands outside it,
+    # so the link is kept.
+    HSB="$root/hsb"; mkdir -p "$HSB" "$root/hsb-elsewhere/tools/bin"
+    ln -s "$root/hsb-elsewhere/tools/bin" "$HSB/bin"
+    ln -s ../.minimal/shim/bin/minimal "$root/hsb-elsewhere/tools/bin/minimal"
+    run sl_symlinked_bin "$HSB"
+    check 0 "$rc" "sl: install with a symlinked bin dir exits 0"
+    want_ok "sl: relative link read from the physical bin dir is kept (R9.5)" \
+        test -L "$root/hsb-elsewhere/tools/bin/minimal"
+
+    # Uninstall with no install record still handles the links: they are in
+    # no record. A run with no such link stays the plain no-op.
+    HSN="$root/hsn"; mkdir -p "$HSN/bin"
+    ln -s "$HSN/.minimal/shim/bin/minimal" "$HSN/bin/minimal"
+    run sl_norecord_dry "$HSN" --uninstall --dry-run
+    check 0 "$rc" "sl: no-record uninstall --dry-run exits 0"
+    want_ok "sl: no-record dry run announces the link (R9.5)" grep -qE "old minimal link +would remove" "$OUT"
+    want_ok "sl: no-record dry run keeps the link (R9.5)" test -L "$HSN/bin/minimal"
+    run sl_norecord "$HSN" --uninstall
+    check 0 "$rc" "sl: no-record uninstall exits 0"
+    want_err "sl: no-record uninstall removes the link (R9.5)" test -L "$HSN/bin/minimal"
+    want_ok "sl: no-record uninstall says nothing else is left (R9.5)" \
+        grep -q "so nothing else to uninstall" "$OUT"
+    run sl_norecord_again "$HSN" --uninstall
+    want_ok "sl: with the link gone it is the plain no-op (R7.2)" grep -q "nothing to uninstall (no install record" "$OUT"
+}
+
 # --- Case dispatch -----------------------------------------------------------
 # Every scenario group above is one named case. No argument runs them all, in
 # the order the linear script used to have; one argument runs exactly that
@@ -4426,6 +5582,11 @@ case_for() {
         linux_amd64_manifest_ships_vm_stack) case_linux_amd64_manifest_ships_vm_stack ;;
         linux_arm64_manifest_ships_vm_stack) case_linux_arm64_manifest_ships_vm_stack ;;
         bep_installs_beside_minvmd)         case_bep_installs_beside_minvmd ;;
+        state_archive_on_upgrade_from_0_7)  case_state_archive_on_upgrade_from_0_7 ;;
+        state_archive_refuses_short_space)  case_state_archive_refuses_short_space ;;
+        refuses_0_7_over_0_8_state)         case_refuses_0_7_over_0_8_state ;;
+        refuses_0_7_after_uninstall)        case_refuses_0_7_after_uninstall ;;
+        shim_links_removed)                 case_shim_links_removed ;;
         *)
             echo "install_test: unknown case '$1' (known cases listed in the dispatch)" >&2
             exit 2
@@ -4445,11 +5606,15 @@ case "${1:-}" in
             gvproxy_rename_migration installer_switch_binary_executable \
             host_classifier_tree_installed answerer_source_installed \
             linux_amd64_manifest_ships_vm_stack linux_arm64_manifest_ships_vm_stack \
-            bep_installs_beside_minvmd; do
+            bep_installs_beside_minvmd state_archive_on_upgrade_from_0_7 \
+            state_archive_refuses_short_space refuses_0_7_over_0_8_state \
+            refuses_0_7_after_uninstall \
+            shim_links_removed; do
             case_for "$_c"
         done
         ;;
-    *)  case_for "$1" ;;
+    # A case can be named with its function's case_ prefix too.
+    *)  case_for "${1#case_}" ;;
 esac
 
 # ===========================================================================

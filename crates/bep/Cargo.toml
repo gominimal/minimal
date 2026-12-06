@@ -1,11 +1,49 @@
 [package]
 name = "bep"
-description = "Box Egress Proxy: credential modules and the sealed envelope a box carries in place of a credential."
+description = "Box Egress Proxy: credential modules, the sealed envelope a box carries in place of a credential, and the host's secret items (Secret Service, or Minimal's encrypted file store on a Linux host with none)."
 rust-version.workspace = true
 version = "0.0.1"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
+
+[features]
+default = ["secret-service"]
+# The Secret Service client on Linux (`secret_items`), with the proxy's key
+# store and the native secret store over it. `min` and the `bep` binary use
+# it. A crate that takes only the modules and the forwarding types, as the
+# guest's `minimald` does, turns it off.
+#
+# That keeps the D-Bus client out of a daemon that is built on its own, as
+# `scripts/dist-build.sh` and the initramfs build do it, one package for
+# each cargo call. Cargo unifies features across the packages of one build,
+# so a `minimald` built in the same call as `min` or `bep` (`just min`, a
+# workspace build or test) links the client. `just secret-service-links`
+# checks the single-package case.
+#
+# `tpm2-protocol` is with it: the encrypted file store (`file_items`) stands
+# in for Secret Service on a host that has none, so the same programs link
+# the TPM that seals its key.
+secret-service = ["dep:secret-service", "dep:zbus", "dep:zruntime", "dep:tpm2-protocol"]
+
+[[bin]]
+name = "bep"
+path = "src/main.rs"
+required-features = ["secret-service"]
+
+# These two start the `bep` binary.
+[[test]]
+name = "linux_custody"
+required-features = ["secret-service"]
+
+[[test]]
+name = "linux_custody_tpm_integration"
+required-features = ["secret-service"]
+
+# The encrypted file store against a software TPM.
+[[test]]
+name = "file_store_tpm_integration"
+required-features = ["secret-service"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -37,6 +75,20 @@ tokio-util = { workspace = true, features = ["io-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# Secret Service over D-Bus (`secret_items`).
+# rt-default: zbus runs on its own executor, which each call drives on the
+# calling thread until the call ends, so no tokio runtime is involved.
+# crypto-rust: the encrypted session that Secret Service providers offer
+# (dh-ietf1024-sha256-aes128-cbc-pkcs7), with no OpenSSL.
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "6.0.0", optional = true, default-features = false, features = ["rt-default", "crypto-rust"] }
+zbus = { version = "6", optional = true, default-features = false, features = ["default-rt"] }
+zruntime = { version = "0.2", optional = true, default-features = false, features = ["helper"] }
+# The TPM that seals the file store's key (`sealed_tpm`): the encoding of
+# TPM 2.0 commands and responses. It has no dependencies and links no system
+# library, so the static release build carries it.
+tpm2-protocol = { version = "1.2.5", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

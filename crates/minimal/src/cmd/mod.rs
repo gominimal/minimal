@@ -19,7 +19,7 @@ use crate::*;
 
 mod admin;
 mod auth;
-mod box_audit;
+pub(crate) mod box_audit;
 mod box_spec;
 // `boxes.rs` is mounted under another name: see its module docs.
 #[path = "boxes.rs"]
@@ -42,6 +42,7 @@ pub(crate) use box_verbs::{daemon_host_kind, vm_host_control_sock, withdraw_box_
 // The `min box spec` render, for the in-process daemon tests.
 #[cfg(test)]
 pub(crate) use box_spec::box_spec_to;
+pub(crate) use box_spec::one_line_string;
 
 pub use admin::*;
 pub use auth::{cmd_auth_login, cmd_auth_logout, cmd_auth_status};
@@ -1012,7 +1013,18 @@ pub(crate) async fn list_sessions_version_gated(
 /// Ensure the minimald daemon is running, autospawning it if necessary.
 pub(crate) fn ensure_daemon(global: &GlobalArgs) -> Result<(), anyhow::Error> {
     autospawn::ensure_daemon_running(global.use_minvmd(), global.minimal_dir.as_deref())
-        .context("Failed to ensure the minimald daemon is running")
+        .map_err(daemon_start_error)
+}
+
+/// The error for a daemon that did not start. A refusal of a newer box
+/// state is the whole message: it is not a daemon fault, so it takes no
+/// "Failed to ensure" lead.
+fn daemon_start_error(error: std::io::Error) -> anyhow::Error {
+    if autospawn::is_state_refusal(&error) {
+        anyhow::Error::new(error)
+    } else {
+        anyhow::Error::new(error).context("Failed to ensure the minimald daemon is running")
+    }
 }
 
 /// Prompt the user with a yes/no question on stderr.
@@ -1733,6 +1745,29 @@ impl SessionRpc {
 mod tests {
     use crate::{SessionRpc, session_rpc_failed};
 
+    /// A refusal of a newer box state prints as the whole error, with no
+    /// "Failed to ensure" lead. Any other start failure keeps the lead.
+    #[test]
+    fn a_state_refusal_prints_without_the_daemon_lead() {
+        let refusal = format!(
+            "{}/home/u/.local/state/minimal. That state has format version 2. This min reads \
+             format version 1 or older, and it changed nothing. Install the newer min, then \
+             run your command again.",
+            boxes::store::NEWER_STATE_FORMAT_LEAD
+        );
+        let error = super::daemon_start_error(std::io::Error::other(
+            crate::autospawn::StateRefusal(refusal.clone()),
+        ));
+        assert_eq!(format!("{error:#}"), refusal);
+
+        let error =
+            super::daemon_start_error(std::io::Error::other("minimald run --detach failed"));
+        assert_eq!(
+            format!("{error:#}"),
+            "Failed to ensure the minimald daemon is running: minimald run --detach failed"
+        );
+    }
+
     /// The native-boxes notice prints after a command that reaches a
     /// provider, never after a helper that ssh or the shell runs, and
     /// `proxy --socket` needs no provider at all.
@@ -1843,11 +1878,16 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,
             attrs: Default::default(),
+            project_name: None,
+            entry: None,
+            name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         super::withdraw_interrupted_box(Some(control_sock), &record, &guard.host_ip_box_id).await;
         let requests = server.join().unwrap();

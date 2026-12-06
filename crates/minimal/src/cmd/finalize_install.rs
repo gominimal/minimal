@@ -49,6 +49,55 @@ const DAEMON_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs
 /// The KVM item's id, read by the run to pick its closing line.
 pub(crate) const KVM_ID: &str = "kvm-group";
 
+/// The last line of a completed run that added the operator to the group
+/// of the TPM device: a membership is read at login.
+pub(crate) const TPM_NEEDS_LOGIN: &str = "TPM device group membership starts at your next login: log out and back in, or restart the \
+     daemon from a new login.";
+
+/// The TPM device item's id, read by the run to pick its closing line.
+pub(crate) const TPM_ID: &str = "tpm-group";
+
+/// What a command says after it names an encrypted file store whose key is
+/// in a file, on a host where the TPM device item is missing: the command
+/// that changes it, and what that command does and does not change.
+pub(crate) const TPM_ACCESS_NOTE: &str = "`min finalize-install --tpm` adds you to the group \
+     that can open this machine's TPM. From your next login, the TPM seals the key of each \
+     encrypted file store that Minimal makes, unless its owner hierarchy has a password and it \
+     keeps no persistent storage key. The group lets every program you run send the TPM any \
+     command, which on a TPM whose owner and lockout hierarchies have no password includes \
+     clearing it, and that destroys the other keys sealed to it. The store that exists now keeps \
+     its key in a file.";
+
+/// [`TPM_ACCESS_NOTE`] when `item`, this host's TPM device item, is
+/// missing: the device is there, it does not open for this user, and the
+/// script has a step that opens it. No note when the device opens, when
+/// the host has none, and when no step opens it.
+pub(crate) fn tpm_access_note_over(item: Option<&Item>) -> Option<&'static str> {
+    item.filter(|item| item.id == TPM_ID && item.state == ItemState::Missing)
+        .map(|_| TPM_ACCESS_NOTE)
+}
+
+/// [`tpm_access_note_over`] this host's TPM device item. A unit test reads
+/// no device of the host it runs on, so it gets no note.
+pub(crate) fn tpm_access_note() -> Option<&'static str> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        tpm_access_note_over(linux::tpm_item_on_this_host().as_ref())
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        None
+    }
+}
+
+/// [`tpm_access_note`] as a sentence that follows another on one line, or
+/// nothing.
+pub(crate) fn tpm_access_sentence() -> String {
+    tpm_access_note()
+        .map(|note| format!(" {note}"))
+        .unwrap_or_default()
+}
+
 /// One item's state on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,10 +260,17 @@ impl Plan {
         self.missing().any(|item| item.id == KVM_ID)
     }
 
-    /// Whether the script installs an item other than the `kvm` group:
+    /// Whether the script adds the operator to the group of the TPM
+    /// device, which adds a closing line: a membership is read at login.
+    pub(crate) fn adds_tpm_group(&self) -> bool {
+        self.missing().any(|item| item.id == TPM_ID)
+    }
+
+    /// Whether the script installs an item other than a group membership:
     /// one a running box picks up at its next start.
     pub(crate) fn installs_other_items(&self) -> bool {
-        self.missing().any(|item| item.id != KVM_ID)
+        self.missing()
+            .any(|item| item.id != KVM_ID && item.id != TPM_ID)
     }
 
     /// The one script a run executes and `--show --script` prints: one
@@ -275,10 +331,22 @@ impl Plan {
         Some(script)
     }
 
-    /// The summary: a ✓/✗ line per item, what a missing one costs today
-    /// and what the step changes, and the items no script can fix under
-    /// their own heading. [`FINISHED`] alone on a finished host.
+    /// The summary `--show` prints: a ✓/✗ line per item, what a missing one
+    /// costs today and what the step changes, and the items no script can
+    /// fix under their own heading. [`FINISHED`] alone on a finished host.
     pub(crate) fn summary(&self) -> String {
+        self.render(true)
+    }
+
+    /// The summary a run prints before it elevates, and `--show --script`
+    /// prints beside the script: [`Plan::summary`] without what each step
+    /// changes. `--show` and the script itself say that.
+    pub(crate) fn brief(&self) -> String {
+        self.render(false)
+    }
+
+    fn render(&self, detail: bool) -> String {
+        let today_label = if detail { "today: " } else { "" };
         if self.finished() {
             return format!("{FINISHED}\n");
         }
@@ -298,10 +366,12 @@ impl Plan {
                 _ => {
                     out.push_str(&format!("  ✗ {}\n", item.label));
                     match (&item.today, item.today_list.as_slice()) {
-                        (Some(today), []) => out.push_str(&format!("      today: {today}\n")),
+                        (Some(today), []) => {
+                            out.push_str(&format!("      {today_label}{today}\n"));
+                        }
                         (Some(_), list) => {
                             out.push_str(&format!(
-                                "      today: {} thing{} to fix:\n",
+                                "      {today_label}{} thing{} to fix:\n",
                                 list.len(),
                                 if list.len() == 1 { "" } else { "s" }
                             ));
@@ -311,7 +381,7 @@ impl Plan {
                         }
                         (None, _) => {}
                     }
-                    if let Some(step) = &item.step {
+                    if let Some(step) = item.step.as_ref().filter(|_| detail) {
                         out.push_str(&format!("      this step: {step}\n"));
                     }
                 }
@@ -398,7 +468,7 @@ pub async fn cmd_finalize_install(
     if args.undo {
         return cmd_finalize_install_undo(args.show);
     }
-    let plan = plan_for_this_host(global, args.ct_mark_mask).await;
+    let plan = plan_for_this_host(global, args.ct_mark_mask, args.tpm).await;
     if args.json {
         println!("{}", plan.json());
         if plan.exit_code() != 0 {
@@ -408,7 +478,7 @@ pub async fn cmd_finalize_install(
     }
     if args.show {
         if args.script {
-            eprint!("{}", plan.summary());
+            eprint!("{}", plan.brief());
             if let Some(script) = plan.script() {
                 print!("{script}");
             }
@@ -417,7 +487,7 @@ pub async fn cmd_finalize_install(
         }
         return Ok(());
     }
-    print!("{}", plan.summary());
+    print!("{}", plan.brief());
     let Some(script) = plan.script() else {
         // Nothing a script can do here: a finished host (exit 0), or one
         // whose every open item is blocked or waiting (exit 1).
@@ -437,15 +507,30 @@ pub async fn cmd_finalize_install(
         // A step that refuses ends the script, and a step that ran ahead of
         // it can still have installed its item. The host is read again, so
         // each item the script carried reports its own result.
-        let after = plan_for_this_host(global, args.ct_mark_mask).await;
+        let after = plan_for_this_host(global, args.ct_mark_mask, args.tpm).await;
         eprint!("{}", run_report(&plan, &after));
         exit(status.code().unwrap_or(1));
     }
+    print!("{}", installed_lines(&plan));
     print!(
         "{}",
-        closing_lines(plan.installs_other_items(), plan.adds_kvm_group())
+        closing_lines(
+            plan.installs_other_items(),
+            plan.adds_kvm_group(),
+            plan.adds_tpm_group()
+        )
     );
     Ok(())
+}
+
+/// The lines a completed run prints before its closing lines: one `✓` line
+/// for each item the script carried, in the form [`run_report`] gives an
+/// installed item. The script is `set -e` and carries every missing item,
+/// so an exit of 0 means each one's step ran (#3939).
+pub(crate) fn installed_lines(ran: &Plan) -> String {
+    ran.missing()
+        .map(|item| format!("  ✓ {}: installed\n", item.label))
+        .collect()
 }
 
 /// What a run whose script stopped with an error reports: one line per
@@ -469,10 +554,15 @@ pub(crate) fn run_report(ran: &Plan, after: &Plan) -> String {
 }
 
 /// The lines a completed run ends with: [`PICKED_UP`] when the script
-/// installed items other than the `kvm` group, [`NEEDS_LOGIN`] when it
-/// added the operator to that group, both — items line first, the login
-/// line last — when both apply.
-pub(crate) fn closing_lines(installed_other_items: bool, added_kvm_group: bool) -> String {
+/// installed items other than a group membership, [`NEEDS_LOGIN`] when it
+/// added the operator to the `kvm` group, both — items line first, the
+/// login line last — when both apply. [`TPM_NEEDS_LOGIN`] follows when it
+/// added the operator to the group of the TPM device.
+pub(crate) fn closing_lines(
+    installed_other_items: bool,
+    added_kvm_group: bool,
+    added_tpm_group: bool,
+) -> String {
     let mut out = String::new();
     if installed_other_items {
         out.push_str(PICKED_UP);
@@ -480,6 +570,10 @@ pub(crate) fn closing_lines(installed_other_items: bool, added_kvm_group: bool) 
     }
     if added_kvm_group {
         out.push_str(NEEDS_LOGIN);
+        out.push('\n');
+    }
+    if added_tpm_group {
+        out.push_str(TPM_NEEDS_LOGIN);
         out.push('\n');
     }
     out
@@ -602,10 +696,11 @@ fn run_script_as_root(
 
 /// Every item this host has, probed in the order the summary lists them.
 /// `ct_mark_mask` is `--ct-mark-mask`, the bits the classifier step uses.
-async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> Plan {
+/// `tpm` is `--tpm`: the TPM device item is in the plan only with it.
+async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>, tpm: bool) -> Plan {
     // The names item sits after the user-namespace profile, ahead of the
     // `kvm` group or the classifier tree and its QUIC block helper.
-    let mut items = other_items_for_this_host(global, ct_mark_mask);
+    let mut items = other_items_for_this_host(global, ct_mark_mask, tpm);
     let at = items
         .iter()
         .take_while(|item| item.id == "userns-profile")
@@ -623,11 +718,19 @@ async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> P
 /// `kvm` group item when `/dev/kvm` is there but does not open for this
 /// user: joining the group is what makes the VM provider the default
 /// ([`crate::hosts::resolve_default_provider`]). The host line leaves that
-/// item out ([`host_install_for_this_host`]). [`plan_for_this_host`] slots the names item in among them
+/// item out ([`host_install_for_this_host`]). Last, with `tpm` (`--tpm`)
+/// on a host that has a TPM device, comes the membership of that device's
+/// group. The membership lets every program of the user send the TPM any
+/// command, so it is never in the plan unless asked for, and the host line
+/// never asks. [`plan_for_this_host`] slots the names item in among them
 /// and the host line ([`host_install_for_this_host`]) reads them whole, so
 /// the two read the same items by construction. Every item is Linux-only,
 /// so a macOS host reads none.
-fn other_items_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> Vec<Item> {
+fn other_items_for_this_host(
+    global: &GlobalArgs,
+    ct_mark_mask: Option<u32>,
+    tpm: bool,
+) -> Vec<Item> {
     let mut items = Vec::new();
     #[cfg(target_os = "linux")]
     {
@@ -647,9 +750,12 @@ fn other_items_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> 
                 items.push(linux::native_kvm_item(linux::kvm_item_on_this_host(kvm)));
             }
         }
+        if tpm {
+            items.extend(linux::tpm_item_on_this_host());
+        }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (global, ct_mark_mask);
+    let _ = (global, ct_mark_mask, tpm);
     items
 }
 
@@ -664,7 +770,7 @@ pub(crate) fn host_install_for_this_host(global: &GlobalArgs) -> crate::resolver
         // A native host's `kvm` item is an offer, not unfinished setup: the
         // native provider runs without it, so it never turns the host line
         // into a note on a healthy start.
-        other_items_unfinished: other_items_for_this_host(global, None)
+        other_items_unfinished: other_items_for_this_host(global, None, false)
             .iter()
             .filter(|item| global.use_minvmd() || item.id != KVM_ID)
             .any(|item| item.state != ItemState::Done),
@@ -896,7 +1002,7 @@ pub(crate) mod linux {
         CLASSIFIER_SCRIPT, CLASSIFIER_SCRIPT_HEREDOC, CLASSIFIER_SYSTEMD_UNIT,
         CLASSIFIER_TREE_RECORD, CLASSIFIER_TREE_ROOT, CLASSIFIER_UNIT_SERVICE_PATH,
         KVM_GROUP_RECORD, LEGACY_PLACE_UNIT_PATH_PATH, LEGACY_PLACE_UNIT_SERVICE_PATH,
-        PLACE_SYSTEMD_UNIT, PLACE_UNIT_SERVICE_PATH, PLACE_UNIT_SOCKET_PATH,
+        PLACE_SYSTEMD_UNIT, PLACE_UNIT_SERVICE_PATH, PLACE_UNIT_SOCKET_PATH, TPM_GROUP_RECORD,
     };
     use paths::PLACE_REQUEST_SOCKET;
 
@@ -944,6 +1050,12 @@ pub(crate) mod linux {
     /// [`DAEMON_RUNNING_NOTE`] for any other outcome, on a host where it
     /// installed the socket unit that places the restarted daemon.
     pub(crate) const PLACE_NO_HOLDER: &str = "no process holds ";
+
+    /// The `case` pattern for the lines the step's `--place-listener` prints
+    /// about a holder it did not place. The classifier block prints these
+    /// lines from a placement that succeeded, and drops the progress lines.
+    pub(crate) const PLACE_UNPLACED_LINES: &str =
+        "'left '*' alone: '* | 'could not place '* | 'every holder of '*";
 
     pub(crate) const USERNS_ID: &str = "userns-profile";
     const USERNS_LABEL: &str = "the private sandbox every box runs in";
@@ -1521,7 +1633,7 @@ pub(crate) mod linux {
              [ ! -e {CLASSIFIER_PROGRAM_PATH} ] || cp -p {CLASSIFIER_PROGRAM_PATH} \
              {CLASSIFIER_PROGRAM_PATH}.prev\n\
              mv -f {CLASSIFIER_PROGRAM_PATH}.new {CLASSIFIER_PROGRAM_PATH}\n\
-             if {CLASSIFIER_PROGRAM_PATH} --user '{operator}'{mask}; then\n\
+             if {CLASSIFIER_QUIET} {CLASSIFIER_PROGRAM_PATH} --user '{operator}'{mask}; then\n\
              \x20 rm -f {CLASSIFIER_PROGRAM_PATH}.prev\n\
              else\n\
              \x20 classifier_status=$?\n\
@@ -1594,8 +1706,8 @@ pub(crate) mod linux {
              chmod 0644 {CLASSIFIER_UNIT_SERVICE_PATH} {PLACE_UNIT_SERVICE_PATH} \
              {PLACE_UNIT_SOCKET_PATH}\n\
              systemctl daemon-reload\n\
-             systemctl enable {CLASSIFIER_SYSTEMD_UNIT}.service\n\
-             systemctl enable --now {PLACE_SYSTEMD_UNIT}.socket\n\
+             systemctl enable --quiet {CLASSIFIER_SYSTEMD_UNIT}.service\n\
+             systemctl enable --quiet --now {PLACE_SYSTEMD_UNIT}.socket\n\
              place_units=yes\n\
              fi\n\
              # The daemon that may already be listening is placed now; later starts ask\n\
@@ -1603,12 +1715,20 @@ pub(crate) mod linux {
              # step installed, so the run says how to make it read the machine again: a\n\
              # restart, which the socket unit places. Without the units a restarted\n\
              # daemon stands outside its leaf, so the run does not advise one. A placement\n\
-             # that fails still prints what it said, and the run exits with its status.\n\
+             # that fails prints what it said, and the run exits with its status. One\n\
+             # that succeeds prints only the lines about a holder it did not place.\n\
              place_status=0\n\
              place_out=$({CLASSIFIER_PROGRAM_PATH} --user '{operator}' \
              --place-listener '{socket}') || place_status=$?\n\
-             printf '%s\\n' \"$place_out\"\n\
-             [ \"$place_status\" -eq 0 ] || exit \"$place_status\"\n\
+             if [ \"$place_status\" -ne 0 ]; then\n\
+             \x20 printf '%s\\n' \"$place_out\"\n\
+             \x20 exit \"$place_status\"\n\
+             fi\n\
+             printf '%s\\n' \"$place_out\" | while IFS= read -r place_line; do\n\
+             \x20 case \"$place_line\" in\n\
+             \x20 {PLACE_UNPLACED_LINES}) printf '%s\\n' \"$place_line\" ;;\n\
+             \x20 esac\n\
+             done\n\
              case \"$place_units:$place_out\" in\n\
              no:*) ;;\n\
              *'{PLACE_NO_HOLDER}'*) ;;\n\
@@ -1735,6 +1855,11 @@ pub(crate) mod linux {
         }
     }
 
+    /// The setting the script runs the classifier step under, so the step
+    /// prints its warnings and errors and not its progress. The placement
+    /// call runs without it, because the script reads what that call prints.
+    const CLASSIFIER_QUIET: &str = "MINIMAL_CLASSIFIER_QUIET=1";
+
     /// The QUIC block helper's block: the classifier step's helper-only
     /// mode, from a staged copy of the bytes this binary carries. The copy
     /// the boot unit runs is left alone, and the staged copy is removed
@@ -1752,7 +1877,7 @@ pub(crate) mod linux {
              {CLASSIFIER_SCRIPT_HEREDOC}\n\
              chmod 0755 {staged}\n\
              quic443_status=0\n\
-             {staged} --user '{operator}' --quic443-helper-only || quic443_status=$?\n\
+             {CLASSIFIER_QUIET} {staged} --user '{operator}' --quic443-helper-only || quic443_status=$?\n\
              rm -f {staged}\n"
         )
     }
@@ -2097,10 +2222,16 @@ pub(crate) mod linux {
     /// Whether `group` (the `/etc/group` text) lists `operator` as a member
     /// of `kvm`: a membership the running login does not carry yet.
     pub(crate) fn in_kvm_group(group: &str, operator: &str) -> bool {
+        in_group(group, "kvm", operator)
+    }
+
+    /// Whether `group` (the `/etc/group` text) lists `operator` as a member
+    /// of the group `name`.
+    pub(crate) fn in_group(group: &str, name: &str, operator: &str) -> bool {
         !operator.is_empty()
             && group.lines().any(|line| {
                 let mut fields = line.split(':');
-                fields.next() == Some("kvm")
+                fields.next() == Some(name)
                     && fields
                         .nth(2)
                         .is_some_and(|members| members.split(',').any(|m| m == operator))
@@ -2148,6 +2279,139 @@ pub(crate) mod linux {
         let operator = crate::resolver::operator_name();
         let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
         kvm_item_over(open, &operator, in_kvm_group(&group, &operator))
+    }
+
+    // ── The TPM device ──────────────────────────────────────────────────────
+
+    const TPM_LABEL: &str = "TPM access for the key of Minimal's encrypted file store";
+
+    /// The TPM device the encrypted file store's key is sealed through:
+    /// the kernel's resource manager (`bep::sealed_tpm`).
+    pub(crate) const TPM_DEVICE: &str = "/dev/tpmrm0";
+
+    /// The TPM device item over the result of opening the device for
+    /// reading and writing, or `None` on a host with no TPM device, which
+    /// has nothing to join. Done when the device opens. Missing on
+    /// `EACCES`: the step adds `operator` to `group`, the device's own
+    /// group, read from the device node and never assumed. Blocked when
+    /// the device gives no group access (`group` is `None`), when the
+    /// group database lists the operator already and only a new login is
+    /// missing, or on any other error, named.
+    pub(crate) fn tpm_item_over(
+        open: Result<(), std::io::Error>,
+        group: Option<&str>,
+        operator: &str,
+        already_member: bool,
+    ) -> Option<Item> {
+        let cannot = |cause: String| Some(Item::cannot(TPM_ID, TPM_LABEL, cause));
+        match open {
+            Ok(()) => Some(Item::done(TPM_ID, TPM_LABEL)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let Some(group) = group else {
+                    return cannot(format!(
+                        "{TPM_DEVICE} does not open for you, and it gives no group other than \
+                         root's both read and write access, so no group membership opens it"
+                    ));
+                };
+                if operator.is_empty() {
+                    return cannot(format!(
+                        "could not read this process's user name, so there is no account to \
+                         add to the {group} group"
+                    ));
+                }
+                if already_member {
+                    return cannot(format!(
+                        "{operator} is in the {group} group already, but this login predates \
+                         it; log out and back in and {TPM_DEVICE} opens"
+                    ));
+                }
+                if operator.contains(['\'', '\n', ' ']) {
+                    return cannot(format!(
+                        "this process's user name ({operator:?}) holds a quote, a space or a \
+                         newline, which the script cannot quote; add the account to the \
+                         {group} group by hand"
+                    ));
+                }
+                if !group
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    return cannot(format!(
+                        "the group of {TPM_DEVICE} ({group:?}) has a name the script cannot \
+                         quote; add {operator} to it by hand"
+                    ));
+                }
+                Some(Item::missing(
+                    TPM_ID,
+                    TPM_LABEL,
+                    format!(
+                        "{TPM_DEVICE} does not open for {operator}, so an encrypted file \
+                         store that Minimal makes keeps its key in a file"
+                    ),
+                    format!(
+                        "adds {operator} to the {group} group, which owns {TPM_DEVICE} (it \
+                         takes effect at your next login). The TPM then seals the key of an \
+                         encrypted file store that Minimal makes after that login, so a copy of \
+                         your home directory does not decrypt on another machine, unless the \
+                         TPM's owner hierarchy has a password and the TPM keeps no persistent \
+                         storage key. A store that has its key in a file keeps it there. The \
+                         group lets every program you run send the TPM any command. On a TPM \
+                         whose owner and lockout hierarchies have no password, that includes \
+                         clearing the TPM, which destroys other keys sealed to it, such as a \
+                         disk-unlock binding"
+                    ),
+                    format!(
+                        "# TPM access: the group of {TPM_DEVICE} may open the TPM, which seals \
+                         the key\n\
+                         # of Minimal's encrypted file store. The record names the group and \
+                         who was\n\
+                         # added, one pair per line, so --undo takes back only those. A\n\
+                         # membership that is there already is not the step's, and is not\n\
+                         # recorded.\n\
+                         if ! id -nG '{operator}' | tr ' ' '\\n' | grep -qxF '{group}' ; then\n\
+                         \x20 usermod -aG '{group}' '{operator}'\n\
+                         \x20 mkdir -p /var/lib/minimal\n\
+                         \x20 grep -qxF '{group} {operator}' {TPM_GROUP_RECORD} 2>/dev/null || \
+                         printf '%s\\n' '{group} {operator}' >> {TPM_GROUP_RECORD}\n\
+                         fi\n"
+                    ),
+                ))
+            }
+            Err(err) => cannot(format!("opening {TPM_DEVICE}: {err}")),
+        }
+    }
+
+    /// The name of the group that may open a device with this owning
+    /// group id and mode, looked up in `group` (the `/etc/group` text).
+    /// `None` when the group has no read and write access, when it is
+    /// root's group, or when no line names it.
+    pub(crate) fn device_group(group: &str, gid: u32, mode: u32) -> Option<&str> {
+        if gid == 0 || mode & 0o060 != 0o060 {
+            return None;
+        }
+        group.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            (fields.nth(1)?.parse() == Ok(gid) && !name.is_empty()).then_some(name)
+        })
+    }
+
+    /// [`tpm_item_over`] this host's reads.
+    pub(crate) fn tpm_item_on_this_host() -> Option<Item> {
+        use std::os::unix::fs::MetadataExt as _;
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(TPM_DEVICE)
+            .map(|_| ());
+        let operator = crate::resolver::operator_name();
+        let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
+        let name = std::fs::metadata(TPM_DEVICE)
+            .ok()
+            .and_then(|meta| device_group(&group, meta.gid(), meta.mode()));
+        let member = name.is_some_and(|name| in_group(&group, name, &operator));
+        tpm_item_over(open, name, &operator, member)
     }
 
     // ── The VM's own users (formerly BEP-047, gominimal/inbox#1184) ────────
@@ -2800,8 +3064,13 @@ mod tests {
     /// pick-up line.
     #[test]
     fn finalize_install_kvm_group_closing_line_names_a_new_login() {
-        let closing =
-            |plan: &Plan| closing_lines(plan.installs_other_items(), plan.adds_kvm_group());
+        let closing = |plan: &Plan| {
+            closing_lines(
+                plan.installs_other_items(),
+                plan.adds_kvm_group(),
+                plan.adds_tpm_group(),
+            )
+        };
         // The kvm group alone: the login line only.
         let kvm_only = Plan {
             items: vec![done("names"), missing(KVM_ID, "kvm")],
@@ -2825,6 +3094,66 @@ mod tests {
         };
         assert!(both.adds_kvm_group() && both.installs_other_items());
         assert_eq!(closing(&both), format!("{PICKED_UP}\n{NEEDS_LOGIN}\n"));
+        // The TPM device group: its own login line, after the others, and
+        // no line about running boxes for it alone.
+        let tpm_only = Plan {
+            items: vec![done("names"), missing(TPM_ID, "tpm")],
+        };
+        assert!(tpm_only.adds_tpm_group() && !tpm_only.installs_other_items());
+        assert_eq!(closing(&tpm_only), format!("{TPM_NEEDS_LOGIN}\n"));
+        assert_eq!(
+            TPM_NEEDS_LOGIN,
+            "TPM device group membership starts at your next login: log out and back in, or restart \
+             the daemon from a new login."
+        );
+        let all = Plan {
+            items: vec![
+                missing("names", "names"),
+                missing(KVM_ID, "kvm"),
+                missing(TPM_ID, "tpm"),
+            ],
+        };
+        assert_eq!(
+            closing(&all),
+            format!("{PICKED_UP}\n{NEEDS_LOGIN}\n{TPM_NEEDS_LOGIN}\n")
+        );
+    }
+
+    /// #3939: a completed run names each item it installed with a `✓` line,
+    /// in the form a stopped run gives an installed item, and names none
+    /// that was already done.
+    #[test]
+    fn finalize_install_success_names_each_installed_item() {
+        let plan = Plan {
+            items: vec![
+                Item::done("names", "a done item"),
+                Item::missing(
+                    "range",
+                    "the loopback IPs boxes use",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+                Item::missing(
+                    KVM_ID,
+                    "KVM access for the Linux VM provider",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            ],
+        };
+        assert_eq!(
+            installed_lines(&plan),
+            "  ✓ the loopback IPs boxes use: installed\n  \
+             ✓ KVM access for the Linux VM provider: installed\n"
+        );
+        assert_eq!(
+            installed_lines(&Plan {
+                items: vec![done("names")]
+            }),
+            ""
+        );
     }
 
     /// `--undo` takes `--show` only with `--script`: `--undo --show` alone
@@ -2837,6 +3166,7 @@ mod tests {
             json: false,
             undo,
             ct_mark_mask: None,
+            tpm: false,
         };
         assert!(undo_flags_refusal(&args(true, false, true)).is_some());
         assert_eq!(undo_flags_refusal(&args(true, true, true)), None);
@@ -2879,6 +3209,29 @@ mod tests {
             UNDO_SCRIPT_POINTER,
             "f=$(mktemp) && min finalize-install --undo --show --script > \"$f\" && sudo sh \"$f\""
         );
+    }
+
+    /// A run, and `--show --script`, print the short summary: a ✓ or ✗ per
+    /// item and what a missing one costs today, without what the step
+    /// changes.
+    #[test]
+    fn finalize_install_run_prints_the_summary_without_the_steps() {
+        let plan = Plan {
+            items: vec![
+                done("userns-profile"),
+                missing("names", "names"),
+                Item::waiting("kvm-group", "box names", "no daemon".to_string()),
+            ],
+        };
+        assert_eq!(
+            plan.brief(),
+            "install status on this machine:\n  ✓ a done item\n  ✗ a missing item\n      \
+             what it costs today\n  ✗ box names — waiting on a daemon (no daemon)\n"
+        );
+        let finished = Plan {
+            items: vec![done("names")],
+        };
+        assert_eq!(finished.brief(), finished.summary());
     }
 
     /// NET-122: `--show` names what is missing — a ✓ or ✗ per item, what a
@@ -3084,6 +3437,13 @@ mod tests {
                 requirement: None,
             },
         };
+        // The service an upgrade leaves behind speaks the protocol before
+        // this daemon's, and refuses the daemon on its channel.
+        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let previous = daemon - 1;
+        let behind = format!(
+            "the installed DNS service speaks protocol {previous}, not this daemon's {daemon}"
+        );
         for (service, fact) in [
             (
                 AnswererStep::NotRunning,
@@ -3093,6 +3453,13 @@ mod tests {
                 AnswererStep::CopyDiffers,
                 "the installed DNS service runs a different minzoned than the one this version \
                  of Minimal ships",
+            ),
+            (
+                AnswererStep::ProtocolMismatch {
+                    installed: Some(previous),
+                    daemon,
+                },
+                behind.as_str(),
             ),
         ] {
             let item = reinstall_item(&detection, port, Some(true), &verified(service))
@@ -3536,7 +3903,7 @@ mod tests {
         };
         let run = plan.script().expect("a script while items are missing");
         let program = format!(
-            "if {} --user 'alice'; then\n",
+            "if MINIMAL_CLASSIFIER_QUIET=1 {} --user 'alice'; then\n",
             crate::resolver::CLASSIFIER_PROGRAM_PATH
         );
         assert!(
@@ -3607,7 +3974,7 @@ mod tests {
             .expect("the helper's own block runs the helper-only mode");
         let classifier_at = script
             .find(&format!(
-                "\nif {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
+                "\nif MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
             ))
             .expect("the classifier step");
         assert!(
@@ -3712,7 +4079,7 @@ mod tests {
         assert!(
             helper_at
                 < at(&format!(
-                    "\nif {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
+                    "\nif MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
                 )),
             "the helper's block runs ahead of the classifier step: {script}"
         );
@@ -4128,7 +4495,8 @@ mod tests {
         let script = stale.script.expect("a stale copy carries the block");
         assert!(
             script.contains(&format!(
-                "\nif {CLASSIFIER_PROGRAM_PATH} --user 'alice' --ct-mark-mask 0x0c000000; then\n"
+                "\nif MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice' \
+                 --ct-mark-mask 0x0c000000; then\n"
             )),
             "the refresh runs the step with the recorded mask: {script}"
         );
@@ -4479,7 +4847,7 @@ mod tests {
         };
         use linux::{
             Cgroup2Mount, ClassifierFacts, DAEMON_RUNNING_NOTE, PLACE_NO_HOLDER,
-            classifier_item_over,
+            PLACE_UNPLACED_LINES, classifier_item_over,
         };
         use paths::PLACE_REQUEST_SOCKET;
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
@@ -4505,7 +4873,9 @@ mod tests {
             format!("{CLASSIFIER_SCRIPT}{CLASSIFIER_SCRIPT_HEREDOC}\n"),
             format!("chmod 0755 {CLASSIFIER_PROGRAM_PATH}.new\n"),
             format!("mv -f {CLASSIFIER_PROGRAM_PATH}.new {CLASSIFIER_PROGRAM_PATH}\n"),
-            format!("if {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"),
+            format!(
+                "if MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
+            ),
             format!(": > {CLASSIFIER_TREE_RECORD}\n"),
             format!("cat > {CLASSIFIER_UNIT_SERVICE_PATH} <<"),
             format!("ExecStart={CLASSIFIER_PROGRAM_PATH} --user 'alice'\n"),
@@ -4527,8 +4897,9 @@ mod tests {
             "WantedBy=sockets.target\n".to_string(),
             "WantedBy=multi-user.target\n".to_string(),
             "systemctl daemon-reload\n".to_string(),
-            "systemctl enable minimald-classifier.service\n".to_string(),
-            "systemctl enable --now minimald-place.socket\nplace_units=yes\nfi\n".to_string(),
+            "systemctl enable --quiet minimald-classifier.service\n".to_string(),
+            "systemctl enable --quiet --now minimald-place.socket\nplace_units=yes\nfi\n"
+                .to_string(),
             "if ! command -v systemctl >/dev/null 2>&1 ; then\n".to_string(),
             "  place_units=no\nelse\n".to_string(),
         ] {
@@ -4556,7 +4927,7 @@ mod tests {
         // to restart it when the socket unit will place the restarted daemon
         // (gominimal/inbox#1054).
         let (_, after_units) = unit_part
-            .rsplit_once("\nfi\n")
+            .split_once("place_units=yes\nfi\n")
             .expect("the unit guard closes");
         assert!(
             after_units.starts_with(&format!(
@@ -4565,13 +4936,21 @@ mod tests {
                  # step installed, so the run says how to make it read the machine again: a\n\
                  # restart, which the socket unit places. Without the units a restarted\n\
                  # daemon stands outside its leaf, so the run does not advise one. A placement\n\
-                 # that fails still prints what it said, and the run exits with its status.\n\
+                 # that fails prints what it said, and the run exits with its status. One\n\
+                 # that succeeds prints only the lines about a holder it did not place.\n\
                  place_status=0\n\
                  place_out=$({CLASSIFIER_PROGRAM_PATH} --user 'alice' --place-listener '{sock}') \
                  || place_status=$?\n"
             )) && after_units.ends_with(&format!(
-                "printf '%s\\n' \"$place_out\"\n\
-                 [ \"$place_status\" -eq 0 ] || exit \"$place_status\"\n\
+                "if [ \"$place_status\" -ne 0 ]; then\n\
+                 \x20 printf '%s\\n' \"$place_out\"\n\
+                 \x20 exit \"$place_status\"\n\
+                 fi\n\
+                 printf '%s\\n' \"$place_out\" | while IFS= read -r place_line; do\n\
+                 \x20 case \"$place_line\" in\n\
+                 \x20 {PLACE_UNPLACED_LINES}) printf '%s\\n' \"$place_line\" ;;\n\
+                 \x20 esac\n\
+                 done\n\
                  case \"$place_units:$place_out\" in\nno:*) ;;\n\
                  *'{PLACE_NO_HOLDER}'*) ;;\n*) echo '{DAEMON_RUNNING_NOTE}' ;;\nesac\n"
             )),
@@ -4635,7 +5014,7 @@ mod tests {
         use crate::resolver::{ANSWERER_PROGRAM_DIR, CLASSIFIER_SCRIPT};
         use linux::{
             Cgroup2Mount, ClassifierFacts, DAEMON_RUNNING_NOTE, PLACE_NO_HOLDER,
-            classifier_item_over,
+            PLACE_UNPLACED_LINES, classifier_item_over,
         };
         use std::os::unix::fs::PermissionsExt;
 
@@ -4782,9 +5161,9 @@ mod tests {
                           echo \"placed 4242 in the daemon leaf (it holds $4)\"\nexit 0\n";
         let (root, code, copy, units, printed) = run_block(installing, true, true);
         assert!(
-            printed.contains("placed 4242 in the daemon leaf")
+            !printed.contains("placed 4242 in the daemon leaf")
                 && printed.contains(DAEMON_RUNNING_NOTE),
-            "the placement's own lines print, then the restart note: {printed}"
+            "the restart note prints, and the placement's progress line does not: {printed}"
         );
         assert_eq!(code, Some(0));
         assert_eq!(
@@ -4803,17 +5182,37 @@ mod tests {
         assert!(root.path().join("var/finalize-install-classifier").exists());
         let log = std::fs::read_to_string(root.path().join("systemctl.log"))
             .expect("the units are enabled");
-        assert!(log.contains("enable --now minimald-place.socket"), "{log}");
+        assert!(
+            log.contains("enable --quiet --now minimald-place.socket"),
+            "{log}"
+        );
 
-        // No daemon holds the socket: the placement says so, and the run
-        // has no daemon to restart.
+        // No daemon holds the socket: the run has no daemon to restart, and
+        // prints nothing about the placement.
         let nobody = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || \
                       echo \"no process holds $4: nothing to place\"\nexit 0\n";
         let (_nobody, code, _, _, printed) = run_block(nobody, true, true);
         assert_eq!(code, Some(0));
         assert!(
-            printed.contains(PLACE_NO_HOLDER) && !printed.contains(DAEMON_RUNNING_NOTE),
+            !printed.contains(PLACE_NO_HOLDER) && !printed.contains(DAEMON_RUNNING_NOTE),
             "no daemon, no restart note: {printed}"
+        );
+        // A placement that succeeds and leaves a holder where it stands: the
+        // lines about that holder print, and the progress line does not.
+        let leaving = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || {\n\
+                       echo \"no holder of $4 was found on the first pass; scanned again\"\n\
+                       echo \"left 4243 alone: it holds $4 but its cgroup could not be read\"\n\
+                       echo \"could not place 4244 in the leaf: it has gone\"\n\
+                       echo \"every holder of $4 was left where it stands: nothing placed\"\n\
+                       }\nexit 0\n";
+        let (_leaving, code, _, _, printed) = run_block(leaving, true, true);
+        assert_eq!(code, Some(0));
+        assert!(
+            printed.contains("left 4243 alone: ")
+                && printed.contains("could not place 4244 ")
+                && printed.contains("every holder of ")
+                && !printed.contains("scanned again"),
+            "a holder left unplaced is reported: {printed}"
         );
         // A placement that fails: its own lines still print, the run exits
         // with its status, and there is no restart note.
@@ -4832,7 +5231,7 @@ mod tests {
         assert_eq!(code, Some(0));
         assert!(
             printed.contains("the placement socket is not installed")
-                && printed.contains("placed 4242 in the daemon leaf")
+                && !printed.contains("placed 4242 in the daemon leaf")
                 && !printed.contains(DAEMON_RUNNING_NOTE),
             "no units, no restart note: {printed}"
         );
@@ -4843,6 +5242,22 @@ mod tests {
             )),
             "the step still says {PLACE_NO_HOLDER:?} when no process holds the socket"
         );
+        // The lines the block prints from a placement are the ones the step
+        // prints about a holder it did not place.
+        assert_eq!(
+            PLACE_UNPLACED_LINES,
+            "'left '*' alone: '* | 'could not place '* | 'every holder of '*"
+        );
+        for line in [
+            "warn \"left $holder_pid alone: it holds $listener but ",
+            "warn \"could not place $holder_pid in $procs: ",
+            "warn \"every holder of $listener was left where it stands, ",
+        ] {
+            assert!(
+                CLASSIFIER_SCRIPT.contains(line),
+                "the step still prints {line:?}"
+            );
+        }
         // The note names the one command that stops the running boxes and then the daemon,
         // and the block can echo it whole.
         assert!(
@@ -4962,6 +5377,165 @@ mod tests {
         assert!(!in_kvm_group(group, "ali"));
         assert!(!in_kvm_group("kvm:x:108:\n", ""));
         assert!(!in_kvm_group("", "alice"));
+    }
+
+    /// The TPM device item's table: no item on a host with no TPM device,
+    /// done when the device opens, a step for the device's own group on
+    /// permission denied, and blocked where no group membership opens it.
+    #[test]
+    fn tpm_item_table() {
+        use linux::{device_group, tpm_item_over};
+        use std::io::{Error, ErrorKind};
+        let denied = || Err(Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(
+            tpm_item_over(Err(Error::from(ErrorKind::NotFound)), None, "alice", false),
+            None,
+            "a host with no TPM device has no item"
+        );
+        let done = tpm_item_over(Ok(()), Some("tss"), "alice", false).unwrap();
+        assert_eq!(done.state, ItemState::Done);
+        assert_eq!(done.id, "tpm-group");
+        assert_eq!(
+            done.label,
+            "TPM access for the key of Minimal's encrypted file store"
+        );
+
+        let missing = tpm_item_over(denied(), Some("tpmusers"), "alice", false).unwrap();
+        assert_eq!(missing.state, ItemState::Missing);
+        assert_eq!(
+            missing.today.as_deref(),
+            Some(
+                "/dev/tpmrm0 does not open for alice, so an encrypted file store that Minimal \
+                 makes keeps its key in a file"
+            )
+        );
+        assert_eq!(
+            missing.step.as_deref(),
+            Some(
+                "adds alice to the tpmusers group, which owns /dev/tpmrm0 (it takes effect at \
+                 your next login). The TPM then seals the key of an encrypted file store that \
+                 Minimal makes after that login, so a copy of your home directory does not \
+                 decrypt on another machine, unless the TPM's owner hierarchy has a password \
+                 and the TPM keeps no persistent storage key. A store that has its key in a \
+                 file keeps it there. The group lets every program you run send the TPM any \
+                 command. On a TPM whose owner and lockout hierarchies have no password, that \
+                 includes clearing the TPM, which destroys other keys sealed to it, such as a \
+                 disk-unlock binding"
+            )
+        );
+        let script = missing.script.unwrap();
+        assert!(
+            script.ends_with(
+                "if ! id -nG 'alice' | tr ' ' '\\n' | grep -qxF 'tpmusers' ; then\n\
+                 \x20 usermod -aG 'tpmusers' 'alice'\n\
+                 \x20 mkdir -p /var/lib/minimal\n\
+                 \x20 grep -qxF 'tpmusers alice' /var/lib/minimal/finalize-install-tpm-group \
+                 2>/dev/null || printf '%s\\n' 'tpmusers alice' >> \
+                 /var/lib/minimal/finalize-install-tpm-group\n\
+                 fi\n"
+            ),
+            "the step names the device's own group, and records only a membership it adds: \
+             {script}"
+        );
+
+        let cause = |item: Option<Item>| {
+            let item = item.unwrap();
+            assert_eq!(item.state, ItemState::Cannot);
+            assert!(item.script.is_none());
+            item.cause.unwrap()
+        };
+        assert_eq!(
+            cause(tpm_item_over(denied(), None, "alice", false)),
+            "/dev/tpmrm0 does not open for you, and it gives no group other than root's both \
+             read and write access, so no group membership opens it"
+        );
+        assert_eq!(
+            cause(tpm_item_over(denied(), Some("tss"), "alice", true)),
+            "alice is in the tss group already, but this login predates it; log out and back \
+             in and /dev/tpmrm0 opens"
+        );
+        assert!(
+            cause(tpm_item_over(denied(), Some("tss"), "", false))
+                .contains("could not read this process's user name")
+        );
+        assert!(
+            cause(tpm_item_over(denied(), Some("tss"), "al ice", false))
+                .contains("holds a quote, a space or a newline")
+        );
+        assert!(
+            cause(tpm_item_over(denied(), Some("t ss"), "alice", false))
+                .contains("has a name the script cannot quote")
+        );
+        assert_eq!(
+            cause(tpm_item_over(
+                Err(Error::from(ErrorKind::ResourceBusy)),
+                Some("tss"),
+                "alice",
+                false
+            )),
+            format!(
+                "opening /dev/tpmrm0: {}",
+                Error::from(ErrorKind::ResourceBusy)
+            )
+        );
+
+        // The group is the device node's own, by its group id.
+        let group = "root:x:0:\ntss:x:111:\ntpmusers:x:977:bob\n";
+        assert_eq!(device_group(group, 111, 0o020_660), Some("tss"));
+        assert_eq!(device_group(group, 977, 0o020_660), Some("tpmusers"));
+        assert_eq!(
+            device_group(group, 0, 0o020_660),
+            None,
+            "never root's group"
+        );
+        assert_eq!(device_group(group, 111, 0o020_600), None, "no group access");
+        assert_eq!(device_group(group, 111, 0o020_640), None, "no group write");
+        assert_eq!(
+            device_group(group, 5, 0o020_660),
+            None,
+            "a group with no name"
+        );
+    }
+
+    /// The note after a file-held key names `min finalize-install` only
+    /// where that command has a step that opens the TPM device.
+    #[test]
+    fn tpm_access_note_is_for_a_missing_tpm_item_alone() {
+        use linux::tpm_item_over;
+        use std::io::{Error, ErrorKind};
+        let denied = || Err(Error::from(ErrorKind::PermissionDenied));
+        let note = |item: Option<Item>| tpm_access_note_over(item.as_ref());
+        assert_eq!(
+            note(tpm_item_over(denied(), Some("tss"), "alice", false)),
+            Some(
+                "`min finalize-install --tpm` adds you to the group that can open this \
+                 machine's TPM. From your next login, the TPM seals the key of each encrypted \
+                 file store that Minimal makes, unless its owner hierarchy has a password and it \
+                 keeps no persistent storage key. The group lets every program you run send the \
+                 TPM any command, which on a TPM whose owner and lockout hierarchies have no \
+                 password includes clearing it, and that destroys the other keys sealed to it. \
+                 The store that exists now keeps its key in a file."
+            )
+        );
+        assert_eq!(
+            note(tpm_item_over(Ok(()), Some("tss"), "alice", false)),
+            None
+        );
+        assert_eq!(note(tpm_item_over(denied(), None, "alice", false)), None);
+        assert_eq!(
+            note(tpm_item_over(denied(), Some("tss"), "alice", true)),
+            None
+        );
+        assert_eq!(
+            note(tpm_item_over(
+                Err(Error::from(ErrorKind::NotFound)),
+                None,
+                "alice",
+                false
+            )),
+            None
+        );
+        assert_eq!(tpm_access_note_over(Some(&missing(KVM_ID, "kvm"))), None);
     }
 
     /// Formerly BEP-047 (gominimal/inbox#1184): the VM users item creates

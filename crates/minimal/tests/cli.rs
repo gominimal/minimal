@@ -245,157 +245,12 @@ fn ls_shows_shared_resource_pool() {
     };
     let mut out = Vec::new();
 
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        &resp,
-        None,
-        None,
-    )
-    .unwrap();
+    format_ls(&mut out, &resp, None, None).unwrap();
 
     let text = String::from_utf8(out).unwrap();
     assert!(
         text.starts_with("RESOURCE POOL:  8 CPU cores · 16 GiB memory · shared by 1 session\n\n")
     );
-}
-
-#[test]
-fn ls_table_exposes_project_path_and_status() {
-    let resp = ListSessionsResponse {
-        box_networks: Default::default(),
-        daemon_version: None,
-        daemon_epoch: None,
-        hostname_routing_unavailable: None,
-        hostname_proxy_port: None,
-        zone_answerer_port: None,
-        answerer_bound: false,
-        resource_pool: None,
-        sessions: vec![minimald_rpc::ListSessionsEntry {
-            id: SessionId::nil(),
-            name: Some("s1".to_string()),
-            project_path: Some(paths::HostAbsPath::try_new("/work/proj").unwrap()),
-            status: boxes::BoxState::Active,
-            git: None,
-            host_ip_enforcement: None,
-            shared_port_collisions: Vec::new(),
-            attrs: None,
-        }],
-    };
-    let mut out = Vec::new();
-
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        &resp,
-        None,
-        None,
-    )
-    .unwrap();
-
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("STATUS"), "header should list STATUS: {text}");
-    assert!(
-        text.contains("PROJECT PATH"),
-        "header should list PROJECT PATH: {text}"
-    );
-    assert!(text.contains("running"), "row should show status: {text}");
-    assert!(
-        text.contains("/work/proj"),
-        "row should show project path: {text}"
-    );
-}
-
-/// The cell under `column` in the row that contains `row_key`, read by
-/// the header's positions: `column` up to `next`, the column after it. A
-/// cell can hold spaces, so the row is not split on whitespace.
-fn ls_cell(text: &str, row_key: &str, column: &str, next: &str) -> String {
-    let header = text
-        .lines()
-        .find(|l| l.contains("SESSION ID"))
-        .unwrap_or_else(|| panic!("a header in:\n{text}"));
-    let start = header.find(column).expect("the column in the header");
-    let end = header.find(next).expect("the next column in the header");
-    let row = text
-        .lines()
-        .find(|l| l.contains(row_key) && !l.contains("SESSION ID"))
-        .unwrap_or_else(|| panic!("a row for {row_key} in:\n{text}"));
-    row[start..end].trim().to_string()
-}
-
-/// NET-079's proof names the listing, in `min session policy`'s words
-/// (T110): a host-address box that runs unenforced shows its posture with
-/// `; per-box enforcement none` in the human `min ls`, one decided per box
-/// shows its posture alone, and a box the daemon reports no posture for
-/// shows `-`.
-#[test]
-fn ls_table_shows_host_address_enforcement() {
-    let id = |n: u64| SessionId::parse_str(&format!("00000000-0000-0000-0000-{n:012}")).unwrap();
-    let entry = |name: &str, n: u64, enforcement| minimald_rpc::ListSessionsEntry {
-        id: id(n),
-        name: Some(name.to_string()),
-        project_path: Some(paths::HostAbsPath::try_new("/work/proj").unwrap()),
-        status: boxes::BoxState::Active,
-        git: None,
-        host_ip_enforcement: enforcement,
-        shared_port_collisions: Vec::new(),
-        attrs: None,
-    };
-    let posture = |posture| minimald_rpc::BoxNetworkFacts {
-        loopback_address: Some(std::net::Ipv4Addr::LOCALHOST),
-        egress_posture: Some(posture),
-        at_fallback: Some(true),
-    };
-    let resp = ListSessionsResponse {
-        box_networks: [
-            (id(1), posture(minimald_rpc::EgressPosture::DenyAll)),
-            (id(2), posture(minimald_rpc::EgressPosture::AllowAllDefault)),
-        ]
-        .into_iter()
-        .collect(),
-        daemon_version: None,
-        daemon_epoch: None,
-        hostname_routing_unavailable: None,
-        hostname_proxy_port: None,
-        zone_answerer_port: None,
-        answerer_bound: false,
-        resource_pool: None,
-        sessions: vec![
-            entry("decided", 1, Some(minimald_rpc::HostIpEnforcement::PerBox)),
-            entry("unenforced", 2, Some(minimald_rpc::HostIpEnforcement::None)),
-            entry("own-address", 3, None),
-        ],
-    };
-    let mut out = Vec::new();
-
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        &resp,
-        None,
-        None,
-    )
-    .unwrap();
-
-    let text = String::from_utf8(out).unwrap();
-    let egress = |name: &str| ls_cell(&text, name, "EGRESS", "TITLE");
-    assert_eq!(egress("decided"), "deny-all", "got:\n{text}");
-    assert_eq!(
-        egress("unenforced"),
-        "allow-all (default); per-box enforcement none",
-        "got:\n{text}"
-    );
-    assert_eq!(egress("own-address"), "-", "got:\n{text}");
-    assert!(!text.contains("per_box"), "got:\n{text}");
 }
 
 /// NET-129's listing half: a box that yields a declared port at a shared
@@ -450,263 +305,82 @@ fn ls_reports_yielded_shared_address_ports() {
              first.min.internal; not forwarded",
         ]
     );
-
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: true,
-        },
-        &resp,
-        None,
-        None,
-    )
-    .unwrap();
-    let document: Value = serde_json_lenient::from_slice(&out).unwrap();
-    let sessions = document["sessions"].as_array().unwrap();
-    assert!(
-        sessions[0].get("shared_port_collisions").is_none(),
-        "a box that yields nothing carries no key: {document}"
-    );
-    assert_eq!(
-        sessions[1]["shared_port_collisions"],
-        serde_json_lenient::json!([
-            {"port": 8080, "held_by": "first.min.internal"},
-            {"port": 9090, "held_by": "first.min.internal"},
-        ]),
-        "the yielding box lists each port and its holder: {document}"
-    );
 }
 
-/// The multi-VM table carries the same EGRESS cell, after the VM column
-/// each row leads with.
-#[test]
-fn ls_across_vms_table_shows_host_address_enforcement() {
-    let id = |n: u64| SessionId::parse_str(&format!("00000000-0000-0000-0000-{n:012}")).unwrap();
-    let entry = |name: &str, n: u64, enforcement| minimald_rpc::ListSessionsEntry {
-        id: id(n),
-        name: Some(name.to_string()),
-        project_path: Some(paths::HostAbsPath::try_new("/work/proj").unwrap()),
-        status: boxes::BoxState::Active,
-        git: None,
-        host_ip_enforcement: enforcement,
-        shared_port_collisions: Vec::new(),
-        attrs: None,
-    };
-    let posture = |n: u64, posture| {
-        (
-            id(n),
-            minimald_rpc::BoxNetworkFacts {
-                loopback_address: None,
-                egress_posture: Some(posture),
-                at_fallback: None,
-            },
-        )
-    };
-    let listing = |vm: &str, sessions, box_networks| VmListing {
-        vm: vm.to_string(),
-        resp: ListSessionsResponse {
-            box_networks,
-            daemon_version: None,
-            daemon_epoch: None,
-            hostname_routing_unavailable: None,
-            hostname_proxy_port: None,
-            zone_answerer_port: None,
-            answerer_bound: false,
-            resource_pool: None,
-            sessions,
-        },
-        control_sock: None,
-        running: true,
-    };
-    let listings = vec![
-        listing(
-            "default",
-            vec![
-                entry("decided", 1, Some(minimald_rpc::HostIpEnforcement::PerBox)),
-                entry("own-address", 3, None),
-            ],
-            [posture(1, minimald_rpc::EgressPosture::AllowAllDefault)]
-                .into_iter()
-                .collect(),
-        ),
-        listing(
-            "alpha",
-            vec![entry(
-                "unenforced",
-                2,
-                Some(minimald_rpc::HostIpEnforcement::None),
-            )],
-            [posture(2, minimald_rpc::EgressPosture::DeclaredRules)]
-                .into_iter()
-                .collect(),
-        ),
-    ];
-    let mut out = Vec::new();
-
-    format_ls_across_vms(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        &listings,
-        &[None, None],
-        &[None, None],
-    )
-    .unwrap();
-
-    let text = String::from_utf8(out).unwrap();
-    let egress = |name: &str| ls_cell(&text, name, "EGRESS", "TITLE");
-    assert_eq!(egress("decided"), "allow-all (default)", "got:\n{text}");
-    assert_eq!(
-        egress("unenforced"),
-        "declared rules; per-box enforcement none",
-        "got:\n{text}"
-    );
-    assert_eq!(egress("own-address"), "-", "got:\n{text}");
-    assert_eq!(ls_cell(&text, "decided", "ADDRESS", "STATUS"), "-");
-}
-
+/// `min ls` with no box prints the host rows, then the empty listing's
+/// line, as `min box list --all` does (gominimal/minimal#3937).
 #[tokio::test]
 async fn ls_empty() {
     let (_daemon, args) = setup().await;
-    let mut client = connect_daemon(&args).await.unwrap();
-    use minimald_rpc::ListSessions;
-    let resp = client.oneshot_rpc::<ListSessions>(()).await.unwrap();
-
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    ls_on(
+        &args,
         &LsArgs {
-            raw: false,
             json: false,
+            output: None,
         },
-        &resp,
-        None,
-        None,
+        &mut out,
+        &mut err,
     )
+    .await
     .unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("No active sessions."));
+    assert!(text.ends_with("No boxes on this machine.\n"), "{text}");
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
 }
 
-#[tokio::test]
-async fn ls_raw_empty() {
-    let (_daemon, args) = setup().await;
-    let mut client = connect_daemon(&args).await.unwrap();
-    use minimald_rpc::ListSessions;
-    let resp = client.oneshot_rpc::<ListSessions>(()).await.unwrap();
-
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: true,
-            json: false,
-        },
-        &resp,
-        None,
-        None,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    assert!(
-        text.is_empty(),
-        "raw output should be empty with no sessions"
-    );
-}
-
+/// `min ls --json` with no box is the empty `min/v1/box` array, and
+/// nothing else (gominimal/minimal#3937).
 #[tokio::test]
 async fn ls_json_empty() {
     let (_daemon, args) = setup().await;
-    let mut client = connect_daemon(&args).await.unwrap();
-    use minimald_rpc::ListSessions;
-    let resp = client.oneshot_rpc::<ListSessions>(()).await.unwrap();
-
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    ls_on(
+        &args,
         &LsArgs {
-            raw: false,
             json: true,
+            output: None,
         },
-        &resp,
-        None,
-        None,
+        &mut out,
+        &mut err,
     )
+    .await
     .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    let parsed: Value =
-        serde_json_lenient::from_str(&text).expect("json output should be valid JSON");
-    assert!(parsed["resource_pool"]["cpu_cores"].as_u64().unwrap() > 0);
-    assert!(parsed["resource_pool"]["memory_bytes"].as_u64().unwrap() > 0);
-    assert!(parsed["sessions"].is_array());
-    assert!(parsed["sessions"].as_array().unwrap().is_empty());
+    assert_eq!(String::from_utf8(out).unwrap(), "[]\n");
 }
 
+/// `min ls --json` and `min ls -o json` write the boxes as the
+/// `min/v1/box` objects `min box list --all -o json` writes
+/// (gominimal/minimal#3937).
 #[tokio::test]
 async fn ls_json_with_sessions() {
     let (daemon, args) = setup().await;
     let id1 = create_session(&daemon, "json-1").await;
     let id2 = create_session(&daemon, "json-2").await;
 
-    let mut client = connect_daemon(&args).await.unwrap();
-    use minimald_rpc::ListSessions;
-    let resp = client.oneshot_rpc::<ListSessions>(()).await.unwrap();
-
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: false,
+    for ls_args in [
+        LsArgs {
             json: true,
+            output: None,
         },
-        &resp,
-        None,
-        None,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    let parsed: Value =
-        serde_json_lenient::from_str(&text).expect("json output should be valid JSON");
-    let sessions = parsed["sessions"]
-        .as_array()
-        .expect("sessions should be an array");
-    assert_eq!(sessions.len(), 2);
-    let ids: Vec<&str> = sessions.iter().map(|s| s["id"].as_str().unwrap()).collect();
-    assert!(ids.contains(&id1.to_string().as_str()));
-    assert!(ids.contains(&id2.to_string().as_str()));
-}
-
-#[tokio::test]
-async fn ls_raw_with_sessions() {
-    let (daemon, args) = setup().await;
-    let id1 = create_session(&daemon, "raw-1").await;
-    let id2 = create_session(&daemon, "raw-2").await;
-
-    let mut client = connect_daemon(&args).await.unwrap();
-    use minimald_rpc::ListSessions;
-    let resp = client.oneshot_rpc::<ListSessions>(()).await.unwrap();
-
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: true,
+        LsArgs {
             json: false,
+            output: Some(BoxListOutputFormat::Json),
         },
-        &resp,
-        None,
-        None,
-    )
-    .unwrap();
-    let text = String::from_utf8(out).unwrap();
-    let lines: Vec<&str> = text.trim_end().lines().collect();
-    assert_eq!(lines.len(), 2, "raw output should be one line per session");
-    assert!(lines.contains(&id1.to_string().as_str()));
-    assert!(lines.contains(&id2.to_string().as_str()));
+    ] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        ls_on(&args, &ls_args, &mut out, &mut err).await.unwrap();
+        let parsed: Value = serde_json_lenient::from_slice(&out).expect("one JSON array");
+        let boxes = parsed.as_array().expect("an array of box objects");
+        assert_eq!(boxes.len(), 2, "{parsed}");
+        assert!(boxes.iter().all(|object| object["schema"] == "min/v1/box"));
+        let ids: Vec<&str> = boxes
+            .iter()
+            .map(|object| object["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&id1.to_string().as_str()));
+        assert!(ids.contains(&id2.to_string().as_str()));
+    }
 }
 
 // --- activate + ls ---
@@ -729,7 +403,6 @@ async fn start_session(
         SessionStartArgs {
             entry: None,
             name: Some(name.to_string()),
-            new: false,
             detach: true,
             overrides,
         },
@@ -870,6 +543,7 @@ async fn dashboard_activate_uploads_loadout_patches() {
         initial_policy: Default::default(),
         compose_options: Default::default(),
         loadout_names: Vec::new(),
+        diagnostics: Default::default(),
     };
     let activated = minimal::dash::rpc::activate(
         &sock,
@@ -879,6 +553,7 @@ async fn dashboard_activate_uploads_loadout_patches() {
         boxes::NetworkMode::NoNet,
         minimal::UploadDecision::Upload,
         inputs,
+        minimal::dash::rpc::PickedEntry::default(),
     )
     .await
     .expect("a patch-carrying dashboard create finalizes");
@@ -939,7 +614,6 @@ async fn activate_uses_repo_dir_when_no_positional_path() {
         SessionStartArgs {
             entry: None,
             name: Some("repo-dir-test".to_string()),
-            new: false,
             detach: true,
             overrides: no_net(),
         },
@@ -1655,6 +1329,151 @@ async fn loadout_list_warning_goes_to_stderr_not_stdout() {
         !stdout.contains("warning:"),
         "a plain-mode warning must not pollute stdout, got: {stdout}"
     );
+}
+
+/// #3529: `min dash` puts a `minimal.toml`'s legacy-table hints on its
+/// status line, and every other command still prints them on stderr. Driven
+/// through the compiled binary, because the contract is which stream the
+/// process writes to. `min box spec <entry>` loads the file more than once,
+/// and the hint prints once.
+#[tokio::test]
+async fn box_spec_entry_prints_legacy_session_hint_on_stderr() {
+    let (_daemon, args) = setup().await;
+    let minimal_dir = args.minimal_dir.clone().expect("setup points at a tempdir");
+    let project = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        project.path().join("minimal.toml"),
+        "[session]\npackages = [\"git\"]\n",
+    )
+    .unwrap();
+    let config_dir = tempfile::TempDir::new().unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_min"))
+        .current_dir(project.path())
+        .env("MIN_PROVIDER", "local")
+        .args(["--minimal-dir".as_ref(), minimal_dir.as_os_str()])
+        .args(["--config-dir".as_ref(), config_dir.path().as_os_str()])
+        .arg("--no-input")
+        .args(["box", "spec", "default"])
+        .env_remove("RUST_LOG")
+        .output()
+        .await
+        .expect("the min binary should be invocable");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let hint = "hint: Rename `[session]` to `[defaults.session]` in minimal.toml.";
+    assert_eq!(
+        stderr.matches(hint).count(),
+        1,
+        "the legacy hint must print once on stderr: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("hint:"),
+        "the hint must not reach stdout: {stdout}"
+    );
+}
+
+/// BCLI-084, BOX-230, BOX-231: `min box spec <entry>` prints one stderr
+/// line for each `env_vars` name that looks like a secret's, and stdout
+/// stays the spec, with the value as written, under `-o json`.
+#[tokio::test]
+async fn box_spec_entry_prints_secret_name_warnings_on_stderr() {
+    let (_daemon, args) = setup().await;
+    let minimal_dir = args.minimal_dir.clone().expect("setup points at a tempdir");
+    let project = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        project.path().join("minimal.toml"),
+        "[sessions.dev]\nenv_vars = { GITHUB_TOKEN = \"x\", EDITOR = \"hx\" }\n",
+    )
+    .unwrap();
+    let config_dir = tempfile::TempDir::new().unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_min"))
+        .current_dir(project.path())
+        .env("MIN_PROVIDER", "local")
+        .args(["--minimal-dir".as_ref(), minimal_dir.as_os_str()])
+        .args(["--config-dir".as_ref(), config_dir.path().as_os_str()])
+        .arg("--no-input")
+        .args(["box", "spec", "dev", "-o", "json"])
+        .env_remove("RUST_LOG")
+        .output()
+        .await
+        .expect("the min binary should be invocable");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "min box spec dev: stdout={stdout} stderr={stderr}"
+    );
+    let line = "warning: the variable GITHUB_TOKEN in `env_vars` has a name that looks \
+                like a secret's. `[sessions.dev]` in minimal.toml sets it. A box from this \
+                entry stores its value as written in the box's spec. Put a secret value in \
+                a `[secrets]` entry to keep it out of the spec.\n";
+    assert_eq!(
+        stderr.matches(line).count(),
+        1,
+        "one warning line on stderr: {stderr}"
+    );
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    let doc: serde_json_lenient::Value =
+        serde_json_lenient::from_str(stdout.trim()).expect("stdout parses as JSON");
+    assert_eq!(doc["spec"]["env_vars"]["GITHUB_TOKEN"], "x", "{stdout}");
+}
+
+/// BCLI-084, BCLI-077, BOX-231: a variable that only a selected loadout
+/// sets is in the spec `min box spec <entry>` renders, so its stderr
+/// warning names the loadout and the loadout's file. stdout stays the
+/// spec.
+#[tokio::test]
+async fn box_spec_entry_warns_on_a_loadout_only_secret_name() {
+    let (_daemon, args) = setup().await;
+    let minimal_dir = args.minimal_dir.clone().expect("setup points at a tempdir");
+    let project = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        project.path().join("minimal.toml"),
+        "[sessions.dev]\nenv_vars = { EDITOR = \"hx\" }\n",
+    )
+    .unwrap();
+    let config_dir = tempfile::TempDir::new().unwrap();
+    let loadouts = config_dir.path().join("minimal/loadouts");
+    std::fs::create_dir_all(&loadouts).unwrap();
+    let gh = loadouts.join("gh.toml");
+    std::fs::write(&gh, "[env_vars]\nGH_TOKEN = \"x\"\n").unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_min"))
+        .current_dir(project.path())
+        .env("MIN_PROVIDER", "local")
+        .args(["--minimal-dir".as_ref(), minimal_dir.as_os_str()])
+        .args(["--config-dir".as_ref(), config_dir.path().as_os_str()])
+        .arg("--no-input")
+        .args(["box", "spec", "dev", "--loadout", "gh", "-o", "json"])
+        .env_remove("RUST_LOG")
+        .output()
+        .await
+        .expect("the min binary should be invocable");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "min box spec dev --loadout gh: stdout={stdout} stderr={stderr}"
+    );
+    let line = format!(
+        "warning: the variable GH_TOKEN in `env_vars` has a name that looks like a \
+         secret's. The loadout `gh` sets it, in {}. A box from this entry stores its \
+         value as written in the box's spec. Put a secret value in a `[secrets]` \
+         entry to keep it out of the spec.\n",
+        gh.display()
+    );
+    assert_eq!(
+        stderr.matches(&line).count(),
+        1,
+        "one warning line on stderr: {stderr}"
+    );
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    let doc: serde_json_lenient::Value =
+        serde_json_lenient::from_str(stdout.trim()).expect("stdout parses as JSON");
+    assert_eq!(doc["spec"]["env_vars"]["GH_TOKEN"], "x", "{stdout}");
+    assert_eq!(doc["spec"]["env_vars"]["EDITOR"], "hx", "{stdout}");
 }
 
 // --- box rm (BCLI-042 removed `min session destroy`) ---
@@ -2480,6 +2299,7 @@ async fn empty_egress_flag_value_is_a_validation_error() {
         StartOverrideArgs {
             network: Some(CliNetworkMode::HostNet),
             egress: minimal::EgressArgs {
+                allow_service: Vec::new(),
                 allow_subnets,
                 allow_dns_hosts,
                 allow_protocols,
@@ -3528,10 +3348,13 @@ async fn activate_and_ls_report_native_surface() {
         "the surface row must name where the proxy serves and end with the install clause: \
          {ls_stdout}"
     );
-    assert!(
-        !ls_stdout.contains("on this machine"),
-        "a host with no hook must not be told native DNS is live: {ls_stdout}"
-    );
+    // Both of the native wordings that `box_name_opens` has.
+    for native in ["resolves on this machine", "at its name on this machine"] {
+        assert!(
+            !ls_stdout.contains(native),
+            "a host with no hook must not be told native DNS is live ({native}): {ls_stdout}"
+        );
+    }
 
     // `min session activate`, at the moment the user is about to rely on the
     // names — and before the upload and the loadout, so the line is not lost
@@ -3610,10 +3433,6 @@ async fn activate_and_ls_report_native_surface() {
     let mut native_out = Vec::new();
     format_ls(
         &mut native_out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &resp,
         Some(resolver::LiveSurface::Native),
         None,
@@ -3743,8 +3562,8 @@ async fn ls_keeps_detail_rows_and_name_surface_clause() {
 /// answerer of its own (a VM's daemon starts none), so the DNS SERVICE
 /// line prints from the state the VM host daemon's control socket
 /// answered — saying the zone is answered by the VM host daemon and naming
-/// the holder — while `--json` and `--raw` stay machine-readable-only, the
-/// native daemon's own line keeps its place on a native host, and the
+/// the holder — while the native daemon's own line keeps its place on a
+/// native host, and the
 /// pre-acquisition state prints nothing and forces no blank line. Pinned
 /// here as a pure formatting call because the session e2e greps a real
 /// host's `min ls` for exactly this line.
@@ -3766,10 +3585,6 @@ fn ls_names_the_vm_host_daemon_as_the_zone_answerer() {
     let mut out = Vec::new();
     format_ls(
         &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &resp,
         Some(resolver::LiveSurface::Native),
         Some(minimald_rpc::AnswererStatusReply {
@@ -3797,7 +3612,7 @@ fn ls_names_the_vm_host_daemon_as_the_zone_answerer() {
         "the VM-host verdict rides the list like a native one: {holder_ls}"
     );
     assert!(
-        holder_ls.contains("\n\nNo active sessions."),
+        holder_ls.ends_with("\n\n"),
         "the answerer lines are separated from the list body by a blank line: {holder_ls}"
     );
 
@@ -3807,10 +3622,6 @@ fn ls_names_the_vm_host_daemon_as_the_zone_answerer() {
     let mut out = Vec::new();
     format_ls(
         &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &resp,
         Some(resolver::LiveSurface::Proxy),
         Some(minimald_rpc::AnswererStatusReply {
@@ -3837,37 +3648,11 @@ fn ls_names_the_vm_host_daemon_as_the_zone_answerer() {
         "the no-channel verdict reads the proxy: {held_ls}"
     );
 
-    // `--raw` is machine-readable-only: the host fact rides no pipeline.
-    let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: true,
-            json: false,
-        },
-        &resp,
-        None,
-        Some(minimald_rpc::AnswererStatusReply {
-            answerer: minimald_rpc::ZoneAnswererStatus::Holder { port: 7_656 },
-            proxy_down: None,
-        }),
-    )
-    .unwrap();
-    let raw_ls = String::from_utf8(out).unwrap();
-    assert!(
-        !raw_ls.contains("DNS SERVICE"),
-        "a raw list carries no answerer line: {raw_ls}"
-    );
-
     // The pre-acquisition state prints no line — and, because nothing
     // printed, forces no blank line either.
     let mut out = Vec::new();
     format_ls(
         &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &resp,
         None,
         Some(minimald_rpc::AnswererStatusReply {
@@ -3878,7 +3663,7 @@ fn ls_names_the_vm_host_daemon_as_the_zone_answerer() {
     .unwrap();
     let starting_ls = String::from_utf8(out).unwrap();
     assert_eq!(
-        starting_ls, "No active sessions.\n",
+        starting_ls, "",
         "a status with nothing to say yet prints nothing: {starting_ls}"
     );
 }
@@ -3910,10 +3695,6 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
     let mut out = Vec::new();
     format_ls(
         &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &resp,
         None,
         Some(minimald_rpc::AnswererStatusReply {
@@ -3946,7 +3727,7 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
         "the cause row must not claim to be the surface the names resolve through: {held_ls}"
     );
     assert!(
-        held_ls.contains("\n\nNo active sessions."),
+        held_ls.ends_with("\n\n"),
         "the two rows carry the blank line before the body: {held_ls}"
     );
 
@@ -3956,10 +3737,6 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
     let mut out = Vec::new();
     format_ls(
         &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &resp,
         None,
         Some(minimald_rpc::AnswererStatusReply {
@@ -3981,7 +3758,7 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
         "the unconfirmed publish is the row that prints: {unconfirmed_ls}"
     );
     assert!(
-        unconfirmed_ls.contains("\n\nNo active sessions."),
+        unconfirmed_ls.ends_with("\n\n"),
         "a cause row on its own still separates the header from the body: {unconfirmed_ls}"
     );
 
@@ -3990,10 +3767,6 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
     let mut out = Vec::new();
     format_ls(
         &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &resp,
         None,
         Some(minimald_rpc::AnswererStatusReply {
@@ -4027,10 +3800,6 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
         let mut out = Vec::new();
         format_ls(
             &mut out,
-            &LsArgs {
-                raw: false,
-                json: false,
-            },
             &reported,
             Some(surface.clone()),
             Some(down_reply.clone()),
@@ -4106,10 +3875,6 @@ fn ls_across_vms_names_one_proxy_verdict_per_vm() {
         let mut out = Vec::new();
         format_ls_across_vms(
             &mut out,
-            &LsArgs {
-                raw: false,
-                json: false,
-            },
             &listings,
             &[
                 Some(down_surface.clone()),
@@ -4867,9 +4632,19 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
         String::from_utf8_lossy(&stdout)
     );
     let stderr = String::from_utf8_lossy(&stderr);
+    // A task box with no requested name takes the derived name
+    // `<project>-<task>`, and a number only when that name is taken
+    // (BOX-211, BCLI-070, BCLI-080). The project is the tempdir's last path
+    // component.
+    let root = project.path().to_string_lossy();
+    let box_name = boxes::box_name::derived_box_name(
+        boxes::box_name::project_name_of_root(&root),
+        Some("e2e-echo"),
+        None,
+    );
     assert!(
-        stderr.contains("Running task e2e-echo in box e2e-echo-1"),
-        "task run must reach its box's entrypoint: stderr={stderr}"
+        stderr.contains(&format!("Running task e2e-echo in box {box_name}")),
+        "task run must reach its box's entrypoint as {box_name}: stderr={stderr}"
     );
     // The entrypoint never started, so the client removes the box and
     // keeps nothing.

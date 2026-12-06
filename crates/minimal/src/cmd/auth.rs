@@ -115,6 +115,9 @@ pub(crate) fn choose_flow(device: bool, client_secret: Option<&str>) -> Flow {
 
 /// `min auth login [--device]`.
 pub async fn cmd_auth_login(_global: &GlobalArgs, args: AuthLoginArgs) -> anyhow::Result<()> {
+    // Asked before the sign-in starts, so nobody signs in at GitHub for a
+    // token that this host then does not keep.
+    signin::check_host_keychain()?;
     let login = Login {
         keychain: &HostKeychain,
         endpoints: &Endpoints::github(),
@@ -242,21 +245,45 @@ fn host_delete() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn host_delete() -> anyhow::Result<()> {
-    for service in [signin::META_SERVICE, signin::SERVICE] {
-        let out = keychain_tool("secret-tool", &["clear", "service", service])?;
-        // `secret-tool` fails with no message when nothing matches.
-        if !out.status.success() && !out.stderr.is_empty() {
-            bail!(
-                "the host keychain refused to delete the GitHub sign-in: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-    }
-    Ok(())
+    host_delete_in(&bep::host_items::HostItems::new())
 }
 
+#[cfg(target_os = "linux")]
+fn host_delete_in(items: &impl bep::secret_items::Items) -> anyhow::Result<()> {
+    use bep::secret_items::Cause;
+    // Each item's removal is tried, also after the other's failed: the
+    // file store removes an item by its own name with no key, so the token
+    // can go while a search that needs the key cannot. The first failure
+    // is the one reported.
+    let mut failed = None;
+    for service in [signin::META_SERVICE, signin::SERVICE] {
+        let error = match items.clear(&[("service", service)]) {
+            Ok(_) => continue,
+            // The delete was sent, and nothing says whether it was made.
+            Err(cause @ (Cause::NoAnswer(_) | Cause::Unsettled(_))) => anyhow::anyhow!(
+                "min auth logout cannot tell whether the host keychain deleted the GitHub sign-in: {cause}. Run `min auth logout` again."
+            ),
+            Err(Cause::Elsewhere(detail)) => {
+                anyhow::anyhow!("min auth logout did not delete the GitHub sign-in: {detail}.")
+            }
+            Err(cause) => anyhow::anyhow!(
+                "the host keychain refused to delete the GitHub sign-in: {}",
+                cause.with_next_step()
+            ),
+        };
+        failed.get_or_insert(error);
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn host_delete() -> anyhow::Result<()> {
+    bail!("the host keychain refused to delete the GitHub sign-in: this host has no host keychain")
+}
+
+#[cfg(target_os = "macos")]
 fn keychain_tool(tool: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
     std::process::Command::new(tool)
         .args(args)
@@ -393,12 +420,14 @@ pub(crate) async fn run_login(
             let signed = read_sign_in(&http, login.endpoints, token).await?;
             let (stored, _) = save(login, flow, signed.token, &signed.account)?;
             report(out, err, &stored.metadata.account, &signed.installs)?;
+            note_file_store(login.keychain, err)?;
             Ok(stored)
         }
         Flow::Browser => {
             let mut browser = Browser::open(login.endpoints, login.open_browser, err).await?;
             let (stored, installs, access) = browser.sign_in(&http, login).await?;
             report(out, err, &stored.metadata.account, &installs)?;
+            note_file_store(login.keychain, err)?;
             // Only an empty list shows that no installation exists. After a
             // failed read the App may already be installed.
             if installs.none() {
@@ -486,6 +515,26 @@ fn save(
     Ok((stored, access))
 }
 
+/// After a sign-in that went to the encrypted file store, say why it is
+/// there, where the store is and how its key is held. A sign-in in the
+/// host keychain prints nothing.
+///
+/// The keychain names the file store only when the sign-in is read from
+/// it. The sign-in was written a moment ago, so it is there because the
+/// write found no Secret Service keyring to take it.
+fn note_file_store(keychain: &dyn Keychain, err: &mut (dyn Write + Send)) -> anyhow::Result<()> {
+    // The sign-in is saved. A failed read of where it is does not fail the
+    // command, and `min auth status` shows the same store.
+    if let Ok(Some(store)) = keychain.file_store() {
+        writeln!(
+            err,
+            "This session has no Secret Service keyring to hold the GitHub sign-in, so it is in {store}.{}",
+            crate::cmd::finalize_install::tpm_access_sentence()
+        )?;
+    }
+    Ok(())
+}
+
 /// Print the account, then where the App's installations let boxes reach,
 /// or the install URL as the one next step. The browser page says the same.
 fn report(
@@ -543,12 +592,18 @@ pub(crate) fn write_status(
     now: u64,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    write_sign_in(keychain, now, out)?;
-    write_software_keys(identity, out)
+    // The proxy's key custody prints also when the sign-in's lines fail,
+    // and the sign-in's error is the one reported.
+    let signed_in = write_sign_in(keychain, now, out);
+    write_software_keys(identity, out)?;
+    signed_in
 }
 
-/// One line for each proxy key that Secret Service holds (BEP-090). A key
-/// in the TPM or the keychain prints nothing. So does a missing identity
+/// One line for each proxy key that a program running as the user can
+/// copy (BEP-090): a software key in Secret Service or, on a Linux host
+/// with none, in Minimal's encrypted file store. The line names the store
+/// that the proxy published for the key. A key in the TPM or the keychain
+/// prints nothing. So does a missing identity
 /// file, because then no proxy published its keys here. Any other failure
 /// to read the file prints why, so silence never stands for safe custody.
 fn write_software_keys(
@@ -575,13 +630,20 @@ fn write_software_keys(
         ("signing", &identity.signing),
     ];
     for (role, key) in keys {
-        if key
+        #[cfg(target_os = "linux")]
+        let place = key
+            .as_ref()
+            .and_then(bep::publish::PublishedKey::software_place)
+            .map(|place| place.to_string());
+        #[cfg(not(target_os = "linux"))]
+        let place = key
             .as_ref()
             .is_some_and(bep::publish::PublishedKey::in_secret_service)
-        {
+            .then(|| "Secret Service".to_owned());
+        if let Some(place) = place {
             writeln!(
                 out,
-                "The proxy's {role} key is a software key in Secret Service. A program running as your user can copy it."
+                "The proxy's {role} key is a software key in {place}. A program running as your user can copy it."
             )?;
         }
     }
@@ -612,6 +674,11 @@ fn write_sign_in(keychain: &dyn Keychain, now: u64, out: &mut dyn Write) -> anyh
             "The GitHub sign-in for {account} expired at {}. Run `min auth login` to sign in again.",
             format_time(meta.refresh_expires_at)
         )?,
+    }
+    // A sign-in in the host keychain adds no line. One in the encrypted
+    // file store names that store and how its key is held.
+    if let Some(store) = keychain.file_store()? {
+        writeln!(out, "The GitHub sign-in is in {store}.")?;
     }
     Ok(())
 }
@@ -1623,6 +1690,145 @@ mod tests {
     use bep::signin::{META_SERVICE, MemoryKeychain, Metadata, SERVICE, valid_account};
     use std::sync::{Arc, Mutex};
 
+    // On Linux, signing out clears both sign-in items and leaves every
+    // other item, and a locked keyring refuses with its reason.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sign_out_clears_the_two_sign_in_items() {
+        use bep::secret_items::{Items as _, MemoryItems};
+
+        let items = MemoryItems::default();
+        for (service, account) in [(SERVICE, "octocat"), (META_SERVICE, "octocat")] {
+            let attributes = [("service", service), ("account", account)];
+            items.store("sign-in", &attributes, b"value").unwrap();
+        }
+        items
+            .store("other", &[("service", "other")], b"value")
+            .unwrap();
+        host_delete_in(&items).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items.lookup(&[("service", "other")]).unwrap().is_some());
+        // Nothing left to delete is not a failure.
+        host_delete_in(&items).unwrap();
+
+        items
+            .store("sign-in", &[("service", SERVICE)], b"value")
+            .unwrap();
+        items.set_locked(true);
+        assert_eq!(
+            host_delete_in(&items).unwrap_err().to_string(),
+            "the host keychain refused to delete the GitHub sign-in: a matching item is locked. Unlock the login keyring, then run the command again"
+        );
+        // A delete with no answer can still be made, and the error says so.
+        items.set_locked(false);
+        items.set_failure(Some(bep::secret_items::Cause::NoAnswer(
+            std::time::Duration::from_secs(60),
+        )));
+        assert_eq!(
+            host_delete_in(&items).unwrap_err().to_string(),
+            "min auth logout cannot tell whether the host keychain deleted the GitHub sign-in: Secret Service did not answer in 60 s. Run `min auth logout` again."
+        );
+    }
+
+    // A user whose secrets were in Secret Service, signing out from a
+    // session that cannot reach it, is refused, and the copy in the
+    // encrypted file store stays.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sign_out_without_the_keyring_that_held_the_sign_in_is_refused() {
+        use bep::file_items::{FileItems, HostKeys, TpmFailure, TpmSeal};
+        use bep::host_items::HostItems;
+        use bep::secret_items::{Cause, Items as _, MemoryItems};
+
+        struct NoTpm;
+        impl TpmSeal for NoTpm {
+            fn seal(&self, _: &[u8]) -> Result<Vec<u8>, TpmFailure> {
+                Err(TpmFailure::Absent("This host has no TPM device".into()))
+            }
+            fn unseal(&self, _: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, TpmFailure> {
+                Err(TpmFailure::Absent("This host has no TPM device".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let marker = dir.path().join("secret-service-used");
+        let files = || FileItems::new(secrets.clone(), HostKeys::new(&secrets, NoTpm));
+        let attributes = [("service", SERVICE), ("account", "octocat")];
+        files().store("sign-in", &attributes, b"value").unwrap();
+        std::fs::write(&marker, b"").unwrap();
+
+        let service = MemoryItems::default();
+        let absent = Cause::Unreachable("no session bus answered".into());
+        service.set_failure(Some(absent.clone()));
+        let items = HostItems::over(service, Some(files())).marked_at(marker.clone());
+        assert_eq!(
+            host_delete_in(&items).unwrap_err().to_string(),
+            format!(
+                "min auth logout did not delete the GitHub sign-in: a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {absent}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm '{}'`, and Minimal then keeps secrets in its encrypted file store.",
+                marker.display()
+            )
+        );
+        assert_eq!(
+            files()
+                .lookup(&attributes)
+                .unwrap()
+                .map(|value| value.to_vec()),
+            Some(b"value".to_vec())
+        );
+    }
+
+    // A failed removal of the sign-in's metadata does not stop the removal
+    // of its token, and the first failure is the one reported.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sign_out_removes_the_token_when_the_metadata_removal_fails() {
+        use bep::secret_items::{Cause, Items, MemoryItems};
+        use zeroize::Zeroizing;
+
+        /// Items whose removal of the metadata fails.
+        struct MetadataStays(MemoryItems);
+        impl Items for MetadataStays {
+            fn lookup(&self, a: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
+                self.0.lookup(a)
+            }
+            fn lookup_all(&self, a: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause> {
+                self.0.lookup_all(a)
+            }
+            fn store(&self, l: &str, a: &[(&str, &str)], v: &[u8]) -> Result<(), Cause> {
+                self.0.store(l, a, v)
+            }
+            fn clear(&self, a: &[(&str, &str)]) -> Result<usize, Cause> {
+                if a.contains(&("service", META_SERVICE)) {
+                    return Err(Cause::Files("the key is not there".into()));
+                }
+                self.0.clear(a)
+            }
+            fn attribute_values(&self, a: &[(&str, &str)], k: &str) -> Result<Vec<String>, Cause> {
+                self.0.attribute_values(a, k)
+            }
+        }
+
+        let memory = MemoryItems::default();
+        for service in [SERVICE, META_SERVICE] {
+            memory
+                .store("sign-in", &[("service", service)], b"value")
+                .unwrap();
+        }
+        let err = host_delete_in(&MetadataStays(memory.clone())).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the host keychain refused to delete the GitHub sign-in: the key is not there"
+        );
+        assert!(memory.lookup(&[("service", SERVICE)]).unwrap().is_none());
+        assert!(
+            memory
+                .lookup(&[("service", META_SERVICE)])
+                .unwrap()
+                .is_some()
+        );
+    }
+
     const ACCESS: &str = "ghu_testaccesstoken0123456789";
     const REFRESH: &str = "ghr_testrefreshtoken0123456789";
 
@@ -1870,6 +2076,39 @@ mod tests {
             String::from_utf8(out).expect("utf8"),
             String::from_utf8(err).expect("utf8"),
         )
+    }
+
+    /// The encrypted file store, as the host keychain names it.
+    const FILE_STORE: &str = "the encrypted file store in /home/u/.local/share/minimal/secrets, with its key sealed by the TPM";
+
+    // A sign-in that went to the encrypted file store says why it is
+    // there, where it is and how its key is held, on stderr, after the
+    // account. One in the host keychain adds no line.
+    #[tokio::test]
+    async fn auth_login_names_the_file_store_that_took_the_sign_in() {
+        let gh = fake_github("octocat").await;
+        let keychain = MemoryKeychain::default();
+        keychain.keep_in_file_store(FILE_STORE);
+        let (_, out, err) =
+            login_with(&keychain, &gh, Some("test-secret"), true, &no_browser).await;
+        assert_eq!(out, "Signed in to GitHub as octocat.\n");
+        assert!(
+            err.ends_with(
+                "This session has no Secret Service keyring to hold the GitHub sign-in, so it is in the encrypted file store in /home/u/.local/share/minimal/secrets, with its key sealed by the TPM.\n"
+            ),
+            "{err}"
+        );
+
+        let gh = fake_github("octocat").await;
+        let (_, _, err) = login_with(
+            &MemoryKeychain::default(),
+            &gh,
+            Some("test-secret"),
+            true,
+            &no_browser,
+        )
+        .await;
+        assert!(!err.contains("encrypted file store"), "{err}");
     }
 
     fn device_requests(gh: &FakeGitHub) -> usize {
@@ -2864,6 +3103,25 @@ mod tests {
         assert!(!out.contains(ACCESS) && !out.contains(REFRESH));
     }
 
+    // A sign-in read from the encrypted file store names that store, its
+    // directory and how its key is held. Not signed in names none.
+    #[test]
+    fn auth_status_names_the_file_store_that_holds_the_sign_in() {
+        let now = 1_792_411_200;
+        let keychain = held(now + 8 * 3600, now + 180 * 86_400);
+        keychain.keep_in_file_store(FILE_STORE);
+        assert_eq!(
+            status(&keychain, now),
+            "Signed in to GitHub as octocat. The token expires at 2026-10-19 20:00 UTC.\n\
+             The GitHub sign-in is in the encrypted file store in /home/u/.local/share/minimal/secrets, with its key sealed by the TPM.\n"
+        );
+        keychain.clear();
+        assert_eq!(
+            status(&keychain, now),
+            "Not signed in to GitHub. Run `min auth login` to sign in.\n"
+        );
+    }
+
     // BEP-090: each proxy key in Secret Service is named after the sign-in
     // line. A key in the TPM or the keychain prints nothing.
     #[test]
@@ -2906,6 +3164,26 @@ mod tests {
                  The proxy's signing key is a software key in Secret Service. A program running as your user can copy it.\n"
             )
         );
+
+        // On a Linux host with no Secret Service the software keys are in
+        // the encrypted file store, and the line says how its key is held.
+        #[cfg(target_os = "linux")]
+        {
+            let sealed = Identity {
+                sealing: key(Some("file-store-file")),
+                root: key(Some("file-store-tpm")),
+                signing: key(Some("tpm")),
+                ..Identity::default()
+            };
+            assert_eq!(
+                report(&sealed),
+                format!(
+                    "{sign_in}\
+                     The proxy's sealing key is a software key in the encrypted file store, whose key is in a file that lets any program running as this user read every item. A program running as your user can copy it.\n\
+                     The proxy's root key is a software key in the encrypted file store, with its key sealed by the TPM. A program running as your user can copy it.\n"
+                )
+            );
+        }
 
         // Keys in the TPM, the keychain, or an identity file from an older
         // `bep` that names no store, print nothing.
@@ -3393,7 +3671,7 @@ mod tests {
                     node_id: NODE.into(),
                     store: GITHUB.id.into(),
                     id: instance,
-                    upstream: GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect(),
+                    authorities: GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect(),
                     inject: None,
                     iat: now - 10,
                     exp: now + 3600,

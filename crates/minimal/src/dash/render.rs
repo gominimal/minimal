@@ -820,6 +820,18 @@ fn render_footer(model: &Model, frame: &mut Frame, area: Rect) {
                 Paragraph::new(Line::from(vec![
                     field("name", &form.name, form.field == CreateField::Name),
                     field("path", &form.path, form.field == CreateField::Path),
+                    // The picked session entry. While the entries of the
+                    // path are not read it shows `reading…`. A project with
+                    // none to offer shows `none`, and the create says why
+                    // on submit.
+                    field(
+                        "entry",
+                        match form.entries_current() {
+                            true => form.entry().unwrap_or("none"),
+                            false => "reading…",
+                        },
+                        form.field == CreateField::Entry,
+                    ),
                     field(
                         "net",
                         network_mode_label(crate::dash::app::NETWORK_MODES[form.net_idx]),
@@ -1097,11 +1109,16 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,
             attrs: std::collections::BTreeMap::new(),
+            project_name: None,
+            entry: None,
+            name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         let mut model = Model::new(Utc::now());
         model.details.insert(

@@ -768,7 +768,7 @@ impl BepRefusal {
             Self::SignInRequired { .. } | Self::UnenrolledNode { .. } => "secrets",
             Self::StoreReferenceToSignIn { .. } => "secrets.id",
             Self::StoreHostsOutsideEgress { .. } => {
-                "secrets.store, secrets.id, egress.allow_dns_hosts, config [secret-store-rules] upstream"
+                "secrets.store, secrets.id, egress.allow_dns_hosts, config [secret-store-rules] authorities"
             }
             Self::BrokerScopeNotGithub { .. } => "secrets.source, secrets.scopes",
         }
@@ -964,6 +964,15 @@ pub enum BepWarning {
         /// The variable the spec sets.
         variable: String,
     },
+    /// BEP-011: the box spec's environment sets a trust variable that a
+    /// box with its own `trusted_cas` gets from its trust store, so the
+    /// spec's value stays and tools that read it do not trust those CAs.
+    TrustEnvShadowsTrustedCas {
+        /// The variable the spec sets.
+        variable: String,
+        /// Whether the box also gets the proxy's root.
+        proxy: bool,
+    },
 }
 
 /// The trust variables a box with the proxy's root gets (BEP-011): the
@@ -984,6 +993,16 @@ impl fmt::Display for BepWarning {
                 f,
                 "This box sets {variable} itself, so tools that read it will not \
                  trust the proxy's certificate."
+            ),
+            Self::TrustEnvShadowsTrustedCas { variable, proxy } => write!(
+                f,
+                "This box sets {variable} itself, so tools that read it will not \
+                 trust the CAs in its trusted_cas{}.",
+                if *proxy {
+                    " or the proxy's certificate"
+                } else {
+                    ""
+                }
             ),
         }
     }
@@ -1147,11 +1166,16 @@ pub fn check_activation(
 impl ActivationPlan {
     /// Adds a warning for each trust variable (BEP-011) that the box spec's
     /// environment sets, in [`TRUST_ENV_VARIABLES`] order, when the box gets
-    /// the proxy's root. The spec's value stays, so a tool that reads that
-    /// variable does not trust the proxy. `spec_env` is the names of the
-    /// variables the spec sets. A box without the root gets no warning.
-    pub fn warn_spec_trust_env<'a>(&mut self, spec_env: impl IntoIterator<Item = &'a str>) {
-        if !self.inject_ca {
+    /// the proxy's root or trusts CAs of its own (`trusted_cas`). The spec's
+    /// value stays, so a tool that reads that variable does not trust the
+    /// proxy or those CAs. `spec_env` is the names of the variables the spec
+    /// sets. A box with neither gets no warning.
+    pub fn warn_spec_trust_env<'a>(
+        &mut self,
+        spec_env: impl IntoIterator<Item = &'a str>,
+        trusted_cas: bool,
+    ) {
+        if !self.inject_ca && !trusted_cas {
             return;
         }
         let set: std::collections::BTreeSet<&str> = spec_env.into_iter().collect();
@@ -1162,8 +1186,14 @@ impl ActivationPlan {
                     variable,
                     "box spec sets a trust variable, so its value stays"
                 );
-                self.warnings.push(BepWarning::TrustEnvSetBySpec {
-                    variable: variable.to_string(),
+                let variable = variable.to_string();
+                self.warnings.push(if trusted_cas {
+                    BepWarning::TrustEnvShadowsTrustedCas {
+                        variable,
+                        proxy: self.inject_ca,
+                    }
+                } else {
+                    BepWarning::TrustEnvSetBySpec { variable }
                 });
             }
         }
@@ -1342,11 +1372,13 @@ pub fn store_references(secrets: &SecretGrants) -> impl Iterator<Item = StoreRef
 
 /// Every reason to refuse the store references in `secrets`, in grant name
 /// order (BEP-034, BEP-036). A reference to the GitHub sign-in item is
-/// refused. So is a reference whose rule registers an upstream host that
-/// `egress` does not admit.
+/// refused. So is a reference whose rule registers an authority whose host
+/// `egress` does not admit. A box that [`egress_admits_every_name`] says
+/// reaches every name admits every host, as the GitHub check does.
 #[must_use]
 pub fn store_refusals(
     secrets: &SecretGrants,
+    network: NetworkMode,
     egress: Option<&EgressPolicy>,
     rules: &StoreRules,
     deny: StoreDenySet<'_>,
@@ -1355,6 +1387,7 @@ pub fn store_refusals(
         .and_then(|egress| egress.allow_dns_hosts.as_ref())
         .map(|hosts| hosts.iter().map(|h| normalize_host(h)).collect())
         .unwrap_or_default();
+    let admits_every_name = egress_admits_every_name(network, egress);
     let mut out = Vec::new();
     for reference in store_references(secrets) {
         if deny.is_sign_in_item(reference.id) {
@@ -1366,11 +1399,14 @@ pub fn store_refusals(
             });
             continue;
         }
+        if admits_every_name {
+            continue;
+        }
         let Some(rule) = reference.rule(rules) else {
             continue;
         };
         let mut missing: Vec<String> = Vec::new();
-        for host in rule.upstream_hosts() {
+        for host in rule.authority_hosts() {
             if !allowed.contains(&host) && !missing.contains(&host) {
                 missing.push(host);
             }
@@ -1394,11 +1430,12 @@ pub fn store_refusals(
 /// [`store_refusals`].
 pub fn check_store_references(
     secrets: &SecretGrants,
+    network: NetworkMode,
     egress: Option<&EgressPolicy>,
     rules: &StoreRules,
     deny: StoreDenySet<'_>,
 ) -> Result<(), ActivationRefused> {
-    let refusals = store_refusals(secrets, egress, rules, deny);
+    let refusals = store_refusals(secrets, network, egress, rules, deny);
     if refusals.is_empty() {
         return Ok(());
     }
@@ -2289,7 +2326,7 @@ mod tests {
         };
         let mut plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
         assert!(plan.inject_ca);
-        plan.warn_spec_trust_env(["PATH", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]);
+        plan.warn_spec_trust_env(["PATH", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"], false);
         assert_eq!(
             plan.warnings,
             vec![
@@ -2315,8 +2352,36 @@ mod tests {
         let spec = ActivationSpec { bep: &bep, ..spec };
         let mut plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
         let before = plan.warnings.clone();
-        plan.warn_spec_trust_env(["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"]);
+        plan.warn_spec_trust_env(["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"], false);
         assert_eq!(plan.warnings, before);
+
+        // A box with `trusted_cas` of its own gets them from its trust
+        // store, so the spec's value shadows them, with no proxy root too.
+        let mut plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
+        assert!(!plan.inject_ca);
+        let before = plan.warnings.len();
+        plan.warn_spec_trust_env(["REQUESTS_CA_BUNDLE"], true);
+        assert_eq!(
+            plan.warnings[before..],
+            [BepWarning::TrustEnvShadowsTrustedCas {
+                variable: "REQUESTS_CA_BUNDLE".into(),
+                proxy: false,
+            }]
+        );
+        assert_eq!(
+            plan.warnings[before].to_string(),
+            "This box sets REQUESTS_CA_BUNDLE itself, so tools that read it will not \
+             trust the CAs in its trusted_cas."
+        );
+        let both = BepWarning::TrustEnvShadowsTrustedCas {
+            variable: "SSL_CERT_FILE".into(),
+            proxy: true,
+        };
+        assert_eq!(
+            both.to_string(),
+            "This box sets SSL_CERT_FILE itself, so tools that read it will not \
+             trust the CAs in its trusted_cas or the proxy's certificate."
+        );
     }
 
     /// BEP-010: `off` with `proxy_env = true` is refused with exit 3,
@@ -2717,7 +2782,7 @@ mod tests {
     fn rule(upstream: &[&str]) -> StoreRuleConfig {
         StoreRuleConfig {
             store: Some("keychain".into()),
-            upstream: upstream.iter().map(ToString::to_string).collect(),
+            authorities: upstream.iter().map(ToString::to_string).collect(),
             header: Some("Authorization".into()),
             prefix: Some("Bearer ".into()),
             basic_auth: None,
@@ -2743,32 +2808,32 @@ mod tests {
     fn store_rule_in_deny_set_is_refused() {
         let rules = rules_from(indoc::indoc! {r#"
             [secret-store-rules.anthropic]
-            upstream = ["api.anthropic.com"]
+            authorities = ["api.anthropic.com"]
             header = "Authorization"
             prefix = "Bearer "
 
             [secret-store-rules.gh]
-            upstream = ["API.GitHub.com.:443"]
+            authorities = ["API.GitHub.com.:443"]
             header = "Authorization"
 
             [secret-store-rules.cache]
-            upstream = ["cache.minimal.dev"]
+            authorities = ["cache.minimal.dev"]
             header = "Authorization"
 
             [secret-store-rules.host]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "Host"
 
             [secret-store-rules.proxy]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "proxy-authorization"
 
             [secret-store-rules.cookie]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "Cookie"
 
             [secret-store-rules.both]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "x-api-key"
             basic_auth = "password"
         "#});
@@ -2959,7 +3024,7 @@ mod tests {
             assert_eq!(
                 refused.first().map(|r| &r.reason),
                 Some(&StoreRuleRefusal::Malformed {
-                    field: "upstream",
+                    field: "authorities",
                     value: upstream.into()
                 }),
                 "{upstream:?} must be refused"
@@ -3046,8 +3111,14 @@ mod tests {
             "TOKEN".to_string(),
             store_grant("keychain", "dev.minimal.github-sign-in"),
         )]);
-        let err = check_store_references(&secrets, None, &StoreRules::new(), deny())
-            .expect_err("a reference to the sign-in item is refused");
+        let err = check_store_references(
+            &secrets,
+            NetworkMode::OwnIp,
+            None,
+            &StoreRules::new(),
+            deny(),
+        )
+        .expect_err("a reference to the sign-in item is refused");
         assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
         assert_eq!(
             err.refusals,
@@ -3074,7 +3145,7 @@ mod tests {
         r.action = Some(StoreAction::Deny);
         assert_eq!(store_consent(&r, true), StoreConsent::Deny);
         let parsed = rules_from(
-            "[secret-store-rules.a]\nupstream = [\"x.example\"]\nheader = \"x-api-key\"\naction = \"ask\"\n",
+            "[secret-store-rules.a]\nauthorities = [\"x.example\"]\nheader = \"x-api-key\"\naction = \"ask\"\n",
         );
         assert_eq!(store_consent(&parsed["a"], false), StoreConsent::Deny);
     }
@@ -3088,6 +3159,47 @@ mod tests {
         assert!(PROJECT_STORE_RULES_IGNORED.contains("[secret-store-rules]"));
         assert!(PROJECT_STORE_RULES_IGNORED.contains("is ignored"));
         assert!(PROJECT_STORE_RULES_IGNORED.contains("config.toml"));
+    }
+
+    /// BEP-036: with no egress section, a `host_ip` box admits every
+    /// registered upstream host, as the GitHub check does (BEP-008). A box
+    /// in any other mode admits none of them. The sign-in item is refused
+    /// in every mode.
+    #[test]
+    fn store_reference_with_rule_and_no_egress() {
+        let rules = StoreRules::from([("claude".to_string(), rule(&["api.example.com"]))]);
+        let secrets =
+            SecretGrants::from([("CLAUDE".to_string(), store_grant("keychain", "claude"))]);
+        assert!(
+            check_store_references(&secrets, NetworkMode::HostNet, None, &rules, deny()).is_ok()
+        );
+        for network in [NetworkMode::OwnIp, NetworkMode::NoNet] {
+            let err = check_store_references(&secrets, network, None, &rules, deny())
+                .expect_err("a box with no egress section admits no name");
+            assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
+            assert_eq!(
+                err.refusals,
+                vec![BepRefusal::StoreHostsOutsideEgress {
+                    grant: "CLAUDE".into(),
+                    missing: vec!["api.example.com".into()],
+                }],
+                "{network:?}"
+            );
+        }
+        let sign_in = SecretGrants::from([(
+            "TOKEN".to_string(),
+            store_grant("keychain", "dev.minimal.github-sign-in"),
+        )]);
+        for network in [NetworkMode::HostNet, NetworkMode::OwnIp, NetworkMode::NoNet] {
+            let refusals = store_refusals(&sign_in, network, None, &rules, deny());
+            assert!(
+                matches!(
+                    refusals.as_slice(),
+                    [BepRefusal::StoreReferenceToSignIn { .. }]
+                ),
+                "{network:?}: {refusals:?}"
+            );
+        }
     }
 
     const STORE_HOSTS: &[&str] = &["api.anthropic.com", "mcp.linear.app", "mcp.sentry.dev"];
@@ -3123,7 +3235,8 @@ mod tests {
                 .filter(|h| !allowed.contains(h))
                 .map(|h| (*h).to_string())
                 .collect();
-            match check_store_references(&secrets, Some(&egress), &rules, deny()) {
+            // An egress section decides by what it lists, on a host_ip box too.
+            match check_store_references(&secrets, NetworkMode::HostNet, Some(&egress), &rules, deny()) {
                 Ok(()) => prop_assert!(missing.is_empty()),
                 Err(err) => {
                     prop_assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
@@ -3138,7 +3251,9 @@ mod tests {
             }
             // A reference with no rule registers nothing to check.
             let other = SecretGrants::from([("X".to_string(), store_grant("keychain", "other"))]);
-            prop_assert!(check_store_references(&other, None, &rules, deny()).is_ok());
+            prop_assert!(
+                check_store_references(&other, NetworkMode::OwnIp, None, &rules, deny()).is_ok()
+            );
         }
     }
 }

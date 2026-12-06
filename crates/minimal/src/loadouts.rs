@@ -179,7 +179,7 @@ description = "orientation banner and shaped prompt"
 PROMPT_COMMAND = 'eval "$MINIMAL_MOTD"; unset PROMPT_COMMAND MINIMAL_MOTD'
 PS1 = 'minimal:\w\$ '
 MINIMAL_MOTD = '''
-[ -t 1 ] && { printf '\n     ████  ████▄\n  ▄▄▄ ▀███▄ ▀███▄\n  ▀███  ▀███  ▀███\n\n'; printf '  minimal · session %s · loadout %s\n  detach: %s' "${MINIMAL_SESSION_NAME:-unnamed}" "${MINIMAL_LOADOUTS:-default (built-in)}" "${MINIMAL_DETACH_HINT:-ctrl-] then d}"; [ -f /workbench/minimal.toml ] || [ -f /workbench/.minimal/minimal.toml ] || printf ' · no minimal.toml here — min init to add one'; printf '\n\n  Add tools to this box:   min add --session <pkg>\n  Search the registry:     min search <query>\n\n'; }
+[ -t 1 ] && { printf '\n     ████  ████▄\n  ▄▄▄ ▀███▄ ▀███▄\n  ▀███  ▀███  ▀███\n\n'; printf '  minimal · session %s · loadout %s\n  detach: %s' "${MINIMAL_SESSION_NAME:-unnamed}" "${MINIMAL_LOADOUTS:-default (built-in)}" "${MINIMAL_DETACH_HINT:-ctrl-] then d}"; [ -f /workbench/minimal.toml ] || [ -f /workbench/.minimal/minimal.toml ] || printf ' · no minimal.toml here — min init to add one'; printf '\n\n  Add tools to this box:   min add --box <pkg>\n  Search the registry:     min search <query>\n\n'; }
 '''
 "#;
 
@@ -212,6 +212,10 @@ pub(crate) struct ActiveLoadouts {
     /// loadout (as opposed to user files, including a shadowing user
     /// `default` loadout of their own).
     pub(crate) builtin_default: bool,
+    /// One hint for each 0.7 variable key that a loadout file still sets,
+    /// which this release read as `env_vars` (BOX-206, #3971). Each names
+    /// the file. Nothing printed them.
+    pub(crate) legacy_hints: Vec<String>,
 }
 
 /// Resolve the loadout names to apply for a session activation
@@ -237,6 +241,7 @@ pub(crate) fn resolve_active_loadouts(
                 loadouts: Vec::new(),
                 loadouts_dir,
                 builtin_default: false,
+                legacy_hints: Vec::new(),
             });
         }
         LoadoutSelection::Cli(names) => (names, "--loadout"),
@@ -259,6 +264,7 @@ pub(crate) fn resolve_active_loadouts(
                         loadouts: vec![builtin_default_loadout()],
                         loadouts_dir,
                         builtin_default: true,
+                        legacy_hints: Vec::new(),
                     });
                 }
                 (vec![BUILTIN_DEFAULT_NAME.to_string()], "default_loadouts")
@@ -314,11 +320,52 @@ pub(crate) fn resolve_active_loadouts(
                 .with_context(|| format!("{source} `{name}`"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let (loadouts, legacy_hints) = settle_legacy_keys(loadouts)?;
     Ok(ActiveLoadouts {
         loadouts,
         loadouts_dir,
         builtin_default: false,
+        legacy_hints,
     })
+}
+
+/// Reads the 0.7 variable keys of each of `loadouts`, `[vars]` and
+/// `[[vars_lenient]]`, as `env_vars`, and returns the loadouts with one
+/// hint for each key read. Each hint names the loadout's file (BOX-206,
+/// #3971).
+///
+/// # Errors
+///
+/// Exit 3 ([`crate::ProjectFileInvalid`]) when this release no longer
+/// reads a 0.7 key, or when a loadout sets one variable to two values. The
+/// hints of the loadouts read before it ride the error as a
+/// [`crate::FileRefusal`], so they print before it.
+fn settle_legacy_keys(
+    mut loadouts: Vec<boxes::core::loadout::Loadout>,
+) -> Result<(Vec<boxes::core::loadout::Loadout>, Vec<String>), anyhow::Error> {
+    let mut hints = Vec::new();
+    for loadout in &mut loadouts {
+        let found = mfile::legacy::settle_loadout(loadout, mfile::legacy::this_release()).map_err(
+            |error| {
+                let mut diagnostics = crate::FileDiagnostics::default();
+                diagnostics.add_lines(&hints);
+                crate::FileRefusal::with_lines(
+                    crate::ProjectFileInvalid { error }.into(),
+                    &diagnostics,
+                )
+            },
+        )?;
+        for legacy in found {
+            tracing::info!(
+                rule = "BOX-206",
+                loadout = %loadout.name(),
+                key = %legacy.what(),
+                "read a 0.7 loadout key as env_vars"
+            );
+            hints.push(legacy.to_string());
+        }
+    }
+    Ok((loadouts, hints))
 }
 
 /// A loadout name, from `--loadout` or `default_loadouts`, that no loadout
@@ -493,14 +540,25 @@ pub(crate) fn stage_loadout_hook_scripts(
 /// A project with no mfile, or one that does not parse, is not this
 /// function's problem — the activation has its own handling for both, and
 /// duplicating it here would report the same fault twice.
-pub(crate) fn check_project_hooks(project_root: &paths::HostAbsPath) -> Result<(), anyhow::Error> {
+///
+/// The load's legacy-table hints and unknown-field warnings go to
+/// `diagnostics`. It prints none of them.
+pub(crate) fn check_project_hooks(
+    project_root: &paths::HostAbsPath,
+    diagnostics: &mut crate::FileDiagnostics,
+) -> Result<(), anyhow::Error> {
     use boxes::client::hookscripts::{ScriptAnchors, stage_external_scripts};
     use boxes::core::lifecyclehook::{HookScript, HookScriptBody};
     use boxes::core::source::{ProvenancedHook, Source};
 
-    let Ok(mfile) = mfile::File::from_dir(project_root.as_utf8_path().as_std_path()) else {
-        return Ok(());
+    let mfile = match mfile::File::from_dir_quiet(project_root.as_utf8_path().as_std_path()) {
+        Ok(mfile) => mfile,
+        Err(refusal) => {
+            diagnostics.add_refusal(&refusal);
+            return Ok(());
+        }
     };
+    diagnostics.add(&mfile);
     let Some(session) = mfile.session.as_ref() else {
         return Ok(());
     };
@@ -564,11 +622,14 @@ pub(crate) fn check_project_hooks(project_root: &paths::HostAbsPath) -> Result<(
 ///
 /// Zero when hooks are disabled or nothing declares an `on_activate`. The
 /// project's `minimal.toml` is read the same way [`check_project_hooks`]
-/// reads it; an unreadable or session-less file contributes nothing.
+/// reads it; an unreadable or session-less file contributes nothing. The
+/// load's legacy-table hints and unknown-field warnings go to
+/// `diagnostics`, and it prints none of them.
 pub(crate) fn activate_hook_budget(
     active: &ActiveLoadouts,
     project_root: &camino::Utf8Path,
     hooks_enabled: bool,
+    diagnostics: &mut crate::FileDiagnostics,
 ) -> Duration {
     if !hooks_enabled {
         return Duration::ZERO;
@@ -580,9 +641,13 @@ pub(crate) fn activate_hook_budget(
         .filter_map(|h| h.on_activate())
         .map(|s| s.timeout())
         .sum();
-    let project: Duration = mfile::File::from_dir(project_root.as_std_path())
+    let project: Duration = mfile::File::from_dir_quiet(project_root.as_std_path())
+        .map_err(|refusal| diagnostics.add_refusal(&refusal))
         .ok()
-        .and_then(|f| f.session)
+        .and_then(|f| {
+            diagnostics.add(&f);
+            f.session
+        })
         .map(|s| {
             s.lifecycle_hooks
                 .iter()
@@ -680,6 +745,10 @@ pub struct ActivationInputs {
     pub compose_options: boxes::core::compose::ComposeOptions,
     /// The active loadouts' names, for the CLI's "Applying loadouts" line.
     pub loadout_names: Vec<String>,
+    /// The project `minimal.toml`'s legacy-table hints and unknown-field
+    /// warnings, each once. Nothing printed them: the CLI prints them on
+    /// stderr, and the dashboard puts them on its status line.
+    pub diagnostics: crate::FileDiagnostics,
 }
 
 impl ActivationInputs {
@@ -771,37 +840,55 @@ pub(crate) fn prepare_activation_inputs_with_config(
     let initial_policy = user_policy.clone();
     let compose_options = compose_options_from_config(cfg);
     let active = resolve_active_loadouts(selection, cfg, global)?;
+    // #3971: the hints for a loadout's 0.7 keys go where the hints for
+    // minimal.toml's legacy tables go. A refusal below carries them, so they
+    // print before it, as a refused minimal.toml's hints print before its
+    // error.
+    let mut diagnostics = crate::FileDiagnostics::default();
+    diagnostics.add_lines(&active.legacy_hints);
+    let refuse = |error: anyhow::Error, diagnostics: &crate::FileDiagnostics| {
+        crate::FileRefusal::with_lines(error, diagnostics)
+    };
     // BOX-172: the gate read the mode before any loadout, so a loadout's
     // `loadout_mode` would do nothing. Refuse it, so its author learns.
     if let Some(loadout) = active.loadouts.iter().find(|l| l.sets_loadout_mode()) {
-        return Err(crate::ProjectFileInvalid {
-            error: mfile::Error::LoadoutSetsLoadoutMode {
-                loadout: Some(loadout.name().as_ref().to_owned()),
-            },
-        }
-        .into());
+        return Err(refuse(
+            crate::ProjectFileInvalid {
+                error: mfile::Error::LoadoutSetsLoadoutMode {
+                    loadout: Some(loadout.name().as_ref().to_owned()),
+                },
+            }
+            .into(),
+            &diagnostics,
+        ));
     }
-    // BOX-206, BOX-207: a loadout that sets `vars` or `vars_lenient`, or a
-    // variable name that is not POSIX-shaped, is refused here as the
-    // expansion refuses it, so a start with no minimal.toml refuses it too.
+    // BOX-206, BOX-207: a variable name that is not POSIX-shaped, a 0.7
+    // key's included, is refused here as the expansion refuses it, so a
+    // start with no minimal.toml refuses it too.
     for loadout in &active.loadouts {
         let layer = crate::loadout_layer(loadout, None)?;
         mfile::expand::check_loadout_vars(&layer)
-            .map_err(|error| crate::ProjectFileInvalid { error })?;
+            .map_err(|error| refuse(crate::ProjectFileInvalid { error }.into(), &diagnostics))?;
     }
     let loadout_names = active
         .loadouts
         .iter()
         .map(|l| l.name().as_ref().to_owned())
         .collect();
-    let hook_scripts = stage_loadout_hook_scripts(&active, project, hooks_enabled)?;
+    let hook_scripts = stage_loadout_hook_scripts(&active, project, hooks_enabled)
+        .map_err(|error| refuse(error, &diagnostics))?;
     // The project's hooks reach the daemon inside the uploaded mfile, so they
     // never pass through the staging above; the checks a staging pass would
     // have made are still worth making here, for the callers that ask.
     if hooks == HookPrep::Enforce {
-        check_project_hooks(project)?;
+        check_project_hooks(project, &mut diagnostics)?;
     }
-    let hook_budget = activate_hook_budget(&active, project.as_utf8_path(), hooks_enabled);
+    let hook_budget = activate_hook_budget(
+        &active,
+        project.as_utf8_path(),
+        hooks_enabled,
+        &mut diagnostics,
+    );
     let (contribution, user_policy) =
         compose_user_contribution(active, user_policy, compose_options, hooks_enabled)?;
     Ok(ActivationInputs {
@@ -812,6 +899,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
         initial_policy,
         compose_options,
         loadout_names,
+        diagnostics,
     })
 }
 
@@ -1034,7 +1122,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
-            "[[session.lifecycle_hooks]]\n\
+            "[[defaults.session.lifecycle_hooks]]\n\
              on_activate = { type = \"inline\", value = \"\" }\n",
         )
         .unwrap();
@@ -1247,6 +1335,7 @@ on_activate = { type = "inline", value = "echo activated" }
                 loadouts: vec![loadout],
                 loadouts_dir: stub_loadouts_dir(),
                 builtin_default: false,
+                legacy_hints: Vec::new(),
             },
             boxes::core::policy::UserPolicy::empty(),
             boxes::core::compose::ComposeOptions::default(),
@@ -1286,6 +1375,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             loadouts: vec![loadout],
             loadouts_dir: stub_loadouts_dir(),
             builtin_default: false,
+            legacy_hints: Vec::new(),
         };
         // A tempdir with no minimal.toml: the project side contributes
         // nothing, isolating the loadout hook's declared timeout.
@@ -1293,11 +1383,11 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
 
         assert_eq!(
-            activate_hook_budget(&active, root, true),
+            activate_hook_budget(&active, root, true, &mut Default::default()),
             Duration::from_secs(90),
         );
         assert_eq!(
-            activate_hook_budget(&active, root, false),
+            activate_hook_budget(&active, root, false, &mut Default::default()),
             Duration::ZERO,
             "--no-hooks contributes no budget",
         );
@@ -1356,7 +1446,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             })
             .expect("MINIMAL_MOTD present");
         assert!(motd.contains("████"), "the mark stays");
-        assert!(motd.contains("min add --session"), "the pointers stay");
+        assert!(motd.contains("min add --box"), "the pointers stay");
         assert!(motd.contains("${MINIMAL_SESSION_NAME:-"));
         assert!(motd.contains("${MINIMAL_LOADOUTS:-"));
         // The blueprint clause tests the session workspace itself at
@@ -1384,6 +1474,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             loadouts: vec![mk("helix"), mk("fish")],
             loadouts_dir: stub_loadouts_dir(),
             builtin_default: false,
+            legacy_hints: Vec::new(),
         };
         assert_eq!(loadout_display_list(&active), "helix, fish");
     }
@@ -1400,6 +1491,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
                 loadouts: Vec::new(),
                 loadouts_dir: stub_loadouts_dir(),
                 builtin_default: true,
+                legacy_hints: Vec::new(),
             },
             boxes::core::policy::UserPolicy::empty(),
             boxes::core::compose::ComposeOptions::default(),
@@ -1795,6 +1887,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
                 loadouts: vec![loadout],
                 loadouts_dir: stub_loadouts_dir(),
                 builtin_default: false,
+                legacy_hints: Vec::new(),
             };
             let (contribution, _) = compose_user_contribution(
                 active,

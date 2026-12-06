@@ -489,6 +489,14 @@ fn session_delta_response_round_trips() {
     assert_eq!(round_trip(&unavailable), unavailable);
     let json = serde_json_lenient::to_string(&unavailable).unwrap();
     assert!(json.contains(r#""kind":"unavailable""#), "got: {json}");
+
+    let unchecked = SessionDeltaResponse::Unchecked {
+        path: "/state/boxes/x/tree/secret".to_string(),
+        error: "permission denied".to_string(),
+    };
+    assert_eq!(round_trip(&unchecked), unchecked);
+    let json = serde_json_lenient::to_string(&unchecked).unwrap();
+    assert!(json.contains(r#""kind":"unchecked""#), "got: {json}");
 }
 
 #[test]
@@ -523,11 +531,13 @@ fn create_session_request_round_trips() {
                 sealed: "sealed-value".into(),
             }],
             root_certificate: Some("-----BEGIN CERTIFICATE-----".into()),
+            host_trusted_cas: Vec::new(),
             // The non-defaults, so neither field can round-trip green
             // while it is left off the wire.
             creating_verb: CreatingVerb::Task,
             project_root: Some(paths::HostAbsPath::try_new("/home/u").unwrap()),
             host_ip_registration: Some("dev~0123456789abcdef".into()),
+            project_name: Some("proj".into()),
         },
         must_match_version: Some("0.6.0".into()),
         spec: Some(serde_json_lenient::json!({"v": 0, "box": {"type": "task"}})),
@@ -602,9 +612,11 @@ fn create_request_constructor_round_trips() {
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
                 root_certificate: None,
+                host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::Session,
                 project_root: None,
                 host_ip_registration: None,
+                project_name: None,
             },
             must_match_version: None,
             spec: None,
@@ -803,6 +815,8 @@ fn create_session_response_round_trips() {
         // must not be able to silently drop off either.
         classifier_advisory: None,
         host_ip_enforcement: None,
+        name: None,
+        name_not_taken: None,
     };
     let json = serde_json_lenient::to_string(&resp).expect("serializes");
     assert!(
@@ -830,6 +844,8 @@ fn create_session_response_carries_the_deny_all_opt_out() {
         answerer_bound: false,
         classifier_advisory: None,
         host_ip_enforcement: None,
+        name: None,
+        name_not_taken: None,
     };
     let json = serde_json_lenient::to_string(&opted_out).expect("serializes");
     assert!(
@@ -882,6 +898,8 @@ fn create_response_carries_the_classifier_state() {
                 .to_string(),
         ),
         host_ip_enforcement: Some("none".into()),
+        name: None,
+        name_not_taken: None,
     };
     let json = serde_json_lenient::to_string(&step_missing).expect("serializes");
     assert!(
@@ -1045,8 +1063,22 @@ fn effective_policy_reply_decodes_in_the_old_clients_strict_shape() {
         unaudited_listen_ports: Vec::new(),
         audit_log: None,
         shared_port_collisions: Vec::new(),
+        refused_names: Vec::new(),
+        refused_names_not_kept: 0,
     };
     assert_eq!(round_trip(&facts), facts);
+    let refused = BoxRuntimeFacts {
+        refused_names: vec![RefusedName {
+            name: "telemetry.example.com".to_string(),
+            query_type: "A".to_string(),
+            count: 3,
+            first_refused: 1_764_756_000,
+            last_refused: 1_764_756_060,
+        }],
+        refused_names_not_kept: 2,
+        ..facts.clone()
+    };
+    assert_eq!(round_trip(&refused), refused);
     let unaudited = BoxRuntimeFacts {
         unaudited_listen_ports: vec![3000, 3001],
         audit_log: Some("/state/audit/decisions.log".to_string()),
@@ -1055,7 +1087,9 @@ fn effective_policy_reply_decodes_in_the_old_clients_strict_shape() {
     assert_eq!(round_trip(&unaudited), unaudited);
     let empty = serde_json_lenient::to_string(&facts).expect("facts serialize");
     assert!(
-        !empty.contains("unaudited_listen_ports") && !empty.contains("audit_log"),
+        !empty.contains("unaudited_listen_ports")
+            && !empty.contains("audit_log")
+            && !empty.contains("refused_names"),
         "an empty unaudited list is omitted from the wire: {empty}"
     );
     match serde_json_lenient::from_str::<Errorable<BoxRuntimeFacts>>(
@@ -1081,6 +1115,8 @@ fn effective_policy_reply_decodes_in_the_old_clients_strict_shape() {
                 unaudited_listen_ports: Vec::new(),
                 audit_log: None,
                 shared_port_collisions: Vec::new(),
+                refused_names: Vec::new(),
+                refused_names_not_kept: 0,
             },
             "the facts this client knows decode beside a key it does not"
         ),
@@ -2174,6 +2210,11 @@ fn reap_and_prune_requests_round_trip() {
     assert_eq!(bare, PruneBoxesRequest::default());
 
     let entry = BoxListingEntry {
+        type_root: None,
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: id,
         name: Some("dev".to_string()),
         box_type: Some("session".to_string()),
@@ -2186,6 +2227,9 @@ fn reap_and_prune_requests_round_trip() {
         pty_enabled: false,
         lifetime: None,
         build_boxes: Vec::new(),
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
     };
     let reap = ReapBoxResponse {
         reaped: entry.clone(),
@@ -2227,6 +2271,11 @@ fn reap_and_prune_requests_round_trip() {
 fn preview_prune_and_show_disk_round_trip() {
     let id = SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
     let entry = BoxListingEntry {
+        type_root: None,
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: id,
         name: Some("dev".to_string()),
         box_type: Some("session".to_string()),
@@ -2239,6 +2288,9 @@ fn preview_prune_and_show_disk_round_trip() {
         pty_enabled: true,
         lifetime: None,
         build_boxes: Vec::new(),
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
     };
     let preview = PreviewPruneResponse {
         matched: vec![
@@ -2270,6 +2322,7 @@ fn preview_prune_and_show_disk_round_trip() {
         live_execs: Vec::new(),
         disk_bytes: Some(8192),
         missing_build_row: true,
+        created_before_0_8: false,
     };
     assert_eq!(round_trip(&show), show);
     let older: ShowBoxResponse = serde_json_lenient::from_str(&format!(

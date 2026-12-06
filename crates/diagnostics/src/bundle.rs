@@ -179,7 +179,9 @@ impl<W: BundleSink> BundleWriter<W> {
     /// cap are recorded as tail-capped; smaller ones as unredacted copies.
     ///
     /// Content is scrubbed line-wise through
-    /// [`crate::redact::scrub_secrets`] before writing, so credentials that
+    /// [`crate::redact::scrub_secrets`] (and the daemon's exec record masked
+    /// by the argv rule, [`crate::redact::mask_exec_record_line`]) before
+    /// writing, so credentials that
     /// landed in log tails before this fix are cleaned too. When any line
     /// was changed the manifest records [`Redaction::Scrubbed`] rather than
     /// `None`, or [`Redaction::TailCappedScrubbed`] rather than `TailCapped`.
@@ -371,7 +373,9 @@ impl<W: BundleSink> BundleWriter<W> {
 
 /// Runs [`crate::redact::scrub_secrets`] on each line of `input`,
 /// preserving line endings byte for byte. A line left unchanged is copied
-/// verbatim.
+/// verbatim. Before it, the daemon's exec record in a JSON log record is
+/// masked by the argv rule ([`crate::redact::mask_exec_record_line`], spec 10
+/// R5.9); the rest of the line is free text.
 ///
 /// A line that is not valid UTF-8 (a tail cut mid-character, a binary
 /// write) is still scrubbed, through a lossy decoding: if that finds a
@@ -383,9 +387,12 @@ fn scrub_lines(input: &[u8]) -> Vec<u8> {
         let body_len = line.strip_suffix(b"\n").map_or(line.len(), <[u8]>::len);
         let (body, ending) = line.split_at(body_len);
         let text = String::from_utf8_lossy(body);
-        match crate::redact::scrub_secrets(&text) {
-            std::borrow::Cow::Borrowed(_) => out.extend_from_slice(body),
-            std::borrow::Cow::Owned(scrubbed) => out.extend_from_slice(scrubbed.as_bytes()),
+        let record = crate::redact::mask_exec_record_line(&text);
+        match (&record, crate::redact::scrub_secrets(&record)) {
+            (std::borrow::Cow::Borrowed(_), std::borrow::Cow::Borrowed(_)) => {
+                out.extend_from_slice(body);
+            }
+            (_, scrubbed) => out.extend_from_slice(scrubbed.as_bytes()),
         }
         out.extend_from_slice(ending);
     }

@@ -9,7 +9,7 @@ use super::*;
 ///
 /// The three-way split is deliberate: proven-clean destroys without a word,
 /// proven-dirty gates with the listing, and unknowable gates without one —
-/// an unreadable tree (stopped session, RPC failure) cannot prove dirt, but
+/// an unreadable tree (an RPC failure, a failed read) cannot prove dirt, but
 /// it cannot prove cleanliness either, so the gate stays conservative.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AtRiskState {
@@ -21,6 +21,45 @@ pub(crate) enum AtRiskState {
     Dirty(Vec<String>),
     /// The state could not be determined: gate, but without a listing.
     Unknowable,
+    /// The daemon tried to check the files and said what failed: gate, and
+    /// name the failure.
+    Unreadable(CheckFailure),
+}
+
+/// What failed when the daemon could not check a box's files: the path it
+/// could not check, and the failure in plain words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckFailure {
+    pub(crate) path: String,
+    pub(crate) error: String,
+}
+
+impl CheckFailure {
+    /// The sentence that names the path and the failure. A control
+    /// character in either is printed escaped, so a directory name cannot
+    /// move the cursor or clear the warning it is printed in.
+    pub(crate) fn sentence(&self) -> String {
+        format!(
+            "Checking {} failed: {}.",
+            escape_controls(&self.path),
+            escape_controls(self.error.trim_end_matches('.'))
+        )
+    }
+}
+
+/// `text` with each control character written as its escape (`\u{1b}`,
+/// `\n`), and every other character as it is.
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
 }
 
 /// Classifies the daemon's [`minimald_rpc::SessionDeltaResponse`] (or its
@@ -40,6 +79,7 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
     }
     match resp {
         None | Some(R::Unavailable) => AtRiskState::Unknowable,
+        Some(R::Unchecked { path, error }) => AtRiskState::Unreadable(CheckFailure { path, error }),
         Some(R::Vcs {
             uncommitted,
             unpushed_commits,
@@ -351,15 +391,15 @@ pub struct BoxRunningRefusal {
 }
 
 /// Why `min box rm` without `--force` refused the box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RmRefusalCause {
     /// The box is running.
     Running,
     /// The box has changed files, and no person was there to confirm.
     ChangedFiles,
     /// The box's files could not be checked, and no person was there to
-    /// confirm.
-    Unchecked,
+    /// confirm. Holds what failed, when the daemon said.
+    Unchecked(Option<CheckFailure>),
 }
 
 impl BoxRunningRefusal {
@@ -383,11 +423,11 @@ impl BoxRunningRefusal {
     }
 
     /// The headless refusal for the box `target`, whose files could not be
-    /// checked for changes.
-    pub(crate) fn unchecked(target: impl Into<String>) -> Self {
+    /// checked for changes. `failure` is what failed, when the daemon said.
+    pub(crate) fn unchecked(target: impl Into<String>, failure: Option<CheckFailure>) -> Self {
         Self {
             target: target.into(),
-            cause: RmRefusalCause::Unchecked,
+            cause: RmRefusalCause::Unchecked(failure),
         }
     }
 }
@@ -395,7 +435,7 @@ impl BoxRunningRefusal {
 impl std::fmt::Display for BoxRunningRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let target = &self.target;
-        match self.cause {
+        match &self.cause {
             RmRefusalCause::Running => write!(
                 f,
                 "{target} is running. Stop it with min box stop {target}, \
@@ -407,12 +447,17 @@ impl std::fmt::Display for BoxRunningRefusal {
                  Removing it deletes them. \
                  Run min box rm {target} --force to remove it anyway."
             ),
-            RmRefusalCause::Unchecked => write!(
-                f,
-                "The files of {target} could not be checked for changes, \
-                 so it was not removed. \
-                 Run min box rm {target} --force to remove it anyway."
-            ),
+            RmRefusalCause::Unchecked(failure) => {
+                write!(
+                    f,
+                    "The files of {target} could not be checked for changes, \
+                     so it was not removed. "
+                )?;
+                if let Some(failure) = failure {
+                    write!(f, "{} ", failure.sentence())?;
+                }
+                write!(f, "Run min box rm {target} --force to remove it anyway.")
+            }
         }
     }
 }
@@ -637,11 +682,11 @@ pub(crate) fn rm_gate(
     match destroy_gate(force, at_risk, prompt.no_input, prompt.stdin_is_terminal) {
         Ok(DestroyGate::Proceed) => Ok(()),
         Ok(DestroyGate::Confirm) => {
+            let unchecked = format!("The files of {target} could not be checked for changes.");
             let lines = match at_risk {
                 AtRiskState::Dirty(lines) => lines.clone(),
-                _ => vec![format!(
-                    "The files of {target} could not be checked for changes."
-                )],
+                AtRiskState::Unreadable(failure) => vec![unchecked, failure.sentence()],
+                _ => vec![unchecked],
             };
             let question = format!("Remove {target}? This permanently deletes its files.");
             if (prompt.ask)(&lines, &question)? {
@@ -652,7 +697,10 @@ pub(crate) fn rm_gate(
         }
         Err(_) => Err(match at_risk {
             AtRiskState::Dirty(_) => BoxRunningRefusal::changed_files(target),
-            _ => BoxRunningRefusal::unchecked(target),
+            AtRiskState::Unreadable(failure) => {
+                BoxRunningRefusal::unchecked(target, Some(failure.clone()))
+            }
+            _ => BoxRunningRefusal::unchecked(target, None),
         }
         .into()),
     }
@@ -711,9 +759,8 @@ pub(crate) async fn rm_preflight(
     if running {
         return Err(BoxRunningRefusal::new(target).into());
     }
-    // Until gominimal/inbox#1295, the daemon answers `Unavailable` for a
-    // box with no live host. So `box_delta` gets `Unavailable` here and
-    // `at_risk` is `Unknowable`.
+    // The daemon reads the kept tree of a box with no live host, so a
+    // stopped or exited box that is unchanged reads clean here.
     let at_risk = assess_at_risk(box_delta(client, box_id).await);
     tracing::debug!(r#box = target, ?at_risk, "rm checked the box's files");
     rm_gate(target, force, &at_risk, prompt)
@@ -783,36 +830,39 @@ pub(crate) async fn rm_listed_box(
     })
 }
 
-/// The daemon's refusal of a rename (BOX-010): a running box on the host
-/// holds the name, the name is reserved, or the name is not a valid box
-/// name. The text is the daemon's, and
-/// names the holder. `min box rename` ends with exit 2 on it (BCLI-058).
+/// The daemon's refusal of a rename (BOX-007, BOX-010): the name breaks
+/// a naming rule, or another box on the host has it, in any state. The
+/// text is the daemon's. It names the holder only when the person may read
+/// that box. `min box rename` ends with [`Self::exit_code`]: 3 for a naming
+/// rule, 2 for a taken name (BCLI-058).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxRenameRefusal {
     pub(crate) message: String,
+    pub(crate) exit_code: u8,
 }
 
 impl BoxRenameRefusal {
+    /// The exit code `min box rename` ends with when another box has the
+    /// name.
+    pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
+
+    /// The exit code `min box rename` ends with when the name breaks a
+    /// naming rule (BOX-007).
+    pub const NAME_RULE_EXIT_CODE: u8 = minimald_rpc::NAME_RULE_EXIT_CODE;
+
     /// The exit code `min box rename` ends with on this refusal.
-    pub const EXIT_CODE: u8 = 2;
-
-    /// The lead of the daemon's text when a running box holds the name, as
-    /// `boxes::box_name::RenameRefusal::HeldByRunning` spells it.
-    const HELD_LEAD: &'static str = "The running session `";
-
-    /// The lead of the daemon's text when the name is not a valid box name,
-    /// as `boxes::store`'s name check spells it.
-    const INVALID_LEAD: &'static str = "invalid box name: ";
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        self.exit_code
+    }
 
     /// The refusal a `RenameSession` error carries, or `None` when the
-    /// error is any other failure.
+    /// error is any other failure. The reply's text carries its exit code
+    /// ([`minimald_rpc::rename_refusal_exit_code`]).
     pub(crate) fn from_error(error: &str) -> Option<Self> {
-        let reserved = boxes::box_name::RenameRefusal::Reserved.to_string();
-        let held = error.starts_with(Self::HELD_LEAD) && error.contains(" holds the name `");
-        // BCLI-058: a name the store refuses is a usage error too.
-        let invalid = error.starts_with(Self::INVALID_LEAD);
-        (held || invalid || error == reserved).then(|| Self {
+        minimald_rpc::rename_refusal_exit_code(error).map(|exit_code| Self {
             message: error.to_owned(),
+            exit_code,
         })
     }
 }
@@ -1680,8 +1730,9 @@ mod tests {
     }
 
     // BCLI-058: `min box rename` renames the box as BOX-010 defines. A name
-    // a running box holds is refused with exit 2, and the refusal names the
-    // holder. The reserved name `self` is refused too.
+    // another box holds is refused with exit 2. These boxes record no
+    // creator, so the caller may not read the holder, and the refusal names
+    // only the name (BOX-163). The reserved name `self` is refused too.
     #[tokio::test]
     async fn box_rename_renames_as_box_010() {
         let log = minimald::test_harness::captured_log();
@@ -1705,6 +1756,7 @@ mod tests {
         );
 
         // The running box `front` holds the name, so `api` cannot take it.
+        // Its record names no creator, so the refusal hides it.
         let api = listed_id(&mut client, "api").await;
         let mut out = Vec::new();
         let err = rename_listed_box(&mut client, &mut out, api, "api", Some("api"), "front")
@@ -1713,10 +1765,11 @@ mod tests {
         let refusal = err
             .downcast_ref::<BoxRenameRefusal>()
             .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
-        assert_eq!(BoxRenameRefusal::EXIT_CODE, 2);
-        let text = refusal.to_string();
-        assert!(text.contains(&web.to_string()), "names the holder: {text}");
-        assert!(text.contains("`front`"), "names the holder: {text}");
+        assert_eq!(refusal.exit_code(), 2);
+        assert_eq!(
+            refusal.to_string(),
+            "The name `front` is taken. Choose another name."
+        );
         assert!(out.is_empty());
         assert_eq!(listed_id(&mut client, "api").await, api);
 
@@ -1731,13 +1784,47 @@ mod tests {
         )
         .await
         .expect_err("`self` is refused");
-        assert!(err.downcast_ref::<BoxRenameRefusal>().is_some(), "{err:#}");
+        let refusal = err
+            .downcast_ref::<BoxRenameRefusal>()
+            .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
+        assert_eq!(refusal.exit_code(), 3, "{err:#}");
 
         // Any other daemon error is not the refusal.
         assert_eq!(
             BoxRenameRefusal::from_error("session is already named `api`"),
             None
         );
+    }
+
+    // BCLI-058, BOX-007: `min box rename` to a name that breaks a naming
+    // rule ends with exit 3, and the box keeps its name. The daemon refuses
+    // it before it reads any other box.
+    #[tokio::test]
+    async fn box_rename_bad_name_exits_3() {
+        let (_server, _dir, _project, mut client) = daemon_with_boxes(&["web"]).await;
+        let web = listed_id(&mut client, "web").await;
+        for bad in [
+            "self",
+            "LOCALHOST",
+            "a b",
+            "-web",
+            "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b",
+        ] {
+            let mut out = Vec::new();
+            let err = rename_listed_box(&mut client, &mut out, web, "web", Some("web"), bad)
+                .await
+                .expect_err(bad);
+            let refusal = err
+                .downcast_ref::<BoxRenameRefusal>()
+                .unwrap_or_else(|| panic!("{bad}: the refusal is typed: {err:#}"));
+            assert_eq!(refusal.exit_code(), 3, "{bad}: {err:#}");
+            assert_eq!(refusal.exit_code(), BoxRenameRefusal::NAME_RULE_EXIT_CODE);
+            let text = refusal.to_string();
+            assert!(text.starts_with("Cannot name a box `"), "{text}");
+            assert!(text.ends_with(" Choose another name."), "{text}");
+            assert!(out.is_empty());
+        }
+        assert_eq!(listed_id(&mut client, "web").await, web);
     }
 
     // BCLI-061: `min box prune` asks for BOX-021's prune, with the
@@ -1950,6 +2037,27 @@ mod tests {
         assert_eq!(
             PruneNeedsYes.to_string(),
             "Prune removes boxes. Pass --yes to confirm, or --dry-run to see what it would remove."
+        );
+    }
+
+    /// A check failure prints a control character in its path escaped.
+    #[test]
+    fn check_failure_escapes_control_characters() {
+        let failure = super::CheckFailure {
+            path: "/s/boxes/web/tree/\u{1b}[2Jlocked".to_owned(),
+            error: "permission denied".to_owned(),
+        };
+        assert_eq!(
+            failure.sentence(),
+            "Checking /s/boxes/web/tree/\\u{1b}[2Jlocked failed: permission denied."
+        );
+        let plain = super::CheckFailure {
+            path: "/s/boxes/web/tree/my dir".to_owned(),
+            error: "permission denied.".to_owned(),
+        };
+        assert_eq!(
+            plain.sentence(),
+            "Checking /s/boxes/web/tree/my dir failed: permission denied."
         );
     }
 }

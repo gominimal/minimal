@@ -125,8 +125,9 @@ async fn record_bound_points_the_switch_opening_at_the_bound_port() {
     );
 }
 
-/// The moved-opening note names both ports and the earlier-attached
-/// boxes it leaves behind, and says nothing when the ports agree.
+/// The moved-opening note names both ports at info level, makes no claim
+/// about boxes attached earlier (one still waiting at the deadline gets no
+/// opening and has its own warning), and says nothing when the ports agree.
 #[cfg(target_os = "linux")]
 #[test]
 fn switch_opening_moved_notes_only_a_mismatch() {
@@ -138,11 +139,21 @@ fn switch_opening_moved_notes_only_a_mismatch() {
         !logged.contains("bound port 7654,"),
         "equal ports say nothing: {logged}"
     );
+    let line = logged
+        .lines()
+        .find(|line| {
+            line.contains("hostname proxy bound port 41914, not the switch opening's port none")
+        })
+        .unwrap_or_else(|| panic!("a line naming both ports: {logged}"));
     assert!(
-        logged.contains("hostname proxy bound port 41914, not the switch opening's port none")
-            && logged.contains("until it reattaches or restarts")
-            && logged.contains("WARN"),
-        "a warn line naming both ports: {logged}"
+        line.contains("INFO") && !line.contains("WARN"),
+        "the note is info, not a warning: {line}"
+    );
+    assert!(
+        line.contains(
+            "every box attached from now on compiles its node-address opening at port 41914"
+        ) && !line.contains("attached earlier cannot reach"),
+        "the note states where boxes reach the proxy: {line}"
     );
 }
 
@@ -3452,7 +3463,7 @@ impl Listener for FedVsockListener {
     }
 
     fn refused_cid(peer: &Self::Addr) -> Option<u32> {
-        <tokio_vsock::VsockListener as Listener>::refused_cid(peer)
+        <crate::cloexec_vsock::VsockListener as Listener>::refused_cid(peer)
     }
 }
 

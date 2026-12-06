@@ -154,44 +154,11 @@ async fn serve_list_sessions(
             // is the same silence the other surfaces read as "not a
             // host-address session", so one unreadable record fails no
             // listing.
-            let in_microvm = s.in_microvm().await;
-            let fact = crate::box_runtime::host_ip_enforcement_fact();
-            let opt_out = s.deny_all_opt_out().await;
-            let records = futures::future::join_all(infos.iter().map(|i| async {
-                mngr.get_record(BoxKeyPredicate::Id(i.id))
-                    .await
-                    .ok()
-                    .flatten()
-            }))
-            .await;
-            let enforcement: Vec<_> = records
-                .iter()
-                .map(|record| {
-                    record.as_ref().map(|record| {
-                        crate::box_runtime::displayed_host_ip_enforcement(
-                            in_microvm,
-                            record.network,
-                            classifier::verdict_of(record.policy.egress.as_ref()),
-                            &fact,
-                            record.host_ip_enforcement,
-                        )
-                    })
-                })
-                .collect();
-            // T110: each box's address and egress posture, from its record
-            // and the hostname registry. A box with no fact for a field
-            // leaves it `None`, so the listing shows `-` rather than an
-            // invented value.
-            let box_networks: std::collections::BTreeMap<_, _> = infos
-                .iter()
-                .zip(&records)
-                .map(|(i, record)| {
-                    (
-                        i.id,
-                        box_network_facts(&mngr, i.id, record.as_ref(), opt_out, in_microvm),
-                    )
-                })
-                .collect();
+            let ids: Vec<SessionId> = infos.iter().map(|i| i.id).collect();
+            let (enforcement, facts): (Vec<_>, Vec<_>) =
+                box_network_views(&s, &mngr, &ids).await.into_iter().unzip();
+            let box_networks: std::collections::BTreeMap<_, _> =
+                ids.iter().copied().zip(facts).collect();
             tracing::info!(
                 boxes = infos.len(),
                 with_address = box_networks
@@ -229,7 +196,7 @@ async fn serve_list_sessions(
                         project_path: Some(i.project_path),
                         status: i.status,
                         git: None,
-                        host_ip_enforcement: host_ip_enforcement.flatten(),
+                        host_ip_enforcement,
                         attrs: i.attrs.map(|a| minimald_rpc::RunningSessionAttrs {
                             last_stdout: a.stdout_last.map(|i| i.into()),
                             last_stdin: a.stdin_last.map(|i| i.into()),
@@ -251,6 +218,59 @@ async fn serve_list_sessions(
             })
         })
         .await
+}
+
+/// What a listing shows of each box in `ids`, in order: the egress
+/// enforcement beside its posture (NET-079), and its address and egress
+/// posture (T110). The enforcement is the box's own launch record, what the
+/// launch that produced this box decided about it, lowered by the daemon's
+/// one classifier fact and never raised above it. A box launched unenforced
+/// stays `none` for its life, whatever a later launch of another box
+/// decided; only a host-address box that has not launched yet shows the
+/// fact alone. [`crate::box_runtime::displayed_host_ip_enforcement`] shares
+/// the launch's own refusal gate, so a box the classifier refuses shows
+/// nothing here exactly as its launch refused it. The facts come from the
+/// record and the hostname registry, and a box with no fact for a field
+/// leaves it `None`, so a listing shows `-` rather than an invented value.
+/// A record that fails to read gives no enforcement and no posture:
+/// nothing said is the same silence the other surfaces read as "not a
+/// host-address box", so one unreadable record fails no listing.
+/// `ListSessions`, `ListBoxes` and `ShowBox` all read it, so the three
+/// replies agree (gominimal/minimal#3937).
+async fn box_network_views(
+    s: &ServerStateHandle,
+    mngr: &crate::box_manager::BoxManagerHandle,
+    ids: &[SessionId],
+) -> Vec<(
+    Option<minimald_rpc::HostIpEnforcement>,
+    minimald_rpc::BoxNetworkFacts,
+)> {
+    let in_microvm = s.in_microvm().await;
+    let fact = crate::box_runtime::host_ip_enforcement_fact();
+    let opt_out = s.deny_all_opt_out().await;
+    let records = futures::future::join_all(ids.iter().map(|id| async {
+        mngr.get_record(BoxKeyPredicate::Id(*id))
+            .await
+            .ok()
+            .flatten()
+    }))
+    .await;
+    ids.iter()
+        .zip(&records)
+        .map(|(id, record)| {
+            let enforcement = record.as_ref().and_then(|record| {
+                crate::box_runtime::displayed_host_ip_enforcement(
+                    in_microvm,
+                    record.network,
+                    classifier::verdict_of(record.policy.egress.as_ref()),
+                    &fact,
+                    record.host_ip_enforcement,
+                )
+            });
+            let facts = box_network_facts(mngr, *id, record.as_ref(), opt_out, in_microvm);
+            (enforcement, facts)
+        })
+        .collect()
 }
 
 /// The address a host-address box reports in the listing (T110): the
@@ -540,11 +560,28 @@ async fn serve_create_session(
             // refused for a held name. Any other create takes `<name>`, and
             // a running box that holds it refuses the create.
             let fresh_instance = req.fresh_instance;
+            let caller = ssh_username.clone();
             let created = mngr
                 .create_box_reporting_fact(req.config, spec, fresh_instance, ssh_username, creator)
                 .await;
             Ok(match created {
-                Ok((id, fact)) => {
+                Ok((id, fact, created_name)) => {
+                    // BOX-163: a derived name that was taken is named in the
+                    // reply, with its holder when the caller may read it.
+                    let name_not_taken = created_name
+                        .not_taken
+                        .as_ref()
+                        .map(|not_taken| name_not_taken_reply(not_taken, caller.as_deref()));
+                    if let Some(not_taken) = &name_not_taken {
+                        tracing::info!(
+                            session_id = %id,
+                            name = ?created_name.name,
+                            name_not_taken = %not_taken.name,
+                            reason = ?not_taken.reason,
+                            "create took another name: the derived name was taken; \
+                             the reply names it"
+                        );
+                    }
                     // Tag the session to this connection so it is reaped if
                     // the client drops before finalizing it (e.g. Ctrl-C at
                     // the gating prompt) — see [`ConnectionHandle`] and the
@@ -649,20 +686,22 @@ async fn serve_create_session(
                         classifier_advisory,
                         host_ip_enforcement: host_ip_enforcement
                             .map(|enforcement| enforcement.machine_str().to_string()),
+                        name: created_name.name,
+                        name_not_taken,
                     })
                 }
-                // BOX-163: a running box holds the name. The reply names the
-                // holder, so the client can say who holds it and exit 2.
+                // BOX-007, BOX-163: another box has the name, in any state.
+                // The reply names the holder and its state only to a caller
+                // who may read it, and the client exits 2.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    CreateSessionReply::refused(match held_name_refusal(&e) {
+                    CreateSessionReply::refused(match held_name_refusal(&e, caller.as_deref()) {
                         Some(refusal) => {
                             tracing::info!(
                                 name = %refusal.name,
                                 holder = ?refusal.holder,
-                                holder_name = %refusal.holder_name,
+                                holder_shown = refusal.holder_name.is_some(),
                                 fresh_instance,
-                                "create refused: a running box holds the name; \
-                                 the reply names the holder"
+                                "create refused: another box has the name"
                             );
                             refusal.to_string()
                         }
@@ -1443,26 +1482,90 @@ async fn serve_finalize_session(
         .await
 }
 
-/// The wire refusal of a create whose name a running box holds
-/// (BOX-163), when the manager's `AlreadyExists` carries its holder.
-fn held_name_refusal(error: &std::io::Error) -> Option<minimald_rpc::HeldNameRefusal> {
+/// The wire refusal of a create whose name another box has (BOX-007,
+/// BOX-163), when the manager's `AlreadyExists` carries its holder. The
+/// holder, its name and its state are in the reply only when `caller` may
+/// read that box. Otherwise the reply says only that the name is taken.
+pub(crate) fn held_name_refusal(
+    error: &std::io::Error,
+    caller: Option<&str>,
+) -> Option<minimald_rpc::HeldNameRefusal> {
     let refusal = error
         .get_ref()?
         .downcast_ref::<crate::box_manager::HeldNameRefusal>()?;
+    let readable = caller_may_read(&refusal.creator, caller);
     Some(minimald_rpc::HeldNameRefusal {
         name: refusal.name.clone(),
-        holder: Some(refusal.holder),
-        holder_name: refusal.holder_name.clone(),
+        holder: readable.then_some(refusal.holder),
+        holder_name: readable.then(|| refusal.holder_name.clone()),
+        state: readable.then(|| refusal.state.to_string()),
     })
+}
+
+/// Whether `caller` may read a box whose record names `creator`: the record
+/// was read and names the caller as its creator. A record with no creator,
+/// or one that was not read, is not readable (default deny).
+fn caller_may_read(creator: &crate::box_manager::HolderCreator, caller: Option<&str>) -> bool {
+    use crate::box_manager::HolderCreator;
+    match creator {
+        HolderCreator::User(owner) => caller == Some(owner.as_str()),
+        HolderCreator::NoCreator | HolderCreator::Unread => false,
+    }
+}
+
+/// The text a rename's refusal sends `caller` (BOX-007, BOX-010). A name
+/// that another box has names that box and its state only when the
+/// caller may read it, and otherwise says only that the name is taken.
+/// Any other error keeps its own text.
+pub(crate) async fn rename_error_text(
+    mngr: &crate::box_manager::BoxManagerHandle,
+    error: &std::io::Error,
+    caller: Option<&str>,
+) -> String {
+    use boxes::box_name::RenameRefusal;
+    let Some(refusal) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<RenameRefusal>())
+    else {
+        return error.to_string();
+    };
+    let RenameRefusal::Held { holder, .. } = refusal else {
+        return refusal.to_string();
+    };
+    let creator = match mngr
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(*holder))
+        .await
+    {
+        Ok(Some(record)) => match record.username {
+            Some(user) => crate::box_manager::HolderCreator::User(user),
+            None => crate::box_manager::HolderCreator::NoCreator,
+        },
+        Ok(None) | Err(_) => crate::box_manager::HolderCreator::Unread,
+    };
+    let readable = caller_may_read(&creator, caller);
+    tracing::info!(
+        holder = %holder,
+        holder_shown = readable,
+        exit_code = refusal.exit_code(),
+        "rename refused: another box has the name"
+    );
+    if readable {
+        refusal.to_string()
+    } else {
+        refusal.hidden_text()
+    }
 }
 
 /// `RenameSession`: resolves the session's actor (spinning it up from
 /// disk if needed) and lets it persist the new name and relink its
 /// PTask hostname. A name collision surfaces as the store's
-/// `AlreadyExists` in the `Errorable::Err` text.
+/// `AlreadyExists` in the `Errorable::Err` text, which names the holder
+/// only to a caller who may read it. The text carries the refusal's exit
+/// code ([`minimald_rpc::rename_refusal_exit_code`]).
 async fn serve_rename_session(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
+    ssh_username: Option<String>,
 ) -> Result<(), ConnectionError> {
     RenameSession
         .handle_channel(c, async |req| {
@@ -1488,7 +1591,12 @@ async fn serve_rename_session(
             match res {
                 Ok(()) => Ok(Errorable::Ok(RenameSessionResponse)),
                 Err(e) => Ok(Errorable::Err {
-                    error: e.to_string(),
+                    error: rename_error_text(
+                        &s.sessions_manager().await,
+                        &e,
+                        ssh_username.as_deref(),
+                    )
+                    .await,
                 }),
             }
         })
@@ -1761,6 +1869,52 @@ async fn serve_preview_prune(
         .await
 }
 
+/// Fills each entry's address, egress posture and enforcement from
+/// [`box_network_views`], and its title and last activity from the live
+/// attributes, so `min box list` and `min box show` show what
+/// `ListSessions` shows (gominimal/minimal#3937).
+async fn fill_box_networks(
+    s: &ServerStateHandle,
+    mngr: &crate::box_manager::BoxManagerHandle,
+    entries: &mut [minimald_rpc::BoxListingEntry],
+) {
+    // The listed id is a record's `box_id` where it has one; the views and
+    // the live attributes are keyed by the record id.
+    let listed: Vec<SessionId> = entries.iter().map(|entry| entry.box_id).collect();
+    let ids = match mngr.record_ids(&listed).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::debug!("the listed ids were not resolved to record ids: {e}");
+            listed
+        }
+    };
+    for (entry, (enforcement, facts)) in entries
+        .iter_mut()
+        .zip(box_network_views(s, mngr, &ids).await)
+    {
+        entry.host_ip_enforcement = enforcement;
+        entry.network = Some(facts);
+    }
+    // The title and the last terminal activity, from the live attributes
+    // `ListSessions` reports. A listing that fails leaves them unreported.
+    let attrs: std::collections::HashMap<SessionId, _> = match mngr.list().await {
+        Ok(infos) => infos
+            .into_iter()
+            .filter_map(|info| info.attrs.map(|attrs| (info.id, attrs)))
+            .collect(),
+        Err(e) => {
+            tracing::debug!("no live attributes for the box listing: {e}");
+            Default::default()
+        }
+    };
+    for (entry, id) in entries.iter_mut().zip(&ids) {
+        if let Some(attrs) = attrs.get(id) {
+            entry.title = attrs.title.as_ref().map(|(value, _)| value.clone());
+            entry.last_activity = attrs.stdout_last.or(attrs.stdin_last).map(Into::into);
+        }
+    }
+}
+
 /// `ListBoxes`: every retained box record on this host, in any state,
 /// optionally scoped to one project root (BOX-158).
 async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
@@ -1768,7 +1922,10 @@ async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(),
         .handle_channel(c, async |req: minimald_rpc::ListBoxesRequest| {
             let mngr = s.sessions_manager().await;
             Ok(match mngr.list_boxes(req.project_root.as_ref()).await {
-                Ok(boxes) => Errorable::Ok(minimald_rpc::ListBoxesResponse { boxes }),
+                Ok(mut boxes) => {
+                    fill_box_networks(&s, &mngr, &mut boxes).await;
+                    Errorable::Ok(minimald_rpc::ListBoxesResponse { boxes })
+                }
                 Err(e) => Errorable::Err {
                     error: format!("The box records could not be read: {e}"),
                 },
@@ -1861,7 +2018,10 @@ async fn serve_show_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
         .handle_channel(c, async |req: minimald_rpc::ShowBoxRequest| {
             let mngr = s.sessions_manager().await;
             Ok(match mngr.show_box(req.id).await {
-                Ok(Some(reply)) => Errorable::Ok(reply),
+                Ok(Some(mut reply)) => {
+                    fill_box_networks(&s, &mngr, std::slice::from_mut(&mut reply.record)).await;
+                    Errorable::Ok(reply)
+                }
                 Ok(None) => Errorable::Err {
                     error: format!(
                         "{} `{}`",
@@ -2170,6 +2330,21 @@ pub(crate) fn effective_policy_reply(
     }
 }
 
+/// The record id of the box that `id` names: its `box_id` first, its
+/// record id second, as [`crate::box_manager::BoxManagerHandle::record_ids`]
+/// resolves a listed id (gominimal/arch Addressing). An id no record names
+/// stays as it is, and the lookup that follows finds nothing.
+async fn record_id_of(
+    mngr: &crate::box_manager::BoxManagerHandle,
+    id: SessionId,
+) -> Result<SessionId, ConnectionError> {
+    let ids = mngr
+        .record_ids(&[id])
+        .await
+        .map_err(|e| ConnectionError::Internal(e.to_string()))?;
+    Ok(ids.first().copied().unwrap_or(id))
+}
+
 /// `GetEffectiveSessionPolicy`: the same record
 /// [`serve_get_session_policy`] serves, with the egress half resolved to what
 /// the gate enforces — the answer `min session policy` renders (NET-075).
@@ -2194,7 +2369,11 @@ async fn serve_get_effective_session_policy(
             let opt_out = s.deny_all_opt_out().await;
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                GetEffectiveSessionPolicyRequest::Id(id) => BoxKeyPredicate::Id(id),
+                // A box is named by its `box_id` (a VM guest's differs from
+                // its record id), as `ShowBox` resolves it.
+                GetEffectiveSessionPolicyRequest::Id(id) => {
+                    BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
+                }
                 GetEffectiveSessionPolicyRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
             let record = mngr
@@ -2251,7 +2430,10 @@ async fn serve_get_live_ingress(
         .handle_channel(c, async |req| {
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                minimald_rpc::GetLiveIngressRequest::Id(id) => BoxKeyPredicate::Id(id),
+                // As `GetEffectiveSessionPolicy` resolves it.
+                minimald_rpc::GetLiveIngressRequest::Id(id) => {
+                    BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
+                }
                 minimald_rpc::GetLiveIngressRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
             let session = mngr
@@ -2356,12 +2538,18 @@ async fn serve_get_session_runtime_facts(
                     // the registry's lock, a plain map lookup, so it never
                     // holds up the reply.
                     let shared_port_collisions = shared_port_collisions_of(&mngr, record.id);
+                    // NET-172: the names the box's egress refused, as the
+                    // box's DNS gate kept them.
+                    let (refused_names, refused_names_not_kept) =
+                        crate::net::refused_names::refused_names_of(record.id);
                     Ok(Errorable::Ok(minimald_rpc::BoxRuntimeFacts {
                         id: record.id,
                         host_ip_enforcement,
                         unaudited_listen_ports,
                         audit_log,
                         shared_port_collisions,
+                        refused_names,
+                        refused_names_not_kept,
                     }))
                 }
             }
@@ -2424,10 +2612,10 @@ async fn serve_get_session_hooks(
 
 /// `SessionDelta`: the session workspace's at-risk report — VCS-exact
 /// (uncommitted files, unpushed commits) when the tree is a git repository,
-/// the changed-since-activation rows otherwise. Best-effort by contract: an
-/// unknown session, a session without a running host, and a failed
-/// computation all answer `Unavailable` rather than an error — the client's
-/// destroy confirm renders with or without the listing.
+/// the changed-since-activation rows otherwise. A box without a running
+/// host is read from its kept tree. Best-effort by contract: an unknown
+/// box answers `Unavailable`, and a failed computation answers `Unchecked`
+/// with what failed, rather than an error.
 async fn serve_session_delta(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -3800,7 +3988,7 @@ pub async fn handle_ssh_rpc(
         minimald_rpc::PrepareBuildBoxes::NAME => serve!(serve_prepare_build_boxes(s, channel)),
         SubmitVerdict::NAME => serve!(serve_submit_verdict(s, channel)),
         FinalizeSession::NAME => serve!(serve_finalize_session(s, channel)),
-        RenameSession::NAME => serve!(serve_rename_session(s, channel)),
+        RenameSession::NAME => serve!(serve_rename_session(s, channel, ssh_username)),
         DestroySession::NAME => serve!(serve_destroy_session(s, channel)),
         minimald_rpc::StopBox::NAME => serve!(serve_stop_box(s, channel)),
         minimald_rpc::RestartBox::NAME => serve!(serve_restart_box(s, channel)),
@@ -3970,6 +4158,41 @@ mod trace_tests {
     }
 }
 
+/// The reply's account of a derived name a create did not get (BOX-163).
+/// It names the box that has the name only when the caller may read that
+/// box: its record was read and names the caller as its creator. A
+/// record with no creator, or one that was not read, hides the holder
+/// (default deny). The name
+/// itself is always in the reply, because the caller's own create derived
+/// it.
+fn name_not_taken_reply(
+    not_taken: &crate::box_manager::NotTakenName,
+    caller: Option<&str>,
+) -> minimald_rpc::NameNotTaken {
+    use boxes::box_name::DerivedNameTaken;
+    let reason = match &not_taken.reason {
+        DerivedNameTaken::Held(holder) => {
+            // Default deny: only a read record whose creator is the caller
+            // names its box. A record with no creator, or one not read,
+            // hides it.
+            let readable = caller_may_read(&not_taken.holder_creator, caller);
+            minimald_rpc::NameTakenReason::Held {
+                holder: readable.then(|| minimald_rpc::NameHolder {
+                    id: holder.id,
+                    name: holder.name.clone(),
+                    state: holder.state_word().to_string(),
+                }),
+            }
+        }
+        DerivedNameTaken::Reserved => minimald_rpc::NameTakenReason::Reserved,
+        DerivedNameTaken::BoxIdForm => minimald_rpc::NameTakenReason::BoxIdForm,
+    };
+    minimald_rpc::NameNotTaken {
+        name: not_taken.name.clone(),
+        reason,
+    }
+}
+
 /// BOX-163 over the wire: what a `CreateSession` reply says when a running
 /// box holds the name, and how a fresh instance is named.
 #[cfg(test)]
@@ -3980,11 +4203,14 @@ mod create_naming_tests {
     use crate::box_manager::BoxKeyPredicate;
     use crate::test_harness::{TestClient, TestServer, create_session_req};
 
-    /// A create with no name on the request and a task spec whose entry is
-    /// `entry`, so the daemon names the box from the entry.
+    /// A create with no name on the request, the project name `web` and a
+    /// task spec whose entry is `entry`, so the daemon derives the box's
+    /// name from the project and the entry: `web-<entry>` (BOX-211). The
+    /// project root, `/tmp`, does not name the box.
     fn entry_req(entry: &str, fresh_instance: bool) -> CreateSessionRequest {
         let mut request = create_session_req("unused", "/tmp");
         request.config.name = None;
+        request.config.project_name = Some("web".to_string());
         // A `task` spec is created under the task verb (BOX-160).
         request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
         let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
@@ -4015,6 +4241,88 @@ mod create_naming_tests {
             .name
     }
 
+    /// BOX-163, BOX-211: two creates of one project and entry with no
+    /// name give `web-dev` and `web-dev-1`. The second is not refused,
+    /// and its reply names `web-dev` as the name it did not get, with the
+    /// box that has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_reply_names_the_taken_derived_name() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let created = |reply: CreateSessionReply| match reply {
+            CreateSessionReply::Ok(created) => created,
+            CreateSessionReply::Err { error, .. } => panic!("the create is refused: {error}"),
+        };
+        let first = created(client.call::<CreateSession>(&entry_req("dev", false)).await);
+        assert_eq!(first.name.as_deref(), Some("web-dev"));
+        assert_eq!(first.name_not_taken, None);
+
+        let second = created(client.call::<CreateSession>(&entry_req("dev", false)).await);
+        assert_eq!(second.name.as_deref(), Some("web-dev-1"));
+        assert_eq!(
+            name_of(&server, second.id).await.as_deref(),
+            Some("web-dev-1")
+        );
+        assert_eq!(
+            second.name_not_taken,
+            Some(minimald_rpc::NameNotTaken {
+                name: "web-dev".to_string(),
+                reason: minimald_rpc::NameTakenReason::Held {
+                    holder: Some(minimald_rpc::NameHolder {
+                        id: first.id,
+                        name: "web-dev".to_string(),
+                        state: "pending".to_string(),
+                    }),
+                },
+            })
+        );
+    }
+
+    /// The reply names the box that has the name only for a caller who
+    /// may read it: the creator its read record names. A record with no
+    /// creator, or a record that was not read, hides the box.
+    #[test]
+    fn create_reply_names_the_taken_derived_name_holder_only_to_its_reader() {
+        let holder = boxes::box_name::NamedBox {
+            id: SessionId::mint(),
+            name: "web".to_string(),
+            status: boxes::BoxState::Active,
+        };
+        use crate::box_manager::HolderCreator;
+        let not_taken = |creator: HolderCreator| crate::box_manager::NotTakenName {
+            name: "web".to_string(),
+            reason: boxes::box_name::DerivedNameTaken::Held(holder.clone()),
+            holder_creator: creator,
+        };
+        let ann = || HolderCreator::User("ann".to_string());
+        let named = |reply: minimald_rpc::NameNotTaken| match reply.reason {
+            minimald_rpc::NameTakenReason::Held { holder } => holder,
+            other => panic!("a held name: {other:?}"),
+        };
+        let shown = named(super::name_not_taken_reply(&not_taken(ann()), Some("ann")))
+            .expect("the creator reads the holder");
+        assert_eq!((shown.id, shown.state.as_str()), (holder.id, "running"));
+        assert_eq!(
+            named(super::name_not_taken_reply(
+                &not_taken(HolderCreator::NoCreator),
+                Some("bob")
+            )),
+            None,
+            "a record with no creator is hidden"
+        );
+        assert_eq!(
+            named(super::name_not_taken_reply(&not_taken(ann()), None)),
+            None,
+            "a caller with no user does not read the holder"
+        );
+        let hidden = super::name_not_taken_reply(&not_taken(ann()), Some("bob"));
+        assert_eq!(hidden.name, "web", "the name is still in the reply");
+        assert_eq!(named(hidden), None, "another user does not read the holder");
+        let unread = super::name_not_taken_reply(&not_taken(HolderCreator::Unread), Some("ann"));
+        assert_eq!(unread.name, "web", "the name is still in the reply");
+        assert_eq!(named(unread), None, "an unread holder record is hidden");
+    }
+
     /// A create under a name a running box holds is refused, and the
     /// reply names the holder for the client to print and exit 2 on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4022,10 +4330,10 @@ mod create_naming_tests {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
         let holder = create(&mut client, &entry_req("dev", false)).await;
-        assert_eq!(name_of(&server, holder).await.as_deref(), Some("dev"));
+        assert_eq!(name_of(&server, holder).await.as_deref(), Some("web-dev"));
 
         let error = match client
-            .call::<CreateSession>(&create_session_req("dev", "/tmp"))
+            .call::<CreateSession>(&create_session_req("web-dev", "/tmp"))
             .await
         {
             CreateSessionReply::Err { error, .. } => error,
@@ -4036,10 +4344,18 @@ mod create_naming_tests {
         assert_eq!(
             refusal,
             HeldNameRefusal {
-                name: "dev".to_string(),
+                name: "web-dev".to_string(),
                 holder: Some(holder),
-                holder_name: "dev".to_string(),
+                holder_name: Some("web-dev".to_string()),
+                state: refusal.state.clone(),
             }
+        );
+        assert!(
+            matches!(
+                refusal.state.as_deref(),
+                Some("pending" | "materializing" | "running")
+            ),
+            "the holder's state is shown to its creator: {error}"
         );
         assert_eq!(HeldNameRefusal::EXIT_CODE, 2);
         assert!(error.contains(&holder.to_string()), "{error}");
@@ -4054,8 +4370,9 @@ mod create_naming_tests {
         );
     }
 
-    /// A fresh instance takes `<name>-<n>`, with the smallest `n` that no
-    /// retained record uses, while a running box holds `<name>`.
+    /// A fresh instance takes the derived `<project>-<entry>-<n>`, with the
+    /// smallest `n` that no retained record uses, while a running box
+    /// holds `<project>-<entry>`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_session_fresh_instance_takes_the_smallest_unused_suffix() {
         let server = TestServer::new().await;
@@ -4063,13 +4380,61 @@ mod create_naming_tests {
         let dev = create(&mut client, &entry_req("dev", false)).await;
         let first = create(&mut client, &entry_req("dev", true)).await;
         let second = create(&mut client, &entry_req("dev", true)).await;
-        assert_eq!(name_of(&server, dev).await.as_deref(), Some("dev"));
-        assert_eq!(name_of(&server, first).await.as_deref(), Some("dev-1"));
-        assert_eq!(name_of(&server, second).await.as_deref(), Some("dev-2"));
+        assert_eq!(name_of(&server, dev).await.as_deref(), Some("web-dev"));
+        assert_eq!(name_of(&server, first).await.as_deref(), Some("web-dev-1"));
+        assert_eq!(name_of(&server, second).await.as_deref(), Some("web-dev-2"));
 
         // A fresh instance with no running holder still takes a suffix.
         let web = create(&mut client, &entry_req("web", true)).await;
-        assert_eq!(name_of(&server, web).await.as_deref(), Some("web-1"));
+        assert_eq!(name_of(&server, web).await.as_deref(), Some("web-web-1"));
+    }
+
+    /// BOX-211, BOX-214: a create with no written name takes its name from
+    /// the project name the request sends and the entry, for the task verb
+    /// and for the session verb that `min box start` and `min dash` send.
+    /// A `[box] name` in the spec never names the box. A client that sends
+    /// no project name gets the project root directory's name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_without_written_name_derives_from_project_and_entry_for_every_client() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+
+        let mut task = entry_req("lint", false);
+        task.spec.as_mut().expect("a task spec")["box"]["name"] =
+            serde_json_lenient::Value::String("api".to_string());
+        assert_eq!(
+            boxes::box_name::spec_box_name(task.spec.as_ref()),
+            Some("api")
+        );
+        let id = create(&mut client, &task).await;
+        assert_eq!(name_of(&server, id).await.as_deref(), Some("web-lint"));
+
+        let mut session = create_session_req("unused", "/tmp");
+        session.config.name = None;
+        session.config.project_name = Some("app".to_string());
+        let id = create(&mut client, &session).await;
+        assert_eq!(name_of(&server, id).await.as_deref(), Some("app"));
+
+        let mut older = create_session_req("unused", "/tmp");
+        older.config.name = None;
+        older.config.project_name = None;
+        let id = create(&mut client, &older).await;
+        assert_eq!(name_of(&server, id).await.as_deref(), Some("tmp"));
+
+        let mut bad = create_session_req("unused", "/tmp");
+        bad.config.name = None;
+        bad.config.project_name = Some("my_app".to_string());
+        match client.call::<CreateSession>(&bad).await {
+            CreateSessionReply::Err {
+                error, exit_code, ..
+            } => {
+                assert_eq!(exit_code, Some(3), "{error}");
+                assert!(error.contains("[project] name"), "{error}");
+            }
+            CreateSessionReply::Ok(created) => {
+                panic!("a project name that is not a DNS label is not refused: {created:?}")
+            }
+        }
     }
 
     /// A task entry that is not a DNS label, such as `build_all`, names a
@@ -4081,10 +4446,13 @@ mod create_naming_tests {
         let build = create(&mut client, &entry_req("build_all", true)).await;
         assert_eq!(
             name_of(&server, build).await.as_deref(),
-            Some("build-all-1")
+            Some("web-build-all-1")
         );
         let lint = create(&mut client, &entry_req("CI.Lint", true)).await;
-        assert_eq!(name_of(&server, lint).await.as_deref(), Some("ci-lint-1"));
+        assert_eq!(
+            name_of(&server, lint).await.as_deref(),
+            Some("web-ci-lint-1")
+        );
     }
 }
 
@@ -4380,6 +4748,45 @@ mod admission_refusal_tests {
             } => {
                 assert!(error.contains("io.pty_enabled"), "{error}");
                 assert!(error.contains("No box was created."), "{error}");
+                assert_eq!(exit_code, Some(3), "{error}");
+                assert_eq!(code, None);
+                assert_eq!(hint, None);
+            }
+            CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
+        }
+        let mngr = server.state.sessions_manager().await;
+        assert!(mngr.list_boxes(None).await.unwrap().is_empty());
+    }
+
+    // BOX-001: a spec whose type is built on another built-in type than the
+    // creating verb's reaches the client with exit code 3 and its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verb_root_refusal_reply_carries_exit_code() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let mut req = create_session_req("ci-as-session", "/uwu");
+        req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+        req.spec = Some(serde_json_lenient::json!({
+            "v": 0,
+            "entry": "check",
+            "box": {"type": "ci"},
+            "type": {"root": "task"},
+            "install": {"packages": []},
+            "network": {"mode": "host_ip"},
+        }));
+        match client.call::<CreateSession>(&req).await {
+            CreateSessionReply::Err {
+                error,
+                code,
+                exit_code,
+                hint,
+            } => {
+                assert_eq!(
+                    error,
+                    "The box spec names the type `ci`, which extends the built-in type `task`, \
+                     and this command creates `session` boxes. No box was created. Run \
+                     `min task run check` to run a box of that type."
+                );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);
                 assert_eq!(hint, None);

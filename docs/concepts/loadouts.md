@@ -12,8 +12,8 @@ multiplexer, your shell prompt, your dotfiles. When you start a session,
 the loadout is layered in, so the environment comes up matching your muscle
 memory without changing anything the rest of the team sees.
 
-Loadouts are deliberately per-developer. They live in your user config
-directory, not in the repository, and they never travel with the project.
+Loadouts are per-developer. Because they live in your user config directory
+and not in the repository, they never travel with the project.
 Two people working in the same codebase can start the same session
 definition and still get their own editors, aliases, and prompts.
 
@@ -37,9 +37,10 @@ If two contributors disagree on the same value, the start fails with a
 conflict. (For the exact merge and conflict rules, see the
 [loadout reference](../reference/loadouts.md).)
 
-One boundary worth stating up front: loadouts apply to **sessions**
-(`min session start`). They do not apply to task sandboxes, which carry their own
-packages and environment through the task schema.
+The `loadout_mode` of a box decides whether it takes loadouts. Sessions are
+`open` by default and apply your loadouts, while tasks are `sealed` by default
+and apply none. A task entry that sets `loadout_mode = "open"` applies your
+default loadouts. `min` refuses `--loadout` on a sealed box.
 
 ## Where loadouts live
 
@@ -50,10 +51,9 @@ Loadouts live in your user config directory, in either of two layouts:
 ~/.config/minimal/loadouts/<name>/loadout.toml  # a loadout you keep in git
 ```
 
-On Linux this is `$XDG_CONFIG_HOME/minimal/loadouts` (falling back to
-`~/.config/minimal/loadouts` when `XDG_CONFIG_HOME` is unset). macOS uses the
-same `~/.config` location for consistency with Minimal's state and cache
-directories. The global `--config-dir` flag overrides the base directory when
+The directory is `$XDG_CONFIG_HOME/minimal/loadouts` when `XDG_CONFIG_HOME`
+is an absolute path, and `~/.config/minimal/loadouts` otherwise. The rule is
+the same on Linux and macOS. The global `--config-dir` flag overrides the base directory when
 you need a non-default location.
 
 The filesystem names the loadout. A file named `dev.toml` and a directory
@@ -62,8 +62,8 @@ nothing inside the file names it, so renaming the file (or the directory)
 renames the loadout. Defining one name both ways at once is an error rather
 than a precedence rule.
 
-The second shape exists so a whole loadout — its definition, the files it
-ships, its hook scripts — is one self-contained directory you can clone:
+Use the directory shape to keep a whole loadout in one directory you can
+clone: its definition, the files it copies and its hook scripts.
 
 ```console
 $ git clone git@example.com:you/helix-loadout ~/.config/minimal/loadouts/dev
@@ -107,15 +107,16 @@ VISUAL = "hx"
 ```
 
 A name holds only ASCII letters, digits and `_`, and does not start with a
-digit. A loadout that still sets the old `[vars]` or `[[vars_lenient]]` table
-fails the start with exit 3. Move its variables to `[env_vars]`.
+digit. A loadout from 0.7 sets a `[vars]` table instead. Release 0.8 reads it
+as `[env_vars]` and prints a hint that names the file. Release 0.9.0 and later
+refuse it with exit 3. Rename `[vars]` to `[env_vars]`.
 
 Environment variables are the main lever for interactive setup: your prompt
-(`PS1`) and a one-time banner travel through `[env_vars]`, and they reach every
-shell. An rc
-file is the other lever — the shell started by `min session attach` sources
-the startup file you [patched](#file-patches) into the session home, bash's
-`.bashrc` included (plain `sh` is the one exception: its startup file is the
+and a one-time banner travel through `[env_vars]`. bash, zsh and `sh` read
+`PS1`. fish and nushell take their prompt from their own config. An rc
+file is the other lever. The shell started by `min session attach` sources
+the startup file you [patched](#file-patches) into the session home. That
+includes bash's `.bashrc` (plain `sh` is the one exception: its startup file is the
 daemon's `$ENV`). The [reference](../reference/loadouts.md#session-shell)
 walks through both in detail.
 
@@ -132,8 +133,9 @@ patches = [
 ]
 ```
 
-A source that does not exist on your host is skipped with a warning rather
-than failing activation, so you can opportunistically patch a dotfile tree
+`min` skips a source path that does not exist on your host, and the skip goes
+to the log. A glob that matches no file adds nothing, and nothing goes to the
+log. Activation does not fail in either case, so you can opportunistically patch a dotfile tree
 that may not be present on every machine.
 
 For files that exist only to serve one loadout, keep them beside it instead
@@ -153,10 +155,10 @@ into your config directory to keep in sync. See the
 ### Lifecycle hooks
 
 Hooks run inside your session, with its packages, variables, files, and
-network. Your own loadouts' hooks run without ceremony; a *project's* hooks
-require you to allow-list that project in your
-[user policy](../reference/user-policy.md) first, because a hook is arbitrary
-code the project asked to run on your machine. `min session start
+network. Your own loadouts' hooks run without a check. A *project's* hooks run
+only after you allow that project. An `allow` rule under `[hooks]` in your
+[user policy](../reference/user-policy.md) does that, or a yes when `min`
+asks. A hook is code that the project asks to run on your machine. `min session start
 --no-hooks` turns them off for a session entirely.
 
 Hooks are scripts declared to run at session transition points: `on_activate`
@@ -169,7 +171,9 @@ warm a cache, fetch grammars, or clean up when you step away:
 on_activate = { type = "inline", value = "hx --grammar fetch >/dev/null 2>&1 || true" }
 ```
 
-Hooks from every applied loadout concatenate in declaration order.
+Hooks from every applied loadout concatenate in declaration order. The
+`on_activate` and `on_attach` hooks of the project run before those of your
+loadouts. The `on_detach` and `on_destroy` hooks run in the reverse order.
 
 ### A complete example
 
@@ -241,7 +245,10 @@ take precedence over them:
 1. `--no-loadouts` applies nothing, regardless of the config.
 2. One or more `--loadout NAME` applies exactly those, and the config's
    `default_loadouts` are ignored for that start.
-3. Neither flag applies the `default_loadouts` list, which may be empty.
+3. Neither flag applies the `default_loadouts` list. When that list is
+   empty, the start applies your `default` loadout, or the built-in one when
+   you have none. The built-in `default` sets a prompt and a banner. It does
+   not add packages.
 
 So the defaults are your baseline, `--loadout` is an explicit override for a
 one-off session, and `--no-loadouts` is the clean-room escape hatch.
@@ -254,22 +261,26 @@ To see which loadouts you have and what each contributes, run:
 $ min loadout ls
 ```
 
-`ls` is an alias for `min loadout list`. It enumerates every `*.toml` file in
-your loadouts directory, one row per file, with the name, description, and a
-per-kind summary of what it contributes:
+`ls` is an alias for `min loadout list`. It lists every loadout in
+both layouts, one row per loadout, with the name, description, and a per-kind
+summary of what it contributes. It adds a row for the built-in `default`
+unless you define your own:
 
 ```
-  NAME   DESCRIPTION                     CONTRIBUTES
-* dev    helix + zellij with my dotfiles 2 pkg / 1 var / 2 patch
-  extra                                  1 pkg / 0 var / 0 patch
+  NAME                DESCRIPTION                           CONTRIBUTES
+* dev                 helix + zellij with my dotfiles       2 pkg / 1 var / 2 patch
+  extra                                                     1 pkg / 0 var / 0 patch
+  default (built-in)  orientation banner and shaped prompt  0 pkg / 3 var / 0 patch
+
+  default (built-in) applied when no loadouts are configured
 
 * default (from `[loadouts].default_loadouts`)
 ```
 
 Loadouts named in `default_loadouts` are marked with a leading `*`, so the
 listing doubles as a quick check of what a plain `min session start` will pull in.
-A malformed file is listed with its parse error so you can fix it in place
-rather than hunting for which file is broken. Pass `--dir <DIR>` to list a
+A loadout that fails to load stays out of the table. Its error names the file
+and prints on stderr, and the command exits non-zero. Pass `--dir <DIR>` to list a
 loadouts directory other than the default.
 
 ## Where to go next

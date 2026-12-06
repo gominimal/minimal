@@ -26,6 +26,7 @@
 //! | `lifetime` | `lifetime` or `box.lifetime` |
 //! | `nesting` | the `[nesting]` bounds |
 //! | `secret_grants` | `[secrets]`, each `github:*` grant with its `mode` |
+//! | `trusted_cas` | `trusted_cas`, each `pem` once, by the SHA-256 of its DER |
 //!
 //! `network.egress.allow_protocols` is in no field: the node enforces it
 //! unprojected. Every other key of the spec is outside the record, so a
@@ -42,7 +43,7 @@ use sha2::{Digest as _, Sha256};
 use crate::box_types::{ResolvedType, builtin};
 
 /// The version of the projection record, its `v` field.
-pub const PROJECTION_VERSION: i64 = 1;
+pub const PROJECTION_VERSION: i64 = 2;
 
 /// Where a Box Type is defined: its `type.source` in the projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,8 +425,8 @@ fn nesting(spec: &toml::Table) -> Json {
 /// The grants of `[secrets]`, one object for each entry in name order,
 /// each built from the §6.3.2 key set of its kind, never from the entry's
 /// own keys. The entry's name is `env`. A `source = "store"` reference
-/// carries `env`, `source`, `store`, `id`, `upstream` (a list of
-/// authorities) and `inject`, as expansion wrote them. Every other grant
+/// carries `env`, `source`, `store`, `id`, `authorities` (a list of
+/// `host` or `host:port`) and `inject`, as expansion wrote them. Every other grant
 /// is brokered and carries `env`, `scopes`, and `mode` when it is set or
 /// filled, and no `source`.
 fn secret_grants(spec: &toml::Table) -> Json {
@@ -448,7 +449,7 @@ fn secret_grants(spec: &toml::Table) -> Json {
                     for key in ["store", "id", "inject"] {
                         grant.insert(key.to_owned(), value(key));
                     }
-                    grant.insert("upstream".to_owned(), list("upstream"));
+                    grant.insert("authorities".to_owned(), list("authorities"));
                 } else {
                     grant.insert("scopes".to_owned(), list("scopes"));
                     if let Some(mode) = entry.get("mode") {
@@ -459,6 +460,27 @@ fn secret_grants(spec: &toml::Table) -> Json {
             })
             .collect(),
     )
+}
+
+/// The `trusted_cas` field: the `pem` of each item of the spec's
+/// `trusted_cas`, each once, ordered by the SHA-256 of the certificate's
+/// DER. Empty when the spec lists none. `infrastructure_cas` is never
+/// read.
+fn trusted_cas(spec: &toml::Table) -> Json {
+    let mut keyed: Vec<(Vec<u8>, String)> = crate::expand::trusted_ca_pems(spec)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pem| {
+            // A spec's `pem` is canonical. Any other text sorts by its own
+            // bytes, so the record is still one order.
+            let der =
+                crate::trusted_ca::canonical_der(&pem).unwrap_or_else(|| pem.as_bytes().to_vec());
+            (Sha256::digest(&der).to_vec(), pem)
+        })
+        .collect();
+    keyed.sort();
+    keyed.dedup_by(|a, b| a.1 == b.1);
+    Json::List(keyed.into_iter().map(|(_, pem)| Json::Str(pem)).collect())
 }
 
 /// Why a spec that the daemon received has no projection digest.
@@ -679,6 +701,7 @@ pub fn project(spec: &toml::Table, facts: &TypeFacts) -> Projection {
         ),
         ("nesting", nesting(spec)),
         ("secret_grants", secret_grants(spec)),
+        ("trusted_cas", trusted_cas(spec)),
     ]);
     Projection { record }
 }
@@ -735,7 +758,7 @@ mod tests {
         source = "store"
         store = "keychain"
         id = "npm-token"
-        upstream = ["registry.npmjs.org"]
+        authorities = ["registry.npmjs.org"]
         inject = { header = "Authorization", prefix = "Bearer " }
     "#;
 
@@ -744,6 +767,52 @@ mod tests {
             Json::Object(map) => map.keys().map(String::as_str).collect(),
             _ => Vec::new(),
         }
+    }
+
+    // `trusted_cas` projects each certificate once, ordered by the SHA-256
+    // of its DER, whatever the spec's order; an empty list when the spec
+    // has none. `infrastructure_cas` is outside the record.
+    #[test]
+    fn trusted_cas_project_sorted_by_der_digest_and_deduped() {
+        use crate::trusted_ca::{canonical_pem, test_certs::root};
+        let [a, b, c] = ["A", "B", "C"].map(root);
+        let item = |der: &[u8]| {
+            toml::Value::Table(toml::Table::from_iter([(
+                "pem".to_owned(),
+                toml::Value::String(canonical_pem(der)),
+            )]))
+        };
+        let spec_of = |ders: &[&[u8]], infra: &[&[u8]]| {
+            let mut spec = table(FULL);
+            spec.insert(
+                "trusted_cas".to_owned(),
+                toml::Value::Array(ders.iter().map(|d| item(d)).collect()),
+            );
+            if !infra.is_empty() {
+                spec.insert(
+                    "infrastructure_cas".to_owned(),
+                    toml::Value::Array(infra.iter().map(|d| item(d)).collect()),
+                );
+            }
+            spec
+        };
+        let (a, b, c) = (a.der.as_slice(), b.der.as_slice(), c.der.as_slice());
+        let mut want: Vec<&[u8]> = vec![a, b, c];
+        want.sort_by_key(|d| Sha256::digest(*d).to_vec());
+        let want = Json::List(want.iter().map(|d| Json::Str(canonical_pem(d))).collect());
+
+        let one = project(&spec_of(&[a, b, c], &[]), &session());
+        let other = project(&spec_of(&[c, a, b, a], &[b]), &session());
+        assert_eq!(one.record.get("trusted_cas"), Some(&want));
+        assert_eq!(one.digest(), other.digest());
+        assert!(!other.record.jcs().contains("infrastructure_cas"));
+
+        let none = project(&table(FULL), &session());
+        assert_eq!(
+            none.record.get("trusted_cas"),
+            Some(&Json::List(Vec::new()))
+        );
+        assert_ne!(none.digest(), one.digest());
     }
 
     // BOX-071: the record is exactly the §6.3.2 field set, under its
@@ -768,6 +837,7 @@ mod tests {
                 "registry_commit",
                 "registry_pinned",
                 "secret_grants",
+                "trusted_cas",
                 "type",
                 "v",
             ]
@@ -838,14 +908,14 @@ mod tests {
             keys,
             [
                 vec!["env", "mode", "scopes"],
-                vec!["env", "id", "inject", "source", "store", "upstream"],
+                vec!["authorities", "env", "id", "inject", "source", "store"],
             ]
         );
         assert_eq!(grants[0].get("env"), Some(&s("GH")));
         assert_eq!(grants[0].get("mode"), Some(&s("user")), "filled");
         assert_eq!(grants[1].get("env"), Some(&s("NPM")));
         assert_eq!(
-            grants[1].get("upstream"),
+            grants[1].get("authorities"),
             Some(&Json::List(vec![s("registry.npmjs.org")]))
         );
         // A key the entry sets outside its kind's set is not projected.
@@ -951,6 +1021,7 @@ mod tests {
         (&["packages"], "ripgrep"),
         (&["network", "bep", "no_proxy"], "localhost"),
         (&["description"], "changed"),
+        (&["infrastructure_cas"], "provider-ca"),
     ];
     const INSIDE: &[(&[&str], &str)] = &[
         (
@@ -962,6 +1033,7 @@ mod tests {
         (&["network", "bep", "steering"], "proxy_env"),
         (&["lifetime"], "until_complete"),
         (&["upstream", "commit"], "ffff"),
+        (&["trusted_cas"], "another-ca"),
     ];
 
     fn set(spec: &mut toml::Table, path: &[&str], word: &str, list: bool) {
@@ -975,6 +1047,12 @@ mod tests {
                 .unwrap();
         }
         let value = toml::Value::String(word.to_owned());
+        // A CA list's item is a table with its `pem`.
+        let value = if matches!(*last, "trusted_cas" | "infrastructure_cas") {
+            toml::Value::Table(toml::Table::from_iter([("pem".to_owned(), value)]))
+        } else {
+            value
+        };
         let value = if list {
             toml::Value::Array(vec![value])
         } else {
@@ -987,7 +1065,13 @@ mod tests {
         matches!(
             path.last(),
             Some(
-                &("allow_protocols" | "packages" | "no_proxy" | "allow_dns_hosts" | "deny_subnets")
+                &("allow_protocols"
+                    | "packages"
+                    | "no_proxy"
+                    | "allow_dns_hosts"
+                    | "deny_subnets"
+                    | "trusted_cas"
+                    | "infrastructure_cas")
             )
         )
     }
