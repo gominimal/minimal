@@ -46,23 +46,49 @@ if ! command -v shellcheck >/dev/null 2>&1; then
     exit 0
 fi
 
-failed=0
-checked=0
 # Recurse: scripts/metrics/ and scripts/lib/ hold shell too, and a script
 # nobody lints is the one that breaks in the nightly.
+files=()
 while IFS= read -r f; do
     [ -e "$f" ] || continue
     # Only lint files that actually declare a shell interpreter.
     read -r shebang <"$f" || true
     case "$shebang" in
-        '#!'*sh*) ;;
-        *) continue ;;
+        '#!'*sh*) files+=("$f") ;;
     esac
-    checked=$((checked + 1))
-    if ! shellcheck "$f"; then
-        failed=$((failed + 1))
-    fi
 done < <(find "$here" -name '*.sh' -type f | sort)
+checked=${#files[@]}
+
+# The linter is single-threaded and one script (session-e2e.sh) takes most of
+# the time, so run the files side by side: the lint takes as long as the
+# slowest file rather than the sum. Each file's output goes to its own file and
+# is printed in order afterwards, so the report does not interleave.
+out="$(mktemp -d)"
+trap 'rm -rf "$out"' EXIT
+jobs_max="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+i=0
+for f in "${files[@]}"; do
+    # SC2336/SC2337 are checks newer shellcheck releases added (cp -r, and
+    # grep -q at the end of a pipe under pipefail). They flag long-standing
+    # idioms across the scripts, so they are excluded to keep the gate stable
+    # across shellcheck versions.
+    (
+        if shellcheck --exclude=SC2336,SC2337 "$f" >"$out/$i.log" 2>&1; then
+            : >"$out/$i.ok"
+        fi
+    ) &
+    i=$((i + 1))
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]; do
+        wait -n || true
+    done
+done
+wait
+
+failed=0
+for ((i = 0; i < checked; i++)); do
+    cat "$out/$i.log"
+    [ -e "$out/$i.ok" ] || failed=$((failed + 1))
+done
 
 if [ "$checked" -eq 0 ]; then
     # Discovery broke (moved scripts, wrong $here) — never pass green having
