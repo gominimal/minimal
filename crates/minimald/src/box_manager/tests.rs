@@ -2182,7 +2182,7 @@ async fn compose_refuses_an_upstream_repository_on_this_machine() {
         id,
         &format!(
             "[upstream]\nrepo = \"{repo}\"\nlocked_commit = \"{commit}\"\n\n\
-             [session]\npackages = [\"pkg-ok\"]\n"
+             [defaults.session]\npackages = [\"pkg-ok\"]\n"
         ),
     )
     .await;
