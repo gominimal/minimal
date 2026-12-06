@@ -117,7 +117,10 @@ pub fn host_dir() -> PathBuf {
 /// `--vm <name>` when the VM is not the default. The default VM forwards
 /// nothing, so a default invocation re-execs byte-for-byte as before
 /// (NET-053). Pure, so the forwarding is unit-testable.
-fn reexec_vm_args<'a>(state_dir: Option<&'a DaemonAbsPath>, vm: &'a str) -> Vec<&'a str> {
+pub(crate) fn reexec_vm_args<'a>(
+    state_dir: Option<&'a DaemonAbsPath>,
+    vm: &'a str,
+) -> Vec<&'a str> {
     let mut args = Vec::new();
     if let Some(dir) = state_dir {
         args.extend(["--minimal-state-dir", dir.as_str()]);

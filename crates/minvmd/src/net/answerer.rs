@@ -3142,26 +3142,47 @@ fn hook_port_holder(port: u16) -> Option<(u32, String)> {
     }
 }
 
-/// The command that stops the VM named `vm`: `minvmd stop` for the
-/// default VM, `minvmd --vm <vm> stop` for a named one.
-fn stop_command(vm: &str) -> String {
-    if vm == paths::DEFAULT_VM_NAME {
-        "minvmd stop".to_string()
+/// `word` as one word a POSIX shell reads back unchanged: as it is when every
+/// byte is plain, single-quoted otherwise.
+fn shell_word(word: &str) -> std::borrow::Cow<'_, str> {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&byte));
+    if plain {
+        std::borrow::Cow::Borrowed(word)
     } else {
-        format!("minvmd --vm {vm} stop")
+        std::borrow::Cow::Owned(format!("'{}'", word.replace('\'', r"'\''")))
     }
 }
 
-/// The command that starts the VM named `vm` again with its answerer
-/// pinned to `<port>`: `MINVMD_ZONE_ANSWERER_PORT=<port> minvmd run
-/// --detach` for the default VM, with `--vm <vm>` before `run` for a
-/// named one.
-fn pinned_start_command(vm: &str) -> String {
-    if vm == paths::DEFAULT_VM_NAME {
-        format!("{ANSWERER_PORT_ENV}=<port> minvmd run --detach")
-    } else {
-        format!("{ANSWERER_PORT_ENV}=<port> minvmd --vm {vm} run --detach")
-    }
+/// The global flags that name the VM `vm` under the state directory
+/// `state_dir` to a `minvmd` command, each with a leading space and quoted
+/// for a shell: `--minimal-state-dir <dir>` when the directory is
+/// overridden, `--vm <vm>` for a named VM, nothing for the default VM in the
+/// default directory. The same flags a re-exec forwards.
+fn vm_flags(state_dir: Option<&paths::DaemonAbsPath>, vm: &str) -> String {
+    crate::state::reexec_vm_args(state_dir, vm)
+        .into_iter()
+        .map(|arg| format!(" {}", shell_word(arg)))
+        .collect()
+}
+
+/// The command that stops the VM named `vm` under `state_dir`: `minvmd
+/// stop` for the default VM in the default directory, with
+/// [`vm_flags`] before `stop` otherwise.
+fn stop_command(state_dir: Option<&paths::DaemonAbsPath>, vm: &str) -> String {
+    format!("minvmd{} stop", vm_flags(state_dir, vm))
+}
+
+/// The command that starts the VM named `vm` under `state_dir` again with
+/// its answerer pinned to `<port>`: `MINVMD_ZONE_ANSWERER_PORT=<port> minvmd
+/// run --detach`, with [`vm_flags`] before `run`.
+fn pinned_start_command(state_dir: Option<&paths::DaemonAbsPath>, vm: &str) -> String {
+    format!(
+        "{ANSWERER_PORT_ENV}=<port> minvmd{} run --detach",
+        vm_flags(state_dir, vm)
+    )
 }
 
 /// The host directory of the native daemon `pid`: the
@@ -3257,8 +3278,8 @@ fn holder_error(port: u16, holder: Option<(u32, String)>, stop: Option<&str>) ->
     // The other remedy for a native holder: move this VM's answerer off the
     // port instead, leaving that daemon and its boxes running.
     let pin = || {
-        let vm = crate::state::vm_name();
-        let (vm_stop, vm_start) = (stop_command(vm), pinned_start_command(vm));
+        let (dir, vm) = (crate::state::state_dir_override(), crate::state::vm_name());
+        let (vm_stop, vm_start) = (stop_command(dir, vm), pinned_start_command(dir, vm));
         format!(
             "To leave that daemon running, stop this VM with `{vm_stop}` instead and start it \
              again with `{vm_start}`, where <port> is a free port."
@@ -8418,15 +8439,38 @@ mod tests {
                  port."
             )
         );
-        assert_eq!(stop_command("default"), "minvmd stop");
-        assert_eq!(stop_command("work"), "minvmd --vm work stop");
+        assert_eq!(stop_command(None, "default"), "minvmd stop");
+        assert_eq!(stop_command(None, "work"), "minvmd --vm work stop");
         assert_eq!(
-            pinned_start_command("default"),
+            pinned_start_command(None, "default"),
             "MINVMD_ZONE_ANSWERER_PORT=<port> minvmd run --detach"
         );
         assert_eq!(
-            pinned_start_command("work"),
+            pinned_start_command(None, "work"),
             "MINVMD_ZONE_ANSWERER_PORT=<port> minvmd --vm work run --detach"
+        );
+        // A VM under a `--minimal-state-dir` override: both commands name
+        // that directory, quoted where a shell would split or expand it, so
+        // neither reaches a VM of the same name in the default directory.
+        let plain = paths::DaemonAbsPath::try_new("/srv/isolated").expect("an absolute path");
+        assert_eq!(
+            stop_command(Some(&plain), "default"),
+            "minvmd --minimal-state-dir /srv/isolated stop"
+        );
+        let spaced = paths::DaemonAbsPath::try_new("/srv/my state").expect("an absolute path");
+        assert_eq!(
+            stop_command(Some(&spaced), "work"),
+            "minvmd --minimal-state-dir '/srv/my state' --vm work stop"
+        );
+        assert_eq!(
+            pinned_start_command(Some(&spaced), "work"),
+            "MINVMD_ZONE_ANSWERER_PORT=<port> minvmd --minimal-state-dir '/srv/my state' --vm work \
+             run --detach"
+        );
+        let quoted = paths::DaemonAbsPath::try_new("/srv/it's").expect("an absolute path");
+        assert_eq!(
+            stop_command(Some(&quoted), "default"),
+            "minvmd --minimal-state-dir '/srv/it'\\''s' stop"
         );
         drop(squatter);
     }
