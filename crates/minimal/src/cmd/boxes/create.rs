@@ -3197,15 +3197,30 @@ pub(crate) fn task_selected_loadouts(
         mode,
     );
     if selection == loadouts::LoadoutSelection::None {
-        return Ok(SelectedLoadouts::default());
+        return Ok(SelectedLoadouts {
+            service_facts: task_service_facts(),
+            ..SelectedLoadouts::default()
+        });
     }
     let (config, _lines) = crate::config::read_client_config_with_diagnostics(global)?;
     let active = loadouts::resolve_active_loadouts(selection, &config, global)?;
     Ok(SelectedLoadouts {
         loadouts: active.loadouts,
         ignore: Some(ignore),
-        service_facts: mfile::expand::ServiceFacts::default(),
+        service_facts: task_service_facts(),
     })
+}
+
+/// The service facts of a task box. A task run sends no proxy root
+/// certificate, so the daemon refuses every brokered secret of a task
+/// (#3679). The GitHub service of the task's `network.uses` then adds its
+/// hosts and no grant (BEP-104), so a project that uses GitHub for its
+/// sessions still runs its tasks.
+pub(crate) fn task_service_facts() -> mfile::expand::ServiceFacts {
+    mfile::expand::ServiceFacts {
+        github_grant: false,
+        ..mfile::expand::ServiceFacts::default()
+    }
 }
 
 /// Whether `name` is a secret grant's variable name: `[A-Z_][A-Z0-9_]*`.
@@ -5816,7 +5831,36 @@ pub(crate) fn service_facts_for(
         native_store_usable: !needs_store || store.check_available().is_ok(),
         box_zone_resolver: host_resolves_box_names(daemon_host_kind(global), network),
         network_none: network == boxes::NetworkMode::NoNet,
+        // Set for the box's own `uses` by [`with_github_sign_in`], and false
+        // for a task ([`task_service_facts`]).
+        github_grant: true,
     }
+}
+
+/// `facts` with [`mfile::expand::ServiceFacts::github_grant`] set for a box
+/// whose own `network.uses` is `uses` (BEP-104). With no sign-in held, a
+/// service there that gives the GitHub sign-in adds its hosts and no grant,
+/// so the box starts without the token. `keychain` is read only when such a
+/// service is listed and a proxy serves the box, and only the sign-in's
+/// metadata. A keychain that cannot be read leaves the grant in, so the
+/// creation's sign-in check reports the error.
+pub(crate) fn with_github_sign_in(
+    mut facts: mfile::expand::ServiceFacts,
+    uses: &[String],
+    keychain: &dyn bep::signin::Keychain,
+) -> mfile::expand::ServiceFacts {
+    let gives_sign_in = uses.iter().any(|name| {
+        boxes::core::services::service(name).is_some_and(|service| {
+            matches!(
+                service.secret,
+                boxes::core::services::ServiceSecret::Module { module: "github" }
+            )
+        })
+    });
+    if gives_sign_in && facts.proxy_serves {
+        facts.github_grant = sign_in_held(keychain).unwrap_or(true);
+    }
+    facts
 }
 
 /// Whether a selected loadout names a service whose secret is a stored value,
@@ -6013,13 +6057,17 @@ pub(crate) fn check_project_with(
     // BOX-241, BOX-244: what decides whether a loadout's service fits the
     // box, then the one expansion that includes the selected loadouts. The
     // grant checks below, the mint and the stored spec read it.
-    let service_facts = service_facts_for(
-        global,
-        args.egress.deny_all_egress,
-        store,
-        network.into(),
-        proxy_serves,
-        selected_need_native_store(selected),
+    let service_facts = with_github_sign_in(
+        service_facts_for(
+            global,
+            args.egress.deny_all_egress,
+            store,
+            network.into(),
+            proxy_serves,
+            selected_need_native_store(selected),
+        ),
+        &project_egress.uses,
+        &bep::signin::HostKeychain,
     );
     let selected = SelectedLoadouts {
         service_facts,
@@ -10076,6 +10124,46 @@ mod tests {
         )]);
         let err = boxes::core::bep::require_sign_in(&github, false).expect_err("no sign-in");
         assert!(err.to_string().contains("`min auth login`"), "{err}");
+    }
+
+    /// BEP-104: the GitHub service of a box's own `uses` gives no grant where
+    /// no sign-in is held, so the box starts without the token. The keychain
+    /// is read only when the box uses that service and a proxy serves it. A
+    /// task never takes the grant (#3679).
+    #[test]
+    fn github_service_without_a_sign_in_gives_no_grant() {
+        struct Unreadable;
+        impl bep::signin::Keychain for Unreadable {
+            fn metadata(&self) -> Result<Option<bep::signin::Metadata>, bep::signin::SignInError> {
+                panic!("the keychain was read")
+            }
+            fn material(&self) -> Result<Option<bep::signin::Material>, bep::signin::SignInError> {
+                panic!("the keychain was read")
+            }
+            fn write(
+                &self,
+                _: &bep::signin::Metadata,
+                _: &bep::signin::Material,
+            ) -> Result<(), bep::signin::SignInError> {
+                panic!("the keychain was written")
+            }
+        }
+        let github = vec!["github".to_string()];
+        let none = bep::signin::MemoryKeychain::default();
+        let facts = mfile::expand::ServiceFacts::default();
+        assert!(!with_github_sign_in(facts, &github, &none).github_grant);
+        // A service that is not the sign-in, or no proxy, reads no keychain.
+        let other = vec![
+            "anthropic-oauth-token".to_string(),
+            "claude-code".to_string(),
+        ];
+        assert!(with_github_sign_in(facts, &other, &Unreadable).github_grant);
+        let no_proxy = mfile::expand::ServiceFacts {
+            proxy_serves: false,
+            ..facts
+        };
+        assert!(with_github_sign_in(no_proxy, &github, &Unreadable).github_grant);
+        assert!(!task_service_facts().github_grant);
     }
 
     // BEP-104: a rule is compared as `min secret list` compares it, so a

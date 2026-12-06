@@ -526,6 +526,12 @@ pub struct ServiceFacts {
     /// The network of the box is `none` once the command line is applied, as
     /// `--network none` makes it over a project's own mode.
     pub network_none: bool,
+    /// The box can hold the GitHub sign-in as a grant: the user holds a
+    /// GitHub sign-in, and the box is of a kind that takes a brokered grant.
+    /// With this false, or with no proxy, a service of the box's own
+    /// `network.uses` that gives the GitHub sign-in derives no grant and
+    /// still adds its hosts (BEP-104).
+    pub github_grant: bool,
 }
 
 impl Default for ServiceFacts {
@@ -536,6 +542,7 @@ impl Default for ServiceFacts {
             native_store_usable: true,
             box_zone_resolver: true,
             network_none: false,
+            github_grant: true,
         }
     }
 }
@@ -823,7 +830,7 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     secret_name_warnings(entry, loadouts, &mut expansion);
     // BEP-103: each service of `network.uses` that has a secret form derives
     // one grant, before the store references take the client's authorities.
-    derive_service_grants(&mut expansion)?;
+    derive_service_grants(&mut expansion, layers.service_facts)?;
     expansion.loadout_network = loadout_network;
     // BOX-241, BOX-243: the services that the loadouts name.
     take_loadout_services(
@@ -1248,12 +1255,15 @@ pub fn service_fits(
 ///   the derived grant: none is derived, and the service still adds its hosts.
 /// - A `client_env` entry of the variable is refused.
 /// - A variable that `env_vars` also sets is refused (BOX-243).
+/// - The GitHub sign-in derives no grant where `facts` say the box cannot
+///   hold it: no proxy serves the box, or no sign-in is held (BEP-104). The
+///   service still adds its hosts, and the box starts without the token.
 ///
 /// # Errors
 ///
 /// [`Error::DerivedGrantConflictsWithClientEnv`] and
 /// [`Error::OneNameTwoDeliveries`]. Both exit 3.
-fn derive_service_grants(expansion: &mut Expansion) -> Result<(), Error> {
+fn derive_service_grants(expansion: &mut Expansion, facts: ServiceFacts) -> Result<(), Error> {
     use boxes::core::services::service;
     let uses: Vec<String> = expansion
         .spec
@@ -1304,6 +1314,10 @@ fn derive_service_grants(expansion: &mut Expansion) -> Result<(), Error> {
         let Some((variable, grant)) = service_grant(entry) else {
             continue;
         };
+        let github_sign_in = matches!(
+            entry.secret,
+            boxes::core::services::ServiceSecret::Module { module: "github" }
+        );
         let declared = expansion
             .spec
             .get("secrets")
@@ -1335,6 +1349,16 @@ fn derive_service_grants(expansion: &mut Expansion) -> Result<(), Error> {
                 plain: "[env_vars]".to_owned(),
                 sealed: format!("the service {name} in network.uses"),
             });
+        }
+        if github_sign_in && !(facts.proxy_serves && facts.github_grant) {
+            tracing::debug!(
+                service = %name,
+                variable,
+                proxy_serves = facts.proxy_serves,
+                github_grant = facts.github_grant,
+                "the box cannot hold the GitHub sign-in, so the service adds its hosts and no grant"
+            );
+            continue;
         }
         if let Some(secrets) = expansion
             .spec
@@ -7527,6 +7551,87 @@ mod tests {
         // A service sets no key of `network` but its hosts and grant.
         assert_eq!(e.spec["network"]["mode"].as_str(), Some("own_ip"));
         assert_eq!(e.spec["network"].as_table().unwrap().len(), 2);
+    }
+
+    /// [`expand_uses`] with the facts `facts`.
+    fn expand_uses_with(file: &str, name: &str, facts: ServiceFacts) -> Expansion {
+        let entries = crate::entry::read_entries(file.as_bytes()).unwrap();
+        let entry = entries.iter().find(|e| e.name == name).unwrap();
+        let doc: toml::Table = toml::from_str(file).unwrap();
+        let defaults = doc
+            .get("defaults")
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default();
+        let mut layers = Layers::default().with_file_defaults(
+            &defaults,
+            entry.box_type.as_deref(),
+            &std::collections::BTreeSet::new(),
+        );
+        layers.service_facts = facts;
+        expand(entry, &layers).unwrap()
+    }
+
+    #[test]
+    fn uses_derives_no_github_grant_without_a_sign_in_or_a_proxy() {
+        let file = "[defaults.network]\nuses = [\"github\", \"anthropic-oauth-token\"]\n\
+                    [sessions.dev]\nnetwork = { mode = \"own_ip\" }\n";
+        for facts in [
+            ServiceFacts {
+                github_grant: false,
+                ..ServiceFacts::default()
+            },
+            ServiceFacts {
+                proxy_serves: false,
+                ..ServiceFacts::default()
+            },
+        ] {
+            let e = expand_uses_with(file, "dev", facts);
+            let secrets = e.spec.get("secrets").and_then(toml::Value::as_table);
+            assert!(
+                secrets.is_none_or(|s| !s.contains_key("GH_TOKEN")),
+                "{facts:?}: {secrets:?}"
+            );
+            assert!(
+                e.derived_grants.iter().all(|g| g.variable != "GH_TOKEN"),
+                "{facts:?}"
+            );
+            // The list stays, so the client still adds the service's hosts.
+            assert_eq!(
+                e.spec["network"]["uses"],
+                toml::Value::Array(vec!["github".into(), "anthropic-oauth-token".into()])
+            );
+        }
+        // Without a sign-in, a stored secret still derives its grant.
+        let e = expand_uses_with(
+            file,
+            "dev",
+            ServiceFacts {
+                github_grant: false,
+                ..ServiceFacts::default()
+            },
+        );
+        assert!(e.spec["secrets"].get("CLAUDE_CODE_OAUTH_TOKEN").is_some());
+        // With both, `[defaults.network]` gives every entry the grant.
+        let e = expand_uses_with(file, "dev", ServiceFacts::default());
+        assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
+    }
+
+    #[test]
+    fn declared_github_grant_stays_without_a_sign_in() {
+        let e = expand_uses_with(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\n",
+            "dev",
+            ServiceFacts {
+                github_grant: false,
+                ..ServiceFacts::default()
+            },
+        );
+        // A declared grant is the project's own, so the creation's sign-in
+        // check refuses it as before.
+        assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
     }
 
     #[test]
