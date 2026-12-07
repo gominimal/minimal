@@ -3026,10 +3026,10 @@ fn start_dir_in_box(
 }
 
 /// The code `min task run` exits with when the task does not exist.
-const EXIT_NOT_FOUND: u8 = 4;
+pub(crate) const EXIT_NOT_FOUND: u8 = 4;
 /// The code `min task run` exits with when it refuses the task's arguments
 /// or an interactive task.
-const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_USAGE: u8 = 2;
 /// The code `min task run` exits with when `min` itself fails, before or
 /// around the task.
 const EXIT_MIN_FAILURE: u8 = 125;
@@ -3041,7 +3041,7 @@ pub(crate) const EXIT_CONFIG: u8 = 3;
 /// configuration error (a package layer included) is [`EXIT_CONFIG`], a
 /// missing package, profile or stack is [`EXIT_NOT_FOUND`], and any other
 /// error is a failure of `min` itself.
-fn refusal_exit_code(e: &Error) -> u8 {
+pub(crate) fn refusal_exit_code(e: &Error) -> u8 {
     match e {
         Error::Config(_) | Error::Format(_) | Error::MFile(_) => EXIT_CONFIG,
         Error::Graph(g) => match **g {
@@ -3995,8 +3995,8 @@ mod tests {
         let rc = rootfs
             .join(ATTACH_ENV_BASH_RC_DIR)
             .join(ATTACH_ENV_BASH_RC_NAME);
-        let out = std::process::Command::new("bash")
-            .args(["--noprofile", "--rcfile"])
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["--noprofile", "--rcfile"])
             .arg(&rc)
             // `-i` is what makes bash read an `--rcfile` at all, and it is
             // what a session bash is started with. Without a tty it warns
@@ -4006,7 +4006,19 @@ mod tests {
             // The rc under test is the only startup file that may run: the
             // developer's own environment must not reach it.
             .env_remove("BASH_ENV")
-            .env_remove("ENV")
+            .env_remove("ENV");
+        // `-i` makes bash do job control, and with no tty on stdin it opens
+        // the controlling terminal for it. A test run from a terminal sits in
+        // a background process group, so bash would stop on SIGTTOU and the
+        // test would hang. A new session has no controlling terminal.
+        // SAFETY: `setsid` is async-signal-safe and touches no memory.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let out = cmd
             .output()
             .map_err(|e| eprintln!("no bash to run the session rc with — skipping: {e}"))
             .ok()?;
@@ -5277,8 +5289,8 @@ exit $rc
         assert_eq!(sent, "exit:0\n");
     }
 
-    /// BCLI-010 (T62): a refusal for a project configuration error exits 3,
-    /// a missing package exits 4, and any other refusal exits 125.
+    /// T62: a refusal for a project configuration error exits 3, a missing
+    /// package exits 4, and any other refusal exits 125.
     #[test]
     fn refusal_exit_code_gives_a_config_error_exit_3() {
         let config = Error::Config(mctx::ConfigError::InvalidRemoteCacheUrl(String::new()));
@@ -6362,6 +6374,16 @@ exit $rc
     /// line for a task that fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_task_relays_exit_through_both_paths() {
+        // The `uroot` fixture package ships only an amd64 build of u-root, so
+        // its `/bbin` programs cannot exec on any other architecture.
+        if std::env::consts::ARCH != "x86_64" {
+            eprintln!(
+                "skipping run_task_relays_exit_through_both_paths: the uroot fixture package \
+                 is amd64-only and this host is {}",
+                std::env::consts::ARCH
+            );
+            return;
+        }
         // A host that denies the unprivileged user namespace (stock Ubuntu
         // 24.04+ runners) cannot start the sandbox a task runs in.
         if let Some(reason) = sandbox::user_namespaces_restriction() {

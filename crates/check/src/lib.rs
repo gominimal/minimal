@@ -696,11 +696,11 @@ async fn check_package_measured(
         // does synchronous work inline (file I/O, ELF parsing, a lock it may
         // wait on) stalls them all for as long as that work takes;
         // `block_in_place` stalls them too. Hand such work to
-        // `poll_timing::spawn_blocking`, as `MissingRuntimeDeps` and
-        // `OutputsFreeOfDetbuild` do, which also times it. The `checkers`
-        // and `offloaded` fields of this span show which checker held the
-        // thread, whether it was computing or blocked, and what it handed away
-        // (see [`poll_timing`]).
+        // `poll_timing::spawn_blocking`, as `OutputTypesValid`,
+        // `MissingRuntimeDeps` and `OutputsFreeOfDetbuild` do, which also
+        // times it. The `checkers` and `offloaded` fields of this span show
+        // which checker held the thread, whether it was computing or blocked,
+        // and what it handed away (see [`poll_timing`]).
 
         let (r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12) = tokio::join!(
             run_checker!(naming::SpecNameMatchesDir),
