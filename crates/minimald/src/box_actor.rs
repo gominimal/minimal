@@ -297,21 +297,20 @@ impl fmt::Display for RestartError {
 /// error that is not a refusal of its checks. A refusal the attach words
 /// for an attach is worded for the detached resume, and a failure with no
 /// cause of its own prints bare.
-pub(crate) fn detached_resume_failure(error: &AttachError) -> String {
+/// The retry commands name the box `id`.
+pub(crate) fn detached_resume_failure(error: &AttachError, id: &boxes::SessionId) -> String {
     match error {
-        AttachError::SessionPending => {
+        AttachError::SessionPending => format!(
             "The box has not finished starting, so it cannot resume yet. \
-             Run `min box resume --detach` again once it has started."
-                .to_string()
-        }
-        AttachError::WorkspaceUploadInFlight => {
+             Run `min box resume --detach {id}` again once it has started."
+        ),
+        AttachError::WorkspaceUploadInFlight => format!(
             "An upload into the box's workspace is still in progress. \
-             Run `min box resume --detach` again once it completes."
-                .to_string()
+             Run `min box resume --detach {id}` again once it completes."
+        ),
+        AttachError::SessionBusy => {
+            format!("The box is busy. Run `min box resume --detach {id}` again in a moment.")
         }
-        AttachError::SessionBusy => "The box is busy. \
-             Run `min box resume --detach` again in a moment."
-            .to_string(),
         error if host::RestartBehindHookShell::is(error) => {
             host::RESTART_BEHIND_HOOK_SHELL.to_string()
         }

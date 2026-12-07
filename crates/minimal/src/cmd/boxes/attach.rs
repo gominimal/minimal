@@ -1157,6 +1157,10 @@ async fn resume_detached_command(global: &GlobalArgs, address: &str) -> Result<(
     resume_box_row(sock, record.as_ref()).await?;
     rehold_held_name_before_attach(kind, sock, target.box_id, record.as_ref()).await;
 
+    // NET-169: a box with no row for its builds gets one before it starts,
+    // as an attach's resume does, so a launch that needs a build can plan it.
+    register_missing_build_row(&target.host, target.box_id).await;
+
     let mut client = gated_box_host_client(&target.host).await?;
     crate::output::record_box_id(&target.box_id.to_string());
     let answer = client
@@ -1166,10 +1170,7 @@ async fn resume_detached_command(global: &GlobalArgs, address: &str) -> Result<(
         .await
         .context("ResumeDetached RPC failed")?;
     let mut out = std::io::stdout().lock();
-    finish_resume_detached(&mut out, target.box_id, address, answer)?;
-    // NET-169: a box with no row for its builds gets one here.
-    register_missing_build_row(&target.host, target.box_id).await;
-    Ok(())
+    finish_resume_detached(&mut out, target.box_id, address, answer)
 }
 
 /// Ends `min box resume --detach` of the box `id`, which the address

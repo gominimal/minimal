@@ -316,31 +316,42 @@ pub(crate) fn record_exec_outcome(
     }
 }
 
-/// Whether the box `resolved` names is stopped or exited and has a
-/// terminal, as its host shows it, so `min box resume --detach` starts it
-/// (BOX-030). A host that does not answer gives `false`, so a refusal
-/// names no command that the code did not check.
-async fn box_can_resume(resolved: &ResolvedBox) -> bool {
-    use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
+/// How long `min box exec` waits for the listing that decides the resume
+/// hint. The hint is optional, so a host that is slow to answer costs the
+/// refusal this long at most, and the refusal then prints without it.
+const RESUME_HINT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
-    let shown = match box_host_client(&resolved.host).await {
+/// Whether the box `resolved` names is stopped or exited and has a
+/// terminal, as its host lists it, so `min box resume --detach` starts it
+/// (BOX-030). The listing reads each record and not the box's files. A
+/// host that does not answer within [`RESUME_HINT_DEADLINE`] gives
+/// `false`, so a refusal names no command that the code did not check.
+async fn box_can_resume(resolved: &ResolvedBox) -> bool {
+    use minimald_rpc::{Errorable, ListBoxes, ListBoxesRequest};
+
+    let listed = match box_host_client(&resolved.host).await {
         Ok(mut client) => {
             client
-                .oneshot_rpc::<ShowBox>(ShowBoxRequest {
-                    id: resolved.box_id,
-                })
+                .oneshot_rpc_with_deadline::<ListBoxes>(
+                    ListBoxesRequest::default(),
+                    RESUME_HINT_DEADLINE,
+                )
                 .await
         }
         Err(error) => Err(error),
     };
-    match shown {
-        Ok(Errorable::Ok(shown)) => can_resume(&shown.record.state, shown.record.pty_enabled),
+    match listed {
+        Ok(Errorable::Ok(listing)) => listing
+            .boxes
+            .iter()
+            .find(|entry| entry.box_id == resolved.box_id)
+            .is_some_and(|entry| can_resume(&entry.state, entry.pty_enabled)),
         Ok(Errorable::Err { error }) => {
-            tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not show it: {error}");
+            tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not list it: {error}");
             false
         }
         Err(error) => {
-            tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not show it: {error:#}");
+            tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not list it: {error:#}");
             false
         }
     }

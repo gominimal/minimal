@@ -18912,6 +18912,40 @@ async fn resume_detached_refuses_non_pty_box_keeps_state() {
     );
 }
 
+/// BCLI-007: a detached resume that the box's state turns away names
+/// `min box resume --detach <id>` as the retry, never an attach.
+#[test]
+fn detached_resume_failure_names_the_detached_retry() {
+    use super::AttachError;
+    let id = SessionId::parse_str("0199f000-0000-7000-8000-000000000001").unwrap();
+    for (error, text) in [
+        (
+            AttachError::SessionBusy,
+            format!("The box is busy. Run `min box resume --detach {id}` again in a moment."),
+        ),
+        (
+            AttachError::SessionPending,
+            format!(
+                "The box has not finished starting, so it cannot resume yet. \
+                 Run `min box resume --detach {id}` again once it has started."
+            ),
+        ),
+        (
+            AttachError::WorkspaceUploadInFlight,
+            format!(
+                "An upload into the box's workspace is still in progress. \
+                 Run `min box resume --detach {id}` again once it completes."
+            ),
+        ),
+        (
+            AttachError::LoadoutFailed(std::io::Error::other("bare")),
+            "bare".to_string(),
+        ),
+    ] {
+        assert_eq!(super::detached_resume_failure(&error, &id), text);
+    }
+}
+
 /// BOX-030, BCLI-007: a detached resume whose start fails answers the
 /// start's error, puts the box back in the state it resumed from, and
 /// records no `resumed` or `started` event.

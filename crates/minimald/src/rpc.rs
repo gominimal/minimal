@@ -1710,7 +1710,7 @@ async fn serve_resume_detached(
                 Err(error) => {
                     tracing::info!(box_id = %req.id, %error, "detached resume failed");
                     Ok(Errorable::Err {
-                        error: crate::box_actor::detached_resume_failure(&error),
+                        error: crate::box_actor::detached_resume_failure(&error, &req.id),
                     })
                 }
             }
