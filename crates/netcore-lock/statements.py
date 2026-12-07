@@ -116,6 +116,9 @@ VERUS_VALUE_OPTIONS = {
 VERUS_SHORT_OPTIONS = "hV"
 # What the shell decides when it runs the line, not this gate: an expansion, a command's output, a pattern.
 VERUS_UNREAD = re.compile(r"[$`*?\[{]")
+# An expansion that gives one word per element even in double quotes, and none when there is no element:
+# `$@`, `${@}`, `${@:2}`, `${name[@]}`.
+VERUS_MANY_WORDS = re.compile(r"\$@|\$\{@|\[@\]")
 # A word that names Verus and goes on into a quote or an escape (`"verus"`, `"/opt/my tool/verus"`, `'$d/verus'`,
 # `verus\ `): the shell runs it, and this gate does not read quotes, so the script may not hold one.
 QUOTED_VERUS = re.compile(r"""(?<![\w-])verus["'\\]""")
@@ -246,10 +249,15 @@ class Refused(Exception):
 
 def verus_runs(script):
     """The commands of the CI script that run Verus (VERUS_RUN): a command is its line and the
-    lines a trailing backslash continues it on, and a line that is a comment is none."""
+    lines a trailing backslash continues it on, and a line that is a comment is none. A comment line
+    ends a command continued onto it, as in the shell: the backslash joins the comment to the command,
+    the comment runs to the end of its line, and the line after it is a command of its own."""
     commands, held = [], ""
     for line in script:
         if line.lstrip().startswith("#"):
+            if held:
+                commands.append(held)
+                held = ""
             continue
         if line.endswith("\\"):
             held += line[:-1] + " "
@@ -315,8 +323,9 @@ def no_cheating(arguments):
     `--log-dir --no-cheating` names a directory; everything after `--` goes to rustc; the launcher drops
     `--record`. A word whose value the shell decides (an expansion or a pattern, VERUS_UNREAD) before the
     flag may become an option that takes it, or `--`, so the flag after one is not counted; the value of an
-    option may hold an expansion only in double quotes, where it stays one word. Options and the source file
-    may come in any order."""
+    option may hold an expansion only in double quotes, where it stays one word, and not one that gives a word
+    per element even there (`"$@"`, `"${name[@]}"`: no word at all when there is none, so the option would take
+    the flag). Options and the source file may come in any order."""
     index = 0
     while index < len(arguments):
         word = arguments[index][0]
@@ -334,6 +343,8 @@ def no_cheating(arguments):
         if takes and index < len(arguments):
             value, written = arguments[index]
             if VERUS_UNREAD.search(value) and not re.fullmatch(r'"[^"\\`]*"', written):
+                return False
+            if VERUS_MANY_WORDS.search(written):
                 return False
             index += 1
     return False

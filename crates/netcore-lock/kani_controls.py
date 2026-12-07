@@ -222,7 +222,7 @@ def main():
         with open(bound, "w", encoding="utf-8") as file:
             file.write(copies_text)
     version = subprocess.run(command + ["--version"], capture_output=True, text=True, check=False)
-    said = ((version.stdout + version.stderr).strip().split("\n") or ["unknown"])[0] + "\n"
+    said = ((version.stdout + version.stderr).strip().split("\n")[0] or "unknown") + "\n"
     # The outputs already in the directory are kept and skipped, so the version they were made with stays the
     # one the directory names: a continuation by another Kani is refused, not written over it.
     kept = os.path.join(run, "KANI-VERSION.txt")
@@ -248,7 +248,9 @@ def main():
         print("%-18s %-64s %s" % (control, harness, ended))
     print("kani_controls.py: %d runs in %s; read them with controls.py --judge-kani %s --cut-dir %s"
           % (len(results), run, run, cut))
-    return 0 if all(ended.startswith("exit ") for _, _, ended in results) else 1
+    # An output already in the directory is a harness an earlier pass of this run ended: a continued run whose new
+    # harnesses each ended by an exit of their own is done.
+    return 0 if all(ended.startswith(("exit ", "skipped: ")) for _, _, ended in results) else 1
 
 
 if __name__ == "__main__":

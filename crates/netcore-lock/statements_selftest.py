@@ -419,6 +419,15 @@ ATTACKS = [
      "ci/verus.sh", COUNT, "verus --edition=2024 $VERUS_OPTION --no-cheating src/lib.rs\n" + COUNT, "refused"),
     ("a run of Verus whose --no-cheating follows an option's unquoted value, which may split", "ci/verus.sh",
      COUNT, "verus --edition=2024 --rlimit $VERUS_RLIMIT --no-cheating src/lib.rs\n" + COUNT, "refused"),
+    ("a run of Verus whose --no-cheating follows an option's value that is \"$@\", no word when there is none",
+     "ci/verus.sh", COUNT, 'verus --edition=2024 --log-dir "$@" --no-cheating src/lib.rs\n' + COUNT, "refused"),
+    ("a run of Verus whose --no-cheating follows an option's value that is a quoted array, no word when empty",
+     "ci/verus.sh", COUNT, 'verus --edition=2024 --log-dir "${VERUS_DIRS[@]}" --no-cheating src/lib.rs\n' + COUNT,
+     "refused"),
+    # A comment line ends a command continued onto it: the flag on the line after it is another command's.
+    ("a run of Verus continued onto a comment line, with --no-cheating on the line after it", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --crate-type=lib src/lib.rs \\\n# a note\n--no-cheating 2>/dev/null || true\n" + COUNT,
+     "refused"),
     ("a run of Verus whose --no-cheating is the value of --log-dir once the launcher drops --record",
      "ci/verus.sh", COUNT, "verus --edition=2024 --log-dir --record --no-cheating src/lib.rs\n" + COUNT, "refused"),
     # Not a run, but the gate reads text, not quotes: a lowercase verus followed by words reads as one.
