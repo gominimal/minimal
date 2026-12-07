@@ -14726,6 +14726,79 @@ fn grant_box_git_credential_helper_answers_for_grant_hosts() {
     );
 }
 
+/// Only a GitHub grant's delivery chooses the git credential helper. A box
+/// that holds only a store reference gets the hint helper, and its own
+/// helpers stay in force, because the proxy never redeems a store
+/// reference's sealed value at a GitHub host. A record whose policy declares
+/// no grants predates them there, so every delivery counts, as before.
+#[test]
+fn only_a_github_grant_delivery_chooses_the_git_credential_helper() {
+    use super::bep_git_helper::{Installed, github_deliveries, install, launch_git_config_env};
+    use boxes::core::bep::{GrantSource, SecretGrant, SecretGrants};
+    const GITHUB_SEALED: &str = "eyJ0eXAiOiJnaCJ9..aXY.Y3Q.dGFn";
+    const STORE_SEALED: &str = "eyJ0eXAiOiJzdCJ9..aXY.Y3Q.dGFn";
+    let delivery = |variable: &str, sealed: &str| boxes::SealedDelivery {
+        variable: variable.to_string(),
+        sealed: sealed.to_string(),
+    };
+    let github = SecretGrant {
+        source: GrantSource::Broker,
+        scopes: vec!["github:user-token".to_string()],
+        mode: None,
+    };
+    let store = SecretGrant {
+        source: GrantSource::Store {
+            store: "keychain".to_string(),
+            id: "anthropic-oauth-token".to_string(),
+        },
+        scopes: Vec::new(),
+        mode: None,
+    };
+    let store_only: SecretGrants = [("CLAUDE_CODE_OAUTH_TOKEN".to_string(), store.clone())].into();
+    let both: SecretGrants = [
+        ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), store),
+        ("GH_TOKEN".to_string(), github),
+    ]
+    .into();
+    let store_delivery = delivery("CLAUDE_CODE_OAUTH_TOKEN", STORE_SEALED);
+    let github_delivery = delivery("GH_TOKEN", GITHUB_SEALED);
+
+    // A store reference alone chooses no helper: the box gets the hint.
+    let chosen = github_deliveries(std::slice::from_ref(&store_delivery), Some(&store_only));
+    assert!(chosen.is_empty());
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(install(home.path(), &chosen).unwrap(), Installed::NoGrant);
+    let git_env = launch_git_config_env(home.path(), 0, [STORE_SEALED]);
+    assert!(
+        git_env.iter().all(|(_, value)| !value.is_empty()),
+        "the hint clears no helper of the box: {git_env:?}"
+    );
+
+    // With a GitHub grant beside it, the GitHub grant's value is chosen,
+    // whatever the order of the deliveries.
+    let chosen = github_deliveries(
+        &[store_delivery.clone(), github_delivery.clone()],
+        Some(&both),
+    );
+    assert_eq!(chosen, std::slice::from_ref(&github_delivery));
+    assert_eq!(install(home.path(), &chosen).unwrap(), Installed::Written);
+    assert!(!launch_git_config_env(home.path(), 0, [GITHUB_SEALED]).is_empty());
+    assert!(launch_git_config_env(home.path(), 0, [STORE_SEALED]).is_empty());
+
+    // A record that declares no grants keeps every delivery.
+    assert_eq!(
+        github_deliveries(std::slice::from_ref(&github_delivery), None),
+        std::slice::from_ref(&github_delivery)
+    );
+    assert_eq!(
+        github_deliveries(
+            std::slice::from_ref(&github_delivery),
+            Some(&SecretGrants::new())
+        ),
+        [github_delivery]
+    );
+}
+
 /// A box with no GitHub grant gets the hint helper. With the launch's
 /// command-scope git configuration, `git credential fill` for a GitHub host
 /// prints the hint on stderr and gives no credential, so git falls through

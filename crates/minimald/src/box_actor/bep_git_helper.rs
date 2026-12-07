@@ -187,13 +187,36 @@ pub(crate) enum Installed {
     Written,
 }
 
+/// The deliveries of `deliveries` that hold a GitHub grant, by the grants
+/// that the box's policy declares (`secrets`). A store reference is a
+/// delivery too, and the proxy never redeems its sealed value at a GitHub
+/// host, so the helper must not answer with it. A record that declares no
+/// grants predates them in the policy: every delivery then counts, as it
+/// did before, because the client then sent GitHub grants only.
+pub(crate) fn github_deliveries(
+    deliveries: &[boxes::SealedDelivery],
+    secrets: Option<&boxes::core::bep::SecretGrants>,
+) -> Vec<boxes::SealedDelivery> {
+    let Some(secrets) = secrets.filter(|secrets| !secrets.is_empty()) else {
+        return deliveries.to_vec();
+    };
+    deliveries
+        .iter()
+        .filter(|delivery| {
+            secrets
+                .get(&delivery.variable)
+                .is_some_and(boxes::core::bep::SecretGrant::is_github)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Writes the git credential helper and a readable copy of its
 /// `credential.helper` entries into the box home `home`, when the box holds
 /// a GitHub grant. [`launch_git_config_env`] gives git those entries. The first
 /// delivery's sealed value is the placeholder the helper answers with.
-/// The client builds a delivery only from a GitHub grant
-/// (`sealed_deliveries` in `min box create`), so any one of them is
-/// redeemed the same way at the proxy.
+/// `deliveries` holds GitHub grants only ([`github_deliveries`]), so any one
+/// of them is redeemed the same way at the proxy.
 ///
 /// The box's user can write its home, so every directory and file under it
 /// that this function writes must not be a symbolic link. A symbolic link
