@@ -1686,16 +1686,16 @@ async fn serve_resume_detached(
             let mngr = s.sessions_manager().await;
             match mngr.resume_detached(req.id).await {
                 Ok(true) => {
-                    tracing::info!(session_id = %req.id, "session resumed with no client");
+                    tracing::info!(box_id = %req.id, "box resumed with no client attached");
                     Ok(Errorable::Ok(ResumeDetachedResponse::Resumed))
                 }
                 Ok(false) => {
-                    tracing::info!(session_id = %req.id, "session runs already; nothing to resume");
+                    tracing::info!(box_id = %req.id, "box runs already; nothing to resume");
                     Ok(Errorable::Ok(ResumeDetachedResponse::AlreadyRunning))
                 }
                 Err(AttachError::ResumeRefused(error, code)) => {
                     tracing::info!(
-                        session_id = %req.id,
+                        box_id = %req.id,
                         exit_code = code,
                         %error,
                         "detached resume refused"
@@ -1708,13 +1708,10 @@ async fn serve_resume_detached(
                     )))
                 }
                 Err(error) => {
-                    tracing::info!(session_id = %req.id, %error, "detached resume failed");
-                    // A failure with no cause of its own prints bare.
-                    let error = match error {
-                        AttachError::LoadoutFailed(error) => error.to_string(),
-                        other => other.to_string(),
-                    };
-                    Ok(Errorable::Err { error })
+                    tracing::info!(box_id = %req.id, %error, "detached resume failed");
+                    Ok(Errorable::Err {
+                        error: crate::box_actor::detached_resume_failure(&error),
+                    })
                 }
             }
         })

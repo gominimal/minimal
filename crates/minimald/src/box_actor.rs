@@ -246,6 +246,9 @@ fn goes_before_exit(msg: &BoxMessage) -> bool {
 pub(super) enum StartOp {
     /// An attach resumes a stopped or exited box.
     Resume,
+    /// `min box resume --detach` resumes a stopped or exited box with no
+    /// client attached.
+    ResumeDetached,
     /// A restart starts a box again, stopping it first when it runs.
     Restart,
 }
@@ -254,7 +257,7 @@ impl StartOp {
     /// The start's name, as the daemon log spells it.
     fn name(self) -> &'static str {
         match self {
-            Self::Resume => "resume",
+            Self::Resume | Self::ResumeDetached => "resume",
             Self::Restart => "restart",
         }
     }
@@ -287,6 +290,33 @@ impl fmt::Display for RestartError {
             Self::Refused(refusal) => refusal.fmt(f),
             Self::Failed(error) => error.fmt(f),
         }
+    }
+}
+
+/// The text a detached resume (`min box resume --detach`) answers for an
+/// error that is not a refusal of its checks. A refusal the attach words
+/// for an attach is worded for the detached resume, and a failure with no
+/// cause of its own prints bare.
+pub(crate) fn detached_resume_failure(error: &AttachError) -> String {
+    match error {
+        AttachError::SessionPending => {
+            "The box has not finished starting, so it cannot resume yet. \
+             Run `min box resume --detach` again once it has started."
+                .to_string()
+        }
+        AttachError::WorkspaceUploadInFlight => {
+            "An upload into the box's workspace is still in progress. \
+             Run `min box resume --detach` again once it completes."
+                .to_string()
+        }
+        AttachError::SessionBusy => "The box is busy. \
+             Run `min box resume --detach` again in a moment."
+            .to_string(),
+        error if host::RestartBehindHookShell::is(error) => {
+            host::RESTART_BEHIND_HOOK_SHELL.to_string()
+        }
+        AttachError::LoadoutFailed(error) => error.to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -1409,7 +1439,12 @@ impl BoxActor {
     /// decides: the terminal, the name, the spec, an upload in flight, then
     /// the volumes. Each leaves the record as it was. One `box.resume` span
     /// covers the resume and its launch, and carries its outcome.
-    pub(super) async fn resume(&mut self) -> Result<Option<PendingResume>, AttachError> {
+    /// `op` is the resume an attach makes, or a detached resume, and
+    /// chooses the next step a refusal names.
+    pub(super) async fn resume(
+        &mut self,
+        op: StartOp,
+    ) -> Result<Option<PendingResume>, AttachError> {
         use boxes::core::record::RecordState;
 
         let record = self
@@ -1438,7 +1473,8 @@ impl BoxActor {
         let before = record.clone();
         let had_host = matches!(self.inner, BoxInner::Active { host: Some(_), .. });
         let resumed =
-            tracing::Instrument::instrument(self.resume_ended(record, from), span.clone()).await;
+            tracing::Instrument::instrument(self.resume_ended(record, from, op), span.clone())
+                .await;
         match resumed {
             Ok(restarted_from_stored_spec) => {
                 self.resume_in_flight = true;
@@ -1561,6 +1597,7 @@ impl BoxActor {
         &mut self,
         record: Record,
         from: boxes::core::record::RecordState,
+        op: StartOp,
     ) -> Result<bool, AttachError> {
         use boxes::core::record::RecordState;
 
@@ -1617,7 +1654,7 @@ impl BoxActor {
         })?;
         let id = *self.record.id();
         let check_name = || async {
-            self.check_start_name(&manager, &name, StartOp::Resume)
+            self.check_start_name(&manager, &name, op)
                 .await
                 .map_err(|refusal| match refusal {
                     NameCheck::Unreachable(error) => AttachError::LoadoutFailed(error),
@@ -1671,7 +1708,7 @@ impl BoxActor {
         // box goes back to the state it resumed from.
         tracing::Span::current().record("hooks_on_resume", hooks_on_resume);
         if hooks_on_resume
-            && let Err(why) = self.rerun_activate_hooks(&name, StartOp::Resume).await
+            && let Err(why) = self.rerun_activate_hooks(&name, op).await
         {
             self.stop_running(false).await;
             if let Err(restore_error) = self.record.write(record.clone()).await {
@@ -1736,8 +1773,12 @@ impl BoxActor {
                 "{verb}: another box resuming now claimed the name"
             );
             let then = match op {
-                StartOp::Resume => " Attach again when that resume ends.",
-                StartOp::Restart => "",
+                StartOp::Resume => " Attach again when that resume ends.".to_string(),
+                StartOp::ResumeDetached => format!(
+                    " Run `min box resume --detach {}` again when that resume ends.",
+                    self.record.id()
+                ),
+                StartOp::Restart => String::new(),
             };
             return Err(NameCheck::Refused(
                 std::io::ErrorKind::AlreadyExists,
@@ -1751,8 +1792,12 @@ impl BoxActor {
             "{verb}: a running box holds the name"
         );
         let then = match op {
-            StartOp::Resume => ", then attach again",
-            StartOp::Restart => "",
+            StartOp::Resume => ", then attach again".to_string(),
+            StartOp::ResumeDetached => format!(
+                ", then run `min box resume --detach {}` again",
+                self.record.id()
+            ),
+            StartOp::Restart => String::new(),
         };
         Err(NameCheck::Refused(
             std::io::ErrorKind::AlreadyExists,
@@ -1884,7 +1929,7 @@ impl BoxActor {
                 )));
             }
         }
-        let Some(pending) = self.resume().await? else {
+        let Some(pending) = self.resume(StartOp::ResumeDetached).await? else {
             return Ok(false);
         };
         let launched = self.restart_launch(session_hnd, conn_username).await;
@@ -2278,6 +2323,10 @@ impl BoxActor {
                     StartOp::Resume => format!(
                         "Its activation hooks did not start in time. \
                          Run `min session attach {name}` to try the resume again."
+                    ),
+                    StartOp::ResumeDetached => format!(
+                        "Its activation hooks did not start in time. \
+                         Run `min box resume --detach {name}` to try the resume again."
                     ),
                     StartOp::Restart => "Its activation hooks did not start in time.".to_string(),
                 });
@@ -3711,7 +3760,7 @@ impl BoxHandle {
             .await;
         recv.await.unwrap_or_else(|_| {
             Err(AttachError::LoadoutFailed(std::io::Error::other(
-                "The session ended before its resume finished.",
+                "The box ended before its resume finished.",
             )))
         })
     }

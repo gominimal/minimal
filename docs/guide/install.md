@@ -110,9 +110,9 @@ What changes in 0.8:
   other than a letter, a digit or `_`.
 - `min init` writes the session entry as `[sessions.default]`, which holds the
   session's packages, and writes no `[boxes]` or `[defaults]` table.
-- `min box exec` runs a command only in a running box. It does not start a
-  stopped box, as `min session exec` did. A script that ran commands in a
-  session starts the box first:
+- `min box exec` runs a command only in a running box. In 0.7,
+  `min session exec` started a stopped box. `min box exec` does not. A script
+  that ran commands in a session starts the box first:
   `min box resume --detach <box> && min box exec <box> -- <cmd>`. When the
   box runs already, `min box resume --detach` leaves it as it is.
 

@@ -4319,13 +4319,13 @@ impl BoxManagerHandle {
         // The user the box's processes run as, as a host launched with no
         // client takes it.
         let username = record.username.clone().unwrap_or_else(|| "user".into());
-        tracing::info!(session_id = %id, "resume: dispatching a detached resume to the session");
-        let session = self
+        tracing::info!(box_id = %id, "resume: dispatching a detached resume to the box");
+        let box_handle = self
             .get_session(BoxKeyPredicate::Id(id))
             .await
             .map_err(AttachError::LoadoutFailed)?
             .ok_or_else(unknown)?;
-        session.resume_detached(username).await
+        box_handle.resume_detached(username).await
     }
 
     /// Restarts the box `id` (BOX-176), with the daemon's grace period

@@ -733,6 +733,8 @@ pub enum BoxAttachRefusal {
         holder: boxes::SessionId,
         /// The id of the box to resume.
         box_id: boxes::SessionId,
+        /// The resume was `min box resume --detach`, so the hint names it.
+        detach: bool,
     },
     /// With no session named, more than one of the project's session boxes
     /// can be attached. Exit 2.
@@ -888,6 +890,7 @@ impl std::fmt::Display for BoxAttachRefusal {
                 name,
                 holder,
                 box_id,
+                detach,
             } => {
                 writeln!(
                     f,
@@ -898,7 +901,11 @@ impl std::fmt::Display for BoxAttachRefusal {
                     "Rename the running box with min box rename {holder} <new-name>, \
                      or rename this box with min box rename {box_id} <new-name>."
                 )?;
-                writeln!(f, "Then resume this box with min box resume {box_id}.")?;
+                let flag = if *detach { " --detach" } else { "" };
+                writeln!(
+                    f,
+                    "Then resume this box with min box resume{flag} {box_id}."
+                )?;
                 write!(
                     f,
                     "A resume is also refused when another box holds a volume that this box declares."
@@ -1359,7 +1366,7 @@ pub(crate) fn vm_announcement(verb: AttachVerb, label: &str, vm: &str) -> String
         AttachVerb::BoxAttach | AttachVerb::BoxResume => {
             format!("Attaching to box {label} on VM {vm}")
         }
-        AttachVerb::BoxResumeDetached => format!("Resuming box {label} on VM {vm}"),
+        AttachVerb::BoxResumeDetached => format!("Box {label} is on VM {vm}"),
     }
 }
 
@@ -2165,7 +2172,7 @@ pub(crate) async fn attach_target(
             .find(|e| e.box_id == target.box_id)
             .map(|e| e.state.clone())
             .unwrap_or_default();
-        if let Some(refusal) = name_held(&listings, &target, &state) {
+        if let Some(refusal) = name_held(verb, &listings, &target, &state) {
             return Err(refuse(refusal, Some(target.box_id)));
         }
         return Ok(target);
@@ -2245,7 +2252,7 @@ pub(crate) async fn attach_target(
         };
         return Err(refuse(refusal, Some(box_id)));
     }
-    if let Some(refusal) = name_held(&listings, &target, &record.state) {
+    if let Some(refusal) = name_held(verb, &listings, &target, &record.state) {
         return Err(refuse(refusal, Some(box_id)));
     }
     Ok(target)
@@ -2255,7 +2262,9 @@ pub(crate) async fn attach_target(
 /// box on the same host holds (BCLI-007). Boxes of every type hold names,
 /// so `listings` is every box each host listed. `None` for a box that is
 /// not stopped or exited, a box with no name, and a name nobody holds.
+/// The hint names the resume `verb` makes.
 fn name_held(
+    verb: AttachVerb,
     listings: &[HostListing],
     target: &BoxAttachTarget,
     state: &str,
@@ -2277,6 +2286,7 @@ fn name_held(
         name: name.to_owned(),
         holder: holder.box_id,
         box_id: target.box_id,
+        detach: verb == AttachVerb::BoxResumeDetached,
     })
 }
 

@@ -3498,7 +3498,8 @@ pub enum ResumeDetachedResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResumeRefusal {
     /// The exit code a client ends with on this refusal: 2 for the terminal
-    /// and the name checks, 3 for a stored spec this daemon cannot start.
+    /// and the name checks, 3 for a stored spec this daemon cannot start,
+    /// and 1 for an `on_activate` hook that failed on the resume.
     pub exit_code: u8,
     /// The refusal for the user: what was refused, why, and the next step.
     pub message: String,

@@ -1811,6 +1811,7 @@ mod tests {
                     name: "web".to_owned(),
                     holder: id,
                     box_id: id,
+                    detach: false,
                 },
                 2,
             ),

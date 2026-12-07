@@ -18912,6 +18912,45 @@ async fn resume_detached_refuses_non_pty_box_keeps_state() {
     );
 }
 
+/// BOX-030, BCLI-007: a detached resume whose start fails answers the
+/// start's error, puts the box back in the state it resumed from, and
+/// records no `resumed` or `started` event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_detached_start_failure_restores_the_box() {
+    use boxes::core::record::RecordState;
+    use minimald_rpc::{Errorable, ResumeDetached, ResumeDetachedRequest};
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_session_with_spec(
+        &mut client,
+        Some("detached-fails"),
+        "/uwu",
+        Some(resume_spec(true)),
+    )
+    .await;
+    let ending = stop_through_daemon(&server, id).await;
+    let before = event_types(&server, id).await;
+
+    crate::box_actor::restart_launch_seam::fail_next(id);
+    let reply = client
+        .call::<ResumeDetached>(&ResumeDetachedRequest { id })
+        .await;
+    let Errorable::Err { error } = reply else {
+        panic!("the detached resume did not fail: {reply:?}");
+    };
+    assert!(error.contains("the test failed this launch"), "{error}");
+    assert_eq!(
+        read_record(&server, id).await.state().unwrap(),
+        RecordState::Stopped(ending)
+    );
+    assert_eq!(
+        event_types(&server, id).await,
+        before,
+        "a failed start records no event"
+    );
+}
+
 /// BOX-176: a restart of a box whose spec does not set
 /// `lifetime = "until_stopped"` is refused with exit 2, whether the box
 /// runs or is stopped, and the box is left as it was. The lifetime check

@@ -17957,7 +17957,7 @@ fn vm_announcement_names_what_the_verb_does() {
         ),
         (
             AttachVerb::BoxResumeDetached,
-            "Resuming box web (0199f000) on VM dev",
+            "Box web (0199f000) is on VM dev",
         ),
     ] {
         assert_eq!(vm_announcement(verb, "web (0199f000)", "dev"), line);
@@ -18155,6 +18155,27 @@ async fn resume_name_conflict_exit2_names_holder() {
             "{verb:?} {address:?}"
         );
     }
+    // `min box resume --detach` names itself as the next step.
+    let err = attach_target(
+        AttachVerb::BoxResumeDetached,
+        hosts.to_vec(),
+        Some(&id),
+        None,
+    )
+    .await
+    .expect_err("the detached resume is refused");
+    let (message, code) = attach_refusal(&err);
+    assert_eq!(code, 2, "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "Cannot resume {id}: the running box {holder} has the name web.\n\
+             Rename the running box with min box rename {holder} <new-name>, \
+             or rename this box with min box rename {web} <new-name>.\n\
+             Then resume this box with min box resume --detach {web}.\n\
+             A resume is also refused when another box holds a volume that this box declares."
+        )
+    );
     let stopped = shown_record(&alpha.host, web).await;
     assert_eq!(stopped.state, "stopped", "the refused box stays stopped");
 }

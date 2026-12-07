@@ -876,7 +876,7 @@ pub enum BoxCommand {
     /// stopped or exited box, which starts again. --exec attaches to a
     /// command that min box exec -t started.
     Attach(BoxAttachArgs),
-    /// Start a stopped box again and attach this terminal to it
+    /// Start a stopped box again, and attach this terminal to it unless --detach
     ///
     /// It works on a stopped or exited box that has a terminal. The box
     /// starts from the spec it was created with. min refuses a box that is
