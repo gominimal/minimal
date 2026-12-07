@@ -1287,7 +1287,7 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p minimal derived_grant_uses_rule_as_written_and_names_missing_authority
     <!-- optional-feature; the rule is the user's own, and the hint is the only effect -->
-  - IF the grant that a service of the box's own `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or a proxy does not serve the box, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
+  - IF the grant that a service of the box's own `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
     tier:   T0
     verify: cargo nextest run -p mfile uses_derives_no_github_grant_without_a_sign_in_or_a_proxy
     <!-- unwanted; `min init` writes `uses = ["github"]` for a repository on github.com, so every contributor's box names the service, and one who never signed in still gets a box. The box starts with no token and no message before its shell. When git then needs a GitHub credential, BEP-015's hint names `min auth login`. A declared `[secrets]` grant and a loadout's service keep the refusal, as the user wrote them. A task box takes no brokered grant until a task run sends the proxy root certificate (gominimal/minimal#3679), so its GitHub service adds only the hosts -->

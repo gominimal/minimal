@@ -527,7 +527,8 @@ pub struct ServiceFacts {
     /// `--network none` makes it over a project's own mode.
     pub network_none: bool,
     /// The box can hold the GitHub sign-in as a grant: the user holds a
-    /// GitHub sign-in, and the box is of a kind that takes a brokered grant.
+    /// GitHub sign-in, the box is of a kind that takes a brokered grant, and
+    /// the host can register the box with the proxy.
     /// With this false, or with no proxy, a service of the box's own
     /// `network.uses` that gives the GitHub sign-in derives no grant and
     /// still adds its hosts (BEP-104).
