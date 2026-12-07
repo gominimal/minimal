@@ -75,6 +75,7 @@ if not (sys.flags.isolated and sys.dont_write_bytecode):
 import collections
 import difflib
 import hashlib
+import io
 import os
 import re
 import shlex
@@ -101,9 +102,20 @@ OTHER_COUNT = re.compile(r"expect (?!netcore )[a-z][a-z0-9_-]* [0-9]+")
 # kin in any spelling (FORBIDDEN below is not relied on for them). The script's digest changes when the flag goes,
 # but as one sha256 line; this refuses its absence by name. The check reads text, not the shell: prose in the
 # script names the tool `Verus`, since a lowercase `verus` followed by words, even in a quoted message, reads as
-# a run and is refused.
+# a run and is refused. The flag counts only where Verus reads it as its flag (no_cheating below).
 VERUS_RUN = re.compile(r"""(?<![\w-])(?<!command -v )verus(?![\w./"'\\-])(?!\s+--version(?:\s|$))(?!\s*$)""")
 NO_CHEATING = "--no-cheating"
+# How the pinned Verus reads its arguments (source/rust_verify/src/config.rs at the commit VERUS_VERSION in
+# scripts/verus.sh names, parsed by getopts' parse_partial): the long options that take a value, which is the next
+# word when none is joined by `=`, and the short options. -V takes a value; -h does not. Another word starting
+# with `-` is rustc's, and takes nothing from Verus's reading.
+VERUS_VALUE_OPTIONS = {
+    "export", "import", "verify-module", "verify-only-module", "verify-function", "rlimit", "smt-option",
+    "multiple-errors", "log-dir", "log", "triggers-mode", "num-threads",
+}
+VERUS_SHORT_OPTIONS = "hV"
+# What the shell decides when it runs the line, not this gate: an expansion, a command's output, a pattern.
+VERUS_UNREAD = re.compile(r"[$`*?\[{]")
 # A word that names Verus and goes on into a quote or an escape (`"verus"`, `"/opt/my tool/verus"`, `'$d/verus'`,
 # `verus\ `): the shell runs it, and this gate does not read quotes, so the script may not hold one.
 QUOTED_VERUS = re.compile(r"""(?<![\w-])verus["'\\]""")
@@ -250,22 +262,32 @@ def verus_runs(script):
 
 
 def verus_arguments(command):
-    """For each run of Verus in `command` (a command verus_runs gives), its words as the shell splits them: from
-    the word that names Verus to the end of that command (`;`, `&`, `|`, a parenthesis) or a comment; None for
-    one whose text does not split (an open quote) or that holds `<` or `>` anywhere but at the start of a word,
-    where a redirection is read (`src/lib.rs>` ends in one, which this does not take apart). A flag in a comment,
-    or in the next command, is not Verus's, and neither is a redirection or its target (`> --no-cheating` names
-    a file)."""
+    """For each run of Verus in `command` (a command verus_runs gives), its words as the shell splits them, each
+    with its text as written: from the word that names Verus to the end of that command (`;`, `&`, `|`, a
+    parenthesis) or a comment; None for one whose text does not split (an open quote) or that holds `<` or `>`
+    anywhere but at the start of a word, where a redirection is read (`src/lib.rs>` ends in one, which this does
+    not take apart). A flag in a comment, or in the next command, is not Verus's, and neither is a redirection or
+    its target (`> --no-cheating` names a file)."""
     runs = []
     for found in VERUS_RUN.finditer(command):
-        lexer = shlex.shlex(command[found.start():], posix=True, punctuation_chars=";&|()")
+        text = command[found.start():]
+        lexer = shlex.shlex(io.StringIO(text), posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
         lexer.commenters = ""  # the shell starts a comment only at a word's start; shlex would at any `#`
         words = []
         target = False
+        end = 0
         try:
             for word in lexer:
+                # The word as written: from the end of the last one to where the lexer stopped, less the one
+                # character it read past the word unless the text ended. Read again, it must give the word.
+                at = lexer.instream.tell()
+                stop = at if lexer.state is None else at - 1
+                written, end = text[end:stop].strip(), stop
                 if set(word) <= set(";&|()") or word.startswith("#"):
+                    break
+                if shlex.split(written) != [word]:
+                    words = None
                     break
                 if target:
                     target = False
@@ -279,11 +301,42 @@ def verus_arguments(command):
                     # the operator alone takes the next word as its target; joined to it, the target is in this word
                     target = redirection.end() == len(word)
                     continue
-                words.append(word)
+                words.append((word, written))
         except ValueError:
             words = None
         runs.append(words)
     return runs
+
+
+def no_cheating(arguments):
+    """Whether Verus reads NO_CHEATING as its flag among `arguments` (a run's words after the one naming Verus,
+    as verus_arguments gives them), read as the pinned Verus reads them (its rust_verify config.rs, through its
+    getopts): an option that takes a value (VERUS_VALUE_OPTIONS, `-V`) takes the next word whatever it is, so
+    `--log-dir --no-cheating` names a directory; everything after `--` goes to rustc; the launcher drops
+    `--record`. A word whose value the shell decides (an expansion or a pattern, VERUS_UNREAD) before the
+    flag may become an option that takes it, or `--`, so the flag after one is not counted; the value of an
+    option may hold an expansion only in double quotes, where it stays one word. Options and the source file
+    may come in any order."""
+    index = 0
+    while index < len(arguments):
+        word = arguments[index][0]
+        if VERUS_UNREAD.search(word) or word == "--":
+            return False
+        takes = False
+        if word == NO_CHEATING:
+            return True
+        if word.startswith("--"):
+            takes = "=" not in word and word[2:] in VERUS_VALUE_OPTIONS
+        elif len(word) > 1 and word.startswith("-") and word[1] in VERUS_SHORT_OPTIONS:
+            # -h and -V may be run together; -V takes the rest of its word, or the next word if none is left
+            takes = "V" in word and word.index("V") == len(word) - 1
+        index += 1
+        if takes and index < len(arguments):
+            value, written = arguments[index]
+            if VERUS_UNREAD.search(value) and not re.fullmatch(r'"[^"\\`]*"', written):
+                return False
+            index += 1
+    return False
 
 
 def read(relative, also=""):
@@ -1189,8 +1242,11 @@ def lock_text():
                 refused.append(f"{VERUS_SCRIPT}: a word that names verus inside quotes or before an escape, a run "
                                f"this gate does not read; write it bare: {line.strip()[:120]}")
         for run in runs:
-            if any(words is None or NO_CHEATING not in words[1:] for words in verus_arguments(run)):
-                refused.append(f"{VERUS_SCRIPT}: a run of verus without `{NO_CHEATING}`: {' '.join(run.split())[:120]}")
+            if any(words is None or not no_cheating([w for w in words[1:] if w[0] != "--record"])
+                   for words in verus_arguments(run)):
+                refused.append(f"{VERUS_SCRIPT}: a run of verus without `{NO_CHEATING}` as Verus reads it (absent, an "
+                               f"option's value, after `--` or after a word the shell decides): "
+                               f"{' '.join(run.split())[:120]}")
         ours = [line for line in script if COUNT_LINE.fullmatch(line)]
         if len(ours) != 1 or any("netcore" in line and line.lstrip().startswith("expect ") and line not in ours for line in script):
             refused.append(f"{VERUS_SCRIPT}: not exactly one line `expect netcore <count>`")
