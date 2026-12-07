@@ -3995,8 +3995,8 @@ mod tests {
         let rc = rootfs
             .join(ATTACH_ENV_BASH_RC_DIR)
             .join(ATTACH_ENV_BASH_RC_NAME);
-        let out = std::process::Command::new("bash")
-            .args(["--noprofile", "--rcfile"])
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["--noprofile", "--rcfile"])
             .arg(&rc)
             // `-i` is what makes bash read an `--rcfile` at all, and it is
             // what a session bash is started with. Without a tty it warns
@@ -4006,7 +4006,19 @@ mod tests {
             // The rc under test is the only startup file that may run: the
             // developer's own environment must not reach it.
             .env_remove("BASH_ENV")
-            .env_remove("ENV")
+            .env_remove("ENV");
+        // `-i` makes bash do job control, and with no tty on stdin it opens
+        // the controlling terminal for it. A test run from a terminal sits in
+        // a background process group, so bash would stop on SIGTTOU and the
+        // test would hang. A new session has no controlling terminal.
+        // SAFETY: `setsid` is async-signal-safe and touches no memory.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let out = cmd
             .output()
             .map_err(|e| eprintln!("no bash to run the session rc with — skipping: {e}"))
             .ok()?;
@@ -6362,6 +6374,16 @@ exit $rc
     /// line for a task that fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_task_relays_exit_through_both_paths() {
+        // The `uroot` fixture package ships only an amd64 build of u-root, so
+        // its `/bbin` programs cannot exec on any other architecture.
+        if std::env::consts::ARCH != "x86_64" {
+            eprintln!(
+                "skipping run_task_relays_exit_through_both_paths: the uroot fixture package \
+                 is amd64-only and this host is {}",
+                std::env::consts::ARCH
+            );
+            return;
+        }
         // A host that denies the unprivileged user namespace (stock Ubuntu
         // 24.04+ runners) cannot start the sandbox a task runs in.
         if let Some(reason) = sandbox::user_namespaces_restriction() {

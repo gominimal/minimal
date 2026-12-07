@@ -42,6 +42,7 @@ pub(crate) const ZONE: &str = boxes::core::zone_answer::ZONE_APEX;
 /// link keeps its servers, domains and default-route flag untouched — a
 /// link that exists for the zone alone is what keeps `resolvectl dns`'s
 /// replace-semantics from ever reaching the host's upstream resolution.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK: &str = "minzone0";
 
 /// The address [`ZONE_LINK`] carries, as a `/32` of global scope: the
@@ -61,6 +62,7 @@ pub(crate) const ZONE_LINK: &str = "minzone0";
 /// sets is configuration nothing consults: the state the native lane's
 /// `getent` failed on before this address existed. A `/32` routes nowhere
 /// beyond the address itself.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 254);
 
 /// The systemd unit that re-creates [`ZONE_LINK`] and its `resolvectl`
@@ -1479,6 +1481,7 @@ pub(crate) struct AnswererFacts {
 /// first word of the first such line, as systemd reads it. `None` when
 /// no `ExecStart=` line is there. Pure over the file's bytes, so the
 /// parse is unit-tested on every platform the suite runs on.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn service_exec_start(text: &str) -> Option<&str> {
     let line = text
         .lines()
@@ -2533,8 +2536,10 @@ pub(crate) enum BootUnit {
     #[default]
     NotRead,
     /// The unit file or its enable link is not there.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Absent,
     /// The unit is installed and enabled, pointing the link at `port`.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Installed {
         /// The answerer port the unit's `resolvectl dns` line names.
         port: Option<u16>,
