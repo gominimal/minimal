@@ -127,12 +127,17 @@ What changes in 0.8:
   - `status` is now `state`. 0.7 printed `active` for every session that
     finished starting. 0.8 prints `running`, `stopped` or `exited` for such a
     box. `pending` and `materializing` keep their names.
-  - `attrs` is gone. The terminal title is `title`, and the time of the last
-    output or input is `last_activity`.
+  - `attrs` is gone. The terminal title is `title`. `last_activity` is the
+    time of the box's last output. Before the box writes any output, it is
+    the time of its last input.
   - `git`, `shared_port_collisions` and `vm` are gone.
   - `id`, `name`, `loopback_address`, `egress_posture` and
     `host_ip_enforcement` keep their names. 0.7 left out the last three when
     the daemon reported no value. 0.8 writes them as `null`.
+- While a package build runs for a box, `min ls --json` also writes a row for
+  the build. That row has `"type": "build"` and `"id": null`, and it has no
+  `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` or
+  `last_activity` key.
 - `min ls --raw` and `min session list --raw` are gone. `min ls -o json` and
   `min session list --all -o json` list the boxes with their ids.
 
