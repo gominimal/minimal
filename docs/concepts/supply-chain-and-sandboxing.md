@@ -16,7 +16,8 @@ machine.
 ## Where software comes from
 
 Every package in a box comes from a
-[Minimal Registry](../guide/glossary.md#minimal-registry). A Minimal Registry
+[Minimal Registry](../guide/glossary.md#minimal-registry), or from the
+`packages/` directory of the project. A Minimal Registry
 is a git repository of [build specs](../guide/glossary.md#build-spec) and
 [stacks](../guide/glossary.md#stack). A build spec is the file that says how
 to build one package. A stack is a named set of tools for a language. The
