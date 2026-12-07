@@ -17,10 +17,10 @@ runtime_packages = [
     "git",
 ]
 
-[defaults.task]
+[defaults]
 state_key = "dev"
 
-[defaults.session]
+[session]
 packages = ["just", "shellcheck", "python", "cargo-nextest"]
 
 [tasks.build]
