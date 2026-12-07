@@ -1727,9 +1727,10 @@ details.
 
 When the repository's `origin` remote is on github.com, `min init` also writes
 `uses = ["github"]` under `[defaults.network]`. Each box then gets GitHub's
-hosts, and after you run `min auth login` it gets the GitHub token too. A box
-created before you sign in starts without the token, and git in it says how to
-get one. See [`network.uses`](./minimal-dot-toml.md).
+hosts. After you run `min auth login`, new session boxes that a Box Egress
+Proxy serves also get the GitHub token. Task boxes and older boxes start
+without the token. When git in one of them needs a GitHub credential, it says
+how a new box gets one. See [`network.uses`](./minimal-dot-toml.md).
 
 `min update` is not a self-update. It re-pins the project's `[upstream]` link
 (and any sideloads) in `minimal.toml` to the current head of each tracking

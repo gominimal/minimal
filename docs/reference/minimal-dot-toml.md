@@ -191,9 +191,9 @@ A service that has a secret also gives the box that secret, as a
 `[secrets]` entry under the service's variable. For a GitHub sign-in it is
 a broker grant. For a token you store with `min secret set`, it is a
 reference to the item named for the service in your system's secret store.
-The `github` service of the box's own `uses` adds the GitHub token only after
-you run `min auth login`, and only where a Box Egress Proxy serves the box. A
-task box does not get the token. Without it, the box still gets GitHub's hosts
+The `github` service of the box's own `uses` adds the GitHub token only to a
+session box. You create that box after `min auth login`, and a Box Egress
+Proxy must serve it. A task box does not get the token. Without it, the box still gets GitHub's hosts
 and starts. When git in it then needs a GitHub credential, git says how a new box
 gets one. A `[secrets]` grant you declare, and a loadout's `github` service,
 still need the sign-in.

@@ -5820,10 +5820,20 @@ pub(crate) fn service_facts_for(
         native_store_usable: !needs_store || store.check_available().is_ok(),
         box_zone_resolver: host_resolves_box_names(daemon_host_kind(global), network),
         network_none: network == boxes::NetworkMode::NoNet,
-        // Set for the box's own `uses` by [`with_github_sign_in`], and false
-        // for a task ([`task_service_facts`]).
-        github_grant: true,
+        // Whether this box can be registered with the proxy at all. Narrowed
+        // for the box's own `uses` by [`with_github_sign_in`], and false for
+        // a task ([`task_service_facts`]).
+        github_grant: proxy_registers_box(daemon_host_kind(global), network),
     }
+}
+
+/// Whether a box on a host of kind `kind` with the network `network` can be
+/// registered with the proxy, so a GitHub grant can reach it (BEP-104). A
+/// native host gives its boxes no box id, and a network with no address
+/// stance has none for the proxy to admit, so [`proxy_box_facts`] refuses a
+/// grant there even when a proxy answers on the host.
+fn proxy_registers_box(kind: paths::HostKind, network: boxes::NetworkMode) -> bool {
+    kind == paths::HostKind::Minvmd && proxy_stance(network).is_some()
 }
 
 /// `facts` with [`mfile::expand::ServiceFacts::github_grant`] set for a box
@@ -5846,7 +5856,7 @@ pub(crate) fn with_github_sign_in(
             )
         })
     });
-    if gives_sign_in && facts.proxy_serves {
+    if gives_sign_in && facts.proxy_serves && facts.github_grant {
         facts.github_grant = sign_in_held(keychain).unwrap_or(true);
     }
     facts
@@ -10152,7 +10162,29 @@ mod tests {
             ..facts
         };
         assert!(with_github_sign_in(no_proxy, &github, &Unreadable).github_grant);
+        // A box the host cannot register with the proxy reads no keychain
+        // and takes no grant, even where a proxy answers on the host.
+        let unregistered = mfile::expand::ServiceFacts {
+            github_grant: false,
+            ..facts
+        };
+        assert!(!with_github_sign_in(unregistered, &github, &Unreadable).github_grant);
         assert!(!task_service_facts().github_grant);
+    }
+
+    /// BEP-104: only a box that the host registers with the proxy can hold
+    /// the GitHub grant. A native host gives its boxes no box id, and a
+    /// network with no address stance has nothing for the proxy to admit, so
+    /// the grant is left out there instead of refusing the creation.
+    #[test]
+    fn only_a_box_the_proxy_registers_takes_the_github_grant() {
+        use boxes::NetworkMode::{HostNet, NoNet, OwnIp};
+        use paths::HostKind::{Minimald, Minvmd};
+        assert!(proxy_registers_box(Minvmd, OwnIp));
+        assert!(proxy_registers_box(Minvmd, HostNet));
+        assert!(!proxy_registers_box(Minvmd, NoNet));
+        assert!(!proxy_registers_box(Minimald, OwnIp));
+        assert!(!proxy_registers_box(Minimald, HostNet));
     }
 
     // BEP-104: a rule is compared as `min secret list` compares it, so a
