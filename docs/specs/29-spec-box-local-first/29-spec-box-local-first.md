@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-12-02
+updated: 2026-12-04
 ---
 
 # BOX — Box — one record and one spec for every session and task on a stock install
@@ -393,6 +393,13 @@ After this ships, a developer on a stock install with no identity plane runs ses
 - **BOX-049** THE SYSTEM SHALL accept per-entry keys written flat (`timeout`, `pty_enabled`, and the `[machine]` and `on_oom` keys as the resources spec (gominimal/inbox#698; BRES) defines them) and keep the meaning of `packages`, `patches`, `env_vars` and `lifecycle_hooks`.
   tier:     T0
   verify:   cargo nextest run -p mfile flat_per_entry_keys_and_legacy_keys_keep_meaning
+  - WHERE an entry or a layer sets a flat `name` THE SYSTEM SHALL write it to the expanded spec as `box.name`, the box's written name, as the architecture's example writes it.
+    tier:   T0
+    verify: cargo nextest run -p mfile flat_name_folds_into_box_name
+    verify: cargo nextest run -p minimal flat_name_names_the_box_in_start_and_box_spec
+  - IF the expanded spec sets a flat `name` and `box.name` to different values THEN THE SYSTEM SHALL fail with exit 3, naming both keys and the layer that set each.
+    tier:   T0
+    verify: cargo nextest run -p mfile flat_name_folds_into_box_name
 
 - **BOX-050** WHERE a file carries a top-level `[session]` table THE SYSTEM SHALL read it as `[defaults.session]` for one release and print one hint each time the legacy table is read.
   tier:     T0
@@ -434,7 +441,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p mfile singular_entry_table_exit3_names_plural
 
-- **BOX-051** WHERE a file carries `state_key` or `profile` under top-level `[defaults]` THE SYSTEM SHALL read them as `[defaults.task]` for one release and print one hint, which names `profile` as deprecated.
+- **BOX-051** WHERE a file carries `state_key` under top-level `[defaults]` THE SYSTEM SHALL read it as `[defaults.task]` for one release and print one hint.
   tier:     T0
   verify:   cargo nextest run -p mfile legacy_defaults_task_keys_with_hint
 
@@ -468,6 +475,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
 - **BOX-160** IF the expanded spec the daemon receives at creation carries a value that the constraints of its type's built-in root (the projection's `type.root`, BOX-071) exclude THEN THE SYSTEM SHALL refuse the creation with exit 3 naming the type, its root and the key, whatever client sent the spec, whatever expander version it reports (BOX-074), and whether or not the client's check (BOX-061) ran, enforced by `minimald` at admission, on the host side of TB2 (inside the guest on `local-minvmd0`, on the developer's machine on `local0`).
   tier:     T0
   verify:   cargo nextest run -p minimald admission_refuses_spec_breaching_builtin_root_constraint_exit3
+  - IF an entry whose built-in root is `session` expands with `pty_enabled` or `io.pty_enabled` set to `false`, or an entry whose built-in root is `task` expands with either set to `true`, THEN THE SYSTEM SHALL refuse the expansion with exit 3, naming the key as the layer wrote it, the layer that set it and the root, in `min box spec` as in every start (gominimal/minimal#4044).
+    tier:   T0
+    verify: cargo nextest run -p mfile pty_enabled_against_built_in_root_exit3
+    verify: cargo nextest run -p minimal pty_enabled_against_built_in_root_refused_by_start_and_box_spec
 
 - **BOX-062** THE SYSTEM SHALL never let a type constraint add a package, a port, or an egress entry.
   tier:     T1
@@ -806,7 +817,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p minimal expander_skew_reports_and_continues
 
-- **BOX-145** THE SYSTEM SHALL expand the session and task entries of the architecture's example `minimal.toml`, and the implicit `default` entry (BOX-165) of a pinned file that declares only `[defaults.session]`, to canonical spec bytes and projection digests equal to the pinned golden vectors, and render the six built-in types' definitions equal to theirs.
+- **BOX-145** THE SYSTEM SHALL expand the session and task entries of the architecture's example `minimal.toml`, each without the keys that this release does not support yet (BOX-076), and the implicit `default` entry (BOX-165) of a pinned file that declares only `[defaults.session]`, to canonical spec bytes and projection digests equal to the pinned golden vectors, and render the six built-in types' definitions equal to theirs.
   tier:     T0
   verify:   cargo nextest run -p mfile example_expansion_matches_golden_vectors
 
@@ -816,7 +827,13 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF a spec carries an unknown key, other than a flat egress key BOX-157 accepts, or a value of the wrong shape THEN THE SYSTEM SHALL fail with exit 3 naming the key.
     tier:   T0
     verify: cargo nextest run -p mfile unknown_key_or_shape_exit3
-  - WHEN the daemon creates a box whose expanded spec carries `[[file_imports]]`, `[[github_imports]]`, `[otel]` or `[network] vpn_network_names`, none of which this spec enforces, THE SYSTEM SHALL carry the section in the stored spec, create the box, and warn once for each such section, naming it.
+  - IF an entry or any layer sets a key that the architecture's `box.toml` defines and this release does not implement yet (`volumes`, `[nesting]`, `[[file_imports]]`, `[[github_imports]]`, `github_token_mode`, `[otel]`, `[machine]`, `on_oom`, `restart`, `[params]`, `install.raw_packages` or an `io.*_mimetype` key) THEN THE SYSTEM SHALL refuse it with exit 3, naming the key and the layer that set it, and saying that this release does not support it yet.
+    tier:   T0
+    verify: cargo nextest run -p mfile unimplemented_keys_exit3_not_a_box_setting
+  - IF a layer sets `box.type`, `execution.exec` or `install.packages`, which an entry writes as its `type`, a task's `exec` and `packages`, or the entry key `loadouts`, `upstream` or `profile`, THEN THE SYSTEM SHALL fail with exit 3 naming the key and the layer. Where a release or a committed `minimal.toml` used the key, or another key replaces it, the error SHALL also say what to set in its place.
+    tier:   T0
+    verify: cargo nextest run -p mfile unimplemented_keys_exit3_not_a_box_setting
+  - WHEN the daemon creates a box whose received spec carries `[[file_imports]]`, `[[github_imports]]`, `[otel]` or `[network] vpn_network_names`, none of which this spec enforces, THE SYSTEM SHALL carry the section in the stored spec, create the box, and warn once for each such section, naming it.
     tier:   T0
     verify: cargo nextest run -p minimald unenforced_sections_warn_once_each_naming_section
   - IF a project `minimal.toml` carries a `[secret-store-rules]`, `[package-file-rules]` or `[loadout-file-rules]` section THEN THE SYSTEM SHALL leave it out of the expanded spec and warn, naming it, as BEP-037 states for `[secret-store-rules]`.
@@ -830,7 +847,6 @@ After this ships, a developer on a stock install with no identity plane runs ses
   | `[project]`, one key `name` (BOX-214) | top level | permanent |
   | `args` (BOX-052) | a task entry | permanent |
   | `state_key` (BOX-051) | `[defaults.task]` | task-only with today's meaning, retired when Box Volumes land, a volume replacing it |
-  | `profile` (BOX-051) | `[defaults.task]` | deprecated, accepted for BOX-051's one release only |
   | `authorities`, `inject` (BOX-071) | a `source = "store"` entry in `[secrets]` | written by expansion from the client's `[secret-store-rules]`, never by the project |
 
 - **BOX-079** THE SYSTEM SHALL accept `[network] mode` values `none`, `host_ip` and `own_ip`, and accept for one release the legacy spellings `no-net`, `host-net` and `own-ip` that NET-037 names for the `--network` flag, printing a hint naming the new value and writing the new value, never the legacy spelling, into the expanded spec and its projection.
@@ -852,9 +868,9 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimald broker_secret_unenrolled_exit5
 
-- **BOX-085** THE SYSTEM SHALL accept `[params]` on an entry and carry it in the expanded spec.
+- **BOX-085** THE SYSTEM SHALL accept `[params]` on an entry as a key of the Box Spec, which BOX-076 refuses as not supported yet until a box reads it.
   tier:     T0
-  verify:   cargo nextest run -p mfile params_accepted_and_rendered
+  verify:   cargo nextest run -p mfile entry_params_refused_exit3
 
 
 - **BOX-185** WHEN a `min` command that waits for a box sees it end after its entrypoint started, or `min box wait` finds it already ended, whether its entrypoint exited with any code, it timed out, it ran out of memory or it was stopped, THE SYSTEM SHALL copy each path that its expanded spec's `[[file_exports]]` declares, from `/workbench/<path>` in the box's retained filesystem (BOX-017) to the same `<path>` under the project root, from the client, before the command exits. The commands that wait are an attached `min task run` or `min box run`, `min box attach`, a `min box start` that attaches, and `min box wait`.
@@ -1057,13 +1073,16 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 - Choosing the entry a bare start creates from, the entry named `default` else the sole entry, and its exit 2 when a non-session entry named `default` blocks the implicit one: `docs/specs/28-spec-box-cli` (BCLI). This spec supplies the implicit entry (BOX-165).
 - Credentialed egress, the node-local egress proxy, `[network.bep]`, `[secrets]` resolution, `min auth`, `min secret`, and `min box audit`: the egress-proxy spec, `docs/specs/24-spec-box-egress-proxy` (BEP), and gominimal/minimal#1501.
 - Entries of type `agent`, `service` and `container-build`, including their expansion and validation, the `[agents.<name>]` and `[services.<name>]` tables, and their type-specific behaviour (the agent harness, hermetic container builds): the Agent Box epic gominimal/inbox#678 and successors. BOX-063 refuses each such entry when it is expanded or created, until that epic's spec lands; BOX-059 keeps all six built-in types as data. The `build` type's build boxes left that epic on 2026-11-06 ([arch#167](https://github.com/gominimal/arch/issues/167)): BOX-209 and BOX-210 bind them here, and NET binds their network. A hand-written `build` entry stays refused by BOX-063.
-- One attribute rule, which follows the attribute on any type that sets it rather than any one type (architecture design principle 8): what ends a box whose spec sets `lifetime = "until_stopped"`, what happens when its entrypoint returns, and the `[execution] restart` policy that applies to it. It goes to the Agent Box epic gominimal/inbox#678 or its successor. This spec accepts, expands and projects the key (BOX-071) and does not enforce it. A restart that a client asks for is not the `[execution] restart` policy: BOX-176 defines it. The `loadout_mode` gate on loadouts is in this spec (BOX-166 to BOX-175, BOX-181 and BOX-182).
+- One attribute rule, which follows the attribute on any type that sets it rather than any one type (architecture design principle 8): what ends a box whose spec sets `lifetime = "until_stopped"`, what happens when its entrypoint returns, and the `[execution] restart` policy that applies to it. It goes to the Agent Box epic gominimal/inbox#678 or its successor. The key is legal, and BOX-076 refuses it as not supported yet until that epic implements it. A restart that a client asks for is not the `[execution] restart` policy: BOX-176 defines it. The `loadout_mode` gate on loadouts is in this spec (BOX-166 to BOX-175, BOX-181 and BOX-182).
 - The default `loadout_mode` of the `agent`, `service` and `container-build` types. gominimal/inbox#678 defines those types.
 - Changing a running box's spec: `min add` and any other runtime change, with the `package_added` and `port_exposed` events it writes: a follow-up spec, not yet filed. The `file_exported` event is BOX-195's. A box here resumes from its creation-time spec (BOX-025).
 - Organization Box Types: resolving a type from an organization registry, and refusing a project type that redefines an organization type's name: the Gatehouse directory work, gominimal/inbox#579. Until it lands, BOX-059 resolves only built-in and project types, and `type.source` in the projection (BOX-071) is `builtin` or `project`.
-- Spec sections this spec accepts and carries but does not enforce, each warned of at creation (BOX-076): `[[file_imports]]`, whose copy at creation stays with gominimal/arch#163 and whose schema validation the Agent Box epic gominimal/inbox#678 owns; `[[github_imports]]`, unowned, a follow-up (the clone is the broker's creation-time mint under Gatehouse §6.3); `[otel]`, the observability epic gominimal/inbox#515 and the Agent Box epic gominimal/inbox#678's telemetry receiver; and `[network] vpn_network_names`, the mesh spec MRF (gominimal/minimal#1420). `[[file_exports]]` is no longer on this list: BOX-185 to BOX-204 copy it, and its schema validation stays with gominimal/inbox#678. A project's `[secret-store-rules]`, `[package-file-rules]` and `[loadout-file-rules]` are not carried: BOX-076 leaves them out with a warning, as BEP-037 does for the first.
+- `[network] vpn_network_names`, which this spec accepts and carries but does not enforce, warned of at creation (BOX-076): the mesh spec MRF (gominimal/minimal#1420).
+- Spec sections that the architecture defines and BOX-076 refuses as not supported yet, until their owners implement them: `[[file_imports]]`, whose copy at creation stays with gominimal/arch#163 and whose schema validation the Agent Box epic gominimal/inbox#678 owns; `[[github_imports]]`, gominimal/minimal#4072 (the clone is the broker's creation-time mint under Gatehouse §6.3); `[otel]`, the observability epic gominimal/inbox#515 and the Agent Box epic gominimal/inbox#678's telemetry receiver; `[nesting]`, gominimal/inbox#568; and `volumes`, `docs/specs/27-spec-box-volumes`. The refusal also covers `github_token_mode`, gominimal/minimal#4073; the `io.*_mimetype` keys, gominimal/minimal#4074; `install.raw_packages`, gominimal/minimal#4075; and an entry's `[params]`, gominimal/arch#100. Each key leaves the not-supported-yet list when its feature ships. `[[file_exports]]` is no longer on this list: BOX-185 to BOX-204 copy it, and its schema validation stays with gominimal/inbox#678. A project's `[secret-store-rules]`, `[package-file-rules]` and `[loadout-file-rules]` are not carried: BOX-076 leaves them out with a warning, as BEP-037 does for the first.
+- A session entry's task action keys, such as `exec`, `bash`, `cmdcmd` and `echo`: BOX-076 accepts them on every entry, and a session ignores them, because its first process is its login shell. Refusing them on a session entry is gominimal/minimal#4069.
+- A Box Type's `constraints` naming a key that no entry may set, such as `restart`: BOX-156 resolves such a constraint, and it constrains nothing. Refusing it is gominimal/minimal#4070.
 - Nesting, the `local-box` provider, and running `min` inside a box, including `min box spec self` and the project name of a root that is a box's own copy of its project: gominimal/inbox#568.
-- Memory and resource declaration, admission, the per-box cgroup limit, OOM handling and `enforced`/`advisory` reporting (epic story S15): the resources spec (gominimal/inbox#698; BRES), written from that epic.
+- Memory and resource declaration, admission, the per-box cgroup limit, OOM handling and `enforced`/`advisory` reporting (epic story S15): the resources spec (gominimal/inbox#698; BRES), written from that epic. BOX-076 refuses `[machine]` and `on_oom` as not supported yet until it lands.
 - The dash (epic story S14: type, state, provider and host columns; resume, reap and start from the list; the create form over entries): an amendment to `docs/specs/07-spec-min-dash-tui`, filed as a follow-up issue on that spec when this merges.
 - The local providers serving the Box Provider API (epic story S16, BPA-013). gominimal/arch#45 ruled on 2026-10-27 that the daemons serve them over their Unix sockets. The Box Provider requirements spec (BPA), which that ruling moves into this repository, specifies them.
 - A test-suite requirement per requirement (epic story S18): every requirement's `tier:` and `verify:` lines carry it, and the golden vectors are BOX-145.
@@ -1163,7 +1182,9 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 
 **A literal variable is not a secret.** Karl's decision of 2026-11-24 (gominimal/minimal#3210): a loadout or project `env_vars` value is stored in the box record as written (BOX-230). What `min box spec` shows of a loadout's values stays spec 28's (BCLI-077, gominimal/minimal#3255). A secret goes in `[secrets]`, whose `store` and `broker` sources keep the value out of the spec (BOX-080, BOX-141). The expander warns when a variable's name looks like a credential (BOX-231), and the warning prints only in `min box spec`. Redacting every value in `min box spec` was rejected because it hides ordinary configuration. Refusing such a variable was rejected because a name alone cannot tell a secret from a setting.
 
-**Unenforced sections are accepted and warned of, never silently dropped.** Decided on 2026-10-05: BOX-076 keeps accepting the whole `box.toml` schema, and the daemon warns once at creation for each section this spec does not enforce, naming it, with each section's owner listed under Non-goals; a project's `[secret-store-rules]` is left out with BEP-037's warning. Decided on 2026-10-06: a project's `[package-file-rules]` and `[loadout-file-rules]` get the same treatment, because both authorize reads of the client's filesystem outside the project subtree, and carrying a cloned file's `allow` rules into the stored spec would hand the follow-up that enforces them a spec that says to honour them. The alternative, refusing those sections until an owner enforces them, was rejected because epic story S9 accepts keys whether or not this host enforces them yet, and the architecture's own example uses them.
+**Unenforced sections are accepted and warned of, never silently dropped.** Decided on 2026-10-05, and narrowed on 2026-12-04 by the next paragraph for the keys this release does not support yet: BOX-076 keeps accepting the whole `box.toml` schema, and the daemon warns once at creation for each section this spec does not enforce, naming it, with each section's owner listed under Non-goals; a project's `[secret-store-rules]` is left out with BEP-037's warning. Decided on 2026-10-06: a project's `[package-file-rules]` and `[loadout-file-rules]` get the same treatment, because both authorize reads of the client's filesystem outside the project subtree, and carrying a cloned file's `allow` rules into the stored spec would hand the follow-up that enforces them a spec that says to honour them. The alternative, refusing those sections until an owner enforces them, was rejected because epic story S9 accepts keys whether or not this host enforces them yet, and the architecture's own example uses them.
+
+**A key the architecture specifies and this release does not implement is refused as not supported yet.** Owner ruling 2026-12-04 (gominimal/minimal#4038): a key that the expansion accepted and no box applied looked like a setting that worked. The keys stay legal: BOX-076 and BOX-085 accept them as `box.toml` defines them, and the projection keeps its `[nesting]` bounds. A stored spec keeps `box.volumes`, `[nesting]`, `execution.on_oom`, `execution.restart`, `install.raw_packages` and the `io.*_mimetype` keys, so a stored spec that carries one still reads back. A stored spec has no place for the other keys, and `min` never writes them into one: a stored spec that carries one of them, such as `file_imports`, does not read back. Until each key ships, BOX-076 refuses it with exit 3 in every layer, before the fold, naming the layer, and saying that this release does not support it yet, and the user documentation does not describe it. A key that another key replaces, such as `profile`, is not a box setting, and its refusal names the replacement. An entry's flat `name` is not one of these: it is the box's written name, as the architecture's example writes it, and the expansion writes it as `box.name` (BOX-049). The daemon still carries and warns of `[network] vpn_network_names`, because `min box show` displays it and BCLI-024 binds `--vpn-network-names` as its override. It still warns of `[[file_imports]]`, `[[github_imports]]` and `[otel]` in a spec that another client sends. The alternative, removing the keys from the schema, was rejected because it would contradict the architecture, which defines them.
 
 **A task's declared exports come back on the client, after the box ends.** Decided on 2026-11-12 and 2026-11-13 (gominimal/minimal#2668): the `min` command that waits for the box copies each `[[file_exports]]` path out of the box's retained filesystem once the box ends, on every end, through the same file reads `min box cp` uses: an attached run, an attach, and `min box wait` (BOX-185, gominimal/arch#180). A detached command and `min box stop` copy nothing, because no process stays on the client to copy later (BOX-186). Each export of an end is claimed by one command at a time, and only in the project that created the box (BOX-198, BOX-199); a claim whose command loses its connection before reporting is released, so the next waiting command copies what is left (BOX-202). The copy runs on the client because the client holds the project root, and a VM-backed host serves the box's files from inside the VM, where the daemon cannot write the host's project. The alternative, the daemon copying into the host project, was rejected for that reason. A run copies on a failed or timed-out end as well, because a task's output is most often wanted when it failed, such as a test report. A path that leaves the project subtree is refused at expansion with exit 3, so a bad path never costs a run (BOX-189); a symlink can only be seen at copy time, so BOX-192 refuses it there. A skipped export turns a successful command into exit 125, the architecture's code for a failure on `min`'s side of a run-style command; exit 1 was rejected because a caller cannot tell it from an entrypoint that exited 1. A command whose box already failed keeps its code, and the record keeps the entrypoint's (BOX-193, BOX-194, BOX-197). The client reports each export to the daemon, which appends a `file_exported` event, so the record carries what was exported as it carries every other event (BOX-195). Imports, and any sync at creation, stay with gominimal/arch#163.
 

@@ -382,8 +382,8 @@ Runs a task that the project's `minimal.toml` declares, in a box of its own.
 A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
 `task` or a `[box_types]` type that extends `task`. The box takes the
 `packages` of the `defaults` of the entry's type and of each type it
-extends. Of their `network` keys, the box applies `mode`, `egress`,
-`vpn_network_names` and `uses`. Any other `network` key, such as `quic443`
+extends. Of their `network` keys, the box applies `mode`, `egress` and
+`uses`, and keeps `vpn_network_names` in its spec. Any other `network` key, such as `quic443`
 or `ingress`, in the entry, in `[defaults.<type>]`, in `[defaults]` or in
 the `defaults` of one of those types refuses the run with exit code 3, and
 the refusal names the table that sets it. This holds for a `[tasks.<name>]`
@@ -934,9 +934,7 @@ The spec of a box holds the packages that its loadouts add, and the
 `min box spec <BOX>` shows what `min box spec <ENTRY>` shows when you pass it
 the same `--loadout` or `--no-loadouts` flags that you gave `min box start`.
 A box that an earlier release created has a spec without them. The host
-still builds the box from what `min` sends with the spec, not from these keys.
-[#3257](https://github.com/gominimal/minimal/issues/3257) tracks building it
-from the stored spec.
+builds the box from what `min` sends with the spec, not from these keys.
 
 The TOML form starts with the box's name and its origin, as the box's record
 holds them. The origin says whether a person wrote the name or the host
@@ -1040,14 +1038,6 @@ is removed, or when the daemon goes away; the listener and every open relay
 close with it. `min host stop` does not remove a box: it ends a forward only because the
 daemon's exit does, and it keeps every box record, so a later
 `min net forward` reaches those sessions again.
-
-What the tree proves today is the host-address mode (`--network host_ip`)
-end to end: the `net_forward_*` tests drive a real daemon and relay bytes
-through a live laptop-side listener. The in-box dial that the isolated modes
-(`--network none`, `--network own_ip`) take — a `socat` relay injected into
-the box's namespaces — is exercised by the daemon's harness test with a
-host-side stand-in relay rather than a real box; a root-integration proof of
-that leg (`just test-root-integration`) is still owed to the root lane.
 
 ### `finalize-install`
 
@@ -1710,7 +1700,7 @@ when nobody uploaded it, it expired, or someone already deleted it.
 
 ```
 min init [-y|--yes]
-min add <--session|--runtime|--build|--task <TASK>> <PACKAGES>...
+min add <--box|--runtime|--build|--task <TASK>> <PACKAGES>...
 min update
 ```
 

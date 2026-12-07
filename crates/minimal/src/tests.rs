@@ -809,6 +809,137 @@ fn cli_command_tree_stays_renderable() {
     Cli::command().debug_assert();
 }
 
+/// The command words the top-level help lists, from its "Get started:"
+/// heading to its "Options:" heading: the first word of each indented line,
+/// and every comma-separated word under "This computer:".
+fn top_level_help_commands(help: &str) -> Vec<String> {
+    let (_, from_first_heading) = help
+        .split_once("Get started:\n")
+        .unwrap_or_else(|| panic!("the top-level help has a Get started: heading:\n{help}"));
+    let (section, _) = from_first_heading
+        .split_once("\nOptions:\n")
+        .unwrap_or_else(|| panic!("the top-level help has an Options: heading:\n{help}"));
+    let mut named = Vec::new();
+    let mut comma_list = false;
+    for line in section.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with("  ") {
+            comma_list = line == "This computer:";
+            continue;
+        }
+        if comma_list {
+            named.extend(
+                line.split(',')
+                    .map(str::trim)
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_owned),
+            );
+        } else {
+            let word = line.split_whitespace().next().expect("a command word");
+            named.push(word.to_owned());
+        }
+    }
+    named
+}
+
+/// `min -h` and `min --help` are a template written by hand in `cli.rs`,
+/// because clap cannot group subcommands. The template lists every visible
+/// top-level command once and names no command that does not exist, so a
+/// new command cannot be left out of the help. Hidden commands stay out.
+#[test]
+fn top_level_help_names_every_visible_command() {
+    use clap::CommandFactory as _;
+
+    let mut cli = Cli::command();
+    let short = cli.render_help().to_string();
+    let long = cli.render_long_help().to_string();
+    // clap adds its own `help` subcommand. The template leaves it out:
+    // `-h` and `--help` already say how to get help.
+    let mut visible: Vec<String> = cli
+        .get_subcommands()
+        .filter(|cmd| !cmd.is_hide_set() && cmd.get_name() != "help")
+        .map(|cmd| cmd.get_name().to_owned())
+        .collect();
+    visible.sort_unstable();
+    let hidden: Vec<String> = cli
+        .get_subcommands()
+        .filter(|cmd| cmd.is_hide_set())
+        .map(|cmd| cmd.get_name().to_owned())
+        .collect();
+    assert!(
+        hidden.iter().any(|name| name == "login"),
+        "min login is hidden: {hidden:?}"
+    );
+
+    for help in [&short, &long] {
+        let mut named = top_level_help_commands(help);
+        named.sort_unstable();
+        let mut once = named.clone();
+        once.dedup();
+        assert_eq!(named, once, "the top-level help names each command once");
+        for name in &visible {
+            assert!(
+                named.contains(name),
+                "the top-level help leaves out the visible command `min {name}`:\n{help}"
+            );
+        }
+        for name in &named {
+            assert!(
+                visible.contains(name),
+                "the top-level help names `{name}`, which is not a visible command:\n{help}"
+            );
+        }
+        for name in &hidden {
+            assert!(
+                !named.contains(name),
+                "the top-level help names the hidden command `min {name}`:\n{help}"
+            );
+        }
+        assert!(
+            help.starts_with("min runs your coding agent in a box on this computer.\n"),
+            "the top-level help opens with the about line:\n{help}"
+        );
+        assert!(
+            help.contains(
+                "Run min with no command to attach to a box of this\nproject. With no box here, min attaches to your one\nother box or lets you pick one. With no box at all,\nit starts one. Without a terminal, it prints a report."
+            ),
+            "the top-level help says what a bare min does:\n{help}"
+        );
+        assert!(
+            help.contains("Examples:\n  min auth login\n  min init\n  min session start\n"),
+            "the top-level help ends with examples:\n{help}"
+        );
+        assert!(
+            help.trim_end().ends_with("Docs: https://minimal.dev/docs"),
+            "the top-level help ends with the docs link:\n{help}"
+        );
+    }
+
+    // `-h` keeps one short line per option and leaves out the directory
+    // overrides. `--help` shows them, with the long text.
+    for flag in ["--minimal-dir", "--config-dir"] {
+        assert!(!short.contains(flag), "min -h hides {flag}:\n{short}");
+        assert!(long.contains(flag), "min --help shows {flag}:\n{long}");
+    }
+    for flag in ["--repo-dir", "--provider", "--no-input", "--vm"] {
+        assert!(short.contains(flag), "min -h shows {flag}:\n{short}");
+    }
+    assert!(
+        short.contains("Use this directory as the project, not the current directory"),
+        "min -h shows the short help of -C:\n{short}"
+    );
+    assert!(
+        !short.contains("above"),
+        "min -h leaves out the long help of -C:\n{short}"
+    );
+    assert!(
+        long.contains("above"),
+        "min --help shows the long help of -C:\n{long}"
+    );
+}
+
 /// The CLI reference documents no retired command (NET-111): the reference
 /// is the page a person reads to learn what the CLI offers, so a command
 /// the tree no longer parses must not survive there. `min login` survives
@@ -860,7 +991,7 @@ fn cli_reference_has_no_retired_commands() {
     .to_string();
     assert!(
         rendered.contains("unrecognized subcommand 'ssh-forward'")
-            && rendered.contains("min net forward <SESSION> <LOCAL>:<PORT>"),
+            && rendered.contains("min net forward <BOX> <LOCAL>:<PORT>"),
         "the refusal must name the replacement, got: {rendered}"
     );
 }
@@ -1445,16 +1576,18 @@ async fn box_grammar_and_migration_end_to_end() {
         (&["box", "rename", "web", "api"], 0, ""),
         (&["box", "show", "api"], 0, "api"),
         (&["box", "show", "web"], 4, ""),
+        // Each rm form refuses a running box and names `--force`.
         (&["box", "rm", "api"], 2, ""),
+        (&["session", "rm", "api"], 2, ""),
+        (&["task", "rm", "check"], 2, ""),
         (&["session", "stop", "api"], 0, ""),
         (&["box", "prune", "--dry-run"], 0, "api"),
-        (&["session", "rm", "api"], 2, ""),
-        (&["session", "rm", "--force", "api"], 0, ""),
+        // Stopped and unchanged since it was created, a box that never
+        // attached is removed without `--force`.
+        (&["session", "rm", "api"], 0, ""),
         (&["task", "stop", "check"], 0, ""),
         (&["box", "stop", "check"], 0, ""),
-        (&["box", "rm", "check"], 2, ""),
-        (&["task", "rm", "check"], 2, ""),
-        (&["task", "rm", "--force", "check"], 0, ""),
+        (&["task", "rm", "check"], 0, ""),
         (&["box", "list", "--all"], 0, ""),
     ];
     for (args, exit, shows) in steps {
@@ -5794,18 +5927,13 @@ async fn proxy_exits_when_the_daemon_closes_the_socket() {
 /// `--ingress`, which neither verb takes yet (#3163), and says the box
 /// takes the task's `network.mode` with no flag. Both verbs' help says a
 /// list egress flag adds to minimal.toml's list and `--deny-all-egress`
-/// refuses the two allow flags (arch#166, #3143). `min session activate --network` keeps
+/// refuses the three allow flags (arch#166, #3143). `min session activate --network` keeps
 /// the session wording.
 #[test]
 fn task_run_help_describes_the_task_box_network() {
     use clap::CommandFactory as _;
 
-    let short = "Network mode for the task box: `none` gives the box no network (every socket \
-                 it opens to a destination outside itself fails), `host_ip` shares the host's \
-                 network namespace, and `own_ip` gives the box its own IP address; unless the \
-                 host opts out, an `own_ip` box with no egress rules can reach no external \
-                 address. With no flag, the box takes the `network.mode` minimal.toml declares \
-                 for the task, else `host_ip`";
+    let short = "Choose the box's network: none, host_ip or own_ip";
     let mut cmd = Cli::command();
     for noun in ["task", "box"] {
         let run = cmd
@@ -5824,9 +5952,16 @@ fn task_run_help_describes_the_task_box_network() {
         assert_eq!(
             network.get_long_help().map(ToString::to_string),
             Some(format!(
-                "{short}.\n\nOn a host that runs boxes in a VM, `own_ip` is refused.\n\n\
-                 The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still \
-                 accepted, but each prints a one-line hint naming the current spelling."
+                "{short}.\n\n\
+                 With none, the box has no network. Each socket it opens to a destination \
+                 outside the box fails. host_ip shares the host's network namespace. own_ip \
+                 gives the box its own IP address. Unless the host opts out, an own_ip box \
+                 with no egress rules reaches no external address.\n\n\
+                 Without the flag, the box takes the network.mode that minimal.toml declares \
+                 for the task, else host_ip.\n\n\
+                 On a host that runs boxes in a VM, min refuses own_ip.\n\n\
+                 min still accepts the old spellings no-net, host-net and own-ip. Each one \
+                 prints a one-line hint with the new spelling."
             )),
         );
 
@@ -5840,10 +5975,10 @@ fn task_run_help_describes_the_task_box_network() {
             "`{noun} run` does not take --ingress yet (#3163): {help}"
         );
         for line in [
-            "Adds to the `allow_subnets` that minimal.toml declares for the box",
-            "Adds to the `deny_subnets` that minimal.toml",
-            "Replaces the `allow_protocols` that minimal.toml declares",
-            "Cannot be combined with `--allow-subnets` or `--allow-dns-hosts`",
+            "It adds to the allow_subnets that minimal.toml declares for the box",
+            "It adds to the deny_subnets that minimal.toml",
+            "It replaces the allow_protocols that minimal.toml declares",
+            "cannot be combined with --allow-subnets, --allow-dns-hosts or --allow-service",
         ] {
             assert!(
                 help.split_whitespace()
@@ -11485,10 +11620,10 @@ async fn box_rm_without_force_gates_changed_files() {
         rm_gate("web", true, &state, &mut headless_rm()).expect("--force removes the box");
     }
 
-    // Over a harness daemon: a box that never launched has no record of
-    // its files from its start, and its tree is not a git repository. So
-    // a headless `min box rm` refuses it with exit 2, names why, and the
-    // box stays. `min box rm --force` removes it.
+    // Over a harness daemon: a box that never launched, started detached
+    // and then stopped, has the record of its files from its finalize. Its
+    // tree is not a git repository, and nothing in it changed. So a
+    // headless `min box rm` removes it with no `--force`.
     let state = tempfile::tempdir().expect("a temp minimal state dir");
     let global = GlobalArgs {
         repo_dir: None,
@@ -11512,7 +11647,6 @@ async fn box_rm_without_force_gates_changed_files() {
         project.path().to_str().expect("a UTF-8 project path"),
     )
     .await;
-    let tree = server.workspace_dir(id).await;
     let id = id.to_string();
     let listed = async || -> Vec<String> {
         let mut client = connect_daemon(&global).await.expect("the daemon");
@@ -11527,38 +11661,14 @@ async fn box_rm_without_force_gates_changed_files() {
     stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "web", false)
         .await
         .expect("the box stops");
-    let result = rm_box_on_hosts(
+    rm_box_on_hosts(
         local_hosts(&global).unwrap(),
         "web",
         false,
         &mut headless_rm(),
     )
     .await
-    .map(drop);
-    assert_eq!(
-        box_command_ending(&result),
-        (
-            format!(
-                "The files of web could not be checked for changes, \
-                 so it was not removed. \
-                 Checking {} failed: it is not a git repository, \
-                 and there is no readable record of the files from when the box started. \
-                 Run min box rm web --force to remove it anyway.",
-                tree.display()
-            ),
-            2
-        )
-    );
-    assert!(listed().await.contains(&id), "the refused box stays");
-
-    rm_box_on_hosts(
-        local_hosts(&global).unwrap(),
-        "web",
-        true,
-        &mut headless_rm(),
-    )
-    .await
-    .expect("--force removes the box");
+    .expect("an unchanged never-attached box is removed without --force");
     assert!(!listed().await.contains(&id), "the box is removed");
 }
 
@@ -11596,16 +11706,18 @@ async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
     server.listen_on_uds(&sock).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let id = minimald::test_harness::create_configured_session(
+    let id = minimald::test_harness::create_unfinalized_session(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
     )
     .await;
 
-    // The box's tree: one file, committed and pushed.
+    // The box's tree: one file, there when the box is created, as the
+    // workspace upload puts it, then committed and pushed.
     let tree = server.workspace_dir(id).await;
     std::fs::write(tree.join("notes.txt"), "kept").expect("a file in the box's tree");
+    minimald::test_harness::finalize_configured_session(&mut daemon, id).await;
     let remote = tempfile::tempdir().expect("a temp remote");
     let git = |dir: &std::path::Path, args: &[&str]| {
         let out = std::process::Command::new("git")
@@ -22991,15 +23103,119 @@ async fn box_spec_argument_directory_then_entry_then_box() {
     );
 }
 
+// #4067: an entry's flat `name` is the box's written name. The start's
+// expansion names the box from it, and `min box spec` renders it as
+// `box.name`.
+#[tokio::test]
+async fn flat_name_names_the_box_in_start_and_box_spec() {
+    let (project, global) = spec_project("[sessions.dev]\nname = \"docs-preview\"\n");
+    let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+    let expanded =
+        crate::session_box_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project has a minimal.toml");
+    assert_eq!(
+        crate::expanded_box_name(&expanded.spec).as_deref(),
+        Some("docs-preview")
+    );
+    let toml = box_spec_text(&global, &["min", "box", "spec", "dev"])
+        .await
+        .expect("the entry renders");
+    let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
+    assert_eq!(
+        parsed["box"]["name"].as_str(),
+        Some("docs-preview"),
+        "{toml}"
+    );
+    assert!(!parsed.contains_key("name"), "{toml}");
+}
+
+// BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the entry's
+// built-in root. A session-rooted entry that sets `false`, or a task-rooted
+// one that sets `true`, is refused with exit 3 by the start's expansion and
+// by `min box spec` alike, with the same text. The root's own value is
+// accepted by both.
+#[tokio::test]
+async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
+    for (setting, key) in [
+        ("pty_enabled = VALUE", "pty_enabled"),
+        ("io = { pty_enabled = VALUE }", "io.pty_enabled"),
+    ] {
+        let set = |v: bool| setting.replace("VALUE", &v.to_string());
+        for (root, entry, refused) in [("session", "dev", false), ("task", "lint", true)] {
+            let table = if root == "task" {
+                format!("[tasks.{entry}]\nexec = \"true\"\n")
+            } else {
+                format!("[sessions.{entry}]\n")
+            };
+            let (has, fix) = if root == "task" {
+                ("A task never has a terminal.", "false")
+            } else {
+                ("A session always has a terminal.", "true")
+            };
+            let message = format!(
+                "`[{}s.{entry}]` in minimal.toml sets `{key}` to `{refused}`, but the \
+                 entry's built-in type is `{root}`. {has} Remove `{key}`, or set it \
+                 to `{fix}`.",
+                if root == "task" { "task" } else { "session" }
+            );
+            for value in [refused, !refused] {
+                let (project, global) = spec_project(&format!("{table}{}\n", set(value)));
+                let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+                // The start's expansion.
+                let started = if root == "task" {
+                    crate::task_box_entry(
+                        dir,
+                        entry,
+                        true,
+                        &crate::SelectedLoadouts::default(),
+                        None,
+                    )
+                    .map(|_| ())
+                } else {
+                    crate::session_box_expansion(
+                        dir,
+                        Some(entry),
+                        true,
+                        &crate::SelectedLoadouts::default(),
+                    )
+                    .map(|_| ())
+                };
+                // `min box spec <entry>`.
+                let spec = box_spec_text(&global, &["min", "box", "spec", entry]).await;
+                if value != refused {
+                    started.unwrap_or_else(|e| panic!("{root} {key} = {value} starts: {e:#}"));
+                    spec.unwrap_or_else(|e| panic!("{root} {key} = {value} renders: {e:#}"));
+                    continue;
+                }
+                let error = started.expect_err("the start refuses it");
+                let invalid = error
+                    .downcast_ref::<crate::ProjectFileInvalid>()
+                    .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
+                assert!(
+                    matches!(invalid.error, mfile::Error::TerminalExcluded { .. }),
+                    "{error:#}"
+                );
+                assert_eq!(invalid.error.exit_code(), Some(3));
+                assert_eq!(invalid.error.to_string(), message);
+                let error = spec.expect_err("`min box spec` refuses it");
+                let refused_by_spec = spec_project_error(&error);
+                assert_eq!(refused_by_spec.exit_code(), Some(3));
+                assert_eq!(refused_by_spec.to_string(), message);
+            }
+        }
+    }
+}
+
 // BCLI-023: every section of the spec renders, whether or not this host
-// enforces it.
+// enforces it. `network.vpn_network_names` is one the daemon does not
+// enforce.
 #[tokio::test]
 async fn box_spec_renders_unenforced_sections() {
     let (_project, global) = spec_project(
         "[sessions.default]\ntimeout = \"2h\"\nlifetime = \"until_stopped\"\n\
-         on_oom = \"restart\"\nvolumes = [\"data\"]\n\n\
-         [sessions.default.machine]\ncpus = 2\n\n\
-         [sessions.default.otel]\nenabled = true\n",
+         execution = { hooks_on_resume = true }\n\n\
+         [sessions.default.network]\nvpn_network_names = [\"corp\"]\n",
     );
     let toml = box_spec_text(&global, &["min", "box", "spec", "default"])
         .await
@@ -23007,13 +23223,12 @@ async fn box_spec_renders_unenforced_sections() {
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     assert_eq!(parsed["timeout"].as_str(), Some("2h"));
     assert_eq!(parsed["lifetime"].as_str(), Some("until_stopped"));
-    assert_eq!(parsed["on_oom"].as_str(), Some("restart"));
-    assert_eq!(parsed["volumes"], toml::Value::Array(vec!["data".into()]));
-    assert_eq!(parsed["machine"]["cpus"].as_integer(), Some(2));
-    assert_eq!(parsed["otel"]["enabled"].as_bool(), Some(true));
-    for key in [
-        "timeout", "lifetime", "on_oom", "volumes", "machine", "otel",
-    ] {
+    assert_eq!(parsed["execution"]["hooks_on_resume"].as_bool(), Some(true));
+    assert_eq!(
+        parsed["network"]["vpn_network_names"],
+        toml::Value::Array(vec!["corp".into()])
+    );
+    for key in ["timeout", "lifetime", "execution", "network"] {
         assert!(
             toml.contains(&format!("# {key}: from [sessions.default]\n")),
             "{key}\n{toml}"
@@ -23024,9 +23239,7 @@ async fn box_spec_renders_unenforced_sections() {
         .await
         .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
-    for key in [
-        "timeout", "lifetime", "on_oom", "volumes", "machine", "otel",
-    ] {
+    for key in ["timeout", "lifetime", "execution", "network"] {
         assert!(!doc["spec"][key].is_null(), "{key}\n{json}");
     }
 }
@@ -29544,9 +29757,9 @@ fn box_show_help_explains_name_origin_and_identity() {
     let help = rendered_help(&["box", "show"]);
     let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for phrase in [
-        "`Name origin` says where the box's name came from: `written` for a name given with `--name` or the spec's `[box] name`, and `derived` for a name Minimal made",
-        "`Identity` is the per-box identity the box runs under. `none` means the box has none, because this host is not enrolled with a Gatehouse.",
-        "`unknown` means the host reports an identity that this `min` does not know.",
+        "Name origin says where the box's name came from: written for a name given with --name or the spec's [box] name, and derived for a name Minimal made",
+        "Identity is the per-box identity the box runs under. The value none means the box has no identity, because this host is not enrolled with a Gatehouse.",
+        "The value unknown means the host reports an identity that this min does not know.",
     ] {
         assert!(flat.contains(phrase), "{phrase:?} in:\n{help}");
     }
