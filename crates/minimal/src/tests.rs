@@ -1057,11 +1057,6 @@ fn removed_spellings_name_their_replacement() {
             "JSON with `min session list --all -o json`",
         ),
         (
-            &["task", "list", "--raw"],
-            "`min task list` takes no `--raw`: list the boxes as JSON with \
-             `min task list -o json`",
-        ),
-        (
             &["task", "run", "--path", "sub", "build"],
             "`min -C <DIR> task run <TASK>`",
         ),
@@ -1110,6 +1105,16 @@ fn removed_spellings_name_their_replacement() {
             assert!(rendered.contains("was removed"), "{argv:?}: {rendered}");
         }
     }
+    // gominimal/minimal#4100: 0.7 had no `min task list`, so its `--raw`
+    // tip says the flag is not taken, not that it was removed.
+    let rendered = hint(&["min", "task", "list", "--raw"]);
+    assert!(
+        rendered.contains(
+            "`min task list` takes no `--raw`: list the boxes as JSON with \
+             `min task list -o json`"
+        ),
+        "{rendered}"
+    );
     // A word that was never a verb, and a verb another noun never had, get
     // the parser's refusal alone.
     for argv in [
