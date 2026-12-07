@@ -83,7 +83,7 @@ Project:
   task run <task> [args]   Run a task from minimal.toml
   check [--fix]            Check the packages and stacks
   materialize -o <path> [--arch <arch>] <output>
-        Write a declared output into the workspace
+        Write a declared output under /workbench or /home
 
 Network:
   net expose <port>        Publish a port so the host can reach it
@@ -239,8 +239,8 @@ EOF
 Usage: min materialize -o <path> [--arch <arch>] <output>
 
 Write the output named <output> to <path>. An [outputs.<output>]
-section of minimal.toml declares it. The path must be in the
-workspace.
+section of minimal.toml declares it. The path must be
+under /workbench or /home.
 
 Flags:
   -o, --output <path>   The file to write. A relative path is

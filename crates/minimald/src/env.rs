@@ -2127,8 +2127,8 @@ impl BoxChannel {
     /// The side-op streams the artifact's bytes rather than writing a file, so
     /// landing it is this transport's job. `request` carries the helper's
     /// sandbox working directory ahead of the arguments, so `--output` resolves
-    /// where the user typed it and stays inside the workspace — the one
-    /// directory the daemon and the sandbox share.
+    /// where the user typed it and lands under `/workbench` or `/home` — the
+    /// two directories the daemon and the sandbox share ([`create_artifact`]).
     async fn run_materialize(&mut self, stream: &mut UnixStream, request: &str) {
         use crate::box_ops::{MaterializeOutcome, MaterializeUpdate};
         use tokio::io::AsyncWriteExt as _;
@@ -2500,7 +2500,8 @@ impl MaterializeArgs {
     /// `-o`/`--output <PATH>`, an optional `--arch <ARCH>`, and exactly one
     /// bare `<OUTPUT_NAME>`, with both `--flag value` and `--flag=value`
     /// accepted. `--output` departs from `mip`'s: it resolves against `cwd`
-    /// and must land in the workspace (see [`resolve_output`]).
+    /// ([`resolve_output`]) and must land under `/workbench` or `/home`
+    /// ([`create_artifact`]).
     fn from_args(cwd: &Utf8Path, args: &str) -> Result<Self, String> {
         let mut output: Option<String> = None;
         let mut arch: Option<String> = None;
@@ -4515,6 +4516,32 @@ exit $rc
             assert!(
                 !stderr.contains("RPC-CALLED"),
                 "`{args}` must not reach the daemon, got: {stderr}"
+            );
+        }
+    }
+
+    /// `min materialize --help` and the command list say where an output may
+    /// be written: under either directory a sandbox path and the daemon share,
+    /// as [`create_artifact`] accepts, not only the workspace.
+    #[test]
+    fn materialize_help_names_both_directories_an_output_may_land_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let roots = format!("under {WORKSPACE_ROOT} or {HOME_ROOT}");
+        for args in ["materialize --help", "--help"] {
+            let Some((stdout, stderr, code)) = run_min_command(rootfs, args) else {
+                return;
+            };
+            assert_eq!(code, 0, "`{args}`: {stdout} {stderr}");
+            assert!(
+                stdout.contains(&roots),
+                "`{args}` should say {roots:?}, got: {stdout}"
+            );
+            assert!(
+                !stdout.contains("into the workspace") && !stdout.contains("must be in the"),
+                "`{args}` should not limit the path to the workspace, got: {stdout}"
             );
         }
     }
