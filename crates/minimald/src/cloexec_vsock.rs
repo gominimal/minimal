@@ -37,6 +37,9 @@ pub use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockStream};
 /// not be registered with the runtime.
 pub async fn connect(addr: VsockAddr) -> io::Result<VsockStream> {
     let fd = stream_socket()?;
+    // tokio-vsock's `VsockAddr` is the address type of the nix version the
+    // vsock crate links, which need not be the version this crate calls.
+    let addr = nix::sys::socket::VsockAddr::new(addr.cid(), addr.port());
     match nix_connect(fd.as_raw_fd(), &addr) {
         Ok(()) => {}
         Err(nix::errno::Errno::EINPROGRESS) => {
@@ -225,7 +228,9 @@ mod tests {
             cloexec(listener.as_raw_fd()),
             "the listener must be close-on-exec"
         );
-        let port = match nix::sys::socket::getsockname::<VsockAddr>(listener.as_raw_fd()) {
+        let port = match nix::sys::socket::getsockname::<nix::sys::socket::VsockAddr>(
+            listener.as_raw_fd(),
+        ) {
             Ok(addr) => addr.port(),
             Err(error) => panic!("reading the listener's port: {error}"),
         };

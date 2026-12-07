@@ -4050,7 +4050,8 @@ fn retired_surfaces_absent() {
 
 /// `min login` is the GitHub sign-in, the alias for `min auth login`
 /// (NET-109): it takes the same arguments, parses into the same arguments,
-/// and its help describes the sign-in, not a retired certificate.
+/// and its help describes the sign-in, not a retired certificate. It is
+/// hidden from `min --help`, which shows `min auth` alone.
 #[test]
 fn login_runs_auth_login() {
     use clap::{CommandFactory as _, Parser as _};
@@ -4065,7 +4066,9 @@ fn login_runs_auth_login() {
     let login = cmd
         .find_subcommand_mut("login")
         .expect("min login is a command");
-    assert!(!login.is_hide_set(), "min login is listed in min --help");
+    // Hidden from `min --help`, where `min auth` is the one sign-in command
+    // shown, and still parsed and run.
+    assert!(login.is_hide_set(), "min login is hidden from min --help");
     let help = login.render_long_help().to_string();
     assert!(
         help.contains("Sign in to GitHub (the same as min auth login)"),
