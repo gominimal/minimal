@@ -1049,12 +1049,12 @@ fn removed_spellings_name_their_replacement() {
         ),
         (
             &["session", "list", "--raw"],
-            "`min session list --raw` was removed: list the boxes as JSON with \
-             `min session list -o json`",
+            "`min session list --raw` was removed: list the session boxes of every project as \
+             JSON with `min session list --all -o json`",
         ),
         (
             &["session", "ls", "--all", "--raw"],
-            "list the boxes as JSON with `min session list -o json`",
+            "JSON with `min session list --all -o json`",
         ),
         (
             &["task", "list", "--raw"],

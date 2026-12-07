@@ -171,8 +171,8 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
     (
         &["session", "list"],
         Retired::Flag("raw"),
-        "`min session list --raw` was removed: list the boxes as JSON with \
-         `min session list -o json`",
+        "`min session list --raw` was removed: list the session boxes of every project as \
+         JSON with `min session list --all -o json`",
     ),
     (
         // 0.7 had no `min task list`, so its `--raw` was never removed.
