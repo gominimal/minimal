@@ -461,8 +461,8 @@ async fn vcs_at_risk_with(
             // in a workspace with a `.git` leaves a repository that may hold
             // commits no one pushed, which the activation walk cannot see, so
             // it is not assessed, as for any other refusal of a repository.
-            // A host git that cannot be run or read is left to the activation
-            // walk, as before the daemon checked versions.
+            // A host git that cannot be run or read says nothing about the
+            // repository, so the activation walk answers.
             let has_dot_git = std::fs::symlink_metadata(root.join(".git")).is_ok();
             return Err(match refusal {
                 Refusal::OldGit(_) if !has_dot_git => VcsDecline::NoRepository,
@@ -477,7 +477,7 @@ async fn vcs_at_risk_with(
     let top = match run_git(&repo, &["rev-parse", "--show-toplevel"]).await {
         Ok(top) => top,
         // Git sees no repository in a `.git` that holds none of its data (an
-        // empty marker directory), which the walk answers for, as before. One
+        // empty marker directory), which the walk answers for. One
         // that holds some may hold commits no one pushed: a box can damage
         // its HEAD.
         Err(VcsDecline::GitFailed(why)) if !holds_git_data(&root.join(".git")) => {

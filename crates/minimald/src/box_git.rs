@@ -25,6 +25,9 @@
 //!   whose `.git` is a file (naming a directory elsewhere), which names
 //!   another common directory, or whose configuration includes other files:
 //!   each would have git read configuration from outside the workspace. A
+//!   configuration with a `hook` section is refused too: git 2.54 and later
+//!   run the command it names for an event, whatever the hooks path, and no
+//!   one setting turns every such hook off. A
 //!   configuration file over [`MAX_CONFIG_BYTES`] is refused before git
 //!   reads it, and the daemon reads it itself, once, so the box cannot swap
 //!   or grow it in between. Git's listing of it is read up to
@@ -223,6 +226,11 @@ pub(crate) enum Refusal {
     /// `include` or `includeIf` section.
     #[error("the repository's {0} includes another file")]
     Include(&'static str),
+    /// The configuration file (`config`, `config.worktree`) that holds a
+    /// `hook` section: git 2.54 and later run the command such a section
+    /// names for an event, whatever `core.hooksPath` says.
+    #[error("the repository's {0} defines hooks")]
+    ConfigHooks(&'static str),
     #[error(
         "the repository's configuration defines more than {max} drivers and protocols",
         max = MAX_DRIVERS
@@ -291,6 +299,9 @@ impl Refusal {
             Self::CommonDir => "remove .git/commondir in the session".to_owned(),
             Self::Include(part) => {
                 format!("remove the include and includeIf sections from .git/{part} in the session")
+            }
+            Self::ConfigHooks(part) => {
+                format!("remove the hook sections from .git/{part} in the session")
             }
             Self::TooManyDrivers => "remove unused filter, diff, merge and protocol sections \
                                      from .git/config and .git/config.worktree in the session"
@@ -368,6 +379,9 @@ impl BoxRepo {
             let listed = config_names(bytes, rel)?;
             if listed.iter().any(|name| is_include(name)) {
                 return Err(Refusal::Include(rel));
+            }
+            if listed.iter().any(|name| is_config_hook(name)) {
+                return Err(Refusal::ConfigHooks(rel));
             }
             names.extend(listed);
         }
@@ -700,6 +714,16 @@ fn config_names(config: &[u8], rel: &'static str) -> Result<Vec<String>, Refusal
 /// `include` or `includeIf` section.
 fn is_include(name: &str) -> bool {
     matches!(name.split_once('.'), Some(("include" | "includeif", _)))
+}
+
+/// Whether a setting's name (its section lowercased by git) is in a `hook`
+/// section. Git 2.54 and later run `hook.<name>.command` for the events
+/// `hook.<name>.event` lists, beside the hooks directory, so
+/// [`HOOKS_PATH`] does not cover them. Any setting of the section refuses
+/// the repository: an override per name would have to match the names git
+/// reads, and a later git may read more keys.
+fn is_config_hook(name: &str) -> bool {
+    matches!(name.split_once('.'), Some(("hook", _)))
 }
 
 /// The [`DRIVER_SETTINGS`] for every driver section among `names`
@@ -1534,6 +1558,71 @@ mod tests {
             refusal.remedy()
         );
 
+        // A hook the configuration defines is refused: git 2.54 and later
+        // run its command for the event, with the hooks directory elsewhere.
+        for key in [
+            "hook.x.command",
+            "hook.x.event",
+            "hook.x.enabled",
+            "HOOK.jobs",
+        ] {
+            let hooked = fresh();
+            let mut set = plain_git(hooked.path());
+            set.args(["config", key, "1"]);
+            run(set);
+            let refusal = BoxRepo::open(hooked.path()).unwrap_err();
+            assert_eq!(refusal, Refusal::ConfigHooks("config"), "{key}");
+            assert!(
+                refusal.remedy().contains("hook sections from .git/config"),
+                "{}",
+                refusal.remedy()
+            );
+        }
+        let worktree = fresh();
+        std::fs::write(
+            worktree.path().join(".git/config.worktree"),
+            "[hook \"x\"]\n\tevent = pre-receive\n\tcommand = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            BoxRepo::open(worktree.path()).unwrap_err(),
+            Refusal::ConfigHooks("config.worktree")
+        );
+        // The control, where the host's git reads such sections (2.54 and
+        // later): with the hooks directory pointed away, as the daemon's
+        // overrides point it, the configured command still runs.
+        let control = fresh();
+        let marker = control.path().join("ran-config-hook");
+        for (key, value) in [
+            ("hook.x.event", "reference-transaction".to_owned()),
+            ("hook.x.command", format!(": > '{}'", marker.display())),
+        ] {
+            let mut set = plain_git(control.path());
+            set.args(["config", key, &value]);
+            run(set);
+        }
+        let mut commit = plain_git(control.path());
+        commit.args(["-c", "core.hooksPath=/dev/null", "commit", "-q"]);
+        commit.args(["--allow-empty", "-m", "control"]);
+        run(commit);
+        let mut version = plain_git(control.path());
+        version.arg("--version");
+        let version = run(version);
+        let mut parts = version
+            .trim()
+            .trim_start_matches("git version ")
+            .split('.')
+            .map(|part| part.parse::<u32>().unwrap_or(0));
+        let reads_config_hooks = (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (2, 54);
+        if reads_config_hooks {
+            assert!(
+                marker.exists(),
+                "{version}: the configured hook did not run"
+            );
+        } else {
+            eprintln!("control skipped: {} reads no hook sections", version.trim());
+        }
+
         // A configuration over the limit is refused before git reads it.
         let large = fresh();
         let path = large.path().join(".git/config");
@@ -1754,6 +1843,7 @@ mod tests {
             Refusal::Config("info", detail.to_owned()),
             Refusal::HostGit("git --version: No such file or directory".to_owned()),
             Refusal::Changed,
+            Refusal::ConfigHooks("config.worktree"),
         ];
         for refusal in &refusals {
             let text = format!("{refusal}; {}", refusal.remedy());
