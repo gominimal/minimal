@@ -7506,7 +7506,7 @@ mod tests {
     fn uses_derives_one_grant_per_service_secret() {
         let e = expand_uses(
             "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\", \
-             \"anthropic-oauth-token\", \"claude-code\"] }\n",
+             \"claude-code-oauth-token\", \"claude-code\"] }\n",
             "dev",
         )
         .unwrap();
@@ -7527,7 +7527,7 @@ mod tests {
             toml::Value::try_from(toml::toml! {
                 source = "store"
                 store = "keychain"
-                id = "anthropic-oauth-token"
+                id = "claude-code-oauth-token"
             })
             .unwrap()
         );
@@ -7539,7 +7539,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("GH_TOKEN", "github", false),
-                ("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", false)
+                ("CLAUDE_CODE_OAUTH_TOKEN", "claude-code-oauth-token", false)
             ]
         );
         // A service sets no key of `network` but its hosts and grant.
@@ -7623,7 +7623,7 @@ mod tests {
         // Two sealed grants of one name: the declared one stays and the
         // report says so.
         let e = expand_uses(
-            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"anthropic-oauth-token\"] }\n\
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"claude-code-oauth-token\"] }\n\
              [sessions.dev.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
              store = \"keychain\"\nid = \"claude\"\n",
             "dev",
@@ -7762,7 +7762,7 @@ mod tests {
         let claude = || {
             loadout(
                 "claude",
-                "[network]\nuses = [\"anthropic-oauth-token\", \"claude-code\"]\n",
+                "[network]\nuses = [\"claude-code-oauth-token\", \"claude-code\"]\n",
             )
         };
         // Taken: the grant is derived as the box's own `uses` derives it, and
@@ -7770,7 +7770,7 @@ mod tests {
         let e = expand_with_loadouts(OPEN_BOX, vec![claude()], ServiceFacts::default()).unwrap();
         assert_eq!(
             e.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
-            Some("anthropic-oauth-token")
+            Some("claude-code-oauth-token")
         );
         let summary: Vec<_> = e
             .loadout_services
@@ -7781,7 +7781,7 @@ mod tests {
             summary,
             [
                 (
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                     Some("CLAUDE_CODE_OAUTH_TOKEN"),
                     false
                 ),
@@ -7804,7 +7804,12 @@ mod tests {
 
     #[test]
     fn loadout_grant_yields_to_layer_that_delivers_the_name() {
-        let claude = || loadout("claude", "[network]\nuses = [\"anthropic-oauth-token\"]\n");
+        let claude = || {
+            loadout(
+                "claude",
+                "[network]\nuses = [\"claude-code-oauth-token\"]\n",
+            )
+        };
         for (file, how) in [
             (
                 "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
@@ -7834,14 +7839,19 @@ mod tests {
                     .and_then(|s| s.get("CLAUDE_CODE_OAUTH_TOKEN"))
                     .and_then(|g| g.get("id"))
                     .and_then(toml::Value::as_str),
-                Some("anthropic-oauth-token")
+                Some("claude-code-oauth-token")
             );
         }
     }
 
     #[test]
     fn loadout_service_left_out_where_host_cannot_carry_grant() {
-        let claude = || loadout("claude", "[network]\nuses = [\"anthropic-oauth-token\"]\n");
+        let claude = || {
+            loadout(
+                "claude",
+                "[network]\nuses = [\"claude-code-oauth-token\"]\n",
+            )
+        };
         for facts in [
             ServiceFacts {
                 proxy_serves: false,
@@ -7888,7 +7898,7 @@ mod tests {
 
     #[test]
     fn two_loadouts_naming_one_service_give_one_grant() {
-        let uses = "[network]\nuses = [\"anthropic-oauth-token\"]\n";
+        let uses = "[network]\nuses = [\"claude-code-oauth-token\"]\n";
         let e = expand_with_loadouts(
             OPEN_BOX,
             vec![loadout("a", uses), loadout("b", uses)],
@@ -8044,7 +8054,7 @@ mod tests {
         };
         let own_ip = spec("own_ip");
         assert_eq!(
-            fits(&own_ip, "anthropic-oauth-token", ServiceFacts::default()),
+            fits(&own_ip, "claude-code-oauth-token", ServiceFacts::default()),
             Ok(())
         );
         assert_eq!(
@@ -8056,14 +8066,14 @@ mod tests {
             ..ServiceFacts::default()
         };
         assert_eq!(
-            fits(&own_ip, "anthropic-oauth-token", no_proxy),
+            fits(&own_ip, "claude-code-oauth-token", no_proxy),
             Err(ServiceMisfit::NoProxy)
         );
         // A service with no grant needs no proxy.
         assert_eq!(fits(&own_ip, "claude-code", no_proxy), Ok(()));
         // The mode comes before the host's facts.
         assert_eq!(
-            fits(&spec("none"), "anthropic-oauth-token", no_proxy),
+            fits(&spec("none"), "claude-code-oauth-token", no_proxy),
             Err(ServiceMisfit::NoNetwork)
         );
     }
@@ -8115,7 +8125,7 @@ mod tests {
             OPEN_BOX,
             vec![loadout(
                 "tool",
-                "[network]\nuses = [\"anthropic-oauth-token\"]\n",
+                "[network]\nuses = [\"claude-code-oauth-token\"]\n",
             )],
             ServiceFacts::default(),
         )
