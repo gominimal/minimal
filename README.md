@@ -48,6 +48,7 @@ curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
 min auth login
 min secret set claude-code-oauth-token
 min init
+# set the two lines below in minimal.toml, then run:
 min session start
 ```
 

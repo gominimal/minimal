@@ -91,7 +91,10 @@ just ci
 
 It runs the same gates as the PR lanes: fmt, clippy, cargo-deny, the test
 suite and the doctests. On Linux it also runs the `#[ignore]` tests that can
-run locally, through `just test-ignored`. No CI lane covers those tests. The
+run locally, through `just test-ignored`. Some of those tests need extra setup
+and return early without it. The own-IP tap test, for example, runs its body
+only when `MINIMALD_NETNS_TEST` is set. The native CI lane sets that variable and
+runs the tests that need it. The
 gate also runs `just clippy-strict`, which applies a stricter lint set to the
 lines your branch changed. Run that recipe on its own to see only those
 findings.

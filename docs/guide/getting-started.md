@@ -148,6 +148,17 @@ git ls-remote origin
 lists the branches and tags of the project's remote, which shows that `git`
 reaches the repository with your sign-in.
 
+The check needs a project whose `origin` is a GitHub remote with an HTTPS URL.
+The box gives your sign-in to `git` for HTTPS requests only, so an SSH `origin`
+fails the check even when the sign-in is valid. A repository with no `origin`
+fails it too. Set the remote first, for example with
+`git remote set-url origin https://github.com/<owner>/<repo>.git`.
+A project that is a linked Git worktree has a `.git` file that points to a
+path on the host. `min` leaves that file out of the upload, so the box holds
+the files but no repository. `git ls-remote origin` then
+fails, and so do the commit and pull steps below. Run the check from a project
+that is not a linked worktree.
+
 Then start Claude Code:
 
 ```shell

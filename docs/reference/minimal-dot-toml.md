@@ -534,7 +534,7 @@ explains the model.
 
 | Key | Value |
 |---|---|
-| `mode` | `"none"`, `"host_ip"` or `"own_ip"`. A `none` box has no network. A `host_ip` box shares the network of its host, and this is the default. An `own_ip` box has an address of its own and reaches only what `egress` and `uses` allow. |
+| `mode` | `"none"`, `"host_ip"` or `"own_ip"`. A `none` box has no network. A `host_ip` box shares the network of its host, and this is the default. An `own_ip` box has an address of its own and reaches only what `egress` and `uses` allow. On a host whose operator opts out of the deny-all default, an `own_ip` box with no `egress` has allow-all egress. [The `min` reference](cli-min.md#egress-flags) describes the opt-out. |
 | `egress` | A table of the outbound connections the box can make. Its keys are `allow_dns_hosts`, `allow_subnets`, `deny_subnets` and `allow_protocols`. |
 | `ingress` | A list of the ports the box publishes, such as `[{ proto = "tcp", port = 8080 }]`. |
 | `uses` | A list of [service](../guide/glossary.md#service) names from the [Service Library](../guide/glossary.md#service-library). |
@@ -599,7 +599,7 @@ lists the services. The [Box Spec](../guide/glossary.md#box-spec) never holds `u
 `min box spec` shows each host a service added. It names the service and
 the table that lists it in `uses`.
 
-A task entry takes `uses` as a session entry does. The start flag
+A task entry takes `uses` as a session entry does, for the hosts. `min task run` does not deliver a service's secret to the task box. The start flag
 `--allow-service <NAME>` adds the hosts of one service to a single box,
 as `--allow-dns-hosts` would with each host written out. It adds no secret.
 

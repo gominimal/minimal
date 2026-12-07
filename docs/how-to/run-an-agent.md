@@ -154,6 +154,11 @@ commit, then pull from the box on the host:
 git pull min://fix-login
 ```
 
+These steps need a project that has its own `.git` directory. When the project is a linked Git worktree has a `.git` file that points to a
+path on the host. `min` leaves that file out of the upload, so the box holds
+the files but no repository. The agent cannot commit there, and
+`git pull` finds no commits.
+
 [The git remote helper](../reference/cli-min.md#git-push-min---the-git-remote-helper)
 describes fetch and push over `min://`.
 

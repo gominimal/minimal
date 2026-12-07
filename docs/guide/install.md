@@ -65,7 +65,8 @@ that changed. It moves each new file into place with one rename.
 An upgrade that replaces a Minimal program stops the Minimal daemon, which
 ends every running box. The next `min` command that needs the daemon starts
 it again. When boxes are running, the installer lists them and asks on your
-terminal before it ends them. If you answer no, nothing changes.
+terminal before it ends them. If you answer no, the installer replaces no
+program and the daemon keeps running.
 A scripted upgrade can skip the question. Set `MINIMAL_INSTALL_FORCE_STOP=1`,
 or give the installer the flag:
 

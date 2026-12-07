@@ -96,6 +96,17 @@ HTTPS requests to GitHub only. A `git` command over SSH does not use it, so
 Change the remote to its HTTPS URL, for example with
 `git remote set-url origin https://github.com/<owner>/<repo>.git`.
 
+A project that is a linked Git worktree has a `.git` file that points to a
+path on the host. `min` leaves that file out of the upload, so the box holds
+the files but no repository. `git ls-remote origin`
+then fails before it tests your sign-in. `gh api user --jq .login` still works
+in that box, so use it as the check.
+
+`git ls-remote origin` succeeds for a public repository without your sign-in,
+so it proves Git authentication only for a private repository that your Minimal
+GitHub App installation covers. Run it in a project whose `origin` is such a
+repository.
+
 ## What the box holds
 
 `GH_TOKEN` in the box holds a

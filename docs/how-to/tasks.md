@@ -124,11 +124,12 @@ the list does not name.
 [What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
 explains the network modes.
 
-A service that holds a secret also gives the task a
-[grant](../guide/glossary.md#grant) under the service's variable. It does
-this with or without an `egress` table. For a grant, `min task run` asks
-you to approve the credential for the project before it creates the box,
-as `min session start` does.
+A service that holds a secret adds a `[secrets]` entry under the service's
+variable, with or without an `egress` table. For that entry, `min task run`
+asks you to approve the credential for the project before it creates the box,
+as `min session start` does. `min task run` does not deliver the secret to
+the task box, so the variable has no value there. Run work that needs the
+secret in a session.
 [Approve a credential for a project](./secrets-and-services.md#approve-a-credential-for-a-project)
 explains the question.
 
@@ -169,7 +170,8 @@ path = "hello.txt"
 When the task ends, `min task run` copies `/workbench/hello.txt` from the
 box to `hello.txt` in the project directory. A path can name a directory,
 and `min` then copies every file below it. `min` deletes no file in the
-project.
+project. An export replaces the file at the same path in the project, so an
+edit that you make to that file on the host while the task runs is lost.
 
 - The path is relative to the project directory. An absolute path, a path
   with `..` or a path inside a `.git` directory fails with exit code 3, and
@@ -178,7 +180,8 @@ project.
   prints one line on stderr. If the task exited with 0, the command then
   exits with 125.
 - `min task run --detach` copies nothing. Run `min box wait <box>` to wait
-  for the box and copy its exports.
+  for the box and copy its exports. Run it in the project that created the
+  box. In another project or directory, it copies nothing.
 
 ## See task runs and read logs
 

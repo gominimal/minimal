@@ -121,10 +121,13 @@ sandbox. Where `minimald` runs depends on your machine:
 - On macOS, [`minvmd`](../guide/glossary.md#minvmd) starts a
   [micro-VM](../guide/glossary.md#micro-vm), and `minimald` and the boxes run
   inside it.
-- On Linux where `/dev/kvm` opens for your user, `min` uses the micro-VM in
-  the same way.
-- On Linux without KVM, `minimald` runs on the host, and each box is a sandbox
-  on the host's kernel.
+- On Linux, `min` uses the micro-VM in the same way when it selects the
+  `local-minvmd` provider. That needs `/dev/kvm` to open for your user, and
+  `min` selects it by default only then.
+- On Linux with the `local` provider, `minimald` runs on the host, and each
+  box is a sandbox on the host's kernel. `min` selects `local` when KVM is
+  not available, and you can select it with `--provider local`,
+  `MIN_PROVIDER=local` or `provider = "local"`.
 
 With the micro-VM, two boundaries separate a box from your machine: the box's
 sandbox and the micro-VM. This page calls a host with the micro-VM a
@@ -140,8 +143,9 @@ their runtime dependencies. It holds nothing of your machine and nothing of
 the box that asked for the package. Minimal checks each source against the
 `sha256` in the build spec.
 
-A build has no network unless its build spec asks for one. A build spec asks
-with `needs.dns` or `needs.internet`. A package from your upstream or a
+A build has no network unless its build spec, or the build spec of one of its
+runtime dependencies, asks for one. A build spec asks with `needs.dns` or
+`needs.internet`. A package from your upstream or a
 sideload can also reach the hosts of its declared sources, for the fetch
 alone. A package that the project defines, or that someone changed inside a
 box, builds under the network rules of that box.
@@ -174,8 +178,8 @@ egress = { allow_dns_hosts = ["registry.npmjs.org"] }
 ```
 
 Minimal enforces the egress rules of every `own_ip` box. A `host_ip` box
-shares the address of the machine that `minimald` runs on. On Linux without
-KVM, `minimald` cannot always filter the traffic of one `host_ip` box. It then
+shares the address of the machine that `minimald` runs on. On Linux with the
+`local` provider, `minimald` cannot always filter the traffic of one `host_ip` box. It then
 runs the box and does not enforce the box's egress rules. Use `own_ip` for a
 box that runs an agent, because Minimal enforces its egress rules on every
 host.
@@ -191,7 +195,10 @@ add to the entry's rules for one box.
 ## Where secrets stay
 
 A box never holds the value of a credential that Minimal manages. The values
-stay in the [host keychain](../guide/glossary.md#host-keychain). Your
+stay in the [host keychain](../guide/glossary.md#host-keychain). On Linux with no
+Secret Service, they stay in the
+[encrypted file store](../reference/cli-min.md#the-encrypted-file-store-on-linux)
+instead. Your
 [GitHub sign-in](../guide/glossary.md#github-sign-in) is there after
 `min auth login`, and so is each secret you store with
 [`min secret set`](../reference/cli-min.md#secret-set-secret-list-and-secret-rm).
@@ -212,6 +219,7 @@ can exchange it. The proxy cannot tell the `host_ip` boxes on one machine
 apart, because they share one address. That is one more reason to use `own_ip`
 for a box that runs an agent.
 
-Only a VM-backed host has the Box Egress Proxy. That is macOS, or Linux where
-`/dev/kvm` opens for your user. On a Linux host without KVM, `min` refuses to
-create a box that uses such a credential.
+Only a VM-backed host has the Box Egress Proxy. That is macOS, or Linux with the
+`local-minvmd` provider, which needs `/dev/kvm` to open for your user. On a
+Linux host with the `local` provider, `min` refuses to create a box that uses
+such a credential.

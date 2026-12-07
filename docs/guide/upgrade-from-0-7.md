@@ -39,8 +39,9 @@ platform from [Install](./install.md).
   `vars_lenient` in a session, task or defaults table and in a loadout file.
   It reads them as `env_vars` and prints a hint that names the file and the
   key. Release 0.9.0 and later refuse them: `min` exits with code 3. Rename
-  `vars` to `env_vars`. Move each `vars_lenient` entry into `env_vars` as
-  `NAME = "value"`. Minimal refuses a name in `env_vars` that starts with a
+  `vars` to `env_vars`. Move each `vars_lenient` entry into `env_vars` and keep its
+  value form: a literal stays `NAME = "value"`, and an inherited value stays
+  `NAME = { inherit = true }`, with its default when it has one. Minimal refuses a name in `env_vars` that starts with a
   digit, or that holds a character other than a letter, a digit or `_`, with
   exit code 3. Rename such a variable, for example `A-B` to `A_B`, and
   update each script and file that reads the old name.
@@ -227,8 +228,11 @@ you made on 0.8 are lost when you go back.
    also puts the newest copy in the place of the state. Check which copy that
    command names. When it names another copy than the one you mean, such as
    an installer copy in place of `$state.0.7.hand`, replace that path with
-   the path of your copy. Run the command. Then run the install command from
-   step 2 again.
+   the path of your copy. Run the command, and go on only when it exits with
+   no error. When it stops partway, for example on a full disk, the state
+   directory can hold a partial copy. Do not run the installer then. Free some
+   space, move the partial state directory aside, and run the command again.
+   Then run the install command from step 2 again.
 
 ## Get your 0.8 boxes back after a 0.7 install
 
@@ -240,22 +244,23 @@ boxes. 0.7 removes the 0.8 boxes from its list of
 boxes, but their files stay in the state directory. An install of 0.8 finds
 them again. Do not create or remove a box on 0.7 before you do these steps.
 
-1. Stop the 0.7 daemon with the 0.7 command `min stop`. When sessions are
-   active, use `min stop --force`:
-
-   ```shell
-   min stop
-   ```
+1. Stop every 0.7 daemon, so that nothing writes to the state while you copy
+   it. Follow step 1 of
+   [Copy your box state by hand](#copy-your-box-state-by-hand). Bare
+   `min stop` stops only the default daemon, and a named VM keeps running.
+   When sessions are active, use `min stop --force`.
 
 2. Copy the state directory before you change anything. Follow steps 2 and
    3 of [Copy your box state by hand](#copy-your-box-state-by-hand), with
    `copy="$HOME/minimal-state-0.8"`.
 
 3. Install the 0.8 build that you had, from the channel that you installed
-   it from. For a development build, that channel is `unstable`:
+   it from. For a development build, that channel is `unstable`. A channel
+   serves its newest release, which can be newer than your build. When you
+   know the version of your build, pass it with `--version`:
 
    ```shell
-   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/unstable | sh
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/unstable | sh -s -- --version <0.8.x>
    ```
 
 4. Replace the DNS service with the one from this release:
