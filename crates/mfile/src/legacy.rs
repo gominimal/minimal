@@ -990,13 +990,23 @@ mod tests {
             let (file, hints) =
                 settled(&src, "9.0.0").unwrap_or_else(|e| panic!("{path} loads past grace: {e}"));
             assert!(hints.is_empty(), "{path}: {hints:?}");
-            let session = file
-                .session
-                .unwrap_or_else(|| panic!("{path} has a [defaults.session] table"));
+            // A file carries its session packages in `[defaults.session]` or in
+            // a `[sessions.default]` entry.
+            let packages: Vec<String> = match file.session {
+                Some(session) => session.packages,
+                None => {
+                    let (spec, _) = expand_canonical(&src, "default");
+                    spec.get("packages")
+                        .and_then(toml::Value::as_array)
+                        .unwrap_or_else(|| panic!("{path} has no [sessions.default] packages"))
+                        .iter()
+                        .filter_map(|p| p.as_str().map(str::to_owned))
+                        .collect()
+                }
+            };
             assert!(
-                session.packages.iter().any(|p| p == session_package),
-                "{path}: {:?}",
-                session.packages
+                packages.iter().any(|p| p == session_package),
+                "{path}: {packages:?}"
             );
             assert_eq!(file.defaults.state_key.as_deref(), state_key, "{path}");
             assert!(
