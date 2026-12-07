@@ -1310,7 +1310,6 @@ the store that holds the key.
 ```
 min secret set <ID>
 min secret set <ID> --authority <HOST[:PORT]>... (--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>) [--yes]
-min secret set <ID> --service <NAME> [--yes]
 min secret list
 min secret rm <ID> [--yes]
 ```
@@ -1328,14 +1327,19 @@ proxy can send the value to, and the form it sends it in. Repeat `--authority` f
 text before it, such as `"Bearer "`. `--basic-auth user` or
 `--basic-auth password` sends it as that field of HTTP basic authentication.
 
-`--service <NAME>` writes the rule from an entry of the Service Library, which
-`min` holds. The rule is a copy, so a later change to the library
-does not change it. The entries are:
+When `<ID>` is the name of an entry of the Service Library, which `min` holds,
+`min secret set <ID>` writes the rule from that entry. The rule is a copy, so
+a later change to the library does not change it. Such a name takes no rule
+of its own: the command refuses `--authority` with `--header` or
+`--basic-auth` with exit code 3, because the library sets the rule. Store a
+secret with a rule of your own under another name. As for any name,
+`--authority` without `--header` or `--basic-auth` is a usage error, exit
+code 2. The entries are:
 
 | Service | Variable | Authorities | Injection |
 |---|---|---|---|
 | `anthropic-api-key` | `ANTHROPIC_API_KEY` | `api.anthropic.com` | `x-api-key: <value>` |
-| `anthropic-oauth-token` | `CLAUDE_CODE_OAUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
+| `claude-code-oauth-token` | `CLAUDE_CODE_OAUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
 | `cloudflare-api-token` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com` | `Authorization: Bearer <value>` |
 | `linear-api-key` | `LINEAR_API_KEY` | `api.linear.app` | `Authorization: <value>` |
 | `sentry-auth-token` | `SENTRY_AUTH_TOKEN` | `sentry.io`, `us.sentry.io`, `de.sentry.io` | `Authorization: Bearer <value>` |
@@ -1343,8 +1347,8 @@ does not change it. The entries are:
 `Variable` is the environment variable the provider's tools read the secret
 from. It tells apart the services that send a secret the same way.
 
-The two `anthropic-` services are two forms of one provider's credential, and
-both send it to `api.anthropic.com`. A token for a gateway that
+`anthropic-api-key` and `claude-code-oauth-token` are two forms of one
+provider's credential, and both send it to `api.anthropic.com`. A token for a gateway that
 `ANTHROPIC_BASE_URL` names has no service: write its rule with `--authority`
 for the gateway's host.
 
@@ -1352,7 +1356,7 @@ The library also has `github`, whose secret is your GitHub sign-in, read from
 `GH_TOKEN`, and whose hosts are those of the GitHub module. Its hosts also
 include `release-assets.githubusercontent.com`, where a release download from
 github.com redirects. The proxy does not send a secret to that host.
-`min secret set` refuses `--service github` and names `min auth login`.
+`min secret set github` refuses and names `min auth login`.
 
 These services give hosts only. They do not hold a secret.
 
@@ -1371,16 +1375,12 @@ reach that data. `min secret set` refuses both, and names `network.uses` and
 A `/login` inside a box writes its credentials to
 `~/.claude/.credentials.json` in the box, in plain text that any process in
 the box can read. The proxy does not hold them. The
-`anthropic-oauth-token` service stores the token of a Claude subscription,
+`claude-code-oauth-token` service stores the token of a Claude subscription,
 and the proxy sends it to `api.anthropic.com` for the box.
 
-`min secret set` refuses an unknown name and lists the services. Both refusals come before the
-command reads the value. `--service` replaces `--preset`, which is now a usage error that names
-`--service`. For the old `anthropic` preset it names `--service anthropic-oauth-token`, the
-token of a Claude subscription, which writes the same rule. For `github` it names `min auth login`. For any other preset it lists the
-services that hold a stored secret. The old `cloudflare`, `linear`
-and `sentry` presets sent the value to an MCP host. Each service sends it to the provider's API
-host.
+A name that is not in the library is a secret of your own. Without rule flags,
+`min secret set` stores its value and leaves its rule as it is. The refusals of
+a library name come before the command reads the value.
 
 When a rule for `<ID>` exists with other fields, `min secret set` shows the
 current and the new fields and replaces the rule only when you answer yes.

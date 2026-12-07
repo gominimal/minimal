@@ -422,6 +422,10 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::TaskNetworkUnapplied>().is_some() {
         return minimal::TaskNetworkUnapplied::EXIT_CODE;
     }
+    // A secret named for a library service, with rule flags of its own.
+    if e.downcast_ref::<minimal::SecretRuleConflict>().is_some() {
+        return minimal::SecretRuleConflict::EXIT_CODE;
+    }
     // BCLI-019, BCLI-020: `min type` of a project whose box types do not
     // load exits 3, and `min type show` of a name that is no type exits 4.
     if e.downcast_ref::<minimal::BoxTypesInvalid>().is_some() {
@@ -2219,7 +2223,7 @@ mod tests {
             };
             let e = anyhow::Error::new(minimal::ProjectFileInvalid { error });
             let mut stderr = Vec::new();
-            answer_failure(&e, false, false, None, &mut stderr);
+            let _ = answer_failure(&e, false, false, None, &mut stderr);
             String::from_utf8(stderr).unwrap()
         };
         let project = printed("minimal.toml", true);

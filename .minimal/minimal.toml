@@ -1,7 +1,7 @@
 [upstream] # Source of software & tooling
 repo = "https://github.com/gominimal/pkgs"
 branch = "main"
-locked_commit = "cc9259360321d4696a7fe66255b51c3f72743673"
+locked_commit = "7c3433ffce60d2716b55f0690107ec9fa1645e56"
 
 [stack]
 use = "rust"
@@ -20,8 +20,44 @@ runtime_packages = [
 [defaults.task]
 state_key = "dev"
 
-[defaults.session]
-packages = ["just", "shellcheck", "python", "cargo-nextest"]
+[sessions.default]
+packages = [
+    "just",
+    "shellcheck",
+    "python",
+    "cargo-nextest",
+    # just lint-prose
+    "vale",
+    # just test-lifecycle and scripts/
+    "jq",
+    # the fetch scripts in scripts/
+    "curl",
+    # the metrics-mutants task; matches scripts/metrics/install-tools.sh's pin
+    "cargo-mutants",
+]
+
+# Claude's and GitHub's hosts and credentials come from your own loadout's
+# `[network] uses`, not from the project. Only the hosts the build itself
+# reaches are listed here.
+[sessions.default.network]
+mode = "own_ip"
+# GitHub's hosts (github.com, api, uploads, codeload, release assets) for
+# Cargo's git dependencies, `vale sync` and gh, and GH_TOKEN from your GitHub
+# sign-in (`min auth login`).
+uses = ["github"]
+
+[sessions.default.network.egress]
+allow_dns_hosts = [
+  "storage.googleapis.com",
+  "minimal.dev",
+  "static.crates.io",
+  "index.crates.io",
+  "crates.io",
+  "static.rust-lang.org",
+]
+allow_subnets = [
+  "0.0.0.0/0",
+]
 
 [tasks.build]
 description = "Builds the minimal CLI"
