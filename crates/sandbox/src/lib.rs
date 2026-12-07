@@ -8882,6 +8882,126 @@ int main(void) {
         );
     }
 
+    /// `Sandbox::new` reuses `/run/.minimal` only when it is a real directory
+    /// the daemon owns. A symlink at the name and a regular file are refused,
+    /// and the symlink's target keeps its mode, which the `0700` set on the
+    /// directory would change through a followed link. Run as root, a
+    /// directory another uid owns is refused too; an unprivileged run cannot
+    /// give a directory away, so it says so and checks the rest.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_new_refuses_a_daemon_run_dir_it_does_not_own() {
+        let refused = |base: &Path| match Sandbox::new(
+            base.to_path_buf(),
+            Config::new("test-daemon-run-dir"),
+            (),
+        ) {
+            Ok(_) => panic!("{} was reused", daemon_run_dir(base).display()),
+            Err(Error::IO(what, at, _)) => {
+                assert_eq!(what, "reusing /run/.minimal");
+                assert_eq!(at, daemon_run_dir(base));
+            }
+            Err(other) => panic!("refused for another reason: {other}"),
+        };
+
+        let (_link_tmp, base) = make_base_with_synth();
+        fs::create_dir(base.join("run")).expect("the run directory");
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir(&elsewhere).expect("the link's target");
+        fs::set_permissions(&elsewhere, Permissions::from_mode(0o755)).expect("its mode");
+        std::os::unix::fs::symlink(&elsewhere, daemon_run_dir(&base)).expect("the link");
+        refused(&base);
+        assert!(
+            fs::symlink_metadata(daemon_run_dir(&base))
+                .expect("the link")
+                .file_type()
+                .is_symlink(),
+            "the link is left as it was"
+        );
+        assert_eq!(
+            fs::metadata(&elsewhere)
+                .expect("the target")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o755,
+            "the link's target keeps its mode"
+        );
+
+        let (_file_tmp, base) = make_base_with_synth();
+        fs::create_dir(base.join("run")).expect("the run directory");
+        fs::write(daemon_run_dir(&base), b"").expect("a file at the name");
+        refused(&base);
+
+        if !nix::unistd::geteuid().is_root() {
+            eprintln!(
+                "sandbox_new_refuses_a_daemon_run_dir_it_does_not_own: not root, so the case \
+                 of a directory another uid owns is not checked here"
+            );
+            return;
+        }
+        let (_theirs_tmp, base) = make_base_with_synth();
+        fs::create_dir(base.join("run")).expect("the run directory");
+        fs::create_dir(daemon_run_dir(&base)).expect("the directory");
+        nix::unistd::chown(
+            &daemon_run_dir(&base),
+            Some(nix::unistd::Uid::from_raw(65534)),
+            Some(nix::unistd::Gid::from_raw(65534)),
+        )
+        .expect("giving the directory to another uid");
+        refused(&base);
+    }
+
+    /// `precreate_mount_target` runs as root in directories a box writes, so
+    /// its walk follows no symlink. A link at a parent of a target, in a bind
+    /// or in the rootfs, and a dangling link at a file target's own name are
+    /// each left alone: nothing is made behind them, and the call succeeds,
+    /// leaving the target to the launch. The same targets with no link are
+    /// made, so the walk did run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_target_is_not_made_behind_a_symlink() {
+        let (_tmp, base) = make_base_with_synth();
+        let sandbox = Sandbox::new(base.clone(), Config::new("test-precreate-link"), ())
+            .unwrap_or_else(|e| panic!("the sandbox: {e}"));
+        let outside = base.join("outside");
+        let home = base.join("home");
+        for dir in [&outside, &home] {
+            fs::create_dir(dir).expect("a directory");
+        }
+        std::os::unix::fs::symlink(&outside, home.join("link")).expect("a link in the bind");
+        std::os::unix::fs::symlink(&outside, sandbox.rootfs().join("linked"))
+            .expect("a link in the rootfs");
+        std::os::unix::fs::symlink(outside.join("through-the-leaf"), home.join("leaf"))
+            .expect("a dangling link at a file target");
+        let owned = vec![("/home/box".to_string(), home.clone())];
+        for (target, is_file) in [
+            ("/home/box/link/made/here", false),
+            ("/home/box/link/file", true),
+            ("/linked/made/here", false),
+            ("/linked/file", true),
+            ("/home/box/leaf", true),
+        ] {
+            sandbox
+                .precreate_mount_target(&owned, target, is_file)
+                .unwrap_or_else(|e| panic!("{target}: a target behind a link is left alone: {e}"));
+        }
+        let made: Vec<_> = fs::read_dir(&outside)
+            .expect("the link's target")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert!(made.is_empty(), "made behind a link: {made:?}");
+
+        sandbox
+            .precreate_mount_target(&owned, "/home/box/real/made/here", false)
+            .unwrap_or_else(|e| panic!("a directory target: {e}"));
+        sandbox
+            .precreate_mount_target(&owned, "/home/box/real/file", true)
+            .unwrap_or_else(|e| panic!("a file target: {e}"));
+        assert!(home.join("real/made/here").is_dir());
+        assert!(home.join("real/file").is_file());
+    }
+
     /// A failure past the credentials switch still reaches the closure
     /// report: the closure opens the report before the switch and appends the
     /// failure below its cover line, where the daemon reads the box's fate.
