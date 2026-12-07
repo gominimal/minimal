@@ -17,6 +17,11 @@ pub enum Error {
     /// and is the whole message the user sees.
     #[error("{0}")]
     BoxIdsRefused(String),
+    /// A root daemon could not make the user namespace its boxes' idmapped
+    /// binds map through, so no box can start. The text says so in plain
+    /// words, with the cause, and is the whole message the user sees.
+    #[error("{0}")]
+    BoxIdmapFailed(String),
     /// Post-spawn network wiring ([`Network::attach`](crate::Network::attach))
     /// failed (e.g. an own-IP switch attach).
     #[error("{0}")]

@@ -395,7 +395,13 @@ impl<C: Channel> Sandbox<C> {
                 config::BOX_KERNEL_UID,
                 config::BOX_KERNEL_GID,
             )
-            .map_err(|e| Error::IO("giving /run to the box kernel ids", run_dir.clone(), e))?;
+            .map_err(|e| {
+                Error::IO(
+                    "giving the box's /run directory to the box's user",
+                    run_dir.clone(),
+                    e,
+                )
+            })?;
         }
         // The daemon run directory (`DAEMON_RUN_DIR_NAME`): where the closure
         // report and the start gates live, out of the box's reach under a root
@@ -2888,13 +2894,7 @@ fn box_idmap_userns() -> Result<std::sync::Arc<std::os::fd::OwnedFd>, Error> {
         &[(0, config::BOX_KERNEL_UID, 1)],
         &[(0, config::BOX_KERNEL_GID, 1)],
     )
-    .map_err(|e| {
-        Error::IO(
-            "creating the user namespace the box's idmapped binds map through",
-            PathBuf::from("/proc/self/ns/user"),
-            std::io::Error::other(e.to_string()),
-        )
-    })?;
+    .map_err(|e| Error::BoxIdmapFailed(box_idmap_failed(&e)))?;
     // Two launches racing here each made one; either maps the same ids, and
     // the one that lost the race is closed when it drops.
     let _lost_race = USERNS.set(std::sync::Arc::new(userns));
@@ -2903,6 +2903,16 @@ fn box_idmap_userns() -> Result<std::sync::Arc<std::os::fd::OwnedFd>, Error> {
             .get()
             .expect("the idmap namespace was set just above"),
     ))
+}
+
+/// The text of [`Error::BoxIdmapFailed`]: no box can start, and `cause`, the
+/// failure to make the namespace [`box_idmap_userns`] keeps, says why.
+#[cfg(target_os = "linux")]
+fn box_idmap_failed(cause: &dyn std::fmt::Display) -> String {
+    format!(
+        "the box cannot start: the daemon could not set up the id mapping that lets a box use \
+         its own files: {cause}"
+    )
 }
 
 /// Options for [`Sandbox::bind_mount`].
@@ -3255,7 +3265,7 @@ impl<C: Channel> Sandbox<C> {
             container.idmap(box_idmap_userns()?);
             container.rootfs_idmapped(self.rootfs()).map_err(|e| {
                 Error::IO(
-                    "binding the box rootfs through the box idmap",
+                    "mapping the box's root filesystem onto the box's user",
                     self.rootfs(),
                     std::io::Error::other(e.to_string()),
                 )
@@ -8950,6 +8960,21 @@ int main(void) {
         )
         .expect("giving the directory to another uid");
         refused(&base);
+    }
+
+    /// A box idmap that cannot be made is shown as its own text: that the box
+    /// cannot start, and the cause, with no I/O wording or path around it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_box_idmap_is_shown_as_itself() {
+        let cause = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert_eq!(
+            Error::BoxIdmapFailed(box_idmap_failed(&cause)).to_string(),
+            format!(
+                "the box cannot start: the daemon could not set up the id mapping that lets a \
+                 box use its own files: {cause}"
+            )
+        );
     }
 
     /// `precreate_mount_target` runs as root in directories a box writes, so
