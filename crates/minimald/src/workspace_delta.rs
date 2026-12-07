@@ -243,8 +243,8 @@ pub(crate) fn from_sidecar_bytes(
 /// activation-delta walk (which may include committed work), and when that
 /// too fails it answers `Unchecked` with the path and the failure. An
 /// empty walk of a repository the daemon did not assess
-/// ([`VcsDecline::Unassessed`]) is `Unchecked` too: the walk cannot see
-/// its commits. Every arm
+/// ([`VcsDecline::Unassessed`]: refused, or a git command in it that gave no
+/// answer) is `Unchecked` too: the walk cannot see its commits. Every arm
 /// is bounded by [`WALK_TIMEOUT`], and failures degrade down the ladder,
 /// never error.
 pub(crate) async fn assess(
@@ -374,12 +374,15 @@ fn plain_io_error(e: &std::io::Error) -> String {
 enum VcsDecline {
     /// The workspace is not the root of a git repository.
     NoRepository,
-    /// It is, but git did not answer: why, in plain words.
+    /// It may be, but git gave no answer before it saw a repository there
+    /// (the host's git could not be run, opening the repository did not
+    /// finish, or the `.git` is an empty marker): why, in plain words.
     GitFailed(String),
     /// It is, and may hold commits no one pushed, but the daemon did not
     /// assess it (a refused layout, submodules, a configuration that changed
-    /// during the check): why, in plain words. An empty activation delta
-    /// does not prove such a workspace clean.
+    /// during the check, a git command in it that gave no answer): why, in
+    /// plain words. An empty activation delta does not prove such a
+    /// workspace clean.
     Unassessed(String),
 }
 
@@ -471,26 +474,52 @@ async fn vcs_at_risk_with(
     // The git directory and work tree are named on the command line, so git
     // never walks up to an enclosing repository; the check stays as a guard
     // that the work tree git reports is this one.
-    let top = run_git(&repo, &["rev-parse", "--show-toplevel"]).await?;
+    let top = match run_git(&repo, &["rev-parse", "--show-toplevel"]).await {
+        Ok(top) => top,
+        // Git sees no repository in a `.git` that holds none of its data (an
+        // empty marker directory), which the walk answers for, as before. One
+        // that holds some may hold commits no one pushed: a box can damage
+        // its HEAD.
+        Err(VcsDecline::GitFailed(why)) if !holds_git_data(&root.join(".git")) => {
+            return Err(VcsDecline::GitFailed(why));
+        }
+        Err(decline) => return Err(not_assessed(decline)),
+    };
     if !is_same_dir(Path::new(top.trim()), root) {
         return Err(VcsDecline::NoRepository);
     }
+    // Git sees a repository here, so a command in it that gives no answer (a
+    // damaged object store, a timeout) leaves commits no one pushed
+    // uncounted, which the walk cannot see either.
+    count_at_risk(&repo, root).await.map_err(not_assessed)
+}
+
+/// What a destroy of the repository at `root` would lose, once git sees it
+/// ([`vcs_at_risk_with`]): its uncommitted files and unpushed commits.
+async fn count_at_risk(
+    repo: &Arc<crate::box_git::BoxRepo>,
+    #[cfg_attr(
+        not(test),
+        allow(unused_variables, reason = "read only by the test seams")
+    )]
+    root: &Path,
+) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
     // A commit reachable only from a detached HEAD is unpushed too, so HEAD
     // is counted beside the branches when the repository has one. A
     // repository with no commit yet has no HEAD to name.
     let has_head =
-        head_exists(run_git_output(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).await)?;
+        head_exists(run_git_output(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).await)?;
     // A gitlink is looked for both before the status and after it, and
     // either one declines: the status hides a submodule, so a gitlink
     // removed while it ran (by a reset in the box, say) would otherwise
     // leave an answer that never saw it.
-    if gitlink_recorded(&repo, has_head).await? {
+    if gitlink_recorded(repo, has_head).await? {
         return Err(submodules_declined());
     }
     #[cfg(test)]
     assess_seam::reached(root, assess_seam::Point::BeforeStatus);
     let status = run_git(
-        &repo,
+        repo,
         &[
             "status",
             "--porcelain=v1",
@@ -506,7 +535,7 @@ async fn vcs_at_risk_with(
     // embedded repository. So a repository with a gitlink in its index or
     // in HEAD is not proven clean by it. Read after the status too, so a
     // gitlink staged while the status ran is still in the index here.
-    if gitlink_recorded(&repo, has_head).await? {
+    if gitlink_recorded(repo, has_head).await? {
         return Err(submodules_declined());
     }
     let mut rev_list = vec!["rev-list"];
@@ -514,7 +543,7 @@ async fn vcs_at_risk_with(
         rev_list.push("HEAD");
     }
     rev_list.extend(["--branches", "--not", "--remotes", "--count"]);
-    let count = run_git(&repo, &rev_list).await?;
+    let count = run_git(repo, &rev_list).await?;
     let unpushed_commits = count.trim().parse::<u64>().map_err(|e| {
         VcsDecline::GitFailed(format!(
             "git rev-list printed a count that is not a number: {e}"
@@ -524,6 +553,24 @@ async fn vcs_at_risk_with(
         uncommitted: parse_porcelain(&status),
         unpushed_commits,
     })
+}
+
+/// `decline` for a repository git sees: a git command in it that gave no
+/// answer leaves it not assessed ([`VcsDecline::Unassessed`]).
+fn not_assessed(decline: VcsDecline) -> VcsDecline {
+    match decline {
+        VcsDecline::GitFailed(why) => VcsDecline::Unassessed(why),
+        other => other,
+    }
+}
+
+/// Whether the `.git` directory `git_dir` holds any of what git keeps
+/// commits in or finds them by (`HEAD`, `refs`, `objects`,
+/// `packed-refs`). An empty marker directory holds none.
+fn holds_git_data(git_dir: &Path) -> bool {
+    ["HEAD", "refs", "objects", "packed-refs"]
+        .iter()
+        .any(|name| std::fs::symlink_metadata(git_dir.join(name)).is_ok())
 }
 
 /// Whether HEAD names a commit, from `git rev-parse --verify --quiet HEAD`:
@@ -643,7 +690,8 @@ fn is_same_dir(a: &Path, b: &Path) -> bool {
 /// ([`crate::box_git::BoxRepo::recheck`]): a change in between is
 /// [`VcsDecline::Unassessed`] and the output is not used. Any other `Err`
 /// says in plain words why it gave no output: spawn failure (no git
-/// binary), non-zero exit, non-UTF-8 output, or timeout. The abandoned
+/// binary), non-zero exit, non-UTF-8 output, or timeout; in a repository
+/// git sees, [`vcs_at_risk_with`] reads it as not assessed. The abandoned
 /// process keeps running detached until it finishes; nothing awaits it.
 async fn run_git(repo: &Arc<crate::box_git::BoxRepo>, args: &[&str]) -> Result<String, VcsDecline> {
     let sub = args.first().copied().unwrap_or_default();
@@ -1562,6 +1610,98 @@ mod tests {
             .expect("an armed baseline");
         assert_eq!(
             assess_with(dir.path().to_path_buf(), Some(delta), old_git).await,
+            R::ChangedSinceActivation { rows: vec![] }
+        );
+    }
+
+    /// A repository git cannot read to the end, as a box can leave it, is
+    /// not called clean by an empty walk: a commit no one pushed that is
+    /// corrupt fails the listing of HEAD, and a HEAD that is not a ref or a
+    /// commit makes git see no repository. Both answer `Unchecked`. The
+    /// controls: the same history undamaged counts both commits, and an
+    /// empty `.git` marker, which git sees no repository in either, leaves
+    /// the answer to the walk.
+    #[tokio::test]
+    async fn assess_does_not_call_a_damaged_repository_clean() {
+        use crate::box_git::test_fixture::{git_available, plain_git, run};
+        use minimald_rpc::SessionDeltaResponse as R;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// What is done to the repository after the unpushed commit.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Damage {
+            CorruptCommit,
+            BadHead,
+            Nothing,
+        }
+
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        for damage in [Damage::CorruptCommit, Damage::BadHead, Damage::Nothing] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let git = |args: &[&str]| {
+                let mut cmd = plain_git(&root);
+                cmd.args(args);
+                run(cmd)
+            };
+            git(&["init", "-q", "-b", "main"]);
+            write(&root, "top.txt", "t1");
+            git(&["add", "top.txt"]);
+            git(&["commit", "-q", "-m", "one"]);
+            let delta = DeltaSource::arm(root.clone())
+                .await
+                .expect("an armed baseline");
+            git(&["commit", "-q", "--allow-empty", "-m", "not pushed"]);
+            let head = git(&["rev-parse", "HEAD"]).trim().to_owned();
+            match damage {
+                Damage::CorruptCommit => {
+                    let object = root.join(".git/objects").join(&head[..2]).join(&head[2..]);
+                    std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                    std::fs::write(&object, "garbage").unwrap();
+                }
+                Damage::BadHead => std::fs::write(root.join(".git/HEAD"), "garbage\n").unwrap(),
+                Damage::Nothing => {}
+            }
+            assert_eq!(
+                delta.changed_files().await,
+                Some(vec![]),
+                "{damage:?}: the walk sees no change"
+            );
+
+            let resp = assess(root.clone(), Some(delta)).await;
+            match damage {
+                Damage::CorruptCommit | Damage::BadHead => match resp {
+                    R::Unchecked { path, error } => {
+                        assert_eq!(path, root.display().to_string());
+                        assert!(
+                            error.contains("failed") && error.contains("not pushed"),
+                            "{damage:?}: {error}"
+                        );
+                    }
+                    other => panic!("{damage:?}: expected Unchecked, got {other:?}"),
+                },
+                Damage::Nothing => assert_eq!(
+                    resp,
+                    R::Vcs {
+                        uncommitted: vec![],
+                        unpushed_commits: 2
+                    }
+                ),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "plain.txt", "p");
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let delta = DeltaSource::arm(dir.path().to_path_buf())
+            .await
+            .expect("an armed baseline");
+        assert_eq!(
+            assess(dir.path().to_path_buf(), Some(delta)).await,
             R::ChangedSinceActivation { rows: vec![] }
         );
     }
