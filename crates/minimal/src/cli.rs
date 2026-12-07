@@ -169,6 +169,19 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
         "`min ls --raw` was removed: list the boxes as JSON with `min ls -o json`",
     ),
     (
+        &["session", "list"],
+        Retired::Flag("raw"),
+        "`min session list --raw` was removed: list the boxes as JSON with \
+         `min session list -o json`",
+    ),
+    (
+        // 0.7 had no `min task list`, so its `--raw` was never removed.
+        &["task", "list"],
+        Retired::Flag("raw"),
+        "`min task list` takes no `--raw`: list the boxes as JSON with \
+         `min task list -o json`",
+    ),
+    (
         &["task", "run"],
         Retired::Flag("path"),
         "`min task run --path` was removed: run the task in another project with \
@@ -1186,9 +1199,24 @@ pub struct BoxListArgs {
     /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
+    /// Write the boxes as one JSON array. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
     /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
+}
+
+impl BoxListArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 // BCLI-030: `min session list` and `min task list` are `min box list` for
@@ -1204,9 +1232,24 @@ pub struct TypedBoxListArgs {
     /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
+    /// Write the boxes as one JSON array. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
     /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
+}
+
+impl TypedBoxListArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 /// The rendering `min box list` writes, beside the table default.

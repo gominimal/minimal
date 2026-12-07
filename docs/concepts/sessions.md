@@ -290,6 +290,7 @@ command in its place.
 | `min session hooks <box>` | `min box spec <box>` |
 | `min session run` | `min task run <task>`, which runs a task in a box of its own |
 | `min ls --raw` | `min ls -o json`, which writes the boxes as one JSON array |
+| `min session list --raw` | `min session list -o json`, which writes the boxes as one JSON array |
 | `min task run --path <dir>` | `min -C <dir> task run <task>` |
 | `min stop` | `min host stop <host>`. `min host list` prints the host names |
 | `min box start --new` | `min box start <entry>`, which makes a new box when Minimal derives the box name. For an entry that writes its name, add `--name <name>` |

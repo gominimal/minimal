@@ -1048,6 +1048,20 @@ fn removed_spellings_name_their_replacement() {
             "list the boxes as JSON with `min ls -o json`",
         ),
         (
+            &["session", "list", "--raw"],
+            "`min session list --raw` was removed: list the boxes as JSON with \
+             `min session list -o json`",
+        ),
+        (
+            &["session", "ls", "--all", "--raw"],
+            "list the boxes as JSON with `min session list -o json`",
+        ),
+        (
+            &["task", "list", "--raw"],
+            "`min task list` takes no `--raw`: list the boxes as JSON with \
+             `min task list -o json`",
+        ),
+        (
             &["task", "run", "--path", "sub", "build"],
             "`min -C <DIR> task run <TASK>`",
         ),
@@ -2569,6 +2583,32 @@ fn session_list_spellings_reach_box_list() {
     }
     let a = list_args(&["min", "session", "list", "--all", "-o", "json"]);
     assert!(a.all && a.output == Some(BoxListOutputFormat::Json));
+    // gominimal/minimal#4100: `--json` is `-o json`, as on `min ls`, so a
+    // 0.7 script's `min session list --json` still runs.
+    let a = list_args(&["min", "session", "list", "--json"]);
+    assert_eq!(a.output(), Some(BoxListOutputFormat::Json));
+    assert!(
+        Cli::try_parse_from(["min", "session", "list", "--json", "-o", "wide"]).is_err(),
+        "--json conflicts with -o"
+    );
+    match Cli::try_parse_from(["min", "task", "list", "--json"])
+        .unwrap()
+        .command
+    {
+        Some(Command::Task(TaskArgs {
+            command: TaskCommand::List(a),
+        })) => assert_eq!(a.output(), Some(BoxListOutputFormat::Json)),
+        _ => panic!("expected `min task list`"),
+    }
+    match Cli::try_parse_from(["min", "box", "list", "--json"])
+        .unwrap()
+        .command
+    {
+        Some(Command::Box(BoxArgs {
+            command: BoxCommand::List(a),
+        })) => assert_eq!(a.output(), Some(BoxListOutputFormat::Json)),
+        _ => panic!("expected `min box list`"),
+    }
 
     match Cli::try_parse_from(["min", "ls", "--json"])
         .unwrap()

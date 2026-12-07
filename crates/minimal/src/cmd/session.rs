@@ -306,7 +306,7 @@ pub(crate) async fn cmd_typed_box_list(
         verb,
         project_root: scope,
         parent,
-        output: args.output,
+        output: args.output(),
     };
     typed_box_list_on_hosts(hosts, request, &mut out, &mut err).await
 }
