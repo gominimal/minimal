@@ -14,7 +14,7 @@ A box is an isolated environment on your computer that a coding agent works in. 
 ## Platforms
 
 - macOS on arm64 (Apple Silicon)
-- Ubuntu and Debian on arm64 and x86_64, with Linux kernel 5.10 or later
+- Linux on arm64 and x86_64, with kernel 5.10 or later
 
 GitHub access and secrets need macOS, or Linux where `/dev/kvm` opens for your user.
 
@@ -46,7 +46,7 @@ You need a GitHub account, [Claude Code](https://code.claude.com/docs/en/setup) 
 ```shell
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
 min auth login
-min secret set anthropic-oauth-token --service anthropic-oauth-token
+min secret set claude-code-oauth-token
 min init
 min session start
 ```
@@ -55,10 +55,10 @@ Set these two lines under `[sessions.default]` in `minimal.toml`:
 
 ```toml
 packages = ["base", "git", "gh", "claude"]
-network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-token"] }
+network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
 ```
 
-In `uses`, `github` gives the box GitHub access through your sign-in. `claude-code` opens the hosts that Claude Code needs. `anthropic-oauth-token` delivers the stored Claude token as `CLAUDE_CODE_OAUTH_TOKEN`.
+In `uses`, `github` gives the box GitHub access through your sign-in. `claude-code` opens the hosts that Claude Code needs. `claude-code-oauth-token` delivers the stored Claude token as `CLAUDE_CODE_OAUTH_TOKEN`.
 
 `min auth login` asks you to install the Minimal GitHub App on your account. `min session start` asks you to approve your GitHub sign-in and the Claude token for this project. Choose `Yes, and remember` for each. It then creates the box and attaches your terminal to it. Run `claude` in the box to start Claude Code.
 

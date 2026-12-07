@@ -7,7 +7,9 @@ description: Where the software in a box comes from, how Minimal builds and cach
 A [box](../guide/glossary.md#box) is an isolated Linux environment that
 Minimal creates for one project. Session and task are
 [Box Types](../guide/glossary.md#box-type). A session is a box you work in at
-a terminal, and a task is a box that runs one command. This page explains
+a terminal, and a task is a box that runs one command. A declared `echo` task
+that `min task run` starts is the exception: `min` prints its fixed string
+without a sandbox or packages. This page explains
 where the software in a box comes from and what separates the box from your
 machine.
 
@@ -107,7 +109,10 @@ Every box runs in a [sandbox](../guide/glossary.md#sandbox). On Linux the
 sandbox is made of namespaces, mounts and cgroups. The mounts give the box a
 file system of its own. It holds the box's packages and their runtime
 dependencies. A session and a task each hold a copy of the project files, at
-`/workbench`. The box holds nothing from above the project root.
+`/workbench`. By default the box holds nothing from above the project root. A
+[loadout](../how-to/loadouts.md) `patches` entry can copy a host file from
+outside the project into the box, after you approve it in your
+[user policy](../reference/user-policy.md).
 
 [`minimald`](../guide/glossary.md#minimald) is the daemon that creates the
 sandbox. Where `minimald` runs depends on your machine:
@@ -156,7 +161,8 @@ key of its entry, or the `--network` flag. It has three values:
 | `host_ip` | The network of the machine that `minimald` runs on. On a VM-backed host that is the micro-VM's network, not your machine's network. This is the default. |
 | `own_ip` | An address and a network namespace of its own. |
 
-An `own_ip` box reaches no external address until its entry allows one.
+An `own_ip` box reaches no external address until its entry or an egress flag
+allows one.
 [Egress](../guide/glossary.md#egress) rules say what it may reach.
 `allow_dns_hosts` lists host names and `allow_subnets` lists address ranges:
 

@@ -169,7 +169,7 @@ Its `[network]` table takes three keys and no other:
 packages = ["claude"]
 
 [network]
-uses = ["claude-code", "anthropic-oauth-token"]
+uses = ["claude-code", "claude-code-oauth-token"]
 egress.allow_dns_hosts = ["registry.npmjs.org"]
 egress.allow_subnets = ["10.20.0.0/16"]
 ```

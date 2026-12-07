@@ -272,8 +272,11 @@ a project that you did not read cannot name a variable and get its value.
 
 An `echo` task skips this gate on your machine. `min task run` reads none
 of its `env_vars` from your shell, so it never prompts for one. For an
-`echo` task that `minimal.toml` declares, nothing reads its `env_vars`, so
-an `inherit` variable that is not set does not refuse the run.
+`echo` task that `minimal.toml` declares, neither `min task run` nor a
+session's `min run` reads its `env_vars`, so an `inherit` variable that is not
+set does not refuse the run. `mip run` still resolves the `env_vars` of the
+task before it runs `/bin/echo`, so an `inherit` variable that is not set
+refuses that run.
 
 ```toml
 # user_policy.toml

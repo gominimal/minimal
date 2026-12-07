@@ -158,9 +158,18 @@ you made on 0.8 are lost when you go back.
 
 1. Skip this step when the installer made the copy. That copy is beside the
    state directory already. For a copy that you made by hand, copy it into a
-   new directory beside the state directory. Set `state` and `copy` as in
-   step 2 of [Copy your box state by hand](#copy-your-box-state-by-hand),
-   then:
+   new directory beside the state directory. Set `state` as in step 2 of
+   [Copy your box state by hand](#copy-your-box-state-by-hand). Set `copy` to
+   the path of the copy that you made, which can be on another disk, and check
+   that it exists:
+
+   ```shell
+   copy="$HOME/minimal-state-0.7"   # replace with the path of your copy
+   test -d "$copy" && echo "found $copy"
+   ```
+
+   When the command prints nothing, `copy` is not the path of your copy.
+   Correct it before you go on. Then:
 
    On macOS:
 

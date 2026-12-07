@@ -37,14 +37,17 @@ Linux-only. On macOS the recipes build `minvmd`, `boxes` and `bep`, and
 just ci      # the full pre-PR gate: fmt, clippy, cargo-deny, tests, doctests
 just test    # run the test suite
 just clippy  # lint
+just minimal-cli  # build the min CLI
+just minvmd-build # build minvmd
 ```
 
 `just --list` prints every recipe. `just preflight` checks the host for the
 tools a build needs. On Linux, install
 `build-essential openssl pkg-config libssl-dev git protobuf-compiler`.
 A debug build writes the binaries to
-`target/debug/{min,mip,minimald,minvmd}`. A release build writes them to
-`target/release/`. Building the whole package registry needs 8 cores and at
+`target/debug/{min,mip,minimald,minvmd}`. On Linux, `just minvmd-build` writes
+`minvmd` to `target/<arch>-unknown-linux-musl/debug/` instead, where `<arch>`
+is `x86_64` or `aarch64`. A release build writes them to `target/release/`. Building the whole package registry needs 8 cores and at
 least 16 GB of RAM. [AGENTS.md](AGENTS.md#platform-matrix) has the platform
 matrix.
 
@@ -60,6 +63,10 @@ grants `minimald` the `userns` permission:
 sudo scripts/install-apparmor-profile.sh              # installed binary
 sudo scripts/install-apparmor-profile.sh --path "$PWD/target/debug/minimald"   # dev build
 ```
+
+`--path` replaces the paths that an earlier run attached. When you attached the
+profile to another binary before, such as `mip`, give every `--path` in the same
+command, with the development `minimald` path among them.
 
 The install script offers to do this step. To do it later, run
 `min finalize-install`.

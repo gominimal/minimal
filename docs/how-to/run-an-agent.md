@@ -16,7 +16,7 @@ The project's `minimal.toml` has one session
 ```toml
 [sessions.default]
 packages = ["base", "git", "gh", "claude"]
-network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-token"] }
+network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
 ```
 
 `packages` lists the tools in the box. `network` sets what the box reaches.

@@ -576,14 +576,14 @@ the services and their hosts.
 
 ```toml
 [sessions.default]
-network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-token"] }
+network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
 ```
 
 This entry names three services:
 
 - `github` gives the box GitHub access through your GitHub sign-in.
 - `claude-code` opens the hosts that Claude Code calls.
-- `anthropic-oauth-token` delivers your stored Claude token as
+- `claude-code-oauth-token` delivers your stored Claude token as
   `CLAUDE_CODE_OAUTH_TOKEN`.
 
 `uses` merges like the other `network` keys. A place that sets it replaces
@@ -613,9 +613,15 @@ For a service that holds a secret, `min` also derives the
 service's variable, as if a [`secrets`](#secrets) table declared it. A
 service such as `claude-code` holds no secret and gives hosts only.
 
+`min task run` refuses a task whose box has a brokered grant, the GitHub
+sign-in grant included. It exits with code 5 and creates no box.
+
 A box with a grant needs a VM-backed host, because only that host has the
-[Box Egress Proxy](../guide/glossary.md#box-egress-proxy). That is macOS, or Linux where `/dev/kvm` opens for your
-user. On any other host, `min` refuses to create the box.
+[Box Egress Proxy](../guide/glossary.md#box-egress-proxy). That is the
+`local-minvmd` provider. It is the only provider on macOS. On Linux it needs
+`/dev/kvm` to open for your user, and it is not the provider when you select
+`local`, with `--provider local`, `MIN_PROVIDER=local` or `provider = "local"`.
+On any other host, `min` refuses to create the box.
 
 ### `secrets` - Credentials by reference {#secrets}
 

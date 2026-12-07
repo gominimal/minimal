@@ -80,7 +80,9 @@ env_vars.AWS_PROFILE = { inherit = true }
 
 A string sets a fixed value. `{ inherit = true }` copies the value from the
 shell that runs `min task run`. When that shell does not set the variable,
-`min` refuses the run before it creates the box. There is one exception.
+`min` refuses the run before it creates the box. This applies to a task that
+builds an environment. A declared `echo` task does not build one, so an unset
+variable does not refuse it. There is one more exception.
 When the `ignore` rule of your user policy matches the name, `min` drops
 the variable without looking up its value, and the task runs without it.
 

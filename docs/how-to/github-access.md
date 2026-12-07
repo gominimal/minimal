@@ -90,6 +90,12 @@ The first prints your GitHub login. The second lists the branches and tags of
 the project's remote, which shows that `git` reaches the repository with your
 sign-in.
 
+This check needs an HTTPS `origin`. The box gives your sign-in to `git` for
+HTTPS requests to GitHub only. A `git` command over SSH does not use it, so
+`git ls-remote origin` fails on an SSH `origin` even when the sign-in is valid.
+Change the remote to its HTTPS URL, for example with
+`git remote set-url origin https://github.com/<owner>/<repo>.git`.
+
 ## What the box holds
 
 `GH_TOKEN` in the box holds a

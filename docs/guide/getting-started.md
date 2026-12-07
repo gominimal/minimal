@@ -52,7 +52,7 @@ and the errors of the sign-in.
 ## Store the Claude token
 
 ```shell
-min secret set anthropic-oauth-token --service anthropic-oauth-token
+min secret set claude-code-oauth-token
 ```
 
 The command asks for the Claude token at the terminal and does not show it.
@@ -60,7 +60,7 @@ Paste the Claude token and press Enter. When standard input is not a
 terminal, the command reads the Claude token from standard input. It never
 takes the Claude token as an argument.
 [Secrets and services](../how-to/secrets-and-services.md) explains where
-`min` keeps the Claude token and what `--service` writes.
+`min` keeps the Claude token and what the service name writes.
 
 ## Set up the project
 
@@ -97,7 +97,7 @@ Set these two lines under `[sessions.default]` in `minimal.toml`:
 
 ```toml
 packages = ["base", "git", "gh", "claude"]
-network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-token"] }
+network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
 ```
 
 Replace the `packages` line that `min init` wrote, and add the `network`
@@ -109,7 +109,7 @@ with the Minimal session plugin.
 
 `uses` lists three [services](./glossary.md#service). `github` gives the box
 GitHub access through your sign-in. `claude-code` opens the hosts that
-Claude Code needs. `anthropic-oauth-token` sets `CLAUDE_CODE_OAUTH_TOKEN` in
+Claude Code needs. `claude-code-oauth-token` sets `CLAUDE_CODE_OAUTH_TOKEN` in
 the box to a [sealed secret](./glossary.md#sealed-secret) that stands for the
 stored Claude token. With `mode = "own_ip"`, the box connects to the
 hosts of these three services and to nothing else.

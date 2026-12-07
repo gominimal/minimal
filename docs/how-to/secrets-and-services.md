@@ -40,7 +40,7 @@ stored secret, in Secret Service or in the encrypted file store.
 Store your Claude subscription token under the name of its service:
 
 ```shell
-min secret set anthropic-oauth-token --service anthropic-oauth-token
+min secret set claude-code-oauth-token
 ```
 
 The command asks for the value at the terminal and does not show it. When
@@ -51,10 +51,10 @@ The first argument is the identifier of the secret. Make it equal to the
 service name, because `network.uses` finds a stored secret by the name of its
 service.
 
-`--service` also writes the [secret rule](../guide/glossary.md#secret-rule)
+A name from the Service Library also writes the [secret rule](../guide/glossary.md#secret-rule)
 to your `config.toml`. The rule names the hosts that the Box Egress Proxy
 can send the value to. It also names the header that carries the value. For
-`anthropic-oauth-token` the host is `api.anthropic.com`, and the header is
+`claude-code-oauth-token` the host is `api.anthropic.com`, and the header is
 `Authorization: Bearer <value>`.
 
 ## Use a service in a box
@@ -64,14 +64,14 @@ Name the service in the `network.uses` key of the entry:
 ```toml
 [sessions.default]
 packages = ["base", "git", "gh", "claude"]
-network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-token"] }
+network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
 ```
 
 Each name does one job:
 
 - `github` gives the box GitHub access through your GitHub sign-in.
 - `claude-code` opens the hosts that Claude Code calls. It holds no secret.
-- `anthropic-oauth-token` delivers the stored Claude token as
+- `claude-code-oauth-token` delivers the stored Claude token as
   `CLAUDE_CODE_OAUTH_TOKEN`.
 
 For each service, `min` adds the service's hosts to the box's
@@ -126,7 +126,7 @@ services that `min` holds. The table under
 lists each service with its variable, its hosts and the header it sends the
 secret in.
 
-`min secret set` refuses `--service github`, because the secret of that
+`min secret set` refuses `github`, because the secret of that
 service is your GitHub sign-in. Run `min auth login` for it.
 
 `claude-code` and `claude-ai-connectors` hold no secret, so

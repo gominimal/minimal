@@ -1509,10 +1509,6 @@ current and the new fields and replaces the rule only when you answer yes.
 `--yes` replaces it without asking. Without a terminal, and without `--yes`,
 the command refuses and changes nothing.
 
-`--service <NAME>` refuses an `<ID>` that is not `<NAME>`, because a box
-finds the secret of a service by the service's name. It also refuses a
-`--store` other than the host keychain.
-
 When `min` cannot replace your `config.toml`, `min secret set` prints the
 lines of the rule to add. When no rule for `<ID>` applies, it asks whether to
 store the secret without the rule, and `--yes` stores it. No box uses the

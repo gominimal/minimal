@@ -297,7 +297,7 @@ does not parse.
 [credential-rules]
 action_for_unspecified = "ask"
 rules = [
-  { project = "/home/me/work/app", credential = { source = "store", store = "keychain", id = "anthropic-oauth-token" }, action = "allow" },
+  { project = "/home/me/work/app", credential = { source = "store", store = "keychain", id = "claude-code-oauth-token" }, action = "allow" },
   { credential = { source = "client_env", name = "NPM_TOKEN" }, action = "deny" },
 ]
 ```
