@@ -1444,7 +1444,8 @@ impl BoxFile {
     }
 
     /// Keeps the registration of `box_id`, then registers it in `boxes`. A
-    /// registration the file did not take is not registered.
+    /// registration the file did not take is not registered, and its owner
+    /// is not kept.
     fn register(
         &self,
         boxes: &Boxes,
@@ -1463,11 +1464,13 @@ impl BoxFile {
                 stance,
             },
         ));
+        let mut next_owners = owners.clone();
         match owner {
-            Some(owner) => owners.insert(box_id.to_owned(), owner),
-            None => owners.remove(box_id),
+            Some(owner) => next_owners.insert(box_id.to_owned(), owner),
+            None => next_owners.remove(box_id),
         };
-        self.write(&next, &owners)?;
+        self.write(&next, &next_owners)?;
+        *owners = next_owners;
         boxes.register(box_id, egress, stance);
         Ok(())
     }
@@ -3002,6 +3005,34 @@ mod tests {
         let kept = std::fs::read_to_string(&path).unwrap();
         assert_eq!(kept.lines().count(), 2, "{kept}");
         assert!(!kept.contains(A_ENDED), "{kept}");
+    }
+
+    // #4077: a registration the file does not take changes nothing: the
+    // box keeps its earlier registration and its earlier owner.
+    #[test]
+    fn a_registration_the_file_refuses_keeps_the_earlier_owner() {
+        const BOX: &str = "0190f0e0a1b2c3d4e5f60718293a4b21";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock.boxes");
+        let (boxes, file) = (Boxes::new(), BoxFile::new(path.clone()));
+        let github = vec![parse_egress("github.com").unwrap()];
+        file.register(
+            &boxes,
+            BOX,
+            github.clone(),
+            Stance::OwnIp,
+            Some("a.sock".into()),
+        )
+        .unwrap();
+        // A directory in the file's place refuses the next write.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("in-the-way"), "").unwrap();
+        let other = vec![parse_egress("api.github.com").unwrap()];
+        file.register(&boxes, BOX, other, Stance::HostIp, Some("b.sock".into()))
+            .unwrap_err();
+        assert_eq!(file.owners().get(BOX).map(String::as_str), Some("a.sock"));
+        assert_eq!(boxes.egress(BOX), github);
     }
 
     // #4077: a list frees the client keys of only its owner's boxes, as it

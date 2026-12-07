@@ -2254,9 +2254,10 @@ fn send_live_boxes_on_listening(
         let spawned = std::thread::Builder::new()
             .name("bep-live-boxes".into())
             .spawn(move || {
-                boxes.send_live_boxes(Some(&owner), &|| {
+                let listening: crate::box_registry::Listening = std::sync::Arc::new(move || {
                     listening.load(std::sync::atomic::Ordering::SeqCst)
                 });
+                boxes.send_live_boxes(Some(&owner), &listening);
             });
         if let Err(error) = spawned {
             tracing::warn!(

@@ -3870,8 +3870,14 @@ struct Submitted {
 ///
 /// A `forget_box` the proxy does not take goes into `forgets`, in the same
 /// turn as the send, so the next live box list leaves the box out and
-/// sends the forget again ([`BoxRegistry::send_live_boxes`], #4077).
-fn submit_revocation(path: &std::path::Path, forgets: &ProxyForgets, box_id: BoxId) -> Submitted {
+/// sends the forget again ([`BoxRegistry::send_live_boxes`], #4077). When
+/// the proxy has taken a list and still listens, it also starts the retry of
+/// the pending forgets ([`retry_forgets`]), unless one already runs.
+fn submit_revocation(
+    path: &std::path::Path,
+    forgets: &Arc<ProxyForgets>,
+    box_id: BoxId,
+) -> Submitted {
     let id = box_id_hex(box_id);
     let revoke = send_control(path, "revoke_box", &id);
     if revoke.is_ok() {
@@ -3880,15 +3886,70 @@ fn submit_revocation(path: &std::path::Path, forgets: &ProxyForgets, box_id: Box
             "recorded the ended box's revocation with the Box Egress Proxy"
         );
     }
-    let forget = {
+    let (forget, retry) = {
         let mut pending = forgets.turn();
         let forget = send_control(path, "forget_box", &id);
-        if forget.is_err() {
+        let retry = forget.is_err() && {
             pending.insert(box_id);
-        }
-        forget
+            forgets.claim_retry()
+        };
+        (forget, retry)
     };
+    if retry {
+        let (path, forgets) = (path.to_path_buf(), Arc::clone(forgets));
+        let spawned = std::thread::Builder::new()
+            .name("bep-forgets".into())
+            .spawn({
+                let forgets = Arc::clone(&forgets);
+                move || retry_forgets(&path, &forgets)
+            });
+        if let Err(error) = spawned {
+            forgets.retrying.store(false, Ordering::SeqCst);
+            tracing::warn!(
+                %error,
+                "the Box Egress Proxy's pending forgets wait for its next live box list: \
+                 their retry thread did not start"
+            );
+        }
+    }
     Submitted { revoke, forget }
+}
+
+/// Whether the proxy that last took the live box list still listens.
+pub type Listening = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Sends the forget of each box whose forget is pending
+/// ([`ProxyForgets`]) to the proxy at `path`. It sends the failed ones again
+/// while the proxy that took the last list still listens, waiting longer
+/// between rounds, up to [`LIVE_BOXES_RETRY_MAX`]. Until a forget reaches
+/// it, the proxy keeps the ended box registered and its client key in use
+/// (#4077). The caller holds the retry ([`ProxyForgets::claim_retry`]), and
+/// this gives it back, in the same turn as the check that ends it, so a
+/// forget that fails after that check starts a retry of its own.
+fn retry_forgets(path: &std::path::Path, forgets: &ProxyForgets) {
+    let mut wait = Duration::from_millis(100);
+    loop {
+        {
+            let mut pending = forgets.turn();
+            pending
+                .retain(|box_id| send_control(path, "forget_box", &box_id_hex(*box_id)).is_err());
+            if pending.is_empty() {
+                forgets.retrying.store(false, Ordering::SeqCst);
+                return;
+            }
+            if !forgets.listening() {
+                forgets.retrying.store(false, Ordering::SeqCst);
+                tracing::warn!(
+                    boxes = pending.len(),
+                    "the Box Egress Proxy stopped before it forgot each ended box; the \
+                     next live box list leaves them out"
+                );
+                return;
+            }
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(LIVE_BOXES_RETRY_MAX);
+    }
 }
 
 /// The boxes whose `forget_box` the proxy did not take, under the lock that
@@ -3901,9 +3962,24 @@ fn submit_revocation(path: &std::path::Path, forgets: &ProxyForgets, box_id: Box
 /// reaches the proxy before the list is built, or fails and leaves the box
 /// here, where the list leaves it out and forgets it once it is taken, or
 /// comes after a list the proxy took.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ProxyForgets {
     pending: Mutex<BTreeSet<BoxId>>,
+    /// Whether the proxy that took the last live box list still listens.
+    /// `None` until a proxy takes one.
+    listening: Mutex<Option<Listening>>,
+    /// Whether a retry of the pending forgets runs ([`retry_forgets`]):
+    /// one at a time.
+    retrying: AtomicBool,
+}
+
+impl std::fmt::Debug for ProxyForgets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyForgets")
+            .field("pending", &self.pending)
+            .field("retrying", &self.retrying)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProxyForgets {
@@ -3912,6 +3988,21 @@ impl ProxyForgets {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the proxy that took the last live box list still listens.
+    fn listening(&self) -> bool {
+        self.listening
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|listening| listening())
+    }
+
+    /// Holds the retry of the pending forgets for the caller, when the proxy
+    /// listens and no retry runs. Called in the turn.
+    fn claim_retry(&self) -> bool {
+        self.listening() && !self.retrying.swap(true, Ordering::SeqCst)
     }
 }
 
@@ -4101,7 +4192,7 @@ impl BoxRegistry {
     /// longer between sends, up to [`LIVE_BOXES_RETRY_MAX`]. Each send builds
     /// the list again, without the boxes whose forget is pending, and then
     /// sends those forgets ([`ProxyForgets`]).
-    pub fn send_live_boxes(&self, owner: Option<&str>, listening: &dyn Fn() -> bool) {
+    pub fn send_live_boxes(&self, owner: Option<&str>, listening: &Listening) {
         let Some(path) = self.proxy_control.as_deref() else {
             return;
         };
@@ -4142,8 +4233,18 @@ impl BoxRegistry {
                             boxes = count,
                             "named the live boxes to the Box Egress Proxy"
                         );
+                        // Later failed forgets retry while this proxy listens.
+                        *self
+                            .proxy_forgets
+                            .listening
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(Arc::clone(listening));
+                        let retry = !pending.is_empty() && self.proxy_forgets.claim_retry();
                         drop(pending);
-                        self.send_pending_forgets(path, listening);
+                        if retry {
+                            retry_forgets(path, &self.proxy_forgets);
+                        }
                         return;
                     }
                     Err(error) => error,
@@ -4174,37 +4275,6 @@ impl BoxRegistry {
                      client key of a box that ended with no forget stays in use"
                 );
                 return;
-            }
-            std::thread::sleep(wait);
-            wait = (wait * 2).min(LIVE_BOXES_RETRY_MAX);
-        }
-    }
-
-    /// Sends the forget of each box whose forget is pending
-    /// ([`ProxyForgets`]) to the proxy at `path`, after it took the live box
-    /// list. It sends the failed ones again while `listening` says the proxy
-    /// still listens, waiting longer between rounds, up to
-    /// [`LIVE_BOXES_RETRY_MAX`]. Until a forget reaches it, the proxy keeps
-    /// the ended box registered and its client key in use (#4077).
-    fn send_pending_forgets(&self, path: &std::path::Path, listening: &dyn Fn() -> bool) {
-        let mut wait = Duration::from_millis(100);
-        loop {
-            {
-                let mut pending = self.proxy_forgets.turn();
-                pending.retain(|box_id| {
-                    send_control(path, "forget_box", &box_id_hex(*box_id)).is_err()
-                });
-                if pending.is_empty() {
-                    return;
-                }
-                if !listening() {
-                    tracing::warn!(
-                        boxes = pending.len(),
-                        "the Box Egress Proxy stopped before it forgot each ended box; the \
-                         next live box list leaves them out"
-                    );
-                    return;
-                }
             }
             std::thread::sleep(wait);
             wait = (wait * 2).min(LIVE_BOXES_RETRY_MAX);
@@ -16344,7 +16414,7 @@ mod tests {
         let path = dir.path().join("control.sock");
         let server = stub_control(&path, &["{\"ok\":true}\n", "{\"ok\":true}\n"]);
         let id = [0xab; 16];
-        let submitted = super::submit_revocation(&path, &super::ProxyForgets::default(), id);
+        let submitted = super::submit_revocation(&path, &Arc::default(), id);
         assert!(submitted.revoke.is_ok() && submitted.forget.is_ok());
         let hex = "ab".repeat(16);
         let lines = server.join().unwrap();
@@ -16357,11 +16427,7 @@ mod tests {
             serde_json::json!({"op": "forget_box", "box_id": hex})
         );
 
-        let absent = super::submit_revocation(
-            &dir.path().join("absent.sock"),
-            &super::ProxyForgets::default(),
-            id,
-        );
+        let absent = super::submit_revocation(&dir.path().join("absent.sock"), &Arc::default(), id);
         assert!(absent.revoke.is_err() && absent.forget.is_err());
     }
 
@@ -16380,7 +16446,7 @@ mod tests {
         let mut expected = vec![super::box_id_hex(web.box_id), super::box_id_hex(db.box_id)];
         expected.sort();
         assert_eq!(registry.live_box_ids(), expected);
-        registry.send_live_boxes(None, &|| true);
+        registry.send_live_boxes(None, &always());
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.sock");
@@ -16388,7 +16454,7 @@ mod tests {
         registry
             .clone()
             .with_proxy_control(Some(path))
-            .send_live_boxes(None, &|| true);
+            .send_live_boxes(None, &always());
         assert_eq!(
             server.join().unwrap(),
             [serde_json::json!({"op": "live_boxes", "box_ids": expected})]
@@ -16417,7 +16483,7 @@ mod tests {
         // The proxy listens, and its control socket is not there yet.
         let sender = {
             let registry = registry.clone();
-            std::thread::spawn(move || registry.send_live_boxes(Some("vm.sock"), &|| true))
+            std::thread::spawn(move || registry.send_live_boxes(Some("vm.sock"), &always()))
         };
         assert!(registry.retire_host_ip_box(session, HostIpBoxEnd::Destroyed));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -16442,6 +16508,72 @@ mod tests {
         assert!(registry.proxy_forgets.turn().is_empty());
     }
 
+    /// A proxy that always listens.
+    fn always() -> super::Listening {
+        Arc::new(|| true)
+    }
+
+    // #4077: a forget that fails after the proxy took the list, while the
+    // proxy still listens, is sent again with no new list. One retry runs
+    // at a time, and it ends once the proxy takes every pending forget.
+    #[test]
+    fn a_forget_that_fails_after_the_list_is_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let registry = BoxRegistry::new(SUBNET).with_proxy_control(Some(path.clone()));
+        let server = stub_control(&path, &["{\"ok\":true}\n"]);
+        registry.send_live_boxes(Some("vm.sock"), &always());
+        server.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        // The proxy is busy at the destroy's revoke and forget, then takes
+        // the forget sent again.
+        let server = stub_control(
+            &path,
+            &[
+                "{\"ok\":false,\"error\":\"busy\"}\n",
+                "{\"ok\":false,\"error\":\"busy\"}\n",
+                "{\"ok\":true}\n",
+            ],
+        );
+        let id = [0x65; 16];
+        let submitted = super::submit_revocation(&path, &registry.proxy_forgets, id);
+        assert!(submitted.forget.is_err());
+        let forget = serde_json::json!({"op": "forget_box", "box_id": "65".repeat(16)});
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                serde_json::json!({"op": "revoke_box", "box_id": "65".repeat(16)}),
+                forget.clone(),
+                forget,
+            ]
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while registry.proxy_forgets.retrying.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the retry did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(registry.proxy_forgets.turn().is_empty());
+    }
+
+    // #4077: no retry starts while one runs, nor once the proxy that took
+    // the last list stops listening.
+    #[test]
+    fn a_forget_retry_starts_once_and_only_while_the_proxy_listens() {
+        let forgets = super::ProxyForgets::default();
+        assert!(!forgets.claim_retry(), "no proxy took a list yet");
+        let listening = Arc::new(AtomicBool::new(true));
+        *forgets.listening.lock().unwrap() = Some(Arc::new({
+            let listening = Arc::clone(&listening);
+            move || listening.load(Ordering::SeqCst)
+        }));
+        assert!(forgets.claim_retry());
+        assert!(!forgets.claim_retry(), "a retry already runs");
+        forgets.retrying.store(false, Ordering::SeqCst);
+        listening.store(false, Ordering::SeqCst);
+        assert!(!forgets.claim_retry(), "the proxy stopped listening");
+    }
+
     // #4077: a pending forget the proxy refuses after it took the list is
     // sent again while the proxy listens, until the proxy takes it.
     #[test]
@@ -16458,7 +16590,7 @@ mod tests {
                 "{\"ok\":true}\n",
             ],
         );
-        registry.send_live_boxes(Some("vm.sock"), &|| true);
+        registry.send_live_boxes(Some("vm.sock"), &always());
         let forget = serde_json::json!({"op": "forget_box", "box_id": "64".repeat(16)});
         assert_eq!(
             server.join().unwrap(),
@@ -16480,7 +16612,8 @@ mod tests {
             BoxRegistry::new(SUBNET).with_proxy_control(Some(dir.path().join("absent.sock")));
         registry.keep_minted_box(boxes::BoxId::from_bytes([0x63; 16]));
         let started = Instant::now();
-        registry.send_live_boxes(Some("vm.sock"), &|| false);
+        let stopped: super::Listening = Arc::new(|| false);
+        registry.send_live_boxes(Some("vm.sock"), &stopped);
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
@@ -16500,7 +16633,7 @@ mod tests {
         let server = stub_control(&path, &["{\"ok\":true}\n"]);
         registry
             .with_proxy_control(Some(path))
-            .send_live_boxes(Some("vm.sock"), &|| true);
+            .send_live_boxes(Some("vm.sock"), &always());
         let lines = server.join().unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["box_ids"].as_array().unwrap().len(), 600);
@@ -16553,7 +16686,7 @@ mod tests {
             &["{\"ok\":false,\"error\":\"no\"}\n", "{\"ok\":true}\n"],
         );
         let id = [0xcd; 16];
-        let submitted = super::submit_revocation(&path, &super::ProxyForgets::default(), id);
+        let submitted = super::submit_revocation(&path, &Arc::default(), id);
         let refused = submitted.revoke.unwrap_err().to_string();
         assert!(refused.contains("refused revoke_box: no"), "{refused}");
         assert!(submitted.forget.is_ok());
