@@ -825,10 +825,10 @@ fn scrub_header(header: &str) -> Option<String> {
 /// length it had.
 fn original_len(text: &str) -> usize {
     const OPEN: &str = "<redacted:len=";
-    let mut len = 0;
+    let mut len: usize = 0;
     let mut rest = text;
     while let Some(at) = rest.find(OPEN) {
-        len += at;
+        len = len.saturating_add(at);
         let after = &rest[at + OPEN.len()..];
         let digits = after.bytes().take_while(u8::is_ascii_digit).count();
         match (
@@ -836,16 +836,16 @@ fn original_len(text: &str) -> usize {
             after[..digits].parse::<usize>(),
         ) {
             (true, Ok(recorded)) => {
-                len += recorded;
+                len = len.saturating_add(recorded);
                 rest = &after[digits + 1..];
             }
             _ => {
-                len += OPEN.len();
+                len = len.saturating_add(OPEN.len());
                 rest = after;
             }
         }
     }
-    len + rest.len()
+    len.saturating_add(rest.len())
 }
 
 /// `<redacted:len=N>` for `text`, N the length [`original_len`] records.
@@ -860,8 +860,9 @@ fn placeholder(text: &str) -> String {
 const KEPT_VALUE_WORDS: &[&str] = &["-", "true", "false", "yes", "no", "on", "off"];
 
 /// The most ASCII digits an integer [`mask_argv`] keeps as a value may have,
-/// after an optional leading `-` (spec 10 R5.7): 1,999 integers in all, so
-/// one tells at most 11 bits.
+/// after an optional leading `-` (spec 10 R5.7). Leading zeros count as
+/// written (`007`, `-01`), so the kept strings are 2,220 in all and one
+/// tells under 12 bits.
 const KEPT_INTEGER_DIGITS_MAX: usize = 3;
 
 /// The most bytes a long flag name [`mask_argv`] keeps may have after its
@@ -882,8 +883,9 @@ const END_OF_FLAGS: &str = "--";
 /// - a long flag name, `--[a-z0-9][a-z0-9-]{0,31}` that the free-text scrub
 ///   leaves unchanged; for `--name=value` the name and its `=` are kept and
 ///   the value is judged alone;
-/// - a short flag `-X`, `X` one ASCII letter or digit; for `-Xrest` the
-///   `-X` is kept and `rest` is masked whole;
+/// - a short flag `-X`, `X` one ASCII letter; for `-Xrest` the `-X` is
+///   kept and `rest` is masked whole. `-` and a digit open a number, not a
+///   flag: `-7` is a value kept as an integer, and `-1234` is masked whole;
 /// - `--`, after which every element is a value;
 /// - a value: an integer of 1 to 3 ASCII digits with an optional leading
 ///   `-`, or exactly one of `-`, `true`, `false`, `yes`, `no`, `on`, `off`.
@@ -894,7 +896,9 @@ const END_OF_FLAGS: &str = "--";
 /// nothing.
 ///
 /// Two kept positions are not small sets and stay residual risk: a secret
-/// typed as a lowercase flag name, and a secret typed as the command.
+/// typed as a lowercase flag name, and a secret typed as the command. A
+/// third is small and stated: a value that opens with `-` and a letter
+/// shows that letter, as the short flag it may be.
 #[must_use]
 pub fn mask_argv<S: AsRef<str>>(argv: &[S]) -> Vec<Cow<'_, str>> {
     let mut after_end_of_flags = false;
@@ -936,7 +940,7 @@ fn mask_flag_or_value(arg: &str) -> Cow<'_, str> {
         };
     }
     let bytes = arg.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphanumeric() {
+    if bytes.len() >= 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphabetic() {
         // Bytes 0 and 1 are ASCII, so 2 is a character boundary.
         let (flag, rest) = arg.split_at(2);
         if rest.is_empty() {
@@ -1015,7 +1019,8 @@ const EXEC_COMMAND_FIELD: &str = "command";
 /// - `min://task/run [--owns-box ]<payload>`: a framed payload `[task,
 ///   args]` or `[task, args, cwd]` is masked as the argv `[task, args...]`,
 ///   with the cwd judged as a value; a bare payload is a task name, kept as
-///   a command is;
+///   a command is, unless it holds whitespace: that is a command line with
+///   no boundaries, masked whole;
 /// - `min://exec/attach`, `/output` and `/wait <id>`: the id is kept when
 ///   it is UUID-shaped.
 ///
@@ -1114,6 +1119,10 @@ fn mask_task_run(payload: &str) -> String {
     };
     let masked = if task.starts_with('[') {
         mask_framed_task_run(task).unwrap_or_else(|| placeholder(task))
+    } else if task.chars().any(char::is_whitespace) {
+        // A bare payload is one task name. One with a space in it is a
+        // command line whose boundaries are not known, so none of it is kept.
+        placeholder(task)
     } else {
         scrub_secrets(task).into_owned()
     };
@@ -1696,7 +1705,23 @@ mod tests {
             .spawn()
             .unwrap();
         let name = format!("minvmd-{}-1700000000000-2.jsonl", child.id());
-        let values = spool_file_header_values(&name, &[]);
+        // Right after the spawn, the kernel may not show the child's own
+        // environment yet (#3979). A real producer writes its spool file only
+        // once it runs, so wait, bounded, until its environment shows.
+        let shown_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let values = loop {
+            let values = spool_file_header_values(&name, &[]);
+            if values.iter().any(|value| value == "producerONLY4242") {
+                break values;
+            }
+            if std::time::Instant::now() >= shown_by {
+                // End the producer before failing, so no process outlives the test.
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the producer's environment never showed its header");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(values, vec!["producerONLY4242".to_owned()]);
@@ -2130,8 +2155,10 @@ mod tests {
 
     /// A key after a multi-byte space is read from the next character: the
     /// scrub returns and masks the value. Every Unicode whitespace character
-    /// is tried before a key, before a header name and inside a quoted
-    /// value, together with multi-byte text around it.
+    /// is tried before a key and before a header name, together with
+    /// multi-byte text around it, and between a sensitive flag and its
+    /// value, each input with the output it must give. One more input puts
+    /// the space inside a quoted value: for it the test says what it checks.
     #[test]
     fn scrub_reads_a_key_after_a_multi_byte_space() {
         assert_eq!(
@@ -2146,18 +2173,43 @@ mod tests {
             .filter_map(char::from_u32)
             .filter(|c| c.is_whitespace());
         for space in spaces {
-            for input in [
-                format!("é{space}token=x"),
-                format!("{space}token=x"),
-                format!("é{space}X-Api-Key: x"),
-                format!("-d 'é{space}password=x{space}y'"),
-                format!("--token{space}x"),
-                format!("ü{space}{space}secret=x"),
+            for (input, masked) in [
+                (
+                    format!("é{space}token=x"),
+                    format!("é{space}token=<redacted:len=1>"),
+                ),
+                (
+                    format!("{space}token=x"),
+                    format!("{space}token=<redacted:len=1>"),
+                ),
+                (
+                    format!("é{space}Authorization: Bearer abc123"),
+                    format!("é{space}Authorization: Bearer <redacted:len=6>"),
+                ),
+                (
+                    format!("ü{space}{space}secret=x"),
+                    format!("ü{space}{space}secret=<redacted:len=1>"),
+                ),
+                // A sensitive flag, the space and its value as the next
+                // word: the scrub splits words at any whitespace.
+                (
+                    format!("--token{space}x"),
+                    format!("--token{space}<redacted:len=1>"),
+                ),
             ] {
                 let once = scrub_secrets(&input);
-                assert!(!once.ends_with("=x"), "{input:?} gave {once:?}");
+                assert_eq!(once, masked, "{input:?}");
                 assert_eq!(scrub_secrets(&once), once, "{input:?}");
             }
+            // The space inside a quoted value: the mask starts at the value,
+            // however much of the rest of the string it takes.
+            let quoted = format!("-d 'é{space}password=x{space}y'");
+            let once = scrub_secrets(&quoted);
+            assert!(
+                once.contains("password=<redacted:len=") && !once.contains("=x"),
+                "{quoted:?} gave {once:?}"
+            );
+            assert_eq!(scrub_secrets(&once), once, "{quoted:?}");
         }
     }
 
@@ -2620,6 +2672,8 @@ mod tests {
             "no",
             "999",
             "-999",
+            "007",
+            "-01",
         ];
         assert_eq!(mask_argv(&argv), argv);
         assert!(
@@ -2639,7 +2693,9 @@ mod tests {
             // An integer: four and six digits, a sign, an exponent, full-width.
             ("1234", masked("1234")),
             ("123456", masked("123456")),
-            ("-1234", "-1<redacted:len=3>".to_owned()),
+            ("-1234", masked("-1234")),
+            // `-` and a digit open a number, not a short flag: no digit is kept.
+            ("-1x", masked("-1x")),
             ("+7", masked("+7")),
             ("1e3", masked("1e3")),
             (
@@ -2777,6 +2833,24 @@ mod tests {
         "ghp_tokenExample0123",
     ];
 
+    /// A recorded length near `usize::MAX` saturates the sum rather than
+    /// overflowing it: a placeholder records at most `usize::MAX`, and a mask
+    /// applied twice still equals one applied once.
+    #[test]
+    fn original_len_saturates_at_usize_max() {
+        let near = format!("-1<redacted:len={}>", usize::MAX - 1);
+        let full = format!("min://task/run deploy <redacted:len={}>", usize::MAX);
+        assert_eq!(original_len(&near), usize::MAX);
+        assert_eq!(original_len(&full), usize::MAX);
+        for element in [near.as_str(), full.as_str()] {
+            let first = ["tool", element];
+            let once = mask_argv(&first);
+            let again = ["tool", once[1].as_ref()];
+            let twice = mask_argv(&again);
+            assert_eq!(once[1], twice[1], "{element}");
+        }
+    }
+
     /// Over every argv of up to three elements drawn from [`ARGV_CORPUS`]:
     /// the mask keeps the length, masking twice equals masking once, and
     /// `hunter2` survives only in the two residual positions (never here,
@@ -2842,6 +2916,14 @@ mod tests {
                 r#"min://task/run ["deploy",["<redacted:len=13>"]]"#.to_owned(),
             ),
             ("min://task/run deploy", "min://task/run deploy".to_owned()),
+            (
+                "min://task/run deploy hunter2Secret",
+                format!("min://task/run {}", masked("deploy hunter2Secret")),
+            ),
+            (
+                "min://task/run --owns-box deploy hunter2Secret",
+                format!("min://task/run --owns-box {}", masked("deploy hunter2Secret")),
+            ),
             (
                 "min://task/run [not json hunter2Secret",
                 format!("min://task/run {}", masked("[not json hunter2Secret")),

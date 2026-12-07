@@ -71,7 +71,9 @@
 //!   The refusal comes before any onward query: a forwarded query carries
 //!   data out in the queried name even though the connection after it is
 //!   dropped. Each refusal writes one warning, rate-limited per box and
-//!   name, that names the box and the name. Zone names (NET-072,
+//!   name, that names the box and the name, and is counted in the box's
+//!   record of refused names that `min box show <box> --network` reads
+//!   ([`super::refused_names`], NET-172). Zone names (NET-072,
 //!   `host.min.internal` among them) are not refused. For a deny-all box
 //!   they pass for A alone: the switch's resolver answers a zone A itself
 //!   but sends every other type for a zone name on to the host's
@@ -411,6 +413,11 @@ pub(crate) struct DnsGate {
     /// The refusal warning's window (NET-141): each refused name is logged
     /// once a window, up to a bound of names per box.
     refused: Mutex<RefusedNames>,
+    /// The box's record of the names it was refused (NET-172), which
+    /// `min box show <box> --network` reads. `None` for a gate with no box
+    /// id to keep it under (a task's relay, a test's gate). Set by
+    /// [`Self::set_refused_name_log`].
+    refused_log: Option<Arc<super::refused_names::RefusedNameLog>>,
     /// The names this box's queries are steered to the Box Egress Proxy for
     /// (BEP-062, BEP-078), or `None` when the box's steering is not `dns`
     /// or `both`. Set by [`Self::with_steering`].
@@ -628,6 +635,7 @@ impl DnsGate {
             label: label.to_string(),
             limiter,
             refused: Mutex::new(RefusedNames::new(label, Instant::now())),
+            refused_log: None,
             steering: None,
         }
     }
@@ -661,6 +669,12 @@ impl DnsGate {
             listener,
         });
         self
+    }
+
+    /// Keeps every name this gate refuses (NET-141) in `log`, the box's
+    /// record that `min box show <box> --network` reads (NET-172).
+    pub(crate) fn set_refused_name_log(&mut self, log: Arc<super::refused_names::RefusedNameLog>) {
+        self.refused_log = Some(log);
     }
 
     /// Whether `question` asks for a name this box's lookups are steered for.
@@ -918,7 +932,14 @@ impl DnsGate {
     /// asked for that its allow list does not match. Each name is logged
     /// once a window ([`RefusedNames`]), so a burst for one name does not
     /// silence any other name, and the names held stay bounded per box.
+    ///
+    /// Every refusal is also counted in the box's record (NET-172), and the
+    /// refusal the line names is reported to the VM host daemon's audit
+    /// log, under the line's own rate limit, as a refused flow's is.
     fn warn_refused(&self, name: &str, rtype: RecordType) {
+        if let Some(log) = &self.refused_log {
+            log.record(name, &rtype.to_string(), super::refused_names::unix_now());
+        }
         let (line, ended) = self
             .refused
             .lock()
@@ -936,6 +957,11 @@ impl DnsGate {
                 answer = "NXDOMAIN",
                 "answered NXDOMAIN for a name the box's allow_dns_hosts does not match; \
                  the query was not forwarded"
+            );
+            crate::net::listeners::report_refused_name(
+                Ipv4Addr::from(self.rules.lease()),
+                name,
+                &rtype.to_string(),
             );
         }
     }
@@ -2564,7 +2590,7 @@ pub(crate) mod tests {
         let gate = gate_for(&github_only_egress());
         let now = Instant::now();
         gate.observe_response(
-            &SocketAddrV4::new(RESOLVER, DNS_PORT),
+            &SocketAddrV4::new(RESOLVER, 53),
             &dns_response("box-b.min.internal.", &[sibling]),
             now,
         );
@@ -2578,7 +2604,7 @@ pub(crate) mod tests {
         // answer's refusal above is the carve-out's, not the gate's.
         let pinned = Ipv4Addr::new(140, 82, 121, 3);
         gate.observe_response(
-            &SocketAddrV4::new(RESOLVER, DNS_PORT),
+            &SocketAddrV4::new(RESOLVER, 53),
             &dns_response("github.com.", &[pinned]),
             now,
         );
@@ -4352,6 +4378,39 @@ pub(crate) mod tests {
         assert!(admits_name(None, "example.com"));
         assert!(admits_name(Some(&policy(None)), "example.com"));
         assert!(admits_name(Some(&policy(Some(&[]))), "example.com"));
+    }
+
+    /// NET-172: every name the gate refuses is kept in the box's record,
+    /// once a name, with each repeat counted; a name the list allows and a
+    /// zone name are not kept.
+    #[test]
+    fn refused_name_recorded_for_box() {
+        let mut gate = gate_for(&github_only_egress());
+        let log = Arc::new(super::super::refused_names::RefusedNameLog::default());
+        gate.set_refused_name_log(Arc::clone(&log));
+        for _ in 0..3 {
+            let reply = reply_to(&gate, "Telemetry.Example.com.", RecordType::A);
+            assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+        }
+        let reply = reply_to(&gate, "telemetry.example.com.", RecordType::AAAA);
+        assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+        // Neither a declared name nor a zone name is a refusal.
+        let _ = gate.intercept_query(
+            &SocketAddrV4::new(RESOLVER, 53),
+            &dns_query("github.com.", RecordType::A),
+        );
+        let _ = gate.intercept_query(
+            &SocketAddrV4::new(RESOLVER, 53),
+            &dns_query("web.min.internal.", RecordType::A),
+        );
+        let (rows, not_kept) = log.snapshot();
+        assert_eq!(not_kept, 0);
+        assert_eq!(rows.len(), 1, "one row a name: {rows:?}");
+        assert_eq!(rows[0].name, "telemetry.example.com");
+        assert_eq!(rows[0].count, 4);
+        assert_eq!(rows[0].query_type, "AAAA");
+        assert!(rows[0].last_refused >= rows[0].first_refused);
+        assert!(rows[0].first_refused > 0);
     }
 
     /// Every refused name is logged, however many names a box asks for

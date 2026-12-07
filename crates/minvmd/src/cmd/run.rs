@@ -2046,7 +2046,9 @@ fn bep_binary_at(
 }
 
 /// The running `bep serve` of this boot. A watcher thread owns the child:
-/// it logs one warn line when the proxy exits on its own, and it stops the
+/// it logs one line when the proxy exits on its own (a warn line, with the
+/// proxy's last log line as the reason, unless the exit was clean or the
+/// supervisor's own stop signal), and it stops the
 /// proxy when this handle drops with the supervisor.
 ///
 /// Interim: `bep` starts as minvmd's own user, which is also the user of
@@ -2094,6 +2096,8 @@ impl BepProxy {
             .create(true)
             .append(true)
             .open(log)?;
+        // Where this start's output begins: the log is appended across boots.
+        let log_from = out.metadata().map_or(0, |meta| meta.len());
         let err = out.try_clone()?;
         let mut command = Command::new(binary);
         command
@@ -2138,6 +2142,7 @@ impl BepProxy {
                 listener: listener.to_path_buf(),
                 stale,
                 log: log.to_path_buf(),
+                log_from,
                 on_listening,
             };
             hand_to_watcher(child, watch, |body| {
@@ -2221,6 +2226,9 @@ struct BepWatch {
     /// The socket at `listener` before the start, which is not the proxy's.
     stale: Option<SocketIdentity>,
     log: std::path::PathBuf,
+    /// The length of `log` before this start, so an exit's reason is a line
+    /// this proxy wrote and not one an earlier boot's proxy left.
+    log_from: u64,
     /// Runs each time the proxy starts to listen.
     on_listening: Option<OnListening>,
 }
@@ -2300,6 +2308,177 @@ where
     }
 }
 
+/// How much of the end of the proxy's log the exit line reads for its reason.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+const BEP_REASON_WINDOW: u64 = 16 * 1024;
+
+/// The most of one log line the exit line carries as its reason.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+const BEP_REASON_CAP: usize = 512;
+
+/// Whether `line`, its escape sequences already removed, is one of bep's
+/// tracing lines: each starts with an RFC 3339 timestamp, and the error
+/// `bep serve` prints as it stops does not.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn is_bep_tracing_line(line: &str) -> bool {
+    const SHAPE: &[u8] = b"dddd-dd-ddT";
+    let bytes = line.as_bytes();
+    bytes.len() >= SHAPE.len()
+        && SHAPE.iter().zip(bytes).all(|(shape, byte)| match shape {
+            b'd' => byte.is_ascii_digit(),
+            other => other == byte,
+        })
+}
+
+/// The error the proxy printed last to `log` at or after byte `from`.
+/// `bep serve` prints the error it stops on to its standard error, which is
+/// this log, just before it exits with code 1, and that error can be several
+/// lines: the cause first, then what to do about it. So the reason is the
+/// first line after the last tracing line, where the cause is, followed by a
+/// count of the lines under it; when nothing follows the last tracing line,
+/// it is that line. Lines lose their terminal escape sequences and the
+/// reason is cut to [`BEP_REASON_CAP`] bytes. `None` when the proxy wrote no
+/// line or the log cannot be read.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn bep_error_from_log(log: &std::path::Path, from: u64) -> Option<String> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = std::fs::File::open(log).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(BEP_REASON_WINDOW).max(from);
+    file.seek(std::io::SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(BEP_REASON_WINDOW).read_to_end(&mut tail).ok()?;
+    let text = String::from_utf8_lossy(&tail);
+    // A window that starts past `from` starts inside a line: that part of a
+    // line is not read as one.
+    let lines: Vec<String> = text
+        .lines()
+        .skip(usize::from(start > from))
+        .map(|line| without_escapes(line).trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let after_tracing = lines
+        .iter()
+        .rposition(|line| is_bep_tracing_line(line))
+        .map_or(0, |last| last + 1);
+    let mut printed = lines.iter().skip(after_tracing);
+    let (line, under) = match printed.next() {
+        Some(first) => (first, printed.count()),
+        None => (lines.last()?, 0),
+    };
+    let mut end = line.len().min(BEP_REASON_CAP);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cause = &line[..end];
+    Some(match under {
+        0 => cause.to_owned(),
+        1 => format!("{cause} (and 1 more line in the log)"),
+        more => format!("{cause} (and {more} more lines in the log)"),
+    })
+}
+
+/// `line` without ANSI escape sequences: bep's tracing lines share the log
+/// and may carry colour codes.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn without_escapes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.next() == Some('[') {
+            // A control sequence ends at its first byte in '@'..='~'.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Why the proxy ended, for the exit line. Only exit code 1 is the path
+/// where `bep serve` prints its error last, so only then is the reason read
+/// from the log; after any other ending the log's last lines are ordinary
+/// ones that would read like a cause.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn bep_exit_reason(status: std::process::ExitStatus, log: &std::path::Path, from: u64) -> String {
+    use std::os::unix::process::ExitStatusExt as _;
+    match (status.code(), status.signal()) {
+        (Some(1), _) => bep_error_from_log(log, from)
+            .unwrap_or_else(|| "the proxy wrote no line to its log".to_owned()),
+        (Some(0), _) => {
+            "exit code 0: the proxy stopped serving with no error; see the log".to_owned()
+        }
+        (Some(code), _) => format!("exit code {code}, not the error exit; see the log"),
+        (None, Some(signal)) => format!("ended by signal {signal}"),
+        (None, None) => "ended with no exit code and no signal".to_owned(),
+    }
+}
+
+/// How long the watcher waits for this supervisor's stop-signal thread to
+/// record a stop after the proxy died by SIGTERM or SIGINT. A stop sent to
+/// the whole process group reaches both at once, and the watcher can reap
+/// the proxy before that thread has run.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+const BEP_STOP_SIGNAL_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether this supervisor has received a stop signal, checked once more
+/// after [`BEP_STOP_SIGNAL_GRACE`] when the proxy died by SIGTERM or SIGINT
+/// and no stop is recorded yet. A thread that has not run within the grace
+/// still leaves the exit at warn: the check narrows the race, it does not
+/// close it.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn supervisor_stop_seen(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+    if crate::control::stop_signal_received().is_some() {
+        return true;
+    }
+    if !matches!(status.signal(), Some(libc::SIGTERM | libc::SIGINT)) {
+        return false;
+    }
+    std::thread::sleep(BEP_STOP_SIGNAL_GRACE);
+    crate::control::stop_signal_received().is_some()
+}
+
+/// What a proxy exit the watcher saw was. There is no clean exit here: the
+/// watcher holds the proxy's standard input open, and the stop with the VM
+/// goes through the watcher's own stop flag, so a proxy that ends by itself
+/// with code 0 has left the boxes without their lane like any other.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BepExit {
+    /// Ended with code 0, or by SIGTERM or SIGINT, while this supervisor is
+    /// stopping on a stop signal: a stop sent to the whole process group or
+    /// cgroup reaches the proxy too.
+    StoppedWithTheSupervisor,
+    /// Ended with no listener of its own ever bound: the start failed.
+    NeverListened,
+    /// Ended after it had listened.
+    AfterListening,
+}
+
+/// Sorts a proxy exit by its `status`, whether the proxy ever listened, and
+/// whether this supervisor has received a stop signal.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn classify_bep_exit(
+    status: std::process::ExitStatus,
+    ever_listened: bool,
+    supervisor_stopping: bool,
+) -> BepExit {
+    use std::os::unix::process::ExitStatusExt as _;
+    let by_a_stop_signal = matches!(status.signal(), Some(libc::SIGTERM | libc::SIGINT));
+    if supervisor_stopping && (status.success() || by_a_stop_signal) {
+        BepExit::StoppedWithTheSupervisor
+    } else if ever_listened {
+        BepExit::AfterListening
+    } else {
+        BepExit::NeverListened
+    }
+}
+
 /// The watcher's loop: wait for the proxy to exit, or for a stop.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn watch_bep(mut child: std::process::Child, watch: &BepWatch) {
@@ -2307,6 +2486,12 @@ fn watch_bep(mut child: std::process::Child, watch: &BepWatch) {
     let pid = child.id();
     let log = watch.log.as_path();
     let stop = watch.stop.as_ref();
+    let mut ever_listened = false;
+    // `bep serve` binds its listener once its keys, audit log and root
+    // certificates are ready, so a new socket at the path is the proxy
+    // listening. It does not remove the socket when it exits.
+    let bound_now =
+        || socket_identity(&watch.listener).is_some_and(|identity| Some(identity) != watch.stale);
     loop {
         let exited = child.try_wait();
         if !matches!(exited, Ok(None)) {
@@ -2315,20 +2500,40 @@ fn watch_bep(mut child: std::process::Child, watch: &BepWatch) {
         }
         match exited {
             Ok(Some(status)) => {
-                tracing::warn!(
-                    pid,
-                    %status,
-                    log = %log.display(),
-                    "box egress proxy exited; boxes have no credentialed lane until the next boot"
-                );
+                // A proxy that bound and exited between two polls was never
+                // seen listening; the socket it left says it did.
+                ever_listened |= bound_now();
+                let reason = bep_exit_reason(status, log, watch.log_from);
+                let stopping = supervisor_stop_seen(status);
+                match classify_bep_exit(status, ever_listened, stopping) {
+                    BepExit::StoppedWithTheSupervisor => tracing::info!(
+                        pid,
+                        %status,
+                        %reason,
+                        log = %log.display(),
+                        "box egress proxy stopped by the supervisor's stop signal"
+                    ),
+                    BepExit::NeverListened => tracing::warn!(
+                        pid,
+                        %status,
+                        %reason,
+                        log = %log.display(),
+                        "box egress proxy did not start; boxes in this VM have no credentialed \
+                         lane until the next boot"
+                    ),
+                    BepExit::AfterListening => tracing::warn!(
+                        pid,
+                        %status,
+                        %reason,
+                        log = %log.display(),
+                        "box egress proxy exited; boxes have no credentialed lane until the next boot"
+                    ),
+                }
                 return;
             }
             Ok(None) => {
-                // `bep serve` binds its listener once its keys, audit log
-                // and root certificates are ready, so a new socket at the
-                // path is the proxy listening.
-                let bound = socket_identity(&watch.listener)
-                    .is_some_and(|identity| Some(identity) != watch.stale);
+                let bound = bound_now();
+                ever_listened |= bound;
                 if bound != watch.listening.swap(bound, Ordering::SeqCst) {
                     tracing::debug!(pid, listening = bound, "box egress proxy listener");
                     if bound && let Some(on_listening) = &watch.on_listening {
@@ -4993,6 +5198,15 @@ mod tests {
         );
         #[cfg(target_os = "linux")]
         {
+            // A minimal box's procfs has no `/proc/net/tcp`, so the fake
+            // procfs below cannot copy the real socket table.
+            if std::env::var_os("MINIMAL_SESSION_NAME").is_some() {
+                eprintln!(
+                    "skipping the procfs half of port_holder_is_none_when_the_lookup_fails: \
+                     this suite runs inside a minimal box, which has no /proc/net/tcp"
+                );
+                return;
+            }
             // The listener is visible in the tables, but no process's fds
             // are readable: the host would not name the holder.
             let proc = tempfile::tempdir().expect("a fake procfs");
@@ -5759,6 +5973,7 @@ mod tests {
             listener: dir.path().join("gvproxy-bep.sock"),
             stale: None,
             log: dir.path().join(super::BEP_LOG_FILE),
+            log_from: 0,
             on_listening: None,
         };
         let error = super::hand_to_watcher(child, watch, |_body| {
@@ -5772,6 +5987,298 @@ mod tests {
             .unwrap()
             .success();
         assert!(!alive, "the proxy does not outlive a failed watcher start");
+    }
+
+    /// Runs `f` under a subscriber that records every info line and above.
+    fn bep_watch_lines<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self {
+                self.clone()
+            }
+        }
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (out, log)
+    }
+
+    /// Watches a stand-in proxy, `sh -c script` with its output in the log
+    /// beside `listener`, until it exits, and returns what the watcher logged.
+    /// The log holds an earlier boot's line before the start.
+    fn watch_a_proxy_that_exits(dir: &std::path::Path, script: &str) -> String {
+        watch_a_proxy_after(dir, script, std::time::Duration::ZERO)
+    }
+
+    /// [`watch_a_proxy_that_exits`], with the watcher started `settle` after
+    /// the proxy: long enough, and the proxy has exited before the watcher's
+    /// first look.
+    fn watch_a_proxy_after(
+        dir: &std::path::Path,
+        script: &str,
+        settle: std::time::Duration,
+    ) -> String {
+        let listener = dir.join("gvproxy-bep.sock");
+        let log = dir.join(super::BEP_LOG_FILE);
+        std::fs::write(&log, "an earlier boot's proxy line\n").unwrap();
+        let log_from = std::fs::metadata(&log).unwrap().len();
+        let out = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let err = out.try_clone().unwrap();
+        let child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::from(out))
+            .stderr(std::process::Stdio::from(err))
+            .spawn()
+            .expect("spawn sh");
+        std::thread::sleep(settle);
+        let watch = super::BepWatch {
+            stop: std::sync::Arc::default(),
+            listening: std::sync::Arc::default(),
+            listener,
+            stale: None,
+            log,
+            log_from,
+            on_listening: None,
+        };
+        let ((), lines) = bep_watch_lines(|| super::watch_bep(child, &watch));
+        lines
+    }
+
+    /// A proxy that exits before it ever listened did not start: the watcher
+    /// says so at warn, with the error the proxy printed as the reason.
+    #[test]
+    fn proxy_exit_before_listening_is_a_failed_start_with_its_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lines = watch_a_proxy_that_exits(
+            dir.path(),
+            "echo 'audit directory /x is held by another bep serve' >&2; exit 1",
+        );
+        assert!(lines.contains("WARN"), "{lines}");
+        assert!(lines.contains("box egress proxy did not start"), "{lines}");
+        assert!(
+            lines.contains("reason=audit directory /x is held by another bep serve"),
+            "{lines}"
+        );
+        assert!(lines.contains("status=exit status: 1"), "{lines}");
+        assert!(!lines.contains("earlier boot"), "{lines}");
+    }
+
+    /// A proxy that exits after it listened keeps the lost-lane warning, now
+    /// with the reason.
+    #[test]
+    fn proxy_exit_after_listening_warns_with_its_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bound = std::os::unix::net::UnixListener::bind(dir.path().join("gvproxy-bep.sock"))
+            .expect("bind");
+        let lines = watch_a_proxy_that_exits(
+            dir.path(),
+            "sleep 1; echo 'bep stopped serving: boom' >&2; exit 1",
+        );
+        assert!(lines.contains("WARN"), "{lines}");
+        assert!(
+            lines.contains("box egress proxy exited; boxes have no credentialed lane"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("reason=bep stopped serving: boom"),
+            "{lines}"
+        );
+    }
+
+    /// A proxy that dies by a signal printed no error, so its last log line
+    /// is not its reason: the reason names the signal.
+    #[test]
+    fn proxy_exit_by_a_signal_names_the_signal_not_the_last_log_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lines = watch_a_proxy_that_exits(
+            dir.path(),
+            "echo 'INFO an ordinary tracing line' >&2; kill -9 $$",
+        );
+        assert!(lines.contains("WARN"), "{lines}");
+        assert!(lines.contains("reason=ended by signal 9"), "{lines}");
+        assert!(!lines.contains("ordinary tracing line"), "{lines}");
+    }
+
+    /// Only exit code 1 reads the log; its line loses colour escapes.
+    #[test]
+    fn proxy_exit_reason_reads_the_log_only_for_the_error_exit() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(super::BEP_LOG_FILE);
+        std::fs::write(&log, "\u{1b}[31mERROR\u{1b}[0m bep failed: boom\n").unwrap();
+        let code = |c: i32| std::process::ExitStatus::from_raw(c << 8);
+        assert_eq!(
+            super::bep_exit_reason(code(1), &log, 0),
+            "ERROR bep failed: boom"
+        );
+        let other = super::bep_exit_reason(code(2), &log, 0);
+        assert!(!other.contains("boom"), "{other}");
+        let by_signal = std::process::ExitStatus::from_raw(libc::SIGTERM);
+        assert_eq!(
+            super::bep_exit_reason(by_signal, &log, 0),
+            format!("ended by signal {}", libc::SIGTERM)
+        );
+    }
+
+    /// A proxy that bound its listener and exited before the watcher's first
+    /// look did listen: the socket it left says so, and the exit is a lost
+    /// lane, not a failed start.
+    #[test]
+    fn proxy_exit_between_two_looks_is_not_a_failed_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bound = std::os::unix::net::UnixListener::bind(dir.path().join("gvproxy-bep.sock"))
+            .expect("bind");
+        let lines = watch_a_proxy_after(
+            dir.path(),
+            "echo 'bep stopped serving: boom' >&2; exit 1",
+            std::time::Duration::from_secs(1),
+        );
+        assert!(
+            lines.contains("box egress proxy exited; boxes have no credentialed lane"),
+            "{lines}"
+        );
+        assert!(!lines.contains("did not start"), "{lines}");
+    }
+
+    /// A proxy that ends by itself with code 0 has still left the boxes
+    /// without their lane: the watcher holds its input open, so nothing asked
+    /// it to stop. The line stays a warning and says the code.
+    #[test]
+    fn proxy_exit_with_code_zero_is_still_a_lost_lane() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bound = std::os::unix::net::UnixListener::bind(dir.path().join("gvproxy-bep.sock"))
+            .expect("bind");
+        let lines = watch_a_proxy_that_exits(dir.path(), "echo 'INFO a last line' >&2; exit 0");
+        assert!(lines.contains("WARN"), "{lines}");
+        assert!(
+            lines.contains("box egress proxy exited; boxes have no credentialed lane"),
+            "{lines}"
+        );
+        assert!(lines.contains("reason=exit code 0"), "{lines}");
+        assert!(!lines.contains("a last line"), "{lines}");
+    }
+
+    /// Code 0, SIGTERM or SIGINT while the supervisor is stopping on a stop
+    /// signal is the stop reaching the proxy too. Any other signal, or the
+    /// same ending with no stop under way, stays a lost lane.
+    #[test]
+    fn proxy_exit_by_the_supervisors_stop_signal_is_a_stop() {
+        use super::BepExit;
+        use std::os::unix::process::ExitStatusExt as _;
+        let by = std::process::ExitStatus::from_raw;
+        let code = |c: i32| std::process::ExitStatus::from_raw(c << 8);
+        assert_eq!(
+            super::classify_bep_exit(code(0), true, true),
+            BepExit::StoppedWithTheSupervisor
+        );
+        assert_eq!(
+            super::classify_bep_exit(code(0), true, false),
+            BepExit::AfterListening
+        );
+        assert_eq!(
+            super::classify_bep_exit(code(0), false, false),
+            BepExit::NeverListened
+        );
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            assert_eq!(
+                super::classify_bep_exit(by(signal), true, true),
+                BepExit::StoppedWithTheSupervisor
+            );
+            assert_eq!(
+                super::classify_bep_exit(by(signal), true, false),
+                BepExit::AfterListening
+            );
+        }
+        assert_eq!(
+            super::classify_bep_exit(by(libc::SIGKILL), true, true),
+            BepExit::AfterListening
+        );
+        assert_eq!(
+            super::classify_bep_exit(code(1), false, true),
+            BepExit::NeverListened
+        );
+        assert_eq!(
+            super::classify_bep_exit(code(1), true, false),
+            BepExit::AfterListening
+        );
+    }
+
+    /// An error of several lines gives its first line, the cause, and a
+    /// count of the lines under it; the tracing lines before it are not part
+    /// of it, with or without colour. The text is what `bep serve` prints
+    /// when another one writes its audit log.
+    #[test]
+    fn proxy_exit_reason_is_the_cause_of_an_error_of_several_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(super::BEP_LOG_FILE);
+        let refused = "2026-12-01T10:00:00.000001Z ERROR bep: refused the start: the audit \
+            log has another writer audit=/x/audit error=would block";
+        let error = "bep did not start. Another `bep serve` writes the audit log in /x/audit.\n\
+            Only one `bep serve` can write the audit log at a time.\n\
+            Stop the other `bep serve`, then run `bep serve` again.\n";
+        let cause = "bep did not start. Another `bep serve` writes the audit log in /x/audit. \
+            (and 2 more lines in the log)";
+        std::fs::write(&log, format!("{refused}\n{error}")).unwrap();
+        assert_eq!(super::bep_error_from_log(&log, 0).as_deref(), Some(cause));
+        let coloured =
+            "\u{1b}[2m2026-12-01T10:00:00.000001Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m bep: refused";
+        std::fs::write(&log, format!("{coloured}\n{error}")).unwrap();
+        assert_eq!(super::bep_error_from_log(&log, 0).as_deref(), Some(cause));
+        // One line under the cause, and none.
+        std::fs::write(&log, format!("{refused}\nthe cause\nwhat to do\n")).unwrap();
+        assert_eq!(
+            super::bep_error_from_log(&log, 0).as_deref(),
+            Some("the cause (and 1 more line in the log)")
+        );
+        std::fs::write(&log, format!("{refused}\nthe cause\n")).unwrap();
+        assert_eq!(
+            super::bep_error_from_log(&log, 0).as_deref(),
+            Some("the cause")
+        );
+        // Nothing printed after the last tracing line: that line is all
+        // there is.
+        std::fs::write(&log, format!("{refused}\n")).unwrap();
+        assert_eq!(super::bep_error_from_log(&log, 0).as_deref(), Some(refused));
+    }
+
+    /// The reason is read only from what this start wrote, never a line an
+    /// earlier boot left in the log, and is cut to the cap.
+    #[test]
+    fn proxy_exit_reason_is_read_from_what_this_start_wrote() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(super::BEP_LOG_FILE);
+        std::fs::write(&log, "an earlier boot's line\n").unwrap();
+        let from = std::fs::metadata(&log).unwrap().len();
+        assert_eq!(super::bep_error_from_log(&log, from), None);
+        assert_eq!(
+            super::bep_error_from_log(&log, 0).as_deref(),
+            Some("an earlier boot's line")
+        );
+        let long = "é".repeat(super::BEP_REASON_CAP);
+        std::fs::write(&log, format!("old\n{long}\n\n")).unwrap();
+        let reason = super::bep_error_from_log(&log, 4).unwrap();
+        assert!(reason.len() <= super::BEP_REASON_CAP);
+        assert!(long.starts_with(&reason) && !reason.is_empty());
+        assert_eq!(super::bep_error_from_log(&dir.path().join("none"), 0), None);
     }
 
     /// BEP-063 (#2617): when `bep serve` starts to listen, the watcher sends
@@ -5812,6 +6319,7 @@ mod tests {
             listener: listener.clone(),
             stale: None,
             log: dir.path().join(super::BEP_LOG_FILE),
+            log_from: 0,
             on_listening: Some(super::send_live_boxes_on_listening(registry)),
         };
         let stop = std::sync::Arc::clone(&watch.stop);

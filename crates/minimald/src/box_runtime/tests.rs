@@ -3366,7 +3366,8 @@ fn launcher_with(
         publications: Default::default(),
         // The test's own state directory, the one its context builds under.
         state_dir: state_path.to_path_buf(),
-        root_certificate: None,
+        trust_cas: Vec::new(),
+        system_cas: Vec::new(),
         // A box filed with no spec: its launch starts the shell.
         spec: LaunchSpec::default(),
     }
@@ -7826,12 +7827,12 @@ fn sealed_value_reaches_the_shell_launch_environment() {
     );
 }
 
-// BEP-011: a box with the proxy's root and its own bundle gets the three
-// trust variables, at its own bundle and root. A box whose packages ship no
+// BEP-011: a box with added CAs and its own bundle gets the three
+// trust variables, at its own bundle and its CA file. A box whose packages ship no
 // bundle gets NODE_EXTRA_CA_CERTS alone, so a tool that reads the bundle
-// variables keeps its public roots. A box without the root gets none.
+// variables keeps its public roots. A box with no added CA gets none.
 #[test]
-fn trust_env_points_at_bundle_and_root() {
+fn trust_env_points_at_bundle_and_cas() {
     let vars = launch_trust_env(true, true);
     let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, boxes::core::bep::TRUST_ENV_VARIABLES);
@@ -7842,17 +7843,14 @@ fn trust_env_points_at_bundle_and_root() {
     };
     assert_eq!(get("SSL_CERT_FILE"), Some(BOX_CA_BUNDLE));
     assert_eq!(get("REQUESTS_CA_BUNDLE"), Some(BOX_CA_BUNDLE));
-    assert_eq!(get("NODE_EXTRA_CA_CERTS"), Some(BOX_ROOT_CERTIFICATE));
+    assert_eq!(get("NODE_EXTRA_CA_CERTS"), Some(BOX_CAS));
     assert!(BOX_CA_BUNDLE.starts_with(BOX_CA_DIR));
-    assert!(BOX_ROOT_CERTIFICATE.starts_with(BOX_CA_DIR));
+    assert!(BOX_CAS.starts_with(BOX_CA_DIR));
 
     assert_eq!(
         launch_trust_env(true, false),
-        vec![(
-            "NODE_EXTRA_CA_CERTS".to_string(),
-            BOX_ROOT_CERTIFICATE.to_string()
-        )],
-        "with no bundle only the root is named"
+        vec![("NODE_EXTRA_CA_CERTS".to_string(), BOX_CAS.to_string())],
+        "with no bundle only the CA file is named"
     );
     assert!(launch_trust_env(false, true).is_empty());
     assert!(launch_trust_env(false, false).is_empty());
@@ -7873,7 +7871,88 @@ fn trust_env_keeps_a_spec_value() {
     layer_trust_env(&mut env, true, true);
     assert_eq!(env["SSL_CERT_FILE"], "/spec/roots.pem");
     assert_eq!(env["REQUESTS_CA_BUNDLE"], BOX_CA_BUNDLE);
-    assert_eq!(env["NODE_EXTRA_CA_CERTS"], BOX_ROOT_CERTIFICATE);
+    assert_eq!(env["NODE_EXTRA_CA_CERTS"], BOX_CAS);
+}
+
+// A launch reads the box's CAs from its stored spec: `trusted_cas`, then
+// `infrastructure_cas`, into the box's store. A box whose spec trusts a CA
+// and carries no proxy anchor still gets every trust variable. Only the
+// `trusted_cas` of a box with no parent join the VM's own store.
+#[test]
+fn launch_cas_come_from_the_stored_spec() {
+    use mfile::spec::{BoxSpec, SpecCa, SpecFlags};
+    let ca = |pem: &str| SpecCa {
+        pem: pem.to_owned(),
+    };
+    let plain = BoxSpec::for_session(None, SpecFlags::default());
+    let trusting = BoxSpec {
+        trusted_cas: Some(vec![ca("trusted")]),
+        ..plain.clone()
+    };
+    let anchored = BoxSpec {
+        infrastructure_cas: Some(vec![ca("anchor")]),
+        ..trusting.clone()
+    };
+
+    let mut record = stored_record(boxes::SessionId::nil());
+    assert!(launch_trust_cas(&record, None).is_empty());
+    assert!(launch_trust_cas(&record, Some(&plain)).is_empty());
+    let cas = launch_trust_cas(&record, Some(&trusting));
+    assert_eq!(cas, ["trusted"]);
+    assert_eq!(
+        launch_trust_env(!cas.is_empty(), false),
+        vec![("NODE_EXTRA_CA_CERTS".to_string(), BOX_CAS.to_string())]
+    );
+    assert_eq!(
+        launch_trust_cas(&record, Some(&anchored)),
+        ["trusted", "anchor"]
+    );
+    // The anchor a record holds joins the launch of a box with no spec,
+    // and of a record written while the anchor was `root_certificate`, only
+    // while the box has a credentialed upstream that steering does not
+    // turn off. An older record kept the root for every box.
+    use boxes::core::bep::{BepSettings, Steering};
+    let grant = |steering: Steering| boxes::BoxPolicy {
+        credentialed_upstream: Some(boxes::CredentialedUpstream {
+            bep: BepSettings {
+                steering: Some(steering),
+                ..BepSettings::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    record.infrastructure_cas = vec![ca("anchor").pem];
+    assert!(launch_trust_cas(&record, None).is_empty(), "no grant");
+    record.policy = grant(Steering::Off);
+    assert!(launch_trust_cas(&record, None).is_empty(), "steering off");
+    assert_eq!(
+        launch_trust_cas(&record, Some(&trusting)),
+        ["trusted"],
+        "steering off"
+    );
+    record.policy = grant(Steering::ProxyEnv);
+    assert_eq!(launch_trust_cas(&record, None), ["anchor"]);
+    assert_eq!(launch_trust_cas(&record, Some(&plain)), ["anchor"]);
+    assert_eq!(
+        launch_trust_cas(&record, Some(&trusting)),
+        ["trusted", "anchor"]
+    );
+    record.infrastructure_cas.clear();
+
+    // Only the client configuration's CAs reach the VM's own store: never
+    // a CA that only the spec's `trusted_cas` names, which a project or a
+    // loadout can add, and never the anchor.
+    record.host_trusted_cas = vec![ca("client").pem];
+    record.infrastructure_cas = vec![ca("anchor").pem];
+    assert!(
+        launch_system_cas(&record).is_empty(),
+        "a nested box adds nothing around itself"
+    );
+    record.parent = None;
+    assert_eq!(launch_system_cas(&record), ["client"]);
+    record.host_trusted_cas.clear();
+    assert!(launch_system_cas(&record).is_empty());
 }
 
 /// BEP-018: a blocking member's admit that runs after `injection_leaf`
@@ -8693,7 +8772,8 @@ fn stored_record(parent: boxes::SessionId) -> boxes::Record {
         host_row_bound: false,
         bound_ports: std::collections::BTreeSet::new(),
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
+        infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         ends_with_run: false,
         box_type: None,
         parent: Some(parent),
@@ -8702,6 +8782,7 @@ fn stored_record(parent: boxes::SessionId) -> boxes::Record {
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 

@@ -346,6 +346,11 @@ impl OwnAddressReporter {
         self
     }
 
+    /// The id of the box this reporter reports for.
+    pub(crate) fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
     /// The box's runtime publishes, for the spawn's guard to unbind at its
     /// teardown.
     pub(crate) fn runtime_ingress(&self) -> RuntimeIngress {

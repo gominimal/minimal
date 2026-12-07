@@ -513,6 +513,7 @@ pub struct Config {
     /// is the only way to exercise the recorded-fallback branch
     /// deterministically — the branch every launch takes on a host whose
     /// kernel refuses that mount.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) force_cover_fallback: bool,
 }
 

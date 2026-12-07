@@ -178,7 +178,14 @@ async fn a_traced_min_ls_joins_the_callers_trace() {
     let names: Vec<_> = served.iter().filter_map(|s| s.field("rpc")).collect();
     assert_eq!(
         names,
-        ["minimald-v1-GetVersion", "minimald-v1-ListSessions"],
+        // `min ls` reads the host rows (ListSessions), then lists the boxes
+        // as `min box list --all` does (gominimal/minimal#3937).
+        [
+            "minimald-v1-GetVersion",
+            "minimald-v1-ListSessions",
+            "minimald-v1-GetVersion",
+            "minimald-v1-ListBoxes",
+        ],
         "{served:?}"
     );
     for s in &served {
@@ -522,7 +529,14 @@ async fn a_traced_min_ls_lands_in_one_trace_and_in_the_spool() {
     let names: Vec<_> = served.iter().filter_map(|s| s.field("rpc")).collect();
     assert_eq!(
         names,
-        ["minimald-v1-GetVersion", "minimald-v1-ListSessions"],
+        // `min ls` reads the host rows (ListSessions), then lists the boxes
+        // as `min box list --all` does (gominimal/minimal#3937).
+        [
+            "minimald-v1-GetVersion",
+            "minimald-v1-ListSessions",
+            "minimald-v1-GetVersion",
+            "minimald-v1-ListBoxes",
+        ],
         "{served:?}"
     );
     for s in &served {

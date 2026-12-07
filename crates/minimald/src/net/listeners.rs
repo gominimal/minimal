@@ -348,7 +348,7 @@ async fn report_exchange(
     tokio::time::timeout_at(deadline, async {
         match channel {
             BoxReportChannel::Vsock { cid } => {
-                let stream = tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(
+                let stream = crate::cloexec_vsock::connect(tokio_vsock::VsockAddr::new(
                     *cid,
                     minimald_rpc::VM_HOST_BOX_REPORT_PORT,
                 ))
@@ -687,7 +687,7 @@ pub(crate) async fn report_ask(
         BoxReportChannel::Vsock { cid } => {
             let stream = tokio::time::timeout(
                 REPORT_DEADLINE,
-                tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(
+                crate::cloexec_vsock::connect(tokio_vsock::VsockAddr::new(
                     *cid,
                     minimald_rpc::VM_HOST_BOX_REPORT_PORT,
                 )),
@@ -1069,6 +1069,45 @@ pub(crate) fn report_refused_egress(
             destination,
             proto: clamp(proto),
             rule: clamp(rule),
+            name: None,
+        }),
+    );
+}
+
+/// The rule a refused name's report names: the box's `allow_dns_hosts`
+/// did not match the name (NET-141).
+pub(crate) const REFUSED_NAME_RULE: &str = "allow_dns_hosts";
+
+/// Reports one name a box's resolver refused (NET-141) to the VM host
+/// daemon, which appends it to its own audit log beside the refused flows
+/// (NET-172). The DNS gate calls this when its rate-limited refusal line
+/// fires, so the report shares that line's limit and is never sent once per
+/// query. `query_type` rides as the report's protocol. Nothing is sent for
+/// a box with no audit route, which is every box on a native host.
+pub(crate) fn report_refused_name(switch_address: Ipv4Addr, name: &str, query_type: &str) {
+    let channel = HOST_AUDIT_ROUTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&switch_address)
+        .map(|route| route.channel.clone());
+    let Some(channel) = channel else {
+        return;
+    };
+    let clamp = |text: &str, max: usize| {
+        let mut end = text.len().min(max);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.get(..end).unwrap_or_default().to_string()
+    };
+    send_host_audit(
+        channel,
+        minimald_rpc::BoxControlRequest::ReportRefusedEgress(minimald_rpc::RefusedEgressReport {
+            switch_address,
+            destination: None,
+            proto: clamp(query_type, minimald_rpc::REFUSED_EGRESS_TEXT_MAX),
+            rule: REFUSED_NAME_RULE.to_string(),
+            name: Some(clamp(name, minimald_rpc::REFUSED_NAME_MAX)),
         }),
     );
 }

@@ -1708,7 +1708,7 @@ fn bring_lo_up() -> std::io::Result<()> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     // SAFETY: socket(2) with valid arguments; async-signal-safe.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -2047,11 +2047,272 @@ fn exec_box_program(
     if let Some(gate) = start_gate {
         wait_at_start_gate(gate);
     }
+    // Nothing past the standard streams goes with the exec (inbox#1341).
+    // hakoniwa closes the descriptors it does not keep before it builds the
+    // container, so this marks only what the container's own steps opened
+    // since; it is here so that what the box program holds is decided at the
+    // exec, not by every step before it.
+    // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
+    // descriptors it marks are this child's own copies.
+    if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
+        exit_child(
+            "marking inherited descriptors close-on-exec",
+            &e,
+            closure_report,
+        );
+    }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
     // with the box's credentials and its socket-family seal in place.
     let e = execv_in_child(program, args);
     exit_child_held(&format!("exec {program}"), &e, held_report, closure_report)
+}
+
+/// The first descriptor a box process is not handed on purpose: 0, 1 and 2
+/// are its standard streams, and every launch and injection hands it nothing
+/// else.
+#[cfg(target_os = "linux")]
+pub const FIRST_UNHANDED_FD: libc::c_int = 3;
+
+/// Marks every descriptor from `first` up close-on-exec, so the exec that
+/// follows hands the program none of them (inbox#1341).
+///
+/// A process forked from the daemon holds a copy of every descriptor the
+/// daemon had open at the fork, and the exec keeps each one that is not
+/// close-on-exec. The daemon creates its own descriptors close-on-exec, but a
+/// library can create one without the flag, and a box must not depend on
+/// every library getting that right: a descriptor the box was never meant to
+/// have is the box's to use. So the last step before a box's program runs
+/// marks the rest of the table, whatever it holds.
+///
+/// Marked, not closed: whatever runs between this and the exec still has its
+/// descriptors — the closure's report file, and the pipe the spawn reports a
+/// failed exec on — and the exec itself closes them all. `close_range(2)`
+/// with `CLOSE_RANGE_CLOEXEC` does it in one call on Linux 5.11 and later.
+/// When it fails for any reason (an older kernel answers `ENOSYS` or
+/// `EINVAL`, and a seccomp filter the daemon runs under, such as an older
+/// container runtime's default profile, can answer `EPERM` or any other
+/// error), the fallback reads `/proc/self/fd` and marks each descriptor it
+/// lists, one `fcntl` pair per open descriptor. Where `/proc/self/fd`
+/// cannot be read either, it tries every descriptor number up to the most the
+/// process could have opened. Each fallback does the same job, so no answer
+/// from `close_range` stops a box from starting.
+///
+/// # Errors
+///
+/// A descriptor that is open could not be marked.
+///
+/// # Safety
+///
+/// Only async-signal-safe syscalls (`close_range`, `open`, `getdents64`,
+/// `close`, `getrlimit`, `fcntl`) are made and nothing is allocated, so
+/// this is safe to call from a
+/// pre-exec closure. It is `unsafe` because it changes descriptors the
+/// calling process may share with code that expects them to survive an exec.
+#[cfg(target_os = "linux")]
+pub unsafe fn mark_fds_cloexec_from(first: libc::c_int) -> std::io::Result<()> {
+    /// `CLOSE_RANGE_CLOEXEC`, `include/uapi/linux/close_range.h`.
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    let Ok(from) = libc::c_uint::try_from(first) else {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    };
+    // SAFETY: `close_range(2)` reads only its three integer arguments.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            from,
+            libc::c_uint::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    // SAFETY: as this function's own contract.
+    match unsafe { mark_fds_cloexec_listed(first) } {
+        Some(marked) => marked,
+        // SAFETY: as this function's own contract.
+        None => unsafe { mark_fds_cloexec_by_number(first) },
+    }
+}
+
+/// Marks `fd` close-on-exec if it is open and not marked yet. A closed
+/// descriptor (`EBADF`) is not an error; any other failure to read or set
+/// the flag is, since the descriptor may be open and would then go with the
+/// exec.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fd_cloexec(fd: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: `fcntl(2)` on a descriptor number; a closed one is `EBADF`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EBADF) => Ok(()),
+            _ => Err(error),
+        };
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: as above, on a descriptor the call just found open.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// [`mark_fds_cloexec_from`] where `close_range(2)` fails: marks each
+/// descriptor from `first` up that `/proc/self/fd` lists, so the cost is one
+/// `fcntl` pair per open descriptor, whatever the open-file limit. `None`
+/// when the directory cannot be opened (no `/proc`, or a `/proc` of another
+/// pid namespace) or read (a seccomp filter that refuses `getdents64`), for
+/// the caller to fall back on; marking is idempotent, so the fallback may
+/// revisit what a partial listing marked. A descriptor the listing found but
+/// could not mark is an error, not a fallback.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_listed(first: libc::c_int) -> Option<std::io::Result<()>> {
+    // SAFETY: `open(2)` on a constant path.
+    let dir = unsafe {
+        libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir < 0 {
+        return None;
+    }
+    // SAFETY: `dir` is the descriptor just opened, read and closed here only.
+    let marked = unsafe { mark_listed_in(dir, first) };
+    // SAFETY: as above.
+    unsafe { libc::close(dir) };
+    match marked {
+        Ok(()) => Some(Ok(())),
+        Err(ListFailure::Read) => None,
+        Err(ListFailure::Mark(error)) => Some(Err(error)),
+    }
+}
+
+/// Why [`mark_listed_in`] stopped: the directory could not be read, which
+/// the caller falls back from, or a listed descriptor could not be marked,
+/// which it reports.
+#[cfg(target_os = "linux")]
+enum ListFailure {
+    Read,
+    Mark(std::io::Error),
+}
+
+/// The listing loop of [`mark_fds_cloexec_listed`]: `getdents64(2)` into a
+/// buffer on the stack, each name parsed as a descriptor number.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`]; `dir` is an open directory descriptor.
+#[cfg(target_os = "linux")]
+unsafe fn mark_listed_in(dir: libc::c_int, first: libc::c_int) -> Result<(), ListFailure> {
+    /// Where a `linux_dirent64`'s record length and name sit:
+    /// `d_ino` (8 bytes), `d_off` (8), `d_reclen` (2), `d_type` (1), `d_name`.
+    const RECLEN_AT: usize = 16;
+    const NAME_AT: usize = 19;
+    // Eight-byte aligned, as the kernel lays the records out.
+    let mut buf = [0u64; 512];
+    loop {
+        // SAFETY: `getdents64(2)` writes at most the buffer's length into the
+        // buffer, which outlives the call.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir,
+                buf.as_mut_ptr(),
+                std::mem::size_of_val(&buf),
+            )
+        };
+        let Ok(n) = usize::try_from(n) else {
+            return Err(ListFailure::Read);
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: the kernel filled the first `n` bytes, all within `buf`.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        let mut at = 0;
+        while let Some(record) = bytes.get(at..) {
+            let (Some(&lo), Some(&hi)) = (record.get(RECLEN_AT), record.get(RECLEN_AT + 1)) else {
+                break;
+            };
+            let reclen = usize::from(u16::from_ne_bytes([lo, hi]));
+            if reclen == 0 {
+                break;
+            }
+            if let Some(fd) = record
+                .get(NAME_AT..reclen)
+                .and_then(descriptor_number)
+                .filter(|&fd| fd >= first && fd != dir)
+            {
+                // SAFETY: as this function's own contract.
+                unsafe { mark_fd_cloexec(fd) }.map_err(ListFailure::Mark)?;
+            }
+            at += reclen;
+        }
+    }
+}
+
+/// The descriptor a `/proc/self/fd` entry names: its NUL-terminated name as
+/// a decimal number, or `None` for `.`, `..` and anything else.
+#[cfg(target_os = "linux")]
+fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
+    let digits = name.split(|&b| b == 0).next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    let mut fd: libc::c_int = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        fd = fd
+            .checked_mul(10)?
+            .checked_add(libc::c_int::from(b - b'0'))?;
+    }
+    Some(fd)
+}
+
+/// [`mark_fds_cloexec_from`] where neither `close_range(2)` nor
+/// `/proc/self/fd` serves: one `fcntl` pair per descriptor number. A
+/// descriptor can be open above the current hard limit, which a process may
+/// lower after opening it, but not above the most any hard limit could have
+/// been, so the walk ends at the higher of the hard limit and the kernel's
+/// default `fs.nr_open`.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_by_number(first: libc::c_int) -> std::io::Result<()> {
+    /// The kernel's default `fs.nr_open`: the most a hard limit can be
+    /// raised to unless that sysctl was raised too.
+    const NR_OPEN_DEFAULT: libc::rlim_t = 1 << 20;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit(2)` writes one `rlimit` that outlives the call; on
+    // failure the zeroed limit leaves the default bound.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+    let end =
+        libc::c_int::try_from(limit.rlim_max.max(NR_OPEN_DEFAULT)).unwrap_or(libc::c_int::MAX);
+    for fd in first..end {
+        // SAFETY: as this function's own contract.
+        unsafe { mark_fd_cloexec(fd) }?;
+    }
+    Ok(())
 }
 
 /// Takes the credentials every box process execs with: sets `no_new_privs`,
@@ -3970,7 +4231,10 @@ impl<C: Channel> Sandbox<C> {
                 })?;
             cmd.stderr(hakoniwa::Stdio::MakePipe);
             cmd.stdout(hakoniwa::Stdio::MakePipe);
-            tracing::debug!("Executing: {} {}", &exec.executable, exec.args.join(" "));
+            // The arguments are not logged: a log line is free text, where
+            // only the list of known secret shapes applies, and an argument
+            // can be a secret of no known shape (spec 10 R5.8).
+            tracing::debug!(args = exec.args.len(), "Executing: {}", &exec.executable);
 
             let mut child = forker::on_fork_thread(move || cmd.spawn())
                 .map_err(|e| Error::Execution(ExecutionError::SpawnFailed(e)))?;
@@ -4954,6 +5218,7 @@ impl Drop for PlannedLaunch {
 
 /// The network plan a sandbox's built-in configuration implies. See
 /// [`Sandbox::built_in_plan`].
+#[cfg(target_os = "linux")]
 fn plan_from_config(config: &config::Config) -> network::NetPlan {
     // A resolver the plan names wins; `setup_dns_config` fills in the host's
     // only where the plan is silent.
@@ -5427,6 +5692,7 @@ fn socket_family_filter_for_plan(
 /// synthesized only if the rootfs has none; named servers replace whatever is
 /// there, unlinking first because the rootfs is a hardlink farm over the
 /// package cache.
+#[cfg(target_os = "linux")]
 fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), Error> {
     let etc_resolv = rootfs.join("etc").join("resolv.conf");
     match resolver {
@@ -5482,6 +5748,7 @@ fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), 
 /// serialized across the whole read-merge-rename, and each call stages under
 /// its own temp name, so concurrent calls neither collide on the temp nor
 /// drop an entry another call merged in.
+#[cfg(target_os = "linux")]
 fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) -> Result<(), Error> {
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5539,6 +5806,7 @@ fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) ->
 /// `/proc` also counts as disabled on purpose, since stripping only drops the
 /// `::1` lines and keeps the IPv4 `localhost` mapping. On other platforms IPv6
 /// is always assumed available (the caller is Linux-only in practice).
+#[cfg(target_os = "linux")]
 fn ipv6_disabled() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -5557,6 +5825,7 @@ fn ipv6_disabled() -> bool {
 /// parses as IPv6 (`::1`, `ff02::1`, a zoned `fe80::1%eth0`) is dropped, and
 /// an `ip6-*` alias on an IPv4 line is removed while the line's other names
 /// are kept. Comments, blank lines, and every other IPv4 entry survive.
+#[cfg(target_os = "linux")]
 fn strip_ipv6_hosts_entries(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     for line in body.lines() {
@@ -5603,12 +5872,30 @@ fn strip_ipv6_hosts_entries(body: &str) -> String {
 /// Whether `body` already answers `entry` — a line whose whitespace-separated
 /// fields carry both the address and the name, in tab- or space-separated
 /// form, and whether it was written by this function or shipped by the rootfs.
+#[cfg(target_os = "linux")]
 fn hosts_entry_present(body: &str, entry: &network::HostEntry) -> bool {
     let address = entry.address.to_string();
     body.lines().any(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         fields.contains(&address.as_str()) && fields.contains(&entry.name.as_str())
     })
+}
+
+/// Test-only: true, with the reason printed, when the test suite runs inside a
+/// minimal box (the daemon seeds `MINIMAL_SESSION_NAME` in every box). A box is
+/// already a sandbox: it has no IPv6 and its seccomp filter and `NoNewPrivs`
+/// refuse the bind remounts, so tests that assert those host capabilities skip
+/// there rather than fail on a setup the box cannot give.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
+    if std::env::var_os("MINIMAL_SESSION_NAME").is_none() {
+        return false;
+    }
+    eprintln!(
+        "skipping {test}: this suite runs inside a minimal box, which has no IPv6 and refuses \
+         the nested mounts the test makes"
+    );
+    true
 }
 
 #[cfg(test)]
@@ -6350,6 +6637,7 @@ mod tests {
     /// namespace gets no tap and the host's resolver only when asked; an
     /// isolated one gets no tap and no resolver; a resolver the plan names is
     /// kept. The mode half is `minimald::net::provider`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_mode_bounds_the_network_access() {
         let plan_for = |plan, dns| {
@@ -6376,6 +6664,7 @@ mod tests {
     }
 
     /// The plan's resolver is what reaches `/etc/resolv.conf`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_plan_names_the_resolver_the_rootfs_gets() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6410,6 +6699,7 @@ mod tests {
     /// static `/etc/hosts` entry — the plan carries it and the container build
     /// writes it, keeping whatever the rootfs ships and leaving the hardlinked
     /// package cache untouched.
+    #[cfg(target_os = "linux")]
     #[test]
     fn hosts_entry_names_host_min_internal() {
         let plan = tokio::runtime::Builder::new_current_thread()
@@ -6460,6 +6750,7 @@ mod tests {
     /// `/etc/hosts` still ships IPv6 entries. Stripping them keeps resolvers
     /// from handing out `::1` for `localhost`, which makes programs fail with
     /// `EAFNOSUPPORT`. IPv4 entries, comments, and blank lines survive.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_drops_only_ipv6() {
         let shipped = "\
@@ -6480,6 +6771,7 @@ ff02::2\tip6-allrouters
 
     /// A bare `::1 localhost` line carries no `ip6-*` alias, so only parsing
     /// the address as IPv6 catches it; zoned link-local addresses go too.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_drops_bare_v6_addresses() {
         let shipped = "127.0.0.1 localhost\n::1 localhost\nfe80::1%eth0 link\n";
@@ -6492,6 +6784,7 @@ ff02::2\tip6-allrouters
 
     /// An `ip6-*` alias on an IPv4 line goes, but the line's other names stay:
     /// dropping the whole line would lose the IPv4 `localhost` mapping.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_keeps_ipv4_names_beside_ip6_aliases() {
         let shipped = "127.0.0.1 localhost ip6-localhost # loopback\n127.0.0.2 ip6-only\n";
@@ -6504,6 +6797,7 @@ ff02::2\tip6-allrouters
 
     /// A plan with no entries of its own still has the shipped IPv6 entries
     /// stripped, and an unchanged file is not rewritten.
+    #[cfg(target_os = "linux")]
     #[test]
     fn write_hosts_strips_ipv6_without_plan_entries() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6543,6 +6837,7 @@ ff02::2\tip6-allrouters
 
     /// Concurrent `write_hosts` calls over one rootfs keep the shipped lines
     /// and every call's entry, and none fails on a shared temp file.
+    #[cfg(target_os = "linux")]
     #[test]
     fn write_hosts_concurrent_writers_lose_nothing() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -8090,6 +8385,12 @@ int main(void) {
         // then call `socket(2)` for real.  A control child runs unfiltered,
         // so a family the kernel itself cannot create (no AF_VSOCK driver,
         // say) is told apart from one the filter refused.
+        //
+        // Everything above runs the program in a simulator, so it runs in a
+        // box too. Only the live probes skip there: the box has no IPv6.
+        if crate::skip_in_minimal_box("none_plan_refuses_vsock_family") {
+            return;
+        }
         let unfiltered = probe_socket_families_in_child(None)
             .expect("running the unfiltered socket-family probe");
         let filtered = probe_socket_families_in_child(Some(socket_family_filter_for_none_box()))
@@ -8351,6 +8652,13 @@ int main(void) {
         // filter is installed in a forked child and every probed family is
         // asked for for real, with the unfiltered control child from above as
         // the witness for what the kernel could do on its own.
+        //
+        // The per-plan loop above runs the programs in a simulator, so it
+        // runs in a box too. Only the live probes skip there: the box has no
+        // IPv6.
+        if crate::skip_in_minimal_box("every_box_refuses_namespace_bypass_families") {
+            return;
+        }
         let unfiltered = probe_socket_families_in_child(None)
             .expect("running the unfiltered socket-family probe");
         let confined =
@@ -11316,5 +11624,332 @@ int main(int argc, char **argv) {
         // owes the real tree both of the leaves it made in it.
         classifier::remove_box_leaf(&leaf).expect("removing the box's leaf");
         classifier::remove_box_leaf(&sibling).expect("removing the sibling's leaf");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod inherited_fd_tests {
+    //! What a program started after [`mark_fds_cloexec_from`] holds: its
+    //! standard streams, and none of the descriptors its parent held without
+    //! close-on-exec (inbox#1341).
+
+    use super::*;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::process::CommandExt as _;
+
+    /// A descriptor open in this process without close-on-exec, numbered
+    /// past every standard stream: what a library that forgets the flag
+    /// leaves behind.
+    fn inheritable_fd() -> OwnedFd {
+        let null = std::fs::File::open("/dev/null").expect("opening /dev/null");
+        // SAFETY: `F_DUPFD` copies a descriptor this test owns; the copy does
+        // not carry close-on-exec.
+        let raw = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 64) };
+        assert!(raw >= 64, "F_DUPFD: {}", std::io::Error::last_os_error());
+        // SAFETY: `raw` is the new descriptor `fcntl` just returned.
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    }
+
+    /// The descriptors below 1024 a `sh` child holds, by its own report.
+    /// `[` is a shell builtin, so each probe reads the shell's own table and
+    /// the walk opens nothing itself.
+    fn held_by_child(mark: Option<unsafe fn(libc::c_int) -> std::io::Result<()>>) -> Vec<i32> {
+        match mark {
+            // SAFETY: both marking functions are async-signal-safe.
+            Some(mark) => held_by_child_after(move || unsafe { mark(FIRST_UNHANDED_FD) }),
+            None => held_by_child_after(|| Ok(())),
+        }
+    }
+
+    /// As [`held_by_child`], with `pre_exec` as the child's last step before
+    /// the exec. It must be async-signal-safe.
+    fn held_by_child_after(
+        pre_exec: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Vec<i32> {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "n=0; while [ $n -lt 1024 ]; do [ -e /proc/self/fd/$n ] && echo $n; n=$((n+1)); done",
+        ]);
+        // SAFETY: the caller's closure is async-signal-safe.
+        unsafe {
+            command.pre_exec(pre_exec);
+        }
+        let output = command.output().expect("running sh");
+        assert!(output.status.success(), "sh: {output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.parse().expect("a descriptor number"))
+            .collect()
+    }
+
+    #[test]
+    fn a_program_holds_only_its_standard_streams() {
+        let held = inheritable_fd();
+        let number = held.as_raw_fd();
+        // The control: without the mark, the child holds the descriptor, so
+        // the probe can see one.
+        assert!(
+            held_by_child(None).contains(&number),
+            "the control child must hold fd {number}"
+        );
+        assert_eq!(held_by_child(Some(mark_fds_cloexec_from)), [0, 1, 2]);
+        // The fallbacks for a kernel without CLOSE_RANGE_CLOEXEC, run directly.
+        assert_eq!(held_by_child(Some(listed)), [0, 1, 2]);
+        assert_eq!(held_by_child(Some(mark_fds_cloexec_by_number)), [0, 1, 2]);
+        drop(held);
+    }
+
+    /// [`mark_fds_cloexec_listed`] as the other marks' signature, failing
+    /// where `/proc/self/fd` cannot be read rather than passing vacuously.
+    unsafe fn listed(first: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: as `mark_fds_cloexec_listed`'s own contract.
+        unsafe { mark_fds_cloexec_listed(first) }
+            .unwrap_or_else(|| Err(std::io::Error::from_raw_os_error(libc::ENOENT)))
+    }
+
+    /// Lowers this process's open-file limit, both soft and hard, below the
+    /// descriptor [`inheritable_fd`] holds; for a forked child only.
+    fn lower_open_file_limit() -> std::io::Result<()> {
+        let limit = libc::rlimit {
+            rlim_cur: 32,
+            rlim_max: 32,
+        };
+        // SAFETY: `setrlimit(2)` reads one `rlimit` that outlives the call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// A process can lower its open-file limit below a descriptor it holds,
+    /// and the descriptor stays open: each fallback still finds and marks it.
+    #[test]
+    fn a_descriptor_above_a_lowered_open_file_limit_is_marked() {
+        let held = inheritable_fd();
+        let number = held.as_raw_fd();
+        // The control: with the limit lowered and nothing marked, the child
+        // still holds the descriptor above the limit.
+        assert!(
+            held_by_child_after(lower_open_file_limit).contains(&number),
+            "the control child must hold fd {number} above its lowered limit"
+        );
+        let marks: [unsafe fn(libc::c_int) -> std::io::Result<()>; 2] =
+            [listed, mark_fds_cloexec_by_number];
+        for mark in marks {
+            let held_after = held_by_child_after(move || {
+                lower_open_file_limit()?;
+                // SAFETY: both marks are async-signal-safe.
+                unsafe { mark(FIRST_UNHANDED_FD) }
+            });
+            assert_eq!(held_after, [0, 1, 2]);
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn a_proc_fd_entry_names_a_descriptor_by_its_digits_only() {
+        assert_eq!(descriptor_number(b"64\0\0\0"), Some(64));
+        assert_eq!(descriptor_number(b"0\0"), Some(0));
+        assert_eq!(descriptor_number(b".\0"), None);
+        assert_eq!(descriptor_number(b"..\0"), None);
+        assert_eq!(descriptor_number(b"\0"), None);
+        assert_eq!(descriptor_number(b"99999999999\0"), None);
+    }
+
+    /// A seccomp program that refuses each listed syscall of the native ABI
+    /// with `EPERM`, where the second element, when given, is the value the
+    /// syscall's second argument must have (its low word, little-endian);
+    /// everything else is allowed. Built before the fork, installed in the
+    /// child by [`install_filter`].
+    fn eperm_filter(rules: &[(libc::c_long, Option<libc::c_int>)]) -> Vec<libc::sock_filter> {
+        const OFFSET_NR: u32 = 0;
+        const OFFSET_ARCH: u32 = 4;
+        const OFFSET_ARG1_LOW: u32 = 24;
+        let load = |offset: u32| libc::sock_filter {
+            code: (libc::BPF_LD | libc::BPF_ABS | libc::BPF_W) as u16,
+            jt: 0,
+            jf: 0,
+            k: offset,
+        };
+        let jeq = |k: u32, jt: u8, jf: u8| libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt,
+            jf,
+            k,
+        };
+        let ret = |action: u32| libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: action,
+        };
+        let mut body = Vec::new();
+        for &(nr, arg1) in rules {
+            body.push(load(OFFSET_NR));
+            match arg1 {
+                None => body.push(jeq(nr as u32, 0, 1)),
+                Some(arg) => {
+                    body.push(jeq(nr as u32, 0, 3));
+                    body.push(load(OFFSET_ARG1_LOW));
+                    body.push(jeq(arg as u32, 0, 1));
+                }
+            }
+            body.push(ret(libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32)));
+        }
+        // Another ABI is allowed: the filter only has to refuse the native
+        // calls the mark makes.
+        let skip = u8::try_from(body.len()).expect("a short filter");
+        let mut program = vec![load(OFFSET_ARCH), jeq(AUDIT_ARCH, 0, skip)];
+        program.extend(body);
+        program.push(ret(libc::SECCOMP_RET_ALLOW));
+        program
+    }
+
+    /// Installs `program` on the calling thread; async-signal-safe, for a
+    /// pre-exec closure.
+    fn install_filter(program: &[libc::sock_filter]) -> std::io::Result<()> {
+        let prog = libc::sock_fprog {
+            len: program.len() as u16,
+            filter: program.as_ptr().cast_mut(),
+        };
+        // SAFETY: prctl and syscall are async-signal-safe; `prog` points at
+        // the filter the caller owns, which outlives the call.
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+                || libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER as i64,
+                    0i64,
+                    &prog as *const libc::sock_fprog as i64,
+                ) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// The control for a filter: `refused` must fail with `EPERM` now that the
+    /// filter is in force, or the test is not testing what it says.
+    fn filter_in_force(refused: libc::c_long) -> std::io::Result<()> {
+        if refused == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::ENOTRECOVERABLE))
+        }
+    }
+
+    /// A seccomp filter that refuses `close_range(2)` with `EPERM`, as an
+    /// older container runtime's default profile does: the mark falls back to
+    /// the walk, so the box still starts and still holds only its standard
+    /// streams, even with its open-file limit lowered below a descriptor it
+    /// holds.
+    #[test]
+    fn close_range_refused_by_seccomp_falls_back_to_the_walk() {
+        let program = eperm_filter(&[(libc::SYS_close_range, None)]);
+        let held = inheritable_fd();
+        let number = held.as_raw_fd();
+        assert!(
+            held_by_child(None).contains(&number),
+            "the control child must hold fd {number}"
+        );
+        let held_after_refusal = held_by_child_after(move || {
+            install_filter(&program)?;
+            // SAFETY: close_range on no descriptor at all (an empty range).
+            filter_in_force(unsafe { libc::syscall(libc::SYS_close_range, 1u32, 0u32, 0u32) })?;
+            lower_open_file_limit()?;
+            // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
+            unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }
+        });
+        assert_eq!(held_after_refusal, [0, 1, 2]);
+        drop(held);
+    }
+
+    /// `/proc/self/fd` opens but cannot be read (`getdents64` refused, with
+    /// `close_range`): the mark falls back to the number walk rather than
+    /// failing, so the box still starts and holds only its standard streams.
+    #[test]
+    fn an_unreadable_proc_fd_falls_back_to_the_number_walk() {
+        let program = eperm_filter(&[(libc::SYS_close_range, None), (libc::SYS_getdents64, None)]);
+        let held = inheritable_fd();
+        let number = held.as_raw_fd();
+        assert!(
+            held_by_child(None).contains(&number),
+            "the control child must hold fd {number}"
+        );
+        let held_after_refusal = held_by_child_after(move || {
+            install_filter(&program)?;
+            // SAFETY: getdents64 with no buffer; the filter answers before the
+            // kernel looks at the descriptor.
+            let refused = unsafe {
+                libc::syscall(libc::SYS_getdents64, -1, std::ptr::null_mut::<u8>(), 0usize)
+            };
+            filter_in_force(refused)?;
+            // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
+            unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }
+        });
+        assert_eq!(held_after_refusal, [0, 1, 2]);
+        drop(held);
+    }
+
+    /// `F_GETFD` refused with `EPERM` (and `close_range` with it, so the
+    /// walk runs): the descriptor may be open, so the mark fails and the exec
+    /// does not happen, instead of reading the refusal as a closed descriptor
+    /// and handing the box whatever it was. Only `EBADF` means closed.
+    #[test]
+    fn a_refused_f_getfd_fails_the_mark() {
+        let program = eperm_filter(&[
+            (libc::SYS_close_range, None),
+            (libc::SYS_fcntl, Some(libc::F_GETFD)),
+        ]);
+        let held = inheritable_fd();
+        let mut command = std::process::Command::new("/bin/true");
+        let closure = move || -> std::io::Result<()> {
+            install_filter(&program)?;
+            // SAFETY: F_GETFD on stdin only reads its flags.
+            let refused = unsafe { libc::fcntl(0, libc::F_GETFD) };
+            filter_in_force(libc::c_long::from(refused))?;
+            // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
+            unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }?;
+            // A mark that passed despite the refusal: report it as such rather
+            // than exec, so the outcome does not depend on what the exec does
+            // under the filter.
+            Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+        };
+        // SAFETY: the closure makes only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(closure);
+        }
+        let error = command.spawn().expect_err("the closure never execs");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EPERM),
+            "the refused F_GETFD must fail the mark: {error}"
+        );
+        drop(held);
+    }
+
+    /// The other side of [`a_refused_f_getfd_fails_the_mark`]: a descriptor
+    /// that is not open (`EBADF`) is no error.
+    #[test]
+    fn a_closed_descriptor_is_no_error() {
+        // SAFETY: far above any descriptor this test binary opens; F_GETFD on
+        // it is `EBADF` and nothing is changed.
+        unsafe { mark_fd_cloexec(1 << 19) }.expect("a closed descriptor is skipped");
+    }
+
+    /// Marked, not closed: the spawn's own pipe still carries a failed exec
+    /// back, so a missing program is `ENOENT` to the caller, not a child that
+    /// vanished.
+    #[test]
+    fn a_failed_exec_is_still_reported() {
+        let mut command = std::process::Command::new("/nonexistent/program-1341");
+        // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| mark_fds_cloexec_from(FIRST_UNHANDED_FD));
+        }
+        let error = command.spawn().expect_err("the program does not exist");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
     }
 }

@@ -840,11 +840,16 @@ pub(crate) struct SandboxLauncher {
     /// its watcher appends each listen it publishes to the audit log under
     /// it, the one the session's runtime expose path audits in (NET-046).
     pub(crate) state_dir: std::path::PathBuf,
-    /// The proxy's root certificate, PEM-encoded, that this launch adds to
-    /// the box's own trust store (BEP-011), as
-    /// [`super::launch_root_certificate`] reads it from the box's record.
-    /// `None` for a box that gets no root.
-    pub(crate) root_certificate: Option<String>,
+    /// The CAs, each PEM-encoded, that this launch adds to the box's own
+    /// trust store (BEP-011), as [`super::launch_trust_cas`] reads them from
+    /// the box's stored spec and record. Empty for a box that trusts no
+    /// added CA.
+    pub(crate) trust_cas: Vec<String>,
+    /// The CAs, each PEM-encoded, that a launch on a microVM adds to the
+    /// VM's own trust store before it fetches anything for the box, as
+    /// [`super::launch_system_cas`] reads them. A launch on any other host
+    /// adds none.
+    pub(crate) system_cas: Vec<String>,
     /// The spec this launch starts the box from: its first process comes
     /// from here, through [`LaunchSpec::entrypoint`].
     pub(crate) spec: LaunchSpec,
@@ -1313,9 +1318,30 @@ impl BoxLauncher for SandboxLauncher {
         // The mount table the launch's classifier facts answer over, moved
         // out with it (see the field's doc).
         let classifier_mountinfo = self.classifier_mountinfo;
-        // BEP-011: the root this launch adds to the box's trust store, moved
+        // BEP-011: the CAs this launch adds to the box's trust store, moved
         // out with them for the env build below.
-        let root_certificate = self.root_certificate;
+        let trust_cas = self.trust_cas;
+        // The box's `trusted_cas` join the microVM's own store before
+        // anything is fetched for the box, so the daemon's fetches through
+        // a TLS-inspecting proxy trust them. A launch on any other host adds
+        // nothing around the box. The activation added them already, before
+        // it scaffolded and composed; this covers a start or resume, which
+        // composes nothing, and a VM restarted since. Idempotent.
+        if guest && !self.system_cas.is_empty() {
+            let system_cas = self.system_cas;
+            let box_id = session_id.to_string();
+            if let Err(error) = crate::traced::spawn_blocking(move || {
+                super::add_system_cas(&box_id, &system_cas);
+            })
+            .await
+            {
+                tracing::warn!(
+                    box_id = %session_id,
+                    %error,
+                    "could not add the box's trusted CAs to the VM's trust store"
+                );
+            }
+        }
         let net_switch = self.net_switch;
         let own_address = self.own_address;
         let box_addresses = self.box_addresses;
@@ -1758,10 +1784,11 @@ impl BoxLauncher for SandboxLauncher {
             if let Some(leaf) = leaf_guard.as_ref().and_then(BoxLeafGuard::get).cloned() {
                 env_args = env_args.with_classifier_leaf(leaf);
             }
-            // BEP-011: the build writes the root into the box's own bundle
-            // copy and hashed directory, and sets the trust variables.
-            if let Some(pem) = root_certificate {
-                env_args = env_args.with_root_certificate(pem);
+            // BEP-011: the build writes the box's CAs into its own bundle
+            // copy, its own files and hashed directory, and sets the trust
+            // variables.
+            if !trust_cas.is_empty() {
+                env_args = env_args.with_trust_cas(trust_cas);
             }
             let mut env = Box::pin(crate::env::Env::build(ctx, graph, env_args)).await?;
 

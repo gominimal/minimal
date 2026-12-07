@@ -457,6 +457,67 @@ async fn tar_zst_with_modes(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     encoder.into_inner()
 }
 
+/// A workspace file keeps the mode it has on the host. `0o664` is the
+/// default under umask `002`; unpacking it as `0o644` would drop the
+/// group write bit the user set.
+#[tokio::test]
+async fn stream_workspace_files_preserves_entry_modes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let session_id = client
+        .call::<CreateSession>(&req("stream-test", "/tmp"))
+        .await
+        .unwrap()
+        .id;
+
+    let payload = tar_zst_with_modes(&[
+        ("shared.txt", b"shared\n", 0o664),
+        ("open.txt", b"open\n", 0o666),
+        ("setup.sh", b"#!/bin/sh\n", 0o775),
+    ])
+    .await;
+
+    let channel = client
+        .open_subsystem(
+            STREAM_WORKSPACE_FILES,
+            &[(MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
+        )
+        .await;
+    let mut stream = channel.into_stream();
+    stream.write_all(&payload).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut trailing = Vec::new();
+    stream.read_to_end(&mut trailing).await.unwrap();
+
+    let mngr = server.state.sessions_manager().await;
+    let handle = mngr
+        .get_session(BoxKeyPredicate::Id(session_id))
+        .await
+        .unwrap()
+        .expect("freshly-created session should be retrievable");
+    let paths = handle.paths().await.unwrap();
+    let working = paths.working.as_utf8_path();
+
+    let mode_of = async |rel: &str| {
+        tokio::fs::metadata(working.join(rel))
+            .await
+            .unwrap_or_else(|e| panic!("uploaded file `{rel}` should exist: {e}"))
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+
+    assert_eq!(mode_of("shared.txt").await, 0o664, "group write survives");
+    assert_eq!(mode_of("open.txt").await, 0o666, "other write survives");
+    assert_eq!(
+        mode_of("setup.sh").await,
+        0o775,
+        "group write and exec survive"
+    );
+}
+
 /// An entry's permission bits reach the staged file, so a patched
 /// script stays executable and a patched secret stays private. The
 /// `0o600` case is the one that proves the mode is applied
@@ -534,15 +595,21 @@ async fn stream_workspace_patches_preserves_entry_modes() {
 /// changing the body, which is how the forged-header case is
 /// reproduced.
 async fn tar_zst_raw(entries: &[(&str, &[u8], async_tar::EntryType, Option<u64>)]) -> Vec<u8> {
-    let mut tar = async_tar::Builder::new(Vec::new());
+    // Written by hand: `async_tar::Builder` refuses a body whose length
+    // differs from the header's size.
+    let mut tar_bytes = Vec::new();
     for (path, contents, entry_type, declared_size) in entries {
         let mut header = async_tar::Header::new_gnu();
+        header.set_path(path).unwrap();
         header.set_size(declared_size.unwrap_or(contents.len() as u64));
         header.set_mode(0o644);
         header.set_entry_type(*entry_type);
-        tar.append_data(&mut header, path, *contents).await.unwrap();
+        header.set_cksum();
+        tar_bytes.extend_from_slice(header.as_bytes());
+        tar_bytes.extend_from_slice(contents);
+        tar_bytes.resize(tar_bytes.len().next_multiple_of(512), 0);
     }
-    let tar_bytes = tar.into_inner().await.unwrap();
+    tar_bytes.resize(tar_bytes.len() + 1024, 0);
     let mut encoder = async_compression::tokio::write::ZstdEncoder::new(Vec::new());
     encoder.write_all(&tar_bytes).await.unwrap();
     encoder.shutdown().await.unwrap();
@@ -3966,6 +4033,115 @@ async fn own_ip_session(client: &mut TestClient, name: &str, policy: BoxPolicy) 
     own_ip_create_reply(client, name, policy).await.id
 }
 
+/// gominimal/minimal#3957: a box is named by its `box_id`, which a VM
+/// guest's record holds apart from its record id. `GetEffectiveSessionPolicy`
+/// and `GetLiveIngress` answer for that id over the wire, as `ShowBox`
+/// does, so `min box show` reads the ports of a VM guest. The record id
+/// still answers, and an id no record names is still not found.
+#[tokio::test]
+async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let egress = EgressPolicy {
+        allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
+        allow_dns_hosts: None,
+        allow_protocols: None,
+        deny_subnets: None,
+    };
+    // A finalized box, which a restart keeps (an unfinalized one it drops).
+    let id = client
+        .call::<CreateSession>(&CreateSessionRequest::new(
+            "guest-views",
+            HostAbsPath::try_new("/uwu").unwrap(),
+            NetworkMode::HostNet,
+            BoxPolicy::new(Some(egress.clone()), None),
+        ))
+        .await
+        .unwrap()
+        .id;
+    crate::test_harness::unwrap_ready(
+        client
+            .call::<minimald_rpc::ConfigureLoadout>(&minimald_rpc::ConfigureLoadoutRequest {
+                session_id: id,
+                contribution: Default::default(),
+            })
+            .await
+            .unwrap(),
+    );
+    assert!(matches!(
+        client
+            .call::<minimald_rpc::FinalizeSession>(&minimald_rpc::FinalizeSessionRequest {
+                session_id: id,
+                report_shared_port_collisions: false,
+            })
+            .await,
+        minimald_rpc::Errorable::Ok(_)
+    ));
+    server
+        .state
+        .sessions_manager()
+        .await
+        .shutdown(true)
+        .await
+        .expect("a forced shutdown has nothing left to refuse it");
+    drop(client);
+    let state = server.into_state_dir();
+
+    // The record a VM guest has: a `box_id` apart from its record id.
+    let box_id = SessionId::mint();
+    assert_ne!(box_id, id);
+    let store = crate::store::Store::init(
+        paths::DaemonAbsPath::try_new(state.path().to_str().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let handle = store
+        .find(crate::store::RecordPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the record is retained");
+    let mut record = handle.record().await.unwrap();
+    record.box_id = Some(box_id);
+    handle.write(record).await.unwrap();
+    drop(store);
+
+    let server = TestServer::new_in(state).await;
+    let mut client = server.connect().await;
+    for asked in [box_id, id] {
+        let reply = client
+            .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(asked))
+            .await;
+        let minimald_rpc::Errorable::Ok(reply) = reply else {
+            panic!("the policy of {asked} is not found: {reply:?}");
+        };
+        assert!(
+            matches!(
+                &reply.egress,
+                EffectiveEgress::Declared(declared)
+                    if declared.allow_subnets == egress.allow_subnets
+            ),
+            "the policy of {asked}: {:?}",
+            reply.egress
+        );
+        // A stopped box publishes nothing, so the list is empty, but the
+        // box is found.
+        let live = client
+            .call::<minimald_rpc::GetLiveIngress>(&minimald_rpc::GetLiveIngressRequest::Id(asked))
+            .await;
+        let minimald_rpc::Errorable::Ok(live) = live else {
+            panic!("the live ingress of {asked} is not found: {live:?}");
+        };
+        assert!(live.is_empty(), "{live:?}");
+    }
+    let stranger = SessionId::mint();
+    assert!(matches!(
+        client
+            .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(stranger))
+            .await,
+        minimald_rpc::Errorable::Err { .. }
+    ));
+}
+
 /// NET-074/NET-075: `GetEffectiveSessionPolicy` answers, over the real
 /// SSH wire, what the gate enforces. The wire half asserts the reply the
 /// shipped phase resolves — in force, so `deny_all` — and the in-force
@@ -5020,6 +5196,53 @@ async fn list_sessions_reports_box_address_and_posture() {
             at_fallback: Some(true),
         }
     );
+
+    // gominimal/minimal#3937: `ListBoxes` and `ShowBox` carry the same
+    // facts and the same enforcement on each box's own entry, so
+    // `min box list` and `min box show` show what `min ls` showed.
+    let boxes = match client
+        .call::<minimald_rpc::ListBoxes>(&minimald_rpc::ListBoxesRequest::default())
+        .await
+    {
+        minimald_rpc::Errorable::Ok(reply) => reply.boxes,
+        minimald_rpc::Errorable::Err { error } => panic!("ListBoxes failed: {error}"),
+    };
+    for id in [own_id, host_id, none_id] {
+        let session = listed
+            .sessions
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("{id} in ListSessions"));
+        let enforcement = session.host_ip_enforcement;
+        let title = session
+            .attrs
+            .as_ref()
+            .and_then(|attrs| attrs.title.as_ref())
+            .map(|title| title.value.clone());
+        let last_activity = session
+            .attrs
+            .as_ref()
+            .and_then(|attrs| attrs.last_stdout.or(attrs.last_stdin));
+        let entry = boxes
+            .iter()
+            .find(|entry| entry.box_id == id)
+            .unwrap_or_else(|| panic!("{id} in ListBoxes"));
+        assert_eq!(entry.network, Some(facts(id)), "ListBoxes: {id}");
+        assert_eq!(entry.host_ip_enforcement, enforcement, "ListBoxes: {id}");
+        assert_eq!(entry.title, title, "ListBoxes: {id}");
+        assert_eq!(entry.last_activity, last_activity, "ListBoxes: {id}");
+        let shown = match client
+            .call::<minimald_rpc::ShowBox>(&minimald_rpc::ShowBoxRequest { id })
+            .await
+        {
+            minimald_rpc::Errorable::Ok(reply) => reply.record,
+            minimald_rpc::Errorable::Err { error } => panic!("ShowBox failed: {error}"),
+        };
+        assert_eq!(shown.network, Some(facts(id)), "ShowBox: {id}");
+        assert_eq!(shown.host_ip_enforcement, enforcement, "ShowBox: {id}");
+        assert_eq!(shown.title, title, "ShowBox: {id}");
+        assert_eq!(shown.last_activity, last_activity, "ShowBox: {id}");
+    }
 
     // The posture agrees with the reply `min session policy` reads.
     let policy = client

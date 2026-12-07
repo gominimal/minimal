@@ -248,6 +248,13 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    /// Records `port` as the port the hostname proxy serves on, as a daemon
+    /// that started its proxy does, so `ListSessions` reports it. A harness
+    /// server never starts the proxy itself.
+    pub async fn set_hostname_proxy_port(&self, port: u16) {
+        self.state.set_hostname_proxy_port(port).await;
+    }
+
     /// Spins up a fresh server backed by an empty tempdir. The tempdir
     /// lives as long as the [`TestServer`].
     pub async fn new() -> Self {
@@ -429,6 +436,17 @@ impl TestServer {
     /// project seeds it here, between `CreateSession` and `ConfigureLoadout`,
     /// exactly where a real client streams its files up.
     pub async fn seed_workspace_mfile(&self, session_id: boxes::SessionId, contents: &str) {
+        tokio::fs::write(
+            self.workspace_dir(session_id).await.join(mfile::MFILE_NAME),
+            contents,
+        )
+        .await
+        .expect("seeding the workspace mfile should succeed");
+    }
+
+    /// The daemon-side tree of the box `session_id`: the files a removal
+    /// deletes.
+    pub async fn workspace_dir(&self, session_id: boxes::SessionId) -> std::path::PathBuf {
         let mngr = self.state.sessions_manager().await;
         let paths = mngr
             .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
@@ -438,12 +456,7 @@ impl TestServer {
             .paths()
             .await
             .expect("the session actor should be live");
-        tokio::fs::write(
-            paths.working.as_utf8_path().join(mfile::MFILE_NAME),
-            contents,
-        )
-        .await
-        .expect("seeding the workspace mfile should succeed");
+        paths.working.as_utf8_path().as_std_path().to_path_buf()
     }
 }
 
@@ -826,10 +839,21 @@ pub async fn create_configured_session(
     name: &str,
     project: &str,
 ) -> SessionId {
-    use minimald_rpc::{
-        ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, FinalizeSession,
-        FinalizeSessionRequest,
-    };
+    let id = create_unfinalized_session(client, name, project).await;
+    finalize_configured_session(client, id).await;
+    id
+}
+
+/// [`create_configured_session`] up to, but not including, the finalize:
+/// the box is composed and its tree exists, as after the client's
+/// workspace upload. A test seeds the tree here, so the files are part of
+/// the box as created, then calls [`finalize_configured_session`].
+pub async fn create_unfinalized_session(
+    client: &mut TestClient,
+    name: &str,
+    project: &str,
+) -> SessionId {
+    use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&create_session_req(name, project))
         .await
@@ -844,6 +868,12 @@ pub async fn create_configured_session(
             .await
             .unwrap(),
     );
+    id
+}
+
+/// Finalizes the box `id` that [`create_unfinalized_session`] created.
+pub async fn finalize_configured_session(client: &mut TestClient, id: SessionId) {
+    use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};
     // Empty composition → no patches. FinalizeSession short-
     // circuits the marker check in that case (there's nothing to
     // upload), so calling it directly is fine.
@@ -859,7 +889,6 @@ pub async fn create_configured_session(
             panic!("FinalizeSession failed in create_configured_session: {error}");
         }
     }
-    id
 }
 
 #[cfg(test)]

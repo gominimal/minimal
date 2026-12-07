@@ -42,6 +42,7 @@ pub(crate) use box_verbs::{daemon_host_kind, vm_host_control_sock, withdraw_box_
 // The `min box spec` render, for the in-process daemon tests.
 #[cfg(test)]
 pub(crate) use box_spec::box_spec_to;
+pub(crate) use box_spec::one_line_string;
 
 pub use admin::*;
 pub use auth::{cmd_auth_login, cmd_auth_logout, cmd_auth_status};
@@ -52,6 +53,7 @@ pub use finalize_install::*;
 pub use list::*;
 pub use net::*;
 pub use project::*;
+pub use secret::SecretRuleConflict;
 pub use secret::{cmd_secret_list, cmd_secret_rm, cmd_secret_set};
 pub use session::*;
 pub use types::{BoxTypeNotFound, BoxTypesCause, BoxTypesInvalid};
@@ -1877,7 +1879,8 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,
@@ -1885,6 +1888,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         super::withdraw_interrupted_box(Some(control_sock), &record, &guard.host_ip_box_id).await;
         let requests = server.join().unwrap();

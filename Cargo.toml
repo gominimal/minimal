@@ -60,7 +60,7 @@ package.rust-version = "1.95"
 # (scripts/next-version.sh). `scripts/next-version.sh --check` (the
 # workspace `package_version` test, `just check-version`) fails the PR that
 # leaves it stale or not strictly greater than the newest v* tag.
-package.version = "0.8.0"
+package.version = "0.9.0"
 
 # Workspace lint policy. A crate opts in with `[lints] workspace = true`.
 #
@@ -129,7 +129,7 @@ aes-gcm = "0.11"
 anyhow = "1.0"
 arbitrary = "1"
 async-compression = { version = "0.4", features = ["tokio", "zstd", "zstdmt"] }
-async-tar = { version = "0.6", default-features = false, features = ["runtime-tokio"] }
+async-tar = { version = "0.7", default-features = false, features = ["runtime-tokio"] }
 base64 = "0.23"
 blake3 = { version = "1", features = ["serde"] }
 # WireGuard mesh peer (Unit 4, behind the `networking-wg` feature). Pure-Rust
@@ -152,8 +152,7 @@ either = { version = "1.17", default-features = false }
 flate2 = "1.1"
 futures = "0.3"
 generational-arena = {version = "0.2", features = ["serde"] }
-getrandom = "0.3"
-google-cloud-gax = "1.13"
+getrandom = "0.4"
 google-cloud-auth = "1.15"
 google-cloud-storage = "1.17"
 
@@ -174,7 +173,7 @@ indicatif = "0.18"
 indoc = "^2.0"
 inquire = { version = "0.9", default-features = false, features = ["crossterm", "fuzzy"] }
 insta = "1.48"
-jaq-all = "0.3.0"
+jaq-all = "0.4.0"
 json-subscriber = "0.3"
 libc = "0.2"
 lzma-rs = "0.3"
@@ -195,9 +194,10 @@ opentelemetry-appender-tracing = "0.33"
 tracing-opentelemetry = "0.34"
 # `socket` + `time`: the guest's vsock timekeep listener binds an AF_VSOCK
 # datagram socket and steps CLOCK_REALTIME from the host's updates.
-nix = { version = "0.31", features = ["fs", "sched", "socket", "time", "user"] }
+nix = { version = "0.32", features = ["fs", "sched", "socket", "time", "user"] }
 nutype = { version = "0.8", features = ["serde"] }
-object = { version = "0.40", default-features = false, features = ["archive", "elf", "read_core", "std"] }
+object = { version = "0.41", default-features = false, features = ["archive", "elf", "read_core", "std"] }
+openssl-probe = "0.2"
 oci-spec = "0.10"
 p256 = { version = "0.14", features = ["ecdh"] }
 path-absolutize = "4.0"
@@ -209,7 +209,6 @@ rayon = "1.12"
 ratatui = "0.30"
 regex = "1" # keep in sync with nickel-lang-core
 reqwest = { version = "0.13.4", features = ["stream"], default-features = false } # keep in sync with google-cloud-gax
-rustc-hash = "2.1.3"
 serde = { version = "1.0", features = ["derive", "rc"] } # Keep within the same minor version as nickel-lang-core
 prost = "0.14"
 prost-build = "0.14"
@@ -224,7 +223,7 @@ serde_json_lenient = { version = "0.2" }
 serial_test = "4"
 sha2 = "0.11"
 shlex = "2.0"
-size = "0.5"
+size = "0.6"
 smallvec = {version = "1.15", features = ["serde"]}
 # The userspace TCP/IP stack the Box Egress Proxy's host leg runs over
 # (`net::bep_host` in `minvmd`): Ethernet medium, IPv4, and the TCP/UDP/ICMP
@@ -234,7 +233,7 @@ smallvec = {version = "1.15", features = ["serde"]}
 # adapters — the frames arrive over the shuttle's channels, not a host
 # interface.
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp", "iface-max-addr-count-4"] }
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tar = "0.4"
 tempfile = "3.27"
 tokio = { version = "1.53", features = ["full"] }
@@ -257,6 +256,8 @@ unicode-width = "0.2"
 url = "2" # keep in sync with reqwest
 uuid = { version = "1.24", features = ["v4", "v7", "serde"] }
 vt100 = { version = "0.16.2" }
+# Reads and checks the CA certificates a box trusts (`mfile::trusted_ca`).
+x509-parser = "0.18"
 zeroize = "1"
 zstd = "0.14"
 

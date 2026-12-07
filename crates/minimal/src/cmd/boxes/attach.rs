@@ -986,7 +986,8 @@ impl AttachVerb {
         }
     }
 
-    /// The only Box Type the verb sees, or `None` for every type.
+    /// The type noun whose boxes the verb sees, or `None` for every type.
+    /// A noun covers its own type and the types built on it (BCLI-030).
     fn box_type(self) -> Option<&'static str> {
         match self {
             Self::SessionAttach => Some(boxes::SESSION_BOX_TYPE),
@@ -1004,7 +1005,7 @@ impl AttachVerb {
             boxes: listing.boxes.clone().map(|boxes| {
                 boxes
                     .into_iter()
-                    .filter(|entry| entry.box_type.as_deref() == Some(box_type))
+                    .filter(|entry| entry.is_of_type_noun(box_type))
                     .collect()
             }),
         }
@@ -1142,7 +1143,7 @@ async fn attach_command(
     let here = match &scope {
         Some(scope) => Some(scope.clone()),
         None => crate::attach::cwd_host_path(global)
-            .and_then(|cwd| box_list_scope(cwd.as_ref()))
+            .and_then(|cwd| box_list_scope_quiet(cwd.as_ref()))
             .inspect_err(|e| tracing::info!("attach: no project root here: {e:#}"))
             .ok(),
     };

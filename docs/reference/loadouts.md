@@ -6,7 +6,7 @@ description: "Per-developer loadout reference: the loadout TOML schema, config-d
 # Loadouts
 
 A loadout is a per-developer bundle of packages, environment variables, file
-patches, and lifecycle hooks that the [`min` session CLI](./cli-min.md) layers
+patches, lifecycle hooks, and trusted CA certificates that the [`min` session CLI](./cli-min.md) layers
 into the sessions it activates. The project's
 [`minimal.toml`](./minimal-dot-toml.md) describes what every contributor's
 session needs; a loadout carries what *you* want on top (your editor,
@@ -114,8 +114,8 @@ on_activate = { type = "inline", value = "hx --grammar fetch >/dev/null 2>&1 || 
 ```
 
 `[[lifecycle_hooks]]` is top-level here because this is a loadout; in a
-project `minimal.toml` the same hooks nest under `[session]`, written
-`[[session.lifecycle_hooks]]`.
+project `minimal.toml` the same hooks nest under `[defaults.session]`, written
+`[[defaults.session.lifecycle_hooks]]`.
 
 Saved as `<config>/minimal/loadouts/dev.toml`, this is applied with
 `min session start --loadout dev`, or automatically via
@@ -211,11 +211,26 @@ for the rule on every surface that accepts the form.
 
 #### Retired keys {#retired-var-keys}
 
-Older loadouts set variables in a `[vars]` table, and names that were not
-POSIX-shaped in a `[[vars_lenient]]` table. Both keys are retired. A
-loadout that sets either one fails the start, and `min box spec <entry>`,
-with exit code 3. The error names the file, the table and the key. Move
-the variables to `[env_vars]`.
+A 0.7 loadout sets variables in a `[vars]` table, and names that were not
+POSIX-shaped in a `[[vars_lenient]]` table. Release 0.8 reads `[vars]` as
+`[env_vars]`. It reads each `[[vars_lenient]]` entry as `<name> = <value>`
+in `[env_vars]`. Each time it reads one of these keys, the start prints a
+hint that names the loadout file and the change to make.
+`min box spec <entry>` prints the same hint. Release 0.9.0 and later refuse
+both keys with exit code 3 and the same hint. To fix a loadout, rename
+`[vars]` to `[env_vars]`.
+
+`[env_vars]` refuses a name that is not POSIX-shaped. So 0.8 refuses a
+`[[vars_lenient]]` name such as `A-B` with exit code 3, and the error names
+the variable. Rename the variable to a POSIX-shaped name, such as `A_B`.
+Then update each script and file that reads the old name.
+
+A name that `[env_vars]` and `[vars]` both set must have one value. Two
+different values fail the start with exit code 3. The error names the file
+and the variable.
+
+`minimal.toml` reads its own `vars` and `vars_lenient` the same way. See
+[Legacy tables](./minimal-dot-toml.md#legacy).
 
 A name in `[env_vars]` that is empty, holds any other character, or
 starts with a digit fails in the same way, with exit code 3. The error
@@ -449,6 +464,32 @@ always destroyable.
 removed. A hook file that still declares it is rejected with an error
 pointing at `on_destroy`.
 
+### `trusted_cas` - CA certificates your boxes trust {#trusted_cas}
+
+_Optional_
+
+CA certificates that a box with this loadout trusts beside the public roots
+its packages install. Each item names one source, as in
+[`minimal.toml`](./minimal-dot-toml.md#trusted_cas): `keychain` (a
+certificate in your machine's native store, by name), `file` (a PEM or DER
+file) or `pem` (the PEM text, inline). A relative `file` path starts at the
+directory of the loadout file.
+
+```toml
+trusted_cas = [{ keychain = "Example Corp Root CA" }]
+```
+
+A loadout adds its certificates only to a box whose `loadout_mode` is
+`open`, and they join the ones the project names. The same checks apply as
+in `minimal.toml`, and a failed one ends the command with exit code 3,
+naming the loadout. A loadout cannot set `infrastructure_cas`, and a loadout
+that sets it fails with exit code 3.
+
+For a CA that every box you create needs, such as the root of your
+organization's TLS-inspecting proxy, use the `trusted_cas` of
+[`config.toml`](#client-config) instead: it applies whatever the box's
+`loadout_mode`.
+
 ### `follow_symlinks` - Symlink handling for patch sources {#follow_symlinks}
 
 _Optional_
@@ -528,6 +569,24 @@ follow_symlinks  = false
 A missing file is equivalent to the defaults; unknown keys are rejected so
 a typo (`[loadout]` for `[loadouts]`) fails loudly.
 
+The same `config.toml` takes a top-level `trusted_cas` list. Its CA
+certificates join every box you create, whatever its `loadout_mode`. Write
+the key before the first table of the file, or as `[[trusted_cas]]` tables:
+
+```toml
+trusted_cas = [{ keychain = "Example Corp Root CA" }]
+
+[loadouts]
+default_loadouts = ["helix"]
+```
+
+Each item takes exactly one of `keychain`, `file` or `pem`, as in
+[`minimal.toml`](./minimal-dot-toml.md#trusted_cas). A relative `file` path
+starts at the directory of the `config.toml` that names it. `min` reads the
+list of the organization's `/etc/minimal/config.toml` too, and a box gets
+the certificates of both files. `min box spec <ENTRY>` names the client
+configuration as the place that named each of them.
+
 ### Session keys {#session-keys}
 
 The detach chord is configurable. The leader key (the chord that enters
@@ -556,7 +615,7 @@ forward = "ctrl-]"
 | `leader` | `ctrl-]` | The chord that enters command mode, as a logical key name (`"ctrl-]"`, `"ctrl-^"`, `"d"`, …). Rejected loudly at load if termios-special (`ctrl-c`, `ctrl-w`, `ctrl-\`, … — consumed by the line discipline before the app) or wrapping-ambiguous (`ctrl-i` = TAB, `ctrl-m` = CR, …) |
 | `bell_on_leader` | `false` | Ring the terminal bell (BEL `0x07`) on entering command mode. The terminal renders it per its own bell config; minimal picks no modality |
 | `subcommands.detach` | `d` | The command-mode key that detaches the channel |
-| `subcommands.forward` | `ctrl-]` | The command-mode key that verbatim-forwards a leader byte down the PTY (for nested sessions). Defaults to the resolved `leader`, so a double-press forwards |
+| `subcommands.forward` | `ctrl-]` | The command-mode key that verbatim-forwards a leader byte down the PTY, to a program in the box that reads it. Defaults to the resolved `leader`, so a double-press forwards |
 
 Key names take one of two forms: `ctrl-<glyph>`, where the glyph is a single
 ASCII character in `@`..`~` (so `ctrl-2` and `ctrl-?` are rejected), or a
@@ -620,7 +679,7 @@ second only when `default_loadouts` is non-empty.
 
 At activation, the client composes the selected loadouts into a single
 contribution and ships it to the daemon, where it is merged with the
-project's contribution (the `[session]` block of the project's
+project's contribution (the `[defaults.session]` table of the project's
 `minimal.toml`, plus per-package contributions) into the session's final
 configuration. Merge semantics across all contributors:
 
@@ -635,6 +694,8 @@ configuration. Merge semantics across all contributors:
   a conflict.
 - **Lifecycle hooks** concatenate in declaration order; setup transitions
   run in that order and teardown transitions in reverse.
+- **Trusted CAs** deduplicate by certificate: a certificate that the project
+  and a loadout both name reaches the box once.
 
 Two loadouts with the same name cannot be applied together.
 

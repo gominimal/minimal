@@ -246,6 +246,81 @@ fn injected_process_joins_an_isolated_network_namespace() {
     );
 }
 
+/// The shell walk that reports which descriptors below 1024 the shell holds.
+/// `[` is a builtin, so each probe reads the shell's own table and the walk
+/// opens nothing itself.
+const HELD_FDS: &str =
+    "n=0; while [ $n -lt 1024 ]; do [ -e /proc/self/fd/$n ] && echo $n; n=$((n+1)); done";
+
+/// A process injected into a session holds its standard streams and nothing
+/// else (inbox#1341): not a descriptor the daemon held without close-on-exec
+/// when it started the shim, and not the shim's own pidfd.
+#[test]
+#[ignore = "unshares namespaces; gated on MINIMALD_NSENTER_TEST"]
+fn injected_process_holds_only_its_standard_streams() {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    if !gated() {
+        return;
+    }
+
+    let mut sandboxed = sandbox(false);
+    let leader = session_leader_pid(sandboxed.id()).expect("resolving the session program's pid");
+
+    // A descriptor this process holds without close-on-exec, as the daemon
+    // held the host switch's shuttle connections.
+    let null = std::fs::File::open("/dev/null").expect("opening /dev/null");
+    // SAFETY: `F_DUPFD` copies a descriptor this test owns; the copy does not
+    // carry close-on-exec.
+    let raw = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 64) };
+    assert!(raw >= 64, "F_DUPFD: {}", std::io::Error::last_os_error());
+    // SAFETY: `raw` is the new descriptor `fcntl` just returned.
+    let held = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    let report = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "the walk failed: {:?}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.parse::<i32>().expect("a descriptor number"))
+            .collect::<Vec<_>>()
+    };
+    // The control: a child this process starts directly holds the descriptor,
+    // so the walk can see one.
+    let direct = report(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", HELD_FDS])
+            .output()
+            .expect("running the walk directly"),
+    );
+    let injected = report(
+        Injection::new(leader, "/bin/sh", ["-c", HELD_FDS])
+            .with_shim(shim())
+            .command()
+            .expect("building the injected command")
+            .output()
+            .expect("running the injected command"),
+    );
+
+    let _ = sandboxed.kill();
+    let _ = sandboxed.wait();
+    drop(held);
+
+    assert!(
+        direct.contains(&raw),
+        "the control child must hold fd {raw}, got {direct:?}"
+    );
+    assert_eq!(
+        injected,
+        [0, 1, 2],
+        "an injected process must hold its standard streams and nothing else"
+    );
+}
+
 /// Every box has its own IPC namespace, so a process injected into a session
 /// has to land in the session's, never stay in the daemon's: the injected
 /// process reports the session program's IPC namespace, and an object one

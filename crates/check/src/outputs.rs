@@ -25,7 +25,7 @@ impl crate::GraphBasedChecker for OutputTypesValid {
         _ot: Option<OpTracker>,
     ) -> Result<CheckResult, Error> {
         let cache = ctx.cache.clone();
-        let mut result = CheckResult {
+        let result = CheckResult {
             verdict: CheckVerdict::Skip,
             check: "output types valid".into(),
             err: vec![],
@@ -43,27 +43,86 @@ impl crate::GraphBasedChecker for OutputTypesValid {
                 return Ok(result); // skip, we need the build
             }
         };
-        let build = graph.get(&bsr).unwrap();
-        let spec_hash = graph.spec_hash(&bsr);
-        let cached_build = if let Ok(cached_build) = cache.read_dir(&spec_hash) {
+        // Copy out what the walk needs, so the guard drops before it.
+        let scan = OutputTypesScan {
+            outputs: graph
+                .get(&bsr)
+                .unwrap()
+                .outputs
+                .iter()
+                .map(|(name, output)| (name.clone(), output.clone()))
+                .collect(),
+            arch: graph.target().arch().clone(),
+            spec_hash: graph.spec_hash(&bsr),
+            cache,
+            check_cache: ctx.check_cache.clone(),
+            cancel: ctx.cancel.clone(),
+        };
+        drop(graph);
+        let span = tracing::Span::current();
+        // The closure's error is a `String`: `Error` is not `Send`, and a
+        // blocking task's result must be, as `MissingRuntimeDeps` does it.
+        crate::poll_timing::spawn_blocking(move || {
+            let _enter = span.enter();
+            scan.verdict(result).map_err(|e| format!("{e}"))
+        })
+        .await
+        .map_err(|e| Error::Other(anyhow!(e)))?
+        .map_err(|e| Error::Other(anyhow!(e)))
+    }
+}
+
+/// One package's output-types walk: its outputs in declaration order, the
+/// target arch, what names its cached build, the cache, the check cache and
+/// the cancel token. Built under the graph's guard, run on the blocking pool
+/// without it: the walk opens and ELF-parses every output file, about half a
+/// millisecond each from a cold page cache.
+struct OutputTypesScan {
+    outputs: Vec<(String, BuildOutput)>,
+    arch: Arch,
+    spec_hash: common::SpecHash,
+    cache: Cache<LocalDir>,
+    check_cache: std::sync::Arc<CheckCache>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl OutputTypesScan {
+    /// Skip for a package with no cached build; otherwise pass, or fail
+    /// naming every output file whose type its output does not allow.
+    /// `Error::Cancelled` once the cancel token fires, before the cache is
+    /// read or before any output file: a cancelled walk never passes.
+    fn verdict(&self, result: CheckResult) -> Result<CheckResult, Error> {
+        self.walk(result, &|| self.cancel.is_cancelled())
+    }
+
+    /// [`Self::verdict`], asking `stop` before the cache is read and before
+    /// each output file, so a test can fire the token partway through.
+    fn walk(&self, mut result: CheckResult, stop: &dyn Fn() -> bool) -> Result<CheckResult, Error> {
+        if stop() {
+            return Err(Error::Cancelled);
+        }
+        let cached_build = if let Ok(cached_build) = self.cache.read_dir(&self.spec_hash) {
             cached_build
         } else {
             return Ok(result); // skip, we need the cached build
         };
 
         result.verdict = CheckVerdict::Pass;
-        for (name, output) in &build.outputs {
+        for (name, output) in &self.outputs {
             let glob = output.glob();
-            for path in ctx
+            for path in self
                 .check_cache
                 .match_files_for_glob(cached_build.path(), glob)?
                 .iter()
             {
+                if stop() {
+                    return Err(Error::Cancelled);
+                }
                 let data = crate::open_output(path)
                     .map_err(|e| Error::IO("reading output file", path.to_path_buf(), e))?;
                 match (object::File::parse(&data), output) {
                     (Ok(f), BuildOutput::Binary { .. } | BuildOutput::Library { .. }) => {
-                        match (f.architecture(), graph.target().arch()) {
+                        match (f.architecture(), &self.arch) {
                             (object::Architecture::Aarch64, Arch::Arm64) => {}
                             (object::Architecture::X86_64, Arch::Amd64) => {}
                             (elf_arch, graph_arch) => {
@@ -163,7 +222,7 @@ impl crate::GraphBasedChecker for MissingRuntimeDeps {
         let cancel = ctx.cancel.clone();
         let span = tracing::Span::current();
 
-        tokio::task::spawn_blocking(move || {
+        crate::poll_timing::spawn_blocking(move || {
             let _enter = span.enter();
             (move || -> Result<CheckResult, Error> {
             crate::bail_if_cancelled(&cancel)?;
@@ -455,7 +514,7 @@ impl crate::GraphBasedChecker for OutputsFreeOfDetbuild {
         let span = tracing::Span::current();
         // The closure's error is a `String`: `Error` is not `Send`, and a
         // blocking task's result must be, as `MissingRuntimeDeps` does it.
-        tokio::task::spawn_blocking(move || {
+        crate::poll_timing::spawn_blocking(move || {
             let _enter = span.enter();
             scan.verdict(result).map_err(|e| format!("{e}"))
         })
@@ -1139,6 +1198,176 @@ mod tests {
             result.verdict,
             result.err
         );
+
+        std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
+    }
+
+    /// A binary output that is neither an ELF file nor a `#!` script fails
+    /// `output types valid`, naming the file, while a script beside it passes.
+    /// The walk that reads them runs on the blocking pool, so a measured
+    /// check counts it as offloaded work rather than as time it held the
+    /// polling thread.
+    #[tokio::test]
+    async fn output_types_valid_fails_a_malformed_binary_off_the_polling_thread() {
+        let tmpdir = make_tmp_dir("types_malformed");
+        let ctx = make_ctx(&tmpdir, vec![]);
+        let graph = pkg_with_executable_output("malformed");
+        staged_build(&ctx, &graph, "malformed", |root| {
+            std::fs::write(root.join("bin/tool"), b"not an executable")
+                .expect("write malformed binary");
+            std::fs::write(root.join("bin/run"), b"#!/bin/sh\necho hi\n").expect("write script");
+        })
+        .await;
+
+        let guard = graph.read().await;
+        let (result, timing) = crate::poll_timing::poll_timed(
+            true,
+            OutputTypesValid.check(&ctx, "malformed".to_string(), &tmpdir, guard, None),
+        )
+        .await;
+        let result = result.expect("check should not error");
+        assert!(
+            matches!(result.verdict, CheckVerdict::Fail),
+            "{:?} {:?}",
+            result.verdict,
+            result.err
+        );
+        assert_eq!(
+            result.err.len(),
+            1,
+            "only bin/tool is malformed: {:?}",
+            result.err
+        );
+        assert!(
+            result.err[0].contains("bin/tool") && result.err[0].contains("is malformed"),
+            "{:?}",
+            result.err
+        );
+        assert!(
+            timing.offloaded.wall > std::time::Duration::ZERO,
+            "the walk ran on the blocking pool: {timing:?}"
+        );
+
+        std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
+    }
+
+    /// A package with one executable output, `bin/*` declared `OutputBin`,
+    /// for the output-types tests. Unlike `pkg_with_bin_output`'s
+    /// `OutputData`, a file there must be an ELF binary or a `#!` script.
+    fn pkg_with_executable_output(name: &str) -> Arc<RwLock<Graph>> {
+        graph_with_pkg(&format!(
+            r#"
+            let {{BuildSpec, OutputBin, ..}} = import "minimal.ncl" in
+            {{
+                name = "{name}",
+                build_deps = [],
+                cmd = "",
+                outputs = {{
+                    bin = {{glob = "bin/*", allow_missing_interpreter = false}} | OutputBin,
+                }},
+            }} | BuildSpec
+            "#
+        ))
+    }
+
+    /// The output-types walk `OutputTypesValid` would run for `pkg`, with a
+    /// fresh cancel token of its own.
+    async fn output_types_scan(
+        ctx: &CheckCtx,
+        graph: &Arc<RwLock<Graph>>,
+        pkg: &str,
+    ) -> OutputTypesScan {
+        let g = graph.read().await;
+        let bsr = *g.by_name(pkg).expect("pkg in graph");
+        OutputTypesScan {
+            outputs: g
+                .get(&bsr)
+                .unwrap()
+                .outputs
+                .iter()
+                .map(|(name, output)| (name.clone(), output.clone()))
+                .collect(),
+            arch: g.target().arch().clone(),
+            spec_hash: g.spec_hash(&bsr),
+            cache: ctx.cache.clone(),
+            check_cache: ctx.check_cache.clone(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    fn output_types_result() -> CheckResult {
+        CheckResult {
+            verdict: CheckVerdict::Skip,
+            check: "output types valid".into(),
+            err: vec![],
+        }
+    }
+
+    /// A token that has fired before the walk starts ends it in
+    /// `Error::Cancelled`, even for a cached build with no output files,
+    /// which uncancelled passes.
+    #[tokio::test]
+    async fn output_types_valid_cancelled_before_the_cache_read_never_passes() {
+        let tmpdir = make_tmp_dir("types_cancel_first");
+        let ctx = make_ctx(&tmpdir, vec![]);
+        let graph = pkg_with_executable_output("empty");
+        staged_build(&ctx, &graph, "empty", |_| {}).await;
+        let scan = output_types_scan(&ctx, &graph, "empty").await;
+
+        let open = scan
+            .verdict(output_types_result())
+            .expect("uncancelled walk");
+        assert!(
+            matches!(open.verdict, CheckVerdict::Pass),
+            "{:?}",
+            open.verdict
+        );
+
+        scan.cancel.cancel();
+        let got = scan.verdict(output_types_result());
+        assert!(matches!(got, Err(Error::Cancelled)), "got {got:?}");
+
+        std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
+    }
+
+    /// A token that fires after the first of two output files has been read
+    /// ends the walk in `Error::Cancelled` before the second is read, never
+    /// in the `Pass` the two scripts earn uncancelled.
+    #[tokio::test]
+    async fn output_types_valid_cancelled_mid_walk_never_passes() {
+        let tmpdir = make_tmp_dir("types_cancel_mid");
+        let ctx = make_ctx(&tmpdir, vec![]);
+        let graph = pkg_with_executable_output("two");
+        staged_build(&ctx, &graph, "two", |root| {
+            std::fs::write(root.join("bin/a"), b"#!/bin/sh\necho a\n").expect("write a");
+            std::fs::write(root.join("bin/b"), b"#!/bin/sh\necho b\n").expect("write b");
+        })
+        .await;
+        let scan = output_types_scan(&ctx, &graph, "two").await;
+
+        let open = scan
+            .verdict(output_types_result())
+            .expect("uncancelled walk");
+        assert!(
+            matches!(open.verdict, CheckVerdict::Pass),
+            "{:?} {:?}",
+            open.verdict,
+            open.err
+        );
+
+        // Asked once before the cache read, then once per file: the third
+        // ask, before the second file, fires the token.
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 3 {
+                scan.cancel.cancel();
+            }
+            scan.cancel.is_cancelled()
+        };
+        let got = scan.walk(output_types_result(), &stop);
+        assert!(matches!(got, Err(Error::Cancelled)), "got {got:?}");
+        assert_eq!(asked.get(), 3, "the walk went on after the token fired");
 
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }

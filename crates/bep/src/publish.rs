@@ -39,9 +39,10 @@ pub struct PublishedKey {
     pub public: String,
     /// The key's fingerprint, as [`ProxyPublicKey::kid`] computes it.
     pub kid: String,
-    /// The store that holds the key: `keychain`, `tpm` or `secret-service`,
-    /// as [`HeldKey::store`] names it. `None` in a file that an older `bep`
-    /// published, and for a key that no host store holds.
+    /// The store that holds the key: `keychain`, `tpm`, `secret-service`,
+    /// `file-store-tpm` or `file-store-file`, as [`HeldKey::store`] names
+    /// it. `None` in a file that an older `bep` published, and for a key
+    /// that no host store holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
 }
@@ -60,6 +61,17 @@ impl PublishedKey {
     #[must_use]
     pub fn in_secret_service(&self) -> bool {
         self.store.as_deref() == Some("secret-service")
+    }
+
+    /// The store of a software key on Linux, which a program running as
+    /// the user can copy: Secret Service, or Minimal's encrypted file store
+    /// with the backend of its key. `None` for a key in the TPM or the keychain.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[must_use]
+    pub fn software_place(&self) -> Option<crate::secret_items::Place> {
+        self.store
+            .as_deref()
+            .and_then(crate::secret_items::Place::from_name)
     }
 
     /// Whether both entries name the same key. The store is left out, so an

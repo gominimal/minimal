@@ -1295,10 +1295,10 @@ impl BoxActor {
             .as_utf8_path()
             .as_std_path()
             .join("archives");
-        // Arm the workspace baseline once, before this session's first host
-        // launches; a host rebuilt on reattach reuses it rather than
-        // re-snapshotting the already-modified workspace. See
-        // [`WorkspaceBaseline`].
+        // The workspace baseline is armed at finalize. An actor that did not
+        // finalize the box arms it here, before its first host launches. A
+        // host rebuilt on reattach reuses it rather than re-snapshotting the
+        // already-modified workspace. See [`WorkspaceBaseline`].
         let delta = match &self.workspace_baseline {
             WorkspaceBaseline::Armed(delta) => delta.clone(),
             WorkspaceBaseline::Unarmed => {
@@ -1653,6 +1653,42 @@ impl BoxActor {
         };
         self.held_spec = Some(spec.clone());
         Ok(spec)
+    }
+
+    /// On a microVM, adds the CAs of the creating client's configuration to
+    /// the VM's own trust store, so the fetches the activation makes for
+    /// the box (the default blueprint's package repo, the compose's
+    /// checkouts) trust them. Anything that goes wrong here is logged, and
+    /// the activation goes on.
+    pub(super) async fn add_trusted_cas_to_vm_store(&mut self) {
+        if !crate::guest::is_microvm_daemon() {
+            return;
+        }
+        let record = match self.record.record().await {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(
+                    box_id = %self.record.id(),
+                    %error,
+                    "could not read the record to add the box's trusted CAs to the VM's trust store"
+                );
+                return;
+            }
+        };
+        let cas = box_runtime::launch_system_cas(&record);
+        if cas.is_empty() {
+            return;
+        }
+        let box_id = self.record.id().to_string();
+        if let Err(error) =
+            crate::traced::spawn_blocking(move || box_runtime::add_system_cas(&box_id, &cas)).await
+        {
+            tracing::warn!(
+                box_id = %self.record.id(),
+                %error,
+                "could not add the box's trusted CAs to the VM's trust store"
+            );
+        }
     }
 
     /// Hands back this session's host, launching one if none is running.
@@ -3031,7 +3067,8 @@ mod quic443_cohort_tests {
             host_row_bound: false,
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             ends_with_run: false,
             box_type: None,
             parent: None,
@@ -3040,6 +3077,7 @@ mod quic443_cohort_tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         }
     }
 

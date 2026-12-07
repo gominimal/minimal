@@ -215,7 +215,7 @@ bep-replace-keys *args: bep-build minimal-cli
     done
     sealed=""
     if boxes=$("{{min-bin}}" ls --json); then
-      sealed=$(printf '%s\n' "$boxes" | jq -r '.sessions[]? | select(.status == "active" or .status == "stopped" or .status == "exited") | "\(.name // .id) (\(.id))"')
+      sealed=$(printf '%s\n' "$boxes" | jq -r '.[]? | select(.id != null) | select(.state == "pending" or .state == "materializing" or .state == "running" or .state == "stopped" or .state == "exited") | "\(.name // .id) (\(.id))"')
     else
       echo "Could not list the boxes, so this did not check which boxes hold values sealed to the old keys. Run \`min ls\`, then re-create each box created before this run." >&2
     fi
@@ -619,9 +619,15 @@ fuzz crate target *args: (_need "cargo-fuzz" "cargo install cargo-fuzz --locked"
 # `-E 'not binary(/_integration$/)'` stays one word (the macOS lane's unit step).
 #
 # Unit + in-process integration tests. CI: every lane's core-tests suite.
+#
+# Runs 2x the online CPUs as test threads, because many of the slowest tests
+# sleep on a deadline rather than use a CPU, and each holds a slot while it
+# waits. Set NEXTEST_TEST_THREADS to override; an explicit `--test-threads`
+# argument wins over both.
 [positional-arguments]
 test *args: _nextest
-    cargo nextest run {{scope}} {{ci-profile}} --locked --no-tests=fail "$@"
+    NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-$(( $(getconf _NPROCESSORS_ONLN) * 2 ))}" \
+        cargo nextest run {{scope}} {{ci-profile}} --locked --no-tests=fail "$@"
 
 # The tight loop while writing one test. Output is shown, so a test that prints
 # a measurement is readable without remembering `--no-capture`, and
@@ -666,6 +672,14 @@ test-ignored: _nextest
 [linux]
 test-tpm: _nextest
     scripts/bep-tpm-integration.sh
+
+# CI: ci-linux-native, through scripts/bep-tpm-integration.sh (`just test-tpm`),
+# which runs the same proofs among its own.
+#
+# The encrypted file store's TPM proofs, each against a swtpm of its own (needs swtpm).
+[linux]
+test-tpm-seal: _nextest
+    scripts/bep-tpm-seal.sh
 
 # COST: the first run compiles the workspace under emulation and can take an
 # hour+; later runs are incremental. HOME=/tmp: the container has no HOME.

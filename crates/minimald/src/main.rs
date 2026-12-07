@@ -14,7 +14,7 @@ mod logging;
 use logging::{DaemonLogger, LogMode};
 
 #[cfg(target_os = "linux")]
-use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
+use minimald::cloexec_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
 /// Base AF_VSOCK port the guest relay listens on when in vsock mode.
 ///

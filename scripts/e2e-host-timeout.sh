@@ -24,9 +24,9 @@ e2e_timeout() {
   shift
   local gnu=""
   if command -v timeout >/dev/null 2>&1; then
-    gnu=timeout
+    gnu="timeout"
   elif command -v gtimeout >/dev/null 2>&1; then
-    gnu=gtimeout
+    gnu="gtimeout"
   fi
   if [ -n "$gnu" ]; then
     if [ -z "$kill_after" ]; then

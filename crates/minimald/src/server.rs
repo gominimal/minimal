@@ -590,7 +590,7 @@ impl ServerState {
         // knows today (dirs). Additional flags (offline, stdlib
         // override, num-parallel-builds) will thread through from
         // the CLI as follow-up work; today the defaults hold.
-        let mctx_config = mctx::ConfigBuilder::new()
+        let mctx_config = crate::task_patches::config_builder()
             .with_cache_dir(minimal_cache_dir.as_utf8_path())
             .with_state_dir(minimal_state_dir.as_utf8_path())
             .with_daemon_id(daemon_id.clone())
@@ -1017,7 +1017,7 @@ impl ServerStateHandle {
 ///
 /// The russh stack is transport-agnostic, so any listener yielding an
 /// async byte stream works: a [`UnixListener`] for the native UDS daemon
-/// or a [`tokio_vsock::VsockListener`] for the in-VM (pid-1) guest.
+/// or a [`crate::cloexec_vsock::VsockListener`] for the in-VM (pid-1) guest.
 pub trait Listener: Send {
     /// The accepted connection's byte stream.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
@@ -1139,7 +1139,7 @@ impl Listener for UnixListener {
 /// device, fixed upstream by `0ecf4d5f7`); a socat relay was the prior
 /// workaround.
 #[cfg(target_os = "linux")]
-impl Listener for tokio_vsock::VsockListener {
+impl Listener for crate::cloexec_vsock::VsockListener {
     type Stream = tokio_vsock::VsockStream;
     type Addr = tokio_vsock::VsockAddr;
 
@@ -1147,7 +1147,7 @@ impl Listener for tokio_vsock::VsockListener {
     const IS_LOCAL: bool = true;
 
     async fn accept(&self) -> std::io::Result<(Self::Stream, Self::Addr)> {
-        tokio_vsock::VsockListener::accept(self).await
+        crate::cloexec_vsock::VsockListener::accept(self).await
     }
 
     /// The vsock listener serves only the host (NET-139): a vsock listener
@@ -2146,9 +2146,14 @@ impl HostProxyStartup {
 /// Logs, once at the proxy's startup, when the port it bound is not the
 /// port the switch's node-address opening was built with (design §7.1): an
 /// unpinned daemon that found the default busy and took an OS-chosen port,
-/// or a pinned `0`. The opening is re-pointed to the bound port, but a box
-/// reads it once, when it attaches, so a box that attached before the proxy
-/// was serving keeps the old opening until it reattaches or restarts.
+/// or a pinned `0`. The opening is re-pointed to the bound port, and no box
+/// is ever compiled against the port it moved off: a box that attaches
+/// before the bind waits for it for a bounded time and gets the bound port,
+/// or, past the deadline, no opening at all
+/// ([`crate::net::hostname_proxy_serving_port`]). Boxes left with none are counted
+/// and warned about once the proxy serves
+/// ([`ServerStateHandle::set_switch_hostname_proxy_port`]), and the busy
+/// default is warned about at the bind, so this note is informational.
 /// Returns whether it logged.
 #[cfg(target_os = "linux")]
 fn note_switch_opening_moved(opening: Option<u16>, bound_port: u16) -> bool {
@@ -2156,13 +2161,12 @@ fn note_switch_opening_moved(opening: Option<u16>, bound_port: u16) -> bool {
         return false;
     }
     let opening = opening.map_or_else(|| "none".to_string(), |port| port.to_string());
-    tracing::warn!(
+    tracing::info!(
         bound_port,
         opening_port = %opening,
         "hostname proxy bound port {bound_port}, not the switch opening's port \
-         {opening}: boxes attached from now on compile the opening at port \
-         {bound_port}; a box attached earlier cannot reach the hostname proxy \
-         until it reattaches or restarts"
+         {opening}: every box attached from now on compiles its node-address opening \
+         at port {bound_port}"
     );
     true
 }
@@ -2319,14 +2323,14 @@ async fn write_proxy_port_held_report<W: tokio::io::AsyncWrite + Unpin>(
 #[cfg(target_os = "linux")]
 async fn report_publish_outcome(payload: &[u8], label: &str) {
     use tokio::io::AsyncWriteExt;
-    use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
+    use tokio_vsock::{VMADDR_CID_HOST, VsockAddr};
 
     const MAX_ATTEMPTS: u32 = 5;
     const BACKOFF: Duration = Duration::from_millis(100);
 
     let addr = VsockAddr::new(VMADDR_CID_HOST, VM_HOST_MARKER_PORT);
     for attempt in 1..=MAX_ATTEMPTS {
-        match VsockStream::connect(addr).await {
+        match crate::cloexec_vsock::connect(addr).await {
             Ok(mut stream) => {
                 if let Err(error) = stream.write_all(payload).await {
                     tracing::warn!(
