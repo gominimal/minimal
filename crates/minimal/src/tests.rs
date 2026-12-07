@@ -7415,6 +7415,7 @@ mod mint_tests {
                 "codeload.github.com".into(),
             ],
             stance,
+            owner: None,
         }
     }
 

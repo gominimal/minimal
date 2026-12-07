@@ -4108,7 +4108,7 @@ impl BoxRegistry {
         let mut wait = Duration::from_millis(100);
         loop {
             let error = {
-                let mut pending = self.proxy_forgets.turn();
+                let pending = self.proxy_forgets.turn();
                 let skipped: BTreeSet<String> = pending.iter().copied().map(box_id_hex).collect();
                 let ids: Vec<String> = self
                     .live_box_ids()
@@ -4142,21 +4142,8 @@ impl BoxRegistry {
                             boxes = count,
                             "named the live boxes to the Box Egress Proxy"
                         );
-                        pending.retain(|box_id| {
-                            let id = box_id_hex(*box_id);
-                            match send_control(path, "forget_box", &id) {
-                                Ok(()) => false,
-                                Err(error) => {
-                                    tracing::warn!(
-                                        box_id = %id,
-                                        %error,
-                                        "the Box Egress Proxy did not forget an ended box again; \
-                                         the next live box list leaves it out"
-                                    );
-                                    true
-                                }
-                            }
-                        });
+                        drop(pending);
+                        self.send_pending_forgets(path, listening);
                         return;
                     }
                     Err(error) => error,
@@ -4187,6 +4174,37 @@ impl BoxRegistry {
                      client key of a box that ended with no forget stays in use"
                 );
                 return;
+            }
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(LIVE_BOXES_RETRY_MAX);
+        }
+    }
+
+    /// Sends the forget of each box whose forget is pending
+    /// ([`ProxyForgets`]) to the proxy at `path`, after it took the live box
+    /// list. It sends the failed ones again while `listening` says the proxy
+    /// still listens, waiting longer between rounds, up to
+    /// [`LIVE_BOXES_RETRY_MAX`]. Until a forget reaches it, the proxy keeps
+    /// the ended box registered and its client key in use (#4077).
+    fn send_pending_forgets(&self, path: &std::path::Path, listening: &dyn Fn() -> bool) {
+        let mut wait = Duration::from_millis(100);
+        loop {
+            {
+                let mut pending = self.proxy_forgets.turn();
+                pending.retain(|box_id| {
+                    send_control(path, "forget_box", &box_id_hex(*box_id)).is_err()
+                });
+                if pending.is_empty() {
+                    return;
+                }
+                if !listening() {
+                    tracing::warn!(
+                        boxes = pending.len(),
+                        "the Box Egress Proxy stopped before it forgot each ended box; the \
+                         next live box list leaves them out"
+                    );
+                    return;
+                }
             }
             std::thread::sleep(wait);
             wait = (wait * 2).min(LIVE_BOXES_RETRY_MAX);
@@ -16419,6 +16437,35 @@ mod tests {
                     "owner": "vm.sock",
                 }),
                 serde_json::json!({"op": "forget_box", "box_id": "62".repeat(16)}),
+            ]
+        );
+        assert!(registry.proxy_forgets.turn().is_empty());
+    }
+
+    // #4077: a pending forget the proxy refuses after it took the list is
+    // sent again while the proxy listens, until the proxy takes it.
+    #[test]
+    fn a_refused_forget_is_sent_again_while_the_proxy_listens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let registry = BoxRegistry::new(SUBNET).with_proxy_control(Some(path.clone()));
+        registry.proxy_forgets.turn().insert([0x64; 16]);
+        let server = stub_control(
+            &path,
+            &[
+                "{\"ok\":true}\n",
+                "{\"ok\":false,\"error\":\"busy\"}\n",
+                "{\"ok\":true}\n",
+            ],
+        );
+        registry.send_live_boxes(Some("vm.sock"), &|| true);
+        let forget = serde_json::json!({"op": "forget_box", "box_id": "64".repeat(16)});
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                serde_json::json!({"op": "live_boxes", "box_ids": [], "owner": "vm.sock"}),
+                forget.clone(),
+                forget,
             ]
         );
         assert!(registry.proxy_forgets.turn().is_empty());

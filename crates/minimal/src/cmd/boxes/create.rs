@@ -4409,6 +4409,19 @@ fn hand_minted(
     Ok(())
 }
 
+/// The owner a box registers under at the Box Egress Proxy (#4077): the
+/// listener of the proxy that the VM host starts, beside its `bep.log`
+/// (`proxy_log`, [`proxy_log_path`]) in the host directory. That VM host's
+/// minvmd names the same path as the owner of its live box list, so only
+/// its list drops the box's kept registration after a restart.
+fn proxy_owner(proxy_log: Option<&std::path::Path>) -> Option<String> {
+    proxy_log.and_then(std::path::Path::parent).map(|dir| {
+        dir.join(paths::BEP_LISTENER_FILE)
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
 /// Mints each GitHub grant's sign-in reference for the box `box_id`, and
 /// registers the box's declared egress and stance with the Box Egress
 /// Proxy (BEP-005). Then it mints a store handle for each of `stores`, and
@@ -4489,11 +4502,12 @@ fn mint_grants(
         );
     };
     let now = since.as_secs();
+    let owner = proxy_owner(proxy_log);
     let mut minted = if grants.is_empty() {
         // A box with store references only needs no sign-in: it registers
         // its egress and stance here, as the GitHub mint does.
         let box_hex = crate::mint::box_id_hex(&box_id).map_err(mint_error)?;
-        if let Err(error) = control.register_box(&box_hex, &egress, stance) {
+        if let Err(error) = control.register_box(&box_hex, &egress, stance, owner.as_deref()) {
             if !matches!(error, MintError::NotRunning { .. }) {
                 drop(ProxyRegistration::new(control_path.clone(), &box_id).map_err(mint_error)?);
             }
@@ -4506,6 +4520,7 @@ fn mint_grants(
             grants,
             egress,
             stance,
+            owner,
         };
         mint_and_register(
             &bep::signin::HostKeychain,
@@ -7686,6 +7701,20 @@ mod tests {
     use super::*;
     use boxes::DynamicIngress;
 
+    // #4077: a box registers under its VM host's proxy listener, the
+    // `gvproxy-bep.sock` beside `bep.log` in the host directory, the path
+    // minvmd starts the proxy on and names as its list's owner.
+    #[test]
+    fn a_box_registers_under_its_vm_hosts_proxy_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = minimal_client::resolve_host_dir(Some(dir.path()), true).unwrap();
+        assert_eq!(
+            proxy_owner(proxy_log_path(Some(dir.path())).as_deref()),
+            Some(host.join("gvproxy-bep.sock").to_string_lossy().into_owned())
+        );
+        assert_eq!(proxy_owner(None), None);
+    }
+
     /// A start refusal escapes the control characters of every entry name
     /// it prints, so a name from `minimal.toml` cannot move the cursor.
     #[test]
@@ -9464,7 +9493,7 @@ mod tests {
         let key = crate::mint::ClientKey::generate().unwrap();
         let mut client = crate::mint::ControlClient::connect(&path).unwrap();
         client
-            .register_box(BOX_HEX, &["api.openai.com".into()], Stance::OwnIp)
+            .register_box(BOX_HEX, &["api.openai.com".into()], Stance::OwnIp, None)
             .unwrap();
         let minted = crate::mint::mint_store_members(
             &identity,

@@ -1602,9 +1602,6 @@ fn serve<K: CaKey + Send + Sync + 'static>(
         let control_socket = wiring
             .control(&control, log, &dir, key_bound)
             .map_err(|err| format!("bep did not listen on {}: {err}", control.display()))?
-            // The VM host that starts this proxy names its listener as the
-            // owner of its live box list (#4077).
-            .with_owner(args.listener.to_string_lossy())
             .with_rotation(ca)
             .with_recertification(store_admission);
         tracing::info!(
@@ -2609,6 +2606,7 @@ mod tests {
                 box_id: BOX.into(),
                 egress: vec!["api.github.com".into()],
                 stance: Stance::OwnIp,
+                owner: None,
             },
         )
         .await;
@@ -2805,6 +2803,7 @@ mod tests {
                     box_id: box_id.into(),
                     egress: vec!["github.com".into(), "api.github.com".into()],
                     stance: Stance::OwnIp,
+                    owner: None,
                 },
             )
             .await;
@@ -2954,6 +2953,7 @@ mod tests {
                 box_id: BOX.into(),
                 egress: vec!["api.openai.com".into()],
                 stance: Stance::OwnIp,
+                owner: None,
             },
         )
         .await;

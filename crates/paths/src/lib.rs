@@ -158,6 +158,10 @@ pub fn try_minimal_state_dir() -> Option<DaemonAbsPath> {
 /// File name of the daemon SSH socket in a host dir. Served by
 /// native minimald or by the minvmd host↔guest bridge — one endpoint either way.
 pub const SSH_SOCK_FILE: &str = "ssh.sock";
+/// File name of the Box Egress Proxy's listener socket in a VM host dir.
+/// The VM host names this path as the owner of its `live_boxes` list, and
+/// the client names it as the owner of each box it registers there.
+pub const BEP_LISTENER_FILE: &str = "gvproxy-bep.sock";
 /// File name of the SSH `known_hosts` in a host dir, recording the
 /// daemon's host key under the `local-<kind><instance>` hostname. Written at
 /// startup by native minimald, and by minvmd from the guest's boot beacon.

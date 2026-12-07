@@ -1290,7 +1290,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             // nothing does, nothing binds the pool either (`bep_box_source`
             // below), so a box's connection to the proxy's address is
             // reset, the acceptor-down answer the pool is specified to give.
-            let proxy_sock = switch_sock.with_file_name("gvproxy-bep.sock");
+            let proxy_sock = switch_sock.with_file_name(paths::BEP_LISTENER_FILE);
             // MINVMD_BEP_STUB is the e2e lane's flag and nothing else's: it
             // is what puts a stand-in acceptor at the path the wire names,
             // so the lane can read what a delivery presents — and the bind
