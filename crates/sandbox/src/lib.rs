@@ -535,9 +535,9 @@ pub const START_GATE_NAME: &str = "minimal-start-gate";
 /// follow whatever it left. This directory is the daemon's: mode 0700, never
 /// given to the box's ids, and bound into the box as a mountpoint of its own,
 /// which the box can neither rename nor unlink, and as a uid other than its
-/// owner cannot traverse. Under an unprivileged daemon the box's kernel uid
-/// is the daemon's own, so the box can reach it as it reaches the rest of
-/// `/run`, which is the trust that path has always had.
+/// owner cannot traverse. Under an unprivileged daemon the box holds the
+/// daemon's own kernel uid, so it can reach this directory as it reaches the
+/// rest of `/run`.
 ///
 /// Spelled host-side by [`daemon_run_dir`] and in the box by
 /// `daemon_run_dir_in_box`.

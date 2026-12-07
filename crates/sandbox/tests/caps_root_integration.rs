@@ -872,9 +872,9 @@ async fn boxes_run_as_a_nonzero_kernel_uid() {
 /// Under a root daemon `/run/.minimal` is a 0700 directory the daemon owns, so
 /// the box uid cannot list it, while the environment socket beside it, which
 /// `Sandbox::new` gives to the box kernel ids, still connects. Under an
-/// unprivileged daemon the box's kernel uid is the daemon's own, which owns
-/// the directory, so the listing succeeds; that is the trust the native path
-/// has always had, and the proof says so rather than skip it.
+/// unprivileged daemon the box holds the daemon's own kernel uid, which owns
+/// the directory, so the listing succeeds, and the proof checks that rather
+/// than skip it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boxes_keep_their_parent_death_signal_and_not_the_daemon_run_dir() {
     if let Some(reason) = sandbox::user_namespaces_restriction() {
