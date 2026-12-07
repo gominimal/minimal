@@ -2131,8 +2131,9 @@ fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
 /// `fs.nr_open`, which systemd raises to about 2^30, and a billion `fcntl`
 /// calls would hold the spawn for minutes before the exec. Failing names the
 /// problem: the line the box's launch fails with says the hard limit is above
-/// 2^20 and how to lower it ([`cloexec_walk_refusal_hint`]). A walk that
-/// stopped at 2^20 would leave any descriptor above it open across the exec.
+/// 2^20, how to stop the daemon and how to lower the limit
+/// ([`cloexec_walk_refusal_hint`]). A walk that stopped at 2^20 would leave
+/// any descriptor above it open across the exec.
 ///
 /// # Safety
 ///
@@ -2186,10 +2187,12 @@ fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
         return None;
     }
     Some(
-        "the daemon's hard open-file limit is above 1048576, the bound of the descriptor walk \
-         used where neither close_range(2) nor /proc/self/fd is available; start the daemon \
-         with a hard open-file limit of at most 1048576 (LimitNOFILE=1048576 in its service \
-         unit, or ulimit -Sn 1048576 && ulimit -Hn 1048576 in the shell that starts it)",
+        "the daemon's hard open-file limit is above 1048576. On this host, a box starts only \
+         when that limit is at most 1048576. Stop the daemon with `min host stop <host>`, \
+         which stops each running box first. `min host list` names the host. Then lower both \
+         limits in the shell you run min from: ulimit -Sn 1048576 && ulimit -Hn 1048576. The \
+         next min command starts the daemon with them. A daemon that a service unit starts \
+         takes LimitNOFILE=1048576 in that unit instead.",
     )
 }
 
@@ -10107,21 +10110,36 @@ mod inherited_fd_tests {
     }
 
     /// The walk's refusal reaches the person with what it means and what to
-    /// do: the hard limit, the bound, and how to lower the limit. Any other
-    /// failure of the mark keeps its plain line.
+    /// do: the hard limit, the bound, how to stop the daemon that runs now,
+    /// and how to lower the limit it starts with next. Any other failure of
+    /// the mark keeps its plain line.
     #[test]
     fn the_walk_refusal_carries_a_hint_and_other_errors_do_not() {
         let hint = cloexec_walk_refusal_hint(&std::io::Error::from_raw_os_error(libc::EOVERFLOW))
             .expect("the walk's refusal is explained");
         for names in [
             "hard open-file limit is above 1048576",
-            "close_range(2)",
+            "`min host stop <host>`",
             "LimitNOFILE=1048576",
             // The soft limit first: a shell refuses a hard limit below the
             // soft limit in force, and leaves both unchanged.
             "ulimit -Sn 1048576 && ulimit -Hn 1048576",
         ] {
             assert!(hint.contains(names), "the hint names {names:?}: {hint}");
+        }
+        // A lower limit in a shell does not reach a daemon that already
+        // runs, so the stop comes before the limits.
+        assert!(
+            hint.find("min host stop") < hint.find("ulimit"),
+            "the hint stops the daemon before it lowers the limits: {hint}"
+        );
+        // The person needs the limit and the remedy, one fact per sentence,
+        // not the mechanism that refused.
+        for never in ["close_range", "/proc/self/fd", "walk", ";", "("] {
+            assert!(
+                !hint.contains(never),
+                "the hint does not say {never:?}: {hint}"
+            );
         }
         assert!(
             hint.contains(&(1u32 << 20).to_string()),
