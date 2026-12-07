@@ -2189,7 +2189,7 @@ fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
         "the daemon's hard open-file limit is above 1048576, the bound of the descriptor walk \
          used where neither close_range(2) nor /proc/self/fd is available; start the daemon \
          with a hard open-file limit of at most 1048576 (LimitNOFILE=1048576 in its service \
-         unit, or ulimit -Hn 1048576 in the shell that starts it)",
+         unit, or ulimit -Sn 1048576 && ulimit -Hn 1048576 in the shell that starts it)",
     )
 }
 
@@ -10117,6 +10117,9 @@ mod inherited_fd_tests {
             "hard open-file limit is above 1048576",
             "close_range(2)",
             "LimitNOFILE=1048576",
+            // The soft limit first: a shell refuses a hard limit below the
+            // soft limit in force, and leaves both unchanged.
+            "ulimit -Sn 1048576 && ulimit -Hn 1048576",
         ] {
             assert!(hint.contains(names), "the hint names {names:?}: {hint}");
         }
