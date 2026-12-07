@@ -484,9 +484,10 @@ pub(crate) async fn resolve_box_on_hosts(
     resolve_box_over(hosts, address, None, verb).await
 }
 
-/// Resolves `address` over `hosts`. With `box_type`, a running host's
-/// records of every other type are dropped first, so a type noun never
-/// reaches a box of another type. A host that is not running, and that a
+/// Resolves `address` over `hosts`. With `box_type`, a type noun, a running
+/// host's records that the noun does not cover are dropped first, so a type
+/// noun never reaches a box of another type. A noun covers its own type and
+/// the types built on it (BCLI-030). A host that is not running, and that a
 /// VM serves, lists the boxes its VM keeps on disk (NET-152). Those records
 /// carry no type, so every type noun sees them. A box resolved there is
 /// refused as on a stopped VM (NET-058).
@@ -510,7 +511,7 @@ pub(crate) async fn resolve_box_over(
             HostRead::Answered(boxes) => boxes.map(|records| match box_type {
                 Some(box_type) => records
                     .into_iter()
-                    .filter(|entry| entry.box_type.as_deref() == Some(box_type))
+                    .filter(|entry| entry.is_of_type_noun(box_type))
                     .collect(),
                 None => records,
             }),
@@ -653,6 +654,7 @@ fn stopped_vm_entries(vm: &client::VmSocket) -> Vec<minimald_rpc::BoxListingEntr
     crate::attach::stopped_vm_boxes(vm)
         .into_iter()
         .map(|held| minimald_rpc::BoxListingEntry {
+            type_root: None,
             title: None,
             last_activity: None,
             network: None,

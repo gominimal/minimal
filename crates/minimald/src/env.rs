@@ -3026,22 +3026,22 @@ fn start_dir_in_box(
 }
 
 /// The code `min task run` exits with when the task does not exist.
-const EXIT_NOT_FOUND: u8 = 4;
+pub(crate) const EXIT_NOT_FOUND: u8 = 4;
 /// The code `min task run` exits with when it refuses the task's arguments
 /// or an interactive task.
-const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_USAGE: u8 = 2;
 /// The code `min task run` exits with when `min` itself fails, before or
 /// around the task.
 const EXIT_MIN_FAILURE: u8 = 125;
 /// The code `min task run` exits with when the project configuration
 /// (`minimal.toml` or a package file) is not valid.
-const EXIT_CONFIG: u8 = 3;
+pub(crate) const EXIT_CONFIG: u8 = 3;
 
 /// The code a refused run exits with for the error that refused it: a
 /// configuration error (a package layer included) is [`EXIT_CONFIG`], a
 /// missing package, profile or stack is [`EXIT_NOT_FOUND`], and any other
 /// error is a failure of `min` itself.
-fn refusal_exit_code(e: &Error) -> u8 {
+pub(crate) fn refusal_exit_code(e: &Error) -> u8 {
     match e {
         Error::Config(_) | Error::Format(_) | Error::MFile(_) => EXIT_CONFIG,
         Error::Graph(g) => match **g {
@@ -4184,7 +4184,7 @@ exit $rc
         };
         assert_eq!(code, 0, "help should exit 0, got: {stdout} {stderr}");
         assert!(
-            stdout.contains("Usage: min package patched-build <package name>"),
+            stdout.contains("Usage: min package patched-build <pkg>"),
             "help should print usage on stdout, got: {stdout}"
         );
         assert!(
@@ -4208,7 +4208,7 @@ exit $rc
             };
             assert_eq!(code, 1, "`{args}` should exit 1, got: {stdout} {stderr}");
             assert!(
-                stderr.contains("Usage: min package patched-build <package name>"),
+                stderr.contains("Usage: min package patched-build <pkg>"),
                 "`{args}` should print usage, got: {stderr}"
             );
             assert!(
@@ -4276,60 +4276,75 @@ exit $rc
         install_min_helpers(rootfs).unwrap();
 
         for (args, code, stream, usage) in [
-            ("--help", 0, "stdout", "Usage: min <subcommand>"),
-            ("-h", 0, "stdout", "Usage: min <subcommand>"),
-            ("help", 0, "stdout", "Usage: min <subcommand>"),
+            ("--help", 0, "stdout", "Usage: min <command> [args]"),
+            ("-h", 0, "stdout", "Usage: min <command> [args]"),
+            ("help", 0, "stdout", "Usage: min <command> [args]"),
             (
                 "package --help",
                 0,
                 "stdout",
-                "Usage: min package <subcommand>",
+                "Usage: min package <command> [args]",
             ),
-            ("package -h", 0, "stdout", "Usage: min package <subcommand>"),
+            (
+                "package -h",
+                0,
+                "stdout",
+                "Usage: min package <command> [args]",
+            ),
             (
                 "package help",
                 0,
                 "stdout",
-                "Usage: min package <subcommand>",
+                "Usage: min package <command> [args]",
             ),
-            ("pkg --help", 0, "stdout", "Usage: min package <subcommand>"),
+            (
+                "pkg --help",
+                0,
+                "stdout",
+                "Usage: min package <command> [args]",
+            ),
             (
                 "task --help",
                 0,
                 "stdout",
-                "Usage: min task run <task name>",
+                "Usage: min task <command> [args]",
             ),
-            ("net --help", 0, "stdout", "Usage: min net expose <port>"),
+            ("net --help", 0, "stdout", "Usage: min net <command> [args]"),
             (
                 "add --help",
                 0,
                 "stdout",
-                "Usage: min add [--session|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <pkg>...",
             ),
             (
                 "add -h",
                 0,
                 "stdout",
-                "Usage: min add [--session|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <pkg>...",
             ),
             (
                 "add --build --help",
                 0,
                 "stdout",
-                "Usage: min add [--session|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <pkg>...",
             ),
             (
                 "add jq --help",
                 0,
                 "stdout",
-                "Usage: min add [--session|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <pkg>...",
             ),
-            ("run --help", 0, "stdout", "Usage: min task run <task name>"),
+            (
+                "run --help",
+                0,
+                "stdout",
+                "Usage: min task run <task> [args]",
+            ),
             (
                 "task run --help",
                 0,
                 "stdout",
-                "Usage: min task run <task name>",
+                "Usage: min task run <task> [args]",
             ),
             (
                 "search --help",
@@ -4347,58 +4362,78 @@ exit $rc
                 "package build --help",
                 0,
                 "stdout",
-                "Usage: min package build <packages>",
+                "Usage: min package build [--rebuild] [--verbose] <pkg>...",
             ),
             (
                 "package build foo --help",
                 0,
                 "stdout",
-                "Usage: min package build <packages>",
+                "Usage: min package build [--rebuild] [--verbose] <pkg>...",
             ),
             (
                 "package patched-build --help",
                 0,
                 "stdout",
-                "Usage: min package patched-build <package name>",
+                "Usage: min package patched-build <pkg>",
             ),
-            ("check --help", 0, "stdout", "Usage: min check"),
-            ("check foo --help", 0, "stdout", "Usage: min check"),
+            (
+                "check --help",
+                0,
+                "stdout",
+                "Usage: min check [--fix] [--packages] [--stacks] [<name>...]",
+            ),
+            (
+                "check foo --help",
+                0,
+                "stdout",
+                "Usage: min check [--fix] [--packages] [--stacks] [<name>...]",
+            ),
             (
                 "materialize --help",
                 0,
                 "stdout",
-                "Usage: min materialize --output <path> [--arch <arch>] <output name>",
+                "Usage: min materialize -o <path> [--arch <arch>] <output>",
             ),
             (
                 "materialize --output x --help",
                 0,
                 "stdout",
-                "Usage: min materialize --output <path> [--arch <arch>] <output name>",
+                "Usage: min materialize -o <path> [--arch <arch>] <output>",
             ),
             (
                 "materialize --arch x86_64 --help",
                 0,
                 "stdout",
-                "Usage: min materialize --output <path> [--arch <arch>] <output name>",
+                "Usage: min materialize -o <path> [--arch <arch>] <output>",
             ),
             (
                 "net expose --help",
                 0,
                 "stdout",
-                "Usage: min net expose <port>",
+                "Usage: min net expose [--public] <port>",
             ),
-            ("package", 1, "stderr", "Usage: min package <subcommand>"),
-            ("task", 1, "stderr", "Usage: min task run <task name>"),
-            ("net", 1, "stderr", "Usage: min net expose <port>"),
-            ("bogus", 1, "stderr", "Usage: min <subcommand>"),
+            (
+                "package",
+                1,
+                "stderr",
+                "Usage: min package <command> [args]",
+            ),
+            ("task", 1, "stderr", "Usage: min task <command> [args]"),
+            ("net", 1, "stderr", "Usage: min net <command> [args]"),
+            ("bogus", 1, "stderr", "Usage: min <command> [args]"),
             (
                 "package bogus",
                 1,
                 "stderr",
-                "Usage: min package <subcommand>",
+                "Usage: min package <command> [args]",
             ),
-            ("task bogus", 1, "stderr", "Usage: min task run <task name>"),
-            ("net bogus", 1, "stderr", "Usage: min net expose <port>"),
+            (
+                "task bogus",
+                1,
+                "stderr",
+                "Usage: min task <command> [args]",
+            ),
+            ("net bogus", 1, "stderr", "Usage: min net <command> [args]"),
         ] {
             let Some((stdout, stderr, exit)) = run_min_command(rootfs, args) else {
                 return;
@@ -4425,6 +4460,136 @@ exit $rc
                 "`{args}` must not reach the daemon, got: {stdout} {stderr}"
             );
         }
+    }
+
+    /// `min --help` opens with the usage line and groups the commands
+    /// under Packages, Project and Network. Each command's own help ends
+    /// with an example. None of them contacts the daemon.
+    #[test]
+    fn help_is_grouped_and_each_command_has_an_example() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let Some((stdout, stderr, code)) = run_min_command(rootfs, "--help") else {
+            return;
+        };
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        assert_eq!(stdout.lines().next(), Some("Usage: min <command> [args]"));
+        for heading in ["Packages:", "Project:", "Network:"] {
+            assert!(
+                stdout.lines().any(|l| l == heading),
+                "no `{heading}` heading in: {stdout}"
+            );
+        }
+        assert!(
+            stdout.contains("min pkg, min run and min search are short forms."),
+            "got: {stdout}"
+        );
+
+        for args in [
+            "add --help",
+            "package --help",
+            "package search --help",
+            "package build --help",
+            "package patched-build --help",
+            "task --help",
+            "task run --help",
+            "check --help",
+            "materialize --help",
+            "net --help",
+            "net expose --help",
+        ] {
+            let Some((stdout, stderr, code)) = run_min_command(rootfs, args) else {
+                return;
+            };
+            assert_eq!(code, 0, "`{args}`: {stdout} {stderr}");
+            assert!(
+                stdout.starts_with("Usage: min "),
+                "`{args}` should open with its usage line, got: {stdout}"
+            );
+            assert!(
+                stdout.contains("\nExample:\n  min "),
+                "`{args}` should give an example, got: {stdout}"
+            );
+            assert!(
+                !stderr.contains("RPC-CALLED"),
+                "`{args}` must not reach the daemon, got: {stderr}"
+            );
+        }
+    }
+
+    /// `min add --box`, a bare `min add` and `min package add --box` send
+    /// the `add-session` request, which records the packages in
+    /// `[defaults.session]`. None of them prints a hint.
+    #[test]
+    fn min_add_box_sends_add_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        for args in [
+            &["add", "--box", "jq", "ripgrep"][..],
+            &["add", "jq", "ripgrep"][..],
+            &["package", "add", "--box", "jq", "ripgrep"][..],
+        ] {
+            let Some((stdout, stderr, code, request)) =
+                run_min_against(rootfs, rootfs, args, &[], "done:\n")
+            else {
+                return;
+            };
+            assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+            assert_eq!(request, "add-session%jq ripgrep\n", "{args:?}");
+            assert!(stderr.is_empty(), "{args:?} printed: {stderr}");
+        }
+    }
+
+    /// `min add --session` is the 0.8 spelling of `--box`: it sends the
+    /// same request and prints one line on stderr that names the new
+    /// spelling with the packages filled in.
+    #[test]
+    fn min_add_session_still_works_and_prints_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let Some((stdout, stderr, code, request)) = run_min_against(
+            rootfs,
+            rootfs,
+            &["add", "--session", "jq", "ripgrep"],
+            &[],
+            "done:\n",
+        ) else {
+            return;
+        };
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        assert_eq!(request, "add-session%jq ripgrep\n");
+        assert_eq!(
+            stderr,
+            "min add --session is now --box. min add --box jq ripgrep does the same. \
+             0.9 removes --session.\n"
+        );
+    }
+
+    /// An unknown `min add` flag names the three flags and makes no
+    /// request.
+    #[test]
+    fn min_add_unknown_flag_names_box_build_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let Some((stdout, stderr, code, request)) =
+            run_min_against(rootfs, rootfs, &["add", "--bogus", "jq"], &[], "done:\n")
+        else {
+            return;
+        };
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        assert_eq!(
+            stderr,
+            "error: unknown flag '--bogus'. Expected --box, --build or --runtime.\n"
+        );
+        assert!(request.is_empty(), "sent: {request}");
     }
 
     /// Runs the installed `min` helper as a script in `cwd`, with a `socat`
@@ -5112,8 +5277,8 @@ exit $rc
         assert_eq!(sent, "exit:0\n");
     }
 
-    /// BCLI-010 (T62): a refusal for a project configuration error exits 3,
-    /// a missing package exits 4, and any other refusal exits 125.
+    /// T62: a refusal for a project configuration error exits 3, a missing
+    /// package exits 4, and any other refusal exits 125.
     #[test]
     fn refusal_exit_code_gives_a_config_error_exit_3() {
         let config = Error::Config(mctx::ConfigError::InvalidRemoteCacheUrl(String::new()));

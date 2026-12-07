@@ -144,6 +144,11 @@ pub struct LoadoutFile {
     /// it. It is read as `vars` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vars_lenient: Option<Vec<LenientVarEntry>>,
+    /// The raw `[network]` table (BOX-239): the services the loadout's tool
+    /// uses and two egress lists. Kept raw so the expansion can check its
+    /// keys and name the loadout in a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<toml::Value>,
 }
 
 /// A variable key of a 0.7 loadout file that this release reads as

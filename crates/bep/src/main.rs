@@ -180,6 +180,9 @@ fn main() -> ExitCode {
     // Service, for `bep`, `bep serve` and `bep --replace-key` alike.
     #[cfg(target_os = "linux")]
     {
+        // The proxy reads the encrypted file store at each request. It
+        // asks the TPM for the store's key once and keeps it in memory.
+        let _kept = bep::host_items::keep_store_key();
         match bep::linux_store::LinuxStore::at_home() {
             Some(store) => run(&store, &args),
             None => {
@@ -2826,13 +2829,17 @@ mod tests {
                 "{OPENAI_RULE}\n\
                  [secret-store-rules.leak]\n\
                  authorities = [\"api.github.com\"]\n\
-                 header = \"x-key\"\n\
-                 \n\
-                 [secret-store-rules.blocked]\n\
-                 authorities = [\"api.example.com\"]\n\
-                 header = \"x-key\"\n\
-                 action = \"deny\"\n"
+                 header = \"x-key\"\n"
             ),
+        )
+        .unwrap();
+        // Only the organization configuration keeps `action` (BEP-094).
+        std::fs::write(
+            &organization,
+            "[secret-store-rules.blocked]\n\
+             authorities = [\"api.example.com\"]\n\
+             header = \"x-key\"\n\
+             action = \"deny\"\n",
         )
         .unwrap();
         let rules = store_rules_in(&config, &organization);
@@ -3214,7 +3221,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         let organization = dir.path().join("organization.toml");
-        std::fs::write(&config, format!("{OPENAI_RULE}action = \"allow\"\n")).unwrap();
+        std::fs::write(&config, OPENAI_RULE).unwrap();
         assert_eq!(store_rules_in(&config, &organization).len(), 1);
         std::fs::write(
             &organization,

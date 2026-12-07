@@ -377,7 +377,7 @@ fn detect_resource_pool() -> Option<ResourcePool> {
         .get()
         .try_into()
         .ok()?;
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     system.refresh_memory();
     let memory_bytes = system.total_memory();
 
@@ -3345,17 +3345,22 @@ async fn unpack_workspace_files(
     // and by the guard's drop if this future never reaches the clear (a
     // panic in the unpack, or the task being torn down mid-stream).
     let upload = WorkspaceUploadInFlight::begin(session_handle).await?;
-    let unpacked = async_tar::Archive::new(async_compression::tokio::bufread::ZstdDecoder::new(
-        tokio::io::BufReader::new(IdleDeadline::new(
-            CountingReader {
-                inner: c.make_reader(),
-                count: Arc::clone(received),
-            },
-            WORKSPACE_UPLOAD_IDLE_TIMEOUT,
-        )),
-    ))
-    .unpack(paths.working.as_utf8_path())
-    .await;
+    // Mask 0 keeps the host file's group and other bits; async-tar's
+    // default mask of 0o022 would turn a 0o664 file into 0o644.
+    let unpacked =
+        async_tar::ArchiveBuilder::new(async_compression::tokio::bufread::ZstdDecoder::new(
+            tokio::io::BufReader::new(IdleDeadline::new(
+                CountingReader {
+                    inner: c.make_reader(),
+                    count: Arc::clone(received),
+                },
+                WORKSPACE_UPLOAD_IDLE_TIMEOUT,
+            )),
+        ))
+        .set_mask(0)
+        .build()
+        .unpack(paths.working.as_utf8_path())
+        .await;
     // The unpack error wins when both fail: a session destroyed mid-upload
     // fails the clear too, and "session is gone" would hide why the
     // unpack stopped.
@@ -4748,6 +4753,45 @@ mod admission_refusal_tests {
             } => {
                 assert!(error.contains("io.pty_enabled"), "{error}");
                 assert!(error.contains("No box was created."), "{error}");
+                assert_eq!(exit_code, Some(3), "{error}");
+                assert_eq!(code, None);
+                assert_eq!(hint, None);
+            }
+            CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
+        }
+        let mngr = server.state.sessions_manager().await;
+        assert!(mngr.list_boxes(None).await.unwrap().is_empty());
+    }
+
+    // BOX-001: a spec whose type is built on another built-in type than the
+    // creating verb's reaches the client with exit code 3 and its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verb_root_refusal_reply_carries_exit_code() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let mut req = create_session_req("ci-as-session", "/uwu");
+        req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+        req.spec = Some(serde_json_lenient::json!({
+            "v": 0,
+            "entry": "check",
+            "box": {"type": "ci"},
+            "type": {"root": "task"},
+            "install": {"packages": []},
+            "network": {"mode": "host_ip"},
+        }));
+        match client.call::<CreateSession>(&req).await {
+            CreateSessionReply::Err {
+                error,
+                code,
+                exit_code,
+                hint,
+            } => {
+                assert_eq!(
+                    error,
+                    "The box spec names the type `ci`, which extends the built-in type `task`, \
+                     and this command creates `session` boxes. No box was created. Run \
+                     `min task run check` to run a box of that type."
+                );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);
                 assert_eq!(hint, None);

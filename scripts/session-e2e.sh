@@ -122,6 +122,11 @@
 #                                    defaults.network: example.com reached,
 #                                    example.org refused at resolution
 #                                    (N176, gominimal/minimal#3990)
+#   project_task_box_type            a [boxes] entry of a project Box Type
+#                                    that extends task runs by min task run
+#                                    and min box start, and its box takes
+#                                    the type's defaults.network (BCLI-090,
+#                                    gominimal/minimal#3996)
 #   hooks                            lifecycle hooks, loadouts, patches, shells
 #   skip_scaffold                    the daemon-scaffolded blueprint upload lane
 #   sandbox                          interactive attach: in-sandbox `min add`
@@ -523,6 +528,7 @@ TASK_SEED_DIR="" # seeded by the `min task run` proof below; removed on teardown
 TN_SEED_DIR="" # seeded by the task-network proof below; removed on teardown
 PT_SEED_DIR="" # seeded by the project-Box-Type network proof below; removed on teardown
 PT_SIDS="" # the boxes the project-Box-Type network proof started; removed on teardown
+PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on teardown
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
 AE_SEED_DIR="" # seeded by the attach-end proof's restart step; removed on teardown
@@ -850,6 +856,24 @@ fi
 # orientation banner (built-in `default` loadout). An operator's own
 # `default_loadouts`/`default.toml` must not leak into the canonical proof.
 export XDG_CONFIG_HOME="$WORK/config"
+
+# BEP-105: a box that holds a [secrets] credential needs an approval for its
+# project, and a project file cannot supply one. The sessions below start
+# headless and cannot answer the question, so this runner's own policy file
+# allows every credential it holds, as a CI runner for trusted jobs does
+# (arch D6, "Deciding a credential"). Every write of user_policy.toml in this
+# script goes through e2e_policy, so no case drops the rule: it writes the
+# policy text it is given, if any, and then the rule.
+e2e_policy() {
+  mkdir -p "$XDG_CONFIG_HOME/minimal"
+  {
+    if [ "$#" -gt 0 ]; then
+      printf '%s\n' "$1"
+    fi
+    printf '[credential-rules]\naction_for_unspecified = "allow"\n'
+  } >"$XDG_CONFIG_HOME/minimal/user_policy.toml"
+}
+e2e_policy
 if [ -n "$E2E_VM" ]; then
   mkdir -p "$XDG_CONFIG_HOME/minimal"
   printf '[host-exposures]\ne2e = { proto = "tcp", port = %s }\n' "$E2E_HOST_EXPOSURE_PORT" \
@@ -1318,6 +1342,10 @@ teardown() {
   [ -n "$TN_SEED_DIR" ] && rm -rf "$TN_SEED_DIR"
   for pt_sid in $PT_SIDS; do mnl box rm --force "$pt_sid" >/dev/null 2>&1 || true; done
   [ -n "$PT_SEED_DIR" ] && rm -rf "$PT_SEED_DIR"
+  if [ -n "$PK_SEED_DIR" ]; then
+    for pk_box in e2e-pk-run e2e-pk-start; do mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true; done
+    rm -rf "$PK_SEED_DIR"
+  fi
   if [ -n "$TN_LISTENER_PID" ]; then
     kill "$TN_LISTENER_PID" 2>/dev/null || true
     TN_LISTENER_PID=""
@@ -1626,7 +1654,7 @@ fail() {
 # the other side.
 hook_allow() {
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[hooks]\nallow = ["%s"]\n' "$1" > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy "$(printf '[hooks]\nallow = ["%s"]' "$1")"
 }
 # `mktemp -d`, then resolve it. macOS's /tmp is a symlink to /private/tmp,
 # and `min session start` reports the project by its RESOLVED path —
@@ -7578,7 +7606,8 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   # against — not in the run's subshell, where it would reach `min` just the
   # same but read as an accident (SC2030).
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[vars]\nallow = ["E2E_INHERIT_MARKER"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy '[vars]
+allow = ["E2E_INHERIT_MARKER"]'
   export E2E_INHERIT_MARKER=hello-from-the-host
   env_out="$(cd "$TASK_SEED_DIR" && mnl task run e2e-envprint 2>"$WORK/env-inherit.err")"
   rc=$?
@@ -7608,7 +7637,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
 
   # Without the allow entry the var is refused at the policy gate, and the
   # error carries the `[vars] allow` snippet to paste.
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   export E2E_INHERIT_MARKER=hello-from-the-host
   (cd "$TASK_SEED_DIR" && mnl task run e2e-envprint >/dev/null 2>"$WORK/env-ungranted.err")
   rc=$?
@@ -8070,6 +8099,93 @@ fi
 }
 
 # ---------------------------------------------------------------------------
+# An entry of a project Box Type that extends `task` runs (BCLI-090,
+# BOX-233, gominimal/minimal#3996). The seed declares `ci`, a type that
+# extends `task` and whose `defaults.network` sets mode none, and the entry
+# `e2e-pt-check` of that type, declared as `[boxes.e2e-pt-check]`. Both
+# `min task run` and `min box start` run the entry: the daemon finds the
+# task in `[boxes]`, the run prints the task's output and exits 0, and each
+# box's stored spec has the type's network mode. No switch is needed: the
+# box has no network.
+proof_project_task_box_type() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::project task Box Type proof (BCLI-090)"
+  PK_SEED_DIR="$(mktemp -d /tmp/mnlk.XXXXXX)"
+  {
+    awk '
+      /^\[upstream\]/            { grab = 1; print; next }
+      grab && (/^$/ || /^\[/)    { exit }
+      grab                       { print }
+    ' "$ROOT/.minimal/minimal.toml"
+    printf '\n[stack]\nuse = "shell"\n'
+    printf '\n[box_types.ci]\nextends = "task"\n'
+    printf '\n[box_types.ci.defaults.network]\nmode = "none"\n'
+    printf '\n[boxes.e2e-pt-check]\ntype = "ci"\necho = "PT_TASK_OK"\n'
+  } > "$PK_SEED_DIR/minimal.toml"
+  mkdir "$PK_SEED_DIR/.git"
+  pk_cleanup() {
+    for pk_box in e2e-pk-run e2e-pk-start; do
+      mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true
+    done
+    rm -rf "$PK_SEED_DIR"; PK_SEED_DIR=""
+  }
+  # pk_mode_check <box>: the box's stored spec has the type's network mode.
+  pk_mode_check() {
+    local pk_spec pk_mode
+    pk_spec="$(mnl box spec "$1" -o json </dev/null 2>"$WORK/pk-spec.err")" || {
+      echo "::error::'min box spec $1 -o json' failed"
+      cat "$WORK/pk-spec.err" 2>/dev/null || true
+      pk_cleanup
+      fail
+    }
+    pk_mode="$(jq -r '.spec.network.mode' <<<"$pk_spec")"
+    if [ "$pk_mode" != "none" ]; then
+      echo "::error::BOX-233: the stored spec of $1 has network mode '$pk_mode', want 'none' from the defaults.network of its type ci"
+      printf '%s\n' "$pk_spec"
+      pk_cleanup
+      fail
+    fi
+  }
+
+  pk_out="$(cd "$PK_SEED_DIR" && mnl task run --name e2e-pk-run e2e-pt-check \
+    </dev/null 2>"$WORK/pk-run.err")" || {
+    echo "::error::'min task run e2e-pt-check' did not run the [boxes] entry of the type ci, which extends task"
+    echo "--- stderr ---"; cat "$WORK/pk-run.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  }
+  if [[ "$pk_out" != *PT_TASK_OK* ]]; then
+    echo "::error::'min task run e2e-pt-check' printed no PT_TASK_OK"
+    printf '%s\n' "$pk_out"
+    pk_cleanup
+    fail
+  fi
+  pk_mode_check e2e-pk-run
+  echo "min task run e2e-pt-check: PT_TASK_OK, network mode none"
+
+  pk_id="$(cd "$PK_SEED_DIR" && mnl box start --name e2e-pk-start e2e-pt-check \
+    </dev/null 2>"$WORK/pk-start.err")" || {
+    echo "::error::'min box start e2e-pt-check' did not start the [boxes] entry of the type ci, which extends task"
+    echo "--- stderr ---"; cat "$WORK/pk-start.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  }
+  pk_id="$(printf '%s\n' "$pk_id" | tail -n1 | tr -d '\r')"
+  if ! mnl box wait "$pk_id" </dev/null >/dev/null 2>"$WORK/pk-wait.err"; then
+    echo "::error::'min box wait $pk_id' did not end 0 for the task box of e2e-pt-check"
+    cat "$WORK/pk-wait.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  fi
+  pk_mode_check "$pk_id"
+  echo "min box start e2e-pt-check: box $pk_id ended 0, network mode none"
+  pk_cleanup
+  echo "project task Box Type proof OK (min task run and min box start run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
+  echo "::endgroup::"
+fi
+}
+
+# ---------------------------------------------------------------------------
 # Lifecycle-hooks proofs. These are the only coverage of hook execution that
 # goes through the real nsenter injection: the unit tests substitute a
 # host-side command builder for it, so a break in the injection, in the
@@ -8093,7 +8209,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     hook_seed_preamble
     # No shebang on the first hook: proves the POSIX-`sh` default.
     # `$MINIMAL_HOOK_EVENT` proves the metadata env reaches the hook.
-    printf '\n[[session.lifecycle_hooks]]\n'
+    printf '\n[[defaults.session.lifecycle_hooks]]\n'
     printf 'description = "e2e transition markers"\n'
     printf 'on_activate = { type = "inline", value = "echo HOOK_OK $MINIMAL_HOOK_EVENT > /home/hook-activate" }\n'
     printf 'on_attach   = { type = "inline", value = "echo HOOK_ATTACH_OK" }\n'
@@ -8104,7 +8220,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     printf 'on_destroy  = { type = "inline", value = "echo HOOK_DESTROY_OK; exit 3" }\n'
     # A second hook, dispatched by shebang rather than the default, writing
     # the interpreter it actually ran under.
-    printf '\n[[session.lifecycle_hooks]]\n'
+    printf '\n[[defaults.session.lifecycle_hooks]]\n'
     printf 'description = "e2e shebang dispatch"\n'
     printf 'on_activate = { type = "inline", value = "#!/usr/bin/bash\\necho $0 > /home/hook-shebang\\n" }\n'
   } > "$HOOK_SEED_DIR/minimal.toml"
@@ -8305,7 +8421,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   HOOK_SEED_DIR="$(hook_mktemp /tmp/mnlx.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[[session.lifecycle_hooks]]\n'
+    printf '\n[[defaults.session.lifecycle_hooks]]\n'
     printf 'description = "e2e external script"\n'
     printf 'on_activate = { type = "external", value = "hooks/setup.sh" }\n'
   } > "$HOOK_SEED_DIR/minimal.toml"
@@ -8337,7 +8453,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   HOOK_SEED_DIR="$(hook_mktemp /tmp/mnlr.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[[session.lifecycle_hooks]]\n'
+    printf '\n[[defaults.session.lifecycle_hooks]]\n'
     printf 'description = "e2e refusal fixture"\n'
     printf 'on_activate = { type = "inline", value = "echo HOOK_REFUSAL_MARKER > /home/hook-refusal; exit 9" }\n'
   } > "$HOOK_SEED_DIR/minimal.toml"
@@ -8347,7 +8463,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   # execution: it must refuse, and the error must carry a snippet the user
   # can act on. Asserting the snippet's CONTENT is what catches a regression
   # to an unmatchable project path.
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   if (cd "$HOOK_SEED_DIR" && mnl session start --detach --no-input >/dev/null 2>"$WORK/hooks-gate.err"); then
     echo "::error::activation with un-allow-listed project hooks should have refused"
     fail
@@ -8401,7 +8517,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   mnl box rm --force "$nohooks_sid" >/dev/null 2>&1 || true
   echo "--no-hooks suppresses execution and composition OK"
   rm -rf "$HOOK_SEED_DIR"; HOOK_SEED_DIR=""
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   echo "::endgroup::"
 
   # -- Loadout-declared hooks ------------------------------------------------
@@ -8627,7 +8743,7 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     echo "--- transcript ---"; printf '%s\n' "$miss_out"
     fail
   fi
-  if [[ "$miss_out" != *"min add --session zsh"* ]]; then
+  if [[ "$miss_out" != *"min add --box zsh"* ]]; then
     echo "::error::the fallback notice did not reach the terminal"
     echo "--- transcript ---"; printf '%s\n' "$miss_out"
     fail
@@ -8988,7 +9104,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   HOOK_SEED_DIR="$(hook_mktemp /tmp/mnlp2.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[[session.lifecycle_hooks]]\n'
+    printf '\n[[defaults.session.lifecycle_hooks]]\n'
     printf 'description = "e2e restart survivor"\n'
     # Non-zero for the same reason as the transitions fixture: the WARN
     # record is what carries the output past the session's own lifetime.
@@ -9001,7 +9117,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "--- stderr ---"; cat "$WORK/hooks-restart.err" 2>/dev/null || true
     fail
   }
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
 fi
 
 # Shut the daemon down; it must not survive.
@@ -14732,8 +14848,8 @@ proof_bep_second_box_needs_no_sign_in() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlgrant.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
   bep_sids=""
@@ -14779,8 +14895,8 @@ proof_bep_box_env_holds_sealed_value_only() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlgrant.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
   bep_sids=""
@@ -14877,9 +14993,9 @@ proof_bep_git_and_gh_against_private_repo() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlgrant.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "git", "gh", "ca-certificates"]\n'
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "git", "gh", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
   gg_out="$(cd "$GRANT_SEED_DIR" && mnl session start --detach --no-input \
@@ -14961,9 +15077,9 @@ proof_bep_git_credential_helper_sends_header() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlgrant.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "git", "ca-certificates"]\n'
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "git", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
   gh_out="$(cd "$GRANT_SEED_DIR" && mnl session start --detach --no-input \
@@ -15134,9 +15250,9 @@ proof_bep_first_slice_end_to_end() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlslice.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "git", "gh", "ca-certificates"]\n'
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "git", "gh", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
 
@@ -15417,9 +15533,9 @@ proof_bep_store_reference_end_to_end() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlstore.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "ca-certificates"]\n'
-    printf '\n[session.secrets.E2E_STORE_KEY]\nsource = "store"\nstore = "keychain"\nid = "%s"\n' "$sr_id"
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.E2E_STORE_KEY]\nsource = "store"\nstore = "keychain"\nid = "%s"\n' "$sr_id"
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
   if ! sr_spec="$(mnl box spec --repo-dir "$GRANT_SEED_DIR" </dev/null 2>"$WORK/$sr_case.spec.err")"; then
@@ -15589,9 +15705,9 @@ bep_revoke_seed() {
   GRANT_SEED_DIR="$(hook_mktemp "/tmp/mnlrevoke.XXXXXX")"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "gh", "ca-certificates"]\n'
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "gh", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
 }
@@ -16021,9 +16137,9 @@ proof_bep_signing_rotation_keeps_running_box_working() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlrotate.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "git", "ca-certificates"]\n'
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "git", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
 
@@ -16146,9 +16262,9 @@ proof_bep_logout_refuses_every_reference_at_next_request() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnllogout.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "gh", "ca-certificates"]\n'
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "gh", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
 
@@ -16567,7 +16683,7 @@ proof_bep_dns_steering_fails_closed_end_to_end() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlsteer.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session.network]\nquic443 = "block"\n'
+    printf '\n[defaults.session.network]\nquic443 = "block"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
   ds_out="$(cd "$GRANT_SEED_DIR" && mnl session start --detach --no-input \
@@ -16908,9 +17024,9 @@ print(rcode, an, addr)' "$dq_b64"
     GRANT_SEED_DIR="$(hook_mktemp /tmp/mnldnsstore.XXXXXX)"
     {
       hook_seed_preamble
-      printf '\n[session]\npackages = ["base", "coreutils", "ca-certificates"]\n'
-      printf '\n[session.secrets.E2E_STORE_KEY]\nsource = "store"\nstore = "keychain"\nid = "%s"\n' "$bz_id"
-      printf '\n[session.network.bep]\nsteering = "dns"\n'
+      printf '\n[defaults.session]\npackages = ["base", "coreutils", "ca-certificates"]\n'
+      printf '\n[defaults.session.secrets.E2E_STORE_KEY]\nsource = "store"\nstore = "keychain"\nid = "%s"\n' "$bz_id"
+      printf '\n[defaults.session.network.bep]\nsteering = "dns"\n'
     } > "$GRANT_SEED_DIR/minimal.toml"
     mkdir "$GRANT_SEED_DIR/.git"
     BZ_STORE_SID="$(bz_activate store e2e-bep-dns-store "$bz_host")"
@@ -16965,9 +17081,9 @@ print(rcode, an, addr)' "$dq_b64"
     GRANT_SEED_DIR="$(hook_mktemp /tmp/mnldnsgrant.XXXXXX)"
     {
       hook_seed_preamble
-      printf '\n[session]\npackages = ["base", "coreutils", "git", "ca-certificates"]\n'
-      printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-      printf '\n[session.network.bep]\nsteering = "dns"\n'
+      printf '\n[defaults.session]\npackages = ["base", "coreutils", "git", "ca-certificates"]\n'
+      printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+      printf '\n[defaults.session.network.bep]\nsteering = "dns"\n'
     } > "$GRANT_SEED_DIR/minimal.toml"
     mkdir "$GRANT_SEED_DIR/.git"
     BZ_GIT_SID="$(bz_activate git e2e-bep-dns-git \
@@ -17135,10 +17251,10 @@ bep_hi_seed() {
   {
     hook_seed_preamble
     if [ "$1" = grant ]; then
-      printf '\n[session]\npackages = ["base", "coreutils", "git", "gh", "ca-certificates"]\n'
-      printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+      printf '\n[defaults.session]\npackages = ["base", "coreutils", "git", "gh", "ca-certificates"]\n'
+      printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
     fi
-    [ -n "$2" ] && printf '\n[session.network.bep]\nsteering = "%s"\n' "$2"
+    [ -n "$2" ] && printf '\n[defaults.session.network.bep]\nsteering = "%s"\n' "$2"
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
 }
@@ -17838,7 +17954,7 @@ rt_leg_cohort() {
   hook_seed_preamble >"$CO_SEED_A/minimal.toml"
   mkdir "$CO_SEED_A/.git"
   CO_SEED_B="$(hook_mktemp /tmp/mnlquicb.XXXXXX)"
-  { hook_seed_preamble; printf '\n[session.network]\nquic443 = "block"\n'; } >"$CO_SEED_B/minimal.toml"
+  { hook_seed_preamble; printf '\n[defaults.session.network]\nquic443 = "block"\n'; } >"$CO_SEED_B/minimal.toml"
   mkdir "$CO_SEED_B/.git"
 
   CO_SID_A="$(co_activate "$CO_SEED_A" e2e-quic-cohort-a)" || co_fail
@@ -18320,7 +18436,7 @@ proof_bep_host_ip_cohort_blocks_udp_443() {
   COHORT_SEED_BLOCK_DIR="$(hook_mktemp /tmp/mnlcohortb.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session.network]\nquic443 = "block"\n'
+    printf '\n[defaults.session.network]\nquic443 = "block"\n'
   } >"$COHORT_SEED_BLOCK_DIR/minimal.toml"
   mkdir "$COHORT_SEED_BLOCK_DIR/.git"
   cq_out="$(cd "$COHORT_SEED_BLOCK_DIR" && mnl session start --detach --no-input \
@@ -18913,7 +19029,7 @@ proof_bep_r3_widened_store_rule_without_restart() {
   R3_SEED_DIR="$(hook_mktemp /tmp/mnlr3.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$R3_SEED_DIR/minimal.toml"
   mkdir "$R3_SEED_DIR/.git"
   if ! wr_sid="$(cd "$R3_SEED_DIR" && mnl session start --detach --no-input --name e2e-r3-store-rule \
@@ -18980,9 +19096,9 @@ proof_bep_r3_config_dir_rule_reaches_bep_serve() {
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlconfigdirseed.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "ca-certificates"]\n'
-    printf '\n[session.secrets.E2E_STORE_KEY]\nsource = "store"\nstore = "keychain"\nid = "%s"\n' "$cd_id"
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.E2E_STORE_KEY]\nsource = "store"\nstore = "keychain"\nid = "%s"\n' "$cd_id"
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
 
@@ -19567,9 +19683,9 @@ proof_bep_ahm_missing_proxy_refused() {
   mkdir "$mp_home/project" "$mp_home/project/.git"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["base", "coreutils", "gh", "ca-certificates"]\n'
-    printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "gh", "ca-certificates"]\n'
+    printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
   } > "$mp_home/project/minimal.toml"
   (cd "$mp_home/project" && HOME="$mp_home" MINVMD_BEP_BIN="$mp_bin" \
     mnl session start --detach --no-input --name e2e-bep-ahm-no-proxy \
@@ -19632,7 +19748,7 @@ proof_bep_audit_http_and_messages_closed() {
   fi
 }
 
-# Proxy-variable proof (BEP-012): a box whose [session.network.bep] steering
+# Proxy-variable proof (BEP-012): a box whose [defaults.session.network.bep] steering
 # is proxy_env starts on an own-address credentialed lane, and its
 # environment points at the Box Egress Proxy. The two cases share one box
 # start. The lane needs a switch, so a target without one records the case
@@ -19644,7 +19760,7 @@ bep_proxy_env_box_env() {
   PROXY_ENV_SEED_DIR="$(hook_mktemp /tmp/mnlpenv.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session.network.bep]\nsteering = "proxy_env"\nno_proxy = ["e2e-direct.example", "10.0.0.0/8"]\n'
+    printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\nno_proxy = ["e2e-direct.example", "10.0.0.0/8"]\n'
   } > "$PROXY_ENV_SEED_DIR/minimal.toml"
   mkdir "$PROXY_ENV_SEED_DIR/.git"
   pe_out="$(cd "$PROXY_ENV_SEED_DIR" && mnl session start --detach --no-input \
@@ -19766,10 +19882,10 @@ bep_trust_box_files() {
   tb_seed="$(hook_mktemp /tmp/mnltrust.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = ["ca-certificates"]\n'
+    printf '\n[defaults.session]\npackages = ["ca-certificates"]\n'
     if [ "$tb_kind" = grant ]; then
-      printf '\n[session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-      printf '\n[session.network.bep]\nsteering = "proxy_env"\n'
+      printf '\n[defaults.session.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+      printf '\n[defaults.session.network.bep]\nsteering = "proxy_env"\n'
     fi
   } > "$tb_seed/minimal.toml"
   mkdir "$tb_seed/.git"
@@ -20086,7 +20202,7 @@ proof_github_only_allowlist() {
   GOA_T_SEED_DIR="$(hook_mktemp /tmp/mnlgoat.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[session]\npackages = [\n'
+    printf '\n[defaults.session]\npackages = [\n'
     printf '  "base",\n  "coreutils",\n  "git",\n  "python",\n  "node",\n'
     printf '  "skopeo",\n  "ca-certificates",\n]\n'
   } > "$GOA_T_SEED_DIR/minimal.toml"
@@ -20245,7 +20361,8 @@ GOA_TCP_PROBE_EOF
   # mirroring the task proof's [vars] allow idiom, and remove the entry
   # once the box is up so nothing later reads it as standing policy.
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[vars]\nallow = ["NPM_CONFIG_CACHE"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy '[vars]
+allow = ["NPM_CONFIG_CACHE"]'
 
   # ---- the hostname-only box ----------------------------------------------
   goa_t_args=""
@@ -20262,7 +20379,7 @@ GOA_TCP_PROBE_EOF
     fail
   }
   goa_t_sid="$(printf '%s\n' "$goa_t_sid" | tail -n1 | tr -d '\r')"
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   echo "hostname-only box: $goa_t_sid ($GOA_T_NAME)"
 
   # The box must be able to run a probe at all — a host that is itself a
@@ -20453,18 +20570,19 @@ $(cat "$WORK/goa-$label-1.err" "$WORK/goa-$label-2.err" 2>/dev/null || true)"
   # it needs the public internet. The rule is minvmd's, so a target without
   # a VM has nothing to prove here.
   if [ -n "$E2E_VM" ]; then
-    printf '[vars]\nallow = ["NPM_CONFIG_CACHE"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    e2e_policy '[vars]
+allow = ["NPM_CONFIG_CACHE"]'
     goa_r_sid="$(cd "$GOA_T_SEED_DIR" && mnl session start --detach --no-input \
       --name "$GOA_R_NAME" --network own_ip \
       --allow-subnets 0.0.0.0/0 --allow-dns-hosts github.com \
       2>"$WORK/goa-activate-r.err")" || {
-      rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+      e2e_policy
       echo "::error::'min session start' for the resolver-reach box failed"
       echo "--- stderr ---"; cat "$WORK/goa-activate-r.err" 2>/dev/null || true
       fail
     }
     goa_r_sid="$(printf '%s\n' "$goa_r_sid" | tail -n1 | tr -d '\r')"
-    rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    e2e_policy
     echo "resolver-reach box: $goa_r_sid ($GOA_R_NAME)"
     goa_tcp_out="$(mnl box exec "$goa_r_sid" -- \
       bash -c "/usr/bin/timeout 30 python3 /workbench/e2e-dns-tcp-probe.py github.com" \
@@ -24314,7 +24432,7 @@ proof_a_build_box_fetches_its_source() {
 #     host-side boot log. The attempt never reads the server's SSH banner
 #     either way.
 #
-#   * the build leg (NET-155): `min add --session` of a project-local
+#   * the build leg (NET-155): `min add --box` of a project-local
 #     package whose one web source is a literal address in TEST-NET-2. The
 #     box's rules admit no destination, so the fetch opens no connection.
 #     The build fails, its error names the destination and the box's rules,
@@ -24674,18 +24792,18 @@ attempt=vsock CID $ebr_cid port 2222 refusal=refused at the guest daemon's accep
   # this leg must not see could not appear. Wait it out, as the escape leg does.
   echo "waiting 61 s for the gate's per-source line window for $ebr_node to close"
   sleep 61
-  EBR_EXPECTED="'min add --session $ebr_pkg' fails inside the box, its error names $ebr_build_dst and the egress rules of box e2e-ebr, and the gate writes no line for $ebr_build_dst"
+  EBR_EXPECTED="'min add --box $ebr_pkg' fails inside the box, its error names $ebr_build_dst and the egress rules of box e2e-ebr, and the gate writes no line for $ebr_build_dst"
   ebr_prior="$(ebr_gate_lines "$ebr_node" egress-node-plane-unpinned "$ebr_build_dst" | wc -l)"
   # shellcheck disable=SC2016 # `$?` must reach the box's shell unexpanded.
   ebr_out="$(mnl box exec "$ebr_sid" -- \
-    bash -c "timeout 300 min add --session $ebr_pkg 2>&1; echo min-add-exit=\$?" \
+    bash -c "timeout 300 min add --box $ebr_pkg 2>&1; echo min-add-exit=\$?" \
     2>"$WORK/ebr-build.err")" || {
-    echo "::error::the in-box 'min add --session $ebr_pkg' could not run"
+    echo "::error::the in-box 'min add --box $ebr_pkg' could not run"
     cat "$WORK/ebr-build.err" 2>/dev/null || true
     ebr_fail
   }
   ebr_out="$(printf '%s\n' "$ebr_out" | tr -d '\r')"
-  echo "attempt: 'min add --session $ebr_pkg' inside the deny-all box (web source https://$ebr_build_dst/):"
+  echo "attempt: 'min add --box $ebr_pkg' inside the deny-all box (web source https://$ebr_build_dst/):"
   printf '%s\n' "$ebr_out" | tail -n 20 | sed 's/^/  /'
   ebr_rc="$(printf '%s\n' "$ebr_out" | sed -n 's/^min-add-exit=//p' | tail -n1)"
   if [ -z "$ebr_rc" ] || [ "$ebr_rc" = 0 ]; then
@@ -34026,6 +34144,7 @@ case "${1:-}" in
     proof_task_run
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_project_task_box_type
     proof_hooks
     proof_skip_scaffold
     proof_tty_relay
@@ -34149,7 +34268,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_network_inherits_session | hooks \
-    | project_box_type_network \
+    | project_box_type_network | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -34232,7 +34351,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_network_inherits_session hooks"
-    echo "         project_box_type_network"
+    echo "         project_box_type_network project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"

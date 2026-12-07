@@ -1837,7 +1837,7 @@ async fn daemon_scaffold_writes_entry_tables() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_composable_contribution_reaches_composer() {
     let (_state, _cache, mngr, id, response) =
-        create_and_configure("[session]\npackages = [\"rustc\"]\n").await;
+        create_and_configure("[defaults.session]\npackages = [\"rustc\"]\n").await;
     assert!(
         response.is_none(),
         "a project package needs no client gate, so the loadout finalizes"
@@ -1905,7 +1905,12 @@ pub(crate) async fn active_session_needing(
     };
     let id = mngr.create_session(config, None).await.unwrap();
     seed_workspace_package(mngr, id, pkg).await;
-    seed_workspace_mfile(mngr, id, &format!("[session]\npackages = [\"{pkg}\"]\n")).await;
+    seed_workspace_mfile(
+        mngr,
+        id,
+        &format!("[defaults.session]\npackages = [\"{pkg}\"]\n"),
+    )
+    .await;
 
     let handle = session(mngr, id).await;
     handle
@@ -1987,7 +1992,7 @@ async fn configure_with_package_check(
     seed_workspace_mfile(
         &mngr,
         id,
-        &format!("[session]\npackages = [{}]\n", packages.join(", ")),
+        &format!("[defaults.session]\npackages = [{}]\n", packages.join(", ")),
     )
     .await;
     let handle = session(&mngr, id).await;
@@ -2104,7 +2109,7 @@ async fn finalize_refusal_names_the_upstream_pin() {
             id,
             &format!(
                 "[upstream]\nrepo = \"{repo}\"\nlocked_commit = \"{commit}\"\n\n\
-                 [session]\npackages = [\"pkg-ok\", \"no-such-pkg-up\"]\n"
+                 [defaults.session]\npackages = [\"pkg-ok\", \"no-such-pkg-up\"]\n"
             ),
         )
         .await;
@@ -2259,7 +2264,7 @@ async fn finalize_with_an_expired_package_check_still_activates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn created_session_composition_carries_project_packages() {
     let (_state, _cache, mngr, id, _response) =
-        create_and_configure("[session]\npackages = [\"ripgrep\", \"jq\"]\n").await;
+        create_and_configure("[defaults.session]\npackages = [\"ripgrep\", \"jq\"]\n").await;
 
     let comp = peek_composition(&mngr, id).await;
     let package_names: std::collections::BTreeSet<&str> =
@@ -2343,7 +2348,7 @@ async fn build_composables_project_provenance_names_declared_path() {
     let project = TempDir::new().unwrap();
     let mfile_path = project.path().join(mfile::MFILE_NAME);
     let mut f = std::fs::File::create(&mfile_path).unwrap();
-    writeln!(f, "[session]\npackages = [\"cargo\"]").unwrap();
+    writeln!(f, "[defaults.session]\npackages = [\"cargo\"]").unwrap();
     drop(f);
 
     let cache = TempDir::new().unwrap();
@@ -2411,7 +2416,7 @@ async fn run_compose_returns_invalid_input_when_graph_resolution_fails() {
     let mut f = std::fs::File::create(&mfile_path).unwrap();
     writeln!(
         f,
-        "[stdlib]\nminimum_version = \"999.0.0\"\n\n[session]\npackages = [\"cargo\"]"
+        "[stdlib]\nminimum_version = \"999.0.0\"\n\n[defaults.session]\npackages = [\"cargo\"]"
     )
     .unwrap();
     drop(f);
@@ -3606,6 +3611,7 @@ async fn show_returns_record_state_identity_and_live_execs() {
     assert_eq!(
         shown.record,
         minimald_rpc::BoxListingEntry {
+            type_root: Some(boxes::SESSION_BOX_TYPE.to_string()),
             title: None,
             last_activity: None,
             network: None,
@@ -6670,6 +6676,49 @@ async fn write_box_file(state_dir: &std::path::Path, id: SessionId, name: &str, 
     std::fs::write(tree.join(name), vec![7u8; len]).unwrap();
 }
 
+/// BOX-001, BCLI-030: a prune preview and a reap report a box of a project
+/// type with the built-in root its stored spec names, as a listing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_preview_and_reap_report_a_project_types_root() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let (state, _cache, mngr) = manager().await;
+    let spec = serde_json_lenient::json!({
+        "v": 0,
+        "entry": "net",
+        "box": {"type": "netsess"},
+        "type": {"root": "session"},
+        "install": {"packages": []},
+        "network": {"mode": "host_ip"},
+    });
+    let id = mngr
+        .create_box_with_spec(rooted_config("netbox", "/p"), Some(spec), None, None)
+        .await
+        .unwrap();
+    set_record_state(
+        state.path(),
+        id,
+        RecordState::Stopped(StopEnding::AtDaemonStart),
+    )
+    .await;
+
+    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let entry = preview
+        .matched
+        .iter()
+        .find(|entry| entry.record.box_id == id)
+        .expect("the stopped box is a prune candidate");
+    assert_eq!(entry.record.box_type.as_deref(), Some("netsess"));
+    assert_eq!(entry.record.type_root.as_deref(), Some("session"));
+
+    let reply = mngr
+        .reap_box(id, false)
+        .await
+        .expect("the stopped box is reaped");
+    assert_eq!(reply.reaped.box_type.as_deref(), Some("netsess"));
+    assert_eq!(reply.reaped.type_root.as_deref(), Some("session"));
+}
+
 /// BOX-021: a prune preview lists every stopped or exited box the
 /// selectors match, in box id order, each with the disk a reap of it
 /// frees. A running or pending box is not listed.
@@ -8006,12 +8055,12 @@ fn stored_spec_root_refusal_words_each_unknown_root() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn derived_task_type_refused_at_expansion_and_admission() {
     use mfile::box_types::{BoxTypeError, BoxTypes};
-    use mfile::expand::{Layers, check_constraints, expand, expandable_type};
+    use mfile::expand::{Layers, expand, expandable_type};
 
     const FILE: &str = r#"
         [box_types.ci]
         extends = "task"
-        constraints = { pty_enabled = false, restart = "never" }
+        constraints = { pty_enabled = false }
 
         [boxes.lint-flat]
         type = "ci"
@@ -8056,23 +8105,31 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
             type_defaults: resolved.defaults.clone(),
             ..Layers::default()
         };
-        let expansion = expand(entry, &layers).expect("the entry expands");
-
-        // Refused at expansion.
-        let err = check_constraints(entry, &expansion, &resolved)
-            .expect_err("the entry breaks the type's constraint");
-        assert_eq!(err.exit_code(), 3, "{name}");
+        // Refused at expansion: a task-rooted entry never has a terminal
+        // (#4044).
+        let err = expand(entry, &layers).expect_err("the expansion refuses a terminal");
+        assert!(
+            matches!(&err, mfile::Error::TerminalExcluded { root: "task", .. }),
+            "{name}: {err:?}"
+        );
+        assert_eq!(err.exit_code(), Some(3), "{name}");
         let text = err.to_string();
         for word in [
             format!("`[boxes.{name}]`"),
             format!("`{key}`"),
-            "`[box_types.ci]`".to_owned(),
+            "`task`".to_owned(),
         ] {
             assert!(
                 text.contains(&word),
                 "{name}: expansion names {word}: {text}"
             );
         }
+        // The spec another client sends: the entry without the key, then
+        // the key set.
+        let mut unchecked = entry.clone();
+        unchecked.body.remove("pty_enabled");
+        unchecked.body.remove("io");
+        let expansion = expand(&unchecked, &layers).expect("the entry expands");
 
         // Refused again at the daemon, which receives the spec unchecked.
         let mut spec = task_spec(name, None);
@@ -8091,6 +8148,10 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
         }
         spec["box"]["type"] = serde_json_lenient::json!(resolved.name);
         spec["type"] = serde_json_lenient::json!({ "root": resolved.root });
+        match key {
+            "pty_enabled" => spec["pty_enabled"] = serde_json_lenient::json!(true),
+            _ => spec["io"]["pty_enabled"] = serde_json_lenient::json!(true),
+        }
 
         let before = mngr.list_boxes(None).await.unwrap().len();
         let err = mngr
@@ -8492,7 +8553,7 @@ async fn composes_from_stored_expanded_spec_not_minimal_toml() {
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(
         tree.join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
          description = \"from-toml\"\n\
          on_activate = { type = \"inline\", value = \"echo from-toml\" }\n",
     )

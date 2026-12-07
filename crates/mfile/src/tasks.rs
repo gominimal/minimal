@@ -64,9 +64,12 @@ impl Task {
     ///
     /// [`crate::Error::InteractiveTask`], which exits 3 and names the
     /// `[sessions.<name>]` entry to declare instead.
-    pub fn refuse_interactive(&self, name: &str) -> Result<(), crate::Error> {
+    pub fn refuse_interactive(&self, table: &'static str, name: &str) -> Result<(), crate::Error> {
         if self.interactive {
-            return Err(crate::Error::InteractiveTask(name.to_owned()));
+            return Err(crate::Error::InteractiveTask {
+                table,
+                name: name.to_owned(),
+            });
         }
         Ok(())
     }
@@ -338,7 +341,7 @@ mod tests {
         );
 
         let t: Task = toml::from_str("exec = \"bash\"\ninteractive = false").unwrap();
-        t.refuse_interactive("shell")
+        t.refuse_interactive("tasks", "shell")
             .expect("a task that is not interactive");
 
         // The project's own file is refused from disk too. The package

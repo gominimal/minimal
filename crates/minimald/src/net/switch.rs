@@ -596,7 +596,7 @@ async fn connect_switch_vsock(cid: u32, port: u32) -> io::Result<tokio_vsock::Vs
     // must fail the attach fast, not stall OwnIp bring-up forever.
     tokio::time::timeout(VSOCK_CONNECT_TIMEOUT, async {
         let mut sock =
-            tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(cid, port)).await?;
+            crate::cloexec_vsock::connect(tokio_vsock::VsockAddr::new(cid, port)).await?;
         // `VsockStream` has an inherent (blocking, std::io) `write_all` that
         // shadows the async trait method, so disambiguate to the tokio trait —
         // same hazard `guest.rs` notes for `shutdown`.
