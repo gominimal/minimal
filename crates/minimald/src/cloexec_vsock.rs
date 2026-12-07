@@ -228,7 +228,9 @@ mod tests {
             cloexec(listener.as_raw_fd()),
             "the listener must be close-on-exec"
         );
-        let port = match nix::sys::socket::getsockname::<nix::sys::socket::VsockAddr>(listener.as_raw_fd()) {
+        let port = match nix::sys::socket::getsockname::<nix::sys::socket::VsockAddr>(
+            listener.as_raw_fd(),
+        ) {
             Ok(addr) => addr.port(),
             Err(error) => panic!("reading the listener's port: {error}"),
         };
