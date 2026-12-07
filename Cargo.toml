@@ -157,9 +157,12 @@ google-cloud-gax = "1.13"
 google-cloud-auth = "1.15"
 google-cloud-storage = "1.17"
 
-# Tracked as a git rev, not the crates.io release, update when they publish next.
-# The gominimal fork at upstream 0810ffa plus two commits: a root main process writes id maps itself, and
-# binds host paths through idmapped mounts (the box uid under a root daemon; see crates/sandbox).
+# The gominimal fork: upstream 0810ffa plus four commits, the pinned one tagged
+# privileged-idmap-ecffd0b5 there. Two are the change: a root main process writes id maps itself,
+# and binds host paths through idmapped mounts (the box uid under a root daemon; see
+# crates/sandbox). Two are small fixes to them: a clippy allow, and an existing mount target is
+# not opened for writing.
+# No crates.io release carries them, so the pin stays on the fork until upstream takes them.
 hakoniwa = { features = ["cgroups", "rustslirp"], git = "https://github.com/gominimal/hakoniwa.git", rev = "ecffd0b59e2391bb22b072a3a0f4ea686c900ef1" }
 # DNS message parsing/encoding only (the box-zone answerer in `minimald`): no
 # resolver, no server, no async runtime features — the message types are all
