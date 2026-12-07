@@ -14,7 +14,9 @@
 use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf,
+};
 
 /// Whether this process was invoked as the git remote helper: argv[0]'s
 /// basename is `git-remote-min`.
@@ -40,13 +42,87 @@ pub async fn run(args: &[String]) -> Result<ExitCode, anyhow::Error> {
         .map(String::as_str)
         .context("usage: git-remote-min <remote-name> <url>")?;
 
-    let mut input = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut input = tokio::io::BufReader::new(read_on_thread(std::io::stdin()));
     let mut output = tokio::io::stdout();
 
     let Some(service) = drive_protocol(&mut input, &mut output).await? else {
         return Ok(ExitCode::SUCCESS);
     };
     connect_and_bridge(&service, url, input, output).await
+}
+
+/// Reads `source` on a thread of its own and hands the bytes to async code.
+///
+/// Not `tokio::io::stdin()`: that reads on the runtime's blocking pool, where
+/// a read cannot be cancelled, and the runtime's shutdown waits for it. When
+/// the daemon ends a channel before git has sent anything (a refused push or
+/// fetch), git keeps our stdin open while it waits for our stdout to close,
+/// so a pool read never returns and the helper never exits: the push hangs
+/// after the refusal is printed. A plain thread is not waited for, so the
+/// process ends when `main` returns.
+fn read_on_thread<S>(mut source: S) -> ThreadReader
+where
+    S: std::io::Read + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let reader = move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let chunk = match source.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => Ok(buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => Err(e),
+            };
+            let failed = chunk.is_err();
+            // The receiver is gone once the helper is done with its input.
+            if tx.blocking_send(chunk).is_err() || failed {
+                break;
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("git-remote-min-input".into())
+        .spawn(reader)
+    {
+        tracing::warn!(error = %e, "could not start the input thread");
+    }
+    ThreadReader {
+        rx,
+        pending: Vec::new(),
+        pos: 0,
+    }
+}
+
+/// The async end of [`read_on_thread`]: end of file when the thread ends.
+struct ThreadReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl AsyncRead for ThreadReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.pos == this.pending.len() {
+            match std::task::ready!(this.rx.poll_recv(cx)) {
+                Some(Ok(chunk)) => {
+                    this.pending = chunk;
+                    this.pos = 0;
+                }
+                Some(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                None => return std::task::Poll::Ready(Ok(())),
+            }
+        }
+        let n = out.remaining().min(this.pending.len() - this.pos);
+        out.put_slice(&this.pending[this.pos..this.pos + n]);
+        this.pos += n;
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 /// Drive the line-oriented phase of the helper protocol until git either
@@ -239,6 +315,86 @@ mod tests {
             err.to_string()
                 .contains("unsupported remote-helper command")
         );
+    }
+
+    /// A read of git's end that never returns (git holds the pipe open while
+    /// it waits for our stdout) must not keep the runtime, and so the
+    /// helper, from ending. The control does the same read on the runtime's
+    /// blocking pool, as `tokio::io::stdin()` does, and shows that shutdown
+    /// waits for it.
+    #[test]
+    fn a_pending_input_read_does_not_hold_the_helper_open() {
+        use tokio::io::AsyncReadExt as _;
+
+        /// Whether dropping `rt` finishes within `limit`.
+        fn drops_within(rt: tokio::runtime::Runtime, limit: std::time::Duration) -> bool {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                drop(rt);
+                let _ = done_tx.send(());
+            });
+            done_rx.recv_timeout(limit).is_ok()
+        }
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+        let settle = std::time::Duration::from_millis(100);
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        let rt = runtime();
+        rt.block_on(async {
+            let mut input = read_on_thread(reader);
+            tokio::spawn(async move {
+                let mut byte = [0u8; 1];
+                let _ = input.read(&mut byte).await;
+            });
+            tokio::time::sleep(settle).await;
+        });
+        assert!(
+            drops_within(rt, std::time::Duration::from_secs(10)),
+            "shutdown waited for a read of the helper's input"
+        );
+        drop(writer);
+
+        // Control: the blocking-pool read holds shutdown until the pipe ends.
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let rt = runtime();
+        rt.block_on(async {
+            tokio::task::spawn_blocking(move || {
+                let mut byte = [0u8; 1];
+                let _ = std::io::Read::read(&mut reader, &mut byte);
+            });
+            tokio::time::sleep(settle).await;
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "control: shutdown did not wait for a blocking-pool read"
+        );
+        drop(writer);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("control: shutdown ends once the pipe closes");
+    }
+
+    /// Bytes reach the async side in order, then end of file.
+    #[tokio::test]
+    async fn read_on_thread_passes_bytes_then_eof() {
+        use tokio::io::AsyncReadExt as _;
+        let mut input = read_on_thread(std::io::Cursor::new(b"capabilities\n\n".to_vec()));
+        let mut got = Vec::new();
+        input.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"capabilities\n\n");
     }
 
     /// `connect` with a service outside the two git pack services must be
