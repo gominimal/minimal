@@ -32,7 +32,7 @@
 //! Box Type, `[defaults]`, `[upstream]` and loadouts. The interim ends when
 //! that expander lands, writes this file, and bumps [`BOX_SPEC_VERSION`].
 
-use crate::expand::{ExpansionReport, Layer, Origin, ValueOrigin};
+use crate::expand::{ExpansionReport, Layer, Origin};
 use crate::{Session, Task};
 
 /// The version of the Box Spec shape that [`BoxSpec`] serializes.
@@ -77,8 +77,10 @@ pub struct BoxSpec {
     pub entrypoint: Entrypoint,
     /// When the box's run is over. Serialized as `box.lifetime`.
     ///
-    /// The spec stores and round-trips this value, but no launch reads it
-    /// yet. A box ends when its entrypoint returns, whatever it says.
+    /// `minimald` reads it: an `until_complete` box ends when its
+    /// entrypoint returns (`ends_with_entrypoint`), and only an
+    /// `until_stopped` box can restart (`stored_spec_runs_until_stopped`,
+    /// BOX-176).
     pub lifetime: Lifetime,
     /// Whether the box runs its lifecycle hooks.
     pub hooks_enabled: bool,
@@ -93,10 +95,10 @@ pub struct BoxSpec {
     /// `timeout` other than zero (BOX-049). Serialized as
     /// `execution.timeout`, and left out when `None`.
     ///
-    /// The spec stores and round-trips this value, but the daemon does not
-    /// read this key yet, so the box runs with no limit. See
-    /// <https://github.com/gominimal/minimal/issues/3114>, the task that makes
-    /// the daemon end the box at its timeout (BOX-037).
+    /// `minimald` reads it: an `until_complete` box that runs past its
+    /// timeout ends with `reason = "timeout"` (`timeout_of`,
+    /// `BoxActor::end_on_timeout`, BOX-037). An `until_stopped` box runs
+    /// past it.
     pub timeout: Option<u64>,
     /// The box's network settings.
     pub network: SpecNetwork,
@@ -313,7 +315,7 @@ impl BoxSpec {
     /// A setting that the expansion keeps both flat and under its section
     /// takes the form that the later layer set. Within the type chain's
     /// defaults, the more derived type is the later layer. The packages
-    /// take both lists, in that order, without duplicates.
+    /// are the expanded `packages`, each once.
     #[must_use]
     pub fn for_session_entry(
         entry: &str,
@@ -323,7 +325,7 @@ impl BoxSpec {
         flags: SpecFlags,
     ) -> Self {
         let ranking = Ranking { report, type_chain };
-        let packages = layered_packages(expanded, ranking);
+        let packages = expanded_packages(expanded);
         let mut spec = Self::build(
             boxes::SESSION_BOX_TYPE,
             entry,
@@ -584,48 +586,16 @@ impl Ranking<'_> {
     }
 }
 
-/// The expanded spec's packages: the flat `packages` and the
-/// `install.packages` of its `[install]` section, merged in the order of
-/// the origins that set them, without duplicates. The fold already unions
-/// each form across its layers, and the report keeps the origin of each
-/// flat item and of the `install` table.
-fn layered_packages(expanded: &toml::Table, ranking: Ranking<'_>) -> Vec<String> {
-    let strings = |value: Option<&toml::Value>| -> Vec<String> {
-        value
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(toml::Value::as_str)
-            .map(str::to_owned)
-            .collect()
-    };
-    let flat = strings(expanded.get("packages"));
-    let flat_layers: Vec<Option<(Layer, usize)>> = match ranking.report.values.get("packages") {
-        Some(ValueOrigin::List(origins)) => origins.iter().map(|o| Some(ranking.of(o))).collect(),
-        Some(ValueOrigin::Value(o)) => vec![Some(ranking.of(o)); flat.len()],
-        None => Vec::new(),
-    };
-    let nested = strings(
-        expanded
-            .get("install")
-            .and_then(toml::Value::as_table)
-            .and_then(|t| t.get("packages")),
-    );
-    let nested_layer = ranking.key("install");
-    let mut items: Vec<(Option<(Layer, usize)>, String)> = flat
+/// The expanded spec's `packages`, in the order the fold unioned them
+/// across its layers. [`BoxSpec::build`] keeps each one once.
+fn expanded_packages(expanded: &toml::Table) -> Vec<String> {
+    expanded
+        .get("packages")
+        .and_then(toml::Value::as_array)
         .into_iter()
-        .enumerate()
-        .map(|(i, p)| (flat_layers.get(i).copied().flatten(), p))
-        .chain(nested.into_iter().map(|p| (nested_layer, p)))
-        .collect();
-    // A stable sort keeps each form's own order, and the flat items first
-    // within one layer.
-    items.sort_by_key(|(layer, _)| *layer);
-    let mut seen = std::collections::BTreeSet::new();
-    items
-        .into_iter()
-        .map(|(_, p)| p)
-        .filter(|p| seen.insert(p.clone()))
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .map(str::to_owned)
         .collect()
 }
 
@@ -1107,7 +1077,6 @@ enum KeyShape {
     Int,
     StrOrInt,
     StrList,
-    StrOrStrList,
     /// A string that is one of the listed values.
     Word(&'static [&'static str]),
     /// A table whose keys are the ones listed.
@@ -1131,7 +1100,6 @@ impl KeyShape {
             KeyShape::Int => "a whole number",
             KeyShape::StrOrInt => "a string or a whole number",
             KeyShape::StrList => "a list of strings",
-            KeyShape::StrOrStrList => "a string or a list of strings",
             KeyShape::Keys(_) => "a table",
             KeyShape::Owned(_) => "any value",
         }
@@ -1146,10 +1114,9 @@ impl KeyShape {
             (KeyShape::Str | KeyShape::Word(_) | KeyShape::StrOrInt, V::String(_))
             | (KeyShape::Bool, V::Boolean(_))
             | (KeyShape::Int | KeyShape::StrOrInt, V::Integer(_))
-            | (KeyShape::StrOrStrList, V::String(_))
             | (KeyShape::Keys(_), V::Table(_))
             | (KeyShape::Owned(_), _) => true,
-            (KeyShape::StrList | KeyShape::StrOrStrList, V::Array(items)) => {
+            (KeyShape::StrList, V::Array(items)) => {
                 if !items.iter().all(V::is_str) {
                     return Some("a list with an item that is not a string");
                 }
@@ -1174,12 +1141,13 @@ const fn value_words(value: &toml::Value) -> &'static str {
     }
 }
 
-/// `[box]`: the box's type, name, lifetime, loadout mode and volumes.
+/// `[box]`: the box's name, lifetime, loadout mode and volumes. The
+/// entry's own `type` names its Box Type, so `[box]` has no `type`
+/// (#4038).
 const BOX_KEYS: &[SectionKey] = &[
     ("lifetime", KeyShape::Word(Lifetime::ACCEPTED)),
     ("loadout_mode", KeyShape::Str),
     ("name", KeyShape::Str),
-    ("type", KeyShape::Str),
     ("volumes", KeyShape::StrList),
 ];
 
@@ -1192,10 +1160,10 @@ const IO_KEYS: &[SectionKey] = &[
     ("stdout_mimetype", KeyShape::Str),
 ];
 
-/// `[execution]`: what the box runs and how its run ends. `on_oom` is as
-/// the resources spec (BRES) defines it, a string.
+/// `[execution]`: how the box's run ends. `on_oom` is as the resources
+/// spec (BRES) defines it, a string. The entry's own `exec` names what a
+/// task runs, so `[execution]` has no `exec` (#4038).
 const EXECUTION_KEYS: &[SectionKey] = &[
-    ("exec", KeyShape::StrOrStrList),
     ("hooks_on_resume", KeyShape::Bool),
     ("on_oom", KeyShape::Str),
     ("restart", KeyShape::Str),
@@ -1264,10 +1232,13 @@ const NESTING_KEYS: &[SectionKey] = &[
 ///
 /// The other sections are tables whose keys belong to the part of the
 /// product that reads them. `[machine]` and `on_oom` belong to the
-/// resources spec (BRES). `[params]`, `[vars]`, `[env_vars]` and `[args]`
-/// carry the project's own names. `[secrets]` and `[otel]` are read by
-/// their own components. No component reads `[nesting]` yet, so this
-/// schema is the only check of its keys.
+/// resources spec (BRES). `[params]`, `[env_vars]` and `[args]` carry the
+/// project's own names. `[secrets]` and `[otel]` are read by their own
+/// components.
+///
+/// The keys of [`crate::expand::NOT_SUPPORTED_YET`] are named here as the
+/// architecture's `box.toml` defines them, and the expansion refuses each
+/// one until it ships (#4038).
 const SECTIONS: &[SectionKey] = &[
     ("box", KeyShape::Keys(BOX_KEYS)),
     ("execution", KeyShape::Keys(EXECUTION_KEYS)),
@@ -1691,7 +1662,7 @@ mod tests {
             KeyShape::Str => "corp".into(),
             KeyShape::Bool => false.into(),
             KeyShape::Int | KeyShape::StrOrInt => 3.into(),
-            KeyShape::StrList | KeyShape::StrOrStrList => vec![toml::Value::from("corp")].into(),
+            KeyShape::StrList => vec![toml::Value::from("corp")].into(),
             KeyShape::Word(words) => words[0].into(),
             KeyShape::Keys(keys) | KeyShape::Owned(keys) => toml::Value::Table(
                 keys.iter()
@@ -1737,9 +1708,42 @@ mod tests {
                     .or_insert_with(|| sample(*shape));
             }
         }
+        // The keys a stored spec keeps that the schema of a spec no longer
+        // names (#4038): a spec stored before then still reads back, so its
+        // box can resume.
+        let mut set = |path: &[&str], value: toml::Value| {
+            let (last, sections) = path.split_last().unwrap();
+            let mut table = &mut stored;
+            for section in sections {
+                table = table
+                    .entry((*section).to_owned())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .unwrap();
+            }
+            table.insert((*last).to_owned(), value);
+        };
+        let corp = || toml::Value::from(vec![toml::Value::from("corp")]);
+        set(&["box", "volumes"], corp());
+        for key in ["stdin_mimetype", "stdout_mimetype", "stderr_mimetype"] {
+            set(&["io", key], "text/plain".into());
+        }
+        set(&["execution", "on_oom"], "kill".into());
+        set(&["execution", "restart"], "never".into());
+        set(&["install", "raw_packages"], corp());
+        set(
+            &["nesting"],
+            toml::Value::Table(toml::Table::from_iter([(
+                "allowed".to_owned(),
+                true.into(),
+            )])),
+        );
         // The typed keys that `for_session` leaves out, in a shape that
         // the typed spec reads.
-        stored["execution"]["exec"] = vec![toml::Value::from("make")].into();
+        set(
+            &["execution", "exec"],
+            vec![toml::Value::from("make")].into(),
+        );
         stored["execution"]["timeout"] = 30.into();
         stored["execution"]["hooks_on_resume"] = true.into();
         stored["network"]["egress"] = sample(KeyShape::Keys(EGRESS_KEYS));
@@ -2404,15 +2408,15 @@ mod tests {
         assert_eq!(spec.lifetime, Lifetime::UntilComplete, "{:?}", dev.spec);
     }
 
-    // BCLI-029: the stored packages union the flat `packages` and the
-    // `[install] packages` of every layer, in layer order, once each.
+    // BCLI-029: the stored packages union the `packages` of every layer,
+    // in layer order, once each.
     #[test]
     fn box_spec_takes_lifetime_from_expansion_unions_packages() {
         let file = r#"
             [defaults]
             packages = ["a", "c"]
 
-            [sessions.dev.install]
+            [sessions.dev]
             packages = ["b", "a"]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
@@ -2583,35 +2587,19 @@ mod tests {
         let file = r#"
             [sessions.dev]
             hooks_on_resume = true
-            volumes = ["cache"]
 
             [sessions.dev.box]
-            type = "session"
             name = "dev"
             lifetime = "until_stopped"
             loadout_mode = "open"
-            volumes = ["cache"]
 
             [sessions.dev.io]
             pty_enabled = true
             exec_enabled = false
-            stdin_mimetype = "text/plain"
-            stdout_mimetype = "text/plain"
-            stderr_mimetype = "text/plain"
 
             [sessions.dev.execution]
-            exec = ["bash", "-l"]
             timeout = "30m"
-            on_oom = "kill"
             hooks_on_resume = true
-
-            [sessions.dev.install]
-            packages = ["git"]
-            raw_packages = ["ripgrep"]
-
-            [sessions.dev.machine]
-            cpus = 2
-            memory = "4G"
 
             [sessions.dev.network]
             mode = "own_ip"
@@ -2631,29 +2619,12 @@ mod tests {
             proxy_env = true
             no_proxy = ["localhost"]
 
-            [sessions.dev.nesting]
-            allowed = true
-            max_depth = 2
-            providers = ["local"]
-            types = ["task"]
-            dynamic_providers = "deny"
-
             [sessions.dev.secrets.gh]
             source = "store"
-
-            [sessions.dev.otel]
-            endpoint = "http://localhost:4317"
-
-            [[sessions.dev.file_imports]]
-            src = "a"
-            dst = "/a"
 
             [[sessions.dev.file_exports]]
             src = "/b"
             dst = "b"
-
-            [[sessions.dev.github_imports]]
-            repo = "gominimal/minimal"
 
             [tasks.lint]
             args = { fix = "false" }
@@ -2672,15 +2643,9 @@ mod tests {
             "box",
             "io",
             "execution",
-            "install",
-            "machine",
             "network",
-            "nesting",
             "secrets",
-            "otel",
-            "file_imports",
             "file_exports",
-            "github_imports",
         ] {
             assert!(dev.spec.contains_key(section), "{section} is carried");
         }
@@ -2728,9 +2693,9 @@ mod tests {
                  strings. Fix the value.",
             ),
             (
-                "[sessions.dev.io]\nstdin_mimetype = 0\n",
-                "`[sessions.dev]` in minimal.toml sets `io.stdin_mimetype` to a whole \
-                 number, but `io.stdin_mimetype` takes a string. Fix the value.",
+                "[sessions.dev.io]\nexec_enabled = 0\n",
+                "`[sessions.dev]` in minimal.toml sets `io.exec_enabled` to a whole \
+                 number, but `io.exec_enabled` takes true or false. Fix the value.",
             ),
             (
                 "[sessions.dev.io]\nstdin = \"null\"\n",
@@ -2738,14 +2703,9 @@ mod tests {
                  which is not a box setting. Remove the key or correct its name.",
             ),
             (
-                "[sessions.dev.nesting]\nalowed = true\n",
-                "`[sessions.dev]` in minimal.toml sets `nesting.alowed`, \
-                 which is not a box setting. Remove the key or correct its name.",
-            ),
-            (
-                "[sessions.dev.nesting]\nmax_depth = \"2\"\n",
-                "`[sessions.dev]` in minimal.toml sets `nesting.max_depth` to a \
-                 string, but `nesting.max_depth` takes a whole number. Fix the value.",
+                "[sessions.dev.box]\nname = 2\n",
+                "`[sessions.dev]` in minimal.toml sets `box.name` to a whole \
+                 number, but `box.name` takes a string. Fix the value.",
             ),
             (
                 "[sessions.dev.network.bep]\nstering = \"dns\"\n",
@@ -2766,12 +2726,6 @@ mod tests {
                 "[sessions.dev.network]\nquic443 = true\n",
                 "`[sessions.dev]` in minimal.toml sets `network.quic443` to a true \
                  or false value, but `network.quic443` takes a string. Fix the value.",
-            ),
-            (
-                "[sessions.dev.install]\npackages = [\"git\", 3]\n",
-                "`[sessions.dev]` in minimal.toml sets `install.packages` to a list \
-                 with an item that is not a string, but `install.packages` takes a \
-                 list of strings. Fix the value.",
             ),
             (
                 "[defaults.session.network.egress]\ndeny = [\"x\"]\n[sessions.dev]\n",
@@ -2831,34 +2785,32 @@ mod tests {
         );
     }
 
-    // BOX-085: `[params]` on an entry is accepted and carried in the
-    // expanded spec's bytes.
+    // BOX-085: an entry's `[params]` is a key of the architecture's
+    // `box.toml` that no box reads yet, so the expansion refuses it as not
+    // supported yet in every layer, whatever its shape (#4038).
     #[test]
-    fn params_accepted_and_rendered() {
-        let file = r#"
-            [defaults.session.params]
-            region = "eu"
-            [sessions.dev]
-            [sessions.dev.params]
-            model = "large"
-            retries = 3
-        "#;
-        let e = expand_in(file, "dev").expect("params are accepted");
-        let params = e.spec["params"].as_table().expect("a table");
-        assert_eq!(params["model"].as_str(), Some("large"));
-        assert_eq!(params["retries"].as_integer(), Some(3));
-        assert!(
-            !params.contains_key("region"),
-            "the entry's table replaces the defaults' table: {params:?}"
-        );
-        let bytes = e.spec_bytes().expect("writes");
-        assert!(bytes.contains("[params]"), "{bytes}");
-        assert!(bytes.contains("model = \"large\""), "{bytes}");
-        assert!(bytes.contains("retries = 3"), "{bytes}");
-
-        let err = expand_in("[sessions.dev]\nparams = \"x\"\n", "dev").expect_err("not a table");
-        assert_eq!(err.exit_code(), Some(3));
-        assert!(err.to_string().contains("`params` takes a table"), "{err}");
+    fn entry_params_refused_exit3() {
+        for (file, layer) in [
+            (
+                "[sessions.dev.params]\nmodel = \"large\"\n",
+                "[sessions.dev]",
+            ),
+            (
+                "[defaults.session.params]\nregion = \"eu\"\n[sessions.dev]\n",
+                "[defaults.session]",
+            ),
+            ("[sessions.dev]\nparams = \"x\"\n", "[sessions.dev]"),
+        ] {
+            let err = expand_in(file, "dev").expect_err("params are refused");
+            assert_eq!(err.exit_code(), Some(3));
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`{layer}` in minimal.toml sets `params`, which this release \
+                     does not support yet. Remove `params` to start the box."
+                )
+            );
+        }
     }
 
     // BOX-001, BOX-059: the spec of a session entry whose project Box Type

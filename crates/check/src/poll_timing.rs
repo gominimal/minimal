@@ -30,12 +30,12 @@
 //!   poll: in a syscall, on a lock, or descheduled. A poll whose clock read
 //!   failed adds no CPU, so a failure under-reports rather than inflates.
 //! - `offloaded`: for work the checker hands to the blocking pool through
-//!   [`spawn_blocking`] (`MissingRuntimeDeps`, `OutputsFreeOfDetbuild`),
-//!   how long that work ran and the CPU time of the blocking thread that ran
-//!   it. Time the work waited in the blocking pool's queue is not included.
-//!   Offloaded work holds no async worker, so it stalls nothing but its own
-//!   checker; its `wall` minus `cpu` is time that blocking thread sat blocked
-//!   (on `lcache`'s lock, say).
+//!   [`spawn_blocking`] (`OutputTypesValid`, `MissingRuntimeDeps`,
+//!   `OutputsFreeOfDetbuild`), how long that work ran and the CPU time of the
+//!   blocking thread that ran it. Time the work waited in the blocking pool's
+//!   queue is not included. Offloaded work holds no async worker, so it
+//!   stalls nothing but its own checker; its `wall` minus `cpu` is time that
+//!   blocking thread sat blocked (on `lcache`'s lock, say).
 //!
 //! Time from a checker's first poll to its completion is deliberately not
 //! recorded: under a single driving task it is mostly time other packages'
@@ -66,7 +66,7 @@
 //!
 //! - `checkers`: `Name=poll/cpu` in milliseconds for each graph-based checker
 //!   that held the thread for at least a millisecond, largest `poll` first,
-//!   e.g. `OutputTypesValid=812/95,EnumerateBins=40/3`. It stays within
+//!   e.g. `StandaloneTestCheck=812/95,EnumerateBins=40/3`. It stays within
 //!   [`ATTRIBUTE_MAX_BYTES`]; entries that would not fit are dropped from the
 //!   end and counted as `+N`. Not recorded when no checker held the thread
 //!   that long.

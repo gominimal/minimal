@@ -108,6 +108,28 @@ pub enum Error {
         box_type: String,
         admitted: Vec<String>,
     },
+    /// A layer sets `pty_enabled` to the value that the entry's built-in
+    /// root excludes (BOX-160, #4044): `false` for `session`, `true` for
+    /// `task`. Carries the key as the layer wrote it, the layer as the
+    /// message names it, the root, and whether the layer is a table of the
+    /// project's `minimal.toml`. Exits 3.
+    TerminalExcluded {
+        key: String,
+        layer: String,
+        root: &'static str,
+        in_project_file: bool,
+    },
+    /// A spec sets the box's name twice, as a flat `name` and as
+    /// `box.name`, to two different values (#4067). Carries each layer as
+    /// the message names it, each value, and whether the flat key's layer
+    /// is a table of the project's `minimal.toml`. Exits 3.
+    NameSetTwice {
+        flat_layer: String,
+        nested_layer: String,
+        flat: String,
+        nested: String,
+        in_project_file: bool,
+    },
     /// The entry's Box Type does not resolve, or the entry cannot use it.
     /// Exits 3.
     BoxType(Box<crate::box_types::BoxTypeError>),
@@ -249,6 +271,14 @@ pub enum TrustedCaProblem {
 pub enum SpecKeyProblem {
     /// No box setting has this name.
     Unknown,
+    /// No box setting has this name, and the key was in use: a release
+    /// or a committed `minimal.toml` set it (#4038). Carries the sentences
+    /// that name what to do instead.
+    Removed { hint: &'static str },
+    /// The architecture's `box.toml` specifies the key, and this release
+    /// does not implement it yet
+    /// ([`crate::expand::NOT_SUPPORTED_YET`], #4038).
+    NotSupportedYet,
     /// The key is inside an `[upstream]` table, and is not one of the
     /// registry pin's keys.
     UnknownUpstream,
@@ -336,6 +366,8 @@ impl Error {
             | Error::LoadoutSetsLoadoutMode { .. }
             | Error::NamedLoadoutOnSealedBox { .. }
             | Error::ConstraintViolated { .. }
+            | Error::TerminalExcluded { .. }
+            | Error::NameSetTwice { .. }
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
             | Error::DerivedGrantConflictsWithClientEnv { .. }
@@ -378,6 +410,12 @@ impl Error {
                 in_project_file, ..
             }
             | Error::InvalidSpecKey {
+                in_project_file, ..
+            }
+            | Error::TerminalExcluded {
+                in_project_file, ..
+            }
+            | Error::NameSetTwice {
                 in_project_file, ..
             }
             | Error::InfrastructureCasSet {
@@ -501,6 +539,17 @@ impl fmt::Display for Error {
                     "{layer} sets `{key}`, which is not a box setting. \
                      Remove the key or correct its name."
                 ),
+                SpecKeyProblem::NotSupportedYet => write!(
+                    f,
+                    "{layer} sets `{key}`, which this release does not support yet. \
+                     Remove `{key}` to start the box."
+                ),
+                SpecKeyProblem::Removed { hint } => {
+                    write!(
+                        f,
+                        "{layer} sets `{key}`, which is not a box setting. {hint}"
+                    )
+                }
                 SpecKeyProblem::UnknownUpstream => write!(
                     f,
                     "{layer} sets `{key}`, which is not an `[upstream]` setting. \
@@ -623,6 +672,32 @@ impl fmt::Display for Error {
                     ),
                 }
             }
+            Error::TerminalExcluded {
+                key, layer, root, ..
+            } => {
+                let (value, has, fix) = if *root == "task" {
+                    ("true", "A task never has a terminal", "false")
+                } else {
+                    ("false", "A session always has a terminal", "true")
+                };
+                write!(
+                    f,
+                    "{layer} sets `{key}` to `{value}`, but the entry's built-in \
+                     type is `{root}`. {has}. Remove `{key}`, or set it to `{fix}`."
+                )
+            }
+            Error::NameSetTwice {
+                flat_layer,
+                nested_layer,
+                flat,
+                nested,
+                ..
+            } => write!(
+                f,
+                "{flat_layer} sets `name` to {flat:?}, and {nested_layer} sets \
+                 `box.name` to {nested:?}. Both set the box's name. Remove one of \
+                 them, or give them the same value."
+            ),
             // The type error's own message is the whole message.
             Error::BoxType(error) => write!(f, "{error}"),
             Error::ConstraintViolated {
@@ -833,6 +908,8 @@ impl std::error::Error for Error {
             Error::LoadoutSetsLoadoutMode { .. } => None,
             Error::NamedLoadoutOnSealedBox { .. } => None,
             Error::ConstraintViolated { .. } => None,
+            Error::TerminalExcluded { .. } => None,
+            Error::NameSetTwice { .. } => None,
             // `Display` prints the type error, so a chain printer prints it
             // once.
             Error::BoxType(_) => None,
