@@ -159,6 +159,20 @@ pub(super) fn spawn_failed_notice(err: &impl Display) -> String {
     format!("failed to spawn process: {err}\n")
 }
 
+/// The line an exec leaves on stderr when the next process of its sequence
+/// does not start: `error: ` and the refusal for a [`RefusedWith`], as the
+/// task-box path prints one, since no process failed to spawn, and
+/// [`spawn_failed_notice`]'s line for any other error.
+pub(super) fn no_start_notice(err: &io::Error) -> String {
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<RefusedWith>())
+    {
+        Some(refused) => format!("error: {refused}\n"),
+        None => spawn_failed_notice(err),
+    }
+}
+
 /// The line an exec the session's destroy ended leaves on stderr, for the
 /// same reason: the client is told why its command stopped, not handed a
 /// bare 137 with nothing on the wire to explain it.
@@ -1303,7 +1317,7 @@ where
                     %channel_id, error = %err, exit = last_exit,
                     "exec: failed to spawn next process in sequence; reporting its exit",
                 );
-                let notice = spawn_failed_notice(&err);
+                let notice = no_start_notice(&err);
                 let _ = write_unless_lost(e, notice.as_bytes(), &client_lost).await;
                 break;
             }
