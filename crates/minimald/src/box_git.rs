@@ -398,6 +398,13 @@ impl BoxRepo {
         }
     }
 
+    /// The workspace root the repository was opened at, as given to
+    /// [`Self::open`]: what a test seam is keyed by.
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The configuration files the overrides were derived from, with the
     /// bytes the daemon read: what a push's hook compares the repository's
     /// against before each git command it runs.

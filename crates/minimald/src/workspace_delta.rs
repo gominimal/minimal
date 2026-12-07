@@ -491,18 +491,14 @@ async fn vcs_at_risk_with(
     // Git sees a repository here, so a command in it that gives no answer (a
     // damaged object store, a timeout) leaves commits no one pushed
     // uncounted, which the walk cannot see either.
-    count_at_risk(&repo, root).await.map_err(not_assessed)
+    count_at_risk(&repo).await.map_err(not_assessed)
 }
 
-/// What a destroy of the repository at `root` would lose, once git sees it
-/// ([`vcs_at_risk_with`]): its uncommitted files and unpushed commits.
+/// What a destroy of `repo`'s workspace would lose, once git sees the
+/// repository ([`vcs_at_risk_with`]): its uncommitted files and unpushed
+/// commits.
 async fn count_at_risk(
     repo: &Arc<crate::box_git::BoxRepo>,
-    #[cfg_attr(
-        not(test),
-        allow(unused_variables, reason = "read only by the test seams")
-    )]
-    root: &Path,
 ) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
     // A commit reachable only from a detached HEAD is unpushed too, so HEAD
     // is counted beside the branches when the repository has one. A
@@ -517,7 +513,7 @@ async fn count_at_risk(
         return Err(submodules_declined());
     }
     #[cfg(test)]
-    assess_seam::reached(root, assess_seam::Point::BeforeStatus);
+    assess_seam::reached(repo.root(), assess_seam::Point::BeforeStatus);
     let status = run_git(
         repo,
         &[
@@ -529,7 +525,7 @@ async fn count_at_risk(
     )
     .await?;
     #[cfg(test)]
-    assess_seam::reached(root, assess_seam::Point::AfterStatus);
+    assess_seam::reached(repo.root(), assess_seam::Point::AfterStatus);
     // `--ignore-submodules=all` above hides everything about a submodule:
     // a staged removal of one, and a gitlink staged by `git add` of an
     // embedded repository. So a repository with a gitlink in its index or
