@@ -347,7 +347,7 @@ fn detect_resource_pool() -> Option<ResourcePool> {
         .get()
         .try_into()
         .ok()?;
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     system.refresh_memory();
     let memory_bytes = system.total_memory();
 
@@ -2234,17 +2234,22 @@ async fn unpack_workspace_files(
     // and by the guard's drop if this future never reaches the clear (a
     // panic in the unpack, or the task being torn down mid-stream).
     let upload = WorkspaceUploadInFlight::begin(session_handle).await?;
-    let unpacked = async_tar::Archive::new(async_compression::tokio::bufread::ZstdDecoder::new(
-        tokio::io::BufReader::new(IdleDeadline::new(
-            CountingReader {
-                inner: c.make_reader(),
-                count: Arc::clone(received),
-            },
-            WORKSPACE_UPLOAD_IDLE_TIMEOUT,
-        )),
-    ))
-    .unpack(paths.working.as_utf8_path())
-    .await;
+    // Mask 0 keeps the host file's group and other bits; async-tar's
+    // default mask of 0o022 would turn a 0o664 file into 0o644.
+    let unpacked =
+        async_tar::ArchiveBuilder::new(async_compression::tokio::bufread::ZstdDecoder::new(
+            tokio::io::BufReader::new(IdleDeadline::new(
+                CountingReader {
+                    inner: c.make_reader(),
+                    count: Arc::clone(received),
+                },
+                WORKSPACE_UPLOAD_IDLE_TIMEOUT,
+            )),
+        ))
+        .set_mask(0)
+        .build()
+        .unpack(paths.working.as_utf8_path())
+        .await;
     // The unpack error wins when both fail: a session destroyed mid-upload
     // fails the clear too, and "session is gone" would hide why the
     // unpack stopped.

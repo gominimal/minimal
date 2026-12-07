@@ -124,7 +124,7 @@ debug = "line-tables-only"
 anyhow = "1.0"
 arbitrary = "1"
 async-compression = { version = "0.4", features = ["tokio", "zstd", "zstdmt"] }
-async-tar = { version = "0.6", default-features = false, features = ["runtime-tokio"] }
+async-tar = { version = "0.7", default-features = false, features = ["runtime-tokio"] }
 base64 = "0.23"
 blake3 = { version = "1", features = ["serde"] }
 # WireGuard mesh peer (Unit 4, behind the `networking-wg` feature). Pure-Rust
@@ -146,6 +146,10 @@ either = { version = "1.17", default-features = false }
 flate2 = "1.1"
 futures = "0.3"
 generational-arena = {version = "0.2", features = ["serde"] }
+<<<<<<< HEAD
+=======
+getrandom = "0.4"
+>>>>>>> 1392768 (build(deps): bump the cargo group across 1 directory with 44 updates (#3898))
 google-cloud-gax = "1.13"
 google-cloud-auth = "1.15"
 google-cloud-storage = "1.17"
@@ -163,7 +167,7 @@ indicatif = "0.18"
 indoc = "^2.0"
 inquire = { version = "0.9", default-features = false, features = ["crossterm", "fuzzy"] }
 insta = "1.48"
-jaq-all = "0.3.0"
+jaq-all = "0.4.0"
 json-subscriber = "0.3"
 libc = "0.2"
 lzma-rs = "0.3"
@@ -177,9 +181,14 @@ nickel-lang-core = { version = "0.19", default-features = false, features = ["fo
 opentelemetry-semantic-conventions = "0.33"
 # `socket` + `time`: the guest's vsock timekeep listener binds an AF_VSOCK
 # datagram socket and steps CLOCK_REALTIME from the host's updates.
-nix = { version = "0.31", features = ["fs", "sched", "socket", "time", "user"] }
+nix = { version = "0.32", features = ["fs", "sched", "socket", "time", "user"] }
 nutype = { version = "0.8", features = ["serde"] }
+<<<<<<< HEAD
 object = { version = "0.40", default-features = false, features = ["archive", "elf", "read_core", "std"] }
+=======
+object = { version = "0.41", default-features = false, features = ["archive", "elf", "read_core", "std"] }
+openssl-probe = "0.2"
+>>>>>>> 1392768 (build(deps): bump the cargo group across 1 directory with 44 updates (#3898))
 oci-spec = "0.10"
 path-absolutize = "4.0"
 rand = "0.10"
@@ -205,7 +214,7 @@ serde_json_lenient = { version = "0.2" }
 serial_test = "4"
 sha2 = "0.11"
 shlex = "2.0"
-size = "0.5"
+size = "0.6"
 smallvec = {version = "1.15", features = ["serde"]}
 # The userspace TCP/IP stack the Box Egress Proxy's host leg runs over
 # (`net::bep_host` in `minvmd`): Ethernet medium, IPv4, and the TCP/UDP/ICMP
@@ -215,7 +224,7 @@ smallvec = {version = "1.15", features = ["serde"]}
 # adapters — the frames arrive over the shuttle's channels, not a host
 # interface.
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp", "iface-max-addr-count-4"] }
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tar = "0.4"
 tempfile = "3.27"
 tokio = { version = "1.53", features = ["full"] }
