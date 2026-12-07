@@ -779,7 +779,7 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         // `min/v1/error` object (BCLI-001).
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::List(args),
-        })) => args.output == Some(minimal::BoxListOutputFormat::Json),
+        })) => args.output() == Some(minimal::BoxListOutputFormat::Json),
         // BCLI-016: a `min box events -o jsonl` failure is one
         // `min/v1/error` object too.
         Some(minimal::Command::Box(minimal::BoxArgs {
@@ -1266,10 +1266,12 @@ mod tests {
             assert_eq!(machine_output_mode(&cli), machine);
         }
 
-        // `min box list -o json` is a machine mode, its table form is not.
-        for (output, machine) in [
-            (Some(minimal::BoxListOutputFormat::Json), true),
-            (None, false),
+        // `min box list -o json` and `--json` are a machine mode, its table
+        // form is not.
+        for (json, output, machine) in [
+            (false, Some(minimal::BoxListOutputFormat::Json), true),
+            (true, None, true),
+            (false, None, false),
         ] {
             let cli = minimal::Cli {
                 global_args: minimal::GlobalArgs::default(),
@@ -1278,6 +1280,7 @@ mod tests {
                         all: false,
                         box_type: None,
                         parent: None,
+                        json,
                         output,
                     }),
                 })),

@@ -110,6 +110,29 @@ What changes in 0.8:
   other than a letter, a digit or `_`.
 - `min init` writes the session entry as `[sessions.default]`, which holds the
   session's packages, and writes no `[boxes]` or `[defaults]` table.
+<<<<<<< HEAD
+=======
+- `min box exec` runs a command only in a running box. In 0.7,
+  `min session exec` started a stopped box. `min box exec` does not. A script
+  that ran commands in a session starts the box first:
+  `min box resume --detach <box> && min box exec <box> -- <cmd>`. When the
+  box runs already, `min box resume --detach` leaves it as it is.
+- `min ls --json` and `min session list --json` write one JSON array, with one
+  object for each box. 0.7 wrote one object that held the boxes in a
+  `sessions` array. That object's other keys, such as `daemon_version`,
+  `resource_pool` and `vms`, are gone. In each box object:
+  - `project_path` is now `project`, the project root: the folder that holds
+    `minimal.toml`. A script that reads `project_path` must read `project`.
+  - `status` is now `state`. A running box reads `running`, where 0.7 printed
+    `active`.
+  - `attrs` is gone. The terminal title is `title`, and the time of the last
+    output or input is `last_activity`.
+  - `git`, `shared_port_collisions` and `vm` are gone.
+  - `id`, `name`, `loopback_address`, `egress_posture` and
+    `host_ip_enforcement` keep their names.
+- `min ls --raw` and `min session list --raw` are gone. `-o json` lists the
+  boxes with their ids.
+>>>>>>> 52fa55b (fix(minimal): take --json on the typed lists and name -o json for --raw)
 
 Your boxes from 0.7 stay after the upgrade. They stay stopped until you use
 them. `min box list --all` lists them. `min box attach <box>` starts a box

@@ -153,7 +153,7 @@ per such port after the table:
 ### `session list` (alias: `min session ls`)
 
 ```
-min session list [--all] [--parent <BOX>] [-o json|wide]
+min session list [--all] [--parent <BOX>] [--json | -o json|wide]
 ```
 
 Lists the session boxes of the current project, in any state. It is
@@ -163,8 +163,8 @@ the type `session` or of a `[box_types]` type that extends `session`. Such a
 box shows its own type in the `TYPE` column, and `min session attach`,
 `logs`, `stop` and `rm` find it too. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
-are child boxes of that box. `-o json`, or
-`--output json`, writes the boxes as one JSON array, and `-o wide` adds the
+are child boxes of that box. `-o json`, `--output json` or
+`--json` writes the boxes as one JSON array, and `-o wide` adds the
 `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. `min ls` lists the
 boxes of every type and project.
 
@@ -436,7 +436,7 @@ after `--`. To run a task of another project, give `-C <DIR>`.
 ### `task list`, `task logs`, `task stop` and `task rm`
 
 ```
-min task list [--all] [--parent <BOX>] [-o|--output json|wide]
+min task list [--all] [--parent <BOX>] [--json | -o|--output json|wide]
 min task logs [-f|--follow] [--raw] <BOX>
 min task stop [--force | --exec <EXEC_ID>] <BOX>
 min task rm [--force] <BOX>
@@ -549,7 +549,7 @@ entry's first argument. An argument that has the name of a flag goes after
 ### `box list`
 
 ```
-min box list [--all] [--type <TYPE>] [--parent <BOX>] [-o json|wide]
+min box list [--all] [--type <TYPE>] [--parent <BOX>] [--json | -o json|wide]
 ```
 
 Lists the boxes of the current project, in any state. `--type` and
@@ -593,6 +593,7 @@ daemon does not report a posture.
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
 | `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` (RFC 3339, UTC), or `null` where the host reports none |
 | `--output wide` | `-o` | Add the `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns |
+| `--json` | | The same as `--output json` |
 
 ### `box attach`
 
