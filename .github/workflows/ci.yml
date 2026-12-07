@@ -159,7 +159,7 @@ jobs:
               env:
                   MINIMAL_REMOTE_CACHE_URL: https://cache.minimal.dev/
               with:
-                  channel: unstable
+                  channel: stable
                   task: build-smoke
             - name: Save Cargo state cache (main only)
               # PR branches restore but never write: caches written by every
@@ -202,7 +202,7 @@ jobs:
                   persist-credentials: false
             - uses: gominimal/check@1a5fa19a2a93d25417d191d9b3e75de39c3eaf25 # v1
               with:
-                  channel: unstable
+                  channel: stable
 
     conflict-markers:
         # A draft backport commits its conflicts, so this keeps markers from
