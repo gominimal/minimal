@@ -59,9 +59,15 @@
 //! file's mode, ownership check and write by rename. The next bind restores
 //! every registration in it as held: a held registration decides no
 //! request. The `live_boxes` list below registers each held box it names
-//! and drops the rest, since a box it leaves out ended while the proxy was
-//! down. A box created before a restart so keeps its declared egress after
-//! it, with no new `register_box` (#4077).
+//! and drops the rest of its owner's, since a box it leaves out ended while
+//! the proxy was down. A box created before a restart so keeps its declared
+//! egress after it, with no new `register_box` (#4077).
+//!
+//! Each VM host starts a proxy on this one socket, so the file can hold the
+//! boxes of several hosts. `bep serve` gives each box it registers its
+//! listener as the box's owner, and the host names the same listener in its
+//! list. A list leaves another owner's restored boxes held for that owner's
+//! list. A registration or a list with no owner is any owner's.
 //!
 //! The operator's `bep --rotate-signing` asks the serving proxy for a new
 //! signing CA under the unchanged root and key identifier (BEP-061). The
@@ -168,9 +174,12 @@
 //! so a box created before a restart keeps redeeming:
 //!
 //! ```text
-//! > {"op":"live_boxes","box_ids":["<id>"]}
+//! > {"op":"live_boxes","box_ids":["<id>"],"owner":"<listener>"}
 //! < {"ok":true}
 //! ```
+//!
+//! The list is one line, which may run to [`MAX_LIVE_BOXES_LINE_LEN`]
+//! bytes. Every other request line stops at [`MAX_LINE_LEN`].
 //!
 //! The registry is bounded ([`KeyBound`]): it holds at most a set count of
 //! keys, and drops the key registered least recently that no running box
@@ -181,7 +190,7 @@
 //! ([`KeyBound::DEFAULT_MAX_KEYS`]), and leaves the idle period unset. An
 //! embedder sets another bound with [`Control::bind_with_key_bound`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,8 +212,16 @@ use crate::proxy::AuditWriter;
 use crate::redeem::Authority;
 use crate::redeemer::Revocations;
 
-/// The longest request line the control socket reads.
+/// The longest request line the control socket reads, but for a
+/// `live_boxes` line.
 pub const MAX_LINE_LEN: usize = 16 * 1024;
+
+/// The longest `live_boxes` line the control socket reads: room for about
+/// 29,000 box ids at 35 bytes each. A VM host keeps a stopped box until its
+/// destroy, so the list has no bound of its own, and [`MAX_LINE_LEN`] holds
+/// only about 460 ids. The list is one line, since a list in parts would
+/// drop the boxes that only a later part names (#4077).
+pub const MAX_LIVE_BOXES_LINE_LEN: usize = 1024 * 1024;
 
 /// How long a `read_audit` with `follow` waits between two reads of the
 /// log.
@@ -285,6 +302,12 @@ pub enum LiveBoxesRequest {
     LiveBoxes {
         /// The box ids.
         box_ids: Vec<String>,
+        /// The box creator that sends the list: the VM host whose proxy
+        /// listener this is. The list drops only the restored boxes that
+        /// this owner registered ([`Control::with_owner`]). With none, it
+        /// drops every restored box it does not name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
     },
 }
 
@@ -292,9 +315,11 @@ pub enum LiveBoxesRequest {
 /// that `keys` held at its restore and that `box_ids` leaves out.
 ///
 /// It also registers each box restored from [`box_registrations_path`] that
-/// `box_ids` names, and drops every other restored box (#4077).
+/// `box_ids` names, and drops every other restored box that `owner` owns
+/// (#4077, [`BoxFile::confirm`]).
 fn live_boxes(
     box_ids: &[String],
+    owner: Option<&str>,
     registry: &RwLock<ClientKeys>,
     keys: &KeyFile,
     boxes: &Boxes,
@@ -307,7 +332,7 @@ fn live_boxes(
     else {
         return Reply::refused("a box id is not 32 hex digits");
     };
-    box_file.confirm(&live, boxes);
+    box_file.confirm(&live, owner, boxes);
     match keys.reconcile(&live, registry) {
         Ok(_) => Reply::done(),
         Err(error) => Reply::refused(error),
@@ -1310,40 +1335,50 @@ fn write_kept(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// One line of the box registrations file: a box's registration, in the
-/// form of the `register_box` request.
+/// form of the `register_box` request, and the box creator that owns it.
 #[derive(Debug, Serialize, Deserialize)]
 struct KeptBox {
     box_id: String,
     egress: Vec<String>,
     stance: Stance,
+    /// The owner of the `live_boxes` list that decides the box after a
+    /// restart ([`Control::with_owner`]). A line with none, as a file
+    /// written before the field has, is decided by any list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 
 /// The box registrations file, [`box_registrations_path`]. Its lock orders
 /// each change to the box registry with its file write, so the last write
-/// holds the newest registrations.
+/// holds the newest registrations. It guards the owner of each kept
+/// registration.
 #[derive(Debug)]
 struct BoxFile {
     path: PathBuf,
-    order: Mutex<()>,
+    /// The owner this proxy gives each box it registers: the creator whose
+    /// `live_boxes` list it expects ([`Control::with_owner`]).
+    owner: std::sync::OnceLock<String>,
+    owners: Mutex<HashMap<String, String>>,
 }
 
 impl BoxFile {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            order: Mutex::new(()),
+            owner: std::sync::OnceLock::new(),
+            owners: Mutex::new(HashMap::new()),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.order.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.owners.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Holds every registration in the file in `boxes` ([`Boxes::restore`])
     /// and returns how many. A missing file holds none. A line that is not
     /// a registration is skipped with a warning.
     fn restore(&self, boxes: &Boxes) -> io::Result<usize> {
-        let _order = self.lock();
+        let mut owners = self.lock();
         let Some(mut file) = open_kept(&self.path)? else {
             return Ok(0);
         };
@@ -1361,9 +1396,9 @@ impl BoxFile {
                     .iter()
                     .map(|a| parse_egress(a))
                     .collect::<Option<Vec<_>>>()?;
-                Some((box_id, egress, kept.stance))
+                Some((box_id, egress, kept.stance, kept.owner))
             });
-            let Some((box_id, egress, stance)) = parsed else {
+            let Some((box_id, egress, stance, owner)) = parsed else {
                 tracing::warn!(
                     path = %self.path.display(),
                     line = number + 1,
@@ -1371,6 +1406,9 @@ impl BoxFile {
                 );
                 continue;
             };
+            if let Some(owner) = owner {
+                owners.insert(box_id.clone(), owner);
+            }
             boxes.restore(&box_id, egress, stance);
             restored += 1;
         }
@@ -1386,7 +1424,7 @@ impl BoxFile {
         egress: Vec<Authority<String>>,
         stance: Stance,
     ) -> io::Result<()> {
-        let _order = self.lock();
+        let mut owners = self.lock();
         let mut next = boxes.kept();
         next.retain(|(id, _)| id != box_id);
         next.push((
@@ -1396,7 +1434,11 @@ impl BoxFile {
                 stance,
             },
         ));
-        self.write(&next)?;
+        match self.owner.get() {
+            Some(owner) => owners.insert(box_id.to_owned(), owner.clone()),
+            None => owners.remove(box_id),
+        };
+        self.write(&next, &owners)?;
         boxes.register(box_id, egress, stance);
         Ok(())
     }
@@ -1405,20 +1447,30 @@ impl BoxFile {
     /// effect in memory first, so a failed write leaves the box only in the
     /// file, until the `live_boxes` list of the next start drops it.
     fn forget(&self, boxes: &Boxes, box_id: &str) {
-        let _order = self.lock();
+        let mut owners = self.lock();
         if !boxes.forget(box_id) {
             return;
         }
-        if let Err(err) = self.write(&boxes.kept()) {
+        owners.remove(box_id);
+        if let Err(err) = self.write(&boxes.kept(), &owners) {
             tracing::error!(path = %self.path.display(), %err, "did not record the end of a box registration");
         }
     }
 
-    /// Registers each restored box that `live` names, drops the rest
-    /// ([`Boxes::confirm`]), and writes the file when it dropped one.
-    fn confirm(&self, live: &BTreeSet<String>, boxes: &Boxes) {
-        let _order = self.lock();
-        let (registered, dropped) = boxes.confirm(live);
+    /// Registers each restored box that `live` names ([`Boxes::confirm`]),
+    /// and gives each box the list names the list's `owner`. Drops each
+    /// other restored box that the list's owner owns, and writes the file.
+    /// A list or a registration with no owner is any owner's, so a list
+    /// with no owner drops every restored box it does not name. A restored
+    /// box of another owner stays held for its own owner's list: one VM
+    /// host's list does not end another's boxes.
+    fn confirm(&self, live: &BTreeSet<String>, owner: Option<&str>, boxes: &Boxes) {
+        let mut owners = self.lock();
+        let (registered, dropped) =
+            boxes.confirm(live, |box_id| match (owner, owners.get(box_id)) {
+                (Some(owner), Some(kept)) => kept == owner,
+                _ => true,
+            });
         if registered + dropped > 0 {
             tracing::info!(
                 registered,
@@ -1426,16 +1478,35 @@ impl BoxFile {
                 "registered the restored boxes that the live box list names"
             );
         }
-        if dropped == 0 {
+        let mut owned = 0;
+        if let Some(owner) = owner {
+            for box_id in live {
+                if boxes.get(box_id).is_some()
+                    && owners.get(box_id).map(String::as_str) != Some(owner)
+                {
+                    owners.insert(box_id.clone(), owner.to_owned());
+                    owned += 1;
+                }
+            }
+        }
+        if dropped + owned == 0 {
             return;
         }
-        if let Err(err) = self.write(&boxes.kept()) {
+        let kept = boxes.kept();
+        let ids: BTreeSet<&str> = kept.iter().map(|(id, _)| id.as_str()).collect();
+        owners.retain(|box_id, _| ids.contains(box_id.as_str()));
+        if let Err(err) = self.write(&kept, &owners) {
             tracing::error!(path = %self.path.display(), %err, "did not record the dropped box registrations");
         }
     }
 
-    /// Writes `kept` over the file ([`write_kept`]).
-    fn write(&self, kept: &[(String, BoxEgress)]) -> io::Result<()> {
+    /// Writes `kept` over the file ([`write_kept`]), each box with its owner
+    /// in `owners`.
+    fn write(
+        &self,
+        kept: &[(String, BoxEgress)],
+        owners: &HashMap<String, String>,
+    ) -> io::Result<()> {
         let mut text = String::new();
         for (box_id, registration) in kept {
             let line = KeptBox {
@@ -1446,6 +1517,7 @@ impl BoxFile {
                     .map(|a| format!("{}:{}", a.host, a.port))
                     .collect(),
                 stance: registration.stance,
+                owner: owners.get(box_id).cloned(),
             };
             text.push_str(&serde_json::to_string(&line).map_err(io::Error::other)?);
             text.push('\n');
@@ -1845,6 +1917,18 @@ impl Control {
         self
     }
 
+    /// Gives each box this socket registers the owner `owner`: the box
+    /// creator whose `live_boxes` list decides the box after a restart.
+    /// `bep serve` passes its listener, which only the VM host that starts
+    /// it names. Without it, a registration is any owner's.
+    #[must_use]
+    pub fn with_owner(self, owner: impl Into<String>) -> Self {
+        if let Err(owner) = self.box_file.owner.set(owner.into()) {
+            tracing::warn!(owner, "kept the owner the control socket was given first");
+        }
+        self
+    }
+
     /// Takes `read_audit` requests for the log in `dir`, the directory the
     /// proxy's [`crate::audit::AuditLog`] writes. Without it, the socket
     /// refuses each one.
@@ -1926,14 +2010,21 @@ async fn serve(
     loop {
         line.clear();
         match (&mut lines)
-            .take(MAX_LINE_LEN as u64)
+            .take(MAX_LIVE_BOXES_LINE_LEN as u64)
             .read_line(&mut line)
             .await
         {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
-        if !line.ends_with('\n') && line.len() >= MAX_LINE_LEN {
+        // Only a `live_boxes` line may pass the shorter bound.
+        let too_long = if line.len() > MAX_LINE_LEN {
+            (!line.ends_with('\n') && line.len() >= MAX_LIVE_BOXES_LINE_LEN)
+                || serde_json::from_str::<LiveBoxesRequest>(&line).is_err()
+        } else {
+            !line.ends_with('\n') && line.len() >= MAX_LINE_LEN
+        };
+        if too_long {
             let _ = write_reply(&mut write, &Reply::refused("the request is too long")).await;
             return;
         }
@@ -1949,9 +2040,12 @@ async fn serve(
             write_reply(&mut write, &recertify(recertification.clone()).await).await
         } else if let Ok(RevocationsRequest::RevokedBoxIds) = serde_json::from_str(&line) {
             write_reply(&mut write, &records.revoked_box_ids()).await
-        } else if let Ok(LiveBoxesRequest::LiveBoxes { box_ids }) = serde_json::from_str(&line) {
+        } else if let Ok(LiveBoxesRequest::LiveBoxes { box_ids, owner }) =
+            serde_json::from_str(&line)
+        {
             let reply = live_boxes(
                 &box_ids,
+                owner.as_deref(),
                 &records.registry,
                 &keys,
                 &records.boxes,
@@ -2774,8 +2868,8 @@ mod tests {
             r#"{{"op":"live_boxes","box_ids":["{}"]}}"#,
             RUNNING.to_uppercase()
         );
-        let LiveBoxesRequest::LiveBoxes { box_ids } = serde_json::from_str(&line).unwrap();
-        let reply = live_boxes(&box_ids, &restored, &restarted, &boxes, &box_file);
+        let LiveBoxesRequest::LiveBoxes { box_ids, .. } = serde_json::from_str(&line).unwrap();
+        let reply = live_boxes(&box_ids, None, &restored, &restarted, &boxes, &box_file);
         assert!(reply.ok, "{reply:?}");
         // The retired key is revoked, and the stranded box frees its key.
         assert_eq!(held(&restored), [false, true, true, false]);
@@ -2802,7 +2896,7 @@ mod tests {
         restarted
             .register_for(entry(6), &restored, 80, false, Some(STRANDED))
             .unwrap();
-        let reply = live_boxes(&box_ids, &restored, &restarted, &boxes, &box_file);
+        let reply = live_boxes(&box_ids, None, &restored, &restarted, &boxes, &box_file);
         assert!(reply.ok, "{reply:?}");
         let file = std::fs::read_to_string(&keys.path).unwrap();
         assert!(file.contains(&format!("boxes={STRANDED}")), "{file}");
@@ -2811,12 +2905,149 @@ mod tests {
         // A list with an id that is not a box id is refused.
         let reply = live_boxes(
             &["not-a-box".to_owned()],
+            None,
             &restored,
             &restarted,
             &boxes,
             &box_file,
         );
         assert!(!reply.ok, "{reply:?}");
+    }
+
+    // #4077: each VM host starts its own proxy on the one home control
+    // socket, so the file can hold the boxes of two hosts. A list drops only
+    // the restored boxes that its owner registered, and holds the others for
+    // their own host's list. A line with no owner, as an older file has, is
+    // decided by any list.
+    #[test]
+    fn a_live_box_list_drops_only_the_boxes_of_its_owner() {
+        const A_KEPT: &str = "0190f0e0a1b2c3d4e5f60718293a4b01";
+        const A_ENDED: &str = "0190f0e0a1b2c3d4e5f60718293a4b02";
+        const B_KEPT: &str = "0190f0e0a1b2c3d4e5f60718293a4b03";
+        const B_ENDED: &str = "0190f0e0a1b2c3d4e5f60718293a4b04";
+        const LEGACY: &str = "0190f0e0a1b2c3d4e5f60718293a4b05";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock.boxes");
+        let github = || vec![parse_egress("github.com").unwrap()];
+        let start = |owner: &str| {
+            let (boxes, file) = (Boxes::new(), BoxFile::new(path.clone()));
+            file.owner.set(owner.to_owned()).unwrap();
+            file.restore(&boxes).unwrap();
+            (boxes, file)
+        };
+        let live = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| (*id).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+
+        // Host A's proxy registers two boxes, and a file written before the
+        // owner field holds a third.
+        let (boxes, file) = start("a.sock");
+        for id in [A_KEPT, A_ENDED] {
+            file.register(&boxes, id, github(), Stance::OwnIp).unwrap();
+        }
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!(
+            r#"{{"box_id":"{LEGACY}","egress":["github.com:443"],"stance":"own_ip"}}"#
+        ));
+        text.push('\n');
+        std::fs::write(&path, text).unwrap();
+
+        // Host B's proxy takes the socket next, and registers its own.
+        let (boxes, file) = start("b.sock");
+        for id in [B_KEPT, B_ENDED] {
+            file.register(&boxes, id, github(), Stance::OwnIp).unwrap();
+        }
+        drop((boxes, file));
+
+        // B's proxy restarts, and B names its kept box alone.
+        let (boxes, file) = start("b.sock");
+        file.confirm(&live(&[B_KEPT]), Some("b.sock"), &boxes);
+        assert!(boxes.get(B_KEPT).is_some());
+        for id in [A_KEPT, A_ENDED, B_ENDED, LEGACY] {
+            assert!(boxes.get(id).is_none(), "{id} was registered");
+        }
+        // A's boxes stay held for A's list, and the box with no owner and
+        // the box B ended are dropped.
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(kept.lines().count(), 3, "{kept}");
+        assert!(!kept.contains(B_ENDED) && !kept.contains(LEGACY), "{kept}");
+        assert!(kept.contains(&format!(r#""box_id":"{A_KEPT}","egress":["github.com:443"],"stance":"own_ip","owner":"a.sock""#)), "{kept}");
+        assert!(kept.contains(&format!(r#""box_id":"{B_KEPT}","egress":["github.com:443"],"stance":"own_ip","owner":"b.sock""#)), "{kept}");
+
+        // A list from host A, sent to the same proxy, decides A's boxes and
+        // leaves B's registered box as it is.
+        file.confirm(&live(&[A_KEPT]), Some("a.sock"), &boxes);
+        assert!(boxes.get(A_KEPT).is_some());
+        assert!(boxes.get(B_KEPT).is_some());
+        assert!(boxes.get(A_ENDED).is_none());
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(kept.lines().count(), 2, "{kept}");
+        assert!(!kept.contains(A_ENDED), "{kept}");
+    }
+
+    // #4077: a VM host keeps every stopped box until its destroy, so its
+    // live box list can pass the 16 KiB bound of other requests. The socket
+    // reads the list whole, in one line, and still refuses any other request
+    // past that bound.
+    #[tokio::test]
+    async fn a_live_box_list_longer_than_a_request_line_is_taken_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bep/control.sock");
+        let ids: Vec<String> = (0..600_u32).map(|n| format!("{n:032x}")).collect();
+        // Every box was registered before the restart.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    "{{\"box_id\":\"{id}\",\"egress\":[\"github.com:443\"],\"stance\":\"host_ip\",\"owner\":\"vm.sock\"}}\n"
+                )
+            })
+            .collect();
+        write_kept(&box_registrations_path(&path), &text).unwrap();
+
+        let boxes = BoxRegistry::default();
+        let control = Control::bind(&path, Registry::default(), Arc::clone(&boxes))
+            .unwrap()
+            .with_owner("vm.sock");
+        let task = tokio::spawn(control.run());
+        assert!(boxes.get(&ids[599]).is_none());
+        let line = serde_json::to_string(&LiveBoxesRequest::LiveBoxes {
+            box_ids: ids.clone(),
+            owner: Some("vm.sock".into()),
+        })
+        .unwrap();
+        assert!(line.len() > MAX_LINE_LEN, "{}", line.len());
+        let stream = UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply: Reply =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(reply.ok, "{reply:?}");
+        assert!(ids.iter().all(|id| boxes.get(id).is_some()));
+
+        // Another request of the same length is refused.
+        let long = serde_json::to_string(&Request::RegisterBox {
+            box_id: ids[0].clone(),
+            egress: vec!["a".repeat(MAX_LINE_LEN)],
+            stance: Stance::HostIp,
+        })
+        .unwrap();
+        write
+            .write_all(format!("{long}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply: Reply =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(!reply.ok, "{reply:?}");
+        assert_eq!(reply.error.as_deref(), Some("the request is too long"));
+        task.abort();
     }
 
     /// A decision for `box_id` against `authority`, for the audit tests.

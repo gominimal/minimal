@@ -13,8 +13,9 @@
 //! the file held at the start are restored as held, not registered: they
 //! decide no request until the box's creator names the box in its
 //! `live_boxes` list ([`Boxes::confirm`]). A box that ended while the proxy
-//! was down is not in that list, so its registration is dropped and never
-//! admits a request.
+//! was down is not in its creator's list, so its registration is dropped and
+//! never admits a request. A box another creator owns stays held for that
+//! creator's list.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -120,30 +121,36 @@ impl Boxes {
             .insert(box_id.to_owned(), BoxEgress { egress, stance });
     }
 
-    /// Registers each restored box that `live` names, and drops every other
-    /// restored box: it ended while the proxy was down. Returns how many it
-    /// registered and how many it dropped.
-    pub fn confirm(&self, live: &BTreeSet<String>) -> (usize, usize) {
-        let restored = std::mem::take(
-            &mut *self
-                .restored
-                .write()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+    /// Registers each restored box that `live` names. Of the other restored
+    /// boxes, drops each one that `ended` says ended while the proxy was
+    /// down, and holds the rest: they belong to another box creator, whose
+    /// own list decides them. Returns how many it registered and how many it
+    /// dropped.
+    pub fn confirm(&self, live: &BTreeSet<String>, ended: impl Fn(&str) -> bool) -> (usize, usize) {
+        let mut restored = self
+            .restored
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut boxes = self.boxes.write().unwrap_or_else(PoisonError::into_inner);
         let (mut kept, mut dropped) = (0, 0);
-        for (box_id, registration) in restored {
-            if live.contains(&box_id) {
-                boxes.entry(box_id).or_insert(registration);
+        restored.retain(|box_id, registration| {
+            if live.contains(box_id) {
+                boxes
+                    .entry(box_id.clone())
+                    .or_insert_with(|| registration.clone());
                 kept += 1;
-            } else {
+                false
+            } else if ended(box_id) {
                 tracing::info!(
                     box_id,
                     "dropped the registration of a box that ended while the proxy was down"
                 );
                 dropped += 1;
+                false
+            } else {
+                true
             }
-        }
+        });
         (kept, dropped)
     }
 
@@ -348,7 +355,7 @@ mod tests {
         assert!(boxes.forget(FORGOTTEN));
 
         let live: BTreeSet<String> = [BOX, OTHER, FORGOTTEN].map(str::to_owned).into();
-        assert_eq!(boxes.confirm(&live), (1, 1));
+        assert_eq!(boxes.confirm(&live, |_| true), (1, 1));
         assert_eq!(boxes.egress(BOX), github);
         assert_eq!(boxes.cohort(), vec![BOX.to_owned()]);
         // The registration since the start stays as it was registered.
