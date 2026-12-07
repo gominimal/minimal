@@ -275,7 +275,15 @@ where
     refuse_tty_without_terminal(request, terminal)?;
     let resolved = resolve_box_on_hosts(hosts, &request.target, "box exec").await?;
     crate::output::record_box_id(&resolved.box_id.to_string());
-    let ran = exec_in_resolved_box(&resolved, kind, request, config_dir, input, out, err).await;
+    let mut ran = exec_in_resolved_box(&resolved, kind, request, config_dir, input, out, err).await;
+    if let Err(error) = &mut ran
+        && let Some(
+            BoxExecRefusal::NotRunning { resumable, .. }
+            | BoxExecRefusal::StoppedBeforeStart { resumable, .. },
+        ) = error.downcast_mut::<BoxExecRefusal>()
+    {
+        *resumable = box_can_resume(&resolved).await;
+    }
     record_exec_outcome(resolved.box_id, request, &ran);
     ran
 }
@@ -306,6 +314,42 @@ pub(crate) fn record_exec_outcome(
             tracing::info!(verb = "box exec", box_id = %box_id, mode, outcome, "{error:#}");
         }
     }
+}
+
+/// Whether the box `resolved` names is stopped or exited and has a
+/// terminal, as its host shows it, so `min box resume --detach` starts it
+/// (BOX-030). A host that does not answer gives `false`, so a refusal
+/// names no command that the code did not check.
+async fn box_can_resume(resolved: &ResolvedBox) -> bool {
+    use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
+
+    let shown = match box_host_client(&resolved.host).await {
+        Ok(mut client) => {
+            client
+                .oneshot_rpc::<ShowBox>(ShowBoxRequest {
+                    id: resolved.box_id,
+                })
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match shown {
+        Ok(Errorable::Ok(shown)) => can_resume(&shown.record.state, shown.record.pty_enabled),
+        Ok(Errorable::Err { error }) => {
+            tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not show it: {error}");
+            false
+        }
+        Err(error) => {
+            tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not show it: {error:#}");
+            false
+        }
+    }
+}
+
+/// Whether a box in `state`, with a terminal when `pty_enabled`, can
+/// resume (BOX-030).
+pub(crate) fn can_resume(state: &str, pty_enabled: bool) -> bool {
+    pty_enabled && matches!(state, "stopped" | "exited")
 }
 
 /// [`box_exec_on_hosts`] once the address resolved to `resolved`.
@@ -655,14 +699,21 @@ fn exec_refusal(target: &str, status: u32, held: &[u8]) -> Option<BoxExecRefusal
     let target = target.to_owned();
     match status {
         2 if text.ends_with(NOT_RUNNING_TAIL) => {
-            not_running_state(&text).map(|state| BoxExecRefusal::NotRunning { target, state })
+            not_running_state(&text).map(|state| BoxExecRefusal::NotRunning {
+                target,
+                state,
+                resumable: false,
+            })
         }
         5 if text.contains(EXEC_DISABLED_MARK) => Some(BoxExecRefusal::ExecDisabled { target }),
         5 if text.contains(SPEC_UNREADABLE_MARK) => Some(BoxExecRefusal::SpecUnreadable { target }),
         code if code == u32::from(INJECTION_BOX_STOPPED_EXIT)
             && text == INJECTION_BOX_STOPPED_TEXT =>
         {
-            Some(BoxExecRefusal::StoppedBeforeStart { target })
+            Some(BoxExecRefusal::StoppedBeforeStart {
+                target,
+                resumable: false,
+            })
         }
         code if code == u32::from(INJECTION_UNPLACED_EXIT) => {
             unplaced_cause(&text).map(|cause| BoxExecRefusal::NetworkRulesNotApplied {

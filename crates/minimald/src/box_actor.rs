@@ -472,6 +472,16 @@ enum BoxMessage {
         grace: std::time::Duration,
         reply: oneshot::Sender<Result<bool, RestartError>>,
     },
+    /// Resume a stopped or exited box with no client attached (BOX-030,
+    /// BCLI-007): the checks and the events of an attach's resume, and the
+    /// start of a restart. Answered with whether the box resumed: `false`
+    /// for a box that was running already. The actor ends when the box is
+    /// still `stopped` or `exited` after it.
+    ResumeDetached {
+        session_hnd: BoxHandle,
+        conn_username: String,
+        reply: oneshot::Sender<Result<bool, AttachError>>,
+    },
     /// Full teardown: like [`Stop`](Self::Stop), but also deletes the on-disk
     /// record.
     Destroy(oneshot::Sender<Result<Vec<String>, std::io::Error>>),
@@ -1824,6 +1834,64 @@ impl BoxActor {
         let _ = (registered, name);
     }
 
+    /// Resumes a stopped or exited box with no client attached (BOX-030,
+    /// BCLI-007): `min box resume --detach`. The resume runs the checks of
+    /// an attach's resume ([`Self::resume`]), in their order, and records
+    /// its `resumed` and `started` events ([`Self::finish_resume`]). The
+    /// start is a restart's ([`Self::restart_launch`]), since no client
+    /// attaches. Answers `Ok(false)` and changes nothing for a box that
+    /// runs already.
+    ///
+    /// # Errors
+    ///
+    /// [`AttachError::ResumeRefused`] when a check refused the resume, and
+    /// the box is as it was. [`AttachError::SessionPending`] for a box that
+    /// has not started yet. The start's error when the start failed, which
+    /// leaves the box in the state it resumed from.
+    pub(super) async fn resume_detached(
+        &mut self,
+        session_hnd: BoxHandle,
+        conn_username: String,
+    ) -> Result<bool, AttachError> {
+        use boxes::core::record::RecordState;
+
+        let record = self
+            .record
+            .record()
+            .await
+            .map_err(AttachError::LoadoutFailed)?;
+        match record.state() {
+            Ok(RecordState::Running) => {
+                tracing::info!(
+                    box_id = %self.record.id(),
+                    "resume: the box runs already, so the detached resume changes nothing"
+                );
+                return Ok(false);
+            }
+            Ok(RecordState::Stopped(_) | RecordState::Exited(_)) => {}
+            Ok(other) => {
+                tracing::info!(
+                    box_id = %self.record.id(),
+                    state = other.name(),
+                    "resume: the box has not started yet"
+                );
+                return Err(AttachError::SessionPending);
+            }
+            Err(error) => {
+                return Err(AttachError::LoadoutFailed(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    error.to_string(),
+                )));
+            }
+        }
+        let Some(pending) = self.resume().await? else {
+            return Ok(false);
+        };
+        let launched = self.restart_launch(session_hnd, conn_username).await;
+        self.finish_resume(pending, &launched).await;
+        launched.map(|()| true)
+    }
+
     /// Restarts a box whose spec sets `lifetime = "until_stopped"`
     /// (BOX-176): stops its processes as a stop does when they run, then
     /// starts them again from the spec stored at its creation, under the
@@ -2860,6 +2928,28 @@ impl BoxActor {
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
             }
+            BoxMessage::ResumeDetached {
+                session_hnd,
+                conn_username,
+                reply,
+            } => {
+                // In the message loop, as a restart: no attach, exec or stop
+                // runs on the box while the resume starts it.
+                let resumed = self.resume_detached(session_hnd, conn_username).await;
+                // No actor hosts an ended box (#2393): a refused or failed
+                // resume leaves the box `stopped` or `exited`, and ends the
+                // actor.
+                let ended = matches!(
+                    self.record.record().await.map(|record| record.state()),
+                    Ok(Ok(boxes::core::record::RecordState::Stopped(_)
+                        | boxes::core::record::RecordState::Exited(_)))
+                ) && self.unrecorded_stop.is_none()
+                    && !self.has_live_host();
+                let _ = reply.send(resumed);
+                if ended {
+                    return ControlFlow::Break(Teardown::SelfInitiated);
+                }
+            }
             BoxMessage::RunDetachHooks(r) => {
                 self.run_hooks_headless(crate::hooks::HookEvent::Detach)
                     .await;
@@ -3602,6 +3692,27 @@ impl BoxHandle {
             Err(std::io::Error::other(
                 "the session ended before its stop finished",
             ))
+        })
+    }
+
+    /// Resumes a stopped or exited box with no client attached (BOX-030,
+    /// BCLI-007). Answers whether the box resumed: `false` for a box that
+    /// was running already.
+    pub(crate) async fn resume_detached(&self, conn_username: String) -> Result<bool, AttachError> {
+        let (reply, recv) = oneshot::channel();
+        // A send error means the actor is gone: the recv fails as well.
+        let _ = self
+            .0
+            .send(BoxMessage::ResumeDetached {
+                session_hnd: self.clone(),
+                conn_username,
+                reply,
+            })
+            .await;
+        recv.await.unwrap_or_else(|_| {
+            Err(AttachError::LoadoutFailed(std::io::Error::other(
+                "The session ended before its resume finished.",
+            )))
         })
     }
 

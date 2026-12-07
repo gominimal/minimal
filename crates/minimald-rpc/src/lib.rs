@@ -3462,6 +3462,62 @@ impl OneshotSshRpc for RestartBox {
     type Response = Errorable<RestartBoxResponse>;
 }
 
+/// An RPC to resume a stopped or exited box with no client attached
+/// (BOX-030, BCLI-007): `min box resume --detach`.
+///
+/// The daemon runs the checks an attach's resume runs, in the same order,
+/// and a check that fails answers [`ResumeDetachedResponse::Refused`] and
+/// changes nothing. A box that passes starts again from the spec stored at
+/// its creation, under the same id and name, as a restart starts it. A box
+/// that runs already answers [`ResumeDetachedResponse::AlreadyRunning`]
+/// and is left as it is. A start that fails leaves the box in the state it
+/// resumed from and answers the start's error.
+pub struct ResumeDetached;
+
+/// The request for a [`ResumeDetached`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeDetachedRequest {
+    /// The box to resume.
+    pub id: SessionId,
+}
+
+/// The response for a [`ResumeDetached`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ResumeDetachedResponse {
+    /// The box was stopped or exited, and runs again from its stored spec.
+    Resumed,
+    /// The box was running, and nothing changed.
+    AlreadyRunning,
+    /// A check refused the resume, and the box is as it was.
+    Refused(ResumeRefusal),
+}
+
+/// Why a [`ResumeDetached`] was refused (BOX-025, BOX-030). The box's
+/// state is unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeRefusal {
+    /// The exit code a client ends with on this refusal: 2 for the terminal
+    /// and the name checks, 3 for a stored spec this daemon cannot start.
+    pub exit_code: u8,
+    /// The refusal for the user: what was refused, why, and the next step.
+    pub message: String,
+}
+
+impl std::fmt::Display for ResumeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ResumeRefusal {}
+
+impl OneshotSshRpc for ResumeDetached {
+    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ResumeDetached");
+    type Request<'a> = ResumeDetachedRequest;
+    type Response = Errorable<ResumeDetachedResponse>;
+}
+
 /// An RPC to list the box records this host keeps, in any state
 /// (BOX-158).
 pub struct ListBoxes;
@@ -4972,6 +5028,39 @@ mod restart_box_tests {
         assert_eq!(
             RestartBox::NAME,
             constcat::concat!(RPC_SUBSYSTEM_PREFIX, "RestartBox")
+        );
+    }
+
+    /// BCLI-007: a detached resume's answers and its refusal read back as
+    /// sent, and an error reply reads back as an error.
+    #[test]
+    fn resume_detached_reply_round_trips() {
+        let responses = [
+            ResumeDetachedResponse::Resumed,
+            ResumeDetachedResponse::AlreadyRunning,
+            ResumeDetachedResponse::Refused(ResumeRefusal {
+                exit_code: 2,
+                message: "refused".to_string(),
+            }),
+        ];
+        for response in responses {
+            let wire: Errorable<ResumeDetachedResponse> = Errorable::Ok(response.clone());
+            let bytes = serde_json_lenient::to_vec(&wire).unwrap();
+            let back: Errorable<ResumeDetachedResponse> =
+                serde_json_lenient::from_slice(&bytes).unwrap();
+            assert_eq!(back, Errorable::Ok(response));
+        }
+        let error: Errorable<ResumeDetachedResponse> =
+            serde_json_lenient::from_str(r#"{"error":"it failed"}"#).unwrap();
+        assert_eq!(
+            error,
+            Errorable::Err {
+                error: "it failed".to_string()
+            }
+        );
+        assert_eq!(
+            ResumeDetached::NAME,
+            constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ResumeDetached")
         );
     }
 }

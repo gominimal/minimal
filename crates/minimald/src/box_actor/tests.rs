@@ -18814,6 +18814,104 @@ async fn restart_until_stopped_box_from_stored_spec_same_id_and_name() {
         .expect("the restarted box's shell answers");
 }
 
+/// BOX-030, BCLI-007: a detached resume starts a stopped PTY box with no
+/// client attached, from its retained files, under the same id and name,
+/// and records `resumed` then `started`. A second detached resume finds
+/// the box running, answers `AlreadyRunning`, and records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_detached_starts_stopped_pty_box_with_no_client() {
+    use boxes::core::record::RecordState;
+    use boxes::events::BoxEventType;
+    use minimald_rpc::{Errorable, ResumeDetached, ResumeDetachedRequest, ResumeDetachedResponse};
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_session_with_spec(
+        &mut client,
+        Some("detached-resume"),
+        "/uwu",
+        Some(resume_spec(true)),
+    )
+    .await;
+    let paths = session_paths(&server, id).await;
+    let kept = std::path::Path::new(paths.working.as_str()).join("kept.txt");
+    std::fs::write(&kept, "still here").unwrap();
+    stop_through_daemon(&server, id).await;
+
+    let reply = client
+        .call::<ResumeDetached>(&ResumeDetachedRequest { id })
+        .await;
+    assert_eq!(reply, Errorable::Ok(ResumeDetachedResponse::Resumed));
+    let record = read_record(&server, id).await;
+    assert_eq!(
+        (record.id, record.name.as_deref()),
+        (id, Some("detached-resume"))
+    );
+    assert_eq!(record.state().unwrap(), RecordState::Running);
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "still here");
+    let events = event_types(&server, id).await;
+    assert_eq!(
+        events[events.len() - 2..],
+        [BoxEventType::Resumed, BoxEventType::Started],
+        "{events:?}"
+    );
+
+    let reply = client
+        .call::<ResumeDetached>(&ResumeDetachedRequest { id })
+        .await;
+    assert_eq!(reply, Errorable::Ok(ResumeDetachedResponse::AlreadyRunning));
+    assert_eq!(
+        event_types(&server, id).await,
+        events,
+        "a no-op records nothing"
+    );
+    attach_and_echo(&mut client, id)
+        .await
+        .expect("the resumed box's shell answers");
+}
+
+/// BOX-030, BCLI-009: a detached resume of a stopped box whose spec does
+/// not set `pty_enabled` is refused with exit 2, as an attach's resume is,
+/// and the box stays stopped with no `resumed` event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_detached_refuses_non_pty_box_keeps_state() {
+    use boxes::core::record::RecordState;
+    use minimald_rpc::{Errorable, ResumeDetached, ResumeDetachedRequest, ResumeDetachedResponse};
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_with_spec(
+        &mut client,
+        Some("no-pty-detached"),
+        "/uwu",
+        Some(resume_spec(false)),
+    )
+    .await;
+    let ending = stop_through_daemon(&server, id).await;
+
+    let reply = client
+        .call::<ResumeDetached>(&ResumeDetachedRequest { id })
+        .await;
+    let Errorable::Ok(ResumeDetachedResponse::Refused(refusal)) = reply else {
+        panic!("the detached resume was not refused: {reply:?}");
+    };
+    assert_eq!(refusal.exit_code, 2);
+    assert!(
+        refusal.message.contains("runs without a terminal"),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        read_record(&server, id).await.state().unwrap(),
+        RecordState::Stopped(ending)
+    );
+    assert!(
+        !event_types(&server, id)
+            .await
+            .contains(&boxes::events::BoxEventType::Resumed),
+        "a refused resume records no resumed event"
+    );
+}
+
 /// BOX-176: a restart of a box whose spec does not set
 /// `lifetime = "until_stopped"` is refused with exit 2, whether the box
 /// runs or is stopped, and the box is left as it was. The lifetime check

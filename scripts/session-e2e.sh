@@ -2408,8 +2408,43 @@ if [ "$rc" -ne 2 ] || ! grep -Fq "$stop_sid is stopped. Only a running box can r
   echo "--- stderr ---"; cat "$WORK/box-exec-stopped.err" 2>/dev/null || true
   fail
 fi
+if ! grep -Fq "Run \`min box resume --detach $stop_sid\` to start it." "$WORK/box-exec-stopped.err"; then
+  echo "::error::the 'min box exec' refusal for the stopped box $stop_sid does not name 'min box resume --detach $stop_sid'"
+  echo "--- stderr ---"; cat "$WORK/box-exec-stopped.err" 2>/dev/null || true
+  fail
+fi
+echo "stopped box: exit 2, and the refusal names the state and min box resume --detach"
+# BCLI-007: `min box resume --detach` starts the stopped box with no
+# terminal, and an exec then runs in it. A second resume finds the box
+# running and leaves it as it is.
+mnl box resume --detach "$stop_sid" </dev/null >"$WORK/box-resume-detach.out" 2>&1 || {
+  echo "::error::'min box resume --detach $stop_sid' failed"
+  cat "$WORK/box-resume-detach.out" 2>/dev/null || true
+  fail
+}
+if ! grep -Fqx "Resumed $stop_sid." "$WORK/box-resume-detach.out"; then
+  echo "::error::'min box resume --detach $stop_sid' did not print 'Resumed $stop_sid.'"
+  cat "$WORK/box-resume-detach.out" 2>/dev/null || true
+  fail
+fi
+mnl box exec "$stop_sid" -- true </dev/null >"$WORK/box-exec-resumed.out" 2>&1 || {
+  echo "::error::'min box exec' into the box $stop_sid failed after 'min box resume --detach'"
+  cat "$WORK/box-exec-resumed.out" 2>/dev/null || true
+  fail
+}
+mnl box resume --detach "$stop_sid" </dev/null >"$WORK/box-resume-detach-again.out" 2>&1 || {
+  echo "::error::a second 'min box resume --detach $stop_sid' of the running box failed"
+  cat "$WORK/box-resume-detach-again.out" 2>/dev/null || true
+  fail
+}
+if ! grep -Fqx "$stop_sid is running already." "$WORK/box-resume-detach-again.out"; then
+  echo "::error::a second 'min box resume --detach $stop_sid' did not print '$stop_sid is running already.'"
+  cat "$WORK/box-resume-detach-again.out" 2>/dev/null || true
+  fail
+fi
+echo "min box resume --detach: the stopped box runs again, exec runs in it, and a second resume is a no-op"
 # --force: without a terminal, min box rm refuses a box whose files it
-# cannot check, and the daemon cannot read the files of a stopped box.
+# cannot check. The box runs again here, so --force stops it first.
 mnl box rm --force "$stop_sid" </dev/null >"$WORK/box-exec-rm.out" 2>&1 || {
   echo "::error::'min box rm --force $stop_sid' failed"
   cat "$WORK/box-exec-rm.out" 2>/dev/null || true
@@ -2420,7 +2455,7 @@ if printf '%s\n' "$listed" | grep -Fqx "$stop_sid"; then
   echo "::error::box $stop_sid is still listed after 'min box rm'"
   fail
 fi
-echo "stopped box: exit 2, and the refusal names the state"
+echo "resumed box: removed"
 
 # 6. A detached session box that nothing attached to or exec'd in. The
 # detached start files the box but does not run its shell, so the stop

@@ -1669,6 +1669,58 @@ async fn serve_restart_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<()
         .await
 }
 
+/// `ResumeDetached`: resumes a stopped or exited box with no client
+/// attached (BOX-030, BCLI-007). A box that a check refuses answers a
+/// [`minimald_rpc::ResumeRefusal`] with the exit code an attach's resume
+/// ends with, and is left as it was. A box that runs already answers
+/// `AlreadyRunning`. A start that fails answers its error.
+async fn serve_resume_detached(
+    s: ServerStateHandle,
+    c: RuChannel<Msg>,
+) -> Result<(), ConnectionError> {
+    use crate::box_actor::AttachError;
+    use minimald_rpc::{ResumeDetachedResponse, ResumeRefusal};
+
+    minimald_rpc::ResumeDetached
+        .handle_channel(c, async |req: minimald_rpc::ResumeDetachedRequest| {
+            let mngr = s.sessions_manager().await;
+            match mngr.resume_detached(req.id).await {
+                Ok(true) => {
+                    tracing::info!(session_id = %req.id, "session resumed with no client");
+                    Ok(Errorable::Ok(ResumeDetachedResponse::Resumed))
+                }
+                Ok(false) => {
+                    tracing::info!(session_id = %req.id, "session runs already; nothing to resume");
+                    Ok(Errorable::Ok(ResumeDetachedResponse::AlreadyRunning))
+                }
+                Err(AttachError::ResumeRefused(error, code)) => {
+                    tracing::info!(
+                        session_id = %req.id,
+                        exit_code = code,
+                        %error,
+                        "detached resume refused"
+                    );
+                    Ok(Errorable::Ok(ResumeDetachedResponse::Refused(
+                        ResumeRefusal {
+                            exit_code: u8::try_from(code).unwrap_or(1),
+                            message: error.to_string(),
+                        },
+                    )))
+                }
+                Err(error) => {
+                    tracing::info!(session_id = %req.id, %error, "detached resume failed");
+                    // A failure with no cause of its own prints bare.
+                    let error = match error {
+                        AttachError::LoadoutFailed(error) => error.to_string(),
+                        other => other.to_string(),
+                    };
+                    Ok(Errorable::Err { error })
+                }
+            }
+        })
+        .await
+}
+
 /// An RPC to stop one exec in a running box (BOX-151). The exec's process
 /// group gets SIGTERM, a wait, then SIGKILL. The box and its other execs
 /// keep running. The answer comes when the exec has ended.
@@ -3905,6 +3957,7 @@ pub async fn handle_ssh_rpc(
         | DestroySession::NAME
         | minimald_rpc::StopBox::NAME
         | minimald_rpc::RestartBox::NAME
+        | minimald_rpc::ResumeDetached::NAME
         | StopExec::NAME
         | minimald_rpc::ReapBox::NAME
         | minimald_rpc::PruneBoxes::NAME
@@ -3997,6 +4050,7 @@ pub async fn handle_ssh_rpc(
         DestroySession::NAME => serve!(serve_destroy_session(s, channel)),
         minimald_rpc::StopBox::NAME => serve!(serve_stop_box(s, channel)),
         minimald_rpc::RestartBox::NAME => serve!(serve_restart_box(s, channel)),
+        minimald_rpc::ResumeDetached::NAME => serve!(serve_resume_detached(s, channel)),
         StopExec::NAME => serve!(serve_stop_exec(s, channel)),
         minimald_rpc::ReapBox::NAME => serve!(serve_reap_box(s, channel)),
         minimald_rpc::PruneBoxes::NAME => serve!(serve_prune_boxes(s, channel)),

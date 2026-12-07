@@ -966,12 +966,16 @@ fn write_candidates(
 
 /// The verb that attaches: `min box attach`, `min box resume`, or
 /// `min session attach`, which sees only boxes of type session (BCLI-032).
+/// `min box resume --detach` finds its box as `min box resume` does, and
+/// does not attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttachVerb {
     /// `min box attach`.
     BoxAttach,
     /// `min box resume`.
     BoxResume,
+    /// `min box resume --detach`.
+    BoxResumeDetached,
     /// `min session attach`.
     SessionAttach,
 }
@@ -982,6 +986,7 @@ impl AttachVerb {
         match self {
             Self::BoxAttach => "box attach",
             Self::BoxResume => "box resume",
+            Self::BoxResumeDetached => "box resume --detach",
             Self::SessionAttach => "session attach",
         }
     }
@@ -991,7 +996,7 @@ impl AttachVerb {
     fn box_type(self) -> Option<&'static str> {
         match self {
             Self::SessionAttach => Some(boxes::SESSION_BOX_TYPE),
-            Self::BoxAttach | Self::BoxResume => None,
+            Self::BoxAttach | Self::BoxResume | Self::BoxResumeDetached => None,
         }
     }
 
@@ -1108,9 +1113,92 @@ pub async fn cmd_box_attach(global: &GlobalArgs, args: BoxAttachArgs) -> Result<
 
 /// `min box resume <box>`: attaches this terminal to the box, which
 /// resumes a stopped or exited box that has a terminal (BCLI-007). A box
-/// in any other state is refused.
+/// in any other state is refused. With `--detach`, the box starts and
+/// nothing attaches ([`resume_detached_command`]).
 pub async fn cmd_box_resume(global: &GlobalArgs, args: BoxResumeArgs) -> Result<(), anyhow::Error> {
+    if args.detach {
+        return resume_detached_command(global, &args.target).await;
+    }
     attach_command(global, AttachVerb::BoxResume, Some(&args.target)).await
+}
+
+/// `min box resume --detach <box>`: starts a stopped or exited box that
+/// has a terminal, and returns without attaching (BCLI-007). It needs no
+/// terminal. A box that runs already is left as it is. The box is found
+/// and refused as `min box resume` finds and refuses it.
+async fn resume_detached_command(global: &GlobalArgs, address: &str) -> Result<(), anyhow::Error> {
+    let verb = AttachVerb::BoxResumeDetached;
+    ensure_daemon(global)?;
+    let hosts = crate::cmd::list::local_hosts(global)?;
+    let hosts = named_attach_hosts(global, hosts, verb, address).await?;
+    let target = attach_target(verb, hosts, Some(address), None).await?;
+    let kind = daemon_host_kind(global);
+    let sock = target.host.sock.as_path();
+    // A VM-backed box gets its row and its name hold back before it
+    // starts, as an attach's resume does.
+    let record = match control_sock_beside(sock).filter(|control| control.exists()) {
+        Some(_) => attached_box_record(sock, target.box_id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    "could not read the box's record ({error:#}); its box row is not asked back first"
+                );
+                None
+            }),
+        None => None,
+    };
+    resume_box_row(sock, record.as_ref()).await?;
+    rehold_held_name_before_attach(kind, sock, target.box_id, record.as_ref()).await;
+
+    let mut client = gated_box_host_client(&target.host).await?;
+    crate::output::record_box_id(&target.box_id.to_string());
+    let answer = client
+        .oneshot_rpc::<minimald_rpc::ResumeDetached>(minimald_rpc::ResumeDetachedRequest {
+            id: target.box_id,
+        })
+        .await
+        .context("ResumeDetached RPC failed")?;
+    let mut out = std::io::stdout().lock();
+    finish_resume_detached(&mut out, target.box_id, address, answer)?;
+    // NET-169: a box with no row for its builds gets one here.
+    register_missing_build_row(&target.host, target.box_id).await;
+    Ok(())
+}
+
+/// Ends `min box resume --detach` of the box `id`, which the address
+/// `target` resolved to, on the daemon's `answer` (BCLI-007). Writes one
+/// line to `out` when the box runs. A refusal returns as a
+/// [`minimald_rpc::ResumeRefusal`], and the process exits with the code it
+/// carries.
+pub(crate) fn finish_resume_detached(
+    out: &mut impl std::io::Write,
+    id: boxes::SessionId,
+    target: &str,
+    answer: minimald_rpc::Errorable<minimald_rpc::ResumeDetachedResponse>,
+) -> Result<(), anyhow::Error> {
+    use minimald_rpc::{Errorable, ResumeDetachedResponse};
+
+    let verb = AttachVerb::BoxResumeDetached.name();
+    match answer {
+        Errorable::Ok(ResumeDetachedResponse::Resumed) => {
+            tracing::info!(verb, box_id = %id, outcome = "resumed");
+            writeln!(out, "Resumed {target}.")?;
+            Ok(())
+        }
+        Errorable::Ok(ResumeDetachedResponse::AlreadyRunning) => {
+            tracing::info!(verb, box_id = %id, outcome = "already running");
+            writeln!(out, "{target} is running already.")?;
+            Ok(())
+        }
+        Errorable::Ok(ResumeDetachedResponse::Refused(refusal)) => {
+            tracing::info!(verb, box_id = %id, outcome = "refused", "{refusal}");
+            Err(refusal.into())
+        }
+        Errorable::Err { error } => {
+            tracing::info!(verb, box_id = %id, outcome = "failed", "{error}");
+            Err(box_rpc_error(target, error))
+        }
+    }
 }
 
 /// `min session attach [<box>]`: `min box attach` that sees only boxes of
@@ -1233,14 +1321,16 @@ pub(crate) async fn named_attach_hosts(
                 );
                 // The user did not choose the VM, so say which one it is.
                 if should_announce_box(global) {
-                    let noun = match verb {
-                        AttachVerb::SessionAttach => "session",
-                        AttachVerb::BoxAttach | AttachVerb::BoxResume => "box",
-                    };
                     eprintln!(
-                        "Attaching to {noun} {} on VM {}",
-                        box_announce_label(&resolved.record.id, resolved.record.name.as_deref()),
-                        resolved.vm
+                        "{}",
+                        vm_announcement(
+                            verb,
+                            &box_announce_label(
+                                &resolved.record.id,
+                                resolved.record.name.as_deref()
+                            ),
+                            &resolved.vm
+                        )
                     );
                 }
                 resolved.sock
@@ -1258,6 +1348,18 @@ pub(crate) async fn named_attach_hosts(
         Ok(hosts.into_iter().filter(|h| h.sock == sock).collect())
     } else {
         Ok(hosts)
+    }
+}
+
+/// The line a verb prints when the box it named is on a VM the user did
+/// not choose: the box `label`, on the VM `vm`.
+pub(crate) fn vm_announcement(verb: AttachVerb, label: &str, vm: &str) -> String {
+    match verb {
+        AttachVerb::SessionAttach => format!("Attaching to session {label} on VM {vm}"),
+        AttachVerb::BoxAttach | AttachVerb::BoxResume => {
+            format!("Attaching to box {label} on VM {vm}")
+        }
+        AttachVerb::BoxResumeDetached => format!("Resuming box {label} on VM {vm}"),
     }
 }
 
@@ -2107,9 +2209,20 @@ pub(crate) async fn attach_target(
     };
     let record = shown.record;
     let retained = matches!(record.state.as_str(), "stopped" | "exited");
+    let target = BoxAttachTarget {
+        host,
+        box_id,
+        name: record.name,
+        label: address.to_owned(),
+    };
+    // `min box resume --detach` leaves a running box as it is, with or
+    // without a terminal, so a script can run it before each exec.
+    if verb == AttachVerb::BoxResumeDetached && record.state == "running" {
+        return Ok(target);
+    }
     // Only a stopped or exited box resumes. This check comes before the
     // box's terminal checks, so a running box is sent to `min box attach`.
-    if verb == AttachVerb::BoxResume && !retained {
+    if matches!(verb, AttachVerb::BoxResume | AttachVerb::BoxResumeDetached) && !retained {
         let refusal = BoxAttachRefusal::NotResumable {
             address: address.to_owned(),
             state: record.state.clone(),
@@ -2132,12 +2245,6 @@ pub(crate) async fn attach_target(
         };
         return Err(refuse(refusal, Some(box_id)));
     }
-    let target = BoxAttachTarget {
-        host,
-        box_id,
-        name: record.name,
-        label: address.to_owned(),
-    };
     if let Some(refusal) = name_held(&listings, &target, &record.state) {
         return Err(refuse(refusal, Some(box_id)));
     }
