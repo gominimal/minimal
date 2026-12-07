@@ -372,6 +372,11 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if let Some(refusal) = e.downcast_ref::<minimald_rpc::RestartRefusal>() {
         return refusal.exit_code.max(1);
     }
+    // BCLI-007: `min box resume --detach` refused, such as for a box with
+    // no terminal (exit 2). The refusal carries its own code, never 0.
+    if let Some(refusal) = e.downcast_ref::<minimald_rpc::ResumeRefusal>() {
+        return refusal.exit_code.max(1);
+    }
     // BCLI-005: `min box prune` off a terminal without `--yes`.
     if e.downcast_ref::<minimal::PruneNeedsYes>().is_some() {
         return minimal::PruneNeedsYes::EXIT_CODE;
@@ -1598,6 +1603,7 @@ mod tests {
                 minimal::BoxExecRefusal::NotRunning {
                     target: target.clone(),
                     state: "stopped".to_string(),
+                    resumable: true,
                 },
                 2,
             ),
@@ -1616,6 +1622,7 @@ mod tests {
             (
                 minimal::BoxExecRefusal::StoppedBeforeStart {
                     target: target.clone(),
+                    resumable: false,
                 },
                 2,
             ),
@@ -1804,6 +1811,7 @@ mod tests {
                     name: "web".to_owned(),
                     holder: id,
                     box_id: id,
+                    detach: false,
                 },
                 2,
             ),
@@ -1816,6 +1824,14 @@ mod tests {
             (minimal::BoxAttachRefusal::NoSessionCandidate, 4),
         ] {
             let err = anyhow::Error::new(refusal);
+            assert_eq!(failure_exit_code(&err), code, "{err:#}");
+        }
+        // A refusal of `min box resume --detach` carries its own code.
+        for code in [2, 3] {
+            let err = anyhow::Error::new(minimald_rpc::ResumeRefusal {
+                exit_code: code,
+                message: "refused".to_owned(),
+            });
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
         }
     }

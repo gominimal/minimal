@@ -14590,7 +14590,10 @@ async fn box_exec_runs_command_and_exits_with_its_code() {
         assert_eq!(run.exit, 2, "{flags:?}\n{run}");
         assert_eq!(
             run.message().as_deref(),
-            Some("web is stopped. Only a running box can run a command."),
+            Some(
+                "web is stopped. Only a running box can run a command. \
+                 Run `min box resume --detach web` to start it."
+            ),
             "{flags:?}\n{run}"
         );
         assert_eq!(run.stdout, "", "{flags:?}\n{run}");
@@ -17842,6 +17845,179 @@ async fn refused_by(
     attach_refusal(&err)
 }
 
+/// BCLI-007: `min box resume --detach` finds a stopped box with a terminal,
+/// and a running box with or without one, which its host then leaves as it
+/// is. A stopped box with no terminal is refused as `min box resume`
+/// refuses it (BCLI-009). Finding the box changes nothing.
+#[tokio::test]
+async fn resume_detached_finds_stopped_pty_and_running_boxes() {
+    use minimald_rpc::CreatingVerb;
+    let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
+    let web = alpha.create("web", Some(true)).await;
+    alpha.stop("web").await;
+    let live = alpha.create("live", Some(true)).await;
+    let quiet = alpha.create("quiet", Some(false)).await;
+    alpha
+        .create_with("job", resume_spec(false, None), CreatingVerb::Task)
+        .await;
+    alpha.stop("job").await;
+    let hosts = vec![alpha.host.clone()];
+
+    for (address, id) in [("web", web), ("live", live), ("quiet", quiet)] {
+        let target = attach_target(
+            AttachVerb::BoxResumeDetached,
+            hosts.clone(),
+            Some(address),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{address}: {err:#}"));
+        assert_eq!(target.box_id, id, "{address}");
+        assert_eq!(target.label, address);
+    }
+    let err = attach_target(AttachVerb::BoxResumeDetached, hosts, Some("job"), None)
+        .await
+        .expect_err("a stopped box with no terminal does not resume");
+    let (message, code) = attach_refusal(&err);
+    assert_eq!(code, 2, "{message}");
+    assert_eq!(
+        message,
+        "job has no terminal to resume.\nRun it again with min box run <entry>."
+    );
+    assert_eq!(address_state(&alpha.host, "web").await, "stopped");
+    assert_eq!(address_state(&alpha.host, "live").await, "running");
+    assert_eq!(address_state(&alpha.host, "job").await, "stopped");
+}
+
+/// BCLI-007: `min box resume --detach` prints one line on stdout when the
+/// box runs, whether it resumed or ran already. A refusal carries the
+/// daemon's text and exit code, and prints nothing on stdout.
+#[test]
+fn resume_detached_answers_print_one_line_or_refuse() {
+    use minimald_rpc::{Errorable, ResumeDetachedResponse, ResumeRefusal};
+    let id = boxes::SessionId::parse_str("0199f000-0000-7000-8000-000000000001").unwrap();
+
+    for (answer, line) in [
+        (ResumeDetachedResponse::Resumed, "Resumed web.\n"),
+        (
+            ResumeDetachedResponse::AlreadyRunning,
+            "web is running already.\n",
+        ),
+    ] {
+        let mut out = Vec::new();
+        cmd::finish_resume_detached(&mut out, id, "web", Errorable::Ok(answer))
+            .expect("the box runs");
+        assert_eq!(String::from_utf8(out).unwrap(), line);
+    }
+
+    let refusal = ResumeRefusal {
+        exit_code: 2,
+        message: "session `web` cannot resume, and it stays stopped.".to_owned(),
+    };
+    let mut out = Vec::new();
+    let err = cmd::finish_resume_detached(
+        &mut out,
+        id,
+        "web",
+        Errorable::Ok(ResumeDetachedResponse::Refused(refusal.clone())),
+    )
+    .expect_err("a refusal ends the command");
+    assert_eq!(err.downcast_ref::<ResumeRefusal>(), Some(&refusal));
+    assert!(out.is_empty(), "nothing on stdout");
+
+    let err = cmd::finish_resume_detached(
+        &mut out,
+        id,
+        "web",
+        Errorable::Err {
+            error: format!("{} `{id}`", minimald_rpc::UNKNOWN_SESSION_ID_LEAD),
+        },
+    )
+    .expect_err("a box removed after it resolved is not found");
+    assert!(err.downcast_ref::<BoxAddressRefusal>().is_some(), "{err:#}");
+    assert!(out.is_empty(), "nothing on stdout");
+}
+
+/// BCLI-007: the line a verb prints for a box on a VM the user did not
+/// choose says what the verb does.
+#[test]
+fn vm_announcement_names_what_the_verb_does() {
+    for (verb, line) in [
+        (
+            AttachVerb::BoxAttach,
+            "Attaching to box web (0199f000) on VM dev",
+        ),
+        (
+            AttachVerb::BoxResume,
+            "Attaching to box web (0199f000) on VM dev",
+        ),
+        (
+            AttachVerb::SessionAttach,
+            "Attaching to session web (0199f000) on VM dev",
+        ),
+        (
+            AttachVerb::BoxResumeDetached,
+            "Box web (0199f000) is on VM dev",
+        ),
+    ] {
+        assert_eq!(vm_announcement(verb, "web (0199f000)", "dev"), line);
+    }
+}
+
+/// BCLI-053: the `min box exec` refusal for a box that can resume names
+/// `min box resume --detach` with the box filled in. A box that cannot
+/// resume gets no such sentence. Only a stopped or exited box with a
+/// terminal can resume.
+#[test]
+fn box_exec_refusal_names_resume_detached_for_a_box_that_can_resume() {
+    for (refusal, text) in [
+        (
+            BoxExecRefusal::NotRunning {
+                target: "web".to_owned(),
+                state: "stopped".to_owned(),
+                resumable: true,
+            },
+            "web is stopped. Only a running box can run a command. \
+             Run `min box resume --detach web` to start it.",
+        ),
+        (
+            BoxExecRefusal::NotRunning {
+                target: "job".to_owned(),
+                state: "exited".to_owned(),
+                resumable: false,
+            },
+            "job is exited. Only a running box can run a command.",
+        ),
+        (
+            BoxExecRefusal::StoppedBeforeStart {
+                target: "web".to_owned(),
+                resumable: true,
+            },
+            "web stopped before the command started. \
+             Run `min box resume --detach web` to start it.",
+        ),
+        (
+            BoxExecRefusal::StoppedBeforeStart {
+                target: "web".to_owned(),
+                resumable: false,
+            },
+            "web stopped before the command started.",
+        ),
+    ] {
+        assert_eq!(refusal.to_string(), text);
+        assert_eq!(refusal.exit_code(), 2);
+    }
+    for (state, pty, resumes) in [
+        ("stopped", true, true),
+        ("exited", true, true),
+        ("stopped", false, false),
+        ("running", true, false),
+        ("creating", true, false),
+    ] {
+        assert_eq!(cmd::can_resume(state, pty), resumes, "{state} {pty}");
+    }
+}
+
 /// BCLI-007: `min box attach`, `min session attach` and `min box resume`
 /// each take a stopped box with a terminal to the attach, which resumes it
 /// on its host. The bare forms take it too, as the project's only one.
@@ -17979,6 +18155,27 @@ async fn resume_name_conflict_exit2_names_holder() {
             "{verb:?} {address:?}"
         );
     }
+    // `min box resume --detach` names itself as the next step.
+    let err = attach_target(
+        AttachVerb::BoxResumeDetached,
+        hosts.to_vec(),
+        Some(&id),
+        None,
+    )
+    .await
+    .expect_err("the detached resume is refused");
+    let (message, code) = attach_refusal(&err);
+    assert_eq!(code, 2, "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "Cannot resume {id}: the running box {holder} has the name web.\n\
+             Rename the running box with min box rename {holder} <new-name>, \
+             or rename this box with min box rename {web} <new-name>.\n\
+             Then resume this box with min box resume --detach {web}.\n\
+             A resume is also refused when another box holds a volume that this box declares."
+        )
+    );
     let stopped = shown_record(&alpha.host, web).await;
     assert_eq!(stopped.state, "stopped", "the refused box stays stopped");
 }
