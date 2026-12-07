@@ -24,13 +24,13 @@ disallowed-methods = [
     { path = "tokio::spawn", reason = "use crate::traced::spawn (or spawn_detached for a task that outlives its request)" },
     { path = "tokio::task::spawn", reason = "use crate::traced::spawn (or spawn_detached for a task that outlives its request)" },
     { path = "tokio::task::spawn_blocking", reason = "use crate::traced::spawn_blocking" },
-    # In tokio-vsock 0.7.2 (with vsock 0.5.4), the versions the lock resolves,
-    # connect leaves its socket open across exec, and the listener's accept
-    # sets close-on-exec only after the accept returns, so a process the
-    # daemon starts can hold the stream (inbox#1341). 0.7.3 and 0.5.5 fix both;
-    # crate::cloexec_vsock holds the property whatever the lock resolves.
-    { path = "tokio_vsock::VsockStream::connect", reason = "in tokio-vsock 0.7.2 its socket is not close-on-exec; use crate::cloexec_vsock::connect" },
-    { path = "tokio_vsock::VsockListener::bind", reason = "in vsock 0.5.4 its accepted streams are not close-on-exec from the accept; use crate::cloexec_vsock::VsockListener" },
+    # In tokio-vsock before 0.7.3 (with vsock before 0.5.5), connect leaves its
+    # socket open across exec, and the listener's accept sets close-on-exec
+    # only after the accept returns, so a process the daemon starts can hold
+    # the stream (inbox#1341). 0.7.3 and 0.5.5 fix both; crate::cloexec_vsock
+    # holds the property whatever the lock resolves.
+    { path = "tokio_vsock::VsockStream::connect", reason = "in tokio-vsock before 0.7.3 its socket is not close-on-exec; use crate::cloexec_vsock::connect" },
+    { path = "tokio_vsock::VsockListener::bind", reason = "in vsock before 0.5.5 its accepted streams are not close-on-exec from the accept; use crate::cloexec_vsock::VsockListener" },
     # Restated from /clippy.toml: `Entry::unpack` resolves a hardlink's link
     # name against the process CWD, not the destination root.
     { path = "tar::Entry::unpack", reason = "resolves hardlink targets against the process CWD, escaping the destination root; use `Archive::unpack` or intercept hardlinks (see `common::archive::extract_tar_impl`)" },

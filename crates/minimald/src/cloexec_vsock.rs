@@ -1,16 +1,16 @@
 //! AF_VSOCK streams and listeners for the in-VM daemon, every descriptor
 //! close-on-exec from the call that creates it (inbox#1341).
 //!
-//! tokio-vsock 0.7.2, the version `Cargo.lock` resolves, creates the socket
-//! for `VsockStream::connect` without `SOCK_CLOEXEC` and then passes
-//! `O_CLOEXEC` to `fcntl(F_SETFL)`, which ignores it: `F_SETFL` sets file
-//! status flags, and close-on-exec is a descriptor flag (`F_SETFD`). Every
-//! stream it connects therefore stays open across `execve`, and every process
-//! the daemon starts afterwards holds a copy — the host switch's shuttle
-//! connections among them. Its listener's accept, from vsock 0.5.4, sets the
-//! flag in a second call after `accept(2)`, so a fork on another thread
-//! between the two calls takes the accepted stream with it. tokio-vsock 0.7.3
-//! and vsock 0.5.5 fix both upstream.
+//! tokio-vsock before 0.7.3 creates the socket for `VsockStream::connect`
+//! without `SOCK_CLOEXEC` and then passes `O_CLOEXEC` to `fcntl(F_SETFL)`,
+//! which ignores it: `F_SETFL` sets file status flags, and close-on-exec is a
+//! descriptor flag (`F_SETFD`). Every stream it connects therefore stays open
+//! across `execve`, and every process the daemon starts afterwards holds a
+//! copy — the host switch's shuttle connections among them. Its listener's
+//! accept, in vsock before 0.5.5, sets the flag in a second call after
+//! `accept(2)`, so a fork on another thread between the two calls takes the
+//! accepted stream with it. tokio-vsock 0.7.3 and vsock 0.5.5 fix both
+//! upstream.
 //!
 //! This module makes each socket with the flag in the call that creates it —
 //! `socket(2)` with `SOCK_CLOEXEC`, `accept4(2)` with `SOCK_CLOEXEC` — and
