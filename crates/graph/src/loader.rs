@@ -271,13 +271,25 @@ pub trait LayerCache {
     /// beneath its own directory ([`Layer::new_within`]). Kept apart from
     /// the entries of [`Self::insert`]: a load not made for a box follows
     /// every link a layer holds, so what it cached is never handed to a box.
-    /// The default caches nothing.
-    fn insert_within(&mut self, _lo: LoadOptions, _layer: &Layer) -> Result<(), Self::Error> {
+    /// `read_at` is the directory the layer was read from: the links a layer
+    /// names are kept joined onto it, so an entry answers only for a layer
+    /// read at the same directory (a pinned commit's checkout can move to
+    /// another one). The default caches nothing.
+    fn insert_within(
+        &mut self,
+        _lo: LoadOptions,
+        _read_at: &std::path::Path,
+        _layer: &Layer,
+    ) -> Result<(), Self::Error> {
         Ok(())
     }
-    /// The entry [`Self::insert_within`] made for `lo`, if any. The default
-    /// has none.
-    fn get_within(&mut self, _lo: &LoadOptions) -> Result<Option<Layer>, Self::Error> {
+    /// The entry [`Self::insert_within`] made for `lo` read at `read_at`, if
+    /// any. The default has none.
+    fn get_within(
+        &mut self,
+        _lo: &LoadOptions,
+        _read_at: &std::path::Path,
+    ) -> Result<Option<Layer>, Self::Error> {
         Ok(None)
     }
 }
@@ -312,12 +324,16 @@ impl LayerCacheDir {
     }
 
     /// Path of the entry for `lo` a load made on a box's behalf wrote
-    /// ([`LayerCache::insert_within`]), in a namespace of its own beside
-    /// [`Self::entry_path`]'s.
-    fn entry_path_within(&self, lo: &LoadOptions) -> PathBuf {
+    /// ([`LayerCache::insert_within`]) for the layer read at `read_at`, in a
+    /// namespace of its own beside [`Self::entry_path`]'s. The name is a hash
+    /// of the load's inputs and of that directory.
+    fn entry_path_within(&self, lo: &LoadOptions, read_at: &std::path::Path) -> PathBuf {
+        let mut name = blake3::Hasher::new();
+        name.update(lo.input_hash().as_bytes());
+        name.update(read_at.as_os_str().as_encoded_bytes());
         self.0
             .join(format!("v{CACHE_FORMAT_VERSION}-within"))
-            .join(lo.input_hash().to_hex().as_ref())
+            .join(name.finalize().to_hex().as_ref())
     }
 }
 
@@ -454,12 +470,21 @@ impl LayerCache for LayerCacheDir {
         let p = self.entry_path(lo);
         self.get_at(p, lo)
     }
-    fn insert_within(&mut self, lo: LoadOptions, layer: &Layer) -> Result<(), Self::Error> {
-        let p = self.entry_path_within(&lo);
+    fn insert_within(
+        &mut self,
+        lo: LoadOptions,
+        read_at: &std::path::Path,
+        layer: &Layer,
+    ) -> Result<(), Self::Error> {
+        let p = self.entry_path_within(&lo, read_at);
         self.insert_at(p, lo, layer)
     }
-    fn get_within(&mut self, lo: &LoadOptions) -> Result<Option<Layer>, Self::Error> {
-        let p = self.entry_path_within(lo);
+    fn get_within(
+        &mut self,
+        lo: &LoadOptions,
+        read_at: &std::path::Path,
+    ) -> Result<Option<Layer>, Self::Error> {
+        let p = self.entry_path_within(lo, read_at);
         self.get_at(p, lo)
     }
 }
@@ -524,18 +549,23 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
 
     /// Loads a single layer from the given origin, using the cache where possible.
     /// `declared_in` is the bound the layer that names `upstream` was read
-    /// beneath (`None` for the leaf). Gives back the layer and its own bound
-    /// (for a load not made for a box, the directory it was read from).
+    /// beneath (`None` for the leaf), and `declared_by` that layer's origin,
+    /// which a refusal of the link names when it is a repository. Gives back
+    /// the layer and its own bound (for a load not made for a box, the
+    /// directory it was read from).
     fn load_layer(
         &mut self,
         upstream: &Upstream,
         params: Option<HashMap<String, args::DiskArg>>,
         declared_in: Option<&std::path::Path>,
+        declared_by: Option<&SpecOrigin>,
     ) -> Result<(Layer, PathBuf), Error> {
         // For a box, the link as the scope resolves it (`..` resolved by
         // name), judged before anything at it is resolved or read.
         let link = match &self.scope {
-            Some(scope) => scope.resolve_link_from(&upstream.link, declared_in)?,
+            Some(scope) => scope
+                .resolve_link_from(&upstream.link, declared_in)
+                .map_err(|refusal| named_by(refusal, declared_by))?,
             None => upstream.link.clone(),
         };
         let origin = link.as_spec_origin().unwrap();
@@ -564,28 +594,36 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
             ForBox,
             Skip,
         }
+        // A scope that follows local links reads as a host-side load does,
+        // so what it reads is neither taken from the box's entries nor kept
+        // among them.
+        let confined = self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.follows_local_links());
         let entries = match &self.scope {
             None => Entries::Host,
-            Some(_) if bound == src_path => Entries::ForBox,
+            Some(_) if confined && bound == src_path => Entries::ForBox,
             Some(_) => Entries::Skip,
         };
         let cached = match entries {
             Entries::Host => self.lc.get(&load_opts),
-            Entries::ForBox => self.lc.get_within(&load_opts),
+            Entries::ForBox => self.lc.get_within(&load_opts, &src_path),
             Entries::Skip => Ok(None),
         }
         .map_err(|e| Error::Fetch(format!("layer-cache fetch: {:?}", e)))?;
         if let Some(layer) = cached {
             return Ok((layer, bound));
         }
-        let layer = match &self.scope {
-            Some(_) => Layer::new_within(&bound, &src_path, &load_opts),
-            None => Layer::new(&src_path, &load_opts),
+        let layer = if confined {
+            Layer::new_within(&bound, &src_path, &load_opts)
+        } else {
+            Layer::new(&src_path, &load_opts)
         }
         .map_err(Error::Decode)?;
         let stored = match entries {
             Entries::Host => self.lc.insert(load_opts, &layer),
-            Entries::ForBox => self.lc.insert_within(load_opts, &layer),
+            Entries::ForBox => self.lc.insert_within(load_opts, &src_path, &layer),
             Entries::Skip => Ok(()),
         };
         if let Err(e) = stored {
@@ -637,8 +675,10 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
     pub fn load_chain(&mut self, leaf: LinkConfig) -> Result<Graph, Error> {
         let mut layers = Vec::with_capacity(6);
         let mut cursor = Some(Upstream::from_link(leaf));
-        // The bound of the layer that named `cursor` and its sideloads.
+        // The bound of the layer that named `cursor` and its sideloads, and
+        // that layer's origin.
         let mut declared_in: Option<PathBuf> = None;
+        let mut declared_by: Option<SpecOrigin> = None;
 
         while let Some(upstream) = cursor.take() {
             // Load sideloads declared by this layer. They are pushed before
@@ -648,13 +688,21 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
                     &Upstream::from_link(sideload.link().clone()),
                     sideload.params().cloned(),
                     declared_in.as_deref(),
+                    declared_by.as_ref(),
                 )?;
                 layers.push(layer);
             }
 
-            let (layer, bound) = self.load_layer(&upstream, None, declared_in.as_deref())?;
+            let (layer, bound) = self.load_layer(
+                &upstream,
+                None,
+                declared_in.as_deref(),
+                declared_by.as_ref(),
+            )?;
             declared_in = Some(bound);
-            cursor = Self::next_upstream(&layer, &upstream.link.as_spec_origin().unwrap())?;
+            let origin = upstream.link.as_spec_origin().unwrap();
+            cursor = Self::next_upstream(&layer, &origin)?;
+            declared_by = Some(origin);
             layers.push(layer);
         }
 
@@ -664,6 +712,25 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
             out = out.ingest(layer)?;
         }
         Ok(out)
+    }
+}
+
+/// `refusal` of a link, naming the repository whose layer names the link when
+/// `declared_by` is one: a project with an upstream chain and sideloads has
+/// several, and the reason alone says only "that repository".
+fn named_by(refusal: Error, declared_by: Option<&SpecOrigin>) -> Error {
+    match (refusal, declared_by) {
+        (
+            Error::LinkRefused { link, reason },
+            Some(SpecOrigin::Repo(Repo::Git { url, rev, .. })),
+        ) => Error::LinkRefused {
+            link,
+            reason: format!(
+                "{reason} The link is in the repository {} at rev {rev}.",
+                decode::without_credentials(url)
+            ),
+        },
+        (refusal, _) => refusal,
     }
 }
 
@@ -1904,6 +1971,11 @@ mod tests {
         assert!(!reason.contains(&checkout_path), "{reason}");
         assert!(reason.contains("`..`"), "{reason}");
         assert!(reason.contains("only inside that repository"), "{reason}");
+        // The refusal names the repository whose layer names the link.
+        assert!(
+            reason.contains("in the repository https://example.com/pkgs.git at rev abc123"),
+            "{reason}"
+        );
     }
 
     /// A checkout whose layer names a directory in its own repository.
@@ -2129,5 +2201,61 @@ mod tests {
         .unwrap();
         let graph = load_for_box_cached(&mut sp, &mut lc, &ws).unwrap();
         assert_eq!(package_names(&graph), vec!["upstream-pkg", "mine"]);
+    }
+
+    /// An entry answers only for the directory its layer was read at. The
+    /// same pin read from another checkout directory is read afresh, so the
+    /// links a cached layer names never point into a checkout this load does
+    /// not use.
+    #[test]
+    fn box_chain_reads_a_pin_afresh_from_another_checkout_directory() {
+        let (_dir, ws, _) = workspace_beside_a_layer();
+        let remote = LinkConfig::Git {
+            repo: "https://example.com/pkgs.git".to_string(),
+            branch: None,
+            locked_commit: Some("abc123".to_string()),
+        };
+        std::fs::write(
+            ws.join(MFILE_NAME),
+            "[upstream]\nrepo = \"https://example.com/pkgs.git\"\nlocked_commit = \"abc123\"\n",
+        )
+        .unwrap();
+        let first = TempDir::new().unwrap();
+        write_package(first.path(), "upstream-pkg");
+        let mut sp = SourceProviderFake(HashMap::from_iter([(remote.clone(), first)]));
+        let cache_dir = TempDir::new().unwrap();
+        let mut lc = LayerCacheDir(cache_dir.path().to_path_buf());
+
+        let graph = load_for_box_cached(&mut sp, &mut lc, &ws).unwrap();
+        assert_eq!(package_names(&graph), vec!["upstream-pkg", "mine"]);
+
+        // The same pin, now checked out at another directory that holds
+        // another package: the entry of the first directory is not taken.
+        let second = TempDir::new().unwrap();
+        write_package(second.path(), "moved-pkg");
+        sp.0.insert(remote, second);
+        let graph = load_for_box_cached(&mut sp, &mut lc, &ws).unwrap();
+        assert_eq!(package_names(&graph), vec!["moved-pkg", "mine"]);
+        assert_eq!(files_under(cache_dir.path()).len(), 2);
+    }
+
+    /// A scope that follows local links reads as a host-side load does: a
+    /// relative `dir` that climbs out of the workspace through `..` loads.
+    #[test]
+    fn box_chain_that_follows_local_links_reads_a_dir_through_dotdot() {
+        let (_dir, ws, _) = workspace_beside_a_layer();
+        std::fs::write(ws.join(MFILE_NAME), "[upstream]\ndir = \"../outside\"\n").unwrap();
+
+        let graph = Graph::new_from_chain_within(
+            &mut SourceProviderFake(HashMap::new()),
+            &mut (),
+            dir_link(&ws),
+            LoadOptions::for_test().minimal_lib_path,
+            Target::default(),
+            BoxScope::new(ws.to_path_buf(), crate::LocalLinks::Follow),
+        )
+        .unwrap();
+
+        assert_eq!(package_names(&graph), vec!["outside-only", "mine"]);
     }
 }

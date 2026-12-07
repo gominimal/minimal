@@ -27,7 +27,8 @@ pub enum LocalLinks {
     /// only place an allowance could come from, does not reach the daemon.
     #[default]
     Refuse,
-    /// Follow it, as a host-side load does.
+    /// Follow it, and read the layer it names, as a host-side load does:
+    /// nothing of the load is held beneath the workspace or a checkout.
     Follow,
 }
 
@@ -60,6 +61,12 @@ impl BoxScope {
     /// as the layer wrote it and why, and reads nothing at the place it names.
     pub fn check_link(&self, link: &LinkConfig) -> Result<(), Error> {
         self.resolve_link(link).map(|_| ())
+    }
+
+    /// Whether this scope follows every local link ([`LocalLinks::Follow`]),
+    /// so the load reads its layers as a host-side load does.
+    pub(crate) fn follows_local_links(&self) -> bool {
+        self.local_links == LocalLinks::Follow
     }
 
     /// [`Self::check_link`], giving back the link the load follows: a
@@ -133,15 +140,17 @@ impl BoxScope {
         // checkout, never by the daemon's path to either.
         // A repository's layer is held to its checkout alone: a `dir` it
         // names in the workspace is refused too, as one anywhere else outside
-        // the checkout is.
+        // the checkout is. A `dir` that is beneath neither was written as an
+        // absolute path: a relative one is beneath the directory of the
+        // `minimal.toml` that names it.
         let (base, within, rel) = match checkout {
             Some(checkout) => match path.strip_prefix(checkout) {
                 Ok(rel) => (checkout, Within::Repository, rel),
-                Err(_) => return Err(refuse(path, outside_reason(Within::Repository))),
+                Err(_) => return Err(refuse(path, absolute_reason(Within::Repository))),
             },
             None => match path.strip_prefix(&self.root) {
                 Ok(rel) => (self.root.as_path(), Within::Project, rel),
-                Err(_) => return Err(refuse(path, outside_reason(Within::Project))),
+                Err(_) => return Err(refuse(path, absolute_reason(Within::Project))),
             },
         };
         // `..` is resolved by name, against the directories written before
@@ -196,6 +205,25 @@ fn outside_reason(within: Within) -> String {
         Within::Repository => "a session follows a directory that a repository's layer names \
                                only inside that repository. The repository must change to name \
                                a directory inside it."
+            .to_string(),
+    }
+}
+
+/// Why a `dir` written as an absolute path is refused. The daemon reads its
+/// own copy of the project or the repository, so such a path is never
+/// beneath it, also when it names a directory inside the person's project:
+/// moving the directory would change nothing, and writing it relative does.
+fn absolute_reason(within: Within) -> String {
+    match within {
+        Within::Project => "it is written as an absolute path. A session follows an upstream or \
+                            sideload directory only inside the project, written relative to the \
+                            `minimal.toml` that names it. Write the directory that way, or name \
+                            the layer by its repository URL."
+            .to_string(),
+        Within::Repository => "it is written as an absolute path. A session follows a directory \
+                               that a repository's layer names only inside that repository, \
+                               written relative to the `minimal.toml` that names it. The \
+                               repository must change to name the directory that way."
             .to_string(),
     }
 }
@@ -545,7 +573,11 @@ mod tests {
     #[test]
     fn refusal_reasons_join_no_facts_with_a_semicolon() {
         for within in [Within::Project, Within::Repository] {
-            for reason in [outside_reason(within), symlink_reason(within)] {
+            for reason in [
+                outside_reason(within),
+                absolute_reason(within),
+                symlink_reason(within),
+            ] {
                 assert!(!reason.contains(';'), "{reason}");
                 assert!(reason.ends_with('.'), "{reason}");
             }

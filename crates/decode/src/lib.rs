@@ -232,7 +232,18 @@ impl Layer {
             }
             Err(mfile::Error::NotFound) => (None, None, None),
             Err(e @ mfile::Error::IO(..)) if within.is_some() => {
-                return Err(Error::Other(e.to_string()));
+                // The refusal speaks of the file's workspace. For a layer
+                // from a repository that is the daemon's checkout, and the
+                // file is not the project's own: name the repository.
+                let mut msg = e.to_string();
+                if let SpecOrigin::Repo(Repo::Git { url, rev, .. }) = &opts.from {
+                    let url = without_credentials(url);
+                    msg.push_str(&format!(
+                        " (this `minimal.toml` is in the repository {url} at rev {rev}, not \
+                         in your project: the repository must change it)"
+                    ));
+                }
+                return Err(Error::Other(msg));
             }
             Err(mfile::Error::IO(_, _, e)) => return Err(Error::IO(e)),
             Err(e @ mfile::Error::HarnessTable(_)) => {

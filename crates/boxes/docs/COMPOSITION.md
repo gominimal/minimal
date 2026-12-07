@@ -146,13 +146,14 @@ chain: for each `[upstream]` link the graph loader's
 to a filesystem path — a git upstream is cloned into the daemon's
 own checkouts dir (`~/.local/state/minimal/vcs/…`), a
 `LinkConfig::Dir` upstream is read at its path. The graph is loaded on
-the box's behalf: a `dir` link in the project must name a directory
-inside the workspace, and one that a repository's layer names a
-directory inside that repository's checkout (`..` resolved by name
-and kept inside it, no symlink on the way), a `repo` that git reaches without the network (a path,
-`file://`, a remote helper) is refused, and every layer's
-`minimal.toml` is read beneath the workspace or the checkout it comes
-from (inbox#1258). A network URL is fetched over the network even when
+the box's behalf (inbox#1258). A `dir` link in the project must name a
+directory inside the workspace. A `dir` link in a repository's layer
+must name a directory inside that repository's checkout. In both, `..`
+is resolved by name and kept inside, and no directory on the way may be
+a symlink. A `repo` that git reaches without the network (a path,
+`file://`, a remote helper) is refused. Every layer's `minimal.toml` is
+read beneath the workspace or the checkout it comes from. A network URL
+is fetched over the network even when
 its host is the daemon's own machine (`ssh://localhost/...`).
 Package/stack/profile definitions typically come from those
 upstream layers, not from the uploaded workspace; a project that
