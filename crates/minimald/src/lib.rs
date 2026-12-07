@@ -11,6 +11,8 @@ pub mod box_ops;
 pub mod box_runtime;
 pub mod build_boxes;
 pub mod channel_progress;
+#[cfg(target_os = "linux")]
+pub mod cloexec_vsock;
 pub mod connection;
 mod diag;
 pub mod env;
@@ -36,6 +38,7 @@ pub mod telemetry_forward;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_harness;
 pub mod traced;
+mod trust_store;
 mod workspace_delta;
 
 /// Env var that the client must set (via `env_request`) before the SFTP

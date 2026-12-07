@@ -59,56 +59,241 @@ __min_materialize_has_help_flag() {
     return 1
 }
 
-# Usage text for the dispatch level named by $1 (default: top). Help
+# Help text for the dispatch level named by $1 (default: top). Help
 # requests print it to stdout and exit 0; error paths print it to stderr.
+# It never contacts the daemon.
 __min_usage() {
     case "${1:-top}" in
         top)
-            echo "Usage: min <subcommand>"
-            echo ""
-            echo "Add packages: min add [--session|--build|--runtime] <packages>"
-            echo "Run a task: min task run <task name>"
-            echo "Search for packages: min package search <query>"
-            echo "Build packages: min package build <packages>"
-            echo "Try building a package (with potentially-stale dependencies): min package patched-build <package name>"
-            echo "Check minimal configuration (bare, by exception): min check"
-            echo "Materialize an output into the workspace (bare, by exception): min materialize --output <path> [--arch <arch>] <output name>"
-            echo "Publish a port from inside the box: min net expose <port>"
+            cat <<'EOF'
+Usage: min <command> [args]
+
+The min helper inside a box. Box lifecycle
+commands (start, stop, rm) run on the host.
+
+Packages:
+  add [--box|--build|--runtime] <pkg>...
+        Install packages and record them in minimal.toml
+  package search <query>   Find packages in the registry
+  package build <pkg>...   Build packages from their specs
+  package patched-build <pkg>
+        Rebuild one package against cached dependencies
+
+Project:
+  task run <task> [args]   Run a task from minimal.toml
+  check [--fix]            Check the packages and stacks
+  materialize -o <path> [--arch <arch>] <output>
+        Write a declared output into the workspace
+
+Network:
+  net expose <port>        Publish a port so the host can reach it
+
+Run 'min <command> --help' for details.
+min pkg, min run and min search are short forms.
+EOF
             ;;
         package)
-            echo "Usage: min package <subcommand>"
-            echo ""
-            echo "Add packages: min package add [--session|--build|--runtime] <packages>"
-            echo "Search for packages: min package search <query>"
-            echo "Build packages: min package build <packages>"
-            echo "Try building a package (with potentially-stale dependencies): min package patched-build <package name>"
-            ;;
-        build)
-            echo "Usage: min package build <packages>"
-            ;;
-        search)
-            echo "Usage: min package search <query>"
-            ;;
-        patched-build)
-            echo "Usage: min package patched-build <package name>"
+            cat <<'EOF'
+Usage: min package <command> [args]
+
+Find, install and build packages. min pkg is the same command.
+
+Commands:
+  add [--box|--build|--runtime] <pkg>...
+        Install packages and record them in minimal.toml
+  search <query>           Find packages in the registry
+  build [--rebuild] [--verbose] <pkg>...
+        Build packages from their specs
+  patched-build <pkg>
+        Rebuild one package against cached dependencies
+
+Run 'min package <command> --help' for details.
+
+Example:
+  min package search ripgrep
+EOF
             ;;
         add)
-            echo "Usage: min add [--session|--build|--runtime] <packages>"
+            cat <<'EOF'
+Usage: min add [--box|--build|--runtime] <pkg>...
+
+Install packages into this box and record them in the box's
+minimal.toml. The flag picks where the record goes. With no flag,
+min add is min add --box. min package add is the same command.
+
+Flags:
+  --box        Record the packages in the packages list of
+               [defaults.session]
+  --build      Record the packages in stack.build_packages
+  --runtime    Record the packages in stack.runtime_packages
+  -h, --help   Print this help
+
+--session is the 0.8 name of --box. It prints a hint on stderr.
+0.9 removes it.
+
+A package that sets environment variables prints an export line.
+Run that line to set the variables in your current shell.
+
+Example:
+  min add --box jq
+EOF
+            ;;
+        search)
+            cat <<'EOF'
+Usage: min package search <query>
+
+List up to eight packages whose names are closest to <query>.
+min search is the same command.
+
+Example:
+  min package search ripgrep
+EOF
+            ;;
+        build)
+            cat <<'EOF'
+Usage: min package build [--rebuild] [--verbose] <pkg>...
+
+Build packages from their specs in a build box. The builds go into
+the local cache. A package that a cache already holds is not built
+again unless you pass --rebuild.
+
+Flags:
+  --rebuild    Build the named packages even when a cache holds them
+  --verbose    Print each line of the build logs
+  -h, --help   Print this help
+
+Example:
+  min package build --rebuild my-tool
+EOF
+            ;;
+        patched-build)
+            cat <<'EOF'
+Usage: min package patched-build <pkg>
+
+Build one package against the cached builds of its dependencies.
+It does not rebuild those dependencies first. Use it to iterate on
+the build of one package. The result goes into the local cache,
+apart from the builds that a normal build or install uses.
+
+Example:
+  min package patched-build my-tool
+EOF
             ;;
         task)
-            echo "Usage: min task run <task name>"
+            cat <<'EOF'
+Usage: min task <command> [args]
+
+Run the tasks that minimal.toml declares.
+
+Commands:
+  run <task> [args]   Run a task from minimal.toml
+
+Run 'min task run --help' for details.
+
+Example:
+  min task run test
+EOF
+            ;;
+        run)
+            cat <<'EOF'
+Usage: min task run <task> [args]
+
+Run a task from minimal.toml in a new box and pass it the arguments.
+min run is the same command. The command exits with the task's exit
+code. When stdin is a pipe or a file, the task reads it.
+
+The task gets only the variables that it declares with
+{ inherit = true }. A task with inherit_cwd = true starts in the
+current directory when that directory is under /workbench. Any
+other task starts in /workbench. An interactive task cannot run
+from inside a box. Run it on the host.
+
+Flags:
+  -h, --help   Print this help, when it comes before <task>. After
+               <task>, --help goes to the task.
+
+Example:
+  min task run test --verbose
+EOF
             ;;
         check)
-            echo "Usage: min check"
+            cat <<'EOF'
+Usage: min check [--fix] [--packages] [--stacks] [<name>...]
+
+Check the packages and stacks of this project. With neither
+--packages nor --stacks, check both. With names, check only the
+packages and stacks whose names match one of them.
+
+Flags:
+  --fix        Try to fix each issue that the check finds
+  --packages   Check the packages
+  --stacks     Check the stacks
+  -h, --help   Print this help
+
+Example:
+  min check --fix
+EOF
             ;;
         materialize)
-            echo "Usage: min materialize --output <path> [--arch <arch>] <output name>"
+            cat <<'EOF'
+Usage: min materialize -o <path> [--arch <arch>] <output>
+
+Write the output named <output> to <path>. An [outputs.<output>]
+section of minimal.toml declares it. The path must be in the
+workspace.
+
+Flags:
+  -o, --output <path>   The file to write. A relative path is
+                        relative to the current directory. Required.
+  --arch <arch>         The architecture to build for, such as amd64
+                        or arm64. It overrides the arch field in
+                        minimal.toml and the host default.
+  -h, --help            Print this help
+
+Example:
+  min materialize -o image.tar --arch arm64 image
+EOF
             ;;
         net)
-            echo "Usage: min net expose <port>"
+            cat <<'EOF'
+Usage: min net <command> [args]
+
+Publish ports of this box.
+
+Commands:
+  expose [--public] <port>   Publish a port so the host can reach it
+
+Run 'min net expose --help' for details.
+
+Example:
+  min net expose 8080
+EOF
             ;;
         expose)
-            echo "Usage: min net expose <port>"
+            cat <<'EOF'
+Usage: min net expose [--public] <port>
+
+Ask the host to publish <port> at this box's own address, so the host
+can reach it. The box's network.dynamic_ingress setting decides each
+request. On the host, the --dynamic-ingress flag of min session start
+or min box start sets it. The values are:
+  allow   Publish the port if it is inside the range that the host
+          flag --dynamic-range sets
+  ask     Ask the person attached to the box
+  deny    Refuse the request. A box with no setting refuses it too.
+
+The setting applies only to a --network own_ip box. A host_ip box
+shares the host's network, so its ports need no expose. A
+--network none box refuses the request.
+
+Flags:
+  --public     Ask to publish the port outside the host. Minimal
+               refuses it on every host.
+  -h, --help   Print this help
+
+Example:
+  min net expose 8080
+EOF
             ;;
     esac
 }
@@ -407,9 +592,9 @@ min_add() {
         return 0
     fi
 
-    # If no flag provided, or first arg isn't a flag, default to --session
+    # With no flag, `min add` is `min add --box`.
     if [[ -z "$flag" || "$flag" != --* ]]; then
-        flag="--session"
+        flag="--box"
     else
         shift
     fi
@@ -419,13 +604,19 @@ min_add() {
         return 1
     fi
 
+    # The daemon's request for --box is named `add-session`. `--session`
+    # is the 0.8 spelling of --box.
     local prefix
     case "$flag" in
-        --session)   prefix="add-session"   ;;
+        --box)       prefix="add-session"   ;;
+        --session)
+            echo "min add --session is now --box. min add --box $* does the same. 0.9 removes --session." >&2
+            prefix="add-session"
+            ;;
         --build)     prefix="add-build"     ;;
         --runtime)   prefix="add-runtime"   ;;
         *)
-            echo "error: unknown flag '$flag'. Expected --session, --build, or --runtime" >&2
+            echo "error: unknown flag '$flag'. Expected --box, --build or --runtime." >&2
             return 1
             ;;
     esac
@@ -435,7 +626,7 @@ min_add() {
 
 min_run() {
     if __min_is_help_flag "$1"; then
-        __min_usage task
+        __min_usage run
         return 0
     fi
     __min_rpc "run" "$(__min_run_request "$@")"

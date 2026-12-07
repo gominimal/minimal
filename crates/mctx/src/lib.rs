@@ -1288,7 +1288,7 @@ impl Context {
         let mut out = std::collections::HashSet::new();
         let mut graph = self.graph_from_all_packages()?;
         let mfile = self.minimal_file().clone();
-        for name in mfile.tasks.keys() {
+        for (name, _) in mfile.iter_tasks() {
             let res = self.task(graph, name)?.unwrap();
             let task = res.0;
             graph = res.1;
@@ -2473,7 +2473,7 @@ mod tests {
                     "
                     stack = {{ use = \"fake-stack\", build_packages = [] }}
                     tasks = {{ something = {{ exec = \"./something\" }} }}
-                    session = {{ packages = [], env_vars = {{ ANSWER = \"42\" }} }}
+                    defaults = {{ session = {{ packages = [], env_vars = {{ ANSWER = \"42\" }} }} }}
 
                     [upstream]
                     dir = \"{}\"
@@ -2626,6 +2626,16 @@ mod tests {
             .build()
             .unwrap();
 
+        // From 0.9 the legacy `[session]` table is refused, so the file
+        // does not load and nothing is moved. The move above is the 0.8
+        // grace window's.
+        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+            let Err(err) = Context::new(config) else {
+                panic!("a release past the grace window refuses `[session]`");
+            };
+            assert!(format!("{err:?}").contains("legacy: Session"), "{err:?}");
+            return;
+        }
         let mut ctx = Context::new(config).unwrap();
         let graph = ctx.graph_from_all_packages().unwrap();
         ctx.add_deps(&graph, ["extra-runtime-pkg"], AddDepMode::SessionPackages)

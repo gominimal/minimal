@@ -136,6 +136,7 @@ fn sample_config() -> minimald_rpc::BoxConfig {
         attrs: Default::default(),
         sealed_deliveries: Vec::new(),
         root_certificate: None,
+        host_trusted_cas: Vec::new(),
         creating_verb: minimald_rpc::CreatingVerb::Session,
         project_root: None,
         host_ip_registration: None,
@@ -1836,7 +1837,7 @@ async fn daemon_scaffold_writes_entry_tables() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_composable_contribution_reaches_composer() {
     let (_state, _cache, mngr, id, response) =
-        create_and_configure("[session]\npackages = [\"rustc\"]\n").await;
+        create_and_configure("[defaults.session]\npackages = [\"rustc\"]\n").await;
     assert!(
         response.is_none(),
         "a project package needs no client gate, so the loadout finalizes"
@@ -1904,7 +1905,12 @@ pub(crate) async fn active_session_needing(
     };
     let id = mngr.create_session(config, None).await.unwrap();
     seed_workspace_package(mngr, id, pkg).await;
-    seed_workspace_mfile(mngr, id, &format!("[session]\npackages = [\"{pkg}\"]\n")).await;
+    seed_workspace_mfile(
+        mngr,
+        id,
+        &format!("[defaults.session]\npackages = [\"{pkg}\"]\n"),
+    )
+    .await;
 
     let handle = session(mngr, id).await;
     handle
@@ -1986,7 +1992,7 @@ async fn configure_with_package_check(
     seed_workspace_mfile(
         &mngr,
         id,
-        &format!("[session]\npackages = [{}]\n", packages.join(", ")),
+        &format!("[defaults.session]\npackages = [{}]\n", packages.join(", ")),
     )
     .await;
     let handle = session(&mngr, id).await;
@@ -2103,7 +2109,7 @@ async fn finalize_refusal_names_the_upstream_pin() {
             id,
             &format!(
                 "[upstream]\nrepo = \"{repo}\"\nlocked_commit = \"{commit}\"\n\n\
-                 [session]\npackages = [\"pkg-ok\", \"no-such-pkg-up\"]\n"
+                 [defaults.session]\npackages = [\"pkg-ok\", \"no-such-pkg-up\"]\n"
             ),
         )
         .await;
@@ -2258,7 +2264,7 @@ async fn finalize_with_an_expired_package_check_still_activates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn created_session_composition_carries_project_packages() {
     let (_state, _cache, mngr, id, _response) =
-        create_and_configure("[session]\npackages = [\"ripgrep\", \"jq\"]\n").await;
+        create_and_configure("[defaults.session]\npackages = [\"ripgrep\", \"jq\"]\n").await;
 
     let comp = peek_composition(&mngr, id).await;
     let package_names: std::collections::BTreeSet<&str> =
@@ -2342,7 +2348,7 @@ async fn build_composables_project_provenance_names_declared_path() {
     let project = TempDir::new().unwrap();
     let mfile_path = project.path().join(mfile::MFILE_NAME);
     let mut f = std::fs::File::create(&mfile_path).unwrap();
-    writeln!(f, "[session]\npackages = [\"cargo\"]").unwrap();
+    writeln!(f, "[defaults.session]\npackages = [\"cargo\"]").unwrap();
     drop(f);
 
     let cache = TempDir::new().unwrap();
@@ -2410,7 +2416,7 @@ async fn run_compose_returns_invalid_input_when_graph_resolution_fails() {
     let mut f = std::fs::File::create(&mfile_path).unwrap();
     writeln!(
         f,
-        "[stdlib]\nminimum_version = \"999.0.0\"\n\n[session]\npackages = [\"cargo\"]"
+        "[stdlib]\nminimum_version = \"999.0.0\"\n\n[defaults.session]\npackages = [\"cargo\"]"
     )
     .unwrap();
     drop(f);
@@ -2679,15 +2685,24 @@ async fn sealed_deliveries_ride_the_record_to_the_host_params() {
     );
 }
 
-/// BEP-011: the root certificate a create request carries rides the box's
-/// stored record, and a host launch takes it from there, so every launch,
-/// after a daemon restart included, adds it to the box's trust store. A box
-/// with no grant, or with steering `off`, gets none.
+/// The spec stored beside the box `id`, as JSON.
+async fn stored_spec_json(mngr: &BoxManagerHandle, id: SessionId) -> serde_json_lenient::Value {
+    let spec_path = mngr.box_events(id).await.unwrap().object.spec_path();
+    let bytes = std::fs::read(spec_path.as_utf8_path()).expect("the spec is stored");
+    serde_json_lenient::from_slice(&bytes).expect("the stored spec is JSON")
+}
+
+/// BEP-011: the proxy's root a create request carries joins the stored
+/// spec's `infrastructure_cas`, in canonical PEM, when the box declares a
+/// credentialed upstream, its steering is not `off`, and the root passed
+/// the published-root check. Every launch reads it from there, so the
+/// record keeps no copy. A create with no spec keeps the anchor on the
+/// record instead. Any other box gets no anchor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn record_carries_the_root_certificate_to_the_launch() {
+async fn the_stored_spec_carries_the_interception_anchor() {
+    use crate::trust_store::tests::{ROOT_FIXTURE, ROOT_FIXTURE_MIXED};
     use boxes::core::bep::{BepSettings, Steering};
-    let (_state, _cache, mngr) = manager().await;
-    let pem = "-----BEGIN CERTIFICATE-----\nUk9PVA==\n-----END CERTIFICATE-----\n".to_string();
+    let (state, _cache, mngr) = manager().await;
     let grant_policy = |steering: Steering| boxes::BoxPolicy {
         credentialed_upstream: Some(boxes::CredentialedUpstream {
             bep: BepSettings {
@@ -2698,65 +2713,246 @@ async fn record_carries_the_root_certificate_to_the_launch() {
         }),
         ..Default::default()
     };
-    let created =
-        |name: &str, policy: boxes::BoxPolicy, root: Option<String>| minimald_rpc::BoxConfig {
-            name: Some(name.to_string()),
-            policy,
-            root_certificate: root,
-            ..sample_config()
-        };
+    let created = |policy: boxes::BoxPolicy, root: Option<&str>| minimald_rpc::BoxConfig {
+        policy,
+        root_certificate: root.map(str::to_owned),
+        ..as_task(unnamed_config())
+    };
+    // The root in another line layout is stored in canonical PEM.
+    let wrapped = ROOT_FIXTURE.replace('\n', "\r\n");
 
     let id = mngr
-        .create_session(
-            created("grant", grant_policy(Steering::ProxyEnv), Some(pem.clone())),
+        .create_box_with_spec(
+            created(grant_policy(Steering::ProxyEnv), Some(wrapped.as_str())),
+            Some(task_spec("grant", None)),
+            None,
             None,
         )
         .await
         .unwrap();
-    let record = mngr
-        .get_record(BoxKeyPredicate::Id(id))
-        .await
-        .unwrap()
-        .expect("the created box has a record");
-    assert_eq!(record.root_certificate.as_deref(), Some(pem.as_str()));
+    let stored = stored_spec_json(&mngr, id).await;
     assert_eq!(
-        crate::box_runtime::launch_root_certificate(&record).as_deref(),
-        Some(pem.as_str())
+        stored["infrastructure_cas"],
+        serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }]),
+        "{stored}"
     );
-    // The stored record reads back with it, as a restarted daemon reads it.
-    let wire = serde_json_lenient::to_string(&record).unwrap();
-    let reread: boxes::Record = serde_json_lenient::from_str(&wire).unwrap();
-    assert_eq!(reread.root_certificate, record.root_certificate);
-
-    // Steering `off` keeps the root out, whatever the record holds.
-    let id = mngr
-        .create_session(
-            created("off", grant_policy(Steering::Off), Some(pem.clone())),
-            None,
-        )
-        .await
-        .unwrap();
+    assert!(stored.get("trusted_cas").is_none(), "{stored}");
+    let spec: mfile::spec::BoxSpec = serde_json_lenient::from_value(stored).unwrap();
     let record = mngr
         .get_record(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the created box has a record");
-    assert_eq!(crate::box_runtime::launch_root_certificate(&record), None);
-
-    // A box with no grant carries no root and gets none.
-    let id = mngr
-        .create_session(created("no-grant", Default::default(), None), None)
-        .await
-        .unwrap();
-    let record = mngr
-        .get_record(BoxKeyPredicate::Id(id))
-        .await
-        .unwrap()
-        .expect("the created box has a record");
-    assert_eq!(record.root_certificate, None);
-    assert_eq!(crate::box_runtime::launch_root_certificate(&record), None);
+    assert_eq!(
+        crate::box_runtime::launch_trust_cas(&record, Some(&spec)),
+        [ROOT_FIXTURE]
+    );
+    assert!(
+        crate::box_runtime::launch_system_cas(&record).is_empty(),
+        "the anchor never joins the VM's own store"
+    );
     let wire = serde_json_lenient::to_string(&record).unwrap();
     assert!(!wire.contains("root_certificate"), "{wire}");
+    assert!(!wire.contains("BEGIN CERTIFICATE"), "{wire}");
+
+    // A create with no spec, such as an interactive `min task run`, keeps
+    // the anchor on the record, and its launches read it from there.
+    let id = mngr
+        .create_box_with_spec(
+            created(grant_policy(Steering::ProxyEnv), Some(ROOT_FIXTURE)),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created box has a record");
+    assert_eq!(record.infrastructure_cas, [ROOT_FIXTURE]);
+    assert_eq!(
+        crate::box_runtime::launch_trust_cas(&record, None),
+        [ROOT_FIXTURE]
+    );
+
+    // Steering `off`, a box with no grant, and a create with no root get
+    // no anchor.
+    for (entry, config) in [
+        (
+            "off",
+            created(grant_policy(Steering::Off), Some(ROOT_FIXTURE)),
+        ),
+        ("no-grant", created(Default::default(), Some(ROOT_FIXTURE))),
+        ("no-root", created(grant_policy(Steering::ProxyEnv), None)),
+    ] {
+        let id = mngr
+            .create_box_with_spec(config, Some(task_spec(entry, None)), None, None)
+            .await
+            .unwrap();
+        let stored = stored_spec_json(&mngr, id).await;
+        assert!(
+            stored.get("infrastructure_cas").is_none(),
+            "{entry}: {stored}"
+        );
+    }
+
+    // A root that is not the published one passed no check: no anchor.
+    publish_root(state.path(), ROOT_FIXTURE_MIXED);
+    let id = mngr
+        .create_box_with_spec(
+            created(grant_policy(Steering::ProxyEnv), Some(ROOT_FIXTURE)),
+            Some(task_spec("foreign", None)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let stored = stored_spec_json(&mngr, id).await;
+    assert!(stored.get("infrastructure_cas").is_none(), "{stored}");
+}
+
+/// A client never sets `infrastructure_cas`, and a `trusted_cas` item must
+/// be one CA certificate in canonical PEM: the create is refused with exit
+/// 3 before any record exists. A spec whose `trusted_cas` passes is stored
+/// with it, and the box's launches read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_refuses_client_cas_the_daemon_does_not_take() {
+    use crate::trust_store::tests::ROOT_FIXTURE;
+    let (_state, _cache, mngr) = manager().await;
+    let with = |entry: &str, key: &str, value: serde_json_lenient::Value| {
+        let mut spec = task_spec(entry, None);
+        spec.as_object_mut()
+            .expect("a spec is an object")
+            .insert(key.to_owned(), value);
+        spec
+    };
+    let cases = [
+        (
+            with(
+                "infra",
+                "infrastructure_cas",
+                serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }]),
+            ),
+            "The box spec carries `infrastructure_cas`.",
+        ),
+        (
+            with(
+                "garbage",
+                "trusted_cas",
+                serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }, { "pem": "garbage" }]),
+            ),
+            "Item 2 of the box spec's `trusted_cas` is not a CA the box can trust",
+        ),
+        (
+            with(
+                "two-keys",
+                "trusted_cas",
+                serde_json_lenient::json!([{ "pem": ROOT_FIXTURE, "file": "ca.pem" }]),
+            ),
+            "Item 1 of the box spec's `trusted_cas` is not a CA the box can trust: \
+             it is not a table with one `pem` string.",
+        ),
+        (
+            with(
+                "not-canonical",
+                "trusted_cas",
+                serde_json_lenient::json!([{ "pem": ROOT_FIXTURE.replace('\n', "\r\n") }]),
+            ),
+            "it is not one certificate in canonical PEM",
+        ),
+        (
+            with("not-a-list", "trusted_cas", serde_json_lenient::json!("x")),
+            "The box spec's `trusted_cas` is not a list.",
+        ),
+    ];
+    for (spec, words) in cases {
+        let before = mngr.list_boxes(None).await.unwrap().len();
+        let err = mngr
+            .create_box_with_spec(as_task(unnamed_config()), Some(spec), None, None)
+            .await
+            .expect_err("the create is refused");
+        assert_eq!(
+            crate::box_manager::admission_refusal(&err),
+            Some(3),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(text.starts_with("No box was created."), "{text}");
+        assert!(text.contains(words), "{text}");
+        assert_eq!(
+            mngr.list_boxes(None).await.unwrap().len(),
+            before,
+            "a refused create files no record"
+        );
+    }
+
+    let trusted = with(
+        "trusted",
+        "trusted_cas",
+        serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }]),
+    );
+    let id = mngr
+        .create_box_with_spec(as_task(unnamed_config()), Some(trusted.clone()), None, None)
+        .await
+        .expect("a spec with a valid trusted CA creates its box");
+    let stored = stored_spec_json(&mngr, id).await;
+    assert_eq!(stored, trusted);
+    let spec: mfile::spec::BoxSpec = serde_json_lenient::from_value(stored).unwrap();
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created box has a record");
+    assert_eq!(
+        crate::box_runtime::launch_trust_cas(&record, Some(&spec)),
+        [ROOT_FIXTURE]
+    );
+    // A CA that only the spec names, which a project or a loadout can add,
+    // stays in the box: the VM's own store takes only the create's
+    // `host_trusted_cas`, the client configuration's CAs.
+    assert!(crate::box_runtime::launch_system_cas(&record).is_empty());
+    let hosted = minimald_rpc::BoxConfig {
+        host_trusted_cas: vec![ROOT_FIXTURE.to_owned()],
+        ..as_task(unnamed_config())
+    };
+    let id = mngr
+        .create_box_with_spec(hosted, Some(task_spec("hosted", None)), None, None)
+        .await
+        .expect("a valid host CA creates its box");
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created box has a record");
+    assert_eq!(
+        crate::box_runtime::launch_system_cas(&record),
+        [ROOT_FIXTURE]
+    );
+
+    // A host CA that is not one CA certificate in canonical PEM is refused
+    // like a spec's.
+    let before = mngr.list_boxes(None).await.unwrap().len();
+    let bad = minimald_rpc::BoxConfig {
+        host_trusted_cas: vec![ROOT_FIXTURE.replace('\n', "\r\n")],
+        ..as_task(unnamed_config())
+    };
+    let err = mngr
+        .create_box_with_spec(bad, Some(task_spec("bad-host", None)), None, None)
+        .await
+        .expect_err("the create is refused");
+    assert_eq!(
+        crate::box_manager::admission_refusal(&err),
+        Some(3),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("the CAs from the client configuration"),
+        "{err}"
+    );
+    assert_eq!(mngr.list_boxes(None).await.unwrap().len(), before);
 }
 
 /// BOX-012: a restart reaps the pending record and keeps the running one.
@@ -3415,6 +3611,7 @@ async fn show_returns_record_state_identity_and_live_execs() {
     assert_eq!(
         shown.record,
         minimald_rpc::BoxListingEntry {
+            type_root: Some(boxes::SESSION_BOX_TYPE.to_string()),
             title: None,
             last_activity: None,
             network: None,
@@ -6479,6 +6676,49 @@ async fn write_box_file(state_dir: &std::path::Path, id: SessionId, name: &str, 
     std::fs::write(tree.join(name), vec![7u8; len]).unwrap();
 }
 
+/// BOX-001, BCLI-030: a prune preview and a reap report a box of a project
+/// type with the built-in root its stored spec names, as a listing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_preview_and_reap_report_a_project_types_root() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let (state, _cache, mngr) = manager().await;
+    let spec = serde_json_lenient::json!({
+        "v": 0,
+        "entry": "net",
+        "box": {"type": "netsess"},
+        "type": {"root": "session"},
+        "install": {"packages": []},
+        "network": {"mode": "host_ip"},
+    });
+    let id = mngr
+        .create_box_with_spec(rooted_config("netbox", "/p"), Some(spec), None, None)
+        .await
+        .unwrap();
+    set_record_state(
+        state.path(),
+        id,
+        RecordState::Stopped(StopEnding::AtDaemonStart),
+    )
+    .await;
+
+    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let entry = preview
+        .matched
+        .iter()
+        .find(|entry| entry.record.box_id == id)
+        .expect("the stopped box is a prune candidate");
+    assert_eq!(entry.record.box_type.as_deref(), Some("netsess"));
+    assert_eq!(entry.record.type_root.as_deref(), Some("session"));
+
+    let reply = mngr
+        .reap_box(id, false)
+        .await
+        .expect("the stopped box is reaped");
+    assert_eq!(reply.reaped.box_type.as_deref(), Some("netsess"));
+    assert_eq!(reply.reaped.type_root.as_deref(), Some("session"));
+}
+
 /// BOX-021: a prune preview lists every stopped or exited box the
 /// selectors match, in box id order, each with the disk a reap of it
 /// frees. A running or pending box is not listed.
@@ -7815,12 +8055,12 @@ fn stored_spec_root_refusal_words_each_unknown_root() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn derived_task_type_refused_at_expansion_and_admission() {
     use mfile::box_types::{BoxTypeError, BoxTypes};
-    use mfile::expand::{Layers, check_constraints, expand, expandable_type};
+    use mfile::expand::{Layers, expand, expandable_type};
 
     const FILE: &str = r#"
         [box_types.ci]
         extends = "task"
-        constraints = { pty_enabled = false, restart = "never" }
+        constraints = { pty_enabled = false }
 
         [boxes.lint-flat]
         type = "ci"
@@ -7865,23 +8105,31 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
             type_defaults: resolved.defaults.clone(),
             ..Layers::default()
         };
-        let expansion = expand(entry, &layers).expect("the entry expands");
-
-        // Refused at expansion.
-        let err = check_constraints(entry, &expansion, &resolved)
-            .expect_err("the entry breaks the type's constraint");
-        assert_eq!(err.exit_code(), 3, "{name}");
+        // Refused at expansion: a task-rooted entry never has a terminal
+        // (#4044).
+        let err = expand(entry, &layers).expect_err("the expansion refuses a terminal");
+        assert!(
+            matches!(&err, mfile::Error::TerminalExcluded { root: "task", .. }),
+            "{name}: {err:?}"
+        );
+        assert_eq!(err.exit_code(), Some(3), "{name}");
         let text = err.to_string();
         for word in [
             format!("`[boxes.{name}]`"),
             format!("`{key}`"),
-            "`[box_types.ci]`".to_owned(),
+            "`task`".to_owned(),
         ] {
             assert!(
                 text.contains(&word),
                 "{name}: expansion names {word}: {text}"
             );
         }
+        // The spec another client sends: the entry without the key, then
+        // the key set.
+        let mut unchecked = entry.clone();
+        unchecked.body.remove("pty_enabled");
+        unchecked.body.remove("io");
+        let expansion = expand(&unchecked, &layers).expect("the entry expands");
 
         // Refused again at the daemon, which receives the spec unchecked.
         let mut spec = task_spec(name, None);
@@ -7900,6 +8148,10 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
         }
         spec["box"]["type"] = serde_json_lenient::json!(resolved.name);
         spec["type"] = serde_json_lenient::json!({ "root": resolved.root });
+        match key {
+            "pty_enabled" => spec["pty_enabled"] = serde_json_lenient::json!(true),
+            _ => spec["io"]["pty_enabled"] = serde_json_lenient::json!(true),
+        }
 
         let before = mngr.list_boxes(None).await.unwrap().len();
         let err = mngr
@@ -8301,7 +8553,7 @@ async fn composes_from_stored_expanded_spec_not_minimal_toml() {
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(
         tree.join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
          description = \"from-toml\"\n\
          on_activate = { type = \"inline\", value = \"echo from-toml\" }\n",
     )

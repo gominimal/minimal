@@ -10,9 +10,11 @@ pub mod autospawn;
 // by the TUI as well); re-exported here so internal `crate::client::...`
 // paths and downstream users of `minimal::client` keep working.
 pub use minimal_client as client;
+pub mod client_file;
 pub mod completion;
 pub mod completions;
 pub mod config;
+pub mod credential_approval;
 pub mod dash;
 pub mod diag;
 pub mod dirs;
@@ -23,6 +25,7 @@ pub mod prompt;
 pub mod resolver;
 pub mod task;
 pub mod theme;
+pub(crate) mod trusted_cas;
 pub mod update_check;
 pub mod zed;
 

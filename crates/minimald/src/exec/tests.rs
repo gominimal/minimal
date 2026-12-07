@@ -158,11 +158,11 @@ fn the_client_env_answers_inherit_and_drops_names() {
     }
 }
 
-/// inbox#778: a client that resolved the task itself (`min session run`)
-/// read the project on its own host. An `inherit` only the session's copy
-/// declares never passed the user's `[vars]` policy there, so the run is
-/// refused, naming the task and the variable, and the daemon's own
-/// environment is never read for it.
+/// inbox#778: a client that resolved the task itself (a `min` that sends
+/// the task's arguments on the request) read the project on its own host.
+/// An `inherit` only the session's copy declares never passed the user's
+/// `[vars]` policy there, so the run is refused, naming the task and the
+/// variable, and the daemon's own environment is never read for it.
 #[test]
 fn a_resolved_run_refuses_an_inherit_the_client_did_not_answer() {
     use super::{UnansweredInherit, overlay_client_env};
@@ -229,9 +229,9 @@ fn the_unanswered_inherit_refusal_names_both_causes_and_the_commands() {
     );
 }
 
-/// A client that did not mark the run resolved, as every caller but
-/// `min session run`, keeps the older behaviour: an inherit it did not
-/// answer stays for the sandbox to resolve.
+/// A client that did not mark the run resolved, as every caller but a
+/// `min` that sends the task's arguments on the request, keeps the older
+/// behaviour: an inherit it did not answer stays for the sandbox to resolve.
 #[test]
 fn an_unmarked_run_leaves_an_unanswered_inherit_as_before() {
     use super::overlay_client_env;
@@ -268,7 +268,8 @@ fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
         // No run ever minted these records, so none ends with one.
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
+        infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         box_type: None,
         parent: None,
         project_root: None,
@@ -5745,7 +5746,14 @@ mod end_to_end {
             .await
             .expect("a task/run request should be accepted");
         assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
-        assert_ne!(out.exit_status, Some(0));
+        // It exits 2, as the task-box path does for arguments it refuses, and
+        // says what was wrong with them, not that a process failed to spawn.
+        assert_eq!(out.exit_status, Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with("error: "), "{stderr}");
+        assert!(!stderr.starts_with("error: error:"), "{stderr}");
+        assert!(stderr.contains("--nope"), "{stderr}");
+        assert!(!stderr.contains("failed to spawn"), "{stderr}");
     }
 
     /// NET-131: a box created for a run ends when the run's command
@@ -5876,8 +5884,9 @@ mod end_to_end {
 
     /// A task run that does not own its box leaves the session standing:
     /// the daemon ends only what the run owns, and the unflagged
-    /// spelling — what `min session run` sends, and what every client
-    /// from before the flag sent — keeps the box for whoever holds it.
+    /// spelling — what `min task run` sends for a task box's entrypoint, and
+    /// what every client from before the flag sent — keeps the box for
+    /// whoever holds it.
     /// After the exec has returned, and the moment a stray destroy would
     /// have needed, the session is still listed.
     #[tokio::test]
@@ -6941,11 +6950,11 @@ fn client_stderr_lines_do_not_name_the_daemon() {
 
 /// NET-138. An exec or a run refused because the VM host released the
 /// box's row ends its channel with 1, never the interactive attach's
-/// row-ended status, so `min session exec`, `min box exec` and
-/// `min session run`, which pass the channel's status through, never exit
-/// 253 for it. The exec (`BoxExec`) and the run (`TaskExec`) both turn
-/// `ensure_host`'s [`crate::box_actor::AttachError`] into the stream's
-/// error, as this stream carries it, and the bridge ends it with 1.
+/// row-ended status, so `min box exec` and `min task run`, which pass
+/// the channel's status through, never exit 253 for it. The exec
+/// (`BoxExec`) and the run (`TaskExec`) both turn `ensure_host`'s
+/// [`crate::box_actor::AttachError`] into the stream's error, as this
+/// stream carries it, and the bridge ends it with 1.
 #[tokio::test]
 async fn an_exec_or_run_refused_for_a_released_row_ends_with_1() {
     use futures::StreamExt as _;
@@ -7025,4 +7034,90 @@ fn an_exec_task_run_refuses_a_patch_outside_home() {
         err.to_string().contains("`patch.file` entry `/run/x.sock`"),
         "{err}"
     );
+}
+
+/// The exec-channel task run (a `min` that sends the task's arguments on the
+/// request, or a box that is not a task box) ends a task whose package files
+/// do not load with 3, as the task-box path does, and with an `error:` line
+/// that says why rather than that a process failed to spawn.
+#[tokio::test]
+async fn an_exec_task_run_whose_packages_do_not_load_ends_with_3() {
+    let (repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.t]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
+    );
+    let broken = repo.path().join("packages").join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("build.ncl"), "{ name = \"broken\", ").unwrap();
+    let err = super::process::load_graph(&mut ctx).unwrap_err();
+    assert_eq!(super::bridge::spawn_failure_exit(&err), 3, "{err}");
+    let notice = super::bridge::no_start_notice(&err);
+    assert!(notice.starts_with("error: "), "{notice}");
+    assert!(!notice.contains("failed to spawn"), "{notice}");
+}
+
+/// An exec-channel task run (a `min` that sends the task's arguments on the
+/// request, or a box that is not a task box) ends a refused task with the
+/// task-box path's exit and `error:` line: 4 for no such task, the code
+/// `refusal_exit_code` gives a task that does not resolve (125 for a package
+/// the graph does not have, as `Context::task` reports it), and 3 for a patch
+/// entry outside `~/`. Any other spawn failure still ends with 1 and says
+/// the spawn failed.
+#[tokio::test]
+async fn an_exec_task_run_refusal_exits_as_the_task_box_path_does() {
+    use futures::StreamExt as _;
+    let (_repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.nopkg]\npackages = [\"nope\"]\nexec = \"/bbin/true\"\n\n\
+         [tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+         patch.dir.\"/etc\" = \"read-only\"\n",
+    );
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let unresolved = super::process::declared_task(&mut ctx, graph, "nopkg").unwrap_err();
+    assert_eq!(super::bridge::spawn_failure_exit(&unresolved), 125);
+    let notice = super::bridge::no_start_notice(&unresolved);
+    assert!(
+        notice.starts_with("error: ") && notice.contains("nope"),
+        "{notice}"
+    );
+    assert!(!notice.contains("failed to spawn"), "{notice}");
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let missing = super::process::declared_task(&mut ctx, graph, "gone").unwrap_err();
+    assert_eq!(super::bridge::spawn_failure_exit(&missing), 4);
+    assert_eq!(
+        super::bridge::no_start_notice(&missing),
+        "error: no such task 'gone'\n"
+    );
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
+    assert_eq!(super::bridge::spawn_failure_exit(&err), 3);
+    let plain = std::io::Error::other("no sandbox");
+    assert_eq!(super::bridge::spawn_failure_exit(&plain), 1);
+    assert_eq!(
+        super::bridge::no_start_notice(&plain),
+        "failed to spawn process: no sandbox\n"
+    );
+
+    let stream = futures::stream::iter(vec![Err::<super::testing::MockProcess, _>(err)]).boxed();
+    let (_client_stdin, mut bridge_stdin) = duplex(1024);
+    let (mut bridge_stdout, _client_stdout) = duplex(1024);
+    let (mut bridge_stderr, mut client_stderr) = duplex(4096);
+    let exit = bridge(
+        "test",
+        stream,
+        &mut bridge_stdin,
+        &mut bridge_stdout,
+        &mut bridge_stderr,
+        client_lost(),
+        super::UnreadStdin::Keep,
+    )
+    .await;
+    assert_eq!(exit, u32::from(crate::env::EXIT_CONFIG));
+    drop(bridge_stderr);
+    let mut stderr = String::new();
+    client_stderr.read_to_string(&mut stderr).await.unwrap();
+    assert!(
+        stderr
+            .contains("error: refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("failed to spawn"), "{stderr}");
 }

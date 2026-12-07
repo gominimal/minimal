@@ -7,6 +7,7 @@
 //! link `boxes` or the build-plane crates under it.
 
 pub mod config;
+pub mod credential_rules;
 pub mod host_exposures;
 pub mod keys;
 pub mod store_rules;
