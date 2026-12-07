@@ -114,8 +114,8 @@ on_activate = { type = "inline", value = "hx --grammar fetch >/dev/null 2>&1 || 
 ```
 
 `[[lifecycle_hooks]]` is top-level here because this is a loadout; in a
-project `minimal.toml` the same hooks nest under `[session]`, written
-`[[session.lifecycle_hooks]]`.
+project `minimal.toml` the same hooks nest under `[defaults.session]`, written
+`[[defaults.session.lifecycle_hooks]]`.
 
 Saved as `<config>/minimal/loadouts/dev.toml`, this is applied with
 `min session start --loadout dev`, or automatically via
@@ -615,7 +615,7 @@ forward = "ctrl-]"
 | `leader` | `ctrl-]` | The chord that enters command mode, as a logical key name (`"ctrl-]"`, `"ctrl-^"`, `"d"`, …). Rejected loudly at load if termios-special (`ctrl-c`, `ctrl-w`, `ctrl-\`, … — consumed by the line discipline before the app) or wrapping-ambiguous (`ctrl-i` = TAB, `ctrl-m` = CR, …) |
 | `bell_on_leader` | `false` | Ring the terminal bell (BEL `0x07`) on entering command mode. The terminal renders it per its own bell config; minimal picks no modality |
 | `subcommands.detach` | `d` | The command-mode key that detaches the channel |
-| `subcommands.forward` | `ctrl-]` | The command-mode key that verbatim-forwards a leader byte down the PTY (for nested sessions). Defaults to the resolved `leader`, so a double-press forwards |
+| `subcommands.forward` | `ctrl-]` | The command-mode key that verbatim-forwards a leader byte down the PTY, to a program in the box that reads it. Defaults to the resolved `leader`, so a double-press forwards |
 
 Key names take one of two forms: `ctrl-<glyph>`, where the glyph is a single
 ASCII character in `@`..`~` (so `ctrl-2` and `ctrl-?` are rejected), or a
@@ -679,7 +679,7 @@ second only when `default_loadouts` is non-empty.
 
 At activation, the client composes the selected loadouts into a single
 contribution and ships it to the daemon, where it is merged with the
-project's contribution (the `[session]` block of the project's
+project's contribution (the `[defaults.session]` table of the project's
 `minimal.toml`, plus per-package contributions) into the session's final
 configuration. Merge semantics across all contributors:
 

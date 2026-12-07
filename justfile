@@ -673,6 +673,14 @@ test-ignored: _nextest
 test-tpm: _nextest
     scripts/bep-tpm-integration.sh
 
+# CI: ci-linux-native, through scripts/bep-tpm-integration.sh (`just test-tpm`),
+# which runs the same proofs among its own.
+#
+# The encrypted file store's TPM proofs, each against a swtpm of its own (needs swtpm).
+[linux]
+test-tpm-seal: _nextest
+    scripts/bep-tpm-seal.sh
+
 # COST: the first run compiles the workspace under emulation and can take an
 # hour+; later runs are incremental. HOME=/tmp: the container has no HOME.
 #

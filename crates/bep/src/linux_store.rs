@@ -1,5 +1,7 @@
 //! The proxy's key store on Linux (BEP-088, BEP-089): the TPM and Secret
-//! Service together.
+//! Service together. On a host with no Secret Service, Minimal's encrypted
+//! file store ([`host_items`](crate::host_items)) stands where this module
+//! says Secret Service, and each key names the store that holds it.
 //!
 //! The store looks up each role in every store, because a role can be in
 //! either one. It generates a missing key in the TPM where the TPM creates
@@ -17,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::ca::CaKey;
 use crate::keys::{HeldKey, KeyError, KeyStore, Role, Slot, StoreReach, UnreadStore, missing_in};
 use crate::seal::ProxyPublicKey;
+use crate::secret_items::Place;
 use crate::secret_service::{SecretService, SecretServiceKey};
 use crate::tpm::{TpmKey, TpmStore};
 
@@ -68,8 +71,16 @@ impl<T: HeldKey, S: HeldKey> HeldKey for LinuxKey<T, S> {
 
     fn store(&self) -> Option<&'static str> {
         // The inherent `store` names the variant, so a test key inside a
-        // variant still reports the store that variant stands for.
-        Some(LinuxKey::store(self))
+        // variant still reports the store that variant stands for. A
+        // software key in Minimal's encrypted file store names that store
+        // itself.
+        match self {
+            Self::SecretService(key) => key
+                .store()
+                .filter(|store| Place::from_name(store).is_some_and(Place::is_file_store))
+                .or(Some(SECRET_SERVICE)),
+            Self::Tpm(_) => Some(TPM),
+        }
     }
 
     fn agree(&self, peer: &ProxyPublicKey) -> Result<Zeroizing<Vec<u8>>, KeyError> {
@@ -209,7 +220,10 @@ impl<T: KeyStore, S: KeyStore> KeyStore for LinuxStore<T, S> {
         let found = self.secret_service_answer(role, self.secret_service.find(role))?;
         match found.flatten() {
             Some(key) => {
-                tracing::info!(role = %role, store = SECRET_SERVICE, "found the proxy key");
+                // The store that holds it: Secret Service, or the encrypted
+                // file store on a host that has none.
+                let store = key.store().unwrap_or(SECRET_SERVICE);
+                tracing::info!(role = %role, store, "found the proxy key");
                 Ok(Some(LinuxKey::SecretService(key)))
             }
             None => {
@@ -240,11 +254,17 @@ impl<T: KeyStore, S: KeyStore> KeyStore for LinuxStore<T, S> {
             Ok(key) => {
                 tracing::info!(
                     role = %role,
-                    store = SECRET_SERVICE,
+                    store = key.store().unwrap_or(SECRET_SERVICE),
                     tpm = %tpm,
                     "chose the key store for a new proxy key, because the TPM did not make it"
                 );
                 Ok(LinuxKey::SecretService(key))
+            }
+            // The host has no Secret Service, and its encrypted file store
+            // said why it did not take the key.
+            Err(err @ KeyError::FileStore { .. }) => {
+                tracing::warn!(role = %role, tpm = %tpm, "the TPM did not make a proxy key");
+                Err(err)
             }
             Err(secret_service) => Err(KeyError::NoStore {
                 role,
@@ -486,6 +506,121 @@ mod tests {
         assert_eq!(failed.tpm.generated(), 0);
         assert!(failed.generate_in(Role::Sealing, Slot::New).is_err());
         assert_eq!(failed.tpm.generated(), 0);
+    }
+
+    /// A host with no usable TPM and no Secret Service in the session: the
+    /// key store over the encrypted file store in `dir`. Each call is a
+    /// new start.
+    fn headless(
+        dir: &std::path::Path,
+    ) -> LinuxStore<
+        MemoryStore,
+        crate::secret_service::SecretService<
+            crate::host_items::HostItems<
+                crate::secret_items::MemoryItems,
+                crate::file_items::testing::MemoryKeys,
+            >,
+        >,
+    > {
+        use crate::file_items::FileItems;
+        use crate::file_items::testing::MemoryKeys;
+        use crate::host_items::HostItems;
+        use crate::secret_items::{Cause, MemoryItems};
+        use crate::secret_service::SecretService;
+
+        let service = MemoryItems::default();
+        service.set_failure(Some(Cause::Unreachable("no session bus".into())));
+        // The key of the file store is in memory, so each start gets the
+        // same one only through the files. A test that starts twice keeps
+        // one `MemoryKeys`.
+        let files = FileItems::new(dir.join("secrets"), MemoryKeys::default());
+        let tpm = MemoryStore::default();
+        tpm.fail_generation();
+        LinuxStore::new(
+            tpm,
+            SecretService::with_items(HostItems::over(service, Some(files))),
+        )
+    }
+
+    // BEP-089: a session bus that nothing answers on does not prove that
+    // no keyring holds the keys. A published key that the file store does
+    // not hold can be in a keyring out of reach, so the start stops, names
+    // no replacement and makes no key.
+    #[test]
+    fn a_published_key_in_no_store_in_reach_is_kept_for_the_keyring_out_of_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load_with(&headless(dir.path()), published(&[Role::Sealing]))
+            .map(|_| ())
+            .expect_err("a published key that no store in reach holds");
+        assert_eq!(
+            err,
+            StartError::Kept {
+                refused: Vec::new(),
+                missing: vec![Role::Sealing],
+                store: UnreadStore::SecretServiceUnreachable,
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "The proxy did not start: no key store it can read holds the proxy's sealing key, and Secret Service cannot be reached. The key may be there, so it is kept."
+        );
+        assert!(!dir.path().join("secrets").exists(), "a key was made");
+    }
+
+    // BEP-088: a file store that cannot take the key stops the start, and
+    // the refusal carries what the file store said.
+    #[test]
+    fn a_file_store_that_does_not_take_a_key_refuses_start() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = load(&headless(dir.path()), &[])
+            .map(|_| ())
+            .expect_err("a file store that other users can read");
+        let secrets = secrets.display();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "The proxy did not start. The encrypted file store holds the proxy's keys on this host, and it failed for the sealing key: other users can read or write {secrets} (mode 0755), so the encrypted file store does not use it. Run `chmod 700 '{secrets}'`, then run the command again."
+            )
+        );
+    }
+
+    // BEP-088: a host with no usable TPM and no Secret Service keeps the
+    // proxy's keys in the encrypted file store, and a later start loads
+    // them from there.
+    #[test]
+    fn a_host_with_no_tpm_and_no_secret_service_uses_the_encrypted_file_store() {
+        use crate::file_items::FileItems;
+        use crate::file_items::testing::MemoryKeys;
+        use crate::host_items::HostItems;
+        use crate::secret_items::{Cause, MemoryItems};
+        use crate::secret_service::SecretService;
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = MemoryItems::default();
+        service.set_failure(Some(Cause::Unreachable("no session bus".into())));
+        let files = FileItems::new(dir.path().join("secrets"), MemoryKeys::default());
+        let host = || {
+            let tpm = MemoryStore::default();
+            tpm.fail_generation();
+            let items = HostItems::over(service.clone(), Some(files.clone()));
+            LinuxStore::new(tpm, SecretService::with_items(items))
+        };
+
+        let first = load(&host(), &[]).expect("a first start");
+        let kids = Role::ALL.map(|role| first.get(role).public().kid());
+        for role in Role::ALL {
+            assert_eq!(HeldKey::store(first.get(role)), Some("file-store-tpm"));
+        }
+        drop(first);
+
+        let all: &'static [Role] = &Role::ALL;
+        let second = load_with(&host(), published(all)).expect("a second start");
+        assert_eq!(Role::ALL.map(|role| second.get(role).public().kid()), kids);
     }
 
     // BEP-089

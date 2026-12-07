@@ -6,7 +6,7 @@ locked_commit = "fc9feab386409702428705543ff0cd3df6c61082"
 [stack]
 use = "rust"
 
-[defaults]
+[defaults.task]
 state_key = "dev"
 
 [tasks.shell]

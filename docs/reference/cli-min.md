@@ -158,7 +158,10 @@ min session list [--all] [--parent <BOX>] [-o json|wide]
 
 Lists the session boxes of the current project, in any state. It is
 `min box list` limited to session boxes, with the same columns and the same
-flags, except `--type`. The noun sets the type. `--all` lists the session
+flags, except `--type`. The noun sets the type. A session box is a box of
+the type `session` or of a `[box_types]` type that extends `session`. Such a
+box shows its own type in the `TYPE` column, and `min session attach`,
+`logs`, `stop` and `rm` find it too. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
 are child boxes of that box. `-o json`, or
 `--output json`, writes the boxes as one JSON array, and `-o wide` adds the
@@ -376,7 +379,23 @@ min task run [OPTIONS] <TASK> [ARGS]...
 ```
 
 Runs a task that the project's `minimal.toml` declares, in a box of its own.
-The command exits with the task's exit code. The task runs without a
+A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
+`task` or a `[box_types]` type that extends `task`. The box takes the
+`packages` of the `defaults` of the entry's type and of each type it
+extends. Of their `network` keys, the box applies `mode`, `egress` and
+`uses`, and keeps `vpn_network_names` in its spec. Any other `network` key, such as `quic443`
+or `ingress`, in the entry, in `[defaults.<type>]`, in `[defaults]` or in
+the `defaults` of one of those types refuses the run with exit code 3, and
+the refusal names the table that sets it. This holds for a `[tasks.<name>]`
+entry too. An `ingress` that `--network none`, or a more specific
+`mode = "none"`, clears does not refuse the run. A task takes its
+`env_vars` and `patches` from its own entry table only. When the `defaults`
+of a `[box_types]` type it extends, or `[defaults.<type>]` of that type, set
+`env_vars` or `patches`, the run is refused with exit code 3, and the
+refusal names the table and the entry to set them in. Put a `network` key meant only for sessions in
+`[defaults.session]`. A `[box_types]` type that does not resolve refuses the run of an entry of any other
+`[box_types]` type with exit code 3. The command exits with the task's exit
+code. The task runs without a
 terminal. Its stdin, stdout and stderr are the command's. The box takes the
 name given with `--name`, else the task's `[box] name`. Without either, the
 host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
@@ -426,7 +445,8 @@ min task rm [--force] <BOX>
 These are the [`box list`](#box-list), [`box logs`](#box-logs),
 [`box stop`](#box-stop) and [`box rm`](#box-rm) commands for task boxes only,
 with the same flags. `min task list` does not take `--type`, because the
-noun sets the type. A task that ended shows its exit code in the list, such
+noun sets the type. A task box is a box of the type `task` or of a
+`[box_types]` type that extends `task`, and the list shows its own type. A task that ended shows its exit code in the list, such
 as `exited (exit 3)`, until `min box prune` removes it. `min task logs` does
 not take `--exec`.
 
@@ -445,15 +465,15 @@ type, else the project's only entry.
 The command starts an entry whose type is `session` or `task`, or a
 `[box_types]` type that extends one of them. An entry of a `[box_types]` type
 starts as the type it extends, and its box takes that type's `defaults`.
+The box records the entry's own type, which `min box list` shows.
 An entry of another built-in type, or of a type that extends one, is refused
 with exit code 2 before the command creates a box. An entry whose type does
 not resolve, or that has no `type`, is an invalid `minimal.toml`: the command
 refuses it with exit code 3 and says why, before it creates a box. A
 `[box_types]` type that does not resolve also refuses the start of an entry
-of any other `[box_types]` type with exit code 3. A
-`[boxes.<name>]`
-entry of the `task` type, or of a type that extends `task`, is refused with
-exit code 2 too: the command runs only the tasks declared as `[tasks.<name>]`.
+of any other `[box_types]` type with exit code 3. A `[boxes.<name>]` entry
+of the `task` type, or of a type that extends `task`, starts as a
+`[tasks.<name>]` entry does.
 
 | Flag | Description |
 |------|-------------|
@@ -860,7 +880,12 @@ argument as a box address: an id, the start of an id, or a name, as
 use another project, give `--repo-dir <DIR>` (short `-C`).
 
 `min box spec <ENTRY>` shows the spec that `min box start <ENTRY>` sends to
-the host, before any box exists. A comment or a `sources` field names the
+the host, before any box exists. Minimal renders it from the project's
+`minimal.toml` each time and does not save the render. A box keeps the spec
+that its creation stored, and `min box spec <BOX>` shows it. To change the spec of the
+next box, edit the entry, its [`[box_types]`](./minimal-dot-toml.md#box-types)
+type or `[defaults]`. [Entry tables](./minimal-dot-toml.md#entries) and
+[`[sessions.<name>]`](./minimal-dot-toml.md#sessions) describe the keys. A comment or a `sources` field names the
 layer that set each value. A secret shows only as its reference, never as its
 value. When the entry declares a broker secret, the Box Egress Proxy rows
 follow.
@@ -909,9 +934,7 @@ The spec of a box holds the packages that its loadouts add, and the
 `min box spec <BOX>` shows what `min box spec <ENTRY>` shows when you pass it
 the same `--loadout` or `--no-loadouts` flags that you gave `min box start`.
 A box that an earlier release created has a spec without them. The host
-still builds the box from what `min` sends with the spec, not from these keys.
-[#3257](https://github.com/gominimal/minimal/issues/3257) tracks building it
-from the stored spec.
+builds the box from what `min` sends with the spec, not from these keys.
 
 The TOML form starts with the box's name and its origin, as the box's record
 holds them. The origin says whether a person wrote the name or the host
@@ -1016,14 +1039,6 @@ close with it. `min host stop` does not remove a box: it ends a forward only bec
 daemon's exit does, and it keeps every box record, so a later
 `min net forward` reaches those sessions again.
 
-What the tree proves today is the host-address mode (`--network host_ip`)
-end to end: the `net_forward_*` tests drive a real daemon and relay bytes
-through a live laptop-side listener. The in-box dial that the isolated modes
-(`--network none`, `--network own_ip`) take — a `socat` relay injected into
-the box's namespaces — is exercised by the daemon's harness test with a
-host-side stand-in relay rather than a real box; a root-integration proof of
-that leg (`just test-root-integration`) is still owed to the root lane.
-
 ### `finalize-install`
 
 ```
@@ -1095,6 +1110,22 @@ The script holds only what this host is missing from:
   nothing until an association adds the reserved addresses
 - membership of the `kvm` group, for the Linux VM provider. A command that
   does not name a provider also gets it where `/dev/kvm` does not open for you
+- with `--tpm`, membership of the group of the TPM device `/dev/tpmrm0`,
+  on a host where the device is there and does not open for you. Without
+  `--tpm`, the script never holds this item. The step reads the group from
+  the device and adds you to it. After your next login, the TPM seals the
+  key of an [encrypted file store](#the-encrypted-file-store-on-linux) that
+  `min` makes. The exception is a TPM that has an owner password and does
+  not keep a persistent storage key. A store whose key is in a file already
+  keeps it there, and `--tpm` does not move it. What it gains: a copy of
+  your home directory does not decrypt on another machine. What it costs:
+  the group lets every program that runs as you send the TPM any command.
+  A TPM can have no owner or lockout password. On such a TPM, that
+  includes clearing it, which destroys other keys sealed to it, such as a
+  disk-unlock binding.
+  A host with no TPM device does not get this item. `--undo` takes back
+  only a membership that the step added. From your next login after that, a
+  store whose key the TPM sealed does not open
 
 On macOS the step installs the box-name service's program in an app bundle,
 `/Library/PrivilegedHelperTools/Minimal.app`, that root owns. The service and
@@ -1127,15 +1158,21 @@ reason, `the installed DNS service speaks protocol <installed>, not this daemon'
 The next `min finalize-install` replaces the service with this release's
 copy.
 
-`min finalize-install` prints the summary of what is missing. It writes the
+`min finalize-install` prints the summary of what is missing: one line for
+each item, and under a missing item what it costs you today. `--show` also
+prints what each step changes. The script prints warnings and errors, and no
+progress lines. It writes the
 script to a temporary file that only you can read (mode `0600`) and runs it
 with `sudo sh`, so `sudo` asks for your password once. It then removes the
 file and exits with the script's status. A completed run that installed
-anything other than the `kvm` group membership ends with
+anything other than a group membership ends with
 `Running boxes pick this up on their next start.`. A run that added you to
 the `kvm` group ends with
 `KVM group membership starts at your next login: log out and back in, or restart the daemon from a new login.`
-When both apply, both lines print, the login line last. When the step that
+When both apply, both lines print, the login line last. A run that added you
+to the group of the TPM device prints one more line after them,
+`TPM device group membership starts at your next login: log out and back in, or restart the daemon from a new login.`
+When the step that
 enforces deny-all egress installs while a daemon is running, on a host with
 systemd, the script also prints `note: a Minimal daemon is running. If a box you start next still says this machine cannot enforce its egress yet, restart the daemon. Run min host stop local0 --provider local, which stops each running box and then the daemon. Then run min ls --provider local, which starts the daemon again.`
 When `min finalize-install` runs with `--minimal-dir`, both commands in the
@@ -1161,10 +1198,11 @@ introduces each step.
 
 | Flag | Description |
 |---|---|
-| `--show` | Print the summary of what this host is missing, with no privilege prompt, and run nothing. Exits 0 whatever the items' states. |
-| `--show --script` | Print the script to stdout and the summary to stderr, with no privilege prompt. Run it later with `sudo sh <file>`. Exits 0 whatever the items' states. |
+| `--show` | Print the summary of what this host is missing and what each step changes, with no privilege prompt, and run nothing. Exits 0 whatever the items' states. |
+| `--show --script` | Print the script to stdout and the summary to stderr, without what each step changes, with no privilege prompt. Run it later with `sudo sh <file>`. Exits 0 whatever the items' states. |
 | `--show --json` | Print the summary as one JSON document under the schema `min/v1/finalize-install`. Each item has a stable id and a state: `done`, `missing`, `waiting`, or `cannot`. Exits non-zero while any item is not `done`. |
 | `--undo` | Remove everything the step installed on this host. It accepts only `--show --script`, which prints the removal script instead. |
+| `--tpm` | On Linux, also add you to the group of the TPM device. The TPM then seals the key of an encrypted file store that `min` makes. A store whose key is in a file already keeps it there. The group lets every program that runs as you send the TPM any command. Where the owner and lockout hierarchies have no password, that includes clearing the TPM. Without `--tpm`, the command never adds that membership. Not with `--undo`. |
 
 The names step points at the port the daemon's zone answerer listens on, so
 it needs a running daemon that has bound its answerer. It does not start one.
@@ -1177,7 +1215,8 @@ that user, and exits 1. `--show` still prints.
 
 `--undo` works without a daemon, and it succeeds on a host that holds none of
 the install. It removes the user-namespace profile, the classifier tree with
-its units and step copy, and the group membership the step added. A profile
+its units and step copy, and the `kvm` and TPM device group memberships the
+step added. A profile
 or a classifier tree installed another way stays, with a note. It also removes the box-name
 service and its program copy, the resolver hook, and on macOS the local range
 unit. On macOS the program copy is the app bundle, and `--undo` also removes
@@ -1235,7 +1274,11 @@ min login [--device]
 Signs in to GitHub and keeps the sign-in in the host keychain. It opens
 GitHub in your browser. With `--device`, or in a build with no browser
 sign-in, it prints a code to enter at github.com. The token stays in the host
-keychain and is never written to a file.
+keychain. On Linux the host keychain is Secret Service, and a session with no
+Secret Service keyring keeps the token in the
+[encrypted file store](#the-encrypted-file-store-on-linux). `min auth login`
+then prints one line on standard error that says so, names the directory and
+says how the store's key is held.
 
 The browser sign-in ends on a page that states the outcome. After a sign-in,
 `min auth login` names the accounts that have an installation of the Minimal
@@ -1248,6 +1291,19 @@ installation, `min auth login` gives the install URL again.
 
 `min login` is the same command as `min auth login`. It takes the same flags
 and prints the same prompts.
+
+### `auth status`
+
+```
+min auth status
+```
+
+Shows whether `min` holds a GitHub sign-in, and when the token expires. It
+never prints the token. When the sign-in is in the
+[encrypted file store](#the-encrypted-file-store-on-linux), one more line
+names that store, its directory and how its key is held. It then prints one
+line for each key of the Box Egress Proxy that is a software key, and names
+the store that holds the key.
 
 ### `secret set`, `secret list` and `secret rm`
 
@@ -1344,6 +1400,167 @@ default answer is no. `--yes` removes both without asking. Without a terminal,
 and without `--yes`, `rm` refuses and changes nothing. When the secret is
 already gone, `rm` still removes its rule, after the same question, and says
 so. A rule in the organization's `/etc/minimal/config.toml` stays.
+
+On Linux the host keychain is Secret Service. In a session with no Secret
+Service keyring, `min secret set` keeps the value in the
+[encrypted file store](#the-encrypted-file-store-on-linux). It then prints one
+line on standard error that says so, names the directory and says how the
+store's key is held. `min secret list` shows a `kept in` row for each secret
+that is in the encrypted file store. `min secret rm` names the store that it
+removed the secret from.
+
+### The encrypted file store on Linux
+
+On Linux, `min` and the Box Egress Proxy keep their items in Secret Service.
+The items are the GitHub sign-in and the secrets of `min secret set`. They
+are also the key that signs this machine's requests to the proxy, and the
+proxy's own keys where no TPM holds them. Some sessions have no Secret Service, such as an SSH session on a
+headless host. There they keep each item in a file under
+`$XDG_DATA_HOME/minimal/secrets`, which is `~/.local/share/minimal/secrets`
+by default. No setting turns this on. macOS does not use this store.
+
+An item goes to the file store in three cases only:
+
+- No session bus answers.
+- The session bus has no Secret Service.
+- Secret Service has no default keyring to take a new item.
+
+A locked keyring, and a Secret Service that does not answer in time, stay
+errors. Nothing is written to a file then.
+
+`min` reads both stores. When both hold an item, it uses the one in Secret
+Service. `min auth logout` and `min secret rm` remove the item from each store
+that the session reaches. A session that cannot reach Secret Service leaves
+the copy there, so run the removal again from the desktop session.
+An item stays in the store that took it: nothing moves between the stores.
+
+A session bus that does not answer does not prove that the host has no
+keyring. You can have a desktop session whose keyring holds the proxy's keys,
+and reach the same host over SSH. So when the proxy has published its keys
+and finds one of them in neither store it can reach, it does not start and it
+does not make a new key. Start it from the desktop session that holds the keyring.
+
+#### After Secret Service held your secrets
+
+The first time Secret Service takes an item for you, or shows one that it
+holds, `min` writes the file `$XDG_DATA_HOME/minimal/secret-service-used`.
+The file records that your keyring held secrets on this machine.
+
+While the file exists, a session that cannot reach Secret Service does not
+use the file store. Such a session is an SSH session on a machine where you
+also have a desktop session. `min secret set`, `min secret rm`,
+`min secret list`, `min auth login` and `min auth logout` fail there. The
+error says that a Secret Service keyring has held your secrets and that this
+session cannot reach it. It tells you to run the command from the desktop
+session. A read still returns an item that the file store itself holds.
+
+A machine can lose its desktop keyring for good, such as one that became a
+headless server. The error gives the command that removes the file,
+`rm '<PATH>'` with the path filled in. After that, `min` keeps secrets in the
+file store. The secrets that were in the keyring stay there, so sign in and
+set them again.
+
+The file does not apply when Secret Service answers and has no default
+keyring. A write goes to the file store there.
+
+#### The files
+
+Each item is one file, encrypted with AES-256-GCM. The encryption covers the
+label and the name of the item with its value. The directory has mode 0700
+and each file 0600. `min` refuses a directory or
+a file that another user owns, or that group or others can reach. It also
+refuses a symbolic link in place of the directory or of a file. A file's name
+is a hash of the item's name and kind.
+The hash has no key, so someone who guesses the name of a secret can tell from
+the file name that the store holds it.
+
+`min` encrypts each file under one random key of 256 bits, which it makes on
+the first write. Each write takes a new random nonce. `min` asks for no
+passphrase, because a headless host has nobody to type one.
+Where the key is kept depends on the host.
+
+#### A host with a TPM
+
+When your user can open the TPM 2.0 device `/dev/tpmrm0`, the TPM seals the
+key. Only the sealed key is on disk, in
+`$XDG_DATA_HOME/minimal/secrets-key.tpm`.
+
+- Only that TPM unseals the key. A copy of your home directory, or a backup
+  of it, decrypts nothing on another machine.
+- A program that runs as your user can ask the TPM for the key, as `min`
+  does. The TPM does not protect against such a program.
+- When the TPM is there and does not unseal the key, the command fails and
+  says so. `min` keeps the sealed key and does not make another key.
+- Clearing the TPM loses the store, and so does replacing it. A firmware
+  update that resets a firmware TPM does the same. Nothing can unseal the key
+  after that. The error gives the two commands that remove the sealed key
+  file and the directory. Then run `min auth login`, and `min secret set` for
+  each secret.
+- The Box Egress Proxy asks the TPM for the key once and keeps it in memory
+  while it runs. It still reads the sealed key file and the item files at each
+  request. `min` asks the TPM in each command.
+
+A TPM can keep a persistent storage key at handle `0x81000001`, as one that
+`systemd` or an administrator set up does. When that key is usable, the TPM
+seals the key under it. `min` derives a storage key under the owner
+hierarchy in three cases. The TPM does not keep a key there. The key there
+is not a storage key that `min` can use. Or that key has a password. Any
+other failure of the persistent key is an error. The sealed key file records which of the two sealed it.
+Each unseal uses that one. Because the persistent key works without the
+owner password, a TPM whose owner hierarchy has a password still seals and
+unseals under it. When that key is gone from its handle, or another key is
+there, the command fails, says so, and does not make another key. The store
+opens again once the same key is back at the handle. A storage key made under
+the owner hierarchy from the same template is the same key, unless someone
+cleared the TPM since. So a key that `systemd` made at boot comes back when
+its setup runs again. On a host that has that unit, run
+`sudo systemctl restart systemd-tpm2-setup.service`.
+
+With no persistent storage key, a TPM whose owner hierarchy has a password
+is one that `min` cannot use. `min` has no way to take that password. A new
+store on such a host keeps its key in a file, as on a host with no TPM. A
+store whose key that TPM sealed under the derived key does not fall back,
+and the command fails. It opens again once the owner hierarchy has no
+password.
+
+When the TPM device is there and does not open for your user,
+`min finalize-install --tpm` adds you to the group of the device. Plain
+`min finalize-install` does not. The membership starts at your next login.
+From then on the TPM seals the key of a store that `min` makes. A copy of
+your home directory then does not decrypt on another machine. The cost is
+that the group lets every program that runs as you send the TPM any command.
+A TPM can have no owner or lockout password. On such a TPM, that includes
+clearing it, which destroys other keys sealed to it, such as a disk-unlock
+binding. A store that already has its key in a file
+keeps it there. `min secret set` and `min auth login` say this on the line
+that names the file store.
+
+#### A host with no TPM
+
+With no TPM device, or one that your user cannot open, the key is in
+`$XDG_DATA_HOME/minimal/secrets-key.txt`, a file of mode 0600 beside the
+directory. Each command that uses the key from that file writes a warning to
+its log.
+
+- The encryption protects an item file that leaves the host without the key
+  file, such as a stray copy or a backup of the directory alone.
+- It does not protect against anyone who can read your home directory, or
+  against a program that runs as your user. The key file is there, and it
+  decrypts every item. Each line that names this store says so.
+
+A host keeps the key where it was first made. One that gains a TPM later
+keeps its key in the file.
+
+Without the key, nothing can read the items. `min` does not make a new key
+while item files remain. The error names the key files. Putting the key file
+back from a backup makes the items readable again. The error also gives the
+command that removes the items, which cannot be undone. After that, sign in
+and set the secrets again.
+
+`min` and the proxy share the store. Each takes a lock on
+`$XDG_DATA_HOME/minimal/secrets-key.lock` while it makes the key or writes an
+item, so two programs that start together make one key. The lock file is
+empty and stays in place.
 
 ### `loadout list` (alias: `ls`)
 
@@ -1483,7 +1700,7 @@ when nobody uploaded it, it expired, or someone already deleted it.
 
 ```
 min init [-y|--yes]
-min add <--session|--runtime|--build|--task <TASK>> <PACKAGES>...
+min add <--box|--runtime|--build|--task <TASK>> <PACKAGES>...
 min update
 ```
 

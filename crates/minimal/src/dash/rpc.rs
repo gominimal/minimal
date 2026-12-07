@@ -1066,6 +1066,7 @@ fn put_picked_entry_with(
         (Vec::new(), None),
         crate::ProjectPrompts::Dashboard,
         store,
+        &picked.selected,
     )?;
     request.config.network = args.network_mode().into();
     request.config.policy = checks.policy;
@@ -1077,6 +1078,11 @@ fn put_picked_entry_with(
         store_grants = checks.store_grants.len(),
         "dashboard create: the request takes the entry's network and secret settings"
     );
+    // BOX-244: the stored spec reads the expansion the checks read.
+    let selected = crate::SelectedLoadouts {
+        service_facts: checks.service_facts,
+        ..picked.selected.clone()
+    };
     crate::put_session_entry(
         request,
         contribution,
@@ -1085,7 +1091,7 @@ fn put_picked_entry_with(
             project_root: upload_root,
             entry: Some(&entry),
             box_name: box_name.as_deref(),
-            selected: &picked.selected,
+            selected: &selected,
             global: picked.global.as_ref(),
         },
     )?;
@@ -2081,6 +2087,55 @@ mod tests {
         assert_eq!(request.config.project_path.as_str(), sub.as_str());
     }
 
+    /// BEP-108: the dashboard cannot ask the approval question, so a create
+    /// whose credential no rule approves is refused with words that are true
+    /// there: it names `min dash`, and a next step that exists, and not a
+    /// missing terminal or `--no-input`.
+    #[test]
+    fn dashboard_refusal_for_an_unapproved_credential_names_the_dashboard() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[sessions.dev.network]\nmode = \"own_ip\"\n\
+             [sessions.dev.network.egress]\nallow_dns_hosts = [\"registry.npmjs.org\"]\n\
+             [sessions.dev.network.bep]\nsteering = \"proxy_env\"\n\
+             [sessions.dev.secrets.NPM_TOKEN]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"npm-token\"\n",
+        )
+        .unwrap();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(config.path().join("minimal")).unwrap();
+        std::fs::write(
+            config.path().join("minimal/config.toml"),
+            "[secret-store-rules.npm-token]\nauthorities = [\"registry.npmjs.org\"]\n\
+             header = \"Authorization\"\nprefix = \"Bearer \"\n",
+        )
+        .unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let mut args = crate::cli::ActivateArgs::unflagged();
+        let err = crate::check_project(
+            &global,
+            &mut args,
+            &root,
+            Some("dev"),
+            None,
+            (Vec::new(), None),
+            crate::ProjectPrompts::Dashboard,
+            &crate::EveryItemStore,
+            &crate::SelectedLoadouts::default(),
+        )
+        .expect_err("no rule approves the credential");
+        let text = format!("{err}");
+        assert!(text.contains("min dash cannot ask this question"), "{text}");
+        assert!(text.contains("min box start <entry>"), "{text}");
+        assert!(!text.contains("--no-input"), "{text}");
+        assert!(!text.contains("no terminal"), "{text}");
+    }
+
     /// A box created from `min dash` with the entry `dev` stores the spec,
     /// and the projection digest, that `min box start dev` stores for the
     /// same project, and the contribution carries the same expansion. The
@@ -2092,7 +2147,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
-            "[session]\npackages = [\"git\"]\n\n\
+            "[defaults.session]\npackages = [\"git\"]\n\n\
              [sessions.dev]\npackages = [\"rust\"]\n\n\
              [sessions.dev.network]\nmode = \"own_ip\"\n\n\
              [sessions.dev.network.egress]\nallow_dns_hosts = [\"registry.npmjs.org\"]\n\n\
@@ -2107,6 +2162,16 @@ mod tests {
             config.path().join("minimal/config.toml"),
             "[secret-store-rules.npm-token]\nauthorities = [\"registry.npmjs.org\"]\n\
              header = \"Authorization\"\nprefix = \"Bearer \"\n",
+        )
+        .unwrap();
+        // BEP-105: the project is approved for its credential.
+        std::fs::write(
+            config.path().join("minimal/user_policy.toml"),
+            format!(
+                "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
+                 \"store\", store = \"keychain\", id = \"npm-token\" }}, action = \"allow\" }}]\n",
+                dir.path()
+            ),
         )
         .unwrap();
         let global = crate::GlobalArgs {
@@ -2149,6 +2214,7 @@ mod tests {
             flags,
             crate::ProjectPrompts::Terminal,
             &crate::EveryItemStore,
+            &crate::SelectedLoadouts::default(),
         )
         .expect("min box start dev passes its project checks");
         let mut started = fresh(args.network_mode().into(), checks.policy);

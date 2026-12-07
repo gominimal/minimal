@@ -337,6 +337,7 @@ pub(crate) fn stopped_host_boxes(sock: &std::path::Path) -> Vec<minimald_rpc::Bo
             box_id: held.id,
             name: held.name,
             box_type: None,
+            type_root: None,
             parent: None,
             project_root: None,
             project_name: None,
@@ -793,6 +794,7 @@ mod tests {
 
     fn entry(id: &str, name: Option<&str>, box_type: &str, state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            type_root: None,
             title: None,
             last_activity: None,
             network: None,

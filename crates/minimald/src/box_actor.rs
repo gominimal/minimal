@@ -2661,8 +2661,8 @@ impl BoxActor {
                 }
                 // A stopped or exited box keeps its tree until it is
                 // removed, so the daemon reads it here, against the
-                // baseline its first launch recorded. A box this actor
-                // never launched reads the persisted baseline. It never
+                // baseline armed when the box was finalized. A box this
+                // actor did not arm reads the persisted baseline. It never
                 // arms one now: a baseline of a tree the box has changed
                 // would call those changes clean.
                 BoxInner::Active { host: None, .. } => {

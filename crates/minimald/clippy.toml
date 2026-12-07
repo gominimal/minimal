@@ -24,6 +24,11 @@ disallowed-methods = [
     { path = "tokio::spawn", reason = "use crate::traced::spawn (or spawn_detached for a task that outlives its request)" },
     { path = "tokio::task::spawn", reason = "use crate::traced::spawn (or spawn_detached for a task that outlives its request)" },
     { path = "tokio::task::spawn_blocking", reason = "use crate::traced::spawn_blocking" },
+    # tokio-vsock's connect leaves its socket open across exec, and its
+    # listener's accept sets close-on-exec only after the accept returns, so a
+    # process the daemon starts can hold the stream (inbox#1341).
+    { path = "tokio_vsock::VsockStream::connect", reason = "its socket is not close-on-exec; use crate::cloexec_vsock::connect" },
+    { path = "tokio_vsock::VsockListener::bind", reason = "its accepted streams are not close-on-exec from the accept; use crate::cloexec_vsock::VsockListener" },
     # Restated from /clippy.toml: `Entry::unpack` resolves a hardlink's link
     # name against the process CWD, not the destination root.
     { path = "tar::Entry::unpack", reason = "resolves hardlink targets against the process CWD, escaping the destination root; use `Archive::unpack` or intercept hardlinks (see `common::archive::extract_tar_impl`)" },

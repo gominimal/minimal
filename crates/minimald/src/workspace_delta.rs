@@ -829,6 +829,26 @@ mod tests {
         assert!(parse_porcelain("").is_empty());
     }
 
+    /// A box with no baseline whose tree is not a git repository: the check
+    /// of a box that is not running answers `Unchecked`, naming the tree and
+    /// both reasons. A baseline walk that timed out (`Armed(None)`) and a box
+    /// that an earlier daemon finalized with no sidecar reach this answer.
+    #[tokio::test]
+    async fn assess_baseline_first_without_baseline_or_repository_is_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"kept").unwrap();
+        let root = dir.path().to_path_buf();
+        assert_eq!(
+            assess_baseline_first(root.clone(), None).await,
+            minimald_rpc::SessionDeltaResponse::Unchecked {
+                path: root.display().to_string(),
+                error: "it is not a git repository, and there is no readable record of the \
+                        files from when the box started"
+                    .to_owned(),
+            }
+        );
+    }
+
     /// The VCS assessment ladder against a real repository: committed but
     /// unpushed work is at risk via the commit count, pushing makes the
     /// tree proven-clean, new work lists as uncommitted — and a `.git`

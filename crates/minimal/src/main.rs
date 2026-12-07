@@ -256,6 +256,9 @@ fn answer_failure(
         return ExitCode::from(minimal::BoxTimedOut::EXIT_CODE);
     }
     let _ = writeln!(stderr, "error: {e:#}");
+    // CFW-004, CFW-007: a client file that was not saved before the command
+    // failed still gets its path, its cause and the lines to change.
+    minimal::client_file::flush_deferred_into(stderr);
     // BCLI-013: a wait that its `--timeout` ended gives the next step on
     // its own line, as the machine-mode object gives it in `hint`.
     if let Some(timed_out) = e.downcast_ref::<minimal::BoxTimedOut>()
@@ -429,6 +432,17 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     }
     // BEP-007: a GitHub grant the box cannot receive in its environment.
     if e.downcast_ref::<minimal::GrantNotDelivered>().is_some() {
+        return 3;
+    }
+    // BEP-108: a credential that no rule approves for the project (2), or
+    // that a rule or the person denies (5).
+    if let Some(refused) = e.downcast_ref::<minimal::credential_approval::CredentialRefusal>() {
+        return refused.exit_code();
+    }
+    // BEP-106: a `[credential-rules]` table that is not valid.
+    if e.downcast_ref::<boxes::credential_rules::CredentialRulesError>()
+        .is_some()
+    {
         return 3;
     }
     if e.downcast_ref::<minimal_client::box_registration::HostUnreachable>()
@@ -1501,13 +1515,6 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (
-                StartEntryRefusal::TaskNotInTasks {
-                    entry: entry(),
-                    box_type: "task".to_owned(),
-                },
-                2,
-            ),
             (
                 StartEntryRefusal::UnsupportedType {
                     entry: entry(),

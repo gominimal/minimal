@@ -495,7 +495,7 @@ strip_rc_block() {
 # Minimal box-name service — on macOS, the boot unit that reserves the local
 # range too; on Linux, the user-namespace profile (recorded as the step's
 # own), the classifier tree (recorded the same way) with the units that
-# rebuild it at boot, and the kvm group membership. None of it is in
+# rebuild it at boot, and the kvm and TPM device group memberships. None of it is in
 # the install record, and all of it outlives `min`. The profile may instead
 # have been installed separately, with root, by install-apparmor-profile.sh
 # (no record): it outlives minimald the same way, so it rides in the same
@@ -520,6 +520,7 @@ maybe_remove_finalize_install() {
     _aa_tunable="$_aa_dir/tunables/minimald"
     _aa_record="$_fi_root/var/lib/minimal/finalize-install-apparmor-profile"
     _kvm_record="$_fi_root/var/lib/minimal/finalize-install-kvm-group"
+    _tpm_record="$_fi_root/var/lib/minimal/finalize-install-tpm-group"
     _cls_record="$_fi_root/var/lib/minimal/finalize-install-classifier"
     _cls_root=/sys/fs/cgroup/minimald.slice
     _lib_dir="$_fi_root/usr/local/lib/minimal"
@@ -651,6 +652,12 @@ maybe_remove_finalize_install() {
             _fi_owned=1
             _fi_undo="$_fi_undo${_fi_undo:+
 }      while IFS= read -r u; do sudo gpasswd -d \"\$u\" kvm; done < $(shq "$_kvm_record"); sudo rm -f $(shq "$_kvm_record")"
+        fi
+        if [ -e "$_tpm_record" ]; then
+            _fi_list="$_fi_list${_fi_list:+, }the TPM device group membership"
+            _fi_owned=1
+            _fi_undo="$_fi_undo${_fi_undo:+
+}      while read -r g u; do sudo gpasswd -d \"\$u\" \"\$g\"; done < $(shq "$_tpm_record"); sudo rm -f $(shq "$_tpm_record")"
         fi
     fi
     [ -n "$_fi_list" ] || return 0
