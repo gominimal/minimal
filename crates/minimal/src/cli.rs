@@ -893,8 +893,7 @@ pub struct BoxListArgs {
     /// Write the boxes as one JSON array. The same as `-o json`
     #[arg(long, conflicts_with = "output")]
     pub json: bool,
-    /// Write the boxes as a JSON array, one object for each box, and
-    /// nothing else
+    /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }
@@ -927,8 +926,7 @@ pub struct TypedBoxListArgs {
     /// Write the boxes as one JSON array. The same as `-o json`
     #[arg(long, conflicts_with = "output")]
     pub json: bool,
-    /// Write the boxes as a JSON array, one object for each box, and
-    /// nothing else
+    /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }
