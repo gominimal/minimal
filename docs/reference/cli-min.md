@@ -1212,13 +1212,17 @@ The script is plain POSIX `sh`. Its header says what it configures and that
 it must run as root. A comment introduces each step. Each step runs on its
 own and stops at its first statement that fails. A step that fails does not
 stop the steps after it. The script then exits with the status of the first
-step that failed. Each step that writes into `/usr/local/lib/minimal` first
-checks that directory and every directory on its path. The step refuses when
-root does not own one of them or when group or others can write to it, and
-it writes nothing there. When the script ends with an error, `min finalize-install`
-prints `min finalize-install: the install script ended with an error, shown above.`
+step that failed. Each step that writes into `/usr/local/lib/minimal` creates
+that directory, root-owned, when it is missing. It then checks the directory
+and every directory on its path before it writes any file there. The step
+refuses when root does not own one of them or when group or others can write
+to it, and then it writes no file there. When `min finalize-install` runs the
+script itself and the script ends with an error, it prints
+`min finalize-install: the install script ended with an error, shown above.`
 and then one line for each item the script carried, `installed` or
-`not installed`.
+`not installed`. When you run the script yourself with `sudo sh`, no such
+report follows. Run `min finalize-install --show` afterwards to see which
+items are installed.
 
 | Flag | Description |
 |---|---|
