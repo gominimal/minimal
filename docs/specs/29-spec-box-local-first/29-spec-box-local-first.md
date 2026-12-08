@@ -670,9 +670,14 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     none
   verify:   none, the launch path is shared by construction and BOX-243's run sub-requirement pins the variables
   <!-- ubiquitous; a task box is a box, not a box nested in another, so its command gets what the box holds: on a VM-backed host with `host_ip` egress, the sealed token, the proxy root certificate and the steering. A native host has no proxy, so it delivers none of them -->
-  - WHEN the box host reads a spec stored before run commands existed THE SYSTEM SHALL read it as the release that stored it meant.
-    tier:   none
-    verify: none, a read of legacy stored data with no new behaviour to observe
+  - WHEN the box host reads a session box's stored spec that predates run commands THE SYSTEM SHALL start the box's login shell.
+    tier:   T0
+    verify: cargo nextest run -p mfile spec_carries_entrypoint_lifetime_and_terminal_flag
+  - IF a start or a resume names a task box whose stored spec predates run commands THEN THE SYSTEM SHALL refuse it with exit 3 and name the box and the command that removes it. It SHALL NOT start a process or change the box's state.
+    tier:   T0
+    verify: cargo nextest run -p minimald resume_of_a_pre_0_7_task_box_is_refused
+    verify: cargo nextest run -p minimald a_launch_of_a_pre_0_7_task_box_is_refused
+    <!-- unwanted; such a box's first process was an in-box helper that ran the task in a sandbox nested in the box, and the box host no longer serves that helper. No release from 0.7 on stores a task box that can start without a run command, so the refusal clears a stale record rather than migrating it. The refusal comes before the terminal check, whose text does not say how to clear the record. The stored spec's reading names the type's root once, as legacy type resolution; the launch decides from the entrypoint it reads -->
   - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 3 before it creates a box, and the refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it, and offer only a change that clears the refusal.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_lifetime_other_than_until_complete
