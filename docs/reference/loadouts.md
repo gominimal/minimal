@@ -557,9 +557,9 @@ service:
 description = "common Linux tools, GitHub hosts and sign-in"
 
 packages = [
-    "ca-certificates", "coreutils", "findutils", "gawk", "git", "grep",
-    "gzip", "inetutils", "iproute2", "less", "man-db", "openssh", "patch",
-    "procps-ng", "sed", "tar", "unzip", "util-linux",
+    "ca-certificates", "coreutils", "findutils", "gawk", "gh", "git",
+    "grep", "gzip", "inetutils", "iproute2", "less", "man-db", "openssh",
+    "patch", "procps-ng", "sed", "tar", "unzip", "util-linux",
 ]
 
 [network]
@@ -569,7 +569,9 @@ uses = ["github"]
 A box gets GitHub's hosts from it. After you run `min auth login`, new
 session boxes that a Box Egress Proxy serves also get the GitHub token as
 `GH_TOKEN`. Without a sign-in, the box gets the hosts and starts without
-the token. See [`network.uses`](./minimal-dot-toml.md).
+the token. A start with no terminal, or with `--no-input`, also starts
+without the token when no credential rule approves your GitHub sign-in for
+the project. It prints the rule to add to your user policy file. See [`network.uses`](./minimal-dot-toml.md).
 
 `--no-loadouts`, `--loadout`, and a non-empty `default_loadouts` all take
 priority over it. The orientation banner and the `minimal:` prompt come
@@ -679,7 +681,7 @@ layouts, one row per loadout that loads:
 
 ```
   NAME     DESCRIPTION                                   CONTRIBUTES
-  default  common Linux tools, GitHub hosts and sign-in  18 pkg / 0 var / 0 patch
+  default  common Linux tools, GitHub hosts and sign-in  19 pkg / 0 var / 0 patch
 * dev      helix + zellij with my dotfiles               2 pkg / 4 var / 5 patch
   extra                                                  1 pkg / 0 var / 0 patch
 

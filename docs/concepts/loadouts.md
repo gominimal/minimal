@@ -268,7 +268,7 @@ summary of what it contributes:
 
 ```
   NAME     DESCRIPTION                                   CONTRIBUTES
-  default  common Linux tools, GitHub hosts and sign-in  18 pkg / 0 var / 0 patch
+  default  common Linux tools, GitHub hosts and sign-in  19 pkg / 0 var / 0 patch
 * dev      helix + zellij with my dotfiles               2 pkg / 1 var / 2 patch
   extra                                                  1 pkg / 0 var / 0 patch
 

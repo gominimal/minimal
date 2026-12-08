@@ -11,6 +11,7 @@ packages = [
     "coreutils",
     "findutils",
     "gawk",
+    "gh",
     "git",
     "grep",
     "gzip",

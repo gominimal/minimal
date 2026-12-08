@@ -535,6 +535,39 @@ fn by(source: &Source, tables: &Tables<'_>) -> String {
     }
 }
 
+/// The GitHub sign-in as a credential rule names it: the whole sign-in,
+/// `mode = "user"` with the scope `github:user-token`.
+#[must_use]
+pub fn github_sign_in() -> Credential {
+    Credential::Broker {
+        mode: "user".to_owned(),
+        scopes: vec!["github:user-token".to_owned()],
+    }
+}
+
+/// The action that `tables` give `credential` for `project`, as [`approve`]
+/// decides it.
+#[must_use]
+pub fn action_for(
+    credential: &Credential,
+    project: &Project,
+    tables: &Tables<'_>,
+) -> CredentialAction {
+    let place_user = tables.policy_path.display().to_string();
+    let place_org = tables.organization_path.display().to_string();
+    let table_list = [
+        Table {
+            place: &place_user,
+            rules: tables.user,
+        },
+        Table {
+            place: &place_org,
+            rules: tables.organization,
+        },
+    ];
+    decide(&table_list, credential, project).action
+}
+
 /// Approve every credential of `secrets` for `project`, or refuse the
 /// creation (BEP-105, BEP-107, BEP-108).
 ///
@@ -1054,6 +1087,29 @@ mod tests {
                 mode: "user".into(),
                 scopes: vec!["github:user-token".into()],
             }
+        );
+    }
+
+    /// With no rule, the GitHub sign-in is undecided for a project, and a
+    /// rule for that project decides it, as an approval decides it.
+    #[test]
+    fn action_for_decides_the_github_sign_in_as_approval_does() {
+        let f = Fixture::new("", "");
+        assert_eq!(
+            action_for(&github_sign_in(), &project("/work/app"), &f.tables()),
+            CredentialAction::Ask
+        );
+        let allow = "[credential-rules]\nrules = [{ project = \"/work/app\", credential = \
+                     { source = \"broker\", mode = \"user\", scopes = [\"github:user-token\"] }, \
+                     action = \"allow\" }]\n";
+        let f = Fixture::new(allow, "");
+        assert_eq!(
+            action_for(&github_sign_in(), &project("/work/app"), &f.tables()),
+            CredentialAction::Allow
+        );
+        assert_eq!(
+            action_for(&github_sign_in(), &project("/work/other"), &f.tables()),
+            CredentialAction::Ask
         );
     }
 

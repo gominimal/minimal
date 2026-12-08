@@ -18676,6 +18676,36 @@ fn named_loadout(name: &str, body: &str) -> boxes::core::loadout::Loadout {
         .unwrap_or_else(|e| panic!("loadout {name} parses: {e}"))
 }
 
+// A start with no minimal.toml expands its selected loadouts over the
+// implicit default entry, as an empty minimal.toml would, so a loadout's
+// service reaches the box. With no loadout, there is nothing to expand.
+#[test]
+fn no_project_start_expands_its_loadouts_services() {
+    let dir = tempfile::tempdir().expect("a directory with no minimal.toml");
+    let root = camino::Utf8Path::from_path(dir.path()).expect("a UTF-8 path");
+    let selected = crate::SelectedLoadouts {
+        loadouts: vec![named_loadout("default", "[network]\nuses = [\"github\"]\n")],
+        ..Default::default()
+    };
+    let expanded = crate::session_box_expansion(root, None, true, &selected)
+        .expect("the loadouts expand")
+        .expect("an expansion with no minimal.toml");
+    assert_eq!(expanded.wire.name, mfile::entry::DEFAULT_ENTRY_NAME);
+    assert!(
+        expanded
+            .loadout_services
+            .iter()
+            .any(|s| s.loadout == "default" && s.service == "github"),
+        "{:?}",
+        expanded.loadout_services
+    );
+    assert!(
+        crate::session_box_expansion(root, None, true, &crate::SelectedLoadouts::default())
+            .expect("nothing to expand")
+            .is_none()
+    );
+}
+
 // BOX-179: a box with a project hook and a loadout hook keeps both in its
 // expanded spec, each with its declarer. The project's names no path. The
 // daemon gets the project's hook as the project wrote it, and composes the
@@ -25535,7 +25565,13 @@ async fn spec_type_init_end_to_end() {
         config_dir: Some(project.path().join("config")),
         ..daemon_global.clone()
     };
-    std::fs::create_dir_all(project.path().join("config")).unwrap();
+    // No default loadout is written, so the render is the project's own.
+    std::fs::create_dir_all(project.path().join("config/minimal")).unwrap();
+    std::fs::write(
+        project.path().join("config/minimal/config.toml"),
+        "[loadouts]\nwrite_default = false\n",
+    )
+    .unwrap();
     // Interim: <https://github.com/gominimal/minimal/issues/3340> tracks the
     // type-defaults layer. architecture.md puts the Box Type
     // defaults layer in every expansion, but `expand_entry` in

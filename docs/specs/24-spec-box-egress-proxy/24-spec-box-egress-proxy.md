@@ -1294,6 +1294,10 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p mfile loadout_github_service_takes_hosts_without_a_sign_in
     <!-- unwanted; `min` writes a `default` loadout that names `github` into an empty loadouts directory, so every new user's box names the service through a loadout, and one who never signed in still gets a box. It decides the grant as the requirement above decides it for the box's own `uses`. A host that no proxy serves still leaves the loadout's service out whole (BOX-241) -->
+  - WHILE the creation cannot ask, IF a selected loadout's service would derive the GitHub sign-in grant and no rule or default decides the sign-in for the project, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, create the box, and tell the person the rule that would give new boxes in the project the token.
+    tier:   T0
+    verify: cargo nextest run -p minimal headless_start_leaves_out_an_undecided_loadout_github_grant
+    <!-- unwanted; printed text, on stderr of a start with no terminal, with --no-input, or in the log under `min dash`. A signed-in user who starts boxes from a script gets the default loadout's `github` service, and without this an undecided question would refuse every such start with exit 2 (BEP-108). The box's own `uses` and a declared `[secrets]` grant keep the refusal, as the project wrote them. The exact text is pinned in the test -->
 
 - **BEP-105** THE SYSTEM SHALL create a box that holds a `[secrets]` credential only in a project that the user approved for that credential.
   tier:     T0

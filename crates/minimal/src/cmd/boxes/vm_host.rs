@@ -3501,6 +3501,9 @@ mod tests {
         let global = GlobalArgs {
             provider: Some(Provider::LocalMinvmd),
             minimal_dir: Some(state.path().to_path_buf()),
+            // The loadouts resolve from the test's own config directory, so
+            // nothing is written to the developer's.
+            config_dir: Some(state.path().join("config")),
             no_input: true,
             ..Default::default()
         };

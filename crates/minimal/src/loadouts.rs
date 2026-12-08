@@ -146,6 +146,34 @@ const DEFAULT_LOADOUT_NAME: &str = "default";
 /// The `default` loadout that `min` writes to an empty loadouts directory.
 pub(crate) const SHIPPED_DEFAULT_LOADOUT: &str = include_str!("default-loadout.toml");
 
+/// Whether `dir` holds a loadout in either layout, a broken one included:
+/// a `<name>.toml` entry, a `<name>/loadout.toml` entry, or a symlink whose
+/// target is missing, which may be either. A directory without
+/// `loadout.toml` is the asset directory of a flat loadout, not a loadout.
+/// A missing `dir` holds none.
+///
+/// # Errors
+///
+/// `dir` or one of its entries does not read.
+fn holds_a_loadout(dir: &std::path::Path) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let flat = path.extension().is_some_and(|ext| ext == "toml");
+        let directory = std::fs::symlink_metadata(path.join("loadout.toml")).is_ok();
+        let dangling = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
+            && std::fs::metadata(&path).is_err();
+        if flat || directory || dangling {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Writes [`SHIPPED_DEFAULT_LOADOUT`] as `<loadouts_dir>/default.toml` when
 /// `enabled` is set and the directory holds no loadout in either layout,
 /// a broken one included. The write never replaces a file: when another
@@ -157,12 +185,11 @@ fn write_default_loadout(loadouts_dir: &paths::HostAbsPath, enabled: bool) {
         return;
     }
     let dir = loadouts_dir.as_utf8_path().as_std_path();
-    match boxes::client::disk::list_loadouts(dir) {
-        Ok(entries) if entries.is_empty() => {}
-        Err(boxes::client::disk::ListError::NotFound { .. }) => {}
-        Ok(_) => return,
+    match holds_a_loadout(dir) {
+        Ok(false) => {}
+        Ok(true) => return,
         Err(error) => {
-            tracing::debug!(%error, "the loadouts directory does not list, so no default loadout is written");
+            tracing::debug!(%error, "the loadouts directory does not read, so no default loadout is written");
             return;
         }
     }
@@ -1376,8 +1403,9 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
     }
 
     /// No file is written when `write_default` is false, when the
-    /// directory holds any loadout, or when a selection other than the
-    /// defaults is made. An edited `default.toml` is never replaced.
+    /// directory holds any loadout, a broken link included, or when a
+    /// selection other than the defaults is made. An edited `default.toml`
+    /// is never replaced.
     #[test]
     fn default_loadout_is_written_only_into_an_empty_dir() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1402,6 +1430,17 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert!(!default.exists(), "another loadout exists");
 
         std::fs::remove_file(loadouts.join("dev.toml")).unwrap();
+        // A loadout whose link is broken is still a loadout, in either
+        // layout. An asset directory without `loadout.toml` is not.
+        std::fs::create_dir_all(loadouts.join("assets")).unwrap();
+        #[cfg(unix)]
+        for link in ["dev.toml", "tool"] {
+            std::os::unix::fs::symlink(tmp.path().join("missing"), loadouts.join(link)).unwrap();
+            let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+            assert!(out.loadouts.is_empty(), "{link}");
+            assert!(!default.exists(), "a broken {link} link");
+            std::fs::remove_file(loadouts.join(link)).unwrap();
+        }
         std::fs::write(&default, "description = \"mine\"\n").unwrap();
         let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
         assert_eq!(out.loadouts[0].description(), Some("mine"));

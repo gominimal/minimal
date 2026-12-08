@@ -566,6 +566,11 @@ pub struct ServiceFacts {
     /// sign-in, in the box's own `network.uses` or a loadout's, derives no
     /// grant and still adds its hosts (BEP-104).
     pub github_grant: bool,
+    /// A loadout's service that gives the GitHub sign-in may derive its
+    /// grant. False when the creation cannot ask and no rule decides the
+    /// sign-in for the project (BEP-108): the service then adds its hosts
+    /// and no grant, and the box's own `uses` is not affected.
+    pub loadout_github_grant: bool,
 }
 
 impl Default for ServiceFacts {
@@ -577,6 +582,7 @@ impl Default for ServiceFacts {
             box_zone_resolver: true,
             network_none: false,
             github_grant: true,
+            loadout_github_grant: true,
         }
     }
 }
@@ -1633,7 +1639,8 @@ fn take_loadout_services(
                 entry_service.secret,
                 ServiceSecret::Module { module: "github" }
             );
-            let holds_grant = !github_sign_in || (facts.proxy_serves && facts.github_grant);
+            let holds_grant = !github_sign_in
+                || (facts.proxy_serves && facts.github_grant && facts.loadout_github_grant);
             let mut grant_variable_taken = None;
             if fits.is_ok()
                 && !already
@@ -8044,6 +8051,16 @@ mod tests {
             "{:?}",
             e.spec
         );
+
+        // An undecided sign-in on a creation that cannot ask leaves the
+        // loadout's grant out the same way.
+        let undecided = ServiceFacts {
+            loadout_github_grant: false,
+            ..ServiceFacts::default()
+        };
+        let e = expand_with_loadouts(OPEN_BOX, vec![github()], undecided).unwrap();
+        assert!(e.loadout_services[0].left_out.is_none());
+        assert_eq!(e.loadout_services[0].grant, None);
 
         let e = expand_with_loadouts(OPEN_BOX, vec![github()], ServiceFacts::default()).unwrap();
         assert_eq!(e.loadout_services[0].grant.as_deref(), Some("GH_TOKEN"));
