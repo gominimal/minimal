@@ -14486,8 +14486,10 @@ async fn a_hook_launched_shell_of_a_registered_box_is_kept_for_a_terminal() {
 /// approve` writes nothing to `~/.git-credentials` (Gatehouse §6.4 line
 /// 718). A host outside the grant gets no answer from the helper. Each
 /// answer is logged by host, never by value. The box's git configuration
-/// files stay as they are. A box with no grant, or with a value that a shell
-/// can read as code, gets no helper and no git configuration.
+/// files stay as they are. A box with no grant gets the hint helper in its
+/// place (`no_grant_box_git_credential_helper_prints_the_hint`). A box with a
+/// value that a shell can read as code gets neither, and no git
+/// configuration.
 #[test]
 fn grant_box_git_credential_helper_answers_for_grant_hosts() {
     use super::bep_git_helper::{
@@ -14645,6 +14647,7 @@ fn grant_box_git_credential_helper_answers_for_grant_hosts() {
     assert_eq!(rotated.len(), HELPER_LOG_MAX_BYTES + 1);
 
     // A box with no grant, or a value that is not inert, gets no helper.
+    // The value that is not inert also removes the hint the first wrote.
     let plain = tempfile::tempdir().unwrap();
     assert_eq!(install(plain.path(), &[]).unwrap(), Installed::NoGrant);
     assert_eq!(
@@ -14721,6 +14724,206 @@ fn grant_box_git_credential_helper_answers_for_grant_hosts() {
             .file_type()
             .is_symlink()
     );
+}
+
+/// Only a GitHub grant's delivery chooses the git credential helper. A box
+/// that holds only a store reference gets the hint helper, and its own
+/// helpers stay in force, because the proxy never redeems a store
+/// reference's sealed value at a GitHub host. A record whose policy declares
+/// no grants predates them there, so every delivery counts, as before.
+#[test]
+fn only_a_github_grant_delivery_chooses_the_git_credential_helper() {
+    use super::bep_git_helper::{Installed, github_deliveries, install, launch_git_config_env};
+    use boxes::core::bep::{GrantSource, SecretGrant, SecretGrants};
+    const GITHUB_SEALED: &str = "eyJ0eXAiOiJnaCJ9..aXY.Y3Q.dGFn";
+    const STORE_SEALED: &str = "eyJ0eXAiOiJzdCJ9..aXY.Y3Q.dGFn";
+    let delivery = |variable: &str, sealed: &str| boxes::SealedDelivery {
+        variable: variable.to_string(),
+        sealed: sealed.to_string(),
+    };
+    let github = SecretGrant {
+        source: GrantSource::Broker,
+        scopes: vec!["github:user-token".to_string()],
+        mode: None,
+    };
+    let store = SecretGrant {
+        source: GrantSource::Store {
+            store: "keychain".to_string(),
+            id: "claude-code-oauth-token".to_string(),
+        },
+        scopes: Vec::new(),
+        mode: None,
+    };
+    let store_only: SecretGrants = [("CLAUDE_CODE_OAUTH_TOKEN".to_string(), store.clone())].into();
+    let both: SecretGrants = [
+        ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), store),
+        ("GH_TOKEN".to_string(), github),
+    ]
+    .into();
+    let store_delivery = delivery("CLAUDE_CODE_OAUTH_TOKEN", STORE_SEALED);
+    let github_delivery = delivery("GH_TOKEN", GITHUB_SEALED);
+
+    // A store reference alone chooses no helper: the box gets the hint.
+    let chosen = github_deliveries(std::slice::from_ref(&store_delivery), Some(&store_only));
+    assert!(chosen.is_empty());
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(install(home.path(), &chosen).unwrap(), Installed::NoGrant);
+    let git_env = launch_git_config_env(home.path(), 0, [STORE_SEALED]);
+    assert!(
+        git_env.iter().all(|(_, value)| !value.is_empty()),
+        "the hint clears no helper of the box: {git_env:?}"
+    );
+
+    // With a GitHub grant beside it, the GitHub grant's value is chosen,
+    // whatever the order of the deliveries.
+    let chosen = github_deliveries(
+        &[store_delivery.clone(), github_delivery.clone()],
+        Some(&both),
+    );
+    assert_eq!(chosen, std::slice::from_ref(&github_delivery));
+    assert_eq!(install(home.path(), &chosen).unwrap(), Installed::Written);
+    assert!(!launch_git_config_env(home.path(), 0, [GITHUB_SEALED]).is_empty());
+    assert!(launch_git_config_env(home.path(), 0, [STORE_SEALED]).is_empty());
+
+    // A record that declares no grants keeps every delivery.
+    assert_eq!(
+        github_deliveries(std::slice::from_ref(&github_delivery), None),
+        std::slice::from_ref(&github_delivery)
+    );
+    assert_eq!(
+        github_deliveries(
+            std::slice::from_ref(&github_delivery),
+            Some(&SecretGrants::new())
+        ),
+        [github_delivery]
+    );
+}
+
+/// A box with no GitHub grant gets the hint helper. With the launch's
+/// command-scope git configuration, `git credential fill` for a GitHub host
+/// prints the hint on stderr and gives no credential, so git falls through
+/// to the terminal, which `GIT_TERMINAL_PROMPT=0` turns into a failure here.
+/// A helper of the box's own that answers runs first, so the hint does not
+/// print. A host outside the GitHub set gets no hint. A start with a grant
+/// removes the hint helper, and a start without one removes the grant's.
+#[test]
+fn no_grant_box_git_credential_helper_prints_the_hint() {
+    use super::bep_git_helper::{
+        HELPER_REL, HINT, HINT_REL, Installed, grant_hosts, install, launch_git_config_env,
+    };
+    const SEALED: &str = "eyJ0eXAiOiJ4In0..aXY.Y3Q.dGFn";
+    assert_eq!(
+        HINT,
+        "minimal: this box holds no GitHub token. To give a new box one, run \
+         `min auth login` on your computer and add \"github\" to network.uses in minimal.toml."
+    );
+    // The hint sits in single quotes in the script.
+    assert!(!HINT.contains('\''));
+    let delivery = boxes::SealedDelivery {
+        variable: "GH_TOKEN".to_string(),
+        sealed: SEALED.to_string(),
+    };
+    let hosts = grant_hosts();
+
+    let home = tempfile::tempdir().unwrap();
+    assert!(launch_git_config_env(home.path(), 0, std::iter::empty()).is_empty());
+    assert_eq!(install(home.path(), &[]).unwrap(), Installed::NoGrant);
+    assert!(home.path().join(HINT_REL).exists());
+    assert!(!home.path().join(HELPER_REL).exists());
+    let git_env = launch_git_config_env(home.path(), 1, std::iter::empty());
+    // One entry for each host after the box's own, and none that clears a
+    // helper.
+    assert!(
+        git_env.contains(&(
+            "GIT_CONFIG_COUNT".to_string(),
+            (1 + hosts.len()).to_string()
+        )),
+        "{git_env:?}"
+    );
+    assert!(
+        git_env
+            .iter()
+            .filter(|(key, _)| key.starts_with("GIT_CONFIG_VALUE_"))
+            .all(|(_, value)| value.contains(HINT_REL)),
+        "{git_env:?}"
+    );
+
+    let fill = |host: &str, own_helper: bool| {
+        let mut command = std::process::Command::new("git");
+        command
+            .args(["credential", "fill"])
+            .current_dir(home.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(git_env.iter().cloned());
+        // The box's own helper, at index 0 in front of the launch's entries.
+        if own_helper {
+            command.env("GIT_CONFIG_KEY_0", "credential.helper").env(
+                "GIT_CONFIG_VALUE_0",
+                "!f() { [ \"$1\" = get ] && printf 'username=me\\npassword=own\\n'; }; f",
+            );
+        } else {
+            command
+                .env("GIT_CONFIG_KEY_0", "user.name")
+                .env("GIT_CONFIG_VALUE_0", "Box User");
+        }
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("git runs");
+        std::io::Write::write_all(
+            child.stdin.as_mut().unwrap(),
+            format!("protocol=https\nhost={host}\n\n").as_bytes(),
+        )
+        .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for host in &hosts {
+        let output = fill(host, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{host}: git found a credential");
+        assert!(stderr.contains(&format!("{HINT}\n")), "{host}: {stderr}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("password="),
+            "{host}"
+        );
+        // The box's own helper answers first, so the hint does not run.
+        let output = fill(host, true);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{host}: {output:?}");
+        assert!(stdout.contains("password=own\n"), "{host}: {stdout}");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains(HINT),
+            "{host}"
+        );
+    }
+    let output = fill("example.com", false);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(HINT));
+
+    // A start with a grant removes the hint, and a start without removes the
+    // grant's helper.
+    assert_eq!(
+        install(home.path(), std::slice::from_ref(&delivery)).unwrap(),
+        Installed::Written
+    );
+    assert!(!home.path().join(HINT_REL).exists());
+    assert!(
+        launch_git_config_env(home.path(), 0, [SEALED])
+            .iter()
+            .all(|(_, value)| !value.contains(HINT_REL))
+    );
+    assert_eq!(install(home.path(), &[]).unwrap(), Installed::NoGrant);
+    assert!(!home.path().join(HELPER_REL).exists());
+    assert!(home.path().join(HINT_REL).exists());
+
+    // A hint file that minimald did not write is not named.
+    std::fs::write(home.path().join(HINT_REL), "#!/bin/sh\necho changed\n").unwrap();
+    assert!(launch_git_config_env(home.path(), 0, std::iter::empty()).is_empty());
 }
 
 /// The handle of the box `id` on `server`.
