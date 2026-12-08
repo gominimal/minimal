@@ -5878,9 +5878,25 @@ pub(crate) struct LoadoutGithub {
     /// The lines that tell the person the grant is left out, or `None` when
     /// it is not.
     pub(crate) note: Option<Vec<String>>,
-    /// The grant's variable when the person approved it at the question
-    /// here, so the creation's approval does not ask again.
-    pub(crate) approved: Option<String>,
+    /// The grant's variable and credential when the person approved it at
+    /// the question here. The creation's approval does not ask again for
+    /// that variable while it still holds that credential.
+    pub(crate) approved: Option<(String, boxes::credential_rules::Credential)>,
+}
+
+/// `secrets` without the grant of `approved`'s variable, when that grant
+/// still holds `approved`'s credential. A variable the project now declares
+/// with another credential stays, so the approval decides it.
+fn drop_approved(
+    secrets: &mut boxes::core::bep::SecretGrants,
+    (variable, approved): &(String, boxes::credential_rules::Credential),
+) {
+    let same = crate::credential_approval::credentials(secrets)
+        .iter()
+        .any(|(held, credential)| held == variable && credential == approved);
+    if same {
+        secrets.remove(variable);
+    }
 }
 
 /// `facts` with [`mfile::expand::ServiceFacts::loadout_github_grant`]
@@ -5956,6 +5972,24 @@ pub(crate) fn loadout_github_grant(
     if declared {
         return unchanged(facts);
     }
+    // A service the box cannot take, such as under `--deny-all-egress`,
+    // gives no grant, so there is nothing to decide.
+    let with_loadouts = SelectedLoadouts {
+        service_facts: facts,
+        ..selected.clone()
+    };
+    let fits = session_box_expansion(project, entry, true, &with_loadouts)
+        .ok()
+        .flatten()
+        .is_some_and(|expanded| {
+            expanded
+                .spec
+                .get("secrets")
+                .is_some_and(|secrets| secrets.get(variable).is_some())
+        });
+    if !fits {
+        return unchanged(facts);
+    }
     let policy_path = crate::config::user_policy_path(global);
     let organization = std::path::Path::new(crate::config::ORGANIZATION_CONFIG_PATH);
     let home = ::dirs::home_dir().unwrap_or_default();
@@ -6023,7 +6057,7 @@ pub(crate) fn loadout_github_grant(
                         facts,
                         LoadoutGithub {
                             note: None,
-                            approved: Some(variable.to_owned()),
+                            approved: Some((variable.to_owned(), credential)),
                         },
                     ));
                 }
@@ -6512,8 +6546,8 @@ pub(crate) fn check_project_with(
     );
     // A loadout's GitHub grant the person approved above is not asked again.
     let mut to_approve = project_secrets.clone();
-    if let Some(variable) = &loadout_github.approved {
-        to_approve.remove(variable);
+    if let Some(approved) = &loadout_github.approved {
+        drop_approved(&mut to_approve, approved);
     }
     approve_credentials(global, &approval_root, &to_approve, cannot_ask, &askers)?;
     Ok(ProjectChecks {
@@ -9947,6 +9981,31 @@ mod tests {
         )
     }
 
+    // An approval given at the loadout's question covers the variable only
+    // while it holds the approved credential.
+    #[test]
+    fn drop_approved_keeps_a_variable_that_changed_credential() {
+        let grants = |table: &str| -> boxes::core::bep::SecretGrants {
+            boxes::core::bep::deserialize_project_secrets(toml::Value::Table(
+                toml::from_str(table).unwrap(),
+            ))
+            .unwrap()
+        };
+        let approved = (
+            "GH_TOKEN".to_owned(),
+            crate::credential_approval::github_sign_in(),
+        );
+        let mut derived = grants(
+            "[GH_TOKEN]\nsource = \"broker\"\nmode = \"user\"\nscopes = [\"github:user-token\"]\n",
+        );
+        drop_approved(&mut derived, &approved);
+        assert!(derived.is_empty());
+        let mut changed =
+            grants("[GH_TOKEN]\nsource = \"store\"\nstore = \"keychain\"\nid = \"deploy-token\"\n");
+        drop_approved(&mut changed, &approved);
+        assert!(changed.contains_key("GH_TOKEN"));
+    }
+
     // BEP-108: a GitHub grant that only a selected loadout asks for is left
     // out, with a note, when the creation cannot ask, when the person says
     // no, or when a rule denies it. A yes keeps it and is not asked again.
@@ -10012,6 +10071,24 @@ mod tests {
         let (kept, out) = decide(&[], &selected, Some(&mut yes));
         assert!(kept.loadout_github_grant && out.note.is_none());
         assert_eq!(out.approved.as_deref(), Some("GH_TOKEN"));
+
+        // A service the box cannot take is not asked about.
+        let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
+        let denied = mfile::expand::ServiceFacts {
+            deny_all_egress: true,
+            ..facts
+        };
+        let (kept, out) = loadout_github_grant(
+            denied,
+            &global,
+            root,
+            None,
+            &[],
+            &selected,
+            Some(&mut never),
+        )
+        .unwrap();
+        assert!(kept.loadout_github_grant && out.note.is_none() && out.approved.is_none());
 
         // The box's own uses, or no loadout naming the service: unchanged.
         let own = ["github".to_owned()];
