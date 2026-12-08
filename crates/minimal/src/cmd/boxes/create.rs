@@ -4158,6 +4158,23 @@ impl ProxyHost {
         }
     }
 
+    /// A host whose proxy is at `identity` and `control`, whose sign-in is
+    /// in `keychain` and whose client key is in `client_keys`.
+    #[cfg(test)]
+    pub(crate) fn with_stores(
+        identity: std::path::PathBuf,
+        control: std::path::PathBuf,
+        keychain: std::sync::Arc<dyn bep::signin::Keychain + Send + Sync>,
+        client_keys: std::sync::Arc<dyn crate::mint::ClientKeyStore + Send + Sync>,
+    ) -> Self {
+        Self {
+            identity: Some(identity),
+            control: Some(control),
+            keychain,
+            client_keys,
+        }
+    }
+
     /// [`proxy_absence`] at these paths. The proxy program is the one
     /// `min secret` names: `bep` beside the `minvmd` on PATH, unless
     /// MINVMD_BEP_BIN gives it.
@@ -10438,6 +10455,18 @@ mod tests {
             vm: bool,
             run: bool,
         ) -> Result<ProjectChecks, anyhow::Error> {
+            self.check_at(args, vm, run, ProxyHost::this_host())
+        }
+
+        /// [`Self::check`], with the proxy's identity and control socket
+        /// where `proxy` has them.
+        fn check_at(
+            &self,
+            args: &mut crate::cli::ActivateArgs,
+            vm: bool,
+            run: bool,
+            proxy: ProxyHost,
+        ) -> Result<ProjectChecks, anyhow::Error> {
             use bep::signin::{Completed, Flow, Material, MemoryKeychain, store_sign_in};
             let global = crate::GlobalArgs {
                 config_dir: Some(self.config.path().to_path_buf()),
@@ -10485,11 +10514,53 @@ mod tests {
                 Some(true),
                 &ProxyHost {
                     keychain: std::sync::Arc::new(keychain),
-                    ..ProxyHost::this_host()
+                    ..proxy
                 },
                 run.as_ref(),
             )
         }
+    }
+
+    // The acceptance of a task box's grant, client half: a run whose task
+    // declares a brokered GitHub secret, on a VM host where a proxy answers
+    // and a sign-in is held, takes the grant and declares a credentialed
+    // upstream, so its box is registered and minted as any grant box is.
+    #[test]
+    fn a_run_with_a_brokered_github_secret_takes_its_grant_where_a_proxy_answers() {
+        let project = RunProject::new(
+            "[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"host_ip\" }\n\n\
+             [tasks.build.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:contents:read\"]\n",
+        );
+        std::fs::write(
+            project.config.path().join("minimal/user_policy.toml"),
+            format!(
+                "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
+                 \"broker\", mode = \"user\", scopes = [\"github:contents:read\"] }}, \
+                 action = \"allow\" }}]\n",
+                project.root
+            ),
+        )
+        .unwrap();
+        let proxy = tempfile::tempdir().unwrap();
+        let identity = proxy.path().join("identity.json");
+        std::fs::write(&identity, "{}").unwrap();
+        let control = proxy.path().join("control.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
+        let checks = project
+            .check_at(
+                &mut crate::cli::ActivateArgs::unflagged(),
+                true,
+                true,
+                ProxyHost::at(Some(identity), Some(control)),
+            )
+            .expect("the run's checks pass");
+        assert_eq!(checks.github_grants, vec!["GH_TOKEN".to_owned()]);
+        assert!(
+            checks.policy.credentialed_upstream.is_some(),
+            "{:?}",
+            checks.policy
+        );
     }
 
     // BEP-104: a box that ends with its run takes the GitHub grant of its

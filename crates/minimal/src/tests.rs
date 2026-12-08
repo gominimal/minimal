@@ -7645,6 +7645,236 @@ mod mint_tests {
         request
     }
 
+    /// A client key store that keeps its key in memory, shareable across
+    /// the mint's blocking task.
+    #[derive(Default)]
+    struct KeptKey(std::sync::Mutex<Option<[u8; 32]>>);
+
+    impl crate::mint::ClientKeyStore for KeptKey {
+        fn find(&self) -> Result<Option<ClientKey>, crate::mint::ClientKeyError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .and_then(|bytes| ClientKey::from_secret(&bytes)))
+        }
+
+        fn replace(&self, key: &ClientKey) -> Result<(), crate::mint::ClientKeyError> {
+            *self.0.lock().unwrap() = Some(*key.secret());
+            Ok(())
+        }
+    }
+
+    // The acceptance of a task box's grant, mint half: the create request
+    // of `min task run ci`, whose task declares a brokered GitHub secret,
+    // registers with the VM host under a creation key and is minted as any
+    // grant box's request is. It carries the proxy's root certificate and a
+    // sealed GH_TOKEN, and the proxy holds the box.
+    #[test]
+    fn a_run_request_is_registered_and_minted_with_its_grant() {
+        use minimal_client::box_registration::register_box_for_activation;
+
+        let (_, identity) = proxy();
+        let root_key = identity.key(bep::keys::Role::Root).unwrap();
+        let pem = bep::publish::certificate_pem(&certificate_der(&root_key.to_sec1_bytes()));
+        let identity = Identity {
+            root_certificate: Some(pem.clone()),
+            ..identity
+        };
+        let home = tempfile::tempdir().unwrap();
+        let identity_path = home.path().join("identity.json");
+        identity.publish(&identity_path).unwrap();
+        let served = serve();
+        let proxy_host = crate::ProxyHost::with_stores(
+            identity_path,
+            served.path.clone(),
+            Arc::new(signed_in()),
+            Arc::new(KeptKey::default()),
+        );
+
+        let project = super::task_project(super::BROKER_TASK_FILE);
+        let run = crate::task::RunEntry {
+            verb: crate::task::RunVerb::Task,
+            entry: "ci".to_owned(),
+            detach: true,
+            network: Some(crate::CliNetworkMode::HostNet),
+            egress: crate::EgressArgs::default(),
+            other: crate::BoxOverrideArgs::default(),
+            box_name: None,
+            args: Vec::new(),
+        };
+        let mut request = super::task_create_request(project.path(), &run);
+        // As the activation sets them for a box with a GitHub grant and no
+        // written name.
+        request.config.policy.credentialed_upstream = Some(boxes::CredentialedUpstream::default());
+        request.config.name = None;
+        request.fresh_instance = true;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let host_dir = dir.path().join("providers").join("local-minvmd0");
+            std::fs::create_dir_all(&host_dir).unwrap();
+            let sock_path = host_dir.join("control.sock");
+            let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
+            let _server = minvmd::control::spawn(
+                sock_path.clone(),
+                registry.clone(),
+                minvmd::net::answerer::AnswererStatus::allocating_for_tests("run-mint-node"),
+                minvmd::control::ProxyPublishStatus::default(),
+            )
+            .expect("the control server binds its socket");
+            let key = crate::host_ip_registration_key(&request, Some("ci"))
+                .expect("random bytes")
+                .expect("a fresh host_ip grant box registers under a key");
+            let mut registered = register_box_for_activation(
+                paths::HostKind::Minvmd,
+                Some(dir.path()),
+                boxes::NetworkMode::HostNet,
+                &key,
+                &request.config.policy,
+            )
+            .await
+            .expect("the control server answers the registration")
+            .expect("a host_ip grant box on a VM-backed host registers");
+            if let Some(lease) = registered.lease.take() {
+                lease.commit().await;
+            }
+            let id = registered.box_id.expect("the host minted an id");
+            assert_eq!(registry.host_ip_id_for(&key), Some(id.to_bytes()));
+
+            let registration = crate::mint_into_request(
+                &mut request,
+                Some(&key),
+                Some(id),
+                &["GH_TOKEN".to_owned()],
+                &[],
+                None,
+                Some(sock_path.clone()),
+                None,
+                &proxy_host,
+            )
+            .await
+            .expect("the run's grant is minted");
+            assert_eq!(
+                request.config.root_certificate.as_deref(),
+                Some(pem.as_str())
+            );
+            let delivered = &request.config.sealed_deliveries;
+            assert_eq!(delivered.len(), 1, "{delivered:?}");
+            assert_eq!(delivered[0].variable, "GH_TOKEN");
+            assert!(
+                !delivered[0].sealed.contains("ghu_secret_token_value"),
+                "the request carries a sealed value, never the token"
+            );
+            let hex = crate::mint::box_id_hex(&id.to_string()).unwrap();
+            assert!(
+                served.boxes.get(&hex).is_some(),
+                "the proxy holds the run's box"
+            );
+            drop(registration);
+
+            // A removed run leaves no registration on the VM host.
+            crate::task::release_task_box_holds(
+                crate::task::TaskBoxEnd::Remove,
+                Some(sock_path.clone()),
+                id,
+                "ci",
+            )
+            .await;
+            assert_eq!(
+                registry.host_ip_id_for(&key),
+                None,
+                "the removed run's registration is withdrawn"
+            );
+        });
+    }
+
+    // A run whose grant mint fails withdraws the row its registration under
+    // a creation key bought, as a session's activation does.
+    #[test]
+    fn a_run_whose_mint_fails_withdraws_its_registration() {
+        use minimal_client::box_registration::register_box_for_activation;
+
+        let served = serve();
+        let home = tempfile::tempdir().unwrap();
+        let unreadable = crate::ProxyHost::with_stores(
+            home.path().join("no-identity.json"),
+            served.path.clone(),
+            Arc::new(signed_in()),
+            Arc::new(KeptKey::default()),
+        );
+        let project = super::task_project(super::BROKER_TASK_FILE);
+        let run = crate::task::RunEntry {
+            verb: crate::task::RunVerb::Task,
+            entry: "ci".to_owned(),
+            detach: true,
+            network: Some(crate::CliNetworkMode::HostNet),
+            egress: crate::EgressArgs::default(),
+            other: crate::BoxOverrideArgs::default(),
+            box_name: None,
+            args: Vec::new(),
+        };
+        let mut request = super::task_create_request(project.path(), &run);
+        request.config.policy.credentialed_upstream = Some(boxes::CredentialedUpstream::default());
+        request.config.name = None;
+        request.fresh_instance = true;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let host_dir = dir.path().join("providers").join("local-minvmd0");
+            std::fs::create_dir_all(&host_dir).unwrap();
+            let sock_path = host_dir.join("control.sock");
+            let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default());
+            let _server = minvmd::control::spawn(
+                sock_path.clone(),
+                registry.clone(),
+                minvmd::net::answerer::AnswererStatus::allocating_for_tests("run-mint-fails"),
+                minvmd::control::ProxyPublishStatus::default(),
+            )
+            .expect("the control server binds its socket");
+            let key = crate::host_ip_registration_key(&request, Some("ci"))
+                .expect("random bytes")
+                .expect("a fresh host_ip grant box registers under a key");
+            let mut registered = register_box_for_activation(
+                paths::HostKind::Minvmd,
+                Some(dir.path()),
+                boxes::NetworkMode::HostNet,
+                &key,
+                &request.config.policy,
+            )
+            .await
+            .expect("the control server answers the registration")
+            .expect("a host_ip grant box on a VM-backed host registers");
+            if let Some(lease) = registered.lease.take() {
+                lease.commit().await;
+            }
+            let id = registered.box_id.expect("the host minted an id");
+            assert_eq!(registry.host_ip_id_for(&key), Some(id.to_bytes()));
+
+            crate::mint_into_request(
+                &mut request,
+                Some(&key),
+                Some(id),
+                &["GH_TOKEN".to_owned()],
+                &[],
+                None,
+                Some(sock_path.clone()),
+                None,
+                &unreadable,
+            )
+            .await
+            .expect_err("no identity, so the mint fails");
+            assert_eq!(
+                registry.host_ip_id_for(&key),
+                None,
+                "the failed mint withdrew the run's registration"
+            );
+            assert!(request.config.sealed_deliveries.is_empty());
+        });
+    }
+
     // BEP-005: the member is a sign-in reference under the client's key,
     // with no token, the module's authorities, no injection form, and the
     // root's validity end as its expiry.
@@ -32346,4 +32576,108 @@ fn a_task_entrys_expansion_carries_its_declared_state_key() {
             "{toml}"
         );
     }
+}
+
+// The acceptance of a task box, daemon half: a run's activation creates
+// its box on the daemon through the one create path. The record is filed
+// under the task's type with the project's name, and the daemon stores the
+// spec the run's create request carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_activation_creates_its_task_box_with_the_run_spec() {
+    let project = task_project(UNNAMED_TASK_FILE);
+    let config = tempfile::tempdir().unwrap();
+    let (_state, mut global, server) = show_network_daemon().await;
+    global.repo_dir = Some(project.path().to_path_buf());
+    global.config_dir = Some(config.path().to_path_buf());
+    let run = task::RunEntry {
+        verb: task::RunVerb::Task,
+        entry: "build".to_owned(),
+        detach: true,
+        network: Some(crate::CliNetworkMode::HostNet),
+        egress: EgressArgs::default(),
+        other: crate::BoxOverrideArgs {
+            no_loadouts: true,
+            ..crate::BoxOverrideArgs::default()
+        },
+        box_name: None,
+        args: Vec::new(),
+    };
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let declared = task::declared_task(root, "build").expect("the task is declared");
+    let command =
+        task::run_command("min task run", "build", &declared, &[]).expect("the task resolves");
+    let create = run.activation(
+        declared,
+        command,
+        boxes::core::policy::UserPolicy::default(),
+        ProxyHost::at(None, None),
+    );
+    let active = crate::activate_box(&global, create)
+        .await
+        .expect("the run's box is created");
+
+    let record = server
+        .connect()
+        .await
+        .call::<minimald_rpc::GetSessionRecord>(&minimald_rpc::GetSessionRecordRequest::Id(
+            active.id,
+        ))
+        .await
+        .record
+        .expect("the daemon files the run's box");
+    assert_eq!(record.box_type.as_deref(), Some(boxes::TASK_BOX_TYPE));
+    assert_eq!(record.entry.as_deref(), Some("build"));
+    assert!(record.project_name.is_some(), "{record:?}");
+    assert!(record.ends_with_run, "the box ends with its run");
+
+    let id = active.id.to_string();
+    let stored = box_spec_text(&global, &["min", "box", "spec", &id, "-o", "json"])
+        .await
+        .expect("the stored spec renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&stored).unwrap();
+    let planned = task_create_request(project.path(), &run)
+        .spec
+        .expect("the run's request carries a spec");
+    for key in ["box", "execution", "io", "install", "entry"] {
+        assert_eq!(doc["spec"][key], planned[key], "{key}: {stored}");
+    }
+    assert_eq!(
+        doc["spec"]["execution"]["exec"],
+        serde_json_lenient::json!(["/bin/make"])
+    );
+}
+
+// BCLI-090: `min box spec <task> --network none` takes an entry whose
+// earlier layers declare `ingress`, as `min task run --network none` does,
+// because that mode clears the ingress of every earlier layer.
+#[tokio::test]
+async fn box_spec_of_a_task_with_network_none_takes_an_inherited_ingress() {
+    let (_project, global) = spec_project(
+        "[defaults.network]\ningress = [{ port = 8080 }]\n\n[tasks.build]\nexec = 'true'\n",
+    );
+    box_spec_text(&global, &["min", "box", "spec", "build"])
+        .await
+        .expect_err("a task box applies no inherited ingress");
+    let toml = box_spec_text(
+        &global,
+        &["min", "box", "spec", "build", "--network", "none"],
+    )
+    .await
+    .expect("--network none clears the inherited ingress");
+    let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
+    let network = parsed["network"].as_table().expect("a network table");
+    assert_eq!(network["mode"].as_str(), Some("none"), "{toml}");
+    assert!(!network.contains_key("ingress"), "{toml}");
+}
+
+// BCLI-034: a run of a name no entry declares is refused on the client
+// with exit 4, and the daemon sees no create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_run_of_an_undeclared_name_creates_nothing() {
+    let (err, created) = refused_task_run(UNNAMED_TASK_FILE, "deploy", &[]).await;
+    assert!(
+        err.downcast_ref::<task::TaskNotFound>().is_some(),
+        "{err:#}"
+    );
+    assert!(!created, "the refused run created no box");
 }
