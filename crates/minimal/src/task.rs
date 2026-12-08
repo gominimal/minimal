@@ -476,6 +476,27 @@ pub(crate) fn join_run_command_env(
     Ok(())
 }
 
+/// The refusal a run of `entry` by `command` ends with when its box's
+/// activation fails with `error`. A written name that a box has, refused at
+/// the VM host's registration or by the daemon's create, refuses the run
+/// with exit 2 and names that box to a caller who may read it (BCLI-069).
+/// Any other error is returned as it is.
+pub(crate) fn run_start_refusal(
+    command: &'static str,
+    entry: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    match error.downcast::<minimald_rpc::HeldNameRefusal>() {
+        Ok(refusal) => anyhow::Error::new(crate::StartNameHeld {
+            command,
+            entry: entry.to_string(),
+            refusal,
+            verb: None,
+        }),
+        Err(error) => error,
+    }
+}
+
 /// The verb a run came from: `min task run` or `min box run`. Both share
 /// one run path ([`run_entry`]). The verb only names the command in the
 /// run's span and in its refusals.
@@ -1433,17 +1454,7 @@ pub(crate) async fn run_entry_with(
     let active = match crate::activate_box(global, create).await {
         Ok(active) => active,
         Err(error) => {
-            // BCLI-069: a written name that a box has refuses the run with
-            // exit 2, and names that box to a caller who may read it.
-            let mut error = match error.downcast::<minimald_rpc::HeldNameRefusal>() {
-                Ok(refusal) => anyhow::Error::new(crate::StartNameHeld {
-                    command: args.verb.command(),
-                    entry: args.entry.clone(),
-                    refusal,
-                    verb: None,
-                }),
-                Err(error) => error,
-            };
+            let mut error = run_start_refusal(args.verb.command(), &args.entry, error);
             crate::read_holder_verb(global, &mut error).await;
             return Err(error);
         }

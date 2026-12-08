@@ -32681,3 +32681,29 @@ async fn task_run_of_an_undeclared_name_creates_nothing() {
     );
     assert!(!created, "the refused run created no box");
 }
+
+// BCLI-069: a written name the VM host's registration finds held refuses
+// the run with exit 2, names the box that has it, and names the run's own
+// command for the retry under another name. Any other activation error is
+// the run's error as it is.
+#[test]
+fn a_run_whose_name_is_held_at_registration_names_its_command() {
+    let error = task::run_start_refusal(
+        "min task run",
+        "build",
+        crate::registration_held_name_refusal("api", "api", None),
+    );
+    let held = error
+        .downcast_ref::<crate::StartNameHeld>()
+        .expect("main.rs maps this error to exit 2");
+    assert_eq!(held.command, "min task run");
+    assert_eq!(
+        format!("{error:#}"),
+        "Cannot start build. The name api is taken. The box api has it. Run min box rm api \
+         to remove it and free the name. Run min task run build --name <name> to start a \
+         box from the entry under another name."
+    );
+    let other = task::run_start_refusal("min box run", "build", anyhow::anyhow!("boom"));
+    assert!(other.downcast_ref::<crate::StartNameHeld>().is_none());
+    assert_eq!(format!("{other:#}"), "boom");
+}
