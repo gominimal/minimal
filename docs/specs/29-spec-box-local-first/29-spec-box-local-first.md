@@ -688,6 +688,11 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
     <!-- unwanted; the architecture's box record paragraph: such a start leaves the record as a daemon restart leaves one (BOX-154), and a `run` returns 125 (BCLI-010). A step of the sandbox's own setup that fails after the process forked exits 125 for a run, and the record keeps `exited` with that code, because the code alone cannot tell it from a program that exits 125 -->
+  - WHEN the box host starts a run's first process THE SYSTEM SHALL mount the `patch` table that the box's copy of `minimal.toml` declares for the entry's task. It SHALL NOT read that table from the stored spec. IF an entry of the table is not under `~/` THEN THE SYSTEM SHALL refuse the start with exit 3 and mount none of its patches.
+    tier:   T0
+    verify: cargo nextest run -p minimald a_task_launch_mounts_its_tasks_own_patch_table
+    verify: cargo nextest run -p minimald a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does
+    <!-- event-driven; interim, beside BCLI's refusal of a type's `env_vars` and `patches` for a task: a task takes both from its own entry table, and the stored spec does not carry the task's patches, so the box host reads the table from the box's copy of the file. Anything in the box can edit that copy, and no policy judged it, so the host mounts only paths under the box's home. The launch decides from the run entrypoint, never from the Box Type -->
   - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 2 before it creates a box. The refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it, and give `min box start <entry>` as the command that starts the entry. It SHALL then offer only a change to `minimal.toml` that clears the refusal.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_lifetime_other_than_until_complete

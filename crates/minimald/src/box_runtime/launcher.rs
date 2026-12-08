@@ -364,12 +364,12 @@ impl std::fmt::Display for TaskPatchRefused {
 impl std::error::Error for TaskPatchRefused {}
 
 impl LaunchSpec {
-    /// The task's own `patch` table that a launch of a task box mounts for
+    /// The task's own `patch` table that a launch of a run's box mounts for
     /// its first process, with the task's name: the table of the task the
     /// spec's entry names, as the box's `minimal.toml` declares it, in
     /// either spelling (`patch` or `patches`). `None` for a launch that
-    /// starts the shell, a box that is not a task box, and a task with no
-    /// patch entry.
+    /// starts the shell, a box whose entrypoint is not a run, whatever its
+    /// Box Type, and a task with no patch entry.
     ///
     /// The box's copy of the file is one anything in the box can edit, and
     /// no policy judged the task's patches, so an entry that is not under
@@ -389,7 +389,7 @@ impl LaunchSpec {
         let Some(spec) = self.spec.as_deref() else {
             return Ok(None);
         };
-        if spec.root() != boxes::TASK_BOX_TYPE {
+        if crate::box_actor::entry_run_as_entrypoint(spec).is_none() {
             return Ok(None);
         }
         let Some(task) = ctx.minimal_file().task(&spec.entry) else {

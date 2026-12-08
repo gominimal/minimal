@@ -10148,27 +10148,34 @@ fn an_abandoned_launch_kills_the_program_the_supervisor_forked() {
     assert!(ended, "the program the supervisor forked is killed with it");
 }
 
-/// A task box's launch of its task mounts the task's own `patch` table, in
+/// A run's launch of its task mounts the task's own `patch` table, in
 /// either spelling, read from the box's `minimal.toml`. A launch of the
-/// shell, a box that is not a task box and a task with no patch mount none.
-/// An entry that is not under `~/` refuses the launch, as the daemon's own
-/// task run refused it.
+/// shell, a box whose entrypoint is not a run and a task with no patch
+/// mount none. An entry that is not under `~/` refuses the launch, as the
+/// daemon's own task run refused it.
 #[test]
 fn a_task_launch_mounts_its_tasks_own_patch_table() {
     use mfile::spec::{BoxSpec, SpecFlags};
     use std::sync::Arc;
 
-    let launch = |entry: &str, box_type: &str| {
+    let launch_as = |entry: &str, box_type: &str, runs: bool| {
         let mut spec =
             BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
         spec.entry = entry.to_string();
         spec.box_type = box_type.to_string();
         spec.type_root = None;
+        if runs {
+            spec.lifetime = mfile::spec::Lifetime::UntilComplete;
+            spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+        } else {
+            spec.lifetime = mfile::spec::Lifetime::UntilStopped;
+        }
         LaunchSpec {
             spec: Some(Arc::new(spec)),
             for_hooks: false,
         }
     };
+    let launch = |entry: &str, box_type: &str| launch_as(entry, box_type, true);
     let argv = LaunchEntrypoint::Argv {
         program: "/usr/bin/bash".to_string(),
         args: vec!["-c".to_string(), "cat ~/.e2e-p-patch".to_string()],
@@ -10196,11 +10203,11 @@ fn a_task_launch_mounts_its_tasks_own_patch_table() {
             "{key}: a shell launch mounts no task patch"
         );
         assert!(
-            launch("p", boxes::SESSION_BOX_TYPE)
+            launch_as("p", boxes::TASK_BOX_TYPE, false)
                 .task_patch(&ctx, &argv)
                 .unwrap()
                 .is_none(),
-            "{key}: a session box mounts no task patch"
+            "{key}: a box whose entrypoint is not a run mounts no task patch"
         );
         assert!(
             launch("plain", boxes::TASK_BOX_TYPE)
@@ -10225,6 +10232,54 @@ fn a_task_launch_mounts_its_tasks_own_patch_table() {
          session's home, and a task may patch in only paths there; a loadout copies host files \
          in at activation, not as a live mount"
     );
+}
+
+/// The launch decides from the run entrypoint, never from the Box Type's
+/// name or root (BOX-245): a run entry of another type mounts the task's
+/// patch table as a task-typed run does, and refuses an entry outside `~/`
+/// the same way.
+#[test]
+fn a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let launch = |entry: &str, box_type: &str| {
+        let mut spec =
+            BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+        spec.entry = entry.to_string();
+        spec.box_type = box_type.to_string();
+        spec.type_root = None;
+        spec.lifetime = mfile::spec::Lifetime::UntilComplete;
+        spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+        LaunchSpec {
+            spec: Some(Arc::new(spec)),
+            for_hooks: false,
+        }
+    };
+    let argv = LaunchEntrypoint::Argv {
+        program: "/usr/bin/bash".to_string(),
+        args: Vec::new(),
+    };
+    let (_repo, _state, ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.p]\npatch.file.\"~/.e2e-p-patch\" = \"read-write\"\nbash = \"true\"\n\n\
+         [tasks.peek]\npatch.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
+    );
+    for box_type in [boxes::TASK_BOX_TYPE, boxes::SESSION_BOX_TYPE, "ci"] {
+        let (task, patch) = launch("p", box_type)
+            .task_patch(&ctx, &argv)
+            .expect("a `~/` entry is not refused")
+            .unwrap_or_else(|| panic!("{box_type}: the run's patch is mounted"));
+        assert_eq!(task, "p");
+        assert_eq!(
+            patch.file.get("~/.e2e-p-patch"),
+            Some(&mfile::PatchSetting::ReadWrite),
+            "{box_type}"
+        );
+        let refused = launch("peek", box_type)
+            .task_patch(&ctx, &argv)
+            .unwrap_err();
+        assert!(TaskPatchRefused::of(&refused).is_some(), "{box_type}");
+    }
 }
 
 /// A spec's non-empty `state_key` backs the box's `/state` with the durable
