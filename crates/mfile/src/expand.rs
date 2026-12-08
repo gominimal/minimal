@@ -58,14 +58,23 @@ pub use crate::box_types::BUILTIN_BOX_TYPES;
 /// The built-in roots whose entries this release expands (BOX-063).
 pub const EXPANDABLE_ROOTS: [&str; 2] = ["session", "task"];
 
+/// Whether this release creates a box of the built-in root `root`
+/// (BOX-063). It is the one decision: [`unsupported_entry`], `min init` and
+/// `min type show` all ask it.
+#[must_use]
+pub fn is_expandable_root(root: &str) -> bool {
+    EXPANDABLE_ROOTS.contains(&root)
+}
+
 /// The refusal of an entry that this release does not expand (BOX-063): an
 /// `[agents.*]` or `[services.*]` entry, or one whose built-in root, as
 /// [`BoxEntry::root`] resolved it, is not in [`EXPANDABLE_ROOTS`]. `None`
 /// for an entry it expands, and for one whose type does not resolve, which
 /// [`BoxTypes::resolve_entry`] refuses instead.
 ///
-/// It is the one place that decides it: [`expandable_type`], `min box
-/// spec`, `min box start` and `min init` all refuse through it.
+/// Every expansion of an entry refuses through it: [`expand`] and
+/// [`expandable_type`] call it, so `min box spec` and `min box start` refuse
+/// alike. The root check is [`is_expandable_root`].
 #[must_use]
 pub fn unsupported_entry(entry: &BoxEntry) -> Option<BoxTypeError> {
     let refuse = |box_type: &str, root: &'static str| BoxTypeError::Unsupported {
@@ -81,8 +90,7 @@ pub fn unsupported_entry(entry: &BoxEntry) -> Option<BoxTypeError> {
         EntryTable::Boxes | EntryTable::Sessions | EntryTable::Tasks => {}
     }
     let root = entry.root?;
-    (!EXPANDABLE_ROOTS.contains(&root))
-        .then(|| refuse(entry.box_type.as_deref().unwrap_or(root), root))
+    (!is_expandable_root(root)).then(|| refuse(entry.box_type.as_deref().unwrap_or(root), root))
 }
 
 /// Resolves the type of `entry` and checks that this release expands it:
@@ -104,7 +112,7 @@ pub fn expandable_type(entry: &BoxEntry, types: &BoxTypes) -> Result<ResolvedTyp
         return Err(refused);
     }
     let resolved = types.resolve_entry(entry)?;
-    if !EXPANDABLE_ROOTS.contains(&resolved.root) {
+    if !is_expandable_root(resolved.root) {
         // `entry.root` came from the same file, so this matches what
         // `unsupported_entry` saw; it is kept for an entry built by hand.
         return Err(BoxTypeError::Unsupported {

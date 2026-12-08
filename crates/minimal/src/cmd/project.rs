@@ -650,10 +650,6 @@ pub(crate) fn write_init_plan(
 /// entry's type. The task fixes this text.
 pub const INIT_ONE_TYPE_FLAG: &str = "Pass one of --session, --task or --type.";
 
-/// The built-in types that `min init` can append an entry of: the ones this
-/// release expands (BOX-063). Any other built-in type is refused.
-const INIT_EXPANDED_TYPES: [&str; 2] = mfile::expand::EXPANDABLE_ROOTS;
-
 /// A refusal from `min init`: the text for the user and the exit code the
 /// run ends with. Nothing is written when one is returned.
 ///
@@ -901,7 +897,8 @@ pub(crate) fn append_entry_text(
             ),
         });
     }
-    if !INIT_EXPANDED_TYPES.contains(&root.as_str()) {
+    // BOX-063: the same decision as every entry expansion.
+    if !mfile::expand::is_expandable_root(&root) {
         let what = if root == box_type {
             format!("type {box_type} is not supported yet")
         } else {

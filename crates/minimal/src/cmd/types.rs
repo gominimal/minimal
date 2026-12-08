@@ -374,6 +374,13 @@ impl BoxTypeUnsupported {
 
 impl std::fmt::Display for BoxTypeUnsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.name == "build" {
+            // A build box is min's to make, as the BOX-063 entry refusal says.
+            return f.write_str(
+                "min makes a box of type `build` for each package build, and never from an \
+                 entry in minimal.toml. Run `min type list` to see the box types.",
+            );
+        }
         write!(
             f,
             "A box of type `{}` is not supported yet. Run `min type list` to see the box \
@@ -773,14 +780,16 @@ pub fn cmd_type_show_in(
     args: &TypeShowArgs,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let (dir, search_ancestors) = project_dir(global, cwd);
-    let types = load_types(&dir, search_ancestors, "show the box type")?;
-    if builtin(&args.name).is_some_and(|root| !mfile::expand::EXPANDABLE_ROOTS.contains(&root)) {
+    // BOX-063: a built-in type this release creates no box of is refused
+    // before the project is read, so the refusal does not depend on it.
+    if builtin(&args.name).is_some_and(|root| !mfile::expand::is_expandable_root(root)) {
         return Err(BoxTypeUnsupported {
             name: args.name.clone(),
         }
         .into());
     }
+    let (dir, search_ancestors) = project_dir(global, cwd);
+    let types = load_types(&dir, search_ancestors, "show the box type")?;
     if !types.contains(&args.name) {
         return Err(BoxTypeNotFound {
             name: args.name.clone(),

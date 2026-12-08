@@ -24420,6 +24420,17 @@ fn type_show_names_the_type_and_source_of_each_value() {
             "{name}: {err:#}"
         );
         assert_eq!(cmd::types::BoxTypeUnsupported::EXIT_CODE, 3);
+        let expected = if name == "build" {
+            "min makes a box of type `build` for each package build, and never from an entry \
+             in minimal.toml. Run `min type list` to see the box types."
+                .to_owned()
+        } else {
+            format!(
+                "A box of type `{name}` is not supported yet. Run `min type list` to see the box \
+                 types."
+            )
+        };
+        assert_eq!(err.to_string(), expected, "{name}");
     }
 
     // A project type names the type and the source of every value, from the
@@ -24518,6 +24529,17 @@ fn type_commands_refuse_invalid_project_types_with_exit_3() {
             );
         }
         assert!(out.is_empty(), "{kind}: a refusal writes nothing to stdout");
+        // BCLI-020: a built-in type this release creates no box of is
+        // refused for itself, before the project is read, so a broken
+        // project does not hide the reason.
+        for name in ["agent", "service", "build", "container-build"] {
+            let err = type_show(&globals, name, None).expect_err("refused");
+            assert!(
+                err.downcast_ref::<cmd::types::BoxTypeUnsupported>()
+                    .is_some(),
+                "{kind}: {name}: {err:#}"
+            );
+        }
     }
     assert_eq!(cmd::types::BoxTypesInvalid::EXIT_CODE, 3);
 }
