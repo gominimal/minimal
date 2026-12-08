@@ -1254,10 +1254,14 @@ Setting secrets
     verify: cargo nextest run -p client-config service_library_github_entry_names_module_and_no_host
     <!-- ubiquitous; the host set of a deep module stays the module's own (Gatehouse §6.10), and the service takes it from there -->
 
-- **BEP-102** WHEN a box names a service in `[network] uses` THE SYSTEM SHALL add each name of the host set of that service to the `egress.allow_dns_hosts` of the expanded spec, unless the egress of the box already admits the name.
+- **BEP-102** WHEN a box names a service in `[network] uses` THE SYSTEM SHALL add each name of the host set of that service to the `egress.allow_dns_hosts` of the expanded spec, only where the user policy allows the name (spec 32, UPOL-203), and unless the egress of the box already admits the name.
   tier:     T0
   verify:   cargo nextest run -p mfile uses_adds_service_hosts_to_allow_dns_hosts
   <!-- event-driven; gominimal/arch#209 (Named services). The host set is the hosts of the entry and the authorities of its secret. The name resolves on the client after the last layer, so the expanded spec, the projection and the proxy hold literal hosts and no service name -->
+  - WHERE the user policy gives a host of the service the outcome Ignored, THE SYSTEM SHALL leave out that host only, and keep the other hosts and the grant of the service (spec 32, UPOL-205).
+    tier:   T0
+    verify: cargo nextest run -p mfile uses_ignored_host_leaves_other_hosts_and_grant
+    <!-- event-driven; a host that the egress does not yet admit is a `setBoxEgress` request of the project or the loadout that names the service. The grant has its own request (BEP-105 to BEP-108) -->
   - WHERE the egress of the box admits every name, THE SYSTEM SHALL add no host and write no egress rule.
     tier:   T0
     verify: cargo nextest run -p mfile uses_adds_nothing_where_egress_admits_every_name
@@ -1366,7 +1370,7 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p minimal undecided_credential_asks_once_and_can_remember
   <!-- event-driven; the action `ask` comes from a rule or from no rule (BEP-107). A remembered answer is a write to the user policy file, so spec 33 applies to it when the file is read-only. It is a rule that names the resolved root. A project that the user trusts under spec 32 (UPOL-099) has a `permit` for every action, and is not asked. Under a rule with `@effect("ask")` the question offers no permanent allow (UPOL-184) -->
-  - IF the decision of BEP-107 for a credential of a creation is `ask`, and no terminal is attached or `--no-input` is given, THEN THE SYSTEM SHALL refuse the creation with exit 2, print the rule to add to the user policy file (spec 32, UPOL-108), and ask nothing.
+  - IF the decision of BEP-107 for a credential of a creation is `ask`, and no terminal is attached or `--no-input` is given, THEN THE SYSTEM SHALL refuse the creation with exit 2 and ask nothing. WHERE no rule with `@effect("ask")` holds the decision, THE SYSTEM SHALL also print the rule to add to the user policy file (spec 32, UPOL-108). WHERE such a rule holds it, THE SYSTEM SHALL name that rule and print no rule to add (UPOL-186, UPOL-187).
     tier:   T0
     verify: cargo nextest run -p minimal undecided_credential_off_terminal_refuses_exit2
     <!-- unwanted; AGENTS.md: a prompt off a terminal is an immediate error. An agent that runs unattended needs a rule ahead of the creation. Under a rule with `@effect("ask")` the refusal names the rule and prints none to add (UPOL-186, UPOL-187) -->
