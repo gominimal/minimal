@@ -248,6 +248,20 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    /// Makes this server refuse `rpcs` as a daemon of an older release
+    /// refuses an RPC added after it: with a channel failure on the
+    /// subsystem request, and nothing more on the channel.
+    pub async fn set_unserved_rpcs(&self, rpcs: Vec<&'static str>) {
+        self.state.set_unserved_rpcs(rpcs).await;
+    }
+
+    /// Makes this server answer an unforced `Shutdown` as a daemon with a
+    /// live shell does, refusing and stopping nothing, for a test that
+    /// cannot run a shell in this harness.
+    pub async fn set_boxes_busy(&self, busy: bool) {
+        self.state.set_boxes_busy(busy).await;
+    }
+
     /// Records `port` as the port the hostname proxy serves on, as a daemon
     /// that started its proxy does, so `ListSessions` reports it. A harness
     /// server never starts the proxy itself.

@@ -572,6 +572,13 @@ impl Client {
                     russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
                         err_buf.extend_from_slice(&data);
                     }
+                    // The subsystem request is the only one on this channel
+                    // that wants a reply, so a failure refuses it: the daemon
+                    // does not serve this RPC. It leaves the channel open, so
+                    // waiting on would only run out the deadline.
+                    russh::ChannelMsg::Failure => {
+                        return Err(RpcNotServed { rpc: R::NAME }.into());
+                    }
                     _ => {}
                 }
             }
@@ -1471,6 +1478,23 @@ fn decode_context(rpc: &str, body: &[u8]) -> String {
     format!("decode response for {rpc} (daemon replied: {excerpt})")
 }
 
+/// The daemon refused the subsystem request of an RPC: it does not serve
+/// that RPC, as a daemon of an older release does not serve one added
+/// after it.
+#[derive(Debug)]
+pub struct RpcNotServed {
+    /// The RPC the daemon does not serve.
+    pub rpc: &'static str,
+}
+
+impl std::fmt::Display for RpcNotServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the daemon does not serve {}", self.rpc)
+    }
+}
+
+impl std::error::Error for RpcNotServed {}
+
 /// A daemon reply that did not decode. Its message is [`decode_context`]'s,
 /// quoting the reply, and its source is the decoder's error, so the error a
 /// person sees reads as it always has. The reply can hold user content (a
@@ -1552,7 +1576,7 @@ pub fn span_status_description(error: &anyhow::Error) -> String {
 pub use minimald_rpc::{SKEW_OVERRIDE_VAR, UNVERSIONED_DAEMON, version_skew_message};
 
 /// Whether the operator asked for a skewed pair to be driven anyway.
-fn skew_override_set() -> bool {
+pub fn skew_override_set() -> bool {
     std::env::var_os(SKEW_OVERRIDE_VAR).is_some_and(|v| !v.is_empty())
 }
 

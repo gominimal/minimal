@@ -338,11 +338,12 @@ fn every_daemon_connection_is_classified() {
             "cmd/session.rs::cmd_session_setup_zed = gated",
             // The dashboard's activation is the same multi-step mutation as
             // `cmd_session`'s, so it carries the same gate on its own create.
-            // Its two discovery connections are gated too: the dashboard opens
-            // on the same terms `min ls` does (see `dash::rpc`).
+            // Its two discovery connections are gated too, each on its own
+            // connection: a provider of another build is shown as refused and
+            // never driven, and the others open (see `dash::rpc`).
             "dash/rpc.rs::activate = gated",
-            "dash/rpc.rs::connect_missing = gated",
-            "dash/rpc.rs::discover = gated",
+            "dash/rpc.rs::connect_missing_gated = gated",
+            "dash/rpc.rs::discover_gated = gated",
             "diag/net.rs::probe_socket = ungated",
             // Test-only: the BEP-063 mint tests register keys with a proxy
             // control socket they serve themselves, so no daemon is involved.
@@ -10591,6 +10592,153 @@ async fn host_stop_force_forces_boxes_and_daemon_when_daemon_does_not_answer() {
         "{err:#}"
     );
     holder.abort();
+}
+
+/// A harness daemon at `local0` that refuses the box RPCs, as a native
+/// daemon of an older release (0.7.x) does: it serves `Shutdown` but not
+/// `ListBoxes` or `StopBox`.
+async fn older_native_daemon(state: &tempfile::TempDir) -> minimald::test_harness::TestServer {
+    use minimald_rpc::OneshotSshRpc as _;
+    let sock = state.path().join("providers/local-minimald0/ssh.sock");
+    let server = minimald::test_harness::TestServer::new().await;
+    server
+        .set_unserved_rpcs(vec![
+            minimald_rpc::ListBoxes::NAME,
+            minimald_rpc::StopBox::NAME,
+        ])
+        .await;
+    server.listen_on_uds(&sock).await;
+    server
+}
+
+/// gominimal/minimal#4131: `min host stop` on a native daemon that does not
+/// serve the box listing sends the daemon stop alone, as `min stop` did, and
+/// does not wait out the listing's deadline. With no box running, the plain
+/// stop stops the daemon.
+#[tokio::test]
+async fn host_stop_stops_an_older_native_daemon_with_no_box() {
+    let state = state_with_host_dirs(&["local-minimald0"]);
+    let server = older_native_daemon(&state).await;
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    let args = HostStopArgs {
+        host: "local0".to_owned(),
+        force: false,
+    };
+    cmd::hosts::cmd_host_stop(&host_globals(state.path()), &args, &mut out)
+        .await
+        .expect("host stop stops the daemon");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Stopped the daemon on local0.\n"
+    );
+    assert!(server.state.sessions_manager().await.is_shutting_down());
+    assert!(
+        started.elapsed() < client::RPC_TIMEOUT,
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+/// gominimal/minimal#4131: with a box running on a native daemon that
+/// cannot list its boxes, the plain stop is never forced: the daemon refuses,
+/// and the refusal names `--force`. `--force` then stops the daemon.
+#[tokio::test]
+async fn host_stop_refuses_an_older_native_daemon_with_boxes_until_forced() {
+    let state = state_with_host_dirs(&["local-minimald0"]);
+    let server = older_native_daemon(&state).await;
+    // A box with a live shell refuses an unforced stop. This harness runs
+    // no shell, so it answers as such a daemon does.
+    server.set_boxes_busy(true).await;
+
+    let mut out = Vec::new();
+    let plain = HostStopArgs {
+        host: "local0".to_owned(),
+        force: false,
+    };
+    let err = cmd::hosts::cmd_host_stop(&host_globals(state.path()), &plain, &mut out)
+        .await
+        .expect_err("a daemon with a box running refuses the plain stop");
+    assert_eq!(
+        format!("{err:#}"),
+        "the daemon on local0 did not stop, because boxes are running on it. \
+         This daemon cannot list its boxes, so `min host stop` did not stop them first. \
+         Run `min host stop local0 --force` to stop the daemon and end its boxes."
+    );
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert!(
+        !server.state.sessions_manager().await.is_shutting_down(),
+        "the plain stop must not force"
+    );
+
+    let forced = HostStopArgs {
+        host: "local0".to_owned(),
+        force: true,
+    };
+    cmd::hosts::cmd_host_stop(&host_globals(state.path()), &forced, &mut out)
+        .await
+        .expect("host stop --force stops the daemon");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Stopped the daemon on local0.\n"
+    );
+    assert!(server.state.sessions_manager().await.is_shutting_down());
+}
+
+/// A native daemon that connects but never answers is still one that does
+/// not answer: `min host stop`, plain or forced, ends with exit 7 and sends
+/// it no daemon stop.
+#[tokio::test]
+async fn host_stop_on_a_native_daemon_that_does_not_answer_is_unreachable() {
+    let state = state_with_host_dirs(&["local-minimald0"]);
+    let sock = state.path().join("providers/local-minimald0/ssh.sock");
+    // Accepts each connection and holds it open, and never writes a byte.
+    let listener = tokio::net::UnixListener::bind(&sock).expect("the socket binds");
+    let holder = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    for force in [false, true] {
+        let args = HostStopArgs {
+            host: "local0".to_owned(),
+            force,
+        };
+        let err = cmd::hosts::cmd_host_stop(&host_globals(state.path()), &args, &mut Vec::new())
+            .await
+            .expect_err("a daemon that does not answer is not stopped");
+        assert!(
+            err.downcast_ref::<client::box_registration::HostUnreachable>()
+                .is_some(),
+            "force={force}: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("the daemon on local0 does not answer."),
+            "force={force}: {err:#}"
+        );
+    }
+    holder.abort();
+}
+
+/// A daemon that refuses an RPC's subsystem request does not serve that
+/// RPC, and neither does one that closes the channel without a byte. Both
+/// still count as unanswered for the callers that only ask that. A timeout
+/// is unanswered, but not "not served".
+#[test]
+fn an_unserved_rpc_is_told_from_a_daemon_that_does_not_answer() {
+    use minimald_rpc::OneshotSshRpc as _;
+    let refused = anyhow::Error::new(client::RpcNotServed {
+        rpc: minimald_rpc::ListBoxes::NAME,
+    })
+    .context("ListBoxes RPC failed");
+    assert!(cmd::rpc_not_served(&refused));
+    assert!(cmd::rpc_unanswered(&refused));
+    let closed = anyhow::anyhow!("decode response for ListBoxes (daemon replied: )");
+    assert!(cmd::rpc_not_served(&closed));
+    let timed_out = anyhow::anyhow!("ListBoxes RPC timed out after 60s");
+    assert!(!cmd::rpc_not_served(&timed_out));
+    assert!(cmd::rpc_unanswered(&timed_out));
 }
 
 /// BCLI-049: only a timeout or a lost connection is a daemon that did not
