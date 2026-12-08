@@ -136,7 +136,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_bad_argument_before_create
     <!-- unwanted; the argument check reads only the host's `minimal.toml`, so it runs before any box exists -->
-  - IF the entry's command is `cmdcmd`, is empty, or does not evaluate, THEN THE SYSTEM SHALL fail with exit 3, name the task, and create nothing.
+  - IF the entry's task sets `cmdcmd`, which the load refuses (BOX-076), or its command is empty or does not evaluate, THEN THE SYSTEM SHALL fail with exit 3, name the task, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_task_with_no_command_before_create
     verify: cargo nextest run -p minimal task_run_refuses_a_task_whose_command_does_not_evaluate

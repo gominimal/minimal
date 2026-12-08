@@ -3068,6 +3068,11 @@ pub(crate) struct SelectedLoadouts {
     /// (BOX-241). `check_project` fills it, so the grant checks, the mint and
     /// the stored spec read one expansion (BOX-244).
     pub(crate) service_facts: mfile::expand::ServiceFacts,
+    /// The variables of the grants that a run that cannot ask leaves out of
+    /// its box (BEP-108). `check_project` fills it, and the expansion drops
+    /// each one from the spec's `secrets`, so the grant checks, the mint and
+    /// the stored spec leave it out alike (BOX-244).
+    pub(crate) left_out_grants: std::collections::BTreeSet<String>,
 }
 
 impl SelectedLoadouts {
@@ -3205,7 +3210,9 @@ pub(crate) fn put_spec_hooks(
 /// selected loadout that conflicts with the project refuses the start
 /// here, before the box is created (BOX-183).
 ///
-/// `None` for a project with no `minimal.toml`.
+/// `None` for a project with no `minimal.toml` and no selected loadout.
+/// With a selected loadout and no `minimal.toml`, the loadouts expand over
+/// the implicit default entry.
 ///
 /// # Errors
 ///
@@ -3237,8 +3244,13 @@ pub(crate) fn session_box_expansion_with_rules(
     selected: &SelectedLoadouts,
     global: Option<&GlobalArgs>,
 ) -> anyhow::Result<Option<BoxEntryExpansion>> {
-    let Some(bytes) = project_file_bytes(project)? else {
-        return Ok(None);
+    // With no project file, a selected loadout still expands over the
+    // implicit default entry, as an empty `minimal.toml` would, so its
+    // services, hosts and grants reach the box.
+    let bytes = match project_file_bytes(project)? {
+        Some(bytes) => bytes,
+        None if !selected.loadouts.is_empty() => Vec::new(),
+        None => return Ok(None),
     };
     let entries =
         mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
@@ -3369,6 +3381,16 @@ pub(crate) fn box_entry(
     whole.service_facts = selected.service_facts;
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
+    // BEP-108: a grant that a run that cannot ask leaves out is not in the
+    // box's spec. The service's hosts stay.
+    if !selected.left_out_grants.is_empty()
+        && let Some(toml::Value::Table(secrets)) = full.spec.get_mut("secrets")
+    {
+        secrets.retain(|variable, _| !selected.left_out_grants.contains(variable));
+        if secrets.is_empty() {
+            full.spec.remove("secrets");
+        }
+    }
     // With hooks off (`--no-hooks`), the spec carries no hook.
     if !hooks_enabled {
         full.spec.remove("lifecycle_hooks");
@@ -6262,6 +6284,7 @@ pub(crate) fn service_facts_for(
         // for the box's own `uses` by [`with_github_sign_in`], and false for
         // a box that ends with its run ([`check_project_with`]).
         github_grant: proxy_registers_box(daemon_host_kind(global), network),
+        loadout_github_grant: true,
     }
 }
 
@@ -6275,8 +6298,9 @@ fn proxy_registers_box(kind: paths::HostKind, network: boxes::NetworkMode) -> bo
 }
 
 /// `facts` with [`mfile::expand::ServiceFacts::github_grant`] set for a box
-/// whose own `network.uses` is `uses` (BEP-104). With no sign-in held, a
-/// service there that gives the GitHub sign-in adds its hosts and no grant,
+/// whose own `network.uses` and selected loadouts' `network.uses` together
+/// are `uses` (BEP-104). With no sign-in held, a service there that gives
+/// the GitHub sign-in adds its hosts and no grant,
 /// so the box starts without the token. `keychain` is read only when such a
 /// service is listed and a proxy serves the box, and only the sign-in's
 /// metadata. A keychain that cannot be read leaves the grant in, so the
@@ -6298,6 +6322,275 @@ pub(crate) fn with_github_sign_in(
         facts.github_grant = sign_in_held(keychain).unwrap_or(true);
     }
     facts
+}
+
+/// What became of a selected loadout's GitHub grant before the expansion
+/// (BEP-108).
+#[derive(Debug, Default)]
+pub(crate) struct LoadoutGithub {
+    /// The lines that tell the person the grant is left out, or `None` when
+    /// it is not.
+    pub(crate) note: Option<Vec<String>>,
+    /// The grant's variable and credential when the person approved it at
+    /// the question here. The creation's approval does not ask again for
+    /// that variable while it still holds that credential.
+    pub(crate) approved: Option<(String, boxes::credential_rules::Credential)>,
+}
+
+/// `secrets` without the grant of `approved`'s variable, when that grant
+/// still holds `approved`'s credential. A variable the project now declares
+/// with another credential stays, so the approval decides it.
+fn drop_approved(
+    secrets: &mut boxes::core::bep::SecretGrants,
+    (variable, approved): &(String, boxes::credential_rules::Credential),
+) {
+    let same = crate::credential_approval::credentials(secrets)
+        .iter()
+        .any(|(held, credential)| held == variable && credential == approved);
+    if same {
+        secrets.remove(variable);
+    }
+}
+
+/// `facts` with [`mfile::expand::ServiceFacts::loadout_github_grant`]
+/// decided for a GitHub grant that only a selected loadout asks for
+/// (BEP-108). The project's own `uses` and a `[secrets]` grant the project
+/// declares keep the creation's approval and its refusals.
+///
+/// - A rule or default that allows the sign-in for the project keeps it.
+/// - One that denies it leaves the grant out.
+/// - An undecided sign-in is asked about here through `ask`: a yes keeps it
+///   and a no leaves it out. With no `ask`, the creation cannot ask, and it
+///   is left out.
+///
+/// A grant left out leaves the service's hosts in, so the box starts
+/// without the token instead of being refused. A policy that does not read
+/// leaves the grant in, so the approval reports the error.
+///
+/// # Errors
+///
+/// An error of `ask`, and an approval refusal other than a no.
+pub(crate) fn loadout_github_grant(
+    mut facts: mfile::expand::ServiceFacts,
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+    own_uses: &[String],
+    selected: &SelectedLoadouts,
+    ask: Option<crate::credential_approval::Ask<'_>>,
+) -> anyhow::Result<(mfile::expand::ServiceFacts, LoadoutGithub)> {
+    use crate::credential_approval as approval;
+    let unchanged = |facts| Ok((facts, LoadoutGithub::default()));
+    if !(facts.proxy_serves && facts.github_grant) {
+        return unchanged(facts);
+    }
+    let gives_sign_in = |name: &str| {
+        boxes::core::services::service(name).filter(|service| {
+            matches!(
+                service.secret,
+                boxes::core::services::ServiceSecret::Module { module: "github" }
+            )
+        })
+    };
+    if own_uses.iter().any(|name| gives_sign_in(name).is_some()) {
+        return unchanged(facts);
+    }
+    let Some((loadout, service)) = selected.layers().ok().and_then(|layers| {
+        layers.into_iter().find_map(|layer| {
+            let service = layer
+                .table
+                .get("network")
+                .and_then(|network| network.get("uses"))
+                .and_then(toml::Value::as_array)?
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .find_map(gives_sign_in)?;
+            Some((layer.name, service))
+        })
+    }) else {
+        return unchanged(facts);
+    };
+    let Some((variable, grant)) = mfile::expand::service_grant(service) else {
+        return unchanged(facts);
+    };
+    let declared = session_box_expansion(project, entry, true, &SelectedLoadouts::default())
+        .ok()
+        .flatten()
+        .is_some_and(|expanded| {
+            expanded
+                .spec
+                .get("secrets")
+                .is_some_and(|secrets| secrets.get(variable).is_some())
+        });
+    if declared {
+        return unchanged(facts);
+    }
+    // A service the box cannot take, such as under `--deny-all-egress`,
+    // gives no grant, so there is nothing to decide.
+    let with_loadouts = SelectedLoadouts {
+        service_facts: facts,
+        ..selected.clone()
+    };
+    let fits = session_box_expansion(project, entry, true, &with_loadouts)
+        .ok()
+        .flatten()
+        .is_some_and(|expanded| {
+            expanded
+                .spec
+                .get("secrets")
+                .is_some_and(|secrets| secrets.get(variable).is_some())
+        });
+    if !fits {
+        return unchanged(facts);
+    }
+    let policy_path = crate::config::user_policy_path(global);
+    let organization = std::path::Path::new(crate::config::ORGANIZATION_CONFIG_PATH);
+    let home = ::dirs::home_dir().unwrap_or_default();
+    let Ok((user, organization_rules)) = approval::read_tables(&policy_path, organization, &home)
+    else {
+        return unchanged(facts);
+    };
+    let root = crate::cmd::project::resolve_upload_root_quiet(project)
+        .unwrap_or_else(|_| project.to_path_buf());
+    let project = approval::project_of(root.as_std_path());
+    let tables = approval::Tables {
+        user: &user,
+        organization: &organization_rules,
+        policy_path: &policy_path,
+        organization_path: organization,
+    };
+    let credential = approval::github_sign_in();
+    let decision = approval::decision_for(&credential, &project, &tables);
+    let shown = project
+        .main_root
+        .as_ref()
+        .unwrap_or(&project.root)
+        .display();
+    let policy = policy_path.display();
+    let mut lines = vec![
+        "This box starts without your GitHub token.".to_owned(),
+        format!("The loadout {loadout} names the github service."),
+    ];
+    match (decision.action, ask) {
+        (boxes::credential_rules::CredentialAction::Allow, _) => return unchanged(facts),
+        (boxes::credential_rules::CredentialAction::Deny, _) => lines.push(format!(
+            "{} denies your GitHub sign-in for {shown}.",
+            approval::decided_by(&decision.source, &tables)
+        )),
+        (boxes::credential_rules::CredentialAction::Ask, Some(ask)) => {
+            let grants = boxes::core::bep::deserialize_project_secrets(toml::Value::Table(
+                toml::Table::from_iter([(variable.to_owned(), toml::Value::Table(grant))]),
+            ))
+            .map_err(|error| ProjectFileInvalid {
+                error: mfile::Error::Format(error),
+            })?;
+            let askers = std::collections::BTreeMap::from([(
+                variable.to_owned(),
+                approval::Asker {
+                    who: format!(
+                        "the loadout {loadout}, through its service {},",
+                        service.name
+                    ),
+                    loadout: Some(loadout.clone()),
+                    hosts: service_host_set(service),
+                },
+            )]);
+            let asked = approval::approve(
+                &grants,
+                &project,
+                &tables,
+                None,
+                &askers,
+                ask,
+                &mut |rule, error| approval::report_unsaved(&policy_path, rule, error),
+            );
+            match asked {
+                Ok(()) => {
+                    return Ok((
+                        facts,
+                        LoadoutGithub {
+                            note: None,
+                            approved: Some((variable.to_owned(), credential)),
+                        },
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<approval::CredentialRefusal>(),
+                        Some(approval::CredentialRefusal::Declined { .. })
+                    ) =>
+                {
+                    lines.push(format!(
+                        "You did not approve your GitHub sign-in for {shown}."
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        (boxes::credential_rules::CredentialAction::Ask, None) => {
+            if matches!(
+                decision.source,
+                boxes::credential_rules::Source::Rule { .. }
+            ) {
+                lines.push(format!(
+                    "{} asks for your GitHub sign-in at every creation, and min cannot ask here.",
+                    approval::decided_by(&decision.source, &tables)
+                ));
+            } else if !approval::rule_can_name(&project) {
+                lines.push(format!(
+                    "No rule approves your GitHub sign-in for {shown}, and min cannot ask here."
+                ));
+                lines.push(
+                    "A rule cannot name this project, because its path holds one of the \
+                     characters * ? [ { or \\."
+                        .to_owned(),
+                );
+            } else {
+                lines.push(format!(
+                    "No rule in {policy} approves your GitHub sign-in for {shown}, and min cannot \
+                     ask here."
+                ));
+                lines.push(format!(
+                    "To give new boxes in this project the token, add these lines to {policy}:"
+                ));
+                lines.extend(approval::rule_lines(
+                    &policy_path,
+                    &approval::remembered_rule(&project, &credential, true),
+                ));
+            }
+        }
+    }
+    facts.loadout_github_grant = false;
+    Ok((
+        facts,
+        LoadoutGithub {
+            note: Some(lines),
+            approved: None,
+        },
+    ))
+}
+
+/// The services that the selected loadouts name in `network.uses`, in
+/// selection order.
+pub(crate) fn selected_loadout_uses(selected: &SelectedLoadouts) -> Vec<String> {
+    selected
+        .layers()
+        .map(|layers| {
+            layers
+                .iter()
+                .filter_map(|layer| {
+                    layer
+                        .table
+                        .get("network")
+                        .and_then(|network| network.get("uses"))
+                        .and_then(toml::Value::as_array)
+                })
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a selected loadout names a service whose secret is a stored value,
@@ -6344,6 +6637,7 @@ fn selected_loadouts_for(
         loadouts: loadouts::resolve_active_loadouts(selection, &cfg, global)?.loadouts,
         ignore: Some(config::read_user_policy(global)?.vars().ignore().clone()),
         service_facts: mfile::expand::ServiceFacts::default(),
+        left_out_grants: std::collections::BTreeSet::new(),
     })
 }
 
@@ -6428,6 +6722,9 @@ pub(crate) struct ProjectChecks {
     /// The table of minimal.toml whose `network.mode` the box took, such
     /// as `[tasks.build]`. `None` when `--network` or the default set it.
     pub(crate) mode_layer: Option<String>,
+    /// The grants a run that cannot ask leaves out of its box, and the note
+    /// that says so (BEP-108).
+    pub(crate) left_out: LeftOutGrants,
 }
 
 /// The `CheckProject` step of a create from the entry `entry` of the
@@ -6511,19 +6808,83 @@ pub(crate) fn check_project_with(
     // BOX-241, BOX-244: what decides whether a loadout's service fits the
     // box, then the one expansion that includes the selected loadouts. The
     // grant checks below, the mint and the stored spec read it.
-    let facts = service_facts_for(
-        global,
-        args.egress.deny_all_egress,
-        store,
-        network.into(),
-        proxy_serves,
-        selected_need_native_store(selected),
-        proxy,
+    let service_facts = with_github_sign_in(
+        service_facts_for(
+            global,
+            args.egress.deny_all_egress,
+            store,
+            network.into(),
+            proxy_serves,
+            selected_need_native_store(selected),
+            proxy,
+        ),
+        &project_egress
+            .uses
+            .iter()
+            .cloned()
+            .chain(selected_loadout_uses(selected))
+            .collect::<Vec<_>>(),
+        &*proxy.keychain,
     );
-    let service_facts = with_github_sign_in(facts, &project_egress.uses, &*proxy.keychain);
+    // BEP-108: a GitHub grant that only a selected loadout asks for is
+    // decided here, so a no, a deny or a question nobody can answer leaves
+    // the grant out instead of refusing the box.
+    let can_ask_approval = prompts == ProjectPrompts::Terminal
+        && !global.no_input
+        && crate::can_prompt_interactively();
+    let mut ask_at_terminal = crate::credential_approval::ask_at_terminal;
+    let ask: Option<crate::credential_approval::Ask<'_>> = if can_ask_approval {
+        Some(&mut ask_at_terminal)
+    } else {
+        None
+    };
+    let (service_facts, loadout_github) = loadout_github_grant(
+        service_facts,
+        global,
+        project,
+        entry,
+        &project_egress.uses,
+        selected,
+        ask,
+    )?;
+    if let Some(lines) = &loadout_github.note {
+        // At a terminal the shell's first paint would hide the lines, and
+        // the person has just answered, so they go to the log.
+        if can_ask_approval || prompts == ProjectPrompts::Dashboard {
+            tracing::info!(note = %lines.join("\n"), "a loadout's GitHub grant is left out");
+        } else {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        }
+    }
     let selected = SelectedLoadouts {
         service_facts,
         ..selected.clone()
+    };
+    let can_ask = can_ask_approval;
+    // BEP-108: a run that cannot ask leaves out a grant that nothing
+    // decides and that only a selected loadout or a service of
+    // `network.uses` gives, instead of refusing the run. The checks below,
+    // the mint and the stored spec all leave it out.
+    let left_out = if ends_with_run && !can_ask {
+        undecided_grants_left_out(
+            global,
+            project,
+            entry,
+            &selected,
+            project_egress.uses_layer.as_deref(),
+        )?
+    } else {
+        LeftOutGrants::default()
+    };
+    // A run prints the note, as no box shell follows.
+    for line in &left_out.note {
+        eprintln!("{line}");
+    }
+    let selected = SelectedLoadouts {
+        left_out_grants: left_out.variables.clone(),
+        ..selected
     };
     let (project_bep, project_secrets, project_env, project_quic443) =
         project_bep_and_grants(project, entry, &selected)?;
@@ -6645,9 +7006,6 @@ pub(crate) fn check_project_with(
     )?;
     // BEP-034/035/036: each store reference needs a rule that admits
     // it, inside the box's egress, before anything is created.
-    let can_ask = prompts == ProjectPrompts::Terminal
-        && !global.no_input
-        && crate::can_prompt_interactively();
     // BEP-032: each accepted reference gets a store handle, sealed
     // as a `store` member at the mint below.
     let accepted_store_rules = check_store_grants(
@@ -6694,19 +7052,19 @@ pub(crate) fn check_project_with(
         uses_layer.as_deref(),
         &secrets_table,
     );
-    approve_credentials(
-        global,
-        &approval_root,
-        &project_secrets,
-        cannot_ask,
-        &askers,
-    )?;
+    // A loadout's GitHub grant the person approved above is not asked again.
+    let mut to_approve = project_secrets.clone();
+    if let Some(approved) = &loadout_github.approved {
+        drop_approved(&mut to_approve, approved);
+    }
+    approve_credentials(global, &approval_root, &to_approve, cannot_ask, &askers)?;
     Ok(ProjectChecks {
         policy,
         github_grants,
         store_grants,
         service_facts,
         mode_layer,
+        left_out,
     })
 }
 
@@ -6881,6 +7239,164 @@ fn grant_askers(
             (variable.clone(), asker)
         })
         .collect()
+}
+
+/// The grants a run that cannot ask leaves out of its box, and the lines
+/// that tell the person (BEP-108).
+#[derive(Debug, Default)]
+pub(crate) struct LeftOutGrants {
+    /// The variable of each grant left out.
+    pub(crate) variables: std::collections::BTreeSet<String>,
+    /// The lines of the note, printed on stderr. Empty when nothing is left
+    /// out.
+    pub(crate) note: Vec<String>,
+}
+
+/// The grants of the box of a run that cannot ask, from the entry `entry`
+/// of the project at `project` with `selected`, that the run leaves out
+/// (BEP-108). A credential is left out when no rule or default decides it
+/// for the project, and each variable that holds it comes from a service:
+/// one that a selected loadout names, or one of the box's own
+/// `network.uses`, which `uses_layer` sets. A credential that the project's
+/// `[secrets]` or the entry's own table declares is not left out, so the
+/// approval refuses the run as before. The service's hosts stay.
+///
+/// A policy that does not read leaves every grant in, so the approval
+/// reports the error.
+///
+/// # Errors
+///
+/// A project file that does not expand, or `[secrets]` that do not read.
+fn undecided_grants_left_out(
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+    selected: &SelectedLoadouts,
+    uses_layer: Option<&str>,
+) -> anyhow::Result<LeftOutGrants> {
+    use crate::credential_approval as approval;
+    let mut left_out = LeftOutGrants::default();
+    let Some(expanded) = session_box_expansion(project, entry, true, selected)? else {
+        return Ok(left_out);
+    };
+    let secrets = match expanded.spec.get("secrets") {
+        Some(value) => {
+            boxes::core::bep::deserialize_project_secrets(value.clone()).map_err(|error| {
+                ProjectFileInvalid {
+                    error: mfile::Error::Format(error),
+                }
+            })?
+        }
+        None => return Ok(left_out),
+    };
+    // The service that gives `variable`, in words, or `None` for a grant
+    // that the project declares.
+    let given_by = |variable: &str| -> Option<String> {
+        if let Some(derived) = expanded
+            .derived_grants
+            .iter()
+            .find(|d| d.variable == variable && !d.declared_instead)
+        {
+            return Some(format!(
+                "{} names the service {} in network.uses.",
+                declared_in(uses_layer.unwrap_or(mfile::MFILE_NAME)),
+                derived.service
+            ));
+        }
+        expanded
+            .loadout_services
+            .iter()
+            .find(|l| l.grant.as_deref() == Some(variable))
+            .map(|l| format!("The loadout {} names the service {}.", l.loadout, l.service))
+    };
+    let policy_path = crate::config::user_policy_path(global);
+    let organization = std::path::Path::new(crate::config::ORGANIZATION_CONFIG_PATH);
+    let home = ::dirs::home_dir().unwrap_or_default();
+    let Ok((user, organization_rules)) = approval::read_tables(&policy_path, organization, &home)
+    else {
+        return Ok(left_out);
+    };
+    let root = crate::cmd::project::resolve_upload_root_quiet(project)
+        .unwrap_or_else(|_| project.to_path_buf());
+    let project = approval::project_of(root.as_std_path());
+    let tables = approval::Tables {
+        user: &user,
+        organization: &organization_rules,
+        policy_path: &policy_path,
+        organization_path: organization,
+    };
+    // One decision for each distinct credential, with every variable that
+    // holds it, as the approval decides them.
+    let mut credentials: Vec<(Vec<String>, boxes::credential_rules::Credential)> = Vec::new();
+    for (variable, credential) in approval::credentials(&secrets) {
+        match credentials
+            .iter_mut()
+            .find(|(_, seen)| seen.same_as(&credential))
+        {
+            Some((variables, _)) => variables.push(variable),
+            None => credentials.push((vec![variable], credential)),
+        }
+    }
+    let shown = project
+        .main_root
+        .as_ref()
+        .unwrap_or(&project.root)
+        .display();
+    let policy = policy_path.display();
+    for (variables, credential) in credentials {
+        let decision = approval::decision_for(&credential, &project, &tables);
+        if decision.action != boxes::credential_rules::CredentialAction::Ask {
+            continue;
+        }
+        let Some(givers) = variables
+            .iter()
+            .map(|variable| given_by(variable))
+            .collect::<Option<Vec<String>>>()
+        else {
+            continue;
+        };
+        let vars = variables.join(", ");
+        left_out
+            .note
+            .push(format!("This box starts without the credential {vars}."));
+        for giver in givers {
+            if !left_out.note.contains(&giver) {
+                left_out.note.push(giver);
+            }
+        }
+        if matches!(
+            decision.source,
+            boxes::credential_rules::Source::Rule { .. }
+        ) {
+            left_out.note.push(format!(
+                "{} asks for the credential {vars} at every creation, and min cannot ask here.",
+                approval::decided_by(&decision.source, &tables)
+            ));
+        } else if !approval::rule_can_name(&project) {
+            left_out.note.push(format!(
+                "No rule approves the credential {vars} for {shown}, and min cannot ask here."
+            ));
+            left_out.note.push(
+                "A rule cannot name this project, because its path holds one of the \
+                 characters * ? [ { or \\."
+                    .to_owned(),
+            );
+        } else {
+            left_out.note.push(format!(
+                "No rule in {policy} approves the credential {vars} for {shown}, and min \
+                 cannot ask here."
+            ));
+            left_out.note.push(format!(
+                "To give new boxes in this project the credential, add these lines to {policy}:"
+            ));
+            left_out.note.extend(approval::rule_lines(
+                &policy_path,
+                &approval::remembered_rule(&project, &credential, true),
+            ));
+        }
+        left_out.variables.extend(variables);
+    }
+    Ok(left_out)
 }
 
 /// What the loadout prep of a create does with lifecycle hooks: nothing
@@ -7126,6 +7642,7 @@ pub(crate) async fn activate_box(
         store_grants,
         service_facts,
         mode_layer,
+        left_out,
     } = ActivationStep::CheckProject
         .run(async {
             check_project_with(
@@ -7240,6 +7757,8 @@ pub(crate) async fn activate_box(
                 ignore: Some(inputs.user_policy.vars().ignore().clone()),
                 // BOX-244: the facts check_project decided with.
                 service_facts,
+                // BEP-108: the grants check_project left out.
+                left_out_grants: left_out.variables.clone(),
             };
 
             // Scaffold-offer a missing `minimal.toml` only after the loadouts
@@ -10390,6 +10909,194 @@ mod tests {
         assert!(!selected_need_native_store(&SelectedLoadouts::default()));
     }
 
+    /// The user policy text of one rule for the GitHub sign-in in `root`.
+    fn github_rule(root: &std::path::Path, action: &str) -> String {
+        format!(
+            "[credential-rules]\nrules = [{{ project = \"{}\", credential = \
+             {{ source = \"broker\", mode = \"user\", scopes = [\"github:user-token\"] }}, \
+             action = \"{action}\" }}]\n",
+            root.display()
+        )
+    }
+
+    // An approval given at the loadout's question covers the variable only
+    // while it holds the approved credential.
+    #[test]
+    fn drop_approved_keeps_a_variable_that_changed_credential() {
+        let grants = |table: &str| -> boxes::core::bep::SecretGrants {
+            boxes::core::bep::deserialize_project_secrets(toml::Value::Table(
+                toml::from_str(table).unwrap(),
+            ))
+            .unwrap()
+        };
+        let approved = (
+            "GH_TOKEN".to_owned(),
+            crate::credential_approval::github_sign_in(),
+        );
+        let mut derived = grants(
+            "[GH_TOKEN]\nsource = \"broker\"\nmode = \"user\"\nscopes = [\"github:user-token\"]\n",
+        );
+        drop_approved(&mut derived, &approved);
+        assert!(derived.is_empty());
+        let mut changed =
+            grants("[GH_TOKEN]\nsource = \"store\"\nstore = \"keychain\"\nid = \"deploy-token\"\n");
+        drop_approved(&mut changed, &approved);
+        assert!(changed.contains_key("GH_TOKEN"));
+    }
+
+    // BEP-108: a GitHub grant that only a selected loadout asks for is left
+    // out, with a note, when the creation cannot ask, when the person says
+    // no, or when a rule denies it. A yes keeps it and is not asked again.
+    // The box's own `uses` keeps the creation's approval.
+    #[test]
+    fn loadout_github_grant_is_left_out_unless_approved() {
+        use crate::credential_approval::{Answer, Question};
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let canonical = std::fs::canonicalize(project.path()).unwrap();
+        let policy = config.path().join("minimal/user_policy.toml");
+        std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let selected = SelectedLoadouts {
+            loadouts: vec![tool_loadout("[\"github\"]")],
+            ..Default::default()
+        };
+        let facts = mfile::expand::ServiceFacts::default();
+        let decide = |own: &[String],
+                      selected: &SelectedLoadouts,
+                      ask: Option<crate::credential_approval::Ask<'_>>| {
+            loadout_github_grant(facts, &global, root, None, own, selected, ask).expect("decides")
+        };
+
+        // Undecided, and the creation cannot ask.
+        let (left, out) = decide(&[], &selected, None);
+        assert!(!left.loadout_github_grant);
+        assert!(left.github_grant, "the box's own uses is not affected");
+        let note = out.note.expect("the note").join("\n");
+        assert!(
+            note.starts_with(
+                "This box starts without your GitHub token.\n\
+                 The loadout tool names the github service.\n"
+            ),
+            "{note}"
+        );
+        assert!(note.contains("github:user-token"), "{note}");
+
+        // Undecided at a terminal: a no leaves it out, a yes keeps it.
+        let mut no = |_: &Question| -> anyhow::Result<Answer> {
+            Ok(Answer {
+                approve: false,
+                remember: false,
+            })
+        };
+        let (left, out) = decide(&[], &selected, Some(&mut no));
+        assert!(!left.loadout_github_grant);
+        let note = out.note.expect("the note").join("\n");
+        assert!(
+            note.contains("You did not approve your GitHub sign-in"),
+            "{note}"
+        );
+        let mut yes = |_: &Question| -> anyhow::Result<Answer> {
+            Ok(Answer {
+                approve: true,
+                remember: false,
+            })
+        };
+        let (kept, out) = decide(&[], &selected, Some(&mut yes));
+        assert!(kept.loadout_github_grant && out.note.is_none());
+        assert_eq!(
+            out.approved,
+            Some((
+                "GH_TOKEN".to_owned(),
+                crate::credential_approval::github_sign_in()
+            ))
+        );
+
+        // A service the box cannot take is not asked about.
+        let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
+        let denied = mfile::expand::ServiceFacts {
+            deny_all_egress: true,
+            ..facts
+        };
+        let (kept, out) = loadout_github_grant(
+            denied,
+            &global,
+            root,
+            None,
+            &[],
+            &selected,
+            Some(&mut never),
+        )
+        .unwrap();
+        assert!(kept.loadout_github_grant && out.note.is_none() && out.approved.is_none());
+
+        // The box's own uses, or no loadout naming the service: unchanged.
+        let own = ["github".to_owned()];
+        let (kept, out) = decide(&own, &selected, None);
+        assert!(kept.loadout_github_grant && out.note.is_none());
+        let (kept, out) = decide(&[], &SelectedLoadouts::default(), None);
+        assert!(kept.loadout_github_grant && out.note.is_none());
+
+        // A rule that denies it leaves it out, at a terminal too.
+        std::fs::write(&policy, github_rule(&canonical, "deny")).unwrap();
+        let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
+        for can_ask in [false, true] {
+            let ask: Option<crate::credential_approval::Ask<'_>> =
+                if can_ask { Some(&mut never) } else { None };
+            let (left, out) = decide(&[], &selected, ask);
+            assert!(!left.loadout_github_grant, "{can_ask}");
+            let note = out.note.expect("the note").join("\n");
+            assert!(note.contains("denies your GitHub sign-in"), "{note}");
+        }
+
+        // A rule that asks names itself, and no allow rule is offered.
+        std::fs::write(&policy, github_rule(&canonical, "ask")).unwrap();
+        let (left, out) = decide(&[], &selected, None);
+        assert!(!left.loadout_github_grant);
+        let note = out.note.expect("the note").join("\n");
+        assert!(
+            note.contains("asks for your GitHub sign-in at every creation"),
+            "{note}"
+        );
+        assert!(!note.contains("add these lines"), "{note}");
+
+        // A rule that allows it keeps it.
+        std::fs::write(&policy, github_rule(&canonical, "allow")).unwrap();
+        let (kept, out) = decide(&[], &selected, None);
+        assert!(kept.loadout_github_grant && out.note.is_none());
+
+        // A path that no rule can name gets no rule to add.
+        std::fs::remove_file(&policy).unwrap();
+        let odd = project.path().join("app[old]");
+        std::fs::create_dir_all(&odd).unwrap();
+        let odd = camino::Utf8Path::from_path(&odd).unwrap();
+        let (left, out) =
+            loadout_github_grant(facts, &global, odd, None, &[], &selected, None).unwrap();
+        assert!(!left.loadout_github_grant);
+        let note = out.note.expect("the note").join("\n");
+        assert!(note.contains("A rule cannot name this project"), "{note}");
+        assert!(!note.contains("add these lines"), "{note}");
+    }
+
+    // BEP-104: the sign-in check reads the services the selected loadouts
+    // name, so a loadout's `github` service is decided as the box's own is.
+    #[test]
+    fn selected_loadout_uses_lists_each_loadouts_services() {
+        let selected = SelectedLoadouts {
+            loadouts: vec![
+                toml::from_str("name = \"gh\"\n[network]\nuses = [\"github\"]\n").unwrap(),
+                toml::from_str("name = \"claude\"\n[network]\nuses = [\"claude-code\"]\n").unwrap(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(selected_loadout_uses(&selected), ["github", "claude-code"]);
+        assert!(selected_loadout_uses(&SelectedLoadouts::default()).is_empty());
+    }
+
     // ---- BOX-240, BOX-241, BEP-109: what a selected loadout brings ----
 
     fn network_of(
@@ -10838,9 +11545,10 @@ mod tests {
         );
     }
 
-    // BEP-104: a box that ends with its run takes the GitHub grant of its
-    // own `uses`, as the same entry without a run does. With no sign-in
-    // held, the checks refuse both alike.
+    // BEP-104: a box that ends with its run derives the GitHub grant of its
+    // own `uses`, as the same entry without a run does. With no terminal and
+    // no rule, the approval refuses the box that stays up, and the run
+    // leaves the undecided grant out (BEP-108).
     #[test]
     fn a_run_takes_the_github_grant_of_its_uses() {
         let project = RunProject::new(
@@ -10848,12 +11556,18 @@ mod tests {
              network = { mode = \"host_ip\", uses = [\"github\"], \
              egress = { allow_dns_hosts = [\"x.example\"] } }\n",
         );
-        for run in [true, false] {
-            let err = project
-                .check(&mut crate::cli::ActivateArgs::unflagged(), true, run)
-                .expect_err("the entry takes the grant, which the checks refuse here");
-            assert!(err.to_string().contains("GH_TOKEN"), "run {run}: {err}");
-        }
+        // A box that stays up takes the grant, which the approval refuses
+        // here, with no terminal.
+        let err = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, false)
+            .expect_err("the entry takes the grant, which the checks refuse here");
+        assert!(err.to_string().contains("GH_TOKEN"), "{err}");
+        // A run that cannot ask leaves the undecided grant out (BEP-108).
+        let checks = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
+            .expect("the run leaves the grant out");
+        assert_eq!(checks.left_out.variables, ["GH_TOKEN".to_owned()].into());
+        assert!(checks.github_grants.is_empty());
     }
 
     // A box that ends with its run cannot be `own_ip` on a host that runs
@@ -11289,6 +12003,138 @@ mod tests {
         // With the project approved, the task passes.
         f.approve();
         check("ci").unwrap();
+    }
+
+    // BEP-108: a run that cannot ask leaves out an undecided grant that only
+    // a service of its `network.uses` or a selected loadout gives, and prints
+    // a note. A grant the task declares keeps the exit-2 refusal.
+    #[test]
+    fn a_run_that_cannot_ask_leaves_out_an_undecided_grant_it_did_not_declare() {
+        let f = LoadoutCreate::new();
+        f.rule();
+        std::fs::write(
+            f.root.join(mfile::MFILE_NAME),
+            "[tasks.uses]\nexec = [\"true\"]\nnetwork = { uses = [\"claude-code-oauth-token\"] }\n\n\
+             [tasks.tool]\nexec = [\"true\"]\nloadout_mode = \"open\"\n\n\
+             [tasks.declared]\nexec = [\"true\"]\n\n\
+             [tasks.declared.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"claude-code-oauth-token\"\n",
+        )
+        .unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(f.config.path().to_path_buf()),
+            no_input: true,
+            provider: Some(crate::Provider::LocalMinvmd),
+            ..Default::default()
+        };
+        let check = |task: &str, selected: &SelectedLoadouts| {
+            let declared = crate::task::declared_task(&f.root, task).expect("the task is declared");
+            let run = EntrypointRun {
+                command: crate::task::run_command("min task run", task, &declared, &[])
+                    .expect("the task resolves"),
+                declared,
+                verb: "min task run",
+            };
+            check_project_with(
+                &global,
+                &mut crate::cli::ActivateArgs::unflagged(),
+                &f.root,
+                Some(task),
+                None,
+                (Vec::new(), None),
+                ProjectPrompts::Terminal,
+                &EveryItemStore,
+                selected,
+                Some(true),
+                &ProxyHost::at(None, None),
+                Some(&run),
+            )
+        };
+        let policy = f.config.path().join("minimal/user_policy.toml");
+        let policy = policy.display();
+        let root = &f.root;
+        let rule = format!(
+            "  {{ project = \"{root}\", credential = {{ source = \"store\", store = \
+             \"keychain\", id = \"claude-code-oauth-token\" }}, action = \"allow\" }},"
+        );
+        let undecided = [
+            format!(
+                "No rule in {policy} approves the credential CLAUDE_CODE_OAUTH_TOKEN for \
+                 {root}, and min cannot ask here."
+            ),
+            format!(
+                "To give new boxes in this project the credential, add these lines to {policy}:"
+            ),
+            "[credential-rules]".to_owned(),
+            "rules = [".to_owned(),
+            rule.clone(),
+            "]".to_owned(),
+        ];
+        let left_out = |given_by: &str| {
+            let mut note = vec![
+                "This box starts without the credential CLAUDE_CODE_OAUTH_TOKEN.".to_owned(),
+                given_by.to_owned(),
+            ];
+            note.extend(undecided.iter().cloned());
+            note
+        };
+
+        // A service of the task's own `network.uses`.
+        let checks = check("uses", &SelectedLoadouts::default()).expect("the grant is left out");
+        assert_eq!(
+            checks.left_out.note,
+            left_out(
+                "[tasks.uses] in minimal.toml names the service claude-code-oauth-token in \
+                 network.uses."
+            )
+        );
+        assert_eq!(
+            checks.left_out.variables,
+            ["CLAUDE_CODE_OAUTH_TOKEN".to_owned()].into()
+        );
+        assert!(checks.store_grants.is_empty());
+        let left = SelectedLoadouts {
+            left_out_grants: checks.left_out.variables.clone(),
+            ..Default::default()
+        };
+        let (_, secrets, _, _) =
+            project_bep_and_grants(&f.root, Some("uses"), &left).expect("expands");
+        assert!(secrets.is_empty(), "{secrets:?}");
+
+        // A service of a selected loadout.
+        let selected = SelectedLoadouts {
+            loadouts: vec![tool_loadout("[\"claude-code-oauth-token\"]")],
+            ..Default::default()
+        };
+        let checks = check("tool", &selected).expect("the grant is left out");
+        assert_eq!(
+            checks.left_out.note,
+            left_out("The loadout tool names the service claude-code-oauth-token.")
+        );
+        assert!(checks.store_grants.is_empty());
+
+        // A grant the task declares: refused, exit 2.
+        let err = check("declared", &SelectedLoadouts::default()).unwrap_err();
+        let refused = err
+            .downcast_ref::<crate::credential_approval::CredentialRefusal>()
+            .unwrap_or_else(|| panic!("an approval refusal: {err:#}"));
+        assert_eq!(refused.exit_code(), 2);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Cannot create the box: no rule approves the credential CLAUDE_CODE_OAUTH_TOKEN \
+                 in {root}. --no-input is set, so this command cannot ask. Add this to \
+                 {policy}, and run the command again:\n\n    [credential-rules]\n    \
+                 rules = [\n    {rule}\n    ]\n"
+            )
+        );
+
+        // A rule that decides the credential leaves nothing out.
+        f.approve();
+        let checks = check("uses", &SelectedLoadouts::default()).expect("approved");
+        assert!(checks.left_out.note.is_empty());
+        assert!(checks.left_out.variables.is_empty());
+        assert_eq!(checks.store_grants.len(), 1);
     }
 
     #[test]

@@ -1069,13 +1069,12 @@ pub struct File {
     #[serde(skip)]
     box_tasks: BTreeMap<String, Task>,
     /// The `[boxes.<name>]` entries whose type's built-in root is `task`
-    /// and that do not read as a task, each with the reader's error, or
-    /// `None` when the entry sets no action key. The load keeps them out of
+    /// and that do not read as a task, each with why. The load keeps them out of
     /// the tasks and does not fail on them, so the rest of the file still
     /// serves, as `min init <entry> --type task` writes such an entry. A
     /// run of the entry refuses it ([`File::task_entry_refusal`]).
     #[serde(skip)]
-    box_task_refusals: BTreeMap<String, Option<String>>,
+    box_task_refusals: BTreeMap<String, BoxTaskRefusal>,
     /// Output definitions.
     #[serde(default)]
     pub outputs: HashMap<String, Output>,
@@ -1467,12 +1466,56 @@ impl Reader<'_> {
 /// `[tasks.<name>]` entry is sugar for `type = "task"` (BOX-046), and the
 /// file's own [`File::tasks`] holds it.
 ///
+/// Why a `[boxes.<name>]` entry whose type's built-in root is `task` is no
+/// task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoxTaskRefusal {
+    /// The entry sets no action key.
+    NoAction,
+    /// The entry sets `cmdcmd`, which the task schema no longer has.
+    RemovedCmdCmd,
+    /// The entry does not read as a task: the reader's error.
+    Unreadable(String),
+}
+
+/// The refusal of the entry `name` of the table `table` that sets `cmdcmd`,
+/// a task action key that the task schema no longer has. Exits 3.
+fn removed_cmdcmd(table: &'static str, name: &str) -> Error {
+    Error::InvalidSpecKey {
+        key: "cmdcmd".to_owned(),
+        layer: format!("`{}` in minimal.toml", error::EntryHeader(table, name)),
+        problem: SpecKeyProblem::Removed {
+            hint: expand::CMDCMD_REMOVED,
+        },
+        in_project_file: true,
+    }
+}
+
+/// Refuses a `[tasks.<name>]` table that sets `cmdcmd`, which the task
+/// schema no longer has, with the hint that names its replacement. Bytes
+/// that are not TOML pass here, so the deserialization reports them.
+fn refuse_removed_task_keys(bytes: &[u8]) -> Result<(), Error> {
+    let Ok(doc) = toml::from_slice::<toml::Table>(bytes) else {
+        return Ok(());
+    };
+    let tasks = doc
+        .get(entry::EntryTable::Tasks.key())
+        .and_then(toml::Value::as_table);
+    match tasks
+        .into_iter()
+        .flatten()
+        .find(|(_, task)| task.get("cmdcmd").is_some())
+    {
+        Some((name, _)) => Err(removed_cmdcmd(entry::EntryTable::Tasks.key(), name)),
+        None => Ok(()),
+    }
+}
+
 /// An entry table that does not read, an entry whose type does not
 /// resolve, and a broken `[box_types]` add no task here. The start of such
 /// an entry refuses it with the entry reader's error. An entry that does not
-/// read as a task comes back in the second map, with the reader's error, or
-/// `None` when it sets no action key.
-fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, Option<String>>) {
+/// read as a task comes back in the second map, with why.
+fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, BoxTaskRefusal>) {
     let mut tasks = BTreeMap::new();
     let mut refusals = BTreeMap::new();
     let Ok(entries) = entry::read_entries(bytes) else {
@@ -1485,8 +1528,12 @@ fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, Opt
         let mut body = entry.body;
         // The type is the entry's, not a task setting.
         body.remove("type");
+        if body.contains_key("cmdcmd") {
+            refusals.insert(entry.name, BoxTaskRefusal::RemovedCmdCmd);
+            continue;
+        }
         if !TaskAction::KEYS.iter().any(|key| body.contains_key(*key)) {
-            refusals.insert(entry.name, None);
+            refusals.insert(entry.name, BoxTaskRefusal::NoAction);
             continue;
         }
         match toml::Value::Table(body).try_into::<Task>() {
@@ -1494,7 +1541,10 @@ fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, Opt
                 tasks.insert(entry.name, task);
             }
             Err(error) => {
-                refusals.insert(entry.name, Some(error.message().to_owned()));
+                refusals.insert(
+                    entry.name,
+                    BoxTaskRefusal::Unreadable(error.message().to_owned()),
+                );
             }
         }
     }
@@ -1532,6 +1582,7 @@ impl File {
     /// It then reads the legacy tables (BOX-050, BOX-051, BOX-052) and
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
     fn parse(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
+        refuse_removed_task_keys(bytes)?;
         let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
         hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
         (file.box_tasks, file.box_task_refusals) = read_box_tasks(bytes);
@@ -3172,16 +3223,21 @@ impl File {
     }
 
     /// Why the `[boxes.<name>]` entry `name`, whose type's built-in root is
-    /// `task`, is no task: it sets no action key, or does not read as a
-    /// task. `None` for any other name.
+    /// `task`, is no task: it sets no action key, sets the removed
+    /// `cmdcmd`, or does not read as a task. `None` for any other name.
     #[must_use]
     pub fn task_entry_refusal(&self, name: &str) -> Option<Error> {
-        self.box_task_refusals
-            .get(name)
-            .map(|source| Error::BoxTaskEntry {
-                name: name.to_owned(),
-                source: source.clone(),
-            })
+        let source = match self.box_task_refusals.get(name)? {
+            BoxTaskRefusal::NoAction => None,
+            BoxTaskRefusal::RemovedCmdCmd => {
+                return Some(removed_cmdcmd(entry::EntryTable::Boxes.key(), name));
+            }
+            BoxTaskRefusal::Unreadable(error) => Some(error.clone()),
+        };
+        Some(Error::BoxTaskEntry {
+            name: name.to_owned(),
+            source,
+        })
     }
 
     /// The entry table that declares task `name`: `boxes` for a
@@ -3811,7 +3867,13 @@ mod tests {
             (
                 "[box_types.ci]\nextends = \"task\"\n[boxes.check]\ntype = \"ci\"\n",
                 "`[boxes.check]` in minimal.toml declares a task, and it sets no action. \
-                 Set one of `exec`, `bash`, `cmdcmd` or `echo` in `[boxes.check]`.",
+                 Set one of `exec`, `bash` or `echo` in `[boxes.check]`.",
+            ),
+            (
+                "[boxes.check]\ntype = \"task\"\ncmdcmd = [\"./list-steps\"]\n",
+                "`[boxes.check]` in minimal.toml sets `cmdcmd`, which is not a box setting. \
+                 The `cmdcmd` action was removed. Set the task's command in `exec` or `bash` \
+                 of the same table.",
             ),
             (
                 "[boxes.check]\ntype = \"task\"\nexec = \"true\"\ninteractive = \"yes\"\n",
@@ -5733,13 +5795,33 @@ mod tests {
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 
+    /// `cmdcmd` was removed from the task schema. A `[tasks.<name>]` table
+    /// that sets it, alone or beside another action, does not load: exit 3,
+    /// with the hint that names its replacement.
+    #[test]
+    fn task_with_cmdcmd_is_refused_at_load() {
+        for body in [
+            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n",
+            "[tasks.gen]\nexec = \"true\"\ncmdcmd = [\"./list-steps\"]\n",
+        ] {
+            let err = File::from_toml_bytes(body.as_bytes()).expect_err("cmdcmd is refused");
+            assert_eq!(err.exit_code(), Some(3), "{body}: {err}");
+            assert_eq!(
+                err.to_string(),
+                "`[tasks.gen]` in minimal.toml sets `cmdcmd`, which is not a box setting. \
+                 The `cmdcmd` action was removed. Set the task's command in `exec` or `bash` \
+                 of the same table.",
+                "{body}"
+            );
+        }
+    }
+
     #[test]
     fn task_with_one_action_passes_validate() {
         for action in [
             "exec = [\"echo\", \"hi\"]",
             "bash = \"echo hi\"",
             "echo = \"hi\"",
-            "cmdcmd = [\"gen\"]",
         ] {
             let file: File = toml::from_str(&format!("[tasks.one]\n{action}\n")).unwrap();
             file.validate().unwrap_or_else(|e| panic!("{action}: {e}"));

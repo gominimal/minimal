@@ -1523,8 +1523,8 @@ pub(crate) async fn run_entry_with(
     let inherit_cwd = declared.inherit_cwd;
     // The command the box starts as its first process, resolved from the
     // host's `minimal.toml` before anything is created: an argument the
-    // task's `args` schema refuses, `cmdcmd`, an empty `exec` or a string
-    // that does not evaluate ends the run here.
+    // task's `args` schema refuses, an empty `exec` or a string that does
+    // not evaluate ends the run here. The load already refused `cmdcmd`.
     let command = run_command(args.verb.command(), &args.entry, &declared, &args.args)?;
     join_run_command_env(args.verb.command(), &args.entry, &command, &mut task_env)?;
 
@@ -2916,9 +2916,22 @@ mod tests {
         assert_eq!(net.mode, boxes::NetworkMode::HostNet);
         assert_eq!(net.policy, boxes::BoxPolicy::default());
 
-        let (_dir, project) = project_with(
-            "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n",
+        // A run that cannot ask leaves out the service's undecided secret
+        // (BEP-108), and keeps its hosts.
+        let uses_linear = "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n";
+        let (_dir, project) = project_with(uses_linear);
+        let net = box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect("the run leaves the secret out");
+        assert_eq!(
+            net.policy.egress.and_then(|e| e.allow_dns_hosts),
+            Some(vec!["api.linear.app".to_owned()])
         );
+        // The task declares the secret: it stays, and needs a box DNS
+        // resolver.
+        let (_dir, project) = project_with(&format!(
+            "{uses_linear}\n[tasks.build.secrets.LINEAR_API_KEY]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"linear-api-key\"\n"
+        ));
         let error = box_network(&project, "build", None, &crate::EgressArgs::default())
             .expect_err("the service's secret needs a box DNS resolver");
         let refused = error
@@ -3319,7 +3332,7 @@ mod tests {
             error.to_string(),
             "found a broken minimal.toml while resolving tasks: `[boxes.default]` in \
              minimal.toml declares a task, and it sets no action. Set one of `exec`, \
-             `bash`, `cmdcmd` or `echo` in `[boxes.default]`."
+             `bash` or `echo` in `[boxes.default]`."
         );
         // A project with no task named `default` keeps the terminal refusal.
         let (_dir, project) = project_with("[tasks.build]\nexec = \"true\"\n");
@@ -3529,7 +3542,7 @@ mod tests {
             error.to_string(),
             "found a broken minimal.toml while resolving tasks: `[boxes.check]` in \
              minimal.toml declares a task, and it sets no action. Set one of `exec`, \
-             `bash`, `cmdcmd` or `echo` in `[boxes.check]`."
+             `bash` or `echo` in `[boxes.check]`."
         );
         declared_task(&project, "build").expect("the other task still runs");
     }

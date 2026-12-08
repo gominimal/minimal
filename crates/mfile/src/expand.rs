@@ -562,10 +562,15 @@ pub struct ServiceFacts {
     /// The box can hold the GitHub sign-in as a grant: the user holds a
     /// GitHub sign-in, the box is of a kind that takes a brokered grant, and
     /// the host can register the box with the proxy.
-    /// With this false, or with no proxy, a service of the box's own
-    /// `network.uses` that gives the GitHub sign-in derives no grant and
-    /// still adds its hosts (BEP-104).
+    /// With this false, or with no proxy, a service that gives the GitHub
+    /// sign-in, in the box's own `network.uses` or a loadout's, derives no
+    /// grant and still adds its hosts (BEP-104).
     pub github_grant: bool,
+    /// A loadout's service that gives the GitHub sign-in may derive its
+    /// grant. False when the creation cannot ask and no rule decides the
+    /// sign-in for the project (BEP-108): the service then adds its hosts
+    /// and no grant, and the box's own `uses` is not affected.
+    pub loadout_github_grant: bool,
 }
 
 impl Default for ServiceFacts {
@@ -577,6 +582,7 @@ impl Default for ServiceFacts {
             box_zone_resolver: true,
             network_none: false,
             github_grant: true,
+            loadout_github_grant: true,
         }
     }
 }
@@ -1627,9 +1633,18 @@ fn take_loadout_services(
                 },
             );
             let left_out = fits.as_ref().err().map(ToString::to_string);
+            // BEP-104: a box that cannot hold the GitHub sign-in takes the
+            // service's hosts and no grant, as for the box's own `uses`.
+            let github_sign_in = matches!(
+                entry_service.secret,
+                ServiceSecret::Module { module: "github" }
+            );
+            let holds_grant = !github_sign_in
+                || (facts.proxy_serves && facts.github_grant && facts.loadout_github_grant);
             let mut grant_variable_taken = None;
             if fits.is_ok()
                 && !already
+                && holds_grant
                 && let Some((variable, grant)) = service_grant(entry_service)
                 && let Some(secrets) = expansion
                     .spec
@@ -2743,7 +2758,7 @@ fn secret_name_warnings(entry: &BoxEntry, loadouts: &[LoadoutLayer], expansion: 
 
 /// The keys whose list is an argument vector. Order and repeats are part of
 /// the command, so a layer replaces such a list whole and keeps every item.
-const ARGV_KEYS: &[&str] = &["cmdcmd", "exec"];
+const ARGV_KEYS: &[&str] = &["exec"];
 
 /// The key of the spec's network settings, which merges by key.
 const NETWORK_KEY: &str = "network";
@@ -2975,7 +2990,6 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("args", Shape::Table),
     ("bash", Shape::Str),
     ("box", Shape::Table),
-    ("cmdcmd", Shape::StrList),
     ("description", Shape::Str),
     ("echo", Shape::Str),
     ("env_vars", Shape::Table),
@@ -3082,11 +3096,19 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     Ok(())
 }
 
+/// The hint for `cmdcmd`, a task action key that the task schema no
+/// longer has. The load of a `[tasks.<name>]` table and of a
+/// `[boxes.<name>]` task entry refuses the key with it, and so does the
+/// expansion of any other layer that sets it.
+pub const CMDCMD_REMOVED: &str = "The `cmdcmd` action was removed. Set the task's command in \
+                                  `exec` or `bash` of the same table.";
+
 /// The problem with `key`, a dotted path that is not a box setting: a hint
 /// that names the key's replacement, for a key that a release or a
 /// committed `minimal.toml` used (#4038), else [`SpecKeyProblem::Unknown`].
-fn unknown_key(key: &str) -> SpecKeyProblem {
+pub(crate) fn unknown_key(key: &str) -> SpecKeyProblem {
     let hint = match key {
+        "cmdcmd" => CMDCMD_REMOVED,
         "profile" => {
             "Profiles were removed. Remove `profile`, and list the packages \
              the box needs in `packages` of the same table."
@@ -3315,15 +3337,25 @@ mod tests {
         let argv = r#"
             [defaults.task]
             exec = ["cargo", "clippy"]
-            cmdcmd = ["sh", "-c", "x"]
 
             [tasks.test]
             exec = ["cargo", "test", "test"]
-            cmdcmd = ["cp", "a", "a"]
         "#;
         let test = expand_in(argv, "test", Layers::default()).expect("test expands");
         assert_eq!(strings(test.spec.get("exec")), ["cargo", "test", "test"]);
-        assert_eq!(strings(test.spec.get("cmdcmd")), ["cp", "a", "a"]);
+
+        // `cmdcmd` was removed from the task schema: a layer that still sets
+        // it is refused with the hint that names its replacement.
+        let removed = "[defaults.task]\ncmdcmd = [\"sh\", \"-c\", \"x\"]\n\n\
+                       [tasks.test]\nexec = [\"cargo\", \"test\"]\n";
+        let err = expand_in(removed, "test", Layers::default()).expect_err("cmdcmd is refused");
+        assert_eq!(err.exit_code(), Some(3), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "`[defaults.task]` in minimal.toml sets `cmdcmd`, which is not a box setting. \
+             The `cmdcmd` action was removed. Set the task's command in `exec` or `bash` of \
+             the same table."
+        );
 
         // `[defaults.<project type>]` is a type table too.
         let types: BTreeSet<String> = ["rust-dev".to_owned()].into();
@@ -8013,6 +8045,43 @@ mod tests {
         let hosts = loadout("h", "[network]\nuses = [\"claude-code\"]\n");
         let e = expand_with_loadouts(dns, vec![hosts], facts).unwrap();
         assert!(e.loadout_services[0].left_out.is_none());
+    }
+
+    /// BEP-104: without a GitHub sign-in, a loadout's `github` service is
+    /// taken with its hosts and no grant, so the box starts without the
+    /// token. With the sign-in, it derives the grant.
+    #[test]
+    fn loadout_github_service_takes_hosts_without_a_sign_in() {
+        let github = || loadout("default", "[network]\nuses = [\"github\"]\n");
+        let no_sign_in = ServiceFacts {
+            github_grant: false,
+            ..ServiceFacts::default()
+        };
+        let e = expand_with_loadouts(OPEN_BOX, vec![github()], no_sign_in).unwrap();
+        assert_eq!(e.loadout_services.len(), 1);
+        assert!(e.loadout_services[0].left_out.is_none(), "{e:?}");
+        assert_eq!(e.loadout_services[0].grant, None);
+        assert!(
+            e.spec
+                .get("secrets")
+                .is_none_or(|s| s.get("GH_TOKEN").is_none()),
+            "{:?}",
+            e.spec
+        );
+
+        // An undecided sign-in on a creation that cannot ask leaves the
+        // loadout's grant out the same way.
+        let undecided = ServiceFacts {
+            loadout_github_grant: false,
+            ..ServiceFacts::default()
+        };
+        let e = expand_with_loadouts(OPEN_BOX, vec![github()], undecided).unwrap();
+        assert!(e.loadout_services[0].left_out.is_none());
+        assert_eq!(e.loadout_services[0].grant, None);
+
+        let e = expand_with_loadouts(OPEN_BOX, vec![github()], ServiceFacts::default()).unwrap();
+        assert_eq!(e.loadout_services[0].grant.as_deref(), Some("GH_TOKEN"));
+        assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
     }
 
     #[test]

@@ -19112,6 +19112,36 @@ fn named_loadout(name: &str, body: &str) -> boxes::core::loadout::Loadout {
         .unwrap_or_else(|e| panic!("loadout {name} parses: {e}"))
 }
 
+// A start with no minimal.toml expands its selected loadouts over the
+// implicit default entry, as an empty minimal.toml would, so a loadout's
+// service reaches the box. With no loadout, there is nothing to expand.
+#[test]
+fn no_project_start_expands_its_loadouts_services() {
+    let dir = tempfile::tempdir().expect("a directory with no minimal.toml");
+    let root = camino::Utf8Path::from_path(dir.path()).expect("a UTF-8 path");
+    let selected = crate::SelectedLoadouts {
+        loadouts: vec![named_loadout("default", "[network]\nuses = [\"github\"]\n")],
+        ..Default::default()
+    };
+    let expanded = crate::session_box_expansion(root, None, true, &selected)
+        .expect("the loadouts expand")
+        .expect("an expansion with no minimal.toml");
+    assert_eq!(expanded.wire.name, mfile::entry::DEFAULT_ENTRY_NAME);
+    assert!(
+        expanded
+            .loadout_services
+            .iter()
+            .any(|s| s.loadout == "default" && s.service == "github"),
+        "{:?}",
+        expanded.loadout_services
+    );
+    assert!(
+        crate::session_box_expansion(root, None, true, &crate::SelectedLoadouts::default())
+            .expect("nothing to expand")
+            .is_none()
+    );
+}
+
 // BOX-179: a box with a project hook and a loadout hook keeps both in its
 // expanded spec, each with its declarer. The project's names no path. The
 // daemon gets the project's hook as the project wrote it, and composes the
@@ -22133,7 +22163,13 @@ fn spec_project(toml: &str) -> (tempfile::TempDir, GlobalArgs) {
     let project = tempfile::tempdir().expect("a project dir");
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).expect("write minimal.toml");
     let config = project.path().join("config");
-    std::fs::create_dir_all(&config).expect("a config dir");
+    // No default loadout is written, so the spec is the project's own.
+    std::fs::create_dir_all(config.join("minimal")).expect("a config dir");
+    std::fs::write(
+        config.join("minimal/config.toml"),
+        "[loadouts]\nwrite_default = false\n",
+    )
+    .expect("write config.toml");
     let global = GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
         config_dir: Some(config),
@@ -22224,13 +22260,10 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     .await
     .expect("the entry renders");
     assert!(
-        yaml.starts_with("entry: default\nleft_out: []\nloadouts:\n  - default\nprincipals:\n"),
+        yaml.starts_with("entry: default\nleft_out: []\nloadouts: []\nprincipals:\n"),
         "{yaml}"
     );
     assert!(yaml.contains("\nschema: min/v1/spec\nsources:\n"), "{yaml}");
-    // The built-in `default` loadout folds its `env_vars` into the spec
-    // before `network` (BCLI-021).
-    assert!(yaml.contains("\nspec:\n  env_vars:\n"), "{yaml}");
     assert!(yaml.contains("\n  network:\n    mode: host_ip\n"), "{yaml}");
     assert!(yaml.ends_with("\ntype: session\n"), "{yaml}");
     assert!(
@@ -23136,11 +23169,12 @@ async fn box_spec_entry_loadouts_resolve_as_start() {
     );
 
     // With no flag, the default selection of the client config applies,
-    // as it does for `min box start`.
+    // as it does for `min box start`. No `default` loadout is on disk, so
+    // none applies.
     let toml = box_spec_text(&global, &["min", "box", "spec", "default"])
         .await
         .expect("the entry renders");
-    assert!(toml.contains("\n# Loadouts: default.\n"), "{toml}");
+    assert!(toml.contains("\n# Loadouts: none.\n"), "{toml}");
 
     // A missing loadout fails as the start fails, and nothing renders.
     let cfg = crate::config::read_client_config(&global).unwrap();
@@ -23267,21 +23301,28 @@ async fn box_spec_entry_folds_selected_loadouts_as_start() {
     assert!(doc["spec"]["env_vars"].get("PAGER").is_none(), "{json}");
 }
 
-// BCLI-021, BCLI-075: with no loadout on disk and no `default_loadouts`,
-// `min box spec <entry>` folds in the built-in `default` loadout, as the
-// start does, and names it. `--no-loadouts` leaves it out.
+// BCLI-021, BCLI-075: with no `default_loadouts`, `min box spec <entry>`
+// folds in the `default` loadout file, as the start does, and names it.
+// `--no-loadouts` leaves it out.
 #[tokio::test]
-async fn box_spec_entry_shows_builtin_default_loadout() {
+async fn box_spec_entry_shows_default_loadout() {
     let (_project, global) = spec_project("[sessions.default]\npackages = [\"git\"]\n");
+    let loadouts = global.config_dir.clone().unwrap().join("minimal/loadouts");
+    std::fs::create_dir_all(&loadouts).unwrap();
+    std::fs::write(
+        loadouts.join("default.toml"),
+        "[env_vars]\nPAGER = \"less\"\n",
+    )
+    .unwrap();
 
     let json = box_spec_text(&global, &["min", "box", "spec", "default", "-o", "json"])
         .await
         .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
     assert_eq!(doc["loadouts"], serde_json_lenient::json!(["default"]));
-    assert_eq!(doc["spec"]["env_vars"]["PS1"], "minimal:\\w\\$ ", "{json}");
+    assert_eq!(doc["spec"]["env_vars"]["PAGER"], "less", "{json}");
     assert_eq!(
-        doc["sources"]["env_vars.PS1"],
+        doc["sources"]["env_vars.PAGER"],
         serde_json_lenient::json!(["loadout default"]),
         "{json}"
     );
@@ -26106,7 +26147,13 @@ async fn spec_type_init_end_to_end() {
         config_dir: Some(project.path().join("config")),
         ..daemon_global.clone()
     };
-    std::fs::create_dir_all(project.path().join("config")).unwrap();
+    // No default loadout is written, so the render is the project's own.
+    std::fs::create_dir_all(project.path().join("config/minimal")).unwrap();
+    std::fs::write(
+        project.path().join("config/minimal/config.toml"),
+        "[loadouts]\nwrite_default = false\n",
+    )
+    .unwrap();
     // Interim: <https://github.com/gominimal/minimal/issues/3340> tracks the
     // type-defaults layer. architecture.md puts the Box Type
     // defaults layer in every expansion, but `expand_entry` in
@@ -29500,30 +29547,36 @@ async fn task_run_refuses_a_bad_argument_before_create() {
     assert!(!created, "the refused run created no box");
 }
 
-// BCLI-010: a `cmdcmd` task, and a task whose `exec` is empty, end the run
-// with exit 3 before any box exists.
+// BCLI-010: a task whose `exec` is empty ends the run with exit 3 before
+// any box exists. A task that sets `cmdcmd`, which the task schema no
+// longer has, is refused by the load, with exit 3, before any box exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_task_with_no_command_before_create() {
-    for (toml, text) in [
-        (
-            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n",
-            "Task gen sets `cmdcmd`, which min task run does not run. Set `exec` or `bash` \
-             for gen in minimal.toml.",
-        ),
-        (
-            "[tasks.gen]\nexec = \"\"\n",
-            "Task gen has an empty `exec`, so min task run has no command to start. Set \
-             `exec` or `bash` for gen in minimal.toml.",
-        ),
-    ] {
-        let (err, created) = refused_task_run(toml, "gen", &[]).await;
-        let refused = err
-            .downcast_ref::<task::TaskCommandRefused>()
-            .unwrap_or_else(|| panic!("{toml}: the command refusal: {err:#}"));
-        assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
-        assert_eq!(refused.to_string(), text, "{toml}");
-        assert!(!created, "{toml}: the refused run created no box");
-    }
+    let (err, created) = refused_task_run("[tasks.gen]\nexec = \"\"\n", "gen", &[]).await;
+    let refused = err
+        .downcast_ref::<task::TaskCommandRefused>()
+        .unwrap_or_else(|| panic!("the command refusal: {err:#}"));
+    assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
+    assert_eq!(
+        refused.to_string(),
+        "Task gen has an empty `exec`, so min task run has no command to start. Set \
+         `exec` or `bash` for gen in minimal.toml."
+    );
+    assert!(!created, "the refused run created no box");
+
+    let (err, created) =
+        refused_task_run("[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n", "gen", &[]).await;
+    let refused = err
+        .downcast_ref::<task::TaskFileInvalid>()
+        .unwrap_or_else(|| panic!("the load refusal: {err:#}"));
+    assert_eq!(task::TaskFileInvalid::EXIT_CODE, 3);
+    assert_eq!(
+        refused.to_string(),
+        "found a broken minimal.toml while resolving tasks: `[tasks.gen]` in minimal.toml \
+         sets `cmdcmd`, which is not a box setting. The `cmdcmd` action was removed. Set \
+         the task's command in `exec` or `bash` of the same table."
+    );
+    assert!(!created, "the refused run created no box");
 }
 
 // BCLI-010: a task whose strings do not evaluate for the run's arguments

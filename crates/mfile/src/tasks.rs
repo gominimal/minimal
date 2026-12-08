@@ -151,6 +151,12 @@ pub enum TaskAction {
     ///
     /// The invoked program should return each command to run on stdout,
     /// one invocation per line.
+    ///
+    /// Not a key of `minimal.toml`: `cmdcmd` was removed from the task
+    /// schema, and the load refuses a task that sets it. Only a stack's
+    /// `build_cmds_cmd` makes this action, for the build task the stack
+    /// provides.
+    #[serde(skip_deserializing)]
     CmdCmd(Vec<String>),
     /// Echo's the given string.
     Echo(String),
@@ -166,9 +172,13 @@ impl Default for TaskAction {
 /// selects, generating both [TaskAction::KEYS] and [TaskAction::key]. The
 /// `key` match is exhaustive, so a `TaskAction` variant missing from this
 /// list fails to compile — the list cannot go stale and silently stop a
-/// second action key from being refused.
+/// second action key from being refused. A variant after `internal:` is no
+/// key of the file, so it is not in [TaskAction::KEYS].
 macro_rules! action_keys {
-    ($($variant:ident => $key:literal),* $(,)?) => {
+    (
+        $($variant:ident => $key:literal),* ;
+        internal: $($internal:ident => $internal_key:literal),* $(,)?
+    ) => {
         impl TaskAction {
             /// The `[tasks.<name>]` keys that each select an action. A task
             /// sets exactly one; serde takes one as [Task::action] and
@@ -179,6 +189,7 @@ macro_rules! action_keys {
             pub fn key(&self) -> &'static str {
                 match self {
                     $(TaskAction::$variant(..) => $key,)*
+                    $(TaskAction::$internal(..) => $internal_key,)*
                 }
             }
         }
@@ -188,8 +199,8 @@ macro_rules! action_keys {
 action_keys! {
     Exec => "exec",
     Bash => "bash",
-    CmdCmd => "cmdcmd",
-    Echo => "echo",
+    Echo => "echo";
+    internal: CmdCmd => "cmdcmd",
 }
 
 impl TaskAction {

@@ -1282,6 +1282,7 @@ fn expand_entry(
                 .clone(),
         ),
         service_facts: mfile::expand::ServiceFacts::default(),
+        left_out_grants: std::collections::BTreeSet::new(),
     };
     // The store is probed only when a selected loadout names a stored secret.
     let service_facts = super::box_verbs::service_facts_for(
@@ -1293,13 +1294,39 @@ fn expand_entry(
         super::box_verbs::selected_need_native_store(&selected),
         &super::box_verbs::ProxyHost::this_host(),
     );
-    // BEP-104: the GitHub service of the box's own `uses` gives a grant only
-    // where the creation would, so the render shows what a creation does.
+    // BEP-104: the GitHub service of the box's own `uses` or a loadout's
+    // gives a grant only where the creation would, so the render shows what
+    // a creation does.
+    let uses: Vec<String> = entry_egress
+        .uses
+        .iter()
+        .cloned()
+        .chain(super::box_verbs::selected_loadout_uses(&selected))
+        .collect();
     let service_facts = own_uses_facts(
         service_facts,
-        Some(entry_egress.uses.as_slice()),
+        Some(uses.as_slice()),
         &bep::signin::HostKeychain,
     );
+    // BEP-108: a rule that decides the sign-in for the project decides a
+    // loadout's GitHub grant in the render too. An undecided sign-in renders
+    // as approved, because a start at a terminal asks for it.
+    let mut approve = |_: &crate::credential_approval::Question| -> anyhow::Result<_> {
+        Ok(crate::credential_approval::Answer {
+            approve: true,
+            remember: false,
+        })
+    };
+    let service_facts = super::box_verbs::loadout_github_grant(
+        service_facts,
+        global,
+        &root,
+        Some(&entry.name),
+        &entry_egress.uses,
+        &selected,
+        Some(&mut approve),
+    )?
+    .0;
     let selected = crate::SelectedLoadouts {
         service_facts,
         ..selected
@@ -2190,9 +2217,9 @@ fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String
     }
 }
 
-/// `facts` with the GitHub grant of the box's own `uses` decided as the
-/// creation decides it (BEP-104). An entry whose `uses` was not read takes
-/// no GitHub grant, and `keychain` is then not read.
+/// `facts` with the GitHub grant of `uses`, the box's own and its loadouts',
+/// decided as the creation decides it (BEP-104). An entry whose `uses` was
+/// not read takes no GitHub grant, and `keychain` is then not read.
 fn own_uses_facts(
     facts: mfile::expand::ServiceFacts,
     uses: Option<&[String]>,

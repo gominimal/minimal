@@ -191,13 +191,12 @@ A service that has a secret also gives the box that secret, as a
 `[secrets]` entry under the service's variable. For a GitHub sign-in it is
 a broker grant. For a token you store with `min secret set`, it is a
 reference to the item named for the service in your system's secret store.
-The `github` service of the box's own `uses` adds the GitHub token to a box
-you create after `min auth login`, when a Box Egress Proxy serves it, as on a
-VM-backed host with `host_ip` egress. A task box's command then gets the
-token. Without it, the box still gets GitHub's hosts
+The `github` service, in the box's own `uses` or a loadout's, adds the GitHub
+token to a box you create after `min auth login`. A Box Egress Proxy must
+serve the box, as one does on a VM-backed host with `host_ip` egress. A task
+box's command then gets the token. Without it, the box still gets GitHub's hosts
 and starts. When git in it then needs a GitHub credential, git says how a new box
-gets one. A `[secrets]` grant you declare, and a loadout's `github` service,
-still need the sign-in.
+gets one. A `[secrets]` grant you declare still needs the sign-in.
 A `broker` or `store` entry for that variable in `[secrets]` takes the
 place of the one the service gives. A `client_env` entry for that variable
 fails with exit code 3, and so does an `env_vars` value for it.
@@ -373,7 +372,7 @@ A session entry applies these keys:
 | `network` | The box's network mode and its egress and ingress rules. See [`[defaults]`](#defaults) |
 | `secrets` | Variables whose sealed values come from the credential broker or your secret store. See [`min secret`](./cli-min.md#secret-set-secret-list-and-secret-rm) |
 | `exec_enabled` | `false` stops `min box exec` from running a command in the box. It can also go under `[io]` |
-| `state_key` | One directory name, such as `dev`. Its durable directory backs the box's `/state` and outlives the box. Every box of the project that names the same key shares that directory, as a [task](./tasks.md#state_key) does. A key that is not one directory name stops the box from starting |
+| `state_key` | One directory name, such as `dev`. Its durable directory backs the box's `/state` and outlives the box. Boxes of the project that name the same key share one `/state` directory, as [tasks](./tasks.md#state_key) do. A key that is not one directory name stops the box from starting |
 | `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
 
 A session box always has a terminal, and its first process is its login
