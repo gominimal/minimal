@@ -122,8 +122,9 @@ What changes in 0.8:
   object for each box. 0.7 wrote one object that held the boxes in a
   `sessions` array. That object's other keys, such as `daemon_version`,
   `resource_pool` and `vms`, are gone. In each box object:
-  - `project_path` is now `project`, the project root: the folder that holds
-    `minimal.toml`. A script that reads `project_path` must read `project`.
+  - `project_path` is now `project`, the project root. It can be a parent of
+    the folder the box started from. A script that reads `project_path` must
+    read `project`.
   - `status` is now `state`. 0.7 printed `active` for every session that
     finished starting. 0.8 prints `running`, `stopped` or `exited` for such a
     box. `pending` and `materializing` keep their names.
