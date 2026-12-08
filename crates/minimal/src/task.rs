@@ -2920,9 +2920,22 @@ mod tests {
         assert_eq!(net.mode, boxes::NetworkMode::HostNet);
         assert_eq!(net.policy, boxes::BoxPolicy::default());
 
-        let (_dir, project) = project_with(
-            "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n",
+        // A run that cannot ask leaves out the service's undecided secret
+        // (BEP-108), and keeps its hosts.
+        let uses_linear = "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n";
+        let (_dir, project) = project_with(uses_linear);
+        let net = box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect("the run leaves the secret out");
+        assert_eq!(
+            net.policy.egress.and_then(|e| e.allow_dns_hosts),
+            Some(vec!["api.linear.app".to_owned()])
         );
+        // The task declares the secret: it stays, and needs a box DNS
+        // resolver.
+        let (_dir, project) = project_with(&format!(
+            "{uses_linear}\n[tasks.build.secrets.LINEAR_API_KEY]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"linear-api-key\"\n"
+        ));
         let error = box_network(&project, "build", None, &crate::EgressArgs::default())
             .expect_err("the service's secret needs a box DNS resolver");
         let refused = error

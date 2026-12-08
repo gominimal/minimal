@@ -11545,9 +11545,10 @@ mod tests {
         );
     }
 
-    // BEP-104: a box that ends with its run takes the GitHub grant of its
-    // own `uses`, as the same entry without a run does. With no sign-in
-    // held, the checks refuse both alike.
+    // BEP-104: a box that ends with its run derives the GitHub grant of its
+    // own `uses`, as the same entry without a run does. With no terminal and
+    // no rule, the approval refuses the box that stays up, and the run
+    // leaves the undecided grant out (BEP-108).
     #[test]
     fn a_run_takes_the_github_grant_of_its_uses() {
         let project = RunProject::new(
@@ -11555,12 +11556,18 @@ mod tests {
              network = { mode = \"host_ip\", uses = [\"github\"], \
              egress = { allow_dns_hosts = [\"x.example\"] } }\n",
         );
-        for run in [true, false] {
-            let err = project
-                .check(&mut crate::cli::ActivateArgs::unflagged(), true, run)
-                .expect_err("the entry takes the grant, which the checks refuse here");
-            assert!(err.to_string().contains("GH_TOKEN"), "run {run}: {err}");
-        }
+        // A box that stays up takes the grant, which the approval refuses
+        // here, with no terminal.
+        let err = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, false)
+            .expect_err("the entry takes the grant, which the checks refuse here");
+        assert!(err.to_string().contains("GH_TOKEN"), "{err}");
+        // A run that cannot ask leaves the undecided grant out (BEP-108).
+        let checks = project
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
+            .expect("the run leaves the grant out");
+        assert_eq!(checks.left_out.variables, ["GH_TOKEN".to_owned()].into());
+        assert!(checks.github_grants.is_empty());
     }
 
     // A box that ends with its run cannot be `own_ip` on a host that runs
