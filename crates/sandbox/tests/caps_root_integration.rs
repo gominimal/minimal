@@ -1650,6 +1650,64 @@ async fn boxes_take_a_read_only_file_below_a_rootfs_directory() {
     drop(keep_alive);
 }
 
+/// A read-only host file whose mount point is missing behind a relative alias
+/// in the rootfs (`/usr/lib64 -> lib`) is made where the alias leads before
+/// the launch, and the box runs. The alias stays in the rootfs, so the
+/// daemon's walk follows it, as the launch's mount does; were the mount point
+/// left missing, hakoniwa would make it as the namespace's root through the
+/// idmapped rootfs and be refused. For the root daemon only, as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_take_a_read_only_file_behind_a_rootfs_alias() {
+    if let Some(reason) = sandbox::user_namespaces_restriction() {
+        eprintln!(
+            "skipping boxes_take_a_read_only_file_behind_a_rootfs_alias: this host \
+             denies the unprivileged user namespace every sandbox starts by \
+             unsharing: {reason}"
+        );
+        return;
+    }
+    if !boxes_run_as_kernel_ids() {
+        eprintln!(
+            "skipping boxes_take_a_read_only_file_behind_a_rootfs_alias: the mount \
+             point is made ahead of the launch only when boxes run as the box kernel ids"
+        );
+        return;
+    }
+    announce_to_the_runner("boxes_take_a_read_only_file_behind_a_rootfs_alias");
+
+    let (ended, rootfs, keep_alive) =
+        launch_configured_probe(&["/usr/lib64/ro-probe-file"], |config, base| {
+            let usr = base.join("rootfs-src").join("usr");
+            std::os::unix::fs::symlink("lib", usr.join("lib64")).expect("the alias in the rootfs");
+            let host = base.join("ro-source");
+            std::fs::write(&host, b"read-only\n").expect("the read-only file's source");
+            config.with_read_only_file(host, "/usr/lib64/ro-probe-file")
+        })
+        .await;
+    let what = "a box with a read-only file behind /usr/lib64 -> lib";
+    assert_probe_ran(&ended, what);
+    let report = parse_report(&ended.out);
+    assert_eq!(
+        reported_errno(&report, "bound_file_errno", what),
+        0,
+        "{what}: the box opens and reads the bound file"
+    );
+    assert_eq!(
+        reported(&report, "bound_file", what),
+        "read-only",
+        "{what}: the box reads the host file, not the empty mount point"
+    );
+    assert!(
+        rootfs
+            .join("usr")
+            .join("lib")
+            .join("ro-probe-file")
+            .is_file(),
+        "the mount point was made where the alias leads, in the box's rootfs"
+    );
+    drop(keep_alive);
+}
+
 /// What every box's report must show: the unprivileged box uid and gid, the
 /// `no_new_privs` bit set, every capability set empty, and the bounding set
 /// holding none of the capabilities no box may hold.

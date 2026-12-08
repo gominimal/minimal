@@ -3358,22 +3358,21 @@ impl<C: Channel> Sandbox<C> {
     /// plain directory, and needs nothing.
     ///
     /// The host directories are ones a box writes, and this runs as root, so
-    /// the walk never follows a symlink: each component is opened with
-    /// `O_NOFOLLOW` below the bind's source and made with `mkdirat` or an
-    /// exclusive `openat`. A target behind a symlink is not made here: it is
-    /// left to hakoniwa, with a warning, since the launch fails if the target
-    /// does not already exist.
+    /// the target is made by the walk a session patch's path is made by
+    /// ([`session_bind::create_beneath`]): one name at a time, beneath the
+    /// bind's source, each missing name made with `mkdirat` or an exclusive,
+    /// `O_NOFOLLOW` create. A relative link that stays in the bind (a
+    /// `lib64 -> lib` alias) is followed from where it is, as the launch's
+    /// mount follows it. A link that leaves the bind, an absolute link and a
+    /// `..` above the bind are not followed: nothing is made behind them, and
+    /// the target is left to hakoniwa with a warning, since the launch fails
+    /// if it does not already exist.
     fn precreate_mount_target(
         &self,
         owned: &[(String, PathBuf)],
         target: &str,
         is_file: bool,
     ) -> Result<(), Error> {
-        use nix::errno::Errno;
-        use nix::fcntl::{OFlag, open, openat};
-        use nix::sys::stat::{Mode, mkdirat};
-        use std::path::Component;
-
         let target_path = Path::new(target);
         // The longest bind that holds the target, other than the target's
         // own: hakoniwa mounts in target order, so that bind is in place
@@ -3383,9 +3382,10 @@ impl<C: Channel> Sandbox<C> {
             .filter(|(at, _)| Path::new(at) != target_path)
             .filter(|(at, _)| target_path.starts_with(at))
             .max_by_key(|(at, _)| Path::new(at).components().count());
-        let (base, rel) = match covering {
+        let (base, shown, rel) = match covering {
             Some((at, host)) => (
                 host.clone(),
+                at.as_str(),
                 target_path
                     .strip_prefix(at)
                     .unwrap_or(target_path)
@@ -3399,70 +3399,35 @@ impl<C: Channel> Sandbox<C> {
                 if rel.components().count() < 2 {
                     return Ok(());
                 }
-                (self.rootfs(), rel)
+                (self.rootfs(), "/", rel)
             }
         };
-        let names: Vec<&std::ffi::OsStr> = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(name) => Some(name),
-                _ => None,
-            })
-            .collect();
-        let Some((leaf, parents)) = names.split_last() else {
+        if rel.components().next().is_none() {
             return Ok(());
-        };
-
-        let io = |what: &'static str, at: &Path, e: Errno| {
-            Error::IO(what, at.to_path_buf(), std::io::Error::from(e))
-        };
-        let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let mut at = base.clone();
-        let mut dir = open(
-            &base,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| io("opening a box bind to make a mount target in", &at, e))?;
-        for name in parents {
-            at.push(name);
-            match mkdirat(&dir, *name, Mode::from_bits_truncate(0o755)) {
-                Ok(()) | Err(Errno::EEXIST) => {}
-                Err(e) => return Err(io("making a mount target's directory", &at, e)),
-            }
-            dir = match openat(&dir, *name, dir_flags, Mode::empty()) {
-                Ok(fd) => fd,
-                Err(Errno::ELOOP | Errno::ENOTDIR) => {
-                    tracing::warn!(
-                        mount_target = %target,
-                        at = %at.display(),
-                        "sandbox launch: a mount target lies behind a symlink in an idmapped \
-                         bind; it is not made ahead of the launch, which fails if it is missing"
-                    );
-                    return Ok(());
-                }
-                Err(e) => return Err(io("opening a mount target's directory", &at, e)),
-            };
         }
-        at.push(leaf);
-        let made = if is_file {
-            openat(
-                &dir,
-                *leaf,
-                OFlag::O_WRONLY
-                    | OFlag::O_CREAT
-                    | OFlag::O_EXCL
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
-                Mode::from_bits_truncate(0o644),
-            )
-            .map(drop)
-        } else {
-            mkdirat(&dir, *leaf, Mode::from_bits_truncate(0o755))
+        let view = session_bind::TreeView {
+            shown,
+            name: "bind",
         };
-        match made {
-            Ok(()) | Err(Errno::EEXIST) => Ok(()),
-            Err(e) => Err(io("making a mount target", &at, e)),
+        match session_bind::create_beneath(&base, view, &rel, is_file, b"") {
+            Ok(()) => Ok(()),
+            Err(e)
+                if session_bind::refusal(&e).is_some()
+                    || matches!(
+                        e.raw_os_error(),
+                        Some(libc::EXDEV | libc::ELOOP | libc::ENOTDIR)
+                    ) =>
+            {
+                tracing::warn!(
+                    mount_target = %target,
+                    error = %e,
+                    "sandbox launch: a mount target lies behind a link that leaves its \
+                     idmapped bind, or an absolute one; it is not made ahead of the launch, \
+                     which fails if it is missing"
+                );
+                Ok(())
+            }
+            Err(e) => Err(Error::IO("making a mount target", base.join(&rel), e)),
         }
     }
 
@@ -9359,6 +9324,59 @@ int main(void) {
             .unwrap_or_else(|e| panic!("a file target: {e}"));
         assert!(home.join("real/made/here").is_dir());
         assert!(home.join("real/file").is_file());
+    }
+
+    /// A relative link that stays in its bind, or in the rootfs, is followed
+    /// from where it is, as the launch's mount follows it: a missing target
+    /// behind a `lib64 -> lib` alias is made where the alias leads. A
+    /// relative link that climbs out of the bind is not followed, and nothing
+    /// is made where it leads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_target_is_made_through_a_link_that_stays_in_its_bind() {
+        let (_tmp, base) = make_base_with_synth();
+        let sandbox = Sandbox::new(base.clone(), Config::new("test-precreate-alias"), ())
+            .unwrap_or_else(|e| panic!("the sandbox: {e}"));
+        let outside = base.join("outside");
+        let home = base.join("home");
+        let opt = sandbox.rootfs().join("opt");
+        for dir in [&outside, &home, &home.join("lib"), &opt, &opt.join("real")] {
+            fs::create_dir_all(dir).expect("a directory");
+        }
+        std::os::unix::fs::symlink("lib", home.join("lib64")).expect("an alias in the bind");
+        std::os::unix::fs::symlink("../outside", home.join("up")).expect("a link out of the bind");
+        std::os::unix::fs::symlink("real", opt.join("alias")).expect("an alias in the rootfs");
+        let owned = vec![("/home/box".to_string(), home.clone())];
+        for (target, is_file) in [
+            ("/home/box/lib64/settings.ini", true),
+            ("/home/box/lib64/conf/made", false),
+            ("/opt/alias/probe-file", true),
+            ("/home/box/up/escaped", true),
+        ] {
+            sandbox
+                .precreate_mount_target(&owned, target, is_file)
+                .unwrap_or_else(|e| panic!("{target}: {e}"));
+        }
+        assert!(
+            home.join("lib/settings.ini").is_file(),
+            "a file target behind an alias in the bind is made where the alias leads"
+        );
+        assert!(
+            home.join("lib/conf/made").is_dir(),
+            "a directory target behind an alias in the bind is made where the alias leads"
+        );
+        assert!(
+            opt.join("real/probe-file").is_file(),
+            "a target behind an alias in the rootfs is made where the alias leads"
+        );
+        let made: Vec<_> = fs::read_dir(&outside)
+            .expect("the outside directory")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert!(
+            made.is_empty(),
+            "made through a link out of the bind: {made:?}"
+        );
     }
 
     /// A failure past the credentials switch still reaches the closure
