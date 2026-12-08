@@ -634,6 +634,10 @@ stubbin="$root/stubbin"
 mkdir -p "$stubbin"
 dlcount="$root/dlcount"
 : >"$dlcount"
+# Every URL the installer asks for, one per line, for the cases that pin
+# where the installer's requests go and what they carry (INA-063, INA-078).
+urllog="$root/urls"
+: >"$urllog"
 
 cat >"$stubbin/curl" <<STUB
 #!/bin/sh
@@ -648,6 +652,7 @@ while [ \$# -gt 0 ]; do
   esac
 done
 [ -n "\$url" ] || { echo "stub curl: no url" >&2; exit 2; }
+printf '%s\n' "\$url" >>"$urllog"
 rel="\${url#$BUCKET_HOST/}"
 src="$mock/\$rel"
 [ -f "\$src" ] || { echo "stub curl: 404 \$url" >&2; exit 22; }
@@ -809,6 +814,10 @@ run() {
         MINIMAL_INSTALL_FORCE_STOP="${FORCE_STOP:-}" \
         MINIMAL_INSTALL_SKIP_STATE_ARCHIVE="${SKIP_ARCHIVE:-}" \
         MINIMAL_INSTALL_TARGET_OVERRIDE="${TARGET_OVERRIDE:-}" \
+        ${ORIGIN+"MINIMAL_INSTALL_ORIGIN=$ORIGIN"} \
+        ${TELEMETRY+"MINIMAL_TELEMETRY=$TELEMETRY"} \
+        ${DNT+"DO_NOT_TRACK=$DNT"} \
+        ${CI_ENV+"CI=$CI_ENV"} \
         "$SH" "$installer" "$@" </dev/null >"$OUT" 2>&1
     rc=$?
     set -e
@@ -909,7 +918,7 @@ case_install() {
         record_has install-metadata "$_im" "$H1/xdg-state/minimal/installed"
     want_ok "the card points at the update check's docs (R6.1b)" grep -q "reference/telemetry#update-check" "$OUT"
     want_ok "the card says what the check sends (R6.1b)" grep -q "install id to update.minimal.dev" "$OUT"
-    want_ok "the card names the install method among the fields (R6.1b)" grep -q "architecture, install method and" "$OUT"
+    want_ok "the card names the install method among the fields (R6.1b)" grep -q "architecture, install method, where the install command" "$OUT"
     want_ok "the card names the check's off switch (R6.1b)" grep -q "MINIMAL_TELEMETRY=0" "$OUT"
     # Nothing on a redirected stream may carry terminal escapes (R10.1): this
     # output is a file, so a stray SGR here would land in every CI log. `run` sets a
@@ -1960,6 +1969,160 @@ case_install_record() {
         "$SH" "$installer" >"$OUT" 2>&1
     set -e
     want_err "PATH advisory suppressed when bin present (R6.2)" grep -q "is not on your PATH" "$OUT"
+}
+
+# --- Install origin (INA-057, INA-058, INA-063, INA-064, INA-078, INA-093) ---
+
+# origin_line <home> — the install record's origin line, or nothing.
+origin_line() {
+    grep '^origin' "$1/xdg-state/minimal/install.toml" || true
+}
+
+# urls_all_in_bucket — true when the run asked for at least one URL and every
+# URL it asked for is under the bucket.
+urls_all_in_bucket() {
+    [ -s "$urllog" ] || return 1
+    ! grep -v "^$BUCKET_HOST/" "$urllog" >/dev/null
+}
+
+case_origin_line_is_written_to_the_install_record() {
+    HO="$root/ho"; mkdir -p "$HO"
+    ORIGIN=docs run origin_docs "$HO"
+    unset ORIGIN
+    check 0 "$rc" "an install with an origin exits 0 (INA-057)"
+    check 'origin = "docs"' "$(origin_line "$HO")" \
+        "the origin is written to the install record (INA-057)"
+    want_ok "the record keeps its key line beside the origin (INA-057)" \
+        grep -qx 'key = "v1"' "$HO/xdg-state/minimal/install.toml"
+    want_ok "the record keeps its bin line beside the origin (INA-057)" \
+        grep -qxF "bin = '$HO/bin/min'" "$HO/xdg-state/minimal/install.toml"
+
+    # The endpoint serves the origin as line 3 of the script, a plain
+    # assignment after the channel line.
+    _served="$root/served-install.sh"
+    {
+        sed -n 1p "$installer"
+        printf 'MINIMAL_INSTALL_TARGET_OVERRIDE=stable\nMINIMAL_INSTALL_ORIGIN=gh\n'
+        sed 1d "$installer"
+    } >"$_served"
+    _real_installer="$installer"
+    installer="$_served"
+    run origin_served "$HO"
+    installer="$_real_installer"
+    check 0 "$rc" "the served script with an origin line exits 0 (INA-057)"
+    check 'origin = "gh"' "$(origin_line "$HO")" \
+        "the origin line of the served script is written to the install record (INA-057)"
+
+    _max="$(printf '%064d' 0 | tr 0 a)"
+    ORIGIN="$_max" run origin_max "$HO"
+    unset ORIGIN
+    check "origin = \"$_max\"" "$(origin_line "$HO")" \
+        "an origin of 64 characters is written (INA-057)"
+
+    run origin_none "$HO"
+    check 0 "$rc" "an install with no origin exits 0 (INA-057)"
+    check "" "$(origin_line "$HO")" "an install with no origin writes no origin line (INA-057)"
+}
+
+case_bad_origin_is_not_written() {
+    HB="$root/hbo"; mkdir -p "$HB"
+    _long="$(printf '%065d' 0 | tr 0 a)"
+    _n=0
+    # shellcheck disable=SC2016 # literal bad values, not expanded here
+    for _bad in "" "$_long" "do cs" "a/b" 'a"b' "a'b" 'a$b' 'a\b' "a=b" "a?b" \
+        "$(printf 'd\303\251j\303\240')" "$(printf 'a\nb')" "$(printf 'a\033[31m')"; do
+        _n=$((_n + 1))
+        ORIGIN="$_bad" run "bad_origin_$_n" "$HB"
+        unset ORIGIN
+        check 0 "$rc" "an install with bad origin #$_n exits 0 (INA-058)"
+        check "" "$(origin_line "$HB")" "bad origin #$_n is not written (INA-058)"
+        want_ok "bad origin #$_n leaves the record whole (INA-058)" \
+            grep -qxF "bin = '$HB/bin/min'" "$HB/xdg-state/minimal/install.toml"
+    done
+}
+
+case_installer_contacts_only_the_release_bucket() {
+    # The script: one bucket, the release bucket, and every download through
+    # fetch() under it.
+    # shellcheck disable=SC2016 # the script's own text, not expanded here
+    want_ok "the default bucket is the release bucket (INA-063)" \
+        grep -qF 'BUCKET="${MINIMAL_OVERRIDE_INSTALLER_BUCKET:-https://storage.googleapis.com/minimal-one}"' \
+        "$installer"
+    # shellcheck disable=SC2016 # expanded by the inner sh and grep, not here
+    want_err "every fetch asks for a URL under the bucket (INA-063)" \
+        sh -c 'grep -v "^[[:space:]]*#" "$1" | grep -oE "(^|[^_[:alnum:]])fetch \"[^\"]*\"" | grep -v "fetch \"\$BUCKET/" | grep -q .' _ "$installer"
+    # The downloader is called only from fetch(): one curl line, one wget line.
+    check 1 "$(grep -cE '^[[:space:]]*curl\) curl ' "$installer")" \
+        "curl is called only from fetch() (INA-063)"
+    check 0 "$(grep -vE '^[[:space:]]*(#|say |curl\) curl )' "$installer" | grep -cE '(^|[;&|(][[:space:]]*)curl ')" \
+        "no other line calls curl (INA-063)"
+    check 0 "$(grep -vE '^[[:space:]]*(#|say |wget\) wget )' "$installer" | grep -cE '(^|[;&|(][[:space:]]*)wget ')" \
+        "no other line calls wget (INA-063)"
+    want_err "the script opens no other connection (INA-063)" \
+        grep -qE '/dev/(tcp|udp)/|(^|[[:space:]])(nc|ncat|netcat|telnet|socat) |s_client' "$installer"
+
+    # A run: every URL it asks for is under the bucket.
+    HC="$root/hcb"; mkdir -p "$HC"
+    : >"$urllog"
+    ORIGIN=docs run bucket_only "$HC"
+    unset ORIGIN
+    check 0 "$rc" "the install exits 0 (INA-063)"
+    want_ok "the installer asks only the bucket (INA-063)" urls_all_in_bucket
+}
+
+case_installer_requests_carry_no_origin() {
+    HN="$root/hno"; mkdir -p "$HN"
+    # A record from an earlier install holds an origin of its own.
+    ORIGIN=prevorigin42 run no_origin_seed "$HN"
+    unset ORIGIN
+    check 'origin = "prevorigin42"' "$(origin_line "$HN")" "the earlier install recorded its origin"
+    : >"$urllog"
+    ORIGIN=zzorigin7 run no_origin "$HN"
+    unset ORIGIN
+    check 0 "$rc" "the install exits 0 (INA-078)"
+    want_ok "the run made its requests" test -s "$urllog"
+    want_err "no request carries the origin (INA-078)" grep -q zzorigin7 "$urllog"
+    want_err "no request carries the recorded origin (INA-078)" grep -q prevorigin42 "$urllog"
+    want_err "no request carries the recorded binary path (INA-078)" grep -qF "$HN/bin" "$urllog"
+}
+
+case_installer_off_switch_keeps_the_origin_under_opt_in() {
+    HF="$root/hfo"; mkdir -p "$HF"
+    : >"$urllog"
+    TELEMETRY=1 DNT=1 ORIGIN=zzorigin8 run opt_in_dnt "$HF"
+    unset TELEMETRY DNT ORIGIN
+    check 0 "$rc" "an opted-in install with DO_NOT_TRACK exits 0 (INA-093)"
+    want_ok "it asks only the bucket (INA-093)" urls_all_in_bucket
+    want_err "no request carries the origin with DO_NOT_TRACK (INA-093)" grep -q zzorigin8 "$urllog"
+
+    : >"$urllog"
+    TELEMETRY=1 CI_ENV=true ORIGIN=zzorigin9 run opt_in_ci "$HF"
+    unset TELEMETRY CI_ENV ORIGIN
+    check 0 "$rc" "an opted-in install with CI exits 0 (INA-093)"
+    want_ok "it asks only the bucket (INA-093)" urls_all_in_bucket
+    want_err "no request carries the origin with CI (INA-093)" grep -q zzorigin9 "$urllog"
+}
+
+# want_origin_item <label> — the closing card of the last run lists the origin
+# item with the update check's other items (INA-064).
+want_origin_item() {
+    want_ok "$1: the card names the item (INA-064)" \
+        grep -q "install method, where the install command was copied from" "$OUT"
+    want_ok "$1: the card gives the docs as the example (INA-064)" \
+        grep -q "(for example, the docs) and a random install id to update.minimal.dev." "$OUT"
+    want_ok "$1: the card says the item names a page or a file (INA-064)" \
+        grep -q "command was copied from names a page or a file, not a person or a machine." "$OUT"
+}
+
+case_closing_card_lists_the_origin() {
+    HK="$root/hko"; mkdir -p "$HK"
+    run card_channel "$HK"
+    check 0 "$rc" "a channel install exits 0 (INA-064)"
+    want_origin_item "a channel install"
+    HKV="$root/hkov"; mkdir -p "$HKV"
+    run card_pinned "$HKV" --version v1
+    check 0 "$rc" "a --version install exits 0 (INA-064)"
+    want_origin_item "a --version install"
 }
 
 case_daemon_stop() {
@@ -6045,6 +6208,18 @@ case_for() {
         target_validation)                  case_target_validation ;;
         prefix_resolution)                  case_prefix_resolution ;;
         install_record)                     case_install_record ;;
+        origin_line_is_written_to_the_install_record)
+            case_origin_line_is_written_to_the_install_record ;;
+        bad_origin_is_not_written)
+            case_bad_origin_is_not_written ;;
+        installer_contacts_only_the_release_bucket)
+            case_installer_contacts_only_the_release_bucket ;;
+        installer_requests_carry_no_origin)
+            case_installer_requests_carry_no_origin ;;
+        installer_off_switch_keeps_the_origin_under_opt_in)
+            case_installer_off_switch_keeps_the_origin_under_opt_in ;;
+        closing_card_lists_the_origin)
+            case_closing_card_lists_the_origin ;;
         daemon_stop)                        case_daemon_stop ;;
         shell_integration)                  case_shell_integration ;;
         darwin_dequarantine)                case_darwin_dequarantine ;;
@@ -6075,7 +6250,14 @@ case "${1:-}" in
             installer_prints_the_pointer_when_declined_or_without_tty \
             installer_does_not_prompt_on_a_finished_host \
             installer_offers_finalize_install_for_a_stale_answerer checksum_mismatch \
-            target_validation prefix_resolution install_record daemon_stop \
+            target_validation prefix_resolution install_record \
+            origin_line_is_written_to_the_install_record \
+            bad_origin_is_not_written \
+            installer_contacts_only_the_release_bucket \
+            installer_requests_carry_no_origin \
+            installer_off_switch_keeps_the_origin_under_opt_in \
+            closing_card_lists_the_origin \
+            daemon_stop \
             shell_integration darwin_dequarantine uninstall \
             gvproxy_rename_migration installer_switch_binary_executable \
             host_classifier_tree_installed answerer_source_installed \

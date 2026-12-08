@@ -663,8 +663,11 @@ Three rules make the migration safe:
 installer writes `<state>/install.toml` with the install's `channel` (the
 target the run resolved, or `pinned` for a `--version` run),
 `method = "installer"`, `key` (the channel pointer the run installed, the
-`VERSION` of R2) and `bin` (the `min` it installed), atomically, and records
-the file as a generated component so uninstall removes it. The installed
+`VERSION` of R2), `origin` when `MINIMAL_INSTALL_ORIGIN` is set to 1 to 64
+characters of the target charset (where the install command was copied from;
+gominimal/webapp spec 03, `INA-057` and `INA-058`), and `bin` (the `min` it
+installed), atomically, and records the file as a generated component so
+uninstall removes it. The installed
 `min` reads it for its daily update check (gominimal/inbox#589) only when
 `bin` is the running binary: a pointer that no longer equals `key` is what
 the notice reports. A package manager ships the same file read-only at
