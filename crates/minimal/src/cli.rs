@@ -2650,16 +2650,18 @@ pub enum SecretCommand {
     Rm(SecretRmArgs),
 }
 
-/// The long help of `min secret set --service`: each service of the library
-/// that holds a stored secret, with the variable the provider's tools read
-/// it from (gominimal/minimal#3916), so two services with the same
-/// injection form are told apart by their variable.
-fn service_long_help() -> String {
+/// The long help of the name of `min secret set`: a name of the Service
+/// Library gets that service's rule, and each service that holds a stored
+/// secret is listed with the variable the provider's tools read it from
+/// (gominimal/minimal#3916), so two services with the same injection form
+/// are told apart by their variable.
+fn secret_name_long_help() -> String {
     use boxes::core::services::{SERVICE_LIBRARY, ServiceSecret};
     let mut help = String::from(
-        "Write the secret's rule from a service of the built-in library. An unknown name \
-         lists the services. The services that hold a stored secret, each with the variable \
-         the provider's tools read it from:\n",
+        "The name that box specs use for the secret. A name of a service of the built-in \
+         library writes that service's rule, and takes no --authority, --header, --prefix or \
+         --basic-auth. The services that hold a stored secret, each with the variable the \
+         provider's tools read it from:\n",
     );
     let width = SERVICE_LIBRARY
         .iter()
@@ -2674,63 +2676,12 @@ fn service_long_help() -> String {
     help
 }
 
-/// The parser of the retired `--preset`: it refuses every value, naming
-/// `--service`, so clap exits 2. A preset whose rule a stored-secret service
-/// gives as it was, under the same name or another, names that service. A
-/// sign-in service names `min auth login`, as `--service` does. A service
-/// that gives hosts only names `network.uses` and `--allow-service`, as
-/// `--service` does. Any other
-/// value, and a bare `--preset`, lists the stored-secret services instead:
-/// the old `cloudflare`, `linear` and `sentry` presets sent the secret to
-/// an MCP host, and no service does.
-fn refuse_preset(name: &str) -> Result<String, String> {
-    use boxes::core::services::{self, ServiceSecret};
-    // The old `anthropic` preset sent a bearer token, the form of a Claude
-    // subscription's OAuth token (Karl's owner ruling, 2026-12-02).
-    let lookup = if name == "anthropic" {
-        "anthropic-oauth-token"
-    } else {
-        name
-    };
-    Err(
-        match services::service(lookup).map(|service| service.secret) {
-            Some(ServiceSecret::Store { .. }) => format!(
-                "--preset is replaced by --service. Run the command again with --service {lookup}"
-            ),
-            Some(ServiceSecret::Module { .. }) => format!(
-                "--preset is replaced by --service, and {lookup} is a sign-in, not a stored secret. \
-             Run `min auth login` to sign in"
-            ),
-            // A service that gives hosts only exists, but has no secret.
-            Some(ServiceSecret::None) => format!(
-                "--preset is replaced by --service, and {lookup} gives hosts only, with no \
-                 secret to store. To let a box reach its hosts, add \"{lookup}\" to \
-                 network.uses in minimal.toml, or start the box with --allow-service {lookup}"
-            ),
-            None => {
-                let names = services::SERVICE_LIBRARY
-                    .iter()
-                    .filter(|service| matches!(service.secret, ServiceSecret::Store { .. }))
-                    .map(|service| service.name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let missing = if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(", and there is no service named {name}")
-                };
-                format!(
-                    "--preset is replaced by --service{missing}. Run the command again with \
-                 --service <name>, where <name> is one of: {names}"
-                )
-            }
-        },
-    )
-}
-
 #[derive(Debug, Args)]
 pub struct SecretSetArgs {
-    /// The name that box specs use for the secret
+    /// The name that box specs use for the secret. A name of a service of
+    /// the built-in library, such as anthropic-api-key, writes that
+    /// service's rule
+    #[arg(long_help = secret_name_long_help())]
     pub id: String,
     /// The store to keep the secret in (default: the host keychain)
     #[arg(long)]
@@ -2744,12 +2695,7 @@ pub struct SecretSetArgs {
     pub env: Option<String>,
     /// The host or host:port the secret is sent to; repeat for more than one.
     /// Writes the secret's rule to your config.toml
-    #[arg(
-        long,
-        value_name = "HOST[:PORT]",
-        conflicts_with = "service",
-        requires = "form"
-    )]
+    #[arg(long, value_name = "HOST[:PORT]", requires = "form")]
     pub authority: Vec<String>,
     /// The HTTP header that carries the secret
     #[arg(long, value_name = "NAME", group = "form", requires = "authority")]
@@ -2760,27 +2706,6 @@ pub struct SecretSetArgs {
     /// Send the secret as this basic authentication field: user or password
     #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Write the secret's rule from a service of the built-in library, such
-    /// as anthropic-api-key. An unknown name lists the services
-    #[arg(
-        long,
-        value_name = "NAME",
-        conflicts_with_all = ["header", "prefix", "basic_auth"],
-        long_help = service_long_help()
-    )]
-    pub service: Option<String>,
-    // `--service` replaced `--preset` of the 0.8 development line. The hidden
-    // flag is here so that `--preset` is a usage error that names `--service`
-    // (gominimal/arch#209), not a generic unknown argument.
-    #[arg(
-        long,
-        value_name = "NAME",
-        hide = true,
-        num_args = 0..=1,
-        default_missing_value = "",
-        value_parser = refuse_preset
-    )]
-    pub preset: Option<String>,
     /// Replace a different rule for this secret without asking
     #[arg(long, short)]
     pub yes: bool,
