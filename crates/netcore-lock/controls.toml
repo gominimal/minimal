@@ -5,7 +5,7 @@
 # controls.py --format writes this file in this layout; --confirm writes it the same way.
 # `runs`: the run files of results/ that count; controls.py --check binds each live control to its one row there.
 runs = ["run-5"]
-kani_runs = ["kani-1"]
+kani_runs = ["kani-2"]
 [[control]]
 id = "added:A10"
 module = "added"

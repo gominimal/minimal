@@ -8228,7 +8228,7 @@ axioms/REGISTRY.md:| Id | What became of it |
 
 ==== controls.toml (the runs that count; each control by id: its state, where it must fail, the run that confirmed it, and the sha256 of its canonical text, as `controls.py --digests` gives them)
   runs ["run-5"]
-  kani_runs ["kani-1"]
+  kani_runs ["kani-2"]
   7b/fc3  retired  fail_in []  confirmed seeded  f878d98a7008656f372e5f8955464c3fe07ea157e72dfab5b0dc5347e4eea0ed
   7b/gs2  retired  fail_in []  confirmed seeded  efd0dd91f66a45217fb8aac18007d744e07ddff411ac2ca38f6997c1f6b1bea4
   7b3/f1  retired  fail_in []  confirmed seeded  d5fd6183ce4bb00668b4bc26b29aef8dc9d91549c1579d9a2ab19757731dee76
@@ -9207,9 +9207,10 @@ axioms/REGISTRY.md:| Id | What became of it |
   the script, but for the other crates' counts: 72af2c88e13aa173a047dcb5ec12d89ced7d8a41ac2984fcec204be9df547508
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
-  836356f88048ebc03deba1f9a3876fb104c8702cb65c6fffb6542343f331d104  results/README.md
+  11620bb115adafa454d6b47709485ea25eef1b9949916ade8fd1d5d3273f29a9  results/README.md
   4ceca5c2ae6301cb16dddda379de2a292722809c477892f8f834bb3dd613e97e  results/cost.md
   a14bc382cad79b6870640a3a7dcb3dc970f5d50172697afb711c015739e7e843  results/kani-1.tsv
+  ee6c07006c4243422fa9b0fe540d848784f3b14a3426dba2f5fb20fd9d778754  results/kani-2.tsv
   eab7cd60a1aef1f4ef9970ebe1fed331efe9326d6bbbb42fc61d110487fbeb71  results/run-5.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
