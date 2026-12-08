@@ -894,7 +894,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   | `[args]` (BOX-052) | top level | permanent |
   | `[project]`, one key `name` (BOX-214) | top level | permanent |
   | `args` (BOX-052) | a task entry | permanent |
-  | `state_key` (BOX-051) | `[defaults.task]` | a box attribute (`execution.state_key`) that backs `/state` for any box whose spec carries it, whatever its type; with no key, `/state` belongs to the box and goes with its record; retired when Box Volumes land, a volume replacing it |
+  | `state_key` (BOX-051) | `[defaults.task]` | a box attribute (`execution.state_key`) that backs `/state` for any box whose spec carries it, whatever its type. Every concurrent box of the project that names the key, a session included, shares that `/state` read-write, with the state directories of its packages. No box is its only writer, so one box can change what another reads from it. With no key, `/state` belongs to the box and goes with its record. A Box Volume replaces the key when Minimal adds volumes, and the key is then retired |
   | `authorities`, `inject` (BOX-071) | a `source = "store"` entry in `[secrets]` | written by expansion from the client's `[secret-store-rules]`, never by the project |
 
 - **BOX-079** THE SYSTEM SHALL accept `[network] mode` values `none`, `host_ip` and `own_ip`, and accept for one release the legacy spellings `no-net`, `host-net` and `own-ip` that NET-037 names for the `--network` flag, printing a hint naming the new value and writing the new value, never the legacy spelling, into the expanded spec and its projection.

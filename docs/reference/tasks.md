@@ -190,6 +190,11 @@ state outlives the box. A box with no key gets its own `/state`, which
 `min task rm` removes with the box. An older box host that `min` reaches
 under a version-skew override does not back `/state` with the key.
 
+Every box of the project that names the same key while it runs shares that
+`/state`, sessions included. The state directories of the box's packages are
+in it too. Each of those boxes can read and write it, and no box is its only
+writer. So one box can change what another box reads from `/state`.
+
 `min task run`, and `min run` inside a session, run the task in the session
 layout. The working directory is the project tree at `/workbench`, and `$HOME`
 is the session home at `/home`. There, `state_key` backs only `XDG_CACHE_HOME`
