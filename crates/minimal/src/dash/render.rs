@@ -134,10 +134,12 @@ fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
                 let host = &model.hosts[*p];
                 let arrow = if host.collapsed { "▸" } else { "▼" };
                 // The dot is the group's health mark: green while the last
-                // refresh reached the daemon, red once it drops.
-                let (status, dot) = match host.reachable {
-                    true => (format!("v{}", host.version), Color::Green),
-                    false => ("unreachable".to_string(), Color::Red),
+                // refresh reached the daemon, red once it drops or the
+                // version gate refused it.
+                let (status, dot) = match (&host.refused, host.reachable) {
+                    (Some(_), _) => (format!("v{} refused", host.version), Color::Red),
+                    (None, true) => (format!("v{}", host.version), Color::Green),
+                    (None, false) => ("unreachable".to_string(), Color::Red),
                 };
                 let status = pad_truncate(
                     &status,
@@ -273,6 +275,25 @@ fn render_detail(model: &Model, frame: &mut Frame, area: Rect) {
     }
 
     let Some(key) = focused else {
+        // A refused provider's row has no session to show. The pane shows
+        // the refusal instead: the row has no room for both builds and the
+        // next step.
+        if let Some(Row::HostHeader(p)) = model.cursor_row()
+            && let Some(host) = model.hosts.get(p)
+            && let Some(refusal) = &host.refused
+        {
+            let block = block.title(Line::styled(
+                format!(" {} · refused ", host.label),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            frame.render_widget(
+                Paragraph::new(refusal.as_str())
+                    .wrap(Wrap { trim: true })
+                    .block(block),
+                area,
+            );
+            return;
+        }
         frame.render_widget(
             Paragraph::new("no session selected")
                 .style(Style::default().fg(Color::Gray))
@@ -1003,6 +1024,7 @@ mod tests {
             version: "0.1".to_string(),
             collapsed,
             reachable: true,
+            refused: None,
             sessions,
         }
     }
@@ -1080,6 +1102,47 @@ mod tests {
         assert!(
             !out.contains("hidden-sess"),
             "collapsed session leaked:\n{out}"
+        );
+    }
+
+    /// A refused provider's row says so beside its daemon's build, and with
+    /// the cursor on that row the detail pane shows the refusal, while the
+    /// other provider keeps its sessions (gominimal/inbox#1143).
+    #[test]
+    fn a_refused_provider_shows_its_refusal_in_its_row_and_the_pane() {
+        let mut vm = host_view("vm", false, Vec::new());
+        vm.version = "0.0.1".to_string();
+        vm.reachable = false;
+        vm.refused = Some("This min is 0.2, and the minimald on local-minvmd0 is 0.0.1.".into());
+        let mut model = sidebar_model(vec![
+            host_view("host", false, vec![sess_entry(1, "api")]),
+            vm,
+        ]);
+        let out = draw_sidebar(&mut model, 40, 12);
+        assert!(
+            out.contains("v0.0.1 refused"),
+            "refused row missing:\n{out}"
+        );
+        assert!(
+            out.contains("api"),
+            "the other provider's session is gone:\n{out}"
+        );
+
+        // Rows: host header, api, vm header.
+        model.cursor = 2;
+        let backend = ratatui::backend::TestBackend::new(100, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_detail(&model, frame, area);
+            })
+            .unwrap();
+        let pane = format!("{}", terminal.backend());
+        assert!(pane.contains("vm · refused"), "pane title missing:\n{pane}");
+        assert!(
+            pane.contains("the minimald on local-minvmd0 is 0.0.1."),
+            "refusal missing:\n{pane}"
         );
     }
 

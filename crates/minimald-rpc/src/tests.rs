@@ -764,18 +764,36 @@ fn version_skew_message_names_both_builds_the_recovery_and_the_override() {
     assert!(version_skew_message("0.6.0", "0.6.0").is_none());
     let msg = version_skew_message("0.6.0", "0.5.0-dev.12.g86ce5c3a")
         .expect("differing builds are a skew");
-    assert!(msg.contains("0.6.0"), "missing the CLI version: {msg}");
-    assert!(
-        msg.contains("0.5.0-dev.12.g86ce5c3a"),
-        "missing the daemon version: {msg}"
+    assert_eq!(
+        msg,
+        "This min is 0.6.0, and the running minimald is 0.5.0-dev.12.g86ce5c3a. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove what it created. \
+         Run `min host list` to find the host. \
+         Run `min host stop <host>` to stop each running box on that host and then its daemon. \
+         If a box does not stop, `min host stop <host> --force` force-stops each box and then \
+         the daemon. \
+         Then run this command again. \
+         Set MINIMAL_ALLOW_VERSION_SKEW=1 to continue anyway."
     );
-    assert!(
-        msg.contains("min host stop <host>"),
-        "missing the recovery: {msg}"
+}
+
+/// A caller that knows the host's name fills it in, in the lead and in
+/// both stop commands, instead of the placeholder.
+#[test]
+fn version_skew_parts_name_a_known_host() {
+    assert_eq!(
+        version_skew_lead("0.6.0", "0.5.0", Some("dev.local-minvmd0")),
+        "This min is 0.6.0, and the minimald on dev.local-minvmd0 is 0.5.0. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove what it created."
     );
-    assert!(
-        msg.contains(SKEW_OVERRIDE_VAR),
-        "missing the override: {msg}"
+    assert_eq!(
+        version_skew_stop_steps(Some("dev.local-minvmd0")),
+        "Run `min host stop dev.local-minvmd0` to stop each running box on dev.local-minvmd0 \
+         and then its daemon. \
+         If a box does not stop, `min host stop dev.local-minvmd0 --force` force-stops each box \
+         and then the daemon."
     );
 }
 

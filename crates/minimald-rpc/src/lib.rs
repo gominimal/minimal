@@ -179,20 +179,55 @@ pub const UNVERSIONED_DAEMON: &str = "an older build that does not report its ve
 /// reply reports a build it did not expect, and the daemon when it refuses a
 /// create whose [`CreateSessionRequest::must_match_version`] does not name it.
 /// One definition means the operator reads the same sentence whichever side
-/// caught the skew.
+/// caught the skew. Neither end knows the host's name here, so the steps name
+/// `min host list` and a `<host>` placeholder.
 #[must_use]
 pub fn version_skew_message(cli: &str, daemon: &str) -> Option<String> {
     (cli != daemon).then(|| {
         format!(
-            "This CLI is minimal {cli}, but the running minimald is {daemon}. \
-             The two speak the same RPCs only when built together, so continuing \
-             would fail partway through and tear down whatever it had created. \
-             Restart the daemon on the new build: run `min host stop <host>` \
-             (`min host list` names the host), then re-run this command (the \
-             daemon is started again automatically). \
-             Set {SKEW_OVERRIDE_VAR}=1 to proceed anyway."
+            "{} {} Then run this command again. \
+             Set {SKEW_OVERRIDE_VAR}=1 to continue anyway.",
+            version_skew_lead(cli, daemon, None),
+            version_skew_stop_steps(None),
         )
     })
+}
+
+/// The sentences every version-skew refusal opens with: the two builds, and
+/// why a pair of them is refused. `host` is the host's name as
+/// `min host list` prints it, when the caller knows it.
+#[must_use]
+pub fn version_skew_lead(cli: &str, daemon: &str, host: Option<&str>) -> String {
+    let daemon_is = match host {
+        Some(host) => format!("the minimald on {host} is {daemon}"),
+        None => format!("the running minimald is {daemon}"),
+    };
+    format!(
+        "This min is {cli}, and {daemon_is}. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove \
+         what it created."
+    )
+}
+
+/// The steps that put the daemon on `host` on the new build, for a
+/// version-skew refusal. `None` names `min host list` and a `<host>`
+/// placeholder. `min host stop` stops each running box before the daemon
+/// (BCLI-049), so the steps say that the stop ends the boxes.
+#[must_use]
+pub fn version_skew_stop_steps(host: Option<&str>) -> String {
+    match host {
+        Some(host) => format!(
+            "Run `min host stop {host}` to stop each running box on {host} and then its daemon. \
+             If a box does not stop, `min host stop {host} --force` force-stops each box \
+             and then the daemon."
+        ),
+        None => "Run `min host list` to find the host. \
+                 Run `min host stop <host>` to stop each running box on that host and then its daemon. \
+                 If a box does not stop, `min host stop <host> --force` force-stops each box \
+                 and then the daemon."
+            .to_string(),
+    }
 }
 
 /// How a user-namespace refusal opens (NET-143): the daemon formats a

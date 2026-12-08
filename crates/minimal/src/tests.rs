@@ -338,11 +338,12 @@ fn every_daemon_connection_is_classified() {
             "cmd/session.rs::cmd_session_setup_zed = gated",
             // The dashboard's activation is the same multi-step mutation as
             // `cmd_session`'s, so it carries the same gate on its own create.
-            // Its two discovery connections are gated too: the dashboard opens
-            // on the same terms `min ls` does (see `dash::rpc`).
+            // Its two discovery connections are gated too, each on its own
+            // connection: a provider of another build is shown as refused and
+            // never driven, and the others open (see `dash::rpc`).
             "dash/rpc.rs::activate = gated",
-            "dash/rpc.rs::connect_missing = gated",
-            "dash/rpc.rs::discover = gated",
+            "dash/rpc.rs::connect_missing_gated = gated",
+            "dash/rpc.rs::discover_gated = gated",
             "diag/net.rs::probe_socket = ungated",
             // Test-only: the BEP-063 mint tests register keys with a proxy
             // control socket they serve themselves, so no daemon is involved.

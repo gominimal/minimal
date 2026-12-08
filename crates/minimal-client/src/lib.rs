@@ -1552,7 +1552,7 @@ pub fn span_status_description(error: &anyhow::Error) -> String {
 pub use minimald_rpc::{SKEW_OVERRIDE_VAR, UNVERSIONED_DAEMON, version_skew_message};
 
 /// Whether the operator asked for a skewed pair to be driven anyway.
-fn skew_override_set() -> bool {
+pub fn skew_override_set() -> bool {
     std::env::var_os(SKEW_OVERRIDE_VAR).is_some_and(|v| !v.is_empty())
 }
 

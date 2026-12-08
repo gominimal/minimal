@@ -48,7 +48,27 @@ pub struct HostView {
     /// stays in the sidebar (with its sessions cleared — stale sessions
     /// aren't actionable) so it can rejoin when the daemon comes back.
     pub reachable: bool,
+    /// Why the version gate refused this provider, when it did: its daemon
+    /// is another build. The group shows the refusal in its row, and the
+    /// detail pane shows this text while the cursor is on the row. The
+    /// dashboard holds no connection to a refused provider, so nothing is
+    /// ever asked of it. `version` is the build its daemon reported.
+    pub refused: Option<String>,
     pub sessions: Vec<minimald_rpc::ListSessionsEntry>,
+}
+
+impl HostView {
+    /// A group for `label` before any refresh or refusal fills it in.
+    fn new(label: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            version: String::new(),
+            collapsed: false,
+            reachable: true,
+            refused: None,
+            sessions: Vec::new(),
+        }
+    }
 }
 
 /// The record + policy behind the detail pane, cached per session.
@@ -256,10 +276,14 @@ pub enum Msg {
     Key(KeyEvent),
     Tick,
     /// A refresh pass: every reachable host's data, plus the labels of
-    /// hosts whose connection failed mid-run.
+    /// hosts whose connection failed mid-run. `refused` is every provider
+    /// the version gate refused, when the pass looked for providers (at
+    /// startup, and on each rediscovery); `None` leaves the refusals the
+    /// sidebar shows as they are.
     Refreshed {
         ok: Vec<HostData>,
         failed: Vec<String>,
+        refused: Option<Vec<rpc::RefusedHost>>,
     },
     /// Detail-pane data for a session.
     DetailLoaded(SessionKey, Box<Detail>),
@@ -611,7 +635,11 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
             }
             effects
         }
-        Msg::Refreshed { ok, failed } => {
+        Msg::Refreshed {
+            ok,
+            failed,
+            refused,
+        } => {
             model.now = Utc::now();
             // Upsert hosts by label: one whose refresh failed keeps its
             // slot (marked unreachable, sessions cleared) instead of
@@ -623,23 +651,39 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
                 .drain(..)
                 .map(|v| (v.label.clone(), v))
                 .collect();
-            for data in ok {
-                let view = views.entry(data.label.clone()).or_insert_with(|| HostView {
-                    label: data.label.clone(),
-                    version: String::new(),
-                    collapsed: false,
-                    reachable: true,
-                    sessions: Vec::new(),
+            // A provider refused before and missing from this pass's
+            // refusals has stopped, or came back on this build and is in
+            // `ok`. Either way its refusal no longer holds.
+            if let Some(refused) = &refused {
+                views.retain(|label, view| {
+                    view.refused.is_none()
+                        || refused.iter().any(|r| &r.label == label)
+                        || ok.iter().any(|d| &d.label == label)
                 });
+            }
+            for data in ok {
+                let view = views
+                    .entry(data.label.clone())
+                    .or_insert_with(|| HostView::new(&data.label));
                 view.version = data.version;
                 view.sessions = data.sessions;
                 view.reachable = true;
+                view.refused = None;
             }
             for label in &failed {
                 if let Some(view) = views.get_mut(label) {
                     view.reachable = false;
                     view.sessions.clear();
                 }
+            }
+            for refusal in refused.into_iter().flatten() {
+                let view = views
+                    .entry(refusal.label.clone())
+                    .or_insert_with(|| HostView::new(&refusal.label));
+                view.version = refusal.daemon_version;
+                view.reachable = false;
+                view.refused = Some(refusal.message);
+                view.sessions.clear();
             }
             model.hosts = views.into_values().collect();
             model.hosts.sort_by(|a, b| {
@@ -810,6 +854,13 @@ fn error_with_diagnostics(error: &anyhow::Error) -> String {
 /// `status` with each of `diagnostics` after it, as one status line: the
 /// dashboard owns the terminal, so a line printed on stderr would land over
 /// the TUI. A line's own line breaks become spaces.
+/// The status line for a create on a provider the version gate refused.
+/// The cursor is on that provider's row, so the detail pane already shows
+/// both builds and the next step.
+fn refused_create_status(host: &str) -> String {
+    format!("error: provider '{host}' is refused, because its minimald is another build")
+}
+
 fn with_diagnostics(status: String, diagnostics: &[String]) -> String {
     diagnostics.iter().fold(status, |mut status, line| {
         if !status.is_empty() {
@@ -1080,6 +1131,15 @@ fn update_modal(model: &mut Model, key: KeyEvent) -> Vec<Effect> {
                         model.action = Some(Action::Create(form));
                         return Vec::new();
                     };
+                    if model
+                        .hosts
+                        .iter()
+                        .any(|pv| pv.label == host && pv.refused.is_some())
+                    {
+                        model.status = Some(refused_create_status(&host));
+                        model.action = Some(Action::Create(form));
+                        return Vec::new();
+                    }
                     if !model
                         .hosts
                         .iter()
@@ -1375,10 +1435,9 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
         anyhow::bail!("min dash requires an interactive terminal on stdin and stdout");
     }
 
-    // Gated before the terminal is taken over, so a skewed daemon refuses the
-    // dashboard the same way it refuses `min ls` — plain message, terminal
-    // untouched.
-    let mut hosts = rpc::discover(opts.minimal_dir.as_deref()).await?;
+    // Each provider is version-gated on its own connection: one of another
+    // build is refused and shown in its sidebar row, and the others open.
+    let rpc::Discovered { mut hosts, refused } = rpc::discover(opts.minimal_dir.as_deref()).await;
     // The create task resolves each session's activation inputs through the
     // CLI's helper; it needs a `GlobalArgs` carrying the same directory
     // overrides the dashboard was launched with (the other fields do not
@@ -1427,8 +1486,16 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
     // `oneshot::Sender` its task awaits; the modal answers the front one.
     let mut pending_confirms: VecDeque<PendingConfirm> = VecDeque::new();
 
-    // Prime the list immediately rather than waiting out the first tick.
-    let mut inbox: VecDeque<Msg> = VecDeque::from([Msg::Tick]);
+    // Show the refused providers from the first frame, then prime the list
+    // immediately rather than waiting out the first tick.
+    let mut inbox: VecDeque<Msg> = VecDeque::from([
+        Msg::Refreshed {
+            ok: Vec::new(),
+            failed: Vec::new(),
+            refused: Some(refused),
+        },
+        Msg::Tick,
+    ]);
     loop {
         terminal
             .draw(|frame| crate::dash::render::view(&mut model, frame))
@@ -1778,9 +1845,10 @@ async fn exec_effect(
         Effect::Refresh => {
             // Give a daemon that (re)appeared since startup a chance to
             // join, throttled so a wedged acceptor can't stall the loop.
+            let mut refused = None;
             if last_rediscovery.elapsed() >= REDISCOVERY_INTERVAL {
                 *last_rediscovery = std::time::Instant::now();
-                rpc::connect_missing(hosts, minimal_dir).await;
+                refused = Some(rpc::connect_missing(hosts, minimal_dir).await);
             }
             let mut ok = Vec::with_capacity(hosts.len());
             let mut failed = Vec::new();
@@ -1802,7 +1870,11 @@ async fn exec_effect(
                     }
                 }
             }
-            Some(Msg::Refreshed { ok, failed })
+            Some(Msg::Refreshed {
+                ok,
+                failed,
+                refused,
+            })
         }
         Effect::FetchDetail(key) => {
             let host = hosts.iter_mut().find(|p| p.label == key.host)?;
@@ -2289,6 +2361,7 @@ mod tests {
             Msg::Refreshed {
                 ok: hosts,
                 failed: Vec::new(),
+                refused: None,
             },
         );
         model
@@ -2520,6 +2593,7 @@ mod tests {
                     host("vm", vec![entry(3, Some("bench"))]),
                 ],
                 failed: Vec::new(),
+                refused: None,
             },
         );
         assert_eq!(model.focused().map(|k| k.id), Some(id(1)));
@@ -2540,6 +2614,7 @@ mod tests {
                     host("vm", vec![entry(3, Some("bench"))]),
                 ],
                 failed: Vec::new(),
+                refused: None,
             },
         );
         assert_eq!(model.focused(), Some(skey("vm", 3)));
@@ -2557,6 +2632,7 @@ mod tests {
             Msg::Refreshed {
                 ok: vec![host("host", vec![entry(1, Some("api"))])],
                 failed: Vec::new(),
+                refused: None,
             },
         );
         // The fallback is the first session row, not row 0 (a host
@@ -3026,6 +3102,7 @@ mod tests {
             Msg::Refreshed {
                 ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
                 failed: vec!["vm".to_string()],
+                refused: None,
             },
         );
         let vm = model
@@ -3049,6 +3126,7 @@ mod tests {
             Msg::Refreshed {
                 ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
                 failed: vec!["vm".to_string()],
+                refused: None,
             },
         );
         update(
@@ -3059,6 +3137,7 @@ mod tests {
                     host("vm", vec![entry(3, Some("bench"))]),
                 ],
                 failed: Vec::new(),
+                refused: None,
             },
         );
         let vm = model.hosts.iter().find(|p| p.label == "vm").unwrap();
@@ -3103,6 +3182,7 @@ mod tests {
             Msg::Refreshed {
                 ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
                 failed: vec!["vm".to_string()],
+                refused: None,
             },
         );
         // Rows: host header, api-staging, vm header (sessions cleared).
@@ -3119,6 +3199,122 @@ mod tests {
         assert_eq!(
             model.status.as_deref(),
             Some("error: provider 'vm' is unreachable")
+        );
+    }
+
+    /// A refusal from the version gate for `label`.
+    fn refusal(label: &str) -> rpc::RefusedHost {
+        rpc::RefusedHost {
+            label: label.to_string(),
+            daemon_version: "0.0.1".to_string(),
+            message: format!("{label} is another build"),
+        }
+    }
+
+    /// A provider the version gate refused gets its own group, marked
+    /// refused with its daemon's build and no sessions, while the providers
+    /// of this build keep theirs (gominimal/inbox#1143).
+    #[test]
+    fn a_refused_provider_shows_beside_the_others() {
+        let mut model = model_with(vec![host("host", vec![entry(1, Some("api-staging"))])]);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
+                failed: Vec::new(),
+                refused: Some(vec![refusal("vm")]),
+            },
+        );
+        let labels: Vec<&str> = model.hosts.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["host", "vm"]);
+        let vm = &model.hosts[1];
+        assert_eq!(vm.refused.as_deref(), Some("vm is another build"));
+        assert_eq!(vm.version, "0.0.1");
+        assert!(!vm.reachable);
+        assert!(vm.sessions.is_empty());
+        assert_eq!(model.entry(&skey("host", 1)).map(|e| e.id), Some(id(1)));
+        // A pass that did not look for providers keeps the refusal.
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
+                failed: Vec::new(),
+                refused: None,
+            },
+        );
+        assert!(model.hosts[1].refused.is_some());
+    }
+
+    /// A refused provider that comes back on this build rejoins as any
+    /// other, and one that is gone from the next rediscovery's refusals
+    /// leaves the sidebar.
+    #[test]
+    fn a_refusal_ends_when_the_provider_rejoins_or_stops() {
+        let mut model = model_with(vec![host("host", Vec::new())]);
+        let refuse = |model: &mut Model| {
+            update(
+                model,
+                Msg::Refreshed {
+                    ok: vec![host("host", Vec::new())],
+                    failed: Vec::new(),
+                    refused: Some(vec![refusal("vm")]),
+                },
+            );
+        };
+        refuse(&mut model);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", Vec::new()), host("vm", vec![entry(3, None)])],
+                failed: Vec::new(),
+                refused: Some(Vec::new()),
+            },
+        );
+        let vm = model.hosts.iter().find(|p| p.label == "vm").unwrap();
+        assert!(vm.refused.is_none());
+        assert!(vm.reachable);
+        assert_eq!(model.entry(&skey("vm", 3)).map(|e| e.id), Some(id(3)));
+
+        let mut model = model_with(vec![host("host", Vec::new())]);
+        refuse(&mut model);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", Vec::new())],
+                failed: Vec::new(),
+                refused: Some(Vec::new()),
+            },
+        );
+        let labels: Vec<&str> = model.hosts.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["host"], "a stopped refused provider leaves");
+    }
+
+    /// Creating on a refused provider is refused before anything reaches a
+    /// daemon, and the status line says why.
+    #[test]
+    fn create_on_a_refused_provider_errors() {
+        let mut model = model_with(vec![host("host", Vec::new())]);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", Vec::new())],
+                failed: Vec::new(),
+                refused: Some(vec![refusal("vm")]),
+            },
+        );
+        // Rows: host header, vm header.
+        update(&mut model, key(KeyCode::Down));
+        assert!(matches!(model.cursor_row(), Some(Row::HostHeader(1))));
+        let reads = update(&mut model, key(KeyCode::Char('n')));
+        run_reads(&mut model, reads);
+        update(&mut model, key(KeyCode::Enter));
+        update(&mut model, key(KeyCode::Enter));
+        update(&mut model, key(KeyCode::Enter));
+        let effects = update(&mut model, key(KeyCode::Enter));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Create { .. })));
+        assert_eq!(
+            model.status.as_deref(),
+            Some("error: provider 'vm' is refused, because its minimald is another build")
         );
     }
 

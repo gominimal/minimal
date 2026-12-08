@@ -181,6 +181,13 @@ stacks the focused session's Info, networking Policy, and a read-only live
 Preview of its terminal screen (no attach, no PTY resize). Requires a
 terminal.
 
+A provider whose daemon is not the same build as `min` shows as refused in
+its own row, beside its daemon's version. With the cursor on that row, the
+right pane shows both versions and the `min host stop` command for its host.
+`min dash` asks nothing else of a refused provider, and the other providers
+work as usual. `MINIMAL_ALLOW_VERSION_SKEW=1 min dash` opens every provider
+anyway.
+
 Keys: `↑`/`↓` (or `k`/`j`) move, `/` fuzzy-filters by name, ID, and
 project path, `enter` attaches to the focused session (suspend TUI → ssh →
 resume on `ctrl-]` then `d` detach) or collapses a provider group, `d` destroys
