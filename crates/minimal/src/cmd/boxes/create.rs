@@ -5409,23 +5409,51 @@ pub(crate) fn stamp_session_spec_as(
 ///
 /// Refuses an interactive task, whose type denies a terminal, as
 /// [`crate::task::RunNeedsTerminal`].
+#[cfg(test)]
 pub(crate) fn task_box_spec(
     task: &str,
     declared: &mfile::Task,
     flags: mfile::spec::SpecFlags,
     command: &mctx::RunCommand,
 ) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
+    task_box_spec_from(task, declared, None, flags, command)
+}
+
+/// [`task_box_spec`] built from the task entry's `expansion` over its
+/// layers, as a session's spec is, when there is one: the packages,
+/// lifetime, timeout, `hooks_on_resume`, `exec_enabled` and `trusted_cas`
+/// that `[defaults]` and the entry's type chain set reach the spec too.
+/// Without one, the spec is the declared task's own table.
+///
+/// # Errors
+///
+/// As [`task_box_spec`].
+pub(crate) fn task_box_spec_from(
+    task: &str,
+    declared: &mfile::Task,
+    expansion: Option<&BoxEntryExpansion>,
+    flags: mfile::spec::SpecFlags,
+    command: &mctx::RunCommand,
+) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
     if declared.interactive {
         return Err(crate::task::RunNeedsTerminal::new(task).into());
     }
+    let settings = match expansion {
+        Some(expansion) => mfile::spec::EntrySettings::Expanded {
+            spec: &expansion.spec,
+            report: &expansion.report,
+            type_chain: &expansion.type_chain,
+        },
+        None => mfile::spec::EntrySettings::Table {
+            extra: &declared.extra,
+            packages: &declared.packages,
+        },
+    };
     let mut spec = mfile::spec::BoxSpec::from_entry(
         mfile::spec::EntrySource {
             root: boxes::TASK_BOX_TYPE,
             entry: task,
-            settings: mfile::spec::EntrySettings::Table {
-                extra: &declared.extra,
-                packages: &declared.packages,
-            },
+            settings,
             run: Some(command.argv.clone()),
         },
         flags,
@@ -5458,8 +5486,9 @@ pub(crate) struct EntrypointRun {
 }
 
 /// Puts the stored spec of a box that ends with its run on `request`
-/// (BOX-068). `spec` is the declared task's spec. `expanded` is the
-/// entry's expansion, whose Box Type, `[[file_exports]]` items,
+/// (BOX-068). `spec` is the task's spec, built from the entry's expansion
+/// when there is one ([`task_box_spec_from`]). `expanded` is that
+/// expansion, whose Box Type, `[[file_exports]]` items,
 /// `network.vpn_network_names` and `[secrets]` the spec takes (BOX-001,
 /// BOX-203, BCLI-024, BOX-071). The client digest is the projection of that
 /// spec, so it binds the box's secret grants, and the daemon reads the same
@@ -5502,8 +5531,9 @@ pub(crate) fn put_run_spec(
 /// stored spec is the whole expansion, the loadout layer included
 /// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
 /// `env_vars` the box gets from its loadouts, as `min box spec <entry>`
-/// does. With `run`, the box ends with its run, and its spec is the
-/// declared task's, through [`put_run_spec`].
+/// does. With `run`, the box ends with its run, and its spec is the task's,
+/// built from the same expansion ([`task_box_spec_from`]), through
+/// [`put_run_spec`].
 ///
 /// # Errors
 ///
@@ -5523,7 +5553,8 @@ pub(crate) fn stamp_session_spec_with(
         session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
     if let Some(run) = run {
         let entry = entry.expect("a run starts the entry it names");
-        let mut spec = task_box_spec(entry, &run.declared, flags, &run.command)?;
+        let mut spec =
+            task_box_spec_from(entry, &run.declared, expanded.as_ref(), flags, &run.command)?;
         if request.config.name.is_none() {
             request.config.name = name.map(str::to_string);
         }

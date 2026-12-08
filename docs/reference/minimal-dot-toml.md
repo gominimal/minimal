@@ -418,8 +418,9 @@ reference says. Another `network` key in a layer the task expands from,
 `[defaults]` included, refuses its run with exit code 3, so put a key meant
 only for sessions in `[defaults.session]`. An `ingress` does not refuse the
 run when a more specific table sets `mode = "none"`, or when the run uses
-`--network none`, because that mode clears it. A task takes its `timeout`
-from its own entry table, as [`timeout`](#timeout) says.
+`--network none`, because that mode clears it. A task's box takes its
+[`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
+the task expands from, `[defaults]` included, and the task's own table wins.
 `min box start` refuses an entry of another built-in type, or of a type
 that extends one, with exit code 2. An entry whose type does not resolve,
 or that has no `type`, is invalid configuration: a start refuses it with
@@ -462,9 +463,8 @@ refuses the entry with the same error.
 #### `timeout` - How long a box runs {#timeout}
 
 `timeout` sets how long a box can run. Set it in `[defaults]`,
-`[defaults.session]` or a session entry for a session. Set it in a task's own `[tasks.<name>]` or `[boxes.<name>]` table
-for a task. In this release, a task does not read `timeout` from
-`[defaults]`, `[defaults.task]` or its type's `defaults` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
+`[defaults.<type>]`, such as `[defaults.session]` or `[defaults.task]`, a
+type's `defaults`, or the entry's own table. The entry's own table wins:
 
 ```toml
 [defaults.session]

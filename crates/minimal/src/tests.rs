@@ -28530,8 +28530,8 @@ const DECLARED_EXPORTS_FILE: &str = "[tasks.build]\nexec = [\"make\"]\n\n\
 
 /// The stored spec of a run of `argv`, `min task run build` or `min box run
 /// build`, from the create request [`task_create_request`] builds: the
-/// declared task's spec, the expansion's exports from the task entry, then
-/// any `--vpn-network-names` values.
+/// spec of the task entry's expansion, then any `--vpn-network-names`
+/// values.
 fn run_spec(project: &std::path::Path, argv: &[&str]) -> serde_json_lenient::Value {
     task_create_request(project, &parsed_run(argv))
         .spec
@@ -28575,9 +28575,15 @@ const CI_TYPE_TASK_FILE: &str = "[box_types.ci]\nextends = \"task\"\n\n\
     [box_types.ci.defaults]\npackages = [\"make\"]\n\n\
     [boxes.check]\ntype = \"ci\"\nexec = \"make check\"\n";
 
+/// A task under a `[defaults]` table that sets a package, a timeout,
+/// `exec_enabled` and `hooks_on_resume`.
+const DEFAULTS_TASK_FILE: &str = "[defaults]\npackages = [\"jq\"]\ntimeout = 30\n\
+    exec_enabled = false\nhooks_on_resume = true\n\n\
+    [tasks.build]\nexec = [\"make\"]\n";
+
 /// The runs whose create requests `task_run_create_requests_are_pinned`
 /// pins, each as the project's `minimal.toml` and the command line.
-const PINNED_TASK_RUNS: [(&str, &[&str]); 6] = [
+const PINNED_TASK_RUNS: [(&str, &[&str]); 7] = [
     (BROKER_TASK_FILE, &["min", "task", "run", "ci"]),
     (CI_TYPE_TASK_FILE, &["min", "box", "run", "check"]),
     (DECLARED_EXPORTS_FILE, &["min", "task", "run", "build"]),
@@ -28593,18 +28599,21 @@ const PINNED_TASK_RUNS: [(&str, &[&str]); 6] = [
         UNNAMED_TASK_FILE,
         &["min", "task", "run", "build", "--fast", "x"],
     ),
+    (DEFAULTS_TASK_FILE, &["min", "task", "run", "build"]),
 ];
 
 // BOX-068, BOX-071, BOX-211: the create request of each pinned run carries
 // this stored spec, this client projection digest, this requested name and
 // no fresh-instance mark. The spec's `execution.exec` is the task's own
 // command, resolved by the client. A task with no `args` schema ignores
-// the words typed after its name.
+// the words typed after its name. The spec is built from the entry's
+// expansion, so the packages of its type's defaults and the packages,
+// timeout, `hooks_on_resume` and `exec_enabled` of `[defaults]` are on it.
 #[test]
 fn task_run_create_requests_are_pinned() {
     use serde_json_lenient::json;
     let unchanged = "z7-Mi5DqXHq3dHwHa2Y4x_yetglRtqKwiNm_hb_WCQk";
-    let expected: [(serde_json_lenient::Value, &str, Option<&str>); 6] = [
+    let expected: [(serde_json_lenient::Value, &str, Option<&str>); 7] = [
         (
             json!({
                 "box": { "lifetime": "until_complete", "type": "task" },
@@ -28628,7 +28637,7 @@ fn task_run_create_requests_are_pinned() {
                 "entry": "check",
                 "execution": { "exec": ["/bin/make", "check"] },
                 "hooks_enabled": true,
-                "install": { "packages": [] },
+                "install": { "packages": ["make"] },
                 "io": { "pty_enabled": false },
                 "network": { "egress": null, "ingress": null, "mode": "host_ip" },
                 "type": { "root": "task" },
@@ -28694,6 +28703,20 @@ fn task_run_create_requests_are_pinned() {
                 "hooks_enabled": true,
                 "install": { "packages": [] },
                 "io": { "pty_enabled": false },
+                "network": { "egress": null, "ingress": null, "mode": "host_ip" },
+                "v": 0
+            }),
+            unchanged,
+            None,
+        ),
+        (
+            json!({
+                "box": { "lifetime": "until_complete", "type": "task" },
+                "entry": "build",
+                "execution": { "exec": ["/bin/make"], "hooks_on_resume": true, "timeout": 30 },
+                "hooks_enabled": true,
+                "install": { "packages": ["jq"] },
+                "io": { "exec_enabled": false, "pty_enabled": false },
                 "network": { "egress": null, "ingress": null, "mode": "host_ip" },
                 "v": 0
             }),
