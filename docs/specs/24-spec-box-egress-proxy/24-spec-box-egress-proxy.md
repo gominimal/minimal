@@ -1350,10 +1350,10 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p client-config credential_rule_matches_exact_breadth
     <!-- ubiquitous; gominimal/arch#209. An un-narrowed GitHub grant is a different credential from a narrowed one, as the scopes and mode differ. A wider scope is a new question. This matters when an entry sets its own `[secrets]` and an inherited `uses = ["github"]` derives the un-narrowed grant (BOX-242). In spec 32 the two have different `BoxCredential` ids (UPOL-188) -->
-  - WHERE the user's policy gives a credential the outcome Ignored THE SYSTEM SHALL leave the credential out, unless the organization's table denies it.
+  - WHERE the user's policy gives a credential the outcome Ignored THE SYSTEM SHALL leave the credential out, unless the organization's table denies it. An `ask` of the organization's table does not change an Ignored outcome, but it holds against an `allow` of the user's policy.
     tier:   T0
     verify: cargo nextest run -p minimal ignored_credential_left_out_unless_org_denies
-  - WHERE no rule of the organization's table speaks, THE SYSTEM SHALL add the `action_for_unspecified` of that table. Where nothing speaks, neither the user's policy nor the organization's table, THE SYSTEM SHALL ask.
+  - WHERE no rule of the organization's table speaks, THE SYSTEM SHALL add the `action_for_unspecified` of that table. Where nothing speaks, neither the user's policy nor the organization's table, THE SYSTEM SHALL ask. Where only the organization's table speaks with an `allow`, the credential is allowed and the user is not asked.
     tier:   T0
     verify: cargo nextest run -p client-config credential_decision_defaults_then_ask
     <!-- optional-feature; the user's policy has no table default. A default of `ask` is the lack of a rule, and a user who wants a default of `allow` writes a `permit` with no principal scope. A `deny` of the organization's table holds against an `allow` of the user's policy -->
