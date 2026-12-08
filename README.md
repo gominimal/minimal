@@ -9,6 +9,14 @@
 <p align="center"><strong>Run your coding agent in a box on your own computer.</strong><br>
 <a href="https://minimal.dev/docs">Documentation</a> · <a href="#onboard-a-project">Get started</a> · <a href="docs/architecture.md">Architecture</a> · <a href="https://github.com/gominimal/minimal/discussions">Discussions</a></p>
 
+<p align="center">
+  <a href="https://github.com/gominimal/minimal/actions/workflows/ci.yml"><img src="https://github.com/gominimal/minimal/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
+  <a href="https://minimal.dev/docs"><img src="https://img.shields.io/badge/docs-online-blue" alt="Docs"></a>
+  <a href="https://discord.com/invite/qgX8sm6X7G"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/built_with-Rust-dea584.svg" alt="Built with Rust"></a>
+</p>
+
 A box is an isolated environment on your computer that a coding agent works in. Minimal is the runtime that builds and runs boxes. A box holds a copy of your project, the packages that `minimal.toml` lists, and the network access and secrets that you grant. Minimal builds every package in its registry from source. A hash of a package's complete build specification identifies the package.
 
 ## Platforms
