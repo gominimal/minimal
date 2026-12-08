@@ -489,7 +489,7 @@ pub enum Command {
     /// gets the value.
     #[command(
         visible_alias = "secrets",
-        after_long_help = "Examples:\n  min secret set anthropic-api-key --service anthropic-api-key\n  min secret list\n  min secret rm anthropic-api-key"
+        after_long_help = "Examples:\n  min secret set anthropic-api-key\n  min secret list\n  min secret rm anthropic-api-key"
     )]
     Secret(SecretArgs),
     // NET-109: `min login` is the alias for `min auth login`, so it takes
@@ -849,41 +849,7 @@ pub enum BoxCommand {
     /// with a Gatehouse. The value unknown means the host reports an
     /// identity that this min does not know.
     Show(BoxShowArgs),
-<<<<<<< HEAD
-    /// Stop a running box and keep it: its record, its events and its
-    /// files stay until `min box rm` removes them. `--force` kills every
-    /// process in the box at once, with no grace period
-    Stop(BoxStopArgs),
-    /// Remove a stopped or exited box: its record, its events and its
-    /// files. A running box is refused unless `--force` is given, which
-    /// stops the box at once and then removes it
-    Rm(BoxRmArgs),
-    /// Stop a box that runs until it is stopped, if it runs, and start it
-    /// again from the settings it was created with. The box keeps its id,
-    /// its name and its files. A box that runs to completion cannot
-    /// restart: run it again with `min box run`
-    Restart(BoxRestartArgs),
-    /// Attach this terminal to a box's terminal. With no box named, attach
-    /// to this project's running box that has a terminal, else to its only
-    /// stopped or exited one, which starts again
-    Attach(BoxAttachArgs),
-    /// Start a stopped or exited box that has a terminal again, from the
-    /// spec it was created with, and attach this terminal to it unless
-    /// `--detach`. A box that is not stopped or exited is refused. Attach to
-    /// a running box with `min box attach`. `--detach` starts the box and
-    /// returns without attaching, and needs no terminal. With `--detach`, a
-    /// box that runs already is left as it is
-    Resume(BoxResumeArgs),
-    /// Create a box from an entry of the project. A box with a terminal
-    /// attaches this terminal to it, unless `--detach` is given. Any other
-    /// box starts with no input, and the command prints its id and returns
-    Start(BoxStartArgs),
-    /// Create a box from an entry of the project, run it without a terminal
-    /// and exit with its exit code. This command's stdin, stdout and stderr
-    /// are the box's. `--detach` starts the box, prints its id and returns
-=======
     /// Stop a running box and keep it
->>>>>>> 5d2b6d5 (feat(minimal): group min --help by task and rewrite every command's help (#4029))
     ///
     /// The box's record, events and files stay until min box rm removes
     /// them. --force kills every process in the box at once, with no grace
@@ -910,12 +876,14 @@ pub enum BoxCommand {
     /// stopped or exited box, which starts again. --exec attaches to a
     /// command that min box exec -t started.
     Attach(BoxAttachArgs),
-    /// Start a stopped box again and attach this terminal to it
+    /// Start a stopped box again, and attach this terminal to it unless --detach
     ///
     /// It works on a stopped or exited box that has a terminal. The box
     /// starts from the spec it was created with. min refuses a box that is
     /// not stopped or exited. To attach to a running box, use min box
-    /// attach.
+    /// attach. --detach starts the box and returns without attaching, and
+    /// needs no terminal. With --detach, a box that runs already is left as
+    /// it is.
     Resume(BoxResumeArgs),
     /// Create a box from an entry of minimal.toml
     ///
@@ -2981,21 +2949,6 @@ pub struct InitArgs {
     /// It does what min init NAME --type task does.
     #[arg(long, value_name = "NAME")]
     pub task: Option<String>,
-<<<<<<< HEAD
-=======
-    /// Add an agent entry with this name, which min refuses today
-    ///
-    /// min does not support the agent type yet, so it adds nothing and
-    /// exits 3.
-    #[arg(long, value_name = "NAME")]
-    pub agent: Option<String>,
-    /// Add a service entry with this name, which min refuses today
-    ///
-    /// min does not support the service type yet, so it adds nothing and
-    /// exits 3.
-    #[arg(long, value_name = "NAME")]
-    pub service: Option<String>,
->>>>>>> 5d2b6d5 (feat(minimal): group min --help by task and rewrite every command's help (#4029))
 }
 
 #[derive(Debug, Args)]
@@ -3141,9 +3094,9 @@ pub enum SecretCommand {
     /// Store a secret in the host keychain under a name
     ///
     /// min reads the value from the terminal, or from standard input when it
-    /// is not a terminal. It prints only the name, never the value. With
-    /// --service, or with --authority and a header or field, min also writes
-    /// the secret's rule to config.toml.
+    /// is not a terminal. It prints only the name, never the value. For the
+    /// name of a service of the built-in library, or with --authority and a
+    /// header or field, min also writes the secret's rule to config.toml.
     ///
     /// On macOS, only the Box Egress Proxy reads the stored value without a
     /// prompt. On Linux, the host keychain is Secret Service, where any
@@ -3174,17 +3127,12 @@ pub enum SecretCommand {
 fn secret_name_long_help() -> String {
     use boxes::core::services::{SERVICE_LIBRARY, ServiceSecret};
     let mut help = String::from(
-<<<<<<< HEAD
-        "The name that box specs use for the secret. A name of a service of the built-in \
-         library writes that service's rule, and takes no --authority, --header, --prefix or \
-         --basic-auth. The services that hold a stored secret, each with the variable the \
-         provider's tools read it from:\n",
-=======
-        "Write the secret's rule from this service of the built-in library. The rule \
-         copies the service's hosts and the header that carries the secret. An unknown name \
-         lists the services. These services hold a stored secret, each with the variable \
-         that the provider's tools read it from:\n",
->>>>>>> 5d2b6d5 (feat(minimal): group min --help by task and rewrite every command's help (#4029))
+        "The name to store the secret under. Use up to 128 ASCII letters, digits, dots, \
+         underscores and hyphens. The name cannot start with a hyphen. A name of a service of \
+         the built-in library writes that service's rule, which copies the service's hosts \
+         and the header that carries the secret, and takes no --authority, --header, \
+         --prefix or --basic-auth. These services hold a stored secret, each with the \
+         variable that the provider's tools read it from:\n",
     );
     let width = SERVICE_LIBRARY
         .iter()
@@ -3201,17 +3149,11 @@ fn secret_name_long_help() -> String {
 
 #[derive(Debug, Args)]
 pub struct SecretSetArgs {
-<<<<<<< HEAD
-    /// The name that box specs use for the secret. A name of a service of
-    /// the built-in library, such as anthropic-api-key, writes that
-    /// service's rule
-    #[arg(long_help = secret_name_long_help())]
-=======
     /// The name to store the secret under, such as anthropic-api-key
     ///
     /// Use up to 128 ASCII letters, digits, dots, underscores and hyphens.
     /// The name cannot start with a hyphen.
->>>>>>> 5d2b6d5 (feat(minimal): group min --help by task and rewrite every command's help (#4029))
+    #[arg(long_help = secret_name_long_help())]
     pub id: String,
     /// Keep the secret in this store, keychain by default
     ///
@@ -3225,22 +3167,11 @@ pub struct SecretSetArgs {
     pub value: Option<String>,
     #[arg(long = "env", alias = "from-env", value_name = "VAR", hide = true)]
     pub env: Option<String>,
-<<<<<<< HEAD
-    /// The host or host:port the secret is sent to; repeat for more than one.
-    /// Writes the secret's rule to your config.toml
-    #[arg(long, value_name = "HOST[:PORT]", requires = "form")]
-=======
     /// Send the secret to this host or host:port
     ///
     /// Repeat it for more hosts. min writes the secret's rule to config.toml. Give --header or
     /// --basic-auth with it.
-    #[arg(
-        long,
-        value_name = "HOST[:PORT]",
-        conflicts_with = "service",
-        requires = "form"
-    )]
->>>>>>> 5d2b6d5 (feat(minimal): group min --help by task and rewrite every command's help (#4029))
+    #[arg(long, value_name = "HOST[:PORT]", requires = "form")]
     pub authority: Vec<String>,
     /// Send the secret in this HTTP header
     #[arg(long, value_name = "NAME", group = "form", requires = "authority")]
@@ -3252,29 +3183,6 @@ pub struct SecretSetArgs {
     /// password
     #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-<<<<<<< HEAD
-=======
-    /// Write the secret's rule from this service, such as anthropic-api-key
-    #[arg(
-        long,
-        value_name = "NAME",
-        conflicts_with_all = ["header", "prefix", "basic_auth"],
-        long_help = service_long_help()
-    )]
-    pub service: Option<String>,
-    // `--service` replaced `--preset` of the 0.8 development line. The hidden
-    // flag is here so that `--preset` is a usage error that names `--service`
-    // (gominimal/arch#209), not a generic unknown argument.
-    #[arg(
-        long,
-        value_name = "NAME",
-        hide = true,
-        num_args = 0..=1,
-        default_missing_value = "",
-        value_parser = refuse_preset
-    )]
-    pub preset: Option<String>,
->>>>>>> 5d2b6d5 (feat(minimal): group min --help by task and rewrite every command's help (#4029))
     /// Replace a different rule for this secret without asking
     ///
     /// Without a terminal and without --yes, min refuses to replace the rule
