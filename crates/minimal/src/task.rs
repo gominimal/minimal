@@ -524,7 +524,8 @@ pub(crate) fn run_command(
 ///
 /// # Errors
 ///
-/// [`TaskCommandRefused`] when the task's `env_vars` sets one of them too.
+/// [`TaskCommandRefused`] when the task's `env_vars` declares one of them
+/// too, whether the run sets that declaration or drops it.
 pub(crate) fn join_run_command_env(
     verb: &'static str,
     task: &str,
@@ -534,7 +535,7 @@ pub(crate) fn join_run_command_env(
     if let Some(name) = command
         .env
         .keys()
-        .find(|name| task_env.set.contains_key(*name))
+        .find(|name| task_env.set.contains_key(*name) || task_env.drop.contains(*name))
     {
         return Err(TaskCommandRefused {
             task: task.to_string(),

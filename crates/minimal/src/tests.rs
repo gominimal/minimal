@@ -29413,6 +29413,22 @@ fn a_bash_task_argument_joins_the_run_variables() {
         clash.set.get("MIN_ARG_NAME").map(String::as_str),
         Some("from-the-task")
     );
+
+    // A declaration that the policy drops clashes too: the drop would
+    // remove the argument's value from the box.
+    let mut dropped = minimald_rpc::taskenv::TaskEnv::default();
+    dropped.drop.insert("MIN_ARG_NAME".to_string());
+    let before = dropped.drop.clone();
+    let refused = task::join_run_command_env("min task run", "greet", &command, &mut dropped)
+        .expect_err("the dropped clash is refused");
+    assert_eq!(
+        refused.to_string(),
+        "Task greet sets `MIN_ARG_NAME` in `env_vars`, and min task run sets `MIN_ARG_NAME` \
+         from the task's arguments. Rename `MIN_ARG_NAME` in the `env_vars` of task greet in \
+         minimal.toml."
+    );
+    assert!(!dropped.set.contains_key("MIN_ARG_NAME"));
+    assert_eq!(dropped.drop, before);
 }
 
 // BOX-051: a task's `state_key`, from its own table or from
