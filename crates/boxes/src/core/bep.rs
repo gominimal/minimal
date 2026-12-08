@@ -1013,6 +1013,31 @@ pub enum BepWarning {
 pub const TRUST_ENV_VARIABLES: [&str; 3] =
     ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"];
 
+/// The proxy variables a box whose environment points at the proxy gets
+/// (BEP-012), in the order its launch sets them.
+pub const PROXY_ENV_VARIABLES: [&str; 4] = [
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "NODE_USE_ENV_PROXY",
+];
+
+/// Whether a box with a credentialed upstream may set `name` itself for its
+/// connection: one of [`PROXY_ENV_VARIABLES`] (BEP-012), or the git
+/// credential helper's `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` or
+/// `GIT_CONFIG_VALUE_<n>` (BEP-015).
+#[must_use]
+pub fn is_connection_var(name: &str) -> bool {
+    let numbered = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    PROXY_ENV_VARIABLES.contains(&name)
+        || name == "GIT_CONFIG_COUNT"
+        || numbered("GIT_CONFIG_KEY_")
+        || numbered("GIT_CONFIG_VALUE_")
+}
+
 impl fmt::Display for BepWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1487,6 +1512,31 @@ pub fn check_store_references(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn connection_vars_are_the_proxy_names_and_the_git_helper_pairs() {
+        for name in [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "NODE_USE_ENV_PROXY",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_12",
+        ] {
+            assert!(is_connection_var(name), "{name}");
+        }
+        for name in [
+            "https_proxy",
+            "GH_TOKEN",
+            "GIT_CONFIG_KEY_",
+            "GIT_CONFIG_KEY_X",
+            "GIT_CONFIG_VALUE_1A",
+            "PATH",
+        ] {
+            assert!(!is_connection_var(name), "{name}");
+        }
+    }
 
     // A proxy that does not answer: the text names its log, its last error
     // line, and the restart step. With no error line, it still names the

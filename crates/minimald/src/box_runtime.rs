@@ -1067,11 +1067,12 @@ pub(crate) fn launch_proxy_env(
         .chain(bep.no_proxy.iter().cloned())
         .collect::<Vec<_>>()
         .join(",");
+    let [https, http, no, node] = boxes::core::bep::PROXY_ENV_VARIABLES;
     vec![
-        ("HTTPS_PROXY".to_string(), proxy.clone()),
-        ("HTTP_PROXY".to_string(), proxy),
-        ("NO_PROXY".to_string(), no_proxy),
-        ("NODE_USE_ENV_PROXY".to_string(), "1".to_string()),
+        (https.to_string(), proxy.clone()),
+        (http.to_string(), proxy),
+        (no.to_string(), no_proxy),
+        (node.to_string(), "1".to_string()),
     ]
 }
 
