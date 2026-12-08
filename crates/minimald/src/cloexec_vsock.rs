@@ -16,8 +16,10 @@
 //! `socket(2)` with `SOCK_CLOEXEC`, `accept4(2)` with `SOCK_CLOEXEC` — and
 //! hands back tokio-vsock's own [`VsockStream`], so the callers keep the type
 //! they read and write through. It does not depend on which version the lock
-//! resolves, and its tests check the flag on each socket; once the lock is on
-//! the fixed versions, it can give way to the upstream calls.
+//! resolves, and its tests check the flag on each socket. It can give way to
+//! the upstream calls once the workspace `Cargo.toml` requires tokio-vsock
+//! `0.7.3` and vsock `0.5.5`: the lock resolves those already, but the
+//! requirements `0.7` and `0.5` still admit the releases without the fix.
 //! `crates/minimald/clippy.toml` refuses the two tokio-vsock calls this
 //! replaces.
 
