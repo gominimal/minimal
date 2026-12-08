@@ -441,6 +441,9 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks the creation key
             // a fresh-instance grant box registers under (BEP-082).
             "cmd/boxes/create.rs::fresh_instance_grant_box_registers_under_a_creation_key = asserts nothing",
+            // A unit test's request, never sent: it checks what a run
+            // prints once its box exists.
+            "cmd/boxes/create.rs::run_notices = asserts nothing",
             // A unit test's request, never sent: it checks the row withdrawal.
             "cmd/boxes/create.rs::unnamed_activation_withdraws_its_row_when_the_grant_mint_fails = asserts nothing",
             // A unit test's request, never sent: it checks that the vpn
@@ -468,9 +471,6 @@ fn every_create_session_asserts_the_daemon_build() {
             // config, which only a fake create closure receives.
             "dash/rpc.rs::own_ip_config = asserts nothing",
             "task.rs::run_entry = asserts",
-            // A unit test's request, never sent: it checks what a run
-            // prints once its box exists.
-            "task.rs::run_notices = asserts nothing",
             // A unit test's request, never sent: it checks the task box's
             // network and egress.
             "task.rs::task_box_network_flags_reach_the_create_request = asserts nothing",
@@ -28454,6 +28454,7 @@ fn the_shared_spec_stamp_gives_a_run_its_create_request() {
         let entrypoint = crate::EntrypointRun {
             declared: task::declared_task(root, &run.entry).expect("the task is declared"),
             args: run.args.clone(),
+            command: "min task run",
         };
         let mut contribution = boxes::wire::request::WireContribution::default();
         crate::put_session_entry(
@@ -30660,6 +30661,7 @@ fn session_effective_egress_resolves_the_entry_services() {
         None,
         boxes::NetworkMode::OwnIp,
         &crate::EgressArgs::default(),
+        true,
     )
     .expect("an own_ip box takes egress");
     assert_eq!(
@@ -30675,8 +30677,9 @@ fn session_effective_egress_resolves_the_entry_services() {
         deny_all_egress: true,
         ..Default::default()
     };
-    let egress = session_effective_egress(project, None, boxes::NetworkMode::OwnIp, &deny_all)
-        .expect("deny-all is accepted");
+    let egress =
+        session_effective_egress(project, None, boxes::NetworkMode::OwnIp, &deny_all, true)
+            .expect("deny-all is accepted");
     assert!(egress.service_hosts.is_empty());
     assert_eq!(
         egress

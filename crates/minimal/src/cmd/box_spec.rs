@@ -638,6 +638,7 @@ fn project_network(
         flags,
         network.into(),
         &activate.egress,
+        true,
     )?;
     let policy = super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
     tracing::debug!(

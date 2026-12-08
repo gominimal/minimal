@@ -267,34 +267,13 @@ fn task_box_network(
         project_egress.layer.as_deref().filter(|_| file_policy),
         own_ip_available,
     )?;
-    // An own-address box on a VM host registers with the VM host daemon
-    // under the name it will have, before its create (T66). A task box is a
-    // fresh instance, which the daemon names only at the create, so the
-    // run refuses rather than create a box that no host row holds. This is
-    // interim (#3162): the refusal goes when a fresh-instance task box can
-    // register its host row under the name the daemon gives it at the
-    // create (T66).
-    if mode == boxes::NetworkMode::OwnIp && kind == paths::HostKind::Minvmd {
-        let what = match &mode_layer {
-            Some(layer) => format!(
-                "{layer} in {file} sets network.mode = \"own_ip\", which",
-                file = mfile::MFILE_NAME
-            ),
-            None => "--network own_ip".to_owned(),
-        };
-        // A `none` box refuses egress rules, so it is offered only to a box
-        // that has none.
-        let remedy = if egress.policy.is_some() {
-            "Run it with --network host_ip."
-        } else {
-            "Run it with --network host_ip or --network none."
-        };
-        bail!(
-            "Cannot run the task: {what} is not available to `{verb}` on a host that runs \
-             boxes in a VM. {remedy}",
-            verb = verb.command(),
-        );
-    }
+    crate::refuse_own_ip_run_on_vm_host(
+        mode,
+        kind,
+        mode_layer.as_deref(),
+        egress.policy.is_some(),
+        verb.command(),
+    )?;
     Ok(TaskBoxNetwork {
         mode,
         policy: boxes::BoxPolicy::new(egress.policy, None),
@@ -481,52 +460,6 @@ impl std::fmt::Display for RunFlagMisplaced {
 }
 
 impl std::error::Error for RunFlagMisplaced {}
-
-/// Writes what a run prints once its box exists, as `min session start`
-/// prints it: the classifier advisory the create reply carries (NET-079),
-/// the deny-all default note for an `own_ip` box with no egress rules on a
-/// daemon that has not opted out (NET-074, NET-077), and the masked form
-/// of each subnet flag that carries host bits. `mode_layer` is the table
-/// that set an `own_ip` mode, when the file set it.
-pub(crate) fn write_run_notices(
-    out: &mut impl std::io::Write,
-    request: &minimald_rpc::CreateSessionRequest,
-    created: &minimald_rpc::CreateSessionResponse,
-    egress: &crate::EgressArgs,
-    mode_layer: Option<&str>,
-) -> std::io::Result<()> {
-    crate::write_classifier_advisory(out, created)?;
-    if request.config.network == boxes::NetworkMode::OwnIp
-        && request.config.policy.egress.is_none()
-        && created.deny_all_opt_out != Some(true)
-        && crate::deny_all_default_notice(boxes::EGRESS_DEFAULT_PHASE).is_some()
-    {
-        let (why, file_remedy) = match mode_layer {
-            Some(layer) => (
-                format!(
-                    "{layer} in {file} sets network.mode = \"own_ip\" and no egress rules, so \
-                     the box gets the deny-all default",
-                    file = mfile::MFILE_NAME
-                ),
-                format!(", or set network.egress in {layer}"),
-            ),
-            None => (
-                "a --network own_ip box with no egress rules gets the deny-all default".to_owned(),
-                String::new(),
-            ),
-        };
-        writeln!(
-            out,
-            "This box can reach no external address: {why}. To allow outbound traffic, run it \
-             again with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts \
-             github.com{file_remedy}."
-        )?;
-    }
-    for line in crate::subnet_notices(egress) {
-        writeln!(out, "{line}")?;
-    }
-    Ok(())
-}
 
 /// Asks the daemon to run the entrypoint of task box `id`, and returns the
 /// channel that relays it: the task's output, then its exit code.
@@ -1665,7 +1598,7 @@ pub(crate) async fn run_entry(
     // advisory for egress this host cannot enforce on a `host_ip` box, the
     // deny-all default note, and how a subnet flag is read. Best-effort: a
     // stderr that cannot take them must not fail a box that exists.
-    if let Err(error) = write_run_notices(
+    if let Err(error) = crate::write_run_notices(
         &mut std::io::stderr(),
         &request,
         &created,
@@ -4161,126 +4094,6 @@ mod tests {
             error.to_string(),
             "Cannot run the task: --network own_ip is not available to `min task run` on a \
              host that runs boxes in a VM. Run it with --network host_ip or --network none."
-        );
-    }
-
-    /// A create reply carrying `advisory`, on a daemon that has opted out
-    /// of the deny-all default when `opt_out` is set.
-    fn create_reply(advisory: Option<&str>, opt_out: bool) -> minimald_rpc::CreateSessionResponse {
-        minimald_rpc::CreateSessionResponse {
-            id: boxes::SessionId::nil(),
-            daemon_version: Some("0.7.0".to_string()),
-            hostname_routing_unavailable: None,
-            hostname_proxy_port: None,
-            zone_answerer_port: None,
-            answerer_bound: false,
-            interim_loopback: false,
-            deny_all_opt_out: Some(opt_out),
-            classifier_advisory: advisory.map(str::to_string),
-            host_ip_enforcement: None,
-            name: None,
-            name_not_taken: None,
-        }
-    }
-
-    /// The lines [`write_run_notices`] writes for a box of `mode` and
-    /// `egress`.
-    fn run_notices(
-        mode: boxes::NetworkMode,
-        egress: Option<boxes::EgressPolicy>,
-        created: &minimald_rpc::CreateSessionResponse,
-        flags: &crate::EgressArgs,
-        mode_layer: Option<&str>,
-    ) -> String {
-        let request = minimald_rpc::CreateSessionRequest::new(
-            String::new(),
-            paths::HostAbsPath::try_new(camino::Utf8PathBuf::from("/tmp/project")).unwrap(),
-            mode,
-            boxes::BoxPolicy::new(egress, None),
-        );
-        let mut out = Vec::new();
-        write_run_notices(&mut out, &request, created, flags, mode_layer).unwrap();
-        String::from_utf8(out).unwrap()
-    }
-
-    /// NET-079, NET-074: once its box exists, a run prints what an
-    /// activation prints: the classifier advisory the create reply
-    /// carries, the deny-all default note for an `own_ip` box with no
-    /// egress on a daemon that has not opted out, and the masked form of a
-    /// subnet flag with host bits.
-    #[test]
-    fn run_prints_the_advisory_and_notices_an_activation_prints() {
-        let advisory = "note: you asked this box for no network access, but this machine \
-                        can't enforce it yet, so the box can still reach the network.";
-        let flags = crate::EgressArgs {
-            deny_all_egress: true,
-            ..crate::EgressArgs::default()
-        };
-        assert_eq!(
-            run_notices(
-                boxes::NetworkMode::HostNet,
-                Some(boxes::EgressPolicy::deny_all()),
-                &create_reply(Some(advisory), false),
-                &flags,
-                None,
-            ),
-            format!("{advisory}\n"),
-        );
-
-        let note = run_notices(
-            boxes::NetworkMode::OwnIp,
-            None,
-            &create_reply(None, false),
-            &crate::EgressArgs::default(),
-            None,
-        );
-        assert_eq!(
-            note,
-            "This box can reach no external address: a --network own_ip box with no egress \
-             rules gets the deny-all default. To allow outbound traffic, run it again with \
-             --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts github.com.\n"
-        );
-        assert_eq!(
-            run_notices(
-                boxes::NetworkMode::OwnIp,
-                None,
-                &create_reply(None, false),
-                &crate::EgressArgs::default(),
-                Some("[tasks.build]"),
-            ),
-            "This box can reach no external address: [tasks.build] in minimal.toml sets \
-             network.mode = \"own_ip\" and no egress rules, so the box gets the deny-all \
-             default. To allow outbound traffic, run it again with --allow-subnets or \
-             --allow-dns-hosts, for example --allow-dns-hosts github.com, or set \
-             network.egress in [tasks.build].\n"
-        );
-        // An opted-out daemon keeps allow-all, and a box with egress rules
-        // is not under the default: no note.
-        assert_eq!(
-            run_notices(
-                boxes::NetworkMode::OwnIp,
-                None,
-                &create_reply(None, true),
-                &crate::EgressArgs::default(),
-                None,
-            ),
-            ""
-        );
-        let subnets = crate::EgressArgs {
-            allow_subnets: vec!["10.0.0.1/8".into()],
-            deny_subnets: vec!["192.168.1.1/16".into()],
-            ..crate::EgressArgs::default()
-        };
-        assert_eq!(
-            run_notices(
-                boxes::NetworkMode::OwnIp,
-                crate::flag_egress(&subnets).unwrap(),
-                &create_reply(None, false),
-                &subnets,
-                None,
-            ),
-            "--allow-subnets 10.0.0.1/8 is read as 10.0.0.0/8\n\
-             --deny-subnets 192.168.1.1/16 is read as 192.168.0.0/16\n"
         );
     }
 
