@@ -648,21 +648,15 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF a variable of a selected loadout has the name of a grant of a layer or of any loadout THEN THE SYSTEM SHALL refuse the expansion with exit 3 before it leaves any loadout grant out.
     tier:   T0
     verify: cargo nextest run -p mfile loadout_variable_named_like_grant_refused_exit3
+    <!-- unwanted; a grant that BOX-241 would leave out still holds its name against a loadout's variable -->
   - IF the expanded spec declares a credentialed upstream, and a run's declared `env_vars` name a variable that the box sets for its proxy or its git credential helper, THEN THE SYSTEM SHALL refuse the run with exit 3, name the variable, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_variable_its_credentialed_box_keeps
     verify: cargo nextest run -p minimal task_run_refuses_a_variable_named_like_its_secret
     verify: cargo nextest run -p minimal a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable
-    <!-- unwanted; the run's command is the box's first process, so it starts with the box's proxy and git variables, and a run variable of the same name would replace them in silence. One list of these names serves the client's refusal and the box host's environment. A box with no credentialed upstream sets none of them, so a run may set them -->
-
-- **BOX-245** THE SYSTEM SHALL start a box's first process from the run command its stored spec names, or from the login shell when the spec names none, through one launch path for every box, so that the process gets the box's environment, trust store, sealed values and egress steering. A run's own variables SHALL NOT replace a variable the box sets for its network or its credentials, and no launch decision SHALL read the Box Type's name or root.
-  tier:     none
-  verify:   none, the launch path is shared by construction and BOX-243's run sub-requirement pins the variables
-  <!-- ubiquitous; a task box is a box, not a box nested in another, so its command gets what the box holds: on a VM-backed host with `host_ip` egress, the sealed token, the proxy root certificate and the steering. A native host has no proxy, so it delivers none of them -->
-  - WHEN the box host reads a spec stored before run commands existed THE SYSTEM SHALL read it as the release that stored it meant.
-    tier:   none
-    verify: none, a read of legacy stored data with no new behaviour to observe
-    <!-- unwanted; a grant that BOX-241 would leave out still holds its name against a loadout's variable -->
+    verify: cargo nextest run -p minimal a_dns_steered_box_keeps_a_task_proxy_variable
+    verify: cargo nextest run -p minimal a_box_steered_at_the_proxy_refuses_a_task_proxy_variable
+    <!-- unwanted; the run's command is the box's first process, so it starts with the box's proxy and git variables, and a run variable of the same name would replace them in silence. One list of these names serves the client's refusal and the box host's environment. A box with a credentialed upstream sets the git helper pairs, and sets the proxy variables only where its steering is `proxy_env` or `both`, or it sets `proxy_env`, and the upstream is in effect. A box with no credentialed upstream sets none of them, so a run may set them -->
   - WHERE two sealed grants of one name come from the layers, THE SYSTEM SHALL keep the declared grant, leave out the derived one and say so.
     tier:   T0
     verify: cargo nextest run -p mfile declared_sealed_grant_beats_derived_one
@@ -671,6 +665,14 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p mfile grant_checks_mint_and_render_read_one_expansion
   <!-- ubiquitous; gominimal/inbox#1327. Three readers of two expansions would let the render show a grant that the mint does not issue, or the reverse -->
+
+- **BOX-245** THE SYSTEM SHALL start a box's first process from the run command its stored spec names, or from the login shell when the spec names none, through one launch path for every box, so that the process gets the box's environment, trust store, sealed values and egress steering. A run's own variables SHALL NOT replace a variable the box sets for its network or its credentials, and no launch decision SHALL read the Box Type's name or root.
+  tier:     none
+  verify:   none, the launch path is shared by construction and BOX-243's run sub-requirement pins the variables
+  <!-- ubiquitous; a task box is a box, not a box nested in another, so its command gets what the box holds: on a VM-backed host with `host_ip` egress, the sealed token, the proxy root certificate and the steering. A native host has no proxy, so it delivers none of them -->
+  - WHEN the box host reads a spec stored before run commands existed THE SYSTEM SHALL read it as the release that stored it meant.
+    tier:   none
+    verify: none, a read of legacy stored data with no new behaviour to observe
 
 - **BOX-168** THE SYSTEM SHALL supply `loadout_mode = "open"` as the type default of the `session` built-in root.
   tier:     T0
