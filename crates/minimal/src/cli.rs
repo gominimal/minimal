@@ -2911,18 +2911,6 @@ pub struct InitArgs {
     /// It does what min init NAME --type task does.
     #[arg(long, value_name = "NAME")]
     pub task: Option<String>,
-    /// Add an agent entry with this name, which min refuses today
-    ///
-    /// min does not support the agent type yet, so it adds nothing and
-    /// exits 3.
-    #[arg(long, value_name = "NAME")]
-    pub agent: Option<String>,
-    /// Add a service entry with this name, which min refuses today
-    ///
-    /// min does not support the service type yet, so it adds nothing and
-    /// exits 3.
-    #[arg(long, value_name = "NAME")]
-    pub service: Option<String>,
 }
 
 #[derive(Debug, Args)]

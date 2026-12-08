@@ -197,24 +197,29 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF `<type>` is one BOX-063 refuses THEN THE SYSTEM SHALL fail with exit 3 as BOX-063 states and append nothing.
     tier:   T0
     verify: cargo nextest run -p minimal init_refused_type_exit3_appends_nothing
-  - WHEN `min init --session <n>`, `min init --task <n>`, `min init --agent <n>` or `min init --service <n>` runs THE SYSTEM SHALL append the entry exactly as `min init <n> --type <noun>` does for that noun.
+  - WHEN `min init --session <n>` or `min init --task <n>` runs THE SYSTEM SHALL append the entry exactly as `min init <n> --type <noun>` does for that noun.
     <!-- event-driven; the architecture's `min init` reference: `min init --session dev` is exactly `min init dev --type session` -->
     tier:   T0
     verify: cargo nextest run -p minimal init_noun_flag_is_type_alias
-  - IF `min init` receives more than one of `--session`, `--task`, `--agent` and `--service`, or one of them together with `--type`, THEN THE SYSTEM SHALL fail with exit 2 and append nothing.
+  - IF `min init` receives both `--session` and `--task`, or one of them together with `--type`, THEN THE SYSTEM SHALL fail with exit 2 and append nothing.
+    <!-- Owner ruling, Karl, 2026-12-07: `min init` has no `--agent` or `--service`, since this release creates no box of those types (BOX-063). -->
     <!-- unwanted; the architecture makes the noun flags mutually exclusive with each other and with `--type` -->
     tier:   T0
     verify: cargo nextest run -p minimal init_noun_flags_exclusive_exit2_appends_nothing
 
-- **BCLI-019** WHEN `min type list` runs THE SYSTEM SHALL show every resolved type: the six built-in types and each type the project defines. Each row SHALL name its source, `builtin`, `project` or `org`. It SHALL name each type as BOX-161 names the type that supplies a value.
+- **BCLI-019** WHEN `min type list` runs THE SYSTEM SHALL show the built-in types `session` and `task` and each type the project defines. Each row SHALL name its source, `builtin`, `project` or `org`. It SHALL name each type as BOX-161 names the type that supplies a value.
   <!-- `org` is reserved now, in the text and the `-o json` source enum, so organization types (gominimal/inbox#579, a BOX non-goal) need no schema change; no type carries it until then -->
   tier:     T0
   verify:   cargo nextest run -p minimal type_list_shows_builtin_and_project_types_with_source
+  <!-- Owner ruling, Karl, 2026-12-07: the built-in types this release creates no box of (`agent`, `service`, `build`, `container-build`) are not shown, as his 2026-12-04 rule leaves out what is not implemented. They stay defined, and `min` still makes `build` boxes for package builds. -->
 
 - **BCLI-020** WHEN `min type show <name>` runs THE SYSTEM SHALL render the type's defaults and constraints exactly as the architecture's table of built-in types states. It SHALL name the source of every value. The rows the table marks [proposed] are outside this requirement.
   <!-- event-driven; the table at L1214; the `[io] exec_enabled` row is in scope, and the [proposed] `on_oom` row belongs to the resources spec proposed in gominimal/minimal#1762 (BRES) -->
   tier:     T0
   verify:   cargo nextest run -p minimal type_show_matches_shipped_table_with_sources
+  - IF `min type show` names `agent`, `service`, `build` or `container-build` THEN THE SYSTEM SHALL refuse it with exit 3, and say that a box of that type is not supported yet.
+    tier:   T0
+    verify: cargo nextest run -p minimal type_show_names_the_type_and_source_of_each_value
 
 - **BCLI-021** WHEN `min box spec <entry>` runs THE SYSTEM SHALL render the entry's expanded spec in the format `-o toml|json|yaml` names, with secrets as references only. Beside each value it SHALL name the layer and type BOX-161 reports for it. For an entry that declares a credentialed upstream, it SHALL include the rows BEP-038 renders. Beside the spec, and never in it, it SHALL render one row for each certificate of the expanded spec's `trusted_cas`, giving its subject, its issuer, its expiry, its SHA-256 fingerprint and the layer that named it, and it SHALL print on stderr a warning for each intermediate whose issuer is not in that list.
   <!-- `min box spec [path]` (BEP-038) renders a project's Box Egress Proxy rows; this spec adds the entry and box forms and `-o` on top of it, and moves the path form to `--repo-dir` (gominimal/minimal#2878). The trusted CA rows (gominimal/inbox#1300) follow the spec as a comment block in TOML and sit under a `trusted_cas` key beside `spec` in JSON and YAML, as the Box Egress Proxy rows do; the layer is a table of `minimal.toml`, a loadout or the client configuration (BOX-064) -->
@@ -811,7 +816,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 **The listing's columns are set.** BCLI-001 names the default columns, their order and what `-o wide` adds (Karl's ruling, 2026-12-02, gominimal/minimal#3937). A listing can add banners. The `-o json` schema stays exact, and gains fields only, so scripts can bind to it.
 
-**`min init` names a type as the architecture does.** `--type <type>` is the general form and takes any type, a project-defined one included. `--session`, `--task`, `--agent` and `--service` are its aliases, and BCLI-018 keeps them mutually exclusive with each other and with `--type`, as the architecture's `min init` reference states. `min type list` shows the project's types beside the built-in ones, each with its source (BCLI-019).
+**`min init` names a type as the architecture does.** `--type <type>` is the general form and takes any type, a project-defined one included. `--session` and `--task` are its aliases, and BCLI-018 keeps them mutually exclusive with each other and with `--type`, as the architecture's `min init` reference states. `min type list` shows the project's types beside the built-in ones, each with its source (BCLI-019).
 
 **A secret is never rendered, in any output mode.** BCLI-063 is T1, with a property over every output mode and every secret-bearing field. The invariant is a universal. One example test leaves every untested mode free to leak.
 
