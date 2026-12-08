@@ -24323,6 +24323,17 @@ fn type_show_names_the_type_and_source_of_each_value() {
             "{name}: {err:#}"
         );
         assert_eq!(cmd::types::BoxTypeUnsupported::EXIT_CODE, 3);
+        let expected = if name == "build" {
+            "min makes a box of type `build` for each package build, and never from an entry \
+             in minimal.toml. Run `min type list` to see the box types."
+                .to_owned()
+        } else {
+            format!(
+                "A box of type `{name}` is not supported yet. Run `min type list` to see the box \
+                 types."
+            )
+        };
+        assert_eq!(err.to_string(), expected, "{name}");
     }
 
     // A project type names the type and the source of every value, from the

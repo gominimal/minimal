@@ -374,6 +374,13 @@ impl BoxTypeUnsupported {
 
 impl std::fmt::Display for BoxTypeUnsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.name == "build" {
+            // A build box is min's to make, as the BOX-063 entry refusal says.
+            return f.write_str(
+                "min makes a box of type `build` for each package build, and never from an \
+                 entry in minimal.toml. Run `min type list` to see the box types.",
+            );
+        }
         write!(
             f,
             "A box of type `{}` is not supported yet. Run `min type list` to see the box \

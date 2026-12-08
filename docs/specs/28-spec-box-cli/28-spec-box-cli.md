@@ -217,7 +217,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- event-driven; the table at L1214; the `[io] exec_enabled` row is in scope, and the [proposed] `on_oom` row belongs to the resources spec proposed in gominimal/minimal#1762 (BRES) -->
   tier:     T0
   verify:   cargo nextest run -p minimal type_show_matches_shipped_table_with_sources
-  - IF `min type show` names `agent`, `service`, `build` or `container-build` THEN THE SYSTEM SHALL refuse it with exit 3, and say that a box of that type is not supported yet.
+  - IF `min type show` names `agent`, `service`, `build` or `container-build` THEN THE SYSTEM SHALL refuse it with exit 3. For `build` it SHALL say that `min` makes build boxes itself, and for the other three that a box of that type is not supported yet.
     tier:   T0
     verify: cargo nextest run -p minimal type_show_names_the_type_and_source_of_each_value
 
