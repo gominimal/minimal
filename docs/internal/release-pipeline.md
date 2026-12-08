@@ -586,7 +586,14 @@ artifact on every platform.
   directory and each parent directory up to `/`. It stops at the first one
   that is not owned by root or that group or others can write to. The message
   names that directory. Without this check, a user can rename a directory on
-  the path between the check and the rename. The sticky bit does not count: it
+  the path between the check and the rename. A symbolic link on the path, such
+  as `/usr/local` on Fedora atomic, passes only when root owns it and its
+  target passes the same check: the target and each parent directory of it up
+  to `/`, with any link among them under the same rule. The check follows at
+  most 40 links, which ends a loop.
+  The steps that install the egress classifier and the QUIC block helper write
+  into the same directory, so each runs the same check before it writes
+  anything there. Each stages its copy under an exclusive `mktemp` name. The sticky bit does not count: it
   only limits who can rename or remove an entry, and some macOS hosts set it
   on `/Library/PrivilegedHelperTools`.
   Both destinations pass on a stock host: `/Library/PrivilegedHelperTools` on
