@@ -1122,6 +1122,33 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
     )
 }
 
+/// The refusal of a task run whose box could not launch its entrypoint.
+/// A package that did not build is named with the build's own reason. Any
+/// other failure says only that the box could not start the command; the
+/// launcher's detail goes to the log.
+pub(crate) fn entrypoint_launch_refusal(
+    task: &str,
+    box_name: &str,
+    error: &crate::box_actor::AttachError,
+) -> String {
+    let built = match error {
+        crate::box_actor::AttachError::SpawnFailed(err) => {
+            crate::env::PackageNotBuilt::of(err).and_then(crate::env::PackageNotBuilt::package)
+        }
+        _ => None,
+    };
+    match built {
+        Some((package, reason)) => format!(
+            "Task {task} did not start in box {box_name}, because package {package} did not \
+             build: {reason}"
+        ),
+        None => format!(
+            "Task {task} did not start in box {box_name}, because the box could not start its \
+             command."
+        ),
+    }
+}
+
 /// How often a task run checks whether its box's entrypoint ended, and
 /// whether the box's record keeps the end.
 const ENTRYPOINT_POLL: Duration = Duration::from_millis(100);
@@ -1191,7 +1218,15 @@ impl TaskEntrypointBox {
                     why = crate::box_actor::ENTRYPOINT_BEHIND_HOOK_SHELL,
                 ))));
             }
-            Err(error) => return Err(io::Error::other(format!("{error}"))),
+            Err(error) => {
+                span.in_scope(|| {
+                    tracing::warn!(%error, "task box: the entrypoint did not launch");
+                });
+                return Ok(TaskProcess::Refused(RefusedProcess::with_code(
+                    &entrypoint_launch_refusal(&exec.task, &box_name, &error),
+                    1,
+                )));
+            }
         };
         // The box runs its entrypoint on three pipes (T43): the run's stdin
         // goes to the entrypoint's stdin, and its stdout and stderr come

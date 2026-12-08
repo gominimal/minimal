@@ -17879,9 +17879,9 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
     assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
 }
 
-// T43: a task box whose entrypoint cannot launch fails the run with exit 1
-// and the spawn-failure line on stderr, which carries the launcher's own
-// error after the actor's `session spawn:` prefix.
+// A task box whose entrypoint cannot launch fails the run with exit 1. The
+// refusal names the task and the box; the launcher's own error stays in the
+// log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_run_whose_entrypoint_cannot_launch_says_the_spawn_failed() {
     let server = TestServer::new().await;
@@ -17893,8 +17893,32 @@ async fn a_task_run_whose_entrypoint_cannot_launch_says_the_spawn_failed() {
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
     assert_eq!(
         String::from_utf8_lossy(&outcome.stderr),
-        "failed to spawn process: session spawn: No such file or directory (os error 2)\n"
+        "Task check did not start in box check, because the box could not start its command.\n"
     );
+}
+
+// The launch-failure refusal names a package that did not build, with the
+// build's own reason, and says nothing internal for any other failure.
+#[test]
+fn a_task_launch_refusal_names_the_package_that_did_not_build() {
+    let built = crate::box_actor::AttachError::SpawnFailed(std::io::Error::other(
+        crate::env::PackageNotBuilt::for_test("`zsh` failed to build: exit code 2"),
+    ));
+    assert_eq!(
+        crate::exec::entrypoint_launch_refusal("lint", "dev", &built),
+        "Task lint did not start in box dev, because package zsh did not build: exit code 2"
+    );
+    for other in [
+        crate::box_actor::AttachError::SpawnFailed(std::io::Error::other(
+            "container build: exec failed: ENOENT",
+        )),
+        crate::box_actor::AttachError::NoPty,
+    ] {
+        assert_eq!(
+            crate::exec::entrypoint_launch_refusal("lint", "dev", &other),
+            "Task lint did not start in box dev, because the box could not start its command."
+        );
+    }
 }
 
 // T43: a second task run on a task box whose entrypoint a first run

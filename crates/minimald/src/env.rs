@@ -607,7 +607,8 @@ impl Env {
             tracing::trace!("missing local packages, building session env");
             ctx.build_graph(&graph, false, None).await.map_err(|e| {
                 let failure = e.to_string();
-                std::io::Error::other(unreachable_source(&failure, &args.name).unwrap_or(failure))
+                let text = unreachable_source(&failure, &args.name).unwrap_or(failure.clone());
+                std::io::Error::other(PackageNotBuilt::from_failure(&failure, text))
             })?;
         }
 
@@ -3427,6 +3428,55 @@ fn egress_remedy(host: &str) -> Option<String> {
         )
     })
 }
+
+/// A launch whose packages did not build. It prints as the launch always
+/// printed such a failure; [`Self::package`] names the package when the
+/// build's error names one.
+#[derive(Debug)]
+pub(crate) struct PackageNotBuilt {
+    package: Option<(String, String)>,
+    text: String,
+}
+
+impl PackageNotBuilt {
+    /// From the build's error `failure`, printed as `text`.
+    fn from_failure(failure: &str, text: String) -> Self {
+        let package = failure
+            .split_once("` failed to build: ")
+            .and_then(|(head, reason)| {
+                let (_, package) = head.rsplit_once('`')?;
+                Some((package.to_string(), reason.to_string()))
+            });
+        Self { package, text }
+    }
+
+    /// The package that did not build and the build's own reason, when the
+    /// build's error names one.
+    pub(crate) fn package(&self) -> Option<(&str, &str)> {
+        self.package
+            .as_ref()
+            .map(|(package, reason)| (package.as_str(), reason.as_str()))
+    }
+
+    /// A `PackageNotBuilt` from the build's error `failure`, printed as it.
+    #[cfg(test)]
+    pub(crate) fn for_test(failure: &str) -> Self {
+        Self::from_failure(failure, failure.to_string())
+    }
+
+    /// The `PackageNotBuilt` that `err` carries, if any.
+    pub(crate) fn of(err: &std::io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+}
+
+impl std::fmt::Display for PackageNotBuilt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for PackageNotBuilt {}
 
 /// Why a box's egress rules refused a build, with the next step when `host`
 /// has one.
