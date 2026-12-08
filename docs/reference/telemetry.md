@@ -481,9 +481,11 @@ settings they started with.
 ## Privacy
 
 By default, Minimal receives one request from your machine: the daily
-[update check](#update-check). From it, Minimal receives the fields in that
-section's table, and the country and network that any web request shows.
-It does not store the address. The switches in that section turn the check
+[update check](#update-check). From it, Minimal records the fields in that
+section's table, and the country and network (ASN) that any web request
+shows. Minimal does not store your address. Cloudflare, which serves the
+endpoint, sees it as it does for any website, and keeps it briefly only for
+requests it blocks as abuse. The switches in that section turn the check
 off. No other record leaves your machine or reaches your disk unless you set
 `MINIMAL_TELEMETRY`. Then records go only to the endpoints you name and to
 the spool on your own disk.
