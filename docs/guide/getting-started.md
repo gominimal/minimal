@@ -149,6 +149,19 @@ The [reference for `git` over `min://`](../reference/cli-min.md#git-push-min---t
 describes all three. You can also run `git push` inside the box, which sends
 the commits to GitHub with your sign-in.
 
+[`min box cp`](../reference/cli-min.md#box-cp) copies one file from the box
+to the host, such as a log that you keep out of a commit. Run it on the
+host:
+
+```shell
+min box cp <box>:/workbench/notes.txt .
+```
+
+The source is `<box>:<path>`. A relative `<path>` is in the home directory
+of the box. A `<path>` under `/workbench` is in the copy of the project in
+the box. When the destination is a directory, the file keeps its name in it.
+A stopped box keeps its files, so the copy works after the box stops.
+
 ## Detach, attach and remove the box
 
 Press `ctrl-]` and then `d` to detach. The box keeps running.
