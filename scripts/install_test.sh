@@ -2037,7 +2037,9 @@ EOF
     TTY_FILE=
     check 1 "$rc" "declining aborts the install (R5.5)"
     want_ok "the abort reports no executable was replaced (R5.5)" \
-        grep -q "no executables were replaced" "$OUT"
+        grep -qF "install: aborted: no executables were replaced. The daemon is still running." "$OUT"
+    want_ok "the declined abort names --force-stop (#1143)" \
+        grep -qxF "to end the sessions, run the install again with --force-stop." "$OUT"
     want_err "declining never force-stops (R5.5)" grep -qx "stop --force" "$HL2/stop.calls"
     check "stale" "$(cat "$HL2/bin/minimald")" "the stale component is left in place (R5.5)"
     want_err "no temp file survives the abort (R5.5)" ls "$HL2/bin/"*.tmp.* 2>/dev/null
@@ -2049,6 +2051,10 @@ EOF
     run livenotty "$HL3"
     check 1 "$rc" "an unconfirmable upgrade aborts (R5.5)"
     want_ok "the abort names the escape hatch (R5.5)" grep -q -- "--force-stop" "$OUT"
+    want_ok "the unconfirmable abort reports no executable was replaced (#1143)" \
+        grep -qxF "install: aborted: no executables were replaced. The daemon is still running." "$OUT"
+    check 1 "$(grep -c -- "--force-stop" "$OUT")" \
+        "the unconfirmable abort names --force-stop once (#1143)"
     want_err "nothing is asked without a terminal (R5.5)" grep -q "Continue?" "$OUT"
     want_err "an unconfirmable upgrade never force-stops (R5.5)" \
         grep -qx "stop --force" "$HL3/stop.calls"
@@ -2560,6 +2566,26 @@ stop" "$(cat "$HL12/stop.calls")" \
         grep -q "did not list its boxes" "$OUT"
     want_err "no host is stopped when the boxes are not listed (BCLI-042)" \
         test -e "$HS4/stop.calls"
+    want_ok "the unlisted abort reports no executable was replaced (#1143)" \
+        grep -qxF "install: aborted: no executables were replaced. The daemon is still running." "$OUT"
+    want_err "with no terminal, the unlisted abort adds no rerun line (#1143)" \
+        grep -q "run the install again" "$OUT"
+
+    # The same unlisted boxes with a no on the terminal: the abort names
+    # --force-stop and says it stops every box that runs (#1143).
+    HS4N="$root/hs4n"; mkdir -p "$HS4N"
+    stage_host_stop_upgrade "$HS4N" hoststopunlistedno
+    : >"$HS4N/boxlist.fail"
+    printf 'n\n' >"$root/tty-no-hs4n"
+    TTY_FILE="$root/tty-no-hs4n"
+    run hoststopunlistedno "$HS4N"
+    TTY_FILE=
+    check 1 "$rc" "a declined upgrade whose boxes are not listed aborts (#1143)"
+    want_ok "the declined unlisted abort reports no executable was replaced (#1143)" \
+        grep -qF "install: aborted: no executables were replaced. The daemon is still running." "$OUT"
+    want_ok "the declined unlisted abort names --force-stop for every box (#1143)" \
+        grep -qxF "to stop the daemon and every box that runs, run the install again with --force-stop." "$OUT"
+    want_err "a declined unlisted abort stops no host (#1143)" test -e "$HS4N/stop.calls"
 
     # --force-stop: the forced host stop at once, with no check and no question.
     HS5="$root/hs5"; mkdir -p "$HS5"
@@ -2631,6 +2657,8 @@ stop" "$(cat "$HL12/stop.calls")" \
             grep -qF "'min host list' failed, so this run cannot find the daemon to stop." "$OUT"
         want_err "no host is stopped when the hosts are not listed ${_hl_args:-graceful} (BCLI-042)" \
             test -e "$HS9/stop.calls"
+        want_err "the hosts abort adds no rerun line ${_hl_args:-graceful} (#1143)" \
+            grep -q "run the install again" "$OUT"
         check "stale" "$(cat "$HS9/bin/minimald")" \
             "nothing is installed when the hosts are not listed ${_hl_args:-graceful} (BCLI-042)"
     done

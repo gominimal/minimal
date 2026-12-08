@@ -1476,15 +1476,24 @@ uninstall_stop_abort() {
     say "install: aborted: nothing was removed. The daemon is still running."
     if [ "$daemon_still_running" -eq 1 ]; then
         say "the stop failed. Run '$(stop_command --force)', then run the uninstall again."
-    elif [ "$stop_question_asked" -eq 1 ]; then
-        case "${_stop_out:-}" in
-            *"$boxes_unknown_msg"*)
-                say "to stop the daemon and every box that runs, run the uninstall again with --force-stop." ;;
-            *)
-                say "to end the sessions, run the uninstall again with --force-stop." ;;
-        esac
+    else
+        declined_stop_hint uninstall
     fi
     exit 1
+}
+
+# After a stop question the user answered no, the next step for the run
+# named by $1 (install or uninstall): --force-stop, which both accept. With
+# no terminal, confirm_force_stop already named it, and a refusal that asked
+# nothing (a failed `min host list`) has its own next step.
+declined_stop_hint() {
+    [ "$stop_question_asked" -eq 1 ] || return 0
+    case "${_stop_out:-}" in
+        *"$boxes_unknown_msg"*)
+            say "to stop the daemon and every box that runs, run the $1 again with --force-stop." ;;
+        *)
+            say "to end the sessions, run the $1 again with --force-stop." ;;
+    esac
 }
 
 # Why the pre-swap stop refuses when `min host list` fails: with no host
@@ -2133,7 +2142,9 @@ while read -r comp _ _ _ want kind dest src; do
         bin|lib)
             stop_running_daemon || {
                 rm -f "$tmp"
-                die "aborted: no executables were replaced, the daemon is still running"
+                say "install: aborted: no executables were replaced. The daemon is still running."
+                declined_stop_hint install
+                exit 1
             }
             # A failed copy aborts after the stop above. The trap only stops
             # daemons, so a daemon the stop ended stays down: say so.
