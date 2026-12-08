@@ -112,15 +112,10 @@ pub(crate) fn take_expanded_exports(spec: &mut mfile::spec::BoxSpec, expanded: &
     );
 }
 
-/// Puts the stored spec of a task run on `request` (BOX-068). `spec` is
-/// the declared task's spec. `expanded` is
-/// the task entry's expansion, whose `[[file_exports]]` items,
-/// `network.vpn_network_names` and `[secrets]` the spec takes (BOX-203,
-/// BCLI-024, BOX-071). The client digest is the projection of that spec, so
-/// it binds the task's secret grants, and the daemon reads the same
-/// `[secrets]` (#3650). Then each `--vpn-network-names` value,
+/// Puts the stored spec of a task run on `request` (BOX-068), through
+/// [`crate::put_run_spec`]. Then each `--vpn-network-names` value,
 /// `vpn_network_names`, goes on the stored spec (BCLI-024). That edits the
-/// stored JSON, so it runs after `put_expanded_spec`, and once.
+/// stored JSON, so it runs after the spec is put, and once.
 ///
 /// # Errors
 ///
@@ -131,28 +126,7 @@ pub(crate) fn put_task_spec(
     expanded: Option<&toml::Table>,
     vpn_network_names: &[String],
 ) -> Result<(), anyhow::Error> {
-    // BOX-211, BCLI-069: the box name goes on the request, never into
-    // the stored spec. So `--name` changes neither the spec nor its
-    // projection digest.
-    spec.name = None;
-    if let Some(expanded) = expanded {
-        // BOX-001: the spec names the entry's own Box Type, such as a
-        // project type that extends `task`, and its built-in root.
-        spec.take_entry_type(expanded);
-        take_expanded_exports(spec, expanded);
-        // The expansion holds the names `[defaults]` and the task's
-        // type declare too. A flag value adds to them below.
-        spec.network.vpn_network_names = mfile::spec::entry_vpn_network_names(expanded);
-        crate::put_expanded_spec(request, spec, expanded)?;
-    } else {
-        crate::put_spec(request, spec)?;
-    }
-    // BCLI-069, BCLI-079, BCLI-080: the requested name is `--name`,
-    // which the caller put on the request, else the entry's `[box]
-    // name`, else none, and the daemon derives the name (BOX-211).
-    if request.config.name.is_none() {
-        request.config.name = expanded.and_then(crate::expanded_box_name);
-    }
+    crate::put_run_spec(request, spec, expanded)?;
     crate::add_vpn_network_names(request, vpn_network_names)
 }
 

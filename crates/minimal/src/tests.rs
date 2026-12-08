@@ -520,6 +520,9 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks the task's
             // secrets on the spec a run sends.
             "tests.rs::task_spec_carries_expanded_secrets = asserts nothing",
+            // A unit test's request, never sent: it checks that the shared
+            // spec stamp gives a run the request the run path gives it.
+            "tests.rs::the_shared_spec_stamp_gives_a_run_its_create_request = asserts nothing",
             // A unit test's request, never sent: it checks that
             // `--vpn-network-names` is refused when the request has no spec.
             "tests.rs::vpn_network_names_without_a_spec_is_refused = asserts nothing",
@@ -18865,7 +18868,7 @@ env_vars = { PROJECT = "yes" }
     };
     let stored = |selected: &crate::SelectedLoadouts| {
         let mut request = planned_session_request(&args, &options, root);
-        crate::stamp_session_spec_with(&mut request, root, None, None, None, selected)
+        crate::stamp_session_spec_with(&mut request, root, None, None, None, selected, None)
             .expect("the spec goes on the request");
         request.spec.expect("the request carries a spec")
     };
@@ -28258,6 +28261,58 @@ fn task_run_create_requests_are_pinned() {
         );
         assert_eq!(request.config.name.as_deref(), name, "{argv:?}");
         assert!(!request.fresh_instance, "{argv:?}");
+    }
+}
+
+// BOX-068: the create request of each pinned run is the one the shared
+// spec stamp gives a box that ends with its run, followed by the run's
+// `--vpn-network-names` values: the same spec, digest, name and
+// fresh-instance mark.
+#[test]
+fn the_shared_spec_stamp_gives_a_run_its_create_request() {
+    for (toml, argv) in PINNED_TASK_RUNS {
+        let project = task_project(toml);
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let run = parsed_run(argv);
+        let expected = task_create_request(project.path(), &run);
+
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_owned()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        request.config.name = run.box_name.clone();
+        let entrypoint = crate::EntrypointRun {
+            declared: task::declared_task(root, &run.entry).expect("the task is declared"),
+            args: run.args.clone(),
+        };
+        let mut contribution = boxes::wire::request::WireContribution::default();
+        crate::put_session_entry(
+            &mut request,
+            &mut contribution,
+            &crate::SessionEntryCreate {
+                dir: root,
+                project_root: root,
+                entry: Some(&run.entry),
+                box_name: None,
+                selected: &crate::SelectedLoadouts::default(),
+                global: None,
+            },
+            Some(&entrypoint),
+        )
+        .expect("the run's spec goes on the request");
+        crate::add_vpn_network_names(&mut request, &run.other.vpn_network_names)
+            .expect("the names go on the spec");
+
+        assert_eq!(request.spec, expected.spec, "{argv:?}");
+        assert_eq!(
+            request.config.client_projection_digest(),
+            expected.config.client_projection_digest(),
+            "{argv:?}"
+        );
+        assert_eq!(request.config.name, expected.config.name, "{argv:?}");
+        assert_eq!(request.fresh_instance, expected.fresh_instance, "{argv:?}");
     }
 }
 

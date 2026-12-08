@@ -1095,6 +1095,7 @@ fn put_picked_entry_with(
             selected: &selected,
             global: picked.global.as_ref(),
         },
+        None,
     )?;
     Ok(BoxGrants {
         github: checks.github_grants,
@@ -1950,6 +1951,7 @@ mod tests {
                     selected: &crate::SelectedLoadouts::default(),
                     global: None,
                 },
+                None,
             )
             .unwrap();
             let start_daemon = minimald::test_harness::TestServer::new().await;
@@ -2231,6 +2233,7 @@ mod tests {
                 selected: &crate::SelectedLoadouts::default(),
                 global: Some(&global),
             },
+            None,
         )
         .unwrap();
 

@@ -5437,18 +5437,69 @@ pub(crate) fn stamp_session_spec_as(
         name,
         global,
         &SelectedLoadouts::default(),
+        None,
     )
+}
+
+/// The run of a box that ends when its entrypoint returns: the declared
+/// task its entry names, and the arguments typed after the entry's name.
+pub(crate) struct EntrypointRun {
+    pub(crate) declared: mfile::Task,
+    pub(crate) args: Vec<String>,
+}
+
+/// Puts the stored spec of a box that ends with its run on `request`
+/// (BOX-068). `spec` is the declared task's spec. `expanded` is the
+/// entry's expansion, whose Box Type, `[[file_exports]]` items,
+/// `network.vpn_network_names` and `[secrets]` the spec takes (BOX-001,
+/// BOX-203, BCLI-024, BOX-071). The client digest is the projection of that
+/// spec, so it binds the box's secret grants, and the daemon reads the same
+/// `[secrets]`.
+///
+/// # Errors
+///
+/// Fails when the spec does not encode.
+pub(crate) fn put_run_spec(
+    request: &mut minimald_rpc::CreateSessionRequest,
+    spec: &mut mfile::spec::BoxSpec,
+    expanded: Option<&toml::Table>,
+) -> Result<(), anyhow::Error> {
+    // BOX-211, BCLI-069: the box name goes on the request, never into
+    // the stored spec. So `--name` changes neither the spec nor its
+    // projection digest.
+    spec.name = None;
+    if let Some(expanded) = expanded {
+        // BOX-001: the spec names the entry's own Box Type, such as a
+        // project type that extends `task`, and its built-in root.
+        spec.take_entry_type(expanded);
+        crate::task::take_expanded_exports(spec, expanded);
+        // The expansion holds the names `[defaults]` and the entry's
+        // type declare too. A `--vpn-network-names` value adds to them.
+        spec.network.vpn_network_names = mfile::spec::entry_vpn_network_names(expanded);
+        put_expanded_spec(request, spec, expanded)?;
+    } else {
+        put_spec(request, spec)?;
+    }
+    // BCLI-069, BCLI-079, BCLI-080: the requested name is `--name`,
+    // which the caller put on the request, else the entry's `[box]
+    // name`, else none, and the daemon derives the name (BOX-211).
+    if request.config.name.is_none() {
+        request.config.name = expanded.and_then(expanded_box_name);
+    }
+    Ok(())
 }
 
 /// [`stamp_session_spec_as`] over the loadouts the create selected, so the
 /// stored spec is the whole expansion, the loadout layer included
 /// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
 /// `env_vars` the box gets from its loadouts, as `min box spec <entry>`
-/// does.
+/// does. With `run`, the box ends with its run, and its spec is the
+/// declared task's, through [`put_run_spec`].
 ///
 /// # Errors
 ///
-/// As [`stamp_session_spec_as`].
+/// As [`stamp_session_spec_as`]. With `run`, refuses an entry whose type
+/// denies a terminal, as [`crate::task::task_box_spec`] does.
 pub(crate) fn stamp_session_spec_with(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
@@ -5456,54 +5507,67 @@ pub(crate) fn stamp_session_spec_with(
     name: Option<&str>,
     global: Option<&GlobalArgs>,
     selected: &SelectedLoadouts,
+    run: Option<&EntrypointRun>,
 ) -> Result<(), anyhow::Error> {
     let flags = spec_flags(request);
     let expanded =
         session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
-    let mut spec = match &expanded {
-        Some(expanded) => mfile::spec::BoxSpec::for_session_entry(
-            &expanded.wire.name,
-            &expanded.spec,
-            &expanded.report,
-            &expanded.type_chain,
-            flags,
-        ),
-        None => mfile::spec::BoxSpec::for_session(None, flags),
-    };
-    if let Some(entry) = entry {
-        spec.entry = entry.to_string();
-    }
-    // BOX-211: the box name goes on the request, never into the stored
-    // spec. A rename changes the record alone.
-    spec.name = None;
-    tracing::debug!(
-        entry = %spec.entry,
-        lifetime = ?spec.lifetime,
-        packages = spec.packages.len(),
-        "built the session box's spec from its expanded entry"
-    );
-    // Only the client configuration's CAs go to the host's own trust
-    // store, which every box on the host shares.
-    match &expanded {
-        Some(expanded) => {
-            put_expanded_spec(request, &spec, &expanded.spec)?;
+    if let Some(run) = run {
+        let entry = entry.expect("a run starts the entry it names");
+        let mut spec = crate::task::task_box_spec(entry, &run.declared, flags, &run.args)?;
+        if request.config.name.is_none() {
+            request.config.name = name.map(str::to_string);
+        }
+        put_run_spec(request, &mut spec, expanded.as_ref().map(|e| &e.spec))?;
+        if let Some(expanded) = &expanded {
             request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
         }
-        None => {
-            // A box with no minimal.toml still trusts the CAs of its
-            // client configuration and of its selected loadouts.
-            (spec.trusted_cas, request.config.host_trusted_cas) =
-                no_project_trusted_cas(dir, entry, selected, global)?;
-            put_spec(request, &spec)?;
+    } else {
+        let mut spec = match &expanded {
+            Some(expanded) => mfile::spec::BoxSpec::for_session_entry(
+                &expanded.wire.name,
+                &expanded.spec,
+                &expanded.report,
+                &expanded.type_chain,
+                flags,
+            ),
+            None => mfile::spec::BoxSpec::for_session(None, flags),
+        };
+        if let Some(entry) = entry {
+            spec.entry = entry.to_string();
         }
-    }
-    // BOX-211: the daemon names a box from the request alone: `--name` or
-    // the form's name, else the entry's own `[box] name`, else the name it
-    // derives from the project name and the entry.
-    if request.config.name.is_none() {
-        request.config.name = name
-            .map(str::to_string)
-            .or_else(|| expanded.as_ref().and_then(|e| expanded_box_name(&e.spec)));
+        // BOX-211: the box name goes on the request, never into the stored
+        // spec. A rename changes the record alone.
+        spec.name = None;
+        tracing::debug!(
+            entry = %spec.entry,
+            lifetime = ?spec.lifetime,
+            packages = spec.packages.len(),
+            "built the session box's spec from its expanded entry"
+        );
+        // Only the client configuration's CAs go to the host's own trust
+        // store, which every box on the host shares.
+        match &expanded {
+            Some(expanded) => {
+                put_expanded_spec(request, &spec, &expanded.spec)?;
+                request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
+            }
+            None => {
+                // A box with no minimal.toml still trusts the CAs of its
+                // client configuration and of its selected loadouts.
+                (spec.trusted_cas, request.config.host_trusted_cas) =
+                    no_project_trusted_cas(dir, entry, selected, global)?;
+                put_spec(request, &spec)?;
+            }
+        }
+        // BOX-211: the daemon names a box from the request alone: `--name`
+        // or the form's name, else the entry's own `[box] name`, else the
+        // name it derives from the project name and the entry.
+        if request.config.name.is_none() {
+            request.config.name = name
+                .map(str::to_string)
+                .or_else(|| expanded.as_ref().and_then(|e| expanded_box_name(&e.spec)));
+        }
     }
     request.config.project_name = project_name_at(dir)?;
     tracing::debug!(
@@ -5630,17 +5694,19 @@ pub(crate) struct SessionEntryCreate<'a> {
 ///   compose,
 /// - the project root goes on the request (BOX-001),
 /// - the spec goes on the request, through [`stamp_session_spec_as`],
-/// - the expanded hooks, each with its declarer, go on that spec.
+/// - the expanded hooks, each with its declarer, go on that spec, except
+///   on the spec of a box that ends with its `run`.
 ///
 /// # Errors
 ///
 /// Fails on a `minimal.toml` that does not load or expand, when no single
 /// session entry can be picked, and on a client configuration whose store
-/// rules do not read.
+/// rules do not read. With `run`, as [`stamp_session_spec_with`].
 pub(crate) fn put_session_entry(
     request: &mut minimald_rpc::CreateSessionRequest,
     contribution: &mut boxes::wire::request::WireContribution,
     create: &SessionEntryCreate<'_>,
+    run: Option<&EntrypointRun>,
 ) -> Result<(), anyhow::Error> {
     let expanded = session_box_expansion(
         create.project_root,
@@ -5649,9 +5715,11 @@ pub(crate) fn put_session_entry(
         create.selected,
     )?;
     // The expansion logs each hook with its declarer and layer. The whole
-    // spec is not logged, because it carries loadout variable values.
+    // spec is not logged, because it carries loadout variable values. The
+    // spec of a box that ends with its run takes no hooks.
     let spec_hooks = expanded
         .as_ref()
+        .filter(|_| run.is_none())
         .map(BoxEntryExpansion::spec_hooks)
         .transpose()?;
     contribution.entry = expanded.map(|expanded| Box::new(expanded.wire));
@@ -5663,6 +5731,7 @@ pub(crate) fn put_session_entry(
         create.box_name,
         create.global,
         create.selected,
+        run,
     )?;
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
@@ -6810,6 +6879,7 @@ pub(crate) async fn activate_box(
                         selected: &selected,
                         global: Some(global),
                     },
+                    None,
                 )
             })?;
             add_vpn_network_names(&mut request, &options.vpn_network_names)?;
@@ -8076,6 +8146,7 @@ mod tests {
                 selected: &SelectedLoadouts::default(),
                 global: None,
             },
+            None,
         )
         .unwrap();
         // `--no-hooks` expands no hook, so the steps `activate_box` ran
