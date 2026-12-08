@@ -28546,9 +28546,10 @@ async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
     .unwrap();
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(config.path().join("minimal")).unwrap();
     std::fs::write(
-        config.path().join("user_policy.toml"),
-        format!("[vars]\n{name} = \"allow\"\n"),
+        config.path().join("minimal/user_policy.toml"),
+        format!("[vars]\nallow = [{name:?}]\n"),
     )
     .unwrap();
     let proxy = tempfile::tempdir().unwrap();
