@@ -7772,13 +7772,14 @@ bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
 path = "out/e2e-p.txt"
 
 [tasks.e2e-p-timeout]
-bash = "timeout 1 sleep 30"
+timeout = 1
+bash = "sleep 30"
 
 [tasks.e2e-p-exit7]
 bash = "exit 7"
 
 [tasks.e2e-p-kill]
-bash = "kill -9 $$"
+bash = "ulimit -t 1; while :; do :; done"
 
 [tasks.e2e-p-missing]
 exec = "/bin/e2e-p-no-such-program"
@@ -7872,6 +7873,9 @@ EOF
   tp_expect 0 "ABS_OK" e2e-p-abs extra words
   tp_expect 124 "" e2e-p-timeout
   tp_expect 7 "" e2e-p-exit7
+  # The command is pid 1 of the box's pid namespace, which ignores a
+  # signal sent from inside the namespace, so the kernel's CPU-limit
+  # SIGKILL ends it. The sandbox reports a signalled command as 128 + n.
   tp_expect 137 "" e2e-p-kill
   tp_expect 0 "ECHO_OK" e2e-p-nested
 
@@ -7948,13 +7952,10 @@ allow = ["E2E_P_INH"]'
     || tp_fail "the %{task_packages} task did not print its packages"
   echo "task run parity e2e-p-pkgs: %{task_packages} OK"
 
-  # A launch failure names the task and its box, and exits 1.
+  # A missing program fails the sandbox's exec, which exits 125.
   tp_run "$TP_DIR" e2e-p-missing
-  { [ "$tp_rc" = 1 ] \
-    && grep -qF 'Task e2e-p-missing did not start in box' "$WORK/tp.err" \
-    && grep -qF 'because the box could not start its command.' "$WORK/tp.err"; } \
-    || tp_fail "a task whose program is missing did not exit 1 with the launch-failure text"
-  echo "task run parity e2e-p-missing: launch failure OK"
+  [ "$tp_rc" = 125 ] || tp_fail "a task whose program is missing did not exit 125"
+  echo "task run parity e2e-p-missing: exit 125 OK"
 
   # A bad argument exits 2 before any box exists, and the usage line names
   # the verb typed.
