@@ -1181,6 +1181,12 @@ fn interrupt_line(box_name: &str) -> String {
     format!("\nInterrupted. Stopping box {box_name}…")
 }
 
+/// The line an interrupted task run prints when it cannot confirm that its
+/// box stopped.
+fn stop_not_confirmed_line(box_name: &str) -> String {
+    format!("Box {box_name} may still be running. Run `min box stop {box_name}` to stop it.")
+}
+
 /// Guard that stops the run's box if the user interrupts the run phase,
 /// modeled on [`crate::arm_activation_interrupt`]: the primary connection
 /// is parked in the exec bridge, so the handler works over a fresh
@@ -1192,7 +1198,8 @@ fn interrupt_line(box_name: &str) -> String {
 /// SIGKILL to what still runs. Its leg is bounded by the grace period plus
 /// the 10-second cleanup ceiling of [`crate::best_effort_destroy`]. A
 /// second Ctrl-C during it abandons the stop and exits 130 at once: an
-/// unresponsive daemon can delay the exit, never prevent it. Dropping the
+/// unresponsive daemon can delay the exit, never prevent it. A stop that
+/// the daemon did not confirm prints the `min box stop` remedy. Dropping the
 /// guard cancels the handler once the normal end path has run.
 ///
 /// The SIGINT is consumed on the host. It is not relayed into the box as
@@ -1249,27 +1256,28 @@ fn arm_task_run_interrupt(
             // Deliberately not version-gated: this is the recovery half of a
             // task run, and a cleanup blocked by a skew is exactly the orphaned
             // session the gate exists to prevent.
-            if let Ok(sock) = sock
-                && let Ok(mut client) = crate::client::Client::connect(&sock).await
-            {
-                let _ = client
+            let Ok(sock) = sock else { return false };
+            let Ok(mut client) = crate::client::Client::connect(&sock).await else {
+                return false;
+            };
+            matches!(
+                client
                     .oneshot_rpc::<minimald_rpc::StopBox>(minimald_rpc::StopBoxRequest {
                         id: box_id,
                         force: false,
                     })
-                    .await;
-            }
+                    .await,
+                Ok(minimald_rpc::Errorable::Ok(_))
+            )
         };
-        tokio::select! {
-            res = tokio::time::timeout(bound, end_box) => {
-                if res.is_err() {
-                    eprintln!(
-                        "Box {box_name} did not stop within {bound:?}. Run \
-                         `min box stop {box_name}` to stop it."
-                    );
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {}
+        // The host was unreachable, the stop failed, it did not finish
+        // within the bound, or a second Ctrl-C abandoned it.
+        let stopped = tokio::select! {
+            res = tokio::time::timeout(bound, end_box) => res.unwrap_or(false),
+            _ = tokio::signal::ctrl_c() => false,
+        };
+        if !stopped {
+            eprintln!("{}", stop_not_confirmed_line(&box_name));
         }
         std::process::exit(130);
     });
@@ -2084,6 +2092,14 @@ mod tests {
         assert_eq!(
             interrupt_line("lint-1"),
             "\nInterrupted. Stopping box lint-1…"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_run_whose_stop_fails_names_box_stop() {
+        assert_eq!(
+            stop_not_confirmed_line("lint-1"),
+            "Box lint-1 may still be running. Run `min box stop lint-1` to stop it."
         );
     }
 

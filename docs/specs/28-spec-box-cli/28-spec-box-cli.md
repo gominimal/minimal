@@ -149,6 +149,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p minimal an_interrupted_entrypoint_run_says_it_stops_the_box
     verify: ./scripts/session-e2e.sh task_run
     <!-- event-driven; whether the box ends with its run is an argument the run verb passes at creation, not a Box Spec key -->
+  - IF the user interrupts an attached run and the stop does not end THEN THE SYSTEM SHALL name `min box stop <box>` for a box that can still run, and exit with 130.
+    tier:   T0
+    verify: cargo nextest run -p minimal an_interrupted_run_whose_stop_fails_names_box_stop
+    <!-- unwanted; the stop does not end when the box host is out of reach, the stop request fails, the bound passes, or the user interrupts again. One line covers every cause, so it says what can be true, not which cause applied -->
 
 - **BCLI-011** THE SYSTEM SHALL provide `min task run` as the task noun's run verb and remove the previous hidden `min run` that only errored.
   tier:     T0
