@@ -799,6 +799,109 @@ pub fn task_arg_env(
     Ok(env)
 }
 
+/// The command a task runs: its argv, program first, and the variables set
+/// on that process only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCommand {
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl RunCommand {
+    fn into_invocation(self) -> Invocation {
+        let mut argv = self.argv.into_iter();
+        Invocation {
+            executable: argv.next().unwrap_or_default(),
+            args: argv.collect(),
+            envs: self.env.into_iter().collect(),
+        }
+    }
+}
+
+/// Why [`task_run_command`] has no command for a task.
+#[derive(Debug)]
+pub enum RunCommandError {
+    /// The arguments do not match the task's `args` schema. Both fields hold
+    /// the same lines, without and with terminal styling.
+    Usage { plain: String, ansi: String },
+    /// The action's program is empty.
+    NoCommand,
+    /// The action is `cmdcmd`, whose commands are known only once its
+    /// meta-command has run.
+    Steps,
+    /// The action's strings do not evaluate, or its argument variables
+    /// collide.
+    Other(Error),
+}
+
+/// Resolves the command `task` runs for the words `args`, without a sandbox.
+///
+/// The words are parsed only when the task declares an `args` schema;
+/// otherwise they are ignored. `verb` and `name` name the command in a usage
+/// error, as `<verb> <name>`.
+pub fn task_run_command(
+    task: &mfile::Task,
+    verb: &str,
+    name: &str,
+    args: &[String],
+) -> Result<RunCommand, RunCommandError> {
+    let parsed = if task.args.is_empty() {
+        None
+    } else {
+        let parsed = task
+            .args
+            .parse_argv_named(&format!("{verb} {name}"), args)
+            .map_err(|e| {
+                let rendered = e.render();
+                RunCommandError::Usage {
+                    plain: with_args_refusal(&rendered.to_string()),
+                    ansi: with_args_refusal(&rendered.ansi().to_string()),
+                }
+            })?;
+        Some(parsed)
+    };
+    match run_command_parsed(task, parsed.as_ref()).map_err(RunCommandError::Other)? {
+        None => Err(RunCommandError::Steps),
+        Some(command)
+            if command
+                .argv
+                .first()
+                .is_none_or(|program| program.is_empty()) =>
+        {
+            Err(RunCommandError::NoCommand)
+        }
+        Some(command) => Ok(command),
+    }
+}
+
+fn with_args_refusal(rendered: &str) -> String {
+    let mut lines: Vec<&str> = rendered.lines().collect();
+    lines.push("error: failed parsing arguments for task");
+    lines.join("\n")
+}
+
+/// The interpolated argv of `task`, with a `bash` action's argument
+/// variables. `None` for `cmdcmd`. An empty program is returned as is.
+fn run_command_parsed(
+    task: &mfile::Task,
+    parsed_args: Option<&args::ArgsSet>,
+) -> Result<Option<RunCommand>, Error> {
+    let mapped = interpolate_task_strings(task, parsed_args)?;
+    let Some((program, args)) = mapped.exec_and_args() else {
+        return Ok(None);
+    };
+    // A `bash` script reads its arguments from these variables; see
+    // [`interpolate_task_strings`].
+    let env = if matches!(task.action, mfile::TaskAction::Bash(_)) {
+        task_arg_env(parsed_args)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut argv = vec![program];
+    argv.extend(args);
+    Ok(Some(RunCommand { argv, env }))
+}
+
 /// The variable a `bash` action binds argument `name` to; see
 /// [`task_arg_env`].
 fn arg_env_name(name: &str) -> String {
@@ -1455,23 +1558,17 @@ impl<'a> Env<'a> {
         task: &mfile::Task,
         parsed_args: Option<&args::ArgsSet>,
     ) -> Result<(bool, Vec<Invocation>), Error> {
+        if let Some(command) = run_command_parsed(task, parsed_args)? {
+            return Ok((task.interactive, vec![command.into_invocation()]));
+        }
         let mapped_task = interpolate_task_strings(task, parsed_args)?;
-
-        let mut invocations = op::TaskEnv {
+        let invocations = op::TaskEnv {
             task: &mapped_task,
             sandbox: &mut self.sandbox,
         }
         .resolve()
         .await
         .map_err(|e| Error::Other(anyhow::anyhow!("{}", e)))?;
-        // A `bash` script reads its arguments from these variables; see
-        // [`interpolate_task_strings`].
-        if matches!(task.action, mfile::TaskAction::Bash(_)) {
-            let arg_env = task_arg_env(parsed_args)?;
-            for inv in &mut invocations {
-                inv.envs.extend(arg_env.clone());
-            }
-        }
         Ok((task.interactive, invocations))
     }
 
@@ -2428,6 +2525,228 @@ mod tests {
             assert_eq!(
                 resolved.action.as_echo(),
                 Some(format!("Hello {value}!").as_str())
+            );
+        }
+    }
+
+    /// The invocation a task resolved to through `op::TaskEnv` in a sandbox,
+    /// for every action but `cmdcmd`.
+    fn sandbox_invocation(task: &mfile::Task, parsed: Option<&args::ArgsSet>) -> Invocation {
+        let mapped = interpolate_task_strings(task, parsed).unwrap();
+        let (executable, args) = mapped.exec_and_args().unwrap();
+        let envs = if matches!(task.action, mfile::TaskAction::Bash(_)) {
+            task_arg_env(parsed).unwrap().into_iter().collect()
+        } else {
+            HashMap::new()
+        };
+        Invocation {
+            executable,
+            args,
+            envs,
+        }
+    }
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// Every action form resolves without a sandbox to the argv and
+    /// variables the sandbox lane ran, with and without arguments.
+    #[test]
+    fn a_run_command_is_the_invocation_the_sandbox_resolved() {
+        let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
+        let exec_list =
+            |words: &[&str]| mfile::TaskAction::Exec(mfile::StrOrList::Multiple(strings(words)));
+        type Case<'a> = (
+            mfile::TaskAction,
+            &'a [&'a str],
+            Vec<String>,
+            Vec<(&'a str, &'a str)>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                mfile::TaskAction::exec_from_str("make check"),
+                &[],
+                strings(&["/bin/make", "check"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::exec_from_str("runner \"%{name}\" run"),
+                &["--name", "two words"],
+                strings(&["/bin/runner", "two words", "run"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::exec_from_str("./script.sh --flag"),
+                &[],
+                strings(&["./script.sh", "--flag"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::exec_from_str("/usr/bin/env"),
+                &[],
+                strings(&["/usr/bin/env"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::exec_from_str("curl -w \"%{\"%\"}{http_code}\""),
+                &[],
+                strings(&["/bin/curl", "-w", "%{http_code}"]),
+                vec![],
+            ),
+            (
+                exec_list(&["runner", "%{name}", "x y"]),
+                &["--name", "$(touch pwned)"],
+                strings(&["/bin/runner", "$(touch pwned)", "x y"]),
+                vec![],
+            ),
+            (exec_list(&["true"]), &[], strings(&["/bin/true"]), vec![]),
+            (
+                mfile::TaskAction::Bash("echo \"%{name}\"".to_string()),
+                &["--name", "it's"],
+                strings(&["/bin/bash", "-c", "echo \"${MIN_ARG_NAME}\""]),
+                vec![("MIN_ARG_NAME", "it's")],
+            ),
+            (
+                mfile::TaskAction::Bash("echo hi".to_string()),
+                &[],
+                strings(&["/bin/bash", "-c", "echo hi"]),
+                vec![],
+            ),
+            (
+                mfile::TaskAction::Echo("Hello %{name}!".to_string()),
+                &["--name", "x; y"],
+                strings(&["/bin/echo", "Hello x; y!"]),
+                vec![],
+            ),
+        ];
+        for (action, words, argv, env) in cases {
+            let task = mfile::Task {
+                action: action.clone(),
+                args: if words.is_empty() {
+                    Default::default()
+                } else {
+                    schema.clone()
+                },
+                ..Default::default()
+            };
+            let words = strings(words);
+            let command = task_run_command(&task, "min task run", "t", &words)
+                .unwrap_or_else(|e| panic!("{action:?}: {e:?}"));
+            let want = RunCommand {
+                argv,
+                env: env
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            };
+            assert_eq!(command, want, "{action:?}");
+
+            let parsed = (!task.args.is_empty())
+                .then(|| task.args.parse_argv_named("task", &words).unwrap());
+            let invocation = command.into_invocation();
+            let sandboxed = sandbox_invocation(&task, parsed.as_ref());
+            assert_eq!(
+                (invocation.executable, invocation.args, invocation.envs),
+                (sandboxed.executable, sandboxed.args, sandboxed.envs),
+                "{action:?}"
+            );
+        }
+    }
+
+    /// A reserved character in an `exec` string is refused, as the sandbox
+    /// lane refused it.
+    #[test]
+    fn a_run_command_refuses_a_reserved_character() {
+        let task = mfile::Task {
+            action: mfile::TaskAction::exec_from_str("runner \u{E000}"),
+            ..Default::default()
+        };
+        let Err(RunCommandError::Other(err)) = task_run_command(&task, "min task run", "t", &[])
+        else {
+            panic!("a reserved character must be refused");
+        };
+        assert!(
+            format!("{err}").contains("reserved character"),
+            "got: {err}"
+        );
+    }
+
+    /// Words given to a task with no `args` schema are ignored.
+    #[test]
+    fn a_run_command_ignores_words_for_a_task_with_no_args() {
+        let task = mfile::Task {
+            action: mfile::TaskAction::exec_from_str("make"),
+            ..Default::default()
+        };
+        let command =
+            task_run_command(&task, "min task run", "build", &strings(&["--fast", "x"])).unwrap();
+        assert_eq!(command.argv, ["/bin/make"]);
+        assert!(command.env.is_empty());
+    }
+
+    /// An argument that does not match the schema gives the usage error in
+    /// both renders, named after the verb and task, each followed by the
+    /// refusal line.
+    #[test]
+    fn a_run_command_usage_error_has_a_plain_and_a_styled_render() {
+        let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
+        let task = mfile::Task {
+            action: mfile::TaskAction::exec_from_str("echo %{name}"),
+            args: schema,
+            ..Default::default()
+        };
+        let Err(RunCommandError::Usage { plain, ansi }) =
+            task_run_command(&task, "min box run", "greet", &strings(&["--bad"]))
+        else {
+            panic!("an unknown flag must be a usage error");
+        };
+        assert_eq!(
+            plain,
+            "error: unexpected argument '--bad' found\n\n\
+             Usage: min box run greet --name <name>\n\n\
+             For more information, try '--help'.\n\
+             error: failed parsing arguments for task"
+        );
+        assert!(
+            ansi.contains("\u{1b}["),
+            "the styled render has no styling: {ansi:?}"
+        );
+        assert_eq!(
+            ansi.lines().last(),
+            Some("error: failed parsing arguments for task")
+        );
+    }
+
+    #[test]
+    fn a_run_command_refuses_cmdcmd() {
+        let task = mfile::Task {
+            action: mfile::TaskAction::CmdCmd(strings(&["/bin/gen-steps"])),
+            ..Default::default()
+        };
+        assert!(matches!(
+            task_run_command(&task, "min task run", "t", &[]),
+            Err(RunCommandError::Steps)
+        ));
+    }
+
+    #[test]
+    fn a_run_command_refuses_an_empty_exec() {
+        for action in [
+            mfile::TaskAction::exec_from_str(""),
+            mfile::TaskAction::exec_from_str("   "),
+            mfile::TaskAction::Exec(mfile::StrOrList::Multiple(vec![])),
+        ] {
+            let task = mfile::Task {
+                action: action.clone(),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    task_run_command(&task, "min task run", "t", &[]),
+                    Err(RunCommandError::NoCommand)
+                ),
+                "{action:?}"
             );
         }
     }

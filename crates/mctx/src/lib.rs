@@ -39,7 +39,10 @@ pub use mfile_search_strategy::MFileSearchStrategy;
 mod project_setup;
 pub use project_setup::ProjectSetup;
 
-pub use env::{Env, PatchHome, WdLayout, interpolate_task_strings, task_arg_env};
+pub use env::{
+    Env, PatchHome, RunCommand, RunCommandError, WdLayout, interpolate_task_strings, task_arg_env,
+    task_run_command,
+};
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
