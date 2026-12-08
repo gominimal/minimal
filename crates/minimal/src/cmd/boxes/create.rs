@@ -10070,7 +10070,13 @@ mod tests {
         };
         let (kept, out) = decide(&[], &selected, Some(&mut yes));
         assert!(kept.loadout_github_grant && out.note.is_none());
-        assert_eq!(out.approved.as_deref(), Some("GH_TOKEN"));
+        assert_eq!(
+            out.approved,
+            Some((
+                "GH_TOKEN".to_owned(),
+                crate::credential_approval::github_sign_in()
+            ))
+        );
 
         // A service the box cannot take is not asked about.
         let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
