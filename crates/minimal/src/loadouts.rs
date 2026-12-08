@@ -164,7 +164,7 @@ fn holds_a_loadout(dir: &std::path::Path) -> std::io::Result<bool> {
     for entry in entries {
         let path = entry?.path();
         let flat = path.extension().is_some_and(|ext| ext == "toml");
-        let directory = std::fs::symlink_metadata(path.join("loadout.toml")).is_ok();
+        let directory = present(&path.join("loadout.toml"))?;
         let dangling = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
             && std::fs::metadata(&path).is_err();
         if flat || directory || dangling {
@@ -172,6 +172,28 @@ fn holds_a_loadout(dir: &std::path::Path) -> std::io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `path` exists, a dangling symlink included. A missing path, or a
+/// parent that is not a directory, is absence.
+///
+/// # Errors
+///
+/// Any other error, such as a directory that cannot be searched, so the
+/// caller does not read it as absence.
+fn present(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Writes [`SHIPPED_DEFAULT_LOADOUT`] as `<loadouts_dir>/default.toml` when
@@ -203,7 +225,7 @@ fn write_default_loadout(loadouts_dir: &paths::HostAbsPath, enabled: bool) {
     match written {
         Ok(_) => tracing::info!(path = %path.display(), "wrote the default loadout"),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => tracing::warn!(
+        Err(error) => tracing::debug!(
             %error,
             path = %path.display(),
             "could not write the default loadout"
@@ -1440,6 +1462,24 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             assert!(out.loadouts.is_empty(), "{link}");
             assert!(!default.exists(), "a broken {link} link");
             std::fs::remove_file(loadouts.join(link)).unwrap();
+        }
+        // A loadout directory that cannot be searched is not read as absence.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = loadouts.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(locked.join("loadout.toml"), "").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root searches it anyway, so the case only holds for another user.
+            if std::fs::symlink_metadata(locked.join("loadout.toml")).is_err() {
+                let out =
+                    resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+                assert!(out.loadouts.is_empty());
+                assert!(!default.exists(), "a loadout directory min cannot search");
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(&locked).unwrap();
         }
         std::fs::write(&default, "description = \"mine\"\n").unwrap();
         let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();

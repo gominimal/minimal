@@ -545,14 +545,10 @@ pub fn github_sign_in() -> Credential {
     }
 }
 
-/// The action that `tables` give `credential` for `project`, as [`approve`]
-/// decides it.
+/// The decision that `tables` give `credential` for `project`, as
+/// [`approve`] decides it.
 #[must_use]
-pub fn action_for(
-    credential: &Credential,
-    project: &Project,
-    tables: &Tables<'_>,
-) -> CredentialAction {
+pub fn decision_for(credential: &Credential, project: &Project, tables: &Tables<'_>) -> Decision {
     let place_user = tables.policy_path.display().to_string();
     let place_org = tables.organization_path.display().to_string();
     let table_list = [
@@ -565,7 +561,22 @@ pub fn action_for(
             rules: tables.organization,
         },
     ];
-    decide(&table_list, credential, project).action
+    decide(&table_list, credential, project)
+}
+
+/// Who gave a decision from `source`, in words: a rule, a default, or the
+/// user policy file when nothing speaks.
+#[must_use]
+pub fn decided_by(source: &Source, tables: &Tables<'_>) -> String {
+    by(source, tables)
+}
+
+/// Whether a rule can name the root of `project`: one exact path, with none
+/// of the characters a rule reads as a pattern (BEP-106).
+#[must_use]
+pub fn rule_can_name(project: &Project) -> bool {
+    let root = project.main_root.as_ref().unwrap_or(&project.root);
+    boxes::credential_rules::resolve_project(&root.display().to_string(), Path::new("/")).is_some()
 }
 
 /// Approve every credential of `secrets` for `project`, or refuse the
@@ -1093,10 +1104,10 @@ mod tests {
     /// With no rule, the GitHub sign-in is undecided for a project, and a
     /// rule for that project decides it, as an approval decides it.
     #[test]
-    fn action_for_decides_the_github_sign_in_as_approval_does() {
+    fn decision_for_decides_the_github_sign_in_as_approval_does() {
         let f = Fixture::new("", "");
         assert_eq!(
-            action_for(&github_sign_in(), &project("/work/app"), &f.tables()),
+            decision_for(&github_sign_in(), &project("/work/app"), &f.tables()).action,
             CredentialAction::Ask
         );
         let allow = "[credential-rules]\nrules = [{ project = \"/work/app\", credential = \
@@ -1104,13 +1115,15 @@ mod tests {
                      action = \"allow\" }]\n";
         let f = Fixture::new(allow, "");
         assert_eq!(
-            action_for(&github_sign_in(), &project("/work/app"), &f.tables()),
+            decision_for(&github_sign_in(), &project("/work/app"), &f.tables()).action,
             CredentialAction::Allow
         );
         assert_eq!(
-            action_for(&github_sign_in(), &project("/work/other"), &f.tables()),
+            decision_for(&github_sign_in(), &project("/work/other"), &f.tables()).action,
             CredentialAction::Ask
         );
+        assert!(rule_can_name(&project("/work/app")));
+        assert!(!rule_can_name(&project("/work/app[old]")));
     }
 
     #[test]

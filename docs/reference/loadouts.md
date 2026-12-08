@@ -569,9 +569,11 @@ uses = ["github"]
 A box gets GitHub's hosts from it. After you run `min auth login`, new
 session boxes that a Box Egress Proxy serves also get the GitHub token as
 `GH_TOKEN`. Without a sign-in, the box gets the hosts and starts without
-the token. A start with no terminal, or with `--no-input`, also starts
-without the token when no credential rule approves your GitHub sign-in for
-the project. It prints the rule to add to your user policy file. See [`network.uses`](./minimal-dot-toml.md).
+the token. The box also starts without the token when you answer No at
+the question about your GitHub sign-in. A credential rule that denies the
+sign-in for the project does the same. So does a start with no terminal,
+or with `--no-input`, when no rule decides it. That start prints the rule
+to add to your user policy file. See [`network.uses`](./minimal-dot-toml.md).
 
 `--no-loadouts`, `--loadout`, and a non-empty `default_loadouts` all take
 priority over it. The orientation banner and the `minimal:` prompt come
