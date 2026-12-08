@@ -358,6 +358,9 @@ fn every_daemon_connection_is_classified() {
             // The proxy's control socket, not the daemon: a replaced client
             // key is revoked there, and no daemon version applies to it.
             "mint.rs::local_client_key_at = ungated",
+            // Test-only: the #4077 owner test registers a box with a proxy
+            // control socket it serves itself, so no daemon is involved.
+            "mint.rs::register_box_keeps_the_owner_the_client_names = ungated",
             "mint.rs::revoke_others = ungated",
             "mint.rs::store_handle_signed_and_key_registered = ungated",
             "mint.rs::store_handle_signed_and_key_registered = ungated",
@@ -915,17 +918,12 @@ fn removed_spellings_name_their_replacement() {
         ),
         (
             &["session", "list", "--raw"],
-            "`min session list --raw` was removed: list the boxes as JSON with \
-             `min session list -o json`",
+            "`min session list --raw` was removed: list the session boxes of every project as \
+             JSON with `min session list --all -o json`",
         ),
         (
             &["session", "ls", "--all", "--raw"],
-            "list the boxes as JSON with `min session list -o json`",
-        ),
-        (
-            &["task", "list", "--raw"],
-            "`min task list` takes no `--raw`: list the boxes as JSON with \
-             `min task list -o json`",
+            "JSON with `min session list --all -o json`",
         ),
         (
             &["task", "run", "--path", "sub", "build"],
@@ -976,6 +974,16 @@ fn removed_spellings_name_their_replacement() {
             assert!(rendered.contains("was removed"), "{argv:?}: {rendered}");
         }
     }
+    // gominimal/minimal#4100: 0.7 had no `min task list`, so its `--raw`
+    // tip says the flag is not taken, not that it was removed.
+    let rendered = hint(&["min", "task", "list", "--raw"]);
+    assert!(
+        rendered.contains(
+            "`min task list` takes no `--raw`: list the boxes as JSON with \
+             `min task list -o json`"
+        ),
+        "{rendered}"
+    );
     // A word that was never a verb, and a verb another noun never had, get
     // the parser's refusal alone.
     for argv in [
@@ -4352,28 +4360,39 @@ fn project_type_entry_starts_by_its_root() {
         "Cannot start check as a session. Its entry in minimal.toml has the type \"ci\"."
     );
 
-    // Another built-in root is refused by `min box start` with exit 2.
+    // BOX-063: another built-in root is refused by `min box start` as
+    // invalid configuration, exit 3, with the text `min box spec` gives.
     for (toml, text) in [
         (
             "[box_types.helper]\nextends = \"agent\"\n\n[boxes.bot]\ntype = \"helper\"\n",
-            "Cannot start bot. Its entry in minimal.toml has the type \"helper\", which \
-             extends the built-in type \"agent\". min box start starts only entries whose type \
-             is session or task, or a [box_types] type that extends one of them.",
+            "`[boxes.bot]` has the type `helper`, which extends `agent`. A box of type \
+             `agent` is not supported yet. The other entries of minimal.toml are not affected.",
         ),
         (
             "[boxes.bot]\ntype = \"agent\"\n",
-            "Cannot start bot. Its entry in minimal.toml has the type \"agent\". min box \
-             start starts only entries whose type is session or task, or a [box_types] type \
-             that extends one of them.",
+            "`[boxes.bot]` has the type `agent`. A box of type `agent` is not supported yet. \
+             The other entries of minimal.toml are not affected.",
+        ),
+        (
+            "[services.bot]\n",
+            "`[services.bot]` has the type `service`. A box of type `service` is not supported \
+             yet. The other entries of minimal.toml are not affected.",
         ),
     ] {
-        let refusal = refused_start(StartVerb::Box, toml, "bot");
+        let error = plan_start(
+            &typed_start(StartVerb::Box, Some("bot")),
+            &start_entries(toml),
+            true,
+        )
+        .expect_err("the start is refused");
+        let invalid = error
+            .downcast_ref::<crate::ProjectFileInvalid>()
+            .unwrap_or_else(|| panic!("{toml}: {error:#}"));
         assert!(
-            matches!(refusal, StartEntryRefusal::UnsupportedType { .. }),
-            "{toml}: {refusal:?}"
+            matches!(&invalid.error, mfile::Error::BoxType(e) if matches!(**e, mfile::box_types::BoxTypeError::Unsupported { .. })),
+            "{toml}: {error:#}"
         );
-        assert_eq!(refusal.exit_code(), 2, "{toml}");
-        assert_eq!(refusal.to_string(), text, "{toml}");
+        assert_eq!(invalid.error.to_string(), text, "{toml}");
     }
 
     // A type that does not resolve, and a missing type, are invalid
@@ -7325,6 +7344,7 @@ mod mint_tests {
                 "codeload.github.com".into(),
             ],
             stance,
+            owner: None,
         }
     }
 
@@ -14523,7 +14543,10 @@ async fn box_exec_runs_command_and_exits_with_its_code() {
         assert_eq!(run.exit, 2, "{flags:?}\n{run}");
         assert_eq!(
             run.message().as_deref(),
-            Some("web is stopped. Only a running box can run a command."),
+            Some(
+                "web is stopped. Only a running box can run a command. \
+                 Run `min box resume --detach web` to start it."
+            ),
             "{flags:?}\n{run}"
         );
         assert_eq!(run.stdout, "", "{flags:?}\n{run}");
@@ -17775,6 +17798,179 @@ async fn refused_by(
     attach_refusal(&err)
 }
 
+/// BCLI-007: `min box resume --detach` finds a stopped box with a terminal,
+/// and a running box with or without one, which its host then leaves as it
+/// is. A stopped box with no terminal is refused as `min box resume`
+/// refuses it (BCLI-009). Finding the box changes nothing.
+#[tokio::test]
+async fn resume_detached_finds_stopped_pty_and_running_boxes() {
+    use minimald_rpc::CreatingVerb;
+    let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
+    let web = alpha.create("web", Some(true)).await;
+    alpha.stop("web").await;
+    let live = alpha.create("live", Some(true)).await;
+    let quiet = alpha.create("quiet", Some(false)).await;
+    alpha
+        .create_with("job", resume_spec(false, None), CreatingVerb::Task)
+        .await;
+    alpha.stop("job").await;
+    let hosts = vec![alpha.host.clone()];
+
+    for (address, id) in [("web", web), ("live", live), ("quiet", quiet)] {
+        let target = attach_target(
+            AttachVerb::BoxResumeDetached,
+            hosts.clone(),
+            Some(address),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{address}: {err:#}"));
+        assert_eq!(target.box_id, id, "{address}");
+        assert_eq!(target.label, address);
+    }
+    let err = attach_target(AttachVerb::BoxResumeDetached, hosts, Some("job"), None)
+        .await
+        .expect_err("a stopped box with no terminal does not resume");
+    let (message, code) = attach_refusal(&err);
+    assert_eq!(code, 2, "{message}");
+    assert_eq!(
+        message,
+        "job has no terminal to resume.\nRun it again with min box run <entry>."
+    );
+    assert_eq!(address_state(&alpha.host, "web").await, "stopped");
+    assert_eq!(address_state(&alpha.host, "live").await, "running");
+    assert_eq!(address_state(&alpha.host, "job").await, "stopped");
+}
+
+/// BCLI-007: `min box resume --detach` prints one line on stdout when the
+/// box runs, whether it resumed or ran already. A refusal carries the
+/// daemon's text and exit code, and prints nothing on stdout.
+#[test]
+fn resume_detached_answers_print_one_line_or_refuse() {
+    use minimald_rpc::{Errorable, ResumeDetachedResponse, ResumeRefusal};
+    let id = boxes::SessionId::parse_str("0199f000-0000-7000-8000-000000000001").unwrap();
+
+    for (answer, line) in [
+        (ResumeDetachedResponse::Resumed, "Resumed web.\n"),
+        (
+            ResumeDetachedResponse::AlreadyRunning,
+            "web is running already.\n",
+        ),
+    ] {
+        let mut out = Vec::new();
+        cmd::finish_resume_detached(&mut out, id, "web", Errorable::Ok(answer))
+            .expect("the box runs");
+        assert_eq!(String::from_utf8(out).unwrap(), line);
+    }
+
+    let refusal = ResumeRefusal {
+        exit_code: 2,
+        message: "session `web` cannot resume, and it stays stopped.".to_owned(),
+    };
+    let mut out = Vec::new();
+    let err = cmd::finish_resume_detached(
+        &mut out,
+        id,
+        "web",
+        Errorable::Ok(ResumeDetachedResponse::Refused(refusal.clone())),
+    )
+    .expect_err("a refusal ends the command");
+    assert_eq!(err.downcast_ref::<ResumeRefusal>(), Some(&refusal));
+    assert!(out.is_empty(), "nothing on stdout");
+
+    let err = cmd::finish_resume_detached(
+        &mut out,
+        id,
+        "web",
+        Errorable::Err {
+            error: format!("{} `{id}`", minimald_rpc::UNKNOWN_SESSION_ID_LEAD),
+        },
+    )
+    .expect_err("a box removed after it resolved is not found");
+    assert!(err.downcast_ref::<BoxAddressRefusal>().is_some(), "{err:#}");
+    assert!(out.is_empty(), "nothing on stdout");
+}
+
+/// BCLI-007: the line a verb prints for a box on a VM the user did not
+/// choose says what the verb does.
+#[test]
+fn vm_announcement_names_what_the_verb_does() {
+    for (verb, line) in [
+        (
+            AttachVerb::BoxAttach,
+            "Attaching to box web (0199f000) on VM dev",
+        ),
+        (
+            AttachVerb::BoxResume,
+            "Attaching to box web (0199f000) on VM dev",
+        ),
+        (
+            AttachVerb::SessionAttach,
+            "Attaching to session web (0199f000) on VM dev",
+        ),
+        (
+            AttachVerb::BoxResumeDetached,
+            "Box web (0199f000) is on VM dev",
+        ),
+    ] {
+        assert_eq!(vm_announcement(verb, "web (0199f000)", "dev"), line);
+    }
+}
+
+/// BCLI-053: the `min box exec` refusal for a box that can resume names
+/// `min box resume --detach` with the box filled in. A box that cannot
+/// resume gets no such sentence. Only a stopped or exited box with a
+/// terminal can resume.
+#[test]
+fn box_exec_refusal_names_resume_detached_for_a_box_that_can_resume() {
+    for (refusal, text) in [
+        (
+            BoxExecRefusal::NotRunning {
+                target: "web".to_owned(),
+                state: "stopped".to_owned(),
+                resumable: true,
+            },
+            "web is stopped. Only a running box can run a command. \
+             Run `min box resume --detach web` to start it.",
+        ),
+        (
+            BoxExecRefusal::NotRunning {
+                target: "job".to_owned(),
+                state: "exited".to_owned(),
+                resumable: false,
+            },
+            "job is exited. Only a running box can run a command.",
+        ),
+        (
+            BoxExecRefusal::StoppedBeforeStart {
+                target: "web".to_owned(),
+                resumable: true,
+            },
+            "web stopped before the command started. \
+             Run `min box resume --detach web` to start it.",
+        ),
+        (
+            BoxExecRefusal::StoppedBeforeStart {
+                target: "web".to_owned(),
+                resumable: false,
+            },
+            "web stopped before the command started.",
+        ),
+    ] {
+        assert_eq!(refusal.to_string(), text);
+        assert_eq!(refusal.exit_code(), 2);
+    }
+    for (state, pty, resumes) in [
+        ("stopped", true, true),
+        ("exited", true, true),
+        ("stopped", false, false),
+        ("running", true, false),
+        ("creating", true, false),
+    ] {
+        assert_eq!(cmd::can_resume(state, pty), resumes, "{state} {pty}");
+    }
+}
+
 /// BCLI-007: `min box attach`, `min session attach` and `min box resume`
 /// each take a stopped box with a terminal to the attach, which resumes it
 /// on its host. The bare forms take it too, as the project's only one.
@@ -17912,6 +18108,27 @@ async fn resume_name_conflict_exit2_names_holder() {
             "{verb:?} {address:?}"
         );
     }
+    // `min box resume --detach` names itself as the next step.
+    let err = attach_target(
+        AttachVerb::BoxResumeDetached,
+        hosts.to_vec(),
+        Some(&id),
+        None,
+    )
+    .await
+    .expect_err("the detached resume is refused");
+    let (message, code) = attach_refusal(&err);
+    assert_eq!(code, 2, "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "Cannot resume {id}: the running box {holder} has the name web.\n\
+             Rename the running box with min box rename {holder} <new-name>, \
+             or rename this box with min box rename {web} <new-name>.\n\
+             Then resume this box with min box resume --detach {web}.\n\
+             A resume is also refused when another box holds a volume that this box declares."
+        )
+    );
     let stopped = shown_record(&alpha.host, web).await;
     assert_eq!(stopped.state, "stopped", "the refused box stays stopped");
 }
@@ -23902,7 +24119,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         ["NAME", "SOURCE", "EXTENDS", "BUILT-IN", "TYPE"],
         "{text}"
     );
-    let mut expected: Vec<Vec<&str>> = mfile::box_types::BUILTIN_BOX_TYPES
+    let mut expected: Vec<Vec<&str>> = mfile::expand::EXPANDABLE_ROOTS
         .iter()
         .map(|t| vec![*t, "builtin", "-", *t])
         .collect();
@@ -23933,7 +24150,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     let text = String::from_utf8(out).unwrap();
     assert_eq!(
         text.lines().count(),
-        1 + mfile::box_types::BUILTIN_BOX_TYPES.len(),
+        1 + mfile::expand::EXPANDABLE_ROOTS.len(),
         "{text}"
     );
     assert!(!text.contains("project"), "{text}");
@@ -24230,7 +24447,7 @@ fn type_show_names_the_type_and_source_of_each_value() {
     let project = project_with_box_types();
     let globals = type_globals(project.path());
 
-    for name in mfile::box_types::BUILTIN_BOX_TYPES {
+    for name in mfile::expand::EXPANDABLE_ROOTS {
         let text = type_show(&globals, name, None).expect("a built-in type shows");
         for line in [
             format!("Name:           {name}\n"),
@@ -24241,6 +24458,28 @@ fn type_show_names_the_type_and_source_of_each_value() {
             assert!(text.contains(&line), "missing {line:?}\n{text}");
         }
         assert!(!text.contains("Extends:"), "{text}");
+    }
+    // BOX-063: a built-in type that this release does not create a box of
+    // is refused with exit 3, not shown.
+    for name in ["agent", "service", "build", "container-build"] {
+        let err = type_show(&globals, name, None).expect_err("refused");
+        assert!(
+            err.downcast_ref::<cmd::types::BoxTypeUnsupported>()
+                .is_some(),
+            "{name}: {err:#}"
+        );
+        assert_eq!(cmd::types::BoxTypeUnsupported::EXIT_CODE, 3);
+        let expected = if name == "build" {
+            "min makes a box of type `build` for each package build, and never from an entry \
+             in minimal.toml. Run `min type list` to see the box types."
+                .to_owned()
+        } else {
+            format!(
+                "A box of type `{name}` is not supported yet. Run `min type list` to see the box \
+                 types."
+            )
+        };
+        assert_eq!(err.to_string(), expected, "{name}");
     }
 
     // A project type names the type and the source of every value, from the
@@ -24339,6 +24578,17 @@ fn type_commands_refuse_invalid_project_types_with_exit_3() {
             );
         }
         assert!(out.is_empty(), "{kind}: a refusal writes nothing to stdout");
+        // BCLI-020: a built-in type this release creates no box of is
+        // refused for itself, before the project is read, so a broken
+        // project does not hide the reason.
+        for name in ["agent", "service", "build", "container-build"] {
+            let err = type_show(&globals, name, None).expect_err("refused");
+            assert!(
+                err.downcast_ref::<cmd::types::BoxTypeUnsupported>()
+                    .is_some(),
+                "{kind}: {name}: {err:#}"
+            );
+        }
     }
     assert_eq!(cmd::types::BoxTypesInvalid::EXIT_CODE, 3);
 }
@@ -24451,7 +24701,7 @@ fn type_output_json_writes_type_objects() {
     let list: serde_json_lenient::Value =
         serde_json_lenient::from_str(&type_list(&globals, Some(TypeOutputFormat::Json))).unwrap();
     let rows = list.as_array().expect("an array");
-    assert_eq!(rows.len(), mfile::box_types::BUILTIN_BOX_TYPES.len() + 2);
+    assert_eq!(rows.len(), mfile::expand::EXPANDABLE_ROOTS.len() + 2);
     for row in rows {
         assert_eq!(row["schema"], "min/v1/type", "{row}");
     }
@@ -24572,7 +24822,7 @@ fn type_output_toml_writes_type_tables() {
     let list: toml::Table = toml::from_str(&type_list(&globals, Some(TypeOutputFormat::Toml)))
         .expect("the list is TOML");
     let rows = list["types"].as_array().expect("a [[types]] array");
-    assert_eq!(rows.len(), mfile::box_types::BUILTIN_BOX_TYPES.len() + 2);
+    assert_eq!(rows.len(), mfile::expand::EXPANDABLE_ROOTS.len() + 2);
     for row in rows {
         assert_eq!(row["schema"].as_str(), Some("min/v1/type"), "{row}");
     }
@@ -25089,7 +25339,7 @@ async fn spec_type_init_end_to_end() {
         .lines()
         .map(|line| line.split_whitespace().collect())
         .collect();
-    for builtin in mfile::box_types::BUILTIN_BOX_TYPES {
+    for builtin in mfile::expand::EXPANDABLE_ROOTS {
         assert!(
             rows.contains(&vec![builtin, "builtin", "-", builtin]),
             "{ran}"

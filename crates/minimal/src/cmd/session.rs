@@ -294,6 +294,7 @@ pub(crate) async fn cmd_typed_box_list(
     };
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
+    let output = args.output();
     // BCLI-030: `--parent` resolves as it does for `min box list`.
     let parent = resolve_list_parent(hosts.clone(), args.parent.as_deref(), verb)
         .await?
@@ -306,7 +307,7 @@ pub(crate) async fn cmd_typed_box_list(
         verb,
         project_root: scope,
         parent,
-        output: args.output(),
+        output,
     };
     typed_box_list_on_hosts(hosts, request, &mut out, &mut err).await
 }

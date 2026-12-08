@@ -305,7 +305,7 @@ impl BoxActor {
         // The resume sets the record to `running`, so the gate below passes
         // and the launch starts the box from its stored spec. A launch that
         // fails puts the record back in the state it resumed from.
-        let resumed = self.resume().await?;
+        let resumed = self.resume(StartOp::Resume).await?;
         let launched = self
             .attach_launch(
                 session_hnd,

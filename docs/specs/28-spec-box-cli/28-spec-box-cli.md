@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-12-02
+updated: 2026-12-07
 ---
 
 # BCLI — The box grammar (`min box`, the type nouns, and the migration from the session verbs)
@@ -103,6 +103,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF `min box attach`, `min session attach` or `min box resume` resumes a `pty_enabled` box while a running box on its host holds its name THEN THE SYSTEM SHALL report BOX-025's refusal. It SHALL exit 2 and name the running box. It SHALL check in the order BOX-025 states. Its hint offers to rename the running box with `min box rename`, or to resume this box by its `box_id` after renaming it. The hint also notes that another box can hold a volume this box declares. The volumes spec proposed in gominimal/minimal#1990 (BVOL) defines that refusal and its exit code.
     tier:   T0
     verify: cargo nextest run -p minimal resume_name_conflict_exit2_names_holder
+  - WHERE `min box resume` runs with `--detach` THE SYSTEM SHALL resume a stopped or exited box whose spec sets `pty_enabled` as BOX-025 defines. It SHALL NOT attach a terminal, and SHALL exit 0 once the box runs. It SHALL NOT need a client TTY. It SHALL leave a running box as it is and exit 0. It SHALL report the other refusals of BCLI-007 and BCLI-009 as `min box resume` reports them.
+    <!-- a script that only execs into a session box has no other way to start it after a stop: `min box exec` does not start a box (BCLI-053), and `min box restart` needs `lifetime = "until_stopped"` (BCLI-074). The daemon resumes with no client attached, with an attach's resume checks and events, and starts the box as a restart does -->
+    tier:   T0
+    verify: cargo nextest run -p minimal resume_detached_finds_stopped_pty_and_running_boxes
 
 - **BCLI-009** IF `min box attach`, `min session attach` or `min box resume` targets a stopped or exited box whose spec does not set `pty_enabled` THEN THE SYSTEM SHALL report BOX-030's refusal. It SHALL exit 2 and choose the hint by `lifetime`. The hint names `min box restart <box>` for a box whose spec sets `lifetime = "until_stopped"`, and `min box run <entry>` for a box that runs to completion. It SHALL check in the order BOX-025 states. So a non-PTY resume whose name a running box holds reports this refusal, and not BCLI-007's name hint.
   <!-- the refusal itself is BOX-030's. The hint follows `lifetime`, not type: design principle 8 (L338). Re-establishing an enrolled box's identity belongs to the identity plane and composes with this (see Design reasoning) -->
@@ -197,24 +201,29 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF `<type>` is one BOX-063 refuses THEN THE SYSTEM SHALL fail with exit 3 as BOX-063 states and append nothing.
     tier:   T0
     verify: cargo nextest run -p minimal init_refused_type_exit3_appends_nothing
-  - WHEN `min init --session <n>`, `min init --task <n>`, `min init --agent <n>` or `min init --service <n>` runs THE SYSTEM SHALL append the entry exactly as `min init <n> --type <noun>` does for that noun.
+  - WHEN `min init --session <n>` or `min init --task <n>` runs THE SYSTEM SHALL append the entry exactly as `min init <n> --type <noun>` does for that noun.
     <!-- event-driven; the architecture's `min init` reference: `min init --session dev` is exactly `min init dev --type session` -->
     tier:   T0
     verify: cargo nextest run -p minimal init_noun_flag_is_type_alias
-  - IF `min init` receives more than one of `--session`, `--task`, `--agent` and `--service`, or one of them together with `--type`, THEN THE SYSTEM SHALL fail with exit 2 and append nothing.
+  - IF `min init` receives both `--session` and `--task`, or one of them together with `--type`, THEN THE SYSTEM SHALL fail with exit 2 and append nothing.
+    <!-- Owner ruling, Karl, 2026-12-07: `min init` has no `--agent` or `--service`, since this release creates no box of those types (BOX-063). -->
     <!-- unwanted; the architecture makes the noun flags mutually exclusive with each other and with `--type` -->
     tier:   T0
     verify: cargo nextest run -p minimal init_noun_flags_exclusive_exit2_appends_nothing
 
-- **BCLI-019** WHEN `min type list` runs THE SYSTEM SHALL show every resolved type: the six built-in types and each type the project defines. Each row SHALL name its source, `builtin`, `project` or `org`. It SHALL name each type as BOX-161 names the type that supplies a value.
+- **BCLI-019** WHEN `min type list` runs THE SYSTEM SHALL show the built-in types `session` and `task` and each type the project defines. Each row SHALL name its source, `builtin`, `project` or `org`. It SHALL name each type as BOX-161 names the type that supplies a value.
   <!-- `org` is reserved now, in the text and the `-o json` source enum, so organization types (gominimal/inbox#579, a BOX non-goal) need no schema change; no type carries it until then -->
   tier:     T0
   verify:   cargo nextest run -p minimal type_list_shows_builtin_and_project_types_with_source
+  <!-- Owner ruling, Karl, 2026-12-07: the built-in types this release creates no box of (`agent`, `service`, `build`, `container-build`) are not shown, as his 2026-12-04 rule leaves out what is not implemented. They stay defined, and `min` still makes `build` boxes for package builds. -->
 
 - **BCLI-020** WHEN `min type show <name>` runs THE SYSTEM SHALL render the type's defaults and constraints exactly as the architecture's table of built-in types states. It SHALL name the source of every value. The rows the table marks [proposed] are outside this requirement.
   <!-- event-driven; the table at L1214; the `[io] exec_enabled` row is in scope, and the [proposed] `on_oom` row belongs to the resources spec proposed in gominimal/minimal#1762 (BRES) -->
   tier:     T0
   verify:   cargo nextest run -p minimal type_show_matches_shipped_table_with_sources
+  - IF `min type show` names `agent`, `service`, `build` or `container-build` THEN THE SYSTEM SHALL refuse it with exit 3. For `build` it SHALL say that `min` makes build boxes itself, and for the other three that a box of that type is not supported yet.
+    tier:   T0
+    verify: cargo nextest run -p minimal type_show_names_the_type_and_source_of_each_value
 
 - **BCLI-021** WHEN `min box spec <entry>` runs THE SYSTEM SHALL render the entry's expanded spec in the format `-o toml|json|yaml` names, with secrets as references only. Beside each value it SHALL name the layer and type BOX-161 reports for it. For an entry that declares a credentialed upstream, it SHALL include the rows BEP-038 renders. Beside the spec, and never in it, it SHALL render one row for each certificate of the expanded spec's `trusted_cas`, giving its subject, its issuer, its expiry, its SHA-256 fingerprint and the layer that named it, and it SHALL print on stderr a warning for each intermediate whose issuer is not in that list.
   <!-- `min box spec [path]` (BEP-038) renders a project's Box Egress Proxy rows; this spec adds the entry and box forms and `-o` on top of it, and moves the path form to `--repo-dir` (gominimal/minimal#2878). The trusted CA rows (gominimal/inbox#1300) follow the spec as a comment block in TOML and sit under a `trusted_cas` key beside `spec` in JSON and YAML, as the Box Egress Proxy rows do; the layer is a table of `minimal.toml`, a loadout or the client configuration (BOX-064) -->
@@ -616,6 +625,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- the presentation half of BOX-149's exec operation; the architecture's exit-code table puts the state refusal under 2 and the `exec_enabled` refusal under 5 (L363, L366) -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_exec_runs_command_and_exits_with_its_code
+  - IF `min box exec` targets a stopped or exited box whose spec sets `pty_enabled` THEN THE SYSTEM SHALL name `min box resume --detach <box>` in its refusal. It SHALL NOT start the box.
+    <!-- the hint names the command BCLI-007's `--detach` form gives a script. The exec itself does not start the box, so a script loop does not bring back a box the user stopped, and an exec does not run hooks or bind ports as a side effect -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_exec_refusal_names_resume_detached_for_a_box_that_can_resume
   - WHERE `min box exec` runs with `-t` THE SYSTEM SHALL request a PTY exec as BOX-149 defines and print its exec id to stderr. It SHALL write nothing but the exec's output to stdout.
     tier:   T0
     verify: cargo nextest run -p minimal box_exec_tty_prints_exec_id_to_stderr
@@ -811,7 +824,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 **The listing's columns are set.** BCLI-001 names the default columns, their order and what `-o wide` adds (Karl's ruling, 2026-12-02, gominimal/minimal#3937). A listing can add banners. The `-o json` schema stays exact, and gains fields only, so scripts can bind to it.
 
-**`min init` names a type as the architecture does.** `--type <type>` is the general form and takes any type, a project-defined one included. `--session`, `--task`, `--agent` and `--service` are its aliases, and BCLI-018 keeps them mutually exclusive with each other and with `--type`, as the architecture's `min init` reference states. `min type list` shows the project's types beside the built-in ones, each with its source (BCLI-019).
+**`min init` names a type as the architecture does.** `--type <type>` is the general form and takes any type, a project-defined one included. `--session` and `--task` are its aliases, and BCLI-018 keeps them mutually exclusive with each other and with `--type`, as the architecture's `min init` reference states. `min type list` shows the project's types beside the built-in ones, each with its source (BCLI-019).
 
 **A secret is never rendered, in any output mode.** BCLI-063 is T1, with a property over every output mode and every secret-bearing field. The invariant is a universal. One example test leaves every untested mode free to leak.
 

@@ -648,13 +648,7 @@ pub(crate) fn write_init_plan(
 
 /// The message `min init` prints when it gets more than one way to name the
 /// entry's type. The task fixes this text.
-pub const INIT_ONE_TYPE_FLAG: &str = "Pass one of --session, --task, --agent, --service or --type.";
-
-/// The built-in types that `min init` can append an entry of.
-const INIT_EXPANDED_TYPES: [&str; 2] = ["session", "task"];
-
-/// The built-in types that this release refuses an entry of (BOX-063).
-const INIT_REFUSED_TYPES: [&str; 4] = ["agent", "service", "build", "container-build"];
+pub const INIT_ONE_TYPE_FLAG: &str = "Pass one of --session, --task or --type.";
 
 /// A refusal from `min init`: the text for the user and the exit code the
 /// run ends with. Nothing is written when one is returned.
@@ -702,15 +696,10 @@ pub(crate) enum InitRequest {
 /// `<entry> --type <noun>`, and only one of the noun flags and `--type` can
 /// be given.
 pub(crate) fn init_request(args: &InitArgs) -> Result<InitRequest, InitRefusal> {
-    let nouns: Vec<(&str, &String)> = [
-        ("session", &args.session),
-        ("task", &args.task),
-        ("agent", &args.agent),
-        ("service", &args.service),
-    ]
-    .into_iter()
-    .filter_map(|(noun, name)| name.as_ref().map(|name| (noun, name)))
-    .collect();
+    let nouns: Vec<(&str, &String)> = [("session", &args.session), ("task", &args.task)]
+        .into_iter()
+        .filter_map(|(noun, name)| name.as_ref().map(|name| (noun, name)))
+        .collect();
     if nouns.len() + usize::from(args.box_type.is_some()) > 1 {
         return Err(InitRefusal::usage(INIT_ONE_TYPE_FLAG));
     }
@@ -821,8 +810,7 @@ fn resolve_builtin_root(
     entry: &str,
     box_type: &str,
 ) -> Result<String, InitRefusal> {
-    let is_builtin =
-        |name: &str| INIT_EXPANDED_TYPES.contains(&name) || INIT_REFUSED_TYPES.contains(&name);
+    let is_builtin = |name: &str| mfile::box_types::builtin(name).is_some();
     let mut current = box_type.to_owned();
     let mut seen: Vec<String> = Vec::new();
     while !is_builtin(&current) {
@@ -909,7 +897,8 @@ pub(crate) fn append_entry_text(
             ),
         });
     }
-    if INIT_REFUSED_TYPES.contains(&root.as_str()) {
+    // BOX-063: the same decision as every entry expansion.
+    if !mfile::expand::is_expandable_root(&root) {
         let what = if root == box_type {
             format!("type {box_type} is not supported yet")
         } else {
@@ -918,8 +907,8 @@ pub(crate) fn append_entry_text(
         return Err(InitRefusal {
             code: 3,
             message: format!(
-                "min init did not add the entry {entry}: {what}. Support for it is \
-                 tracked in gominimal/inbox#678. Use --type session or --type task."
+                "min init did not add the entry {entry}: {what}. Use --type session or \
+                 --type task."
             ),
         });
     }
@@ -1525,17 +1514,27 @@ mod init_tests {
             let refusal = run(&dir, &["init", "bot", "--type", ty]).unwrap_err();
             assert_eq!(refusal.code, 3, "{ty}: {}", refusal.message);
             assert!(refusal.message.contains(ty), "{}", refusal.message);
-            // A build box is min's to make, so no epic is named for it.
+            // A build box is min's to make, so it has its own reason.
             assert_eq!(
-                refusal.message.contains("gominimal/inbox#678"),
+                refusal.message.contains("is not supported yet"),
                 ty != "build",
+                "{}",
+                refusal.message
+            );
+            assert!(
+                !refusal.message.contains("gominimal/inbox"),
                 "{}",
                 refusal.message
             );
             assert_eq!(read(&dir), original, "{ty}: the file is unchanged");
         }
-        let refusal = run(&dir, &["init", "--agent", "bot"]).unwrap_err();
-        assert_eq!(refusal.code, 3);
+        // `--agent` and `--service` are not flags of `min init`.
+        for flag in ["--agent", "--service"] {
+            assert!(
+                crate::Cli::try_parse_from(["min", "init", flag, "bot"]).is_err(),
+                "{flag}"
+            );
+        }
         assert_eq!(read(&dir), original);
     }
 
@@ -1552,16 +1551,6 @@ mod init_tests {
             assert_eq!(
                 init_request(&init_args(&["init", flag.as_str(), "web"])),
                 init_request(&init_args(&["init", "web", "--type", noun])),
-            );
-        }
-        for noun in ["agent", "service"] {
-            let flag = format!("--{noun}");
-            assert_eq!(
-                init_request(&init_args(&["init", flag.as_str(), "web"])),
-                Ok(InitRequest::Append {
-                    entry: "web".into(),
-                    box_type: noun.into()
-                }),
             );
         }
     }
@@ -1607,20 +1596,8 @@ mod init_tests {
         let dir = project(INIT_SCAFFOLD);
         for argv in [
             &["init", "--session", "a", "--task", "b"][..],
-            &["init", "--agent", "a", "--service", "b"],
-            &[
-                "init",
-                "--session",
-                "a",
-                "--task",
-                "b",
-                "--agent",
-                "c",
-                "--service",
-                "d",
-            ],
             &["init", "--session", "a", "--type", "task"],
-            &["init", "a", "--type", "task", "--service", "b"],
+            &["init", "a", "--type", "task", "--task", "b"],
         ] {
             let refusal = run(&dir, argv).unwrap_err();
             assert_eq!(
@@ -1635,7 +1612,7 @@ mod init_tests {
         }
         assert_eq!(
             INIT_ONE_TYPE_FLAG,
-            "Pass one of --session, --task, --agent, --service or --type."
+            "Pass one of --session, --task or --type."
         );
     }
 

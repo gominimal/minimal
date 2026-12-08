@@ -530,7 +530,7 @@ pub(crate) fn box_rm_request(id: boxes::SessionId, force: bool) -> minimald_rpc:
 
 /// The error for a daemon answer to a verb on the box `target` names. A
 /// box removed after its address resolved is the not-found refusal.
-fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
+pub(crate) fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
     if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
         BoxAddressRefusal::NotFound {
             address: target.to_owned(),

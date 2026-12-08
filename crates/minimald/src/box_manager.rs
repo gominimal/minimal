@@ -4279,6 +4279,55 @@ impl BoxManagerHandle {
         Some(answer)
     }
 
+    /// Resumes the stopped or exited box `id` with no client attached
+    /// (BOX-030, BCLI-007). Answers whether the box resumed: `false` for a
+    /// box that was running already.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::box_actor::AttachError::ResumeRefused`] when a check
+    /// refused the resume and left the box as it was. `LoadoutFailed` with
+    /// `NotFound` for an id no record names, or `ConnectionRefused` while
+    /// the daemon shuts down. The start's error when the start failed.
+    pub(crate) async fn resume_detached(
+        &self,
+        id: SessionId,
+    ) -> Result<bool, crate::box_actor::AttachError> {
+        use crate::box_actor::AttachError;
+
+        if self.in_shutdown.is_cancelled() {
+            return Err(AttachError::LoadoutFailed(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                minimald_rpc::SHUTDOWN_REFUSAL,
+            )));
+        }
+        let unknown = || {
+            AttachError::LoadoutFailed(std::io::Error::new(
+                NotFound,
+                format!(
+                    "{} `{}`",
+                    minimald_rpc::UNKNOWN_SESSION_ID_LEAD,
+                    id.as_ref()
+                ),
+            ))
+        };
+        let record = self
+            .get_record(BoxKeyPredicate::Id(id))
+            .await
+            .map_err(AttachError::LoadoutFailed)?
+            .ok_or_else(unknown)?;
+        // The user the box's processes run as, as a host launched with no
+        // client takes it.
+        let username = record.username.clone().unwrap_or_else(|| "user".into());
+        tracing::info!(box_id = %id, "resume: dispatching a detached resume to the box");
+        let box_handle = self
+            .get_session(BoxKeyPredicate::Id(id))
+            .await
+            .map_err(AttachError::LoadoutFailed)?
+            .ok_or_else(unknown)?;
+        box_handle.resume_detached(username).await
+    }
+
     /// Restarts the box `id` (BOX-176), with the daemon's grace period
     /// between SIGTERM and SIGKILL when the box runs. Answers whether the
     /// box was running.
