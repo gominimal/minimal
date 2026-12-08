@@ -1267,7 +1267,11 @@ fn expand_entry(
     let session_egress = if box_type == boxes::TASK_BOX_TYPE {
         None
     } else {
-        Some(super::box_verbs::project_egress(&root, Some(&entry.name))?)
+        Some(super::box_verbs::project_egress_for(
+            &root,
+            Some(&entry.name),
+            overrides.network,
+        )?)
     };
     let early_mode: boxes::NetworkMode = match (overrides.network, &session_egress) {
         (Some(flag), _) => flag.into(),

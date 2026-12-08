@@ -2316,8 +2316,18 @@ pub(crate) fn project_egress(
     project: &camino::Utf8Path,
     entry: Option<&str>,
 ) -> anyhow::Result<ProjectEgress> {
+    project_egress_for(project, entry, None)
+}
+
+/// [`project_egress`] with the `--network` flag of the command, which an
+/// entry whose root is `task` reads in [`refuse_unapplied_task_network`].
+pub(crate) fn project_egress_for(
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+    network: Option<crate::CliNetworkMode>,
+) -> anyhow::Result<ProjectEgress> {
     match project_file_bytes(project)? {
-        Some(bytes) => project_egress_from(&bytes, entry),
+        Some(bytes) => project_egress_from(&bytes, entry, network),
         None => Ok(ProjectEgress::default()),
     }
 }
@@ -2389,7 +2399,11 @@ fn declares_network(file: &toml::Table, entries: &[mfile::entry::BoxEntry]) -> b
 /// its `entry` reads the egress of that entry (BCLI-069). The start already
 /// picked it, so no default is picked here. With no `entry`, or with a name
 /// that only the implicit default entry answers, the pick applies.
-fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<ProjectEgress> {
+fn project_egress_from(
+    bytes: &[u8],
+    entry: Option<&str>,
+    network: Option<crate::CliNetworkMode>,
+) -> anyhow::Result<ProjectEgress> {
     let file: toml::Table = toml::from_slice(bytes).map_err(|e| ProjectFileInvalid {
         error: mfile::Error::Format(e),
     })?;
@@ -2407,7 +2421,23 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
         Err(_) if !declares_network(&file, &entries) => return Ok(ProjectEgress::default()),
         Err(undecided) => return Err(undecided),
     };
-    entry_egress(&file, entry)
+    entry_egress_refusing_task_keys(&file, entry, network)
+}
+
+/// [`entry_egress`], after the refusals of the keys a task box does not
+/// apply, for an entry whose root is `task`. This root read is interim
+/// (BCLI-090): it goes with [`refuse_unapplied_task_network`] and
+/// [`refuse_task_type_env`].
+fn entry_egress_refusing_task_keys(
+    file: &toml::Table,
+    entry: mfile::entry::BoxEntry,
+    network: Option<crate::CliNetworkMode>,
+) -> anyhow::Result<ProjectEgress> {
+    if entry.root == Some(boxes::TASK_BOX_TYPE) {
+        refuse_unapplied_task_network(file, &entry, network)?;
+        refuse_task_type_env(file, &entry)?;
+    }
+    entry_egress(file, entry)
 }
 
 /// [`task_project_egress`] over the bytes of a `minimal.toml`.
@@ -2427,9 +2457,7 @@ fn task_egress_from(
     else {
         return Ok(ProjectEgress::default());
     };
-    refuse_unapplied_task_network(&file, &entry, network)?;
-    refuse_task_type_env(&file, &entry)?;
-    entry_egress(&file, entry)
+    entry_egress_refusing_task_keys(&file, entry, network)
 }
 
 /// The keys of a project Box Type's defaults that do not reach a task box:
@@ -11416,14 +11444,14 @@ mod tests {
                         [tasks.build]\nexec = 'true'\n\n";
         let only_task =
             format!("{sessions}[tasks.build.network.egress]\nallow_dns_hosts = [\"github.com\"]\n");
-        let project = project_egress_from(only_task.as_bytes(), None)
+        let project = project_egress_from(only_task.as_bytes(), None, None)
             .expect("a network key only in a task does not refuse the session start");
         assert_eq!(project, ProjectEgress::default());
         let task_defaults = format!(
             "{sessions}[defaults.task.network.egress]\nallow_dns_hosts = [\"github.com\"]\n"
         );
         assert_eq!(
-            project_egress_from(task_defaults.as_bytes(), None)
+            project_egress_from(task_defaults.as_bytes(), None, None)
                 .expect("[defaults.task] does not refuse the session start"),
             ProjectEgress::default()
         );
@@ -11433,7 +11461,7 @@ mod tests {
             "[sessions.a.network.egress]",
         ] {
             let body = format!("{sessions}{layer}\nallow_dns_hosts = [\"github.com\"]\n");
-            let error = project_egress_from(body.as_bytes(), None)
+            let error = project_egress_from(body.as_bytes(), None, None)
                 .expect_err("a session layer's network key needs a picked entry");
             assert!(
                 error.downcast_ref::<SessionEntryUndecided>().is_some(),
@@ -11445,7 +11473,7 @@ mod tests {
         let project_type = "[boxes.dev]\ntype = \"mydev\"\n\n\
                             [defaults.mydev.network.egress]\n\
                             allow_dns_hosts = [\"github.com\"]\n";
-        let error = project_egress_from(project_type.as_bytes(), None)
+        let error = project_egress_from(project_type.as_bytes(), None, None)
             .expect_err("[defaults.mydev] needs a resolved type");
         assert!(
             matches!(
@@ -11481,7 +11509,7 @@ mod tests {
                 "[sessions.default]",
             ),
         ] {
-            let project = project_egress_from(body.as_bytes(), None).expect("the file loads");
+            let project = project_egress_from(body.as_bytes(), None, None).expect("the file loads");
             let refusal =
                 session_effective_egress(project, None, none, &crate::EgressArgs::default())
                     .expect_err("--network none refuses the project's egress")
@@ -11525,6 +11553,7 @@ mod tests {
         let project = project_egress_from(
             b"[defaults.network.egress]\nallow_dns_hosts = [\"github.com\"]\n",
             None,
+            None,
         )
         .expect("the file loads");
         session_effective_egress(
@@ -11559,7 +11588,8 @@ mod tests {
 
         // The derived type's egress replaces its parent's. The mode, which
         // only the parent sets, carries over.
-        let derived = project_egress_from(chain.as_bytes(), Some("x")).expect("the file loads");
+        let derived =
+            project_egress_from(chain.as_bytes(), Some("x"), None).expect("the file loads");
         assert_eq!(hosts(&derived), Some(vec!["dev.example".to_owned()]));
         assert_eq!(derived.layer.as_deref(), Some("[box_types.dev.defaults]"));
         assert_eq!(derived.mode, Some(boxes::NetworkMode::OwnIp));
@@ -11573,6 +11603,7 @@ mod tests {
             format!("[defaults.network.egress]\nallow_dns_hosts = [\"all.example\"]\n\n{chain}")
                 .as_bytes(),
             Some("x"),
+            None,
         )
         .expect("the file loads");
         assert_eq!(hosts(&defaults), Some(vec!["all.example".to_owned()]));
@@ -11586,6 +11617,7 @@ mod tests {
         let none = project_egress_from(
             format!("{chain}\n[boxes.x.network]\nmode = \"none\"\n").as_bytes(),
             Some("x"),
+            None,
         )
         .expect("the file loads");
         assert_eq!(none.policy, None);
@@ -11601,6 +11633,7 @@ mod tests {
               [defaults.\"dev\\u001b[31m\".network]\nmode = \"own_ip\"\n\n\
               [boxes.x]\ntype = \"dev\\u001b[31m\"\n",
             Some("x"),
+            None,
         )
         .expect("the file loads");
         assert_eq!(
@@ -11624,7 +11657,8 @@ mod tests {
                      [box_types.devbox.defaults.network.egress]\n\
                      allow_dns_hosts = [\"t.example\"]\n\n\
                      [boxes.dev]\ntype = \"devbox\"\n";
-        let project = project_egress_from(typed.as_bytes(), Some("dev")).expect("the file loads");
+        let project =
+            project_egress_from(typed.as_bytes(), Some("dev"), None).expect("the file loads");
         assert_eq!(
             project.policy.and_then(|policy| policy.allow_dns_hosts),
             Some(vec!["t.example".to_owned()])
@@ -11645,6 +11679,7 @@ mod tests {
               [defaults.devbox.network.egress]\nallow_dns_hosts = [\"d.example\"]\n\n\
               [boxes.dev]\ntype = \"devbox\"\n",
             Some("dev"),
+            None,
         )
         .expect("the file loads");
         assert_eq!(
@@ -11658,6 +11693,7 @@ mod tests {
             format!("{typed}\n[boxes.dev.network.egress]\nallow_dns_hosts = [\"e.example\"]\n")
                 .as_bytes(),
             Some("dev"),
+            None,
         )
         .expect("the file loads");
         assert_eq!(
@@ -11744,6 +11780,7 @@ mod tests {
             b"[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
               [sessions.default.network]\negress_allow_dns = [\"b.example\"]\n",
             None,
+            None,
         )
         .expect("the file loads");
         assert_eq!(
@@ -11760,6 +11797,7 @@ mod tests {
         let only_dev = project_egress_from(
             b"[sessions.dev.network.egress]\nallow_dns_hosts = [\"dev.example\"]\n",
             None,
+            None,
         )
         .unwrap()
         .policy
@@ -11771,6 +11809,7 @@ mod tests {
         let with_default = project_egress_from(
             b"[sessions.dev.network.egress]\nallow_dns_hosts = [\"dev.example\"]\n\n\
               [sessions.default.network.egress]\nallow_dns_hosts = [\"d.example\"]\n",
+            None,
             None,
         )
         .unwrap()
@@ -11787,6 +11826,7 @@ mod tests {
             b"[boxes.dev]\ntype = \"session\"\n\n\
               [boxes.dev.network.egress]\nallow_dns_hosts = [\"box.example\"]\n",
             None,
+            None,
         )
         .unwrap()
         .policy
@@ -11801,6 +11841,7 @@ mod tests {
         let refusal = project_egress_from(
             b"[sessions.dev.network.egress]\nallow_dns_hosts = [\"dev.example\"]\n\n\
               [boxes.web]\ntype = \"session\"\n",
+            None,
             None,
         )
         .expect_err("two session entries and no default refuse the start");
@@ -11820,6 +11861,7 @@ mod tests {
         let refusal = project_egress_from(
             b"[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
               [tasks.default]\ncommand = \"true\"\n",
+            None,
             None,
         )
         .expect_err("a task named default blocks the implicit session entry");
@@ -11852,7 +11894,8 @@ mod tests {
                  not in `[box_types]`.",
             ),
         ] {
-            let refusal = project_egress_from(file, None).expect_err("an unresolved type refuses");
+            let refusal =
+                project_egress_from(file, None, None).expect_err("an unresolved type refuses");
             let invalid = refusal
                 .downcast_ref::<ProjectFileInvalid>()
                 .expect("the refusal is an invalid minimal.toml");
@@ -11866,6 +11909,7 @@ mod tests {
             b"[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
               [boxes.dev]\ntype = \"devbox\"\n\n\
               [sessions.default]\npackages = [\"git\"]\n",
+            None,
             None,
         )
         .expect("a [sessions.default] entry is picked over an unresolved entry")
@@ -11881,6 +11925,7 @@ mod tests {
               [box_types.devbox.defaults.network.egress]\nallow_dns_hosts = [\"t.example\"]\n\n\
               [boxes.dev]\ntype = \"devbox\"\n",
             None,
+            None,
         )
         .expect("the only session entry is picked")
         .policy
@@ -11891,6 +11936,7 @@ mod tests {
             b"[defaults.session.network.egress]\nallow_dns_hosts = [\"s.example\"]\n\n\
               [box_types.ci]\nextends = \"task\"\n\n\
               [boxes.check]\ntype = \"ci\"\n",
+            None,
             None,
         )
         .expect("the implicit default session entry is picked")
@@ -11906,6 +11952,7 @@ mod tests {
         let no_egress = project_egress_from(
             b"[sessions.dev]\npackages = [\"git\"]\n\n[sessions.web]\npackages = [\"git\"]\n",
             None,
+            None,
         )
         .expect("a file without egress keys does not refuse the start");
         assert_eq!(no_egress.policy, None);
@@ -11914,6 +11961,7 @@ mod tests {
         // `ProjectFileInvalid`, which `main.rs` ends with exit 3.
         let refusal = project_egress_from(
             b"[defaults.network.egress]\nallow_protocols = [\"carrier-pigeon\"]\n",
+            None,
             None,
         )
         .expect_err("an unknown protocol refuses the start");
@@ -11930,6 +11978,7 @@ mod tests {
             b"[defaults.network]\nmode = \"none\"\n\n\
               [defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n",
             None,
+            None,
         )
         .expect_err("egress with mode none refuses the start");
         let refusal = refusal
@@ -11945,7 +11994,7 @@ mod tests {
 
         // No egress keys, and no project file, declare nothing.
         assert_eq!(
-            project_egress_from(b"[defaults.session]\npackages = [\"git\"]\n", None).unwrap(),
+            project_egress_from(b"[defaults.session]\npackages = [\"git\"]\n", None, None).unwrap(),
             ProjectEgress::default()
         );
         assert_eq!(
@@ -11967,6 +12016,7 @@ mod tests {
               allow_dns_hosts = [\"github.com\"]\n\
               allow_protocols = [\"udp\"]\n\
               deny_subnets = [\"169.254.169.254/32\"]\n",
+            None,
             None,
         )
         .unwrap()

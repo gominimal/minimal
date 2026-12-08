@@ -22020,6 +22020,32 @@ async fn box_spec_renders_a_task_type_entry_as_its_run() {
     );
     assert!(!cleared.contains("t.example"), "{cleared}");
 
+    // `--network none` clears the entry's own `ingress`, so the spec of an
+    // entry whose type extends `task` renders rather than refuses it.
+    let ci_ingress = "[box_types.ci]\nextends = \"task\"\n\n\
+                      [boxes.check]\ntype = \"ci\"\necho = \"x\"\n\n\
+                      [boxes.check.network]\ningress = [{ port = 8080 }]\n";
+    let (_ingress_project, ingress_global) = spec_project(ci_ingress);
+    let error = box_spec_text(&ingress_global, &["min", "box", "spec", "check"])
+        .await
+        .expect_err("a task box applies no ingress");
+    assert!(
+        error.downcast_ref::<TaskNetworkUnapplied>().is_some(),
+        "{error:#}"
+    );
+    let cleared = box_spec_text(
+        &ingress_global,
+        &["min", "box", "spec", "check", "--network", "none"],
+    )
+    .await
+    .expect("--network none clears the entry's ingress");
+    let cleared_table: toml::Table = toml::from_str(&cleared).expect("the render is TOML");
+    assert_eq!(
+        cleared_table["network"]["mode"].as_str(),
+        Some("none"),
+        "{cleared}"
+    );
+
     let (_project, global) = spec_project(&format!(
         "{ci}\n[defaults.ci.network]\nquic443 = \"block\"\n"
     ));
