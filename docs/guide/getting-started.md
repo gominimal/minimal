@@ -126,11 +126,11 @@ fails it too. To change an SSH `origin` to HTTPS, run
 `git remote set-url origin https://github.com/<owner>/<repo>.git`. To add an
 `origin` to a repository that has none, run
 `git remote add origin https://github.com/<owner>/<repo>.git`.
-A project that is a linked Git worktree has a `.git` file that points to a
-path on the host. `min` leaves that file out of the upload, so the box holds
-the files but no repository. `git ls-remote origin` then
-fails, and so do the commit and pull steps below. Run the check from a project
-that is not a linked worktree.
+
+A linked Git worktree has a `.git` file that points to a path on the host.
+So does a Git submodule checked out on its own. `min` leaves that file out of the upload, so the box holds the files but no repository.
+`git ls-remote origin` then fails, and so do the commit and pull steps below.
+Run the check from a regular clone of the repository.
 
 ## Bring your work back
 
