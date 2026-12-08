@@ -65,6 +65,7 @@ fn fixed_model(hosts: Vec<HostData>) -> Model {
         Msg::Refreshed {
             ok: hosts,
             failed: Vec::new(),
+            refused: None,
         },
     );
     model
@@ -734,6 +735,7 @@ fn sidebar_marks_a_failed_host_unreachable() {
         Msg::Refreshed {
             ok: vec![host("host", vec![entry(1, Some("api"), "/src/api")])],
             failed: vec!["vm".to_string()],
+            refused: None,
         },
     );
     let rendered = render(&mut model);
@@ -745,4 +747,31 @@ fn sidebar_marks_a_failed_host_unreachable() {
         header.contains("unreachable"),
         "expected the unreachable mark: {header}"
     );
+}
+
+/// A provider whose daemon is another build gets its own group, marked
+/// refused beside its daemon's version, and with the cursor on that group
+/// the detail pane shows the refusal. The other provider keeps its sessions
+/// (gominimal/inbox#1143).
+#[test]
+fn a_refused_provider_shows_its_refusal() {
+    let mut model = fixed_model(vec![host("host", vec![entry(1, Some("api"), "/src/api")])]);
+    app::update(
+        &mut model,
+        Msg::Refreshed {
+            ok: vec![host("host", vec![entry(1, Some("api"), "/src/api")])],
+            failed: Vec::new(),
+            refused: Some(vec![minimal::dash::rpc::RefusedHost {
+                label: "vm".to_string(),
+                daemon_version: "0.0.1".to_string(),
+                message: "This min is 0.1, and the minimald on local-minvmd0 is 0.0.1. \
+                          Run `min host stop local-minvmd0` to stop each running box on \
+                          local-minvmd0 and then its daemon."
+                    .to_string(),
+            }]),
+        },
+    );
+    // Rows: host header, api, vm header.
+    model.cursor = 2;
+    insta::assert_snapshot!(render(&mut model));
 }
