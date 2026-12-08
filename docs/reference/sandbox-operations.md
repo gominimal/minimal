@@ -10,7 +10,9 @@ Inside a sandbox, `/usr/bin/min` is a helper, not the
 is not available inside a sandbox. The helper comes in these forms:
 
 - **The box helper**, in every box that `minimald` hosts: session boxes and
-  the boxes of `min task run`.
+  the boxes of `min task run`. Its `min run` serves tasks started inside the
+  box. A `min task run` on the host makes the task's command its box's first
+  process and does not go through the helper.
 - **The `mip run` helper**, in the sandbox of a task that
   [`mip run`](./cli-mip.md#run) runs, on Linux only. It has fewer commands.
 

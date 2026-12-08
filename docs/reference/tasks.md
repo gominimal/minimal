@@ -59,8 +59,8 @@ bash = "echo \"hello\" > hello.txt"
 
 A third action, `echo`, prints a fixed string, such as a pointer or a
 reminder. `min task run`, `min run` inside a session and `mip run` run it as
-`/bin/echo`. The command runs in a sandbox with the task's packages, as any
-other task does. Only `min run` inside a `mip run` sandbox prints the string
+`/bin/echo`. The command runs with the task's packages, as any other task
+does. Under `min task run` it is the first process of the task's box. Only `min run` inside a `mip run` sandbox prints the string
 without a sandbox or packages. It does this only for a task that
 `minimal.toml` declares, not for a task that a stack provides.
 
@@ -180,6 +180,11 @@ state_key = "dev" # Cache build artifacts under 'dev'
 
 A state key is one directory name, such as `dev`. A key of `.` or `..`, or
 a key that holds a `/`, fails the load with exit code 3.
+
+Under `min task run`, the key backs `/state` for the task's box, and the
+state outlives the box. A box with no key gets its own `/state`, which
+`min task rm` removes with the box. An older box host that `min` reaches
+under a version-skew override does not back `/state` with the key.
 
 `min task run`, and `min run` inside a session, run the task in the session
 layout. The working directory is the project tree at `/workbench`, and `$HOME`
@@ -345,7 +350,12 @@ with `policy denied`. An ignored entry is left out, with a warning. An entry tha
 refuses the run and prints the `[patches] allow` snippet that would approve it, since `mip` does not
 prompt.
 
-A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
+`min task run <task>` on the host reads the task from the host's `minimal.toml` when it creates
+the task's box, and the task's command is that box's first process. Its patches follow the box
+patch path: your `[patches]` policy judges them, and the allowed ones are copied into the box's
+home at creation. Its output reaches you byte for byte.
+
+A task the daemon runs inside a box (`min task run` / `min run` inside a box) may
 patch in only paths under `~/`, which expands to the session's home. The daemon reads the task from
 the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
 policy, so it does not mount host paths for a task. A task that declares any other entry, such as an
