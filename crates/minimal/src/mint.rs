@@ -19,7 +19,7 @@
 //! socket before any handle signed under it leaves this process (BEP-063).
 //! The proxy keeps the registration across its restarts. The target is one
 //! local key that a [`ClientKeyStore`] keeps. When the store refuses this
-//! program that key, [`local_client_key`] replaces it. The proxy registers
+//! program that key, [`local_client_key_at`] replaces it. The proxy registers
 //! the replacement first. After the store keeps the replacement, the proxy
 //! revokes every other client key, so no handle signed under the refused
 //! key verifies again. A revoke that fails is retried at the next creation.
@@ -490,7 +490,7 @@ impl MintError {
 
 impl std::error::Error for MintError {}
 
-/// The client's handle-signing key. [`local_client_key`] gives the one key a
+/// The client's handle-signing key. [`local_client_key_at`] gives the one key a
 /// [`ClientKeyStore`] keeps, and box creation reads it from
 /// [`HostClientKeyStore`].
 pub struct ClientKey(SigningKey);
@@ -579,20 +579,9 @@ pub trait ClientKeyStore {
 /// new one. A store that refuses this program its key gets a replacement
 /// (BEP-063): the key signs handles only, and every mint registers the key
 /// it signs under, so the replacement needs no step from the operator. The
-/// proxy at [`control_path`] registers the replacement before the store
-/// keeps it, and revokes the key it replaces after the store keeps it.
-///
-/// # Errors
-///
-/// [`MintError::Random`] when the host gives no random bytes, and
-/// [`MintError::KeyStore`] when the store fails for another reason. A
-/// replacement also fails with the control socket's errors.
-pub fn local_client_key(store: &dyn ClientKeyStore) -> Result<ClientKey, MintError> {
-    let control = control_path().unwrap_or_else(|| PathBuf::from("~/.minimal/bep/control.sock"));
-    local_client_key_at(store, &control)
-}
-
-/// [`local_client_key`], with the proxy's control socket at `control`.
+/// proxy at the control socket `control` registers the replacement before
+/// the store keeps it, and revokes the key it replaces after the store
+/// keeps it.
 ///
 /// The client cannot read the key that the store refused, so it cannot name
 /// that key to the proxy. The replacement goes to the proxy with
@@ -620,7 +609,9 @@ pub fn local_client_key(store: &dyn ClientKeyStore) -> Result<ClientKey, MintErr
 ///
 /// # Errors
 ///
-/// As [`local_client_key`].
+/// [`MintError::Random`] when the host gives no random bytes, and
+/// [`MintError::KeyStore`] when the store fails for another reason. A
+/// replacement also fails with the control socket's errors.
 pub fn local_client_key_at(
     store: &dyn ClientKeyStore,
     control: &Path,
@@ -765,7 +756,7 @@ pub struct HostClientKeyStore;
 
 impl HostClientKeyStore {
     /// The key from the item's text. An item that holds no valid key is
-    /// refused, so [`local_client_key`] replaces it.
+    /// refused, so [`local_client_key_at`] replaces it.
     fn decode(text: &Zeroizing<Vec<u8>>) -> Result<ClientKey, ClientKeyError> {
         std::str::from_utf8(text)
             .ok()
@@ -1312,7 +1303,7 @@ impl ControlClient {
         ) {
             Ok(_) => {
                 // The info line is at the key's first use, in
-                // [`local_client_key`]. Each mint registers the key again.
+                // [`local_client_key_at`]. Each mint registers the key again.
                 tracing::debug!(kid, "registered the client signing key with the proxy");
                 Ok(())
             }
@@ -2628,7 +2619,10 @@ pub(crate) mod tests {
         assert!(!clients.read().unwrap().contains(&old.kid()));
         assert_eq!(kept_registrations(&path), vec![replacement.public()]);
         // The keychain keeps the replacement for the next creation.
-        assert_eq!(local_client_key(&store).unwrap().kid(), replacement.kid());
+        assert_eq!(
+            local_client_key_at(&store, &path).unwrap().kid(),
+            replacement.kid()
+        );
 
         // A proxy that refuses the replacement gets no sealed value.
         let refusing = dir.path().join("refusing.sock");

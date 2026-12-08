@@ -1294,6 +1294,7 @@ fn expand_entry(
         early_mode,
         None,
         super::box_verbs::selected_need_native_store(&selected),
+        &super::box_verbs::ProxyHost::this_host(),
     );
     // BEP-104: the GitHub service of the box's own `uses` gives a grant only
     // where the creation would, so the render shows what a creation does.

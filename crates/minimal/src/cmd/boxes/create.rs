@@ -4177,18 +4177,48 @@ pub(crate) fn proxy_present(
 /// control socket, the `bep` program that `min secret` names, and the log
 /// the host daemon writes the proxy's output to.
 pub(crate) fn host_proxy_absence(global: &GlobalArgs) -> Option<boxes::core::bep::ProxyAbsence> {
-    let identity = crate::mint::identity_path();
-    let control = crate::mint::control_path();
-    let binary = bep::store::proxy_binary_on_path(
-        std::env::var_os(bep::store::PROXY_BIN_ENV).as_deref(),
-        std::env::var_os("PATH").as_deref(),
-    );
-    proxy_absence(
-        identity.as_deref(),
-        control.as_deref(),
-        binary,
-        proxy_log_path(global.minimal_dir.as_deref()),
-    )
+    ProxyHost::this_host().absence(global)
+}
+
+/// What a box's creation reads of the host about the Box Egress Proxy:
+/// where the proxy publishes its identity and its control socket, the
+/// keychain that holds the GitHub sign-in, and the store that keeps the
+/// client's handle-signing key. A test gives its own.
+#[derive(Clone)]
+pub(crate) struct ProxyHost {
+    identity: Option<std::path::PathBuf>,
+    control: Option<std::path::PathBuf>,
+    keychain: std::sync::Arc<dyn bep::signin::Keychain + Send + Sync>,
+    client_keys: std::sync::Arc<dyn crate::mint::ClientKeyStore + Send + Sync>,
+}
+
+impl ProxyHost {
+    /// This host's: the paths under the home directory, and the host
+    /// keychain for both stores.
+    pub(crate) fn this_host() -> Self {
+        Self {
+            identity: crate::mint::identity_path(),
+            control: crate::mint::control_path(),
+            keychain: std::sync::Arc::new(bep::signin::HostKeychain),
+            client_keys: std::sync::Arc::new(crate::mint::HostClientKeyStore),
+        }
+    }
+
+    /// [`proxy_absence`] at these paths. The proxy program is the one
+    /// `min secret` names: `bep` beside the `minvmd` on PATH, unless
+    /// MINVMD_BEP_BIN gives it.
+    fn absence(&self, global: &GlobalArgs) -> Option<boxes::core::bep::ProxyAbsence> {
+        let binary = bep::store::proxy_binary_on_path(
+            std::env::var_os(bep::store::PROXY_BIN_ENV).as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        );
+        proxy_absence(
+            self.identity.as_deref(),
+            self.control.as_deref(),
+            binary,
+            proxy_log_path(global.minimal_dir.as_deref()),
+        )
+    }
 }
 
 /// Why no node-local proxy serves boxes on this host, or `None` when one
@@ -4499,6 +4529,7 @@ fn proxy_owner(proxy_log: Option<&std::path::Path>) -> Option<String> {
 /// activation runs it on a blocking thread. The registration it gives
 /// forgets the box at the proxy when it is dropped before the creation
 /// finishes.
+#[allow(clippy::too_many_arguments)]
 fn mint_grants(
     grants: Vec<String>,
     stores: &[crate::mint::StoreGrant],
@@ -4507,10 +4538,11 @@ fn mint_grants(
     egress: Vec<String>,
     network: boxes::NetworkMode,
     proxy_log: Option<&std::path::Path>,
+    proxy: &ProxyHost,
 ) -> Result<MintedGrants, anyhow::Error> {
     use crate::mint::{
-        ControlClient, GrantBox, HostClientKeyStore, MintError, ProxyRegistration,
-        StoreOnlyMintError, local_client_key, mint_and_register, mint_store_members,
+        ControlClient, GrantBox, MintError, ProxyRegistration, StoreOnlyMintError,
+        local_client_key_at, mint_and_register, mint_store_members,
     };
     let Some((box_id, stance)) = proxy_box_facts(&grants, stores, box_id, network)? else {
         return Ok(MintedGrants {
@@ -4536,8 +4568,7 @@ fn mint_grants(
             error.into()
         }
     };
-    let (Some(identity_path), Some(control_path)) =
-        (crate::mint::identity_path(), crate::mint::control_path())
+    let (Some(identity_path), Some(control_path)) = (proxy.identity.clone(), proxy.control.clone())
     else {
         bail!(
             "Cannot start the box: it declares {declares}, and no home directory was found, \
@@ -4558,7 +4589,7 @@ fn mint_grants(
     // proxy holds one registration for this client, not one for each box. A
     // key the keychain refuses this program is replaced here, and the mint
     // registers the replacement before any handle leaves this process.
-    let key = local_client_key(&HostClientKeyStore).map_err(mint_error)?;
+    let key = local_client_key_at(&*proxy.client_keys, &control_path).map_err(mint_error)?;
     // A clock before the epoch gives no issue time, so the mint stops
     // rather than signing handles issued at zero.
     let Ok(since) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
@@ -4589,7 +4620,7 @@ fn mint_grants(
             owner,
         };
         mint_and_register(
-            &bep::signin::HostKeychain,
+            &*proxy.keychain,
             &identity,
             &identity_path,
             &mut control,
@@ -4720,7 +4751,9 @@ pub(crate) async fn mint_into_request(
     config_dir: Option<std::path::PathBuf>,
     control_sock: Option<std::path::PathBuf>,
     proxy_log: Option<std::path::PathBuf>,
+    proxy: &ProxyHost,
 ) -> Result<Option<crate::mint::ProxyRegistration>, anyhow::Error> {
+    let proxy = proxy.clone();
     let grants = github_grants.to_vec();
     let stores = store_grants.to_vec();
     let delivered = proxy_grant_names(github_grants, store_grants);
@@ -4744,6 +4777,7 @@ pub(crate) async fn mint_into_request(
             egress,
             network,
             proxy_log.as_deref(),
+            &proxy,
         )
     })
     .await
@@ -5890,10 +5924,11 @@ pub(crate) fn service_facts_for(
     network: boxes::NetworkMode,
     proxy_serves: Option<bool>,
     needs_store: bool,
+    proxy: &ProxyHost,
 ) -> mfile::expand::ServiceFacts {
     mfile::expand::ServiceFacts {
         deny_all_egress,
-        proxy_serves: proxy_serves.unwrap_or_else(|| host_proxy_absence(global).is_none()),
+        proxy_serves: proxy_serves.unwrap_or_else(|| proxy.absence(global).is_none()),
         native_store_usable: !needs_store || store.check_available().is_ok(),
         box_zone_resolver: host_resolves_box_names(daemon_host_kind(global), network),
         network_none: network == boxes::NetworkMode::NoNet,
@@ -6102,14 +6137,16 @@ pub(crate) fn check_project(
         store,
         selected,
         None,
+        &ProxyHost::this_host(),
     )
 }
 
 /// [`check_project`], with `proxy_serves` saying whether a proxy serves the
-/// box, where `None` asks the host. A test says it.
+/// box, where `None` asks the host, and `proxy` giving the host's proxy
+/// paths and keychain. A test says them.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the arguments of check_project, and the proxy fact a test gives"
+    reason = "the arguments of check_project, and the proxy facts a test gives"
 )]
 pub(crate) fn check_project_with(
     global: &GlobalArgs,
@@ -6122,6 +6159,7 @@ pub(crate) fn check_project_with(
     store: &dyn bep::store::SecretStore,
     selected: &SelectedLoadouts,
     proxy_serves: Option<bool>,
+    proxy: &ProxyHost,
 ) -> Result<ProjectChecks, anyhow::Error> {
     let (port_mappings, egress) = flag_overrides;
     // NET-060: the project's egress, with each field a flag names
@@ -6141,9 +6179,10 @@ pub(crate) fn check_project_with(
             network.into(),
             proxy_serves,
             selected_need_native_store(selected),
+            proxy,
         ),
         &project_egress.uses,
-        &bep::signin::HostKeychain,
+        &*proxy.keychain,
     );
     let selected = SelectedLoadouts {
         service_facts,
@@ -6266,24 +6305,8 @@ pub(crate) fn check_project_with(
     // Gatehouse §6.2, BEP-003: a GitHub grant needs a node-local
     // proxy, and then a held sign-in. Only the item's metadata is
     // read, and nothing asks for a sign-in.
-    let identity = crate::mint::identity_path();
-    let control = crate::mint::control_path();
-    // The proxy program is the one `min secret` names: `bep` beside
-    // the `minvmd` on PATH, unless MINVMD_BEP_BIN gives it.
-    let binary = bep::store::proxy_binary_on_path(
-        std::env::var_os(bep::store::PROXY_BIN_ENV).as_deref(),
-        std::env::var_os("PATH").as_deref(),
-    );
-    let github_grants = check_github_grants(
-        &project_secrets,
-        proxy_absence(
-            identity.as_deref(),
-            control.as_deref(),
-            binary,
-            proxy_log_path(global.minimal_dir.as_deref()),
-        ),
-        &bep::signin::HostKeychain,
-    )?;
+    let github_grants =
+        check_github_grants(&project_secrets, proxy.absence(global), &*proxy.keychain)?;
     // BEP-105, BEP-108: the credentials the box would hold are approved for
     // this project, after every check that the user holds each one, so
     // nobody is asked to approve a credential that is then refused.
@@ -6843,6 +6866,7 @@ pub(crate) async fn activate_box(
             global.config_dir.clone(),
             control_sock.clone(),
             proxy_log_path(global.minimal_dir.as_deref()),
+            &ProxyHost::this_host(),
         ))
         .await?;
 
@@ -8429,6 +8453,7 @@ mod tests {
             None,
             Some(sock_path.clone()),
             None,
+            &ProxyHost::this_host(),
         )
         .await;
         assert!(result.is_err(), "the grant mint fails");
@@ -9704,6 +9729,7 @@ mod tests {
             boxes::NetworkMode::OwnIp,
             Some(true),
             false,
+            &ProxyHost::this_host(),
         );
         assert!(
             facts.native_store_usable,
@@ -9717,6 +9743,7 @@ mod tests {
             boxes::NetworkMode::OwnIp,
             Some(true),
             true,
+            &ProxyHost::this_host(),
         );
         assert!(!needed.native_store_usable);
         // The selection says what needs it.
@@ -9933,6 +9960,10 @@ mod tests {
                     ..Default::default()
                 },
                 Some(true),
+                &ProxyHost {
+                    keychain: std::sync::Arc::new(bep::signin::MemoryKeychain::default()),
+                    ..ProxyHost::this_host()
+                },
             )
         }
     }

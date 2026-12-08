@@ -893,6 +893,7 @@ async fn mint_box_grants(
         grants.config_dir.clone(),
         row.control_sock.clone(),
         grants.proxy_log.clone(),
+        &crate::ProxyHost::this_host(),
     )
     .await?;
     Ok(minting.config)
