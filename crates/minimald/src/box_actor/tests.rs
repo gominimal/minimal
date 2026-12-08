@@ -17779,9 +17779,9 @@ async fn run_task_box(client: &mut TestClient, id: SessionId) -> crate::test_har
     .expect("the daemon takes the run")
 }
 
-// T43: an entrypoint that a signal ends has no exit code of its own. The
-// sandbox reports such an end as 125, the box keeps `exited` with 125, and
-// the run returns 125.
+// An entrypoint that a signal ends has no exit code of its own. The test
+// backend reports such an end with the code 125, the box keeps `exited`
+// with that code, and the run returns it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_run_whose_entrypoint_a_signal_ends_returns_125() {
     use boxes::core::record::{ExitEnding, RecordState};
@@ -17800,7 +17800,7 @@ async fn a_task_run_whose_entrypoint_a_signal_ends_returns_125() {
     );
 }
 
-// T43, BOX-013: a stop of a task box while a run relays its entrypoint ends
+// BOX-013: a stop of a task box while a run relays its entrypoint ends
 // the box as `stopped` with the signal, and the run returns 128 + signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_during_a_task_run_records_stopped_with_its_signal() {
@@ -17846,7 +17846,7 @@ async fn a_stop_during_a_task_run_records_stopped_with_its_signal() {
     );
 }
 
-// T43, BOX-155: a run hands back the entrypoint's stdout and stderr as two
+// BOX-155: a run hands back the entrypoint's stdout and stderr as two
 // streams, byte for byte: no newline is added to a last partial line, and
 // bytes that are not UTF-8 pass unchanged. The box's output log keeps the
 // same bytes.
@@ -17909,7 +17909,7 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
 // refusal names the task and the box; the launcher's own error stays in the
 // log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_task_run_whose_entrypoint_cannot_launch_says_the_spawn_failed() {
+async fn a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let id = create_task_box(&mut client, &["/nonexistent/task-program"]).await;

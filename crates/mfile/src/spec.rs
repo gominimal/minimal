@@ -27,9 +27,10 @@
 //!
 //! A reader of a stored spec branches on `v` before it reads anything else.
 //!
-//! [`BoxSpec::from_entry`] is an interim builder. #2410 (T16, BOX-064) replaces them with the expansion over the
-//! Box Type, `[defaults]`, `[upstream]` and loadouts. The interim ends when
-//! that expander lands, writes this file, and bumps [`BOX_SPEC_VERSION`].
+//! [`BoxSpec::from_entry`] is an interim builder. #2410 (T16, BOX-064)
+//! replaces it with the expansion over the Box Type, `[defaults]`,
+//! `[upstream]` and loadouts. The interim ends when that expander lands,
+//! writes this file, and bumps [`BOX_SPEC_VERSION`].
 
 use crate::expand::{ExpansionReport, Layer, Origin};
 
