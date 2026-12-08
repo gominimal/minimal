@@ -2959,12 +2959,15 @@ fn map_id_outward(map: &str, id: u32) -> Option<u64> {
 /// ([`BoxIds::Daemon`]). So does a root process that runs boxes for the
 /// person who started it ([`RootBoxIds::Caller`], `mip`), whatever its uid 0
 /// is. So does a root daemon whose uid 0 is not the
-/// kernel's uid 0, root in a user namespace whose map sends 0 elsewhere (a
-/// rootless container): its own uid is not the kernel's root, so a box that
-/// holds it passes no root check. The map names only the parent namespace's
-/// id, so a namespace nested in a rootless one can map 0 onto 0 and still not
-/// be the kernel's root; a file the kernel's root owns tells the two apart,
-/// since it shows as uid 0 only where the kernel's root is uid 0.
+/// kernel's uid 0, root in a user namespace that does not map the kernel's
+/// root onto its own 0 (a rootless container): its own uid is not the
+/// kernel's root, so a box that holds it passes no root check. A file the
+/// kernel's root owns tells which it is, since it shows as uid 0 only where
+/// the kernel's root is uid 0. The namespace's own map names only the parent
+/// namespace's id, so it can say either thing wrongly: a namespace nested in a
+/// rootless one can map 0 onto 0 and not be the kernel's root, and one nested
+/// in a namespace that maps its uid 1000 onto the kernel's 0 can map 0 onto
+/// that 1000 and be it. The map decides only when that file cannot be read.
 ///
 /// A daemon whose uid 0 is the kernel's must not give that uid to a box, so
 /// the box runs as the box kernel ids ([`BoxIds::Kernel`]). That needs the
@@ -2985,10 +2988,15 @@ fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
     if !powers.euid_root {
         return Ok(BoxIds::Daemon);
     }
-    let kernel_root = powers
-        .uid_map
-        .is_none_or(|map| map_id_outward(map, 0) == Some(0))
-        && powers.kernel_root_file_owner.is_none_or(|owner| owner == 0);
+    // The owner of a file the kernel's root owns says it directly; the map,
+    // which names only the parent namespace's id, decides only when that
+    // file cannot be read.
+    let kernel_root = match powers.kernel_root_file_owner {
+        Some(owner) => owner == 0,
+        None => powers
+            .uid_map
+            .is_none_or(|map| map_id_outward(map, 0) == Some(0)),
+    };
     if !kernel_root {
         return Ok(BoxIds::Daemon);
     }
@@ -8974,6 +8982,7 @@ int main(void) {
         const INIT: &str = "         0          0 4294967295\n";
         const ROOTLESS: &str = "         0     100000      65536\n";
         const SHORT: &str = "         0          0      65536\n";
+        const NESTED: &str = "         0       1000          1\n";
         let root = DaemonPowers {
             root_box_ids: RootBoxIds::Kernel {
                 program: Some("minimald"),
@@ -8994,17 +9003,21 @@ int main(void) {
             Ok(BoxIds::Daemon),
             "an unprivileged daemon maps the box onto its own uid"
         );
-        assert_eq!(
-            decide_box_ids(DaemonPowers {
-                uid_map: Some(ROOTLESS),
-                gid_map: Some(ROOTLESS),
-                cap_eff: Some(0),
-                mount_setattr: false,
-                ..root
-            }),
-            Ok(BoxIds::Daemon),
-            "root whose uid 0 is not the kernel's maps the box onto its own uid"
-        );
+        for kernel_root_file_owner in [Some(65534), None] {
+            assert_eq!(
+                decide_box_ids(DaemonPowers {
+                    uid_map: Some(ROOTLESS),
+                    gid_map: Some(ROOTLESS),
+                    cap_eff: Some(0),
+                    mount_setattr: false,
+                    kernel_root_file_owner,
+                    ..root
+                }),
+                Ok(BoxIds::Daemon),
+                "root whose uid 0 is not the kernel's maps the box onto its own uid \
+                 (the kernel root's file read as {kernel_root_file_owner:?})"
+            );
+        }
         assert_eq!(
             decide_box_ids(DaemonPowers {
                 uid_map: Some(SHORT),
@@ -9085,6 +9098,19 @@ int main(void) {
                     ..root
                 },
                 vec![kernel_uid.as_str(), kernel_gid.as_str()],
+            ),
+            // Nested in a namespace that maps its uid 1000 onto the kernel's
+            // 0, with 0 mapped onto that 1000: the map points away from 0,
+            // and the kernel root's file shows as 0, so this is the kernel's
+            // root and is not let run a box as its own uid.
+            (
+                DaemonPowers {
+                    uid_map: Some(NESTED),
+                    gid_map: Some(NESTED),
+                    cap_eff: Some(0),
+                    ..root
+                },
+                vec![kernel_uid.as_str(), kernel_gid.as_str(), "CAP_SYS_ADMIN"],
             ),
         ] {
             let refusal = decide_box_ids(powers)
