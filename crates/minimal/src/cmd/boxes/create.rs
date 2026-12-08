@@ -1126,9 +1126,18 @@ pub(crate) fn plan_start(
         }),
         // A type that resolves to no root is invalid configuration: exit 3
         // with the reason (BOX-059).
-        // `unsupported_entry` above refused every other root, so only an
-        // entry whose type resolves to no root reaches here.
-        None | Some(_) => Err(type_unresolved_refusal(&entry)),
+        None => Err(type_unresolved_refusal(&entry)),
+        // `unsupported_entry` above refuses every other root. Should the
+        // two ever differ, the refusal still names the root (BOX-063).
+        Some(root) => Err(ProjectFileInvalid {
+            error: mfile::Error::BoxType(Box::new(mfile::box_types::BoxTypeError::Unsupported {
+                table: entry.table.key(),
+                box_type: entry.box_type.clone().unwrap_or_else(|| root.to_owned()),
+                entry: entry.name,
+                root,
+            })),
+        }
+        .into()),
     }
 }
 
