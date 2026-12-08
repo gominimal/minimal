@@ -402,6 +402,10 @@ Steering and the interception CA
     tier:   T0
     verify: cargo nextest run -p minimald grant_box_git_credential_helper_answers_for_grant_hosts
     <!-- Gatehouse §6.4 (line 718): the helper is the sole helper, with `store` and `cache` disabled; the launch sets the helper's entries at command scope (`GIT_CONFIG_COUNT`), which git reads after `~/.gitconfig` and the repository configuration, as an empty `helper` that clears the list and then the shipped helper; the host set is `bep::module::GITHUB`'s (Gatehouse §6.10 line 851); no git configuration file in the box is changed; the test puts a `store` helper in `~/.gitconfig` and in a repository configuration, and `git credential fill` and `git credential approve` for each grant host write nothing to `~/.git-credentials` -->
+  - WHILE a box does not hold a sealed GitHub member, WHEN git asks for a credential for a host in the GitHub module's host set and the credential helpers that the box configures do not give one, THE SYSTEM SHALL leave the credential empty and tell the person, in the error output of git, that the box does not hold a GitHub token, and what gives a new box one.
+    tier:   T0
+    verify: cargo nextest run -p minimald no_grant_box_git_credential_helper_prints_the_hint
+    <!-- printed text; the condition is a failed GitHub access, which shows only when git needs a credential: a public clone prints nothing. The launch appends a hint helper after every helper the box configures and clears none, so a helper of the box's own that answers keeps the hint from printing. The message names `min auth login` and `network.uses`, the two acts that give a new box the grant (BEP-102 to BEP-104). A restart does not add a grant, so the message speaks of a new box. The exact text is pinned in the test -->
 
 - **BEP-016** WHERE a box spec declares a credentialed upstream and no `steering` THE SYSTEM SHALL resolve `steering` to `dns`.
   tier:     T0
@@ -1282,6 +1286,10 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p minimal derived_grant_uses_rule_as_written_and_names_missing_authority
     <!-- optional-feature; the rule is the user's own, and the hint is the only effect -->
+  - IF the grant that a service of the box's own `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
+    tier:   T0
+    verify: cargo nextest run -p mfile uses_derives_no_github_grant_without_a_sign_in_or_a_proxy
+    <!-- unwanted; `min init` writes `uses = ["github"]` for a repository on github.com, so every contributor's box names the service, and one who never signed in still gets a box. The box starts with no token and no message before its shell. When git then needs a GitHub credential, BEP-015's hint names `min auth login`. A declared `[secrets]` grant and a loadout's service keep the refusal, as the user wrote them. A task box takes no brokered grant until a task run sends the proxy root certificate (gominimal/minimal#3679), so its GitHub service adds only the hosts -->
 
 - **BEP-105** THE SYSTEM SHALL create a box that holds a `[secrets]` credential only in a project that the user approved for that credential.
   tier:     T0
