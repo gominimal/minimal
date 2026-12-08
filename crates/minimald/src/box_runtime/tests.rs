@@ -10112,7 +10112,7 @@ fn an_abandoned_launch_kills_the_program_the_supervisor_forked() {
 /// A spec's non-empty `state_key` backs the box's `/state` with the durable
 /// directory mctx resolves for the entry and key; no key, or an empty one,
 /// keeps the box's own cache directory; a key that is not one directory
-/// name is refused with mctx's text.
+/// name is refused with a text that names no task.
 #[test]
 fn a_specs_state_key_picks_the_boxs_state_base() {
     use mfile::spec::{BoxSpec, SpecFlags};
@@ -10159,8 +10159,15 @@ fn a_specs_state_key_picks_the_boxs_state_base() {
     let refused = launch(Some("..")).state_base(&ctx, cache).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(
+        StateDirRefused::of(&refused),
+        Some(&StateDirRefused::for_test(
+            "..",
+            mctx::StateKeyDirError::NotOneName("it names the parent directory".to_string())
+        ))
+    );
+    assert_eq!(
         refused.to_string(),
-        "Task `build` has the state key \"..\", and it names the parent directory. Set \
-         `state_key` on the task or in `[defaults.task]` to one directory name, such as \"dev\"."
+        "its state key \"..\" is not one directory name: it names the parent directory. Set \
+         `state_key` in minimal.toml to one directory name, such as \"dev\""
     );
 }

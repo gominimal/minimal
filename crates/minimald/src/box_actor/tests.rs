@@ -17947,6 +17947,44 @@ fn a_task_launch_refusal_names_the_package_that_did_not_build() {
     }
 }
 
+// A launch that a state key refuses names the state key and the state
+// directory's reason.
+#[test]
+fn a_task_launch_refusal_names_a_state_key_that_gives_no_directory() {
+    let refusal = |error| {
+        let refused = crate::box_runtime::StateDirRefused::for_test("dev", error);
+        crate::exec::entrypoint_launch_refusal(
+            "lint",
+            "dev-1",
+            &crate::box_actor::AttachError::SpawnFailed(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refused,
+            )),
+        )
+    };
+    assert_eq!(
+        refusal(mctx::StateKeyDirError::Unusable(
+            "/s/dev resolves to /x, which is outside the state base /s".to_string()
+        )),
+        "Task lint did not start in box dev-1, because the state directory for its state key \
+         \"dev\" cannot be used: /s/dev resolves to /x, which is outside the state base /s. \
+         Check that path for a symlink or a permission problem."
+    );
+    assert_eq!(
+        refusal(mctx::StateKeyDirError::NotOneName(
+            "it names the parent directory".to_string()
+        )),
+        "Task lint did not start in box dev-1, because its state key \"dev\" is not one \
+         directory name: it names the parent directory. Set `state_key` in minimal.toml to one \
+         directory name, such as \"dev\"."
+    );
+    assert_eq!(
+        refusal(mctx::StateKeyDirError::NoLocation),
+        "Task lint did not start in box dev-1, because the project's minimal.toml has no \
+         location on disk, so its state key \"dev\" has no state directory."
+    );
+}
+
 // T43: a second task run on a task box whose entrypoint a first run
 // relays is refused with exit 2 and a refusal on stderr. It takes none of
 // the entrypoint's output, so the first run keeps all of it and the exit

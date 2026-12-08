@@ -1125,6 +1125,40 @@ impl Context {
     /// directory. `key` must be non-empty. The refusals name the task and
     /// where its state key is set.
     pub fn task_state_dir(&self, name: &str, key: &str) -> Result<PathBuf, Error> {
+        self.state_key_dir(key).map_err(|refused| match refused {
+            // The file's load refuses such a key, so this is a key handed
+            // in some other way: name the task and where the key is set.
+            StateKeyDirError::NotOneName(reason) => Error::Other(anyhow!(
+                "Task `{name}` has the state key {key:?}, and {reason}. Set \
+                 `state_key` on the task or in `[defaults.task]` to one directory \
+                 name, such as \"dev\"."
+            )),
+            // The key is one directory name, so the state directory's path
+            // failed to resolve: a symlink on it, or a path that cannot be read.
+            // The reason follows a colon, so each of its three forms ("resolves
+            // to ..., which is outside the state base ...", "cannot resolve the
+            // state base ...", "cannot resolve ... under the state base ...")
+            // reads as a statement of its own.
+            StateKeyDirError::Unusable(reason) => Error::Other(anyhow!(
+                "The state directory for task `{name}` and state key {key:?} cannot be used: \
+                 {reason}. Check that path for a symlink or a permission problem, then \
+                 run the task again."
+            )),
+            StateKeyDirError::NoLocation => Error::Other(anyhow!(
+                "cannot determine state directory for state key {key:?}: \
+                 the location of the minimal file on disk is unknown"
+            )),
+        })
+    }
+
+    /// The durable directory that backs `/state` for state key `key`,
+    /// keyed on the state root when one is set, else on the project's
+    /// directory. `key` must be non-empty.
+    ///
+    /// # Errors
+    ///
+    /// [`StateKeyDirError`], which says why the key gives no directory.
+    pub fn state_key_dir(&self, key: &str) -> Result<PathBuf, StateKeyDirError> {
         let mfile = self.minimal_file();
         durable_state_dir(
             mfile,
@@ -1133,33 +1167,13 @@ impl Context {
             self.state_root(),
         )
         .map_err(|reason| {
-            // The file's load refuses such a key, so this is a key handed
-            // in some other way: name the task and where the key is set.
             if mfile::File::validate_state_component(key).is_err() {
-                return Error::Other(anyhow!(
-                    "Task `{name}` has the state key {key:?}, and {reason}. Set \
-                     `state_key` on the task or in `[defaults.task]` to one directory \
-                     name, such as \"dev\"."
-                ));
+                StateKeyDirError::NotOneName(reason)
+            } else {
+                StateKeyDirError::Unusable(reason)
             }
-            // The key is one directory name, so the state directory's path
-            // failed to resolve: a symlink on it, or a path that cannot be read.
-            // The reason follows a colon, so each of its three forms ("resolves
-            // to ..., which is outside the state base ...", "cannot resolve the
-            // state base ...", "cannot resolve ... under the state base ...")
-            // reads as a statement of its own.
-            Error::Other(anyhow!(
-                "The state directory for task `{name}` and state key {key:?} cannot be used: \
-                 {reason}. Check that path for a symlink or a permission problem, then \
-                 run the task again."
-            ))
         })?
-        .ok_or_else(|| {
-            Error::Other(anyhow!(
-                "cannot determine state directory for state key {key:?}: \
-                 the location of the minimal file on disk is unknown"
-            ))
-        })
+        .ok_or(StateKeyDirError::NoLocation)
     }
 
     /// Like [`make_env`](Self::make_env) but runs the sandbox under the given
@@ -1725,6 +1739,21 @@ fn detach_array_close(arr: &mut Array) -> String {
     };
     arr.set_trailing(format!("{}{rest}", &tail[i..]));
     tail[..i].trim_end().to_owned()
+}
+
+/// Why a state key gives no durable `/state` directory
+/// ([`Context::state_key_dir`]). Each variant carries the state
+/// directory's own reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateKeyDirError {
+    /// The key is not one directory name.
+    NotOneName(String),
+    /// The key is one directory name, and its directory's path does not
+    /// resolve under the state base: a symlink on it, or a path that
+    /// cannot be read.
+    Unusable(String),
+    /// The project's `minimal.toml` has no location on disk.
+    NoLocation,
 }
 
 /// The durable state directory for `state_key`: keyed on `state_root` when

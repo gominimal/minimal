@@ -1123,20 +1123,25 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
 }
 
 /// The refusal of a task run whose box could not launch its entrypoint.
-/// A package that did not build is named with the build's own reason. Any
-/// other failure says only that the box could not start the command; the
-/// launcher's detail goes to the log.
+/// A package that did not build is named with the build's own reason, and
+/// a state key that gives no state directory with the state directory's.
+/// Any other failure says only that the box could not start the command;
+/// the launcher's detail goes to the log.
 pub(crate) fn entrypoint_launch_refusal(
     task: &str,
     box_name: &str,
     error: &crate::box_actor::AttachError,
 ) -> String {
-    let built = match error {
-        crate::box_actor::AttachError::SpawnFailed(err) => {
-            crate::env::PackageNotBuilt::of(err).and_then(crate::env::PackageNotBuilt::package)
-        }
+    let spawn = match error {
+        crate::box_actor::AttachError::SpawnFailed(err) => Some(err),
         _ => None,
     };
+    if let Some(state) = spawn.and_then(crate::box_runtime::StateDirRefused::of) {
+        return format!("Task {task} did not start in box {box_name}, because {state}.");
+    }
+    let built = spawn
+        .and_then(crate::env::PackageNotBuilt::of)
+        .and_then(crate::env::PackageNotBuilt::package);
     match built {
         Some((package, reason)) => format!(
             "Task {task} did not start in box {box_name}, because package {package} did not \

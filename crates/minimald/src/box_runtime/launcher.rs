@@ -245,6 +245,55 @@ impl LaunchSpec {
     }
 }
 
+/// The refusal of a launch whose spec's state key gives no durable `/state`
+/// directory. It reads as a clause, so a refusal can follow "because" with
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StateDirRefused {
+    key: String,
+    error: mctx::StateKeyDirError,
+}
+
+impl StateDirRefused {
+    /// The `StateDirRefused` that `err` carries, if any.
+    pub(crate) fn of(err: &io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(key: &str, error: mctx::StateKeyDirError) -> Self {
+        Self {
+            key: key.to_string(),
+            error,
+        }
+    }
+}
+
+impl std::fmt::Display for StateDirRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = &self.key;
+        match &self.error {
+            mctx::StateKeyDirError::NotOneName(reason) => write!(
+                f,
+                "its state key {key:?} is not one directory name: {reason}. Set `state_key` in \
+                 minimal.toml to one directory name, such as \"dev\""
+            ),
+            mctx::StateKeyDirError::Unusable(reason) => write!(
+                f,
+                "the state directory for its state key {key:?} cannot be used: {reason}. Check \
+                 that path for a symlink or a permission problem"
+            ),
+            mctx::StateKeyDirError::NoLocation => write!(
+                f,
+                "the project's minimal.toml has no location on disk, so its state key {key:?} \
+                 has no state directory"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StateDirRefused {}
+
 impl LaunchSpec {
     /// The directory backing the box's `/state` and its in-box package
     /// state: the durable directory of the spec's `state_key` when the spec
@@ -254,8 +303,8 @@ impl LaunchSpec {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` with mctx's refusal when the key does not resolve to
-    /// a directory under the state base.
+    /// `InvalidInput` carrying a [`StateDirRefused`] when the key does not
+    /// resolve to a directory under the state base.
     pub(crate) fn state_base(
         &self,
         ctx: &mctx::Context,
@@ -267,9 +316,15 @@ impl LaunchSpec {
         let Some(key) = spec.state_key.as_deref().filter(|key| !key.is_empty()) else {
             return Ok(cache);
         };
-        let dir = ctx
-            .task_state_dir(&spec.entry, key)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let dir = ctx.state_key_dir(key).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                StateDirRefused {
+                    key: key.to_string(),
+                    error,
+                },
+            )
+        })?;
         camino::Utf8PathBuf::try_from(dir)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
             .and_then(|dir| {
