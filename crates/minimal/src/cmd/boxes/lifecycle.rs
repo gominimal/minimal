@@ -1110,17 +1110,25 @@ pub(crate) fn restart_lifetime_refusal(
 }
 
 /// The entry the record of the box `id` names, and where its name came
-/// from, for a refusal's hint. A host that does not answer, or a record
-/// with no entry, gives no entry.
+/// from, for a refusal's hint. It reads the host's listing, which reads
+/// each record and not the box's files, where a `ShowBox` of a stopped box
+/// would size its retained files first. A host that does not answer, or a
+/// record with no entry, gives no entry.
 async fn box_entry(
     client: &mut client::Client,
     id: boxes::SessionId,
 ) -> (Option<String>, boxes::NameOrigin) {
     match client
-        .oneshot_rpc::<minimald_rpc::ShowBox>(minimald_rpc::ShowBoxRequest { id })
+        .oneshot_rpc::<minimald_rpc::ListBoxes>(minimald_rpc::ListBoxesRequest::default())
         .await
     {
-        Ok(minimald_rpc::Errorable::Ok(shown)) => (shown.record.entry, shown.record.name_origin),
+        Ok(minimald_rpc::Errorable::Ok(listing)) => listing
+            .boxes
+            .into_iter()
+            .find(|entry| entry.box_id == id)
+            .map_or((None, boxes::NameOrigin::default()), |entry| {
+                (entry.entry, entry.name_origin)
+            }),
         _ => (None, boxes::NameOrigin::default()),
     }
 }
