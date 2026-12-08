@@ -184,8 +184,10 @@ terminal.
 A provider whose daemon is not the same build as `min` shows as refused in
 its own row, beside its daemon's version. With the cursor on that row, the
 right pane shows both versions and the `min host stop` command for its host.
-`min dash` asks nothing else of a refused provider, and the other providers
-work as usual. `MINIMAL_ALLOW_VERSION_SKEW=1 min dash` opens every provider
+A provider whose daemon gives no version also shows as refused, and the
+right pane names `min host show` for its host. `min dash` asks nothing else
+of a refused provider, and the other providers work as usual.
+`MINIMAL_ALLOW_VERSION_SKEW=1 min dash` opens a provider of another build
 anyway.
 
 Keys: `↑`/`↓` (or `k`/`j`) move, `/` fuzzy-filters by name, ID, and

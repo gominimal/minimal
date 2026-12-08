@@ -763,7 +763,7 @@ fn a_refused_provider_shows_its_refusal() {
             failed: Vec::new(),
             refused: Some(vec![minimal::dash::rpc::RefusedHost {
                 label: "vm".to_string(),
-                daemon_version: "0.0.1".to_string(),
+                daemon_version: Some("0.0.1".to_string()),
                 message: "This min is 0.1, and the minimald on local-minvmd0 is 0.0.1. \
                           Run `min host stop local-minvmd0` to stop each running box on \
                           local-minvmd0 and then its daemon."
@@ -774,4 +774,32 @@ fn a_refused_provider_shows_its_refusal() {
     // Rows: host header, api, vm header.
     model.cursor = 2;
     insta::assert_snapshot!(render(&mut model));
+}
+
+/// A long daemon version is cut in the refused row, and `refused` still
+/// shows (gominimal/inbox#1143).
+#[test]
+fn a_refused_provider_with_a_long_version_keeps_its_label() {
+    let mut model = fixed_model(vec![host("host", vec![entry(1, Some("api"), "/src/api")])]);
+    app::update(
+        &mut model,
+        Msg::Refreshed {
+            ok: vec![host("host", vec![entry(1, Some("api"), "/src/api")])],
+            failed: Vec::new(),
+            refused: Some(vec![minimal::dash::rpc::RefusedHost {
+                label: "vm".to_string(),
+                daemon_version: Some("0.5.0-dev.12.g86ce5c3a".to_string()),
+                message: "This min is 0.1, and the minimald on local-minvmd0 is \
+                          0.5.0-dev.12.g86ce5c3a."
+                    .to_string(),
+            }]),
+        },
+    );
+    let rendered = render(&mut model);
+    let row = rendered
+        .lines()
+        .find(|l| l.contains("▼ vm"))
+        .expect("the vm row is drawn");
+    assert!(row.contains("refused"), "the label was cut: {row}");
+    insta::assert_snapshot!(rendered);
 }

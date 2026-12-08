@@ -61,6 +61,22 @@ fn pad_truncate(s: &str, w: usize) -> String {
     format!("{out}{}", " ".repeat(pad))
 }
 
+/// A refused provider's status in `width` columns: `v<version> refused`.
+/// The version is cut to make room, so `refused` always shows when it fits
+/// at all. A daemon that gave no version shows `refused` alone.
+fn refused_status(version: &str, width: usize) -> String {
+    const LABEL: &str = " refused";
+    if version.is_empty() {
+        return LABEL.trim_start().to_string();
+    }
+    // `v`, at least one column of the version, and the label.
+    let room = width.saturating_sub(1 + LABEL.len());
+    if room == 0 {
+        return LABEL.trim_start().to_string();
+    }
+    format!("v{}{LABEL}", truncate(version, room))
+}
+
 fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -136,15 +152,14 @@ fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
                 // The dot is the group's health mark: green while the last
                 // refresh reached the daemon, red once it drops or the
                 // version gate refused it.
+                let width =
+                    inner_width.saturating_sub(UnicodeWidthStr::width(host.label.as_str()) + 7);
                 let (status, dot) = match (&host.refused, host.reachable) {
-                    (Some(_), _) => (format!("v{} refused", host.version), Color::Red),
+                    (Some(_), _) => (refused_status(&host.version, width), Color::Red),
                     (None, true) => (format!("v{}", host.version), Color::Green),
                     (None, false) => ("unreachable".to_string(), Color::Red),
                 };
-                let status = pad_truncate(
-                    &status,
-                    inner_width.saturating_sub(UnicodeWidthStr::width(host.label.as_str()) + 7),
-                );
+                let status = pad_truncate(&status, width);
                 Line::from(vec![
                     Span::styled(
                         format!("{arrow} {}  ", host.label),
@@ -1144,6 +1159,20 @@ mod tests {
             pane.contains("the minimald on local-minvmd0 is 0.0.1."),
             "refusal missing:\n{pane}"
         );
+    }
+
+    /// A long version is cut, never the `refused` label, and a version
+    /// that fits shows whole. A daemon that gave no version shows the label
+    /// alone.
+    #[test]
+    fn refused_status_keeps_its_label() {
+        assert_eq!(refused_status("0.0.1", 19), "v0.0.1 refused");
+        assert_eq!(
+            refused_status("0.5.0-dev.12.g86ce5c3a", 19),
+            "v0.5.0-dev… refused"
+        );
+        assert_eq!(refused_status("", 19), "refused");
+        assert_eq!(refused_status("0.5.0", 8), "refused");
     }
 
     /// The Policy pane's text for one session with this mode and policy.
