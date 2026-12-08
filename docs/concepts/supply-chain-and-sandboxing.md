@@ -144,11 +144,12 @@ the box that asked for the package. Minimal checks each source against the
 `sha256` in the build spec.
 
 A build has no network unless its build spec, or the build spec of one of its
-runtime dependencies, asks for one. A build spec asks with `needs.dns` or
-`needs.internet`. A package from your upstream or a
-sideload can also reach the hosts of its declared sources, for the fetch
-alone. A package that the project defines, or that someone changed inside a
-box, builds under the network rules of that box.
+runtime dependencies, asks for one with `needs.dns` or `needs.internet`. A
+package from your upstream or a sideload can also reach the hosts of its
+declared sources, for the fetch alone. A package that the project defines
+gets the network rules of its box only when it asks for the network in this
+way. A package that someone changed inside a box is the exception: it always
+builds under the network rules of that box.
 [Build boxes](../reference/build-specs.md#build-boxes) gives the rules in
 full.
 
