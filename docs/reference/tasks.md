@@ -1,6 +1,6 @@
 ---
 title: Tasks
-description: "Full task schema reference: packages, exec, bash and echo actions, state_key, env_vars, patches, args, and the network a task gets."
+description: "Full task schema reference: packages, exec, bash, echo and cmdcmd actions, state_key, env_vars, patches, args, and the network a task gets."
 ---
 
 # Tasks
@@ -67,6 +67,24 @@ without a sandbox or packages. It does this only for a task that
 ```toml
 [tasks.docs]
 echo = "Docs live at https://docs.minimal.dev"
+```
+
+A fourth action, `cmdcmd`, runs a program that prints the commands the task
+runs. `cmdcmd` is that program and its arguments, as a list. The program runs
+in the task's sandbox, with the task's packages. Each line it prints on
+stdout is one command: the program, then its arguments. A line splits into
+words as a shell splits them, so quotes keep a word's spaces. No variable,
+glob or other expansion happens. Blank lines run nothing.
+
+The commands run one after another, in the order of the lines. The first one
+that exits with a non-zero code ends the task, and the commands after it do
+not run. `min task run` then exits with that command's code. Unlike `exec`,
+`cmdcmd` does not resolve a program name to `/bin/<command>`. Name each
+program by its path, in `cmdcmd` and in the lines it prints.
+
+```toml
+[tasks.check-all]
+cmdcmd = ["/bin/bash", "-c", "for dir in api web; do echo /bin/echo checking \"$dir\"; done"]
 ```
 
 Each task sets exactly one action. If a task sets two, such as `exec` and

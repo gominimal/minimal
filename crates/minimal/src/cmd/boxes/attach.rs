@@ -711,6 +711,9 @@ pub enum BoxAttachRefusal {
         /// Whether the box's spec sets `lifetime = "until_stopped"`, so
         /// `min box restart` starts it again. Else `min box run` does.
         until_stopped: bool,
+        /// The entry the box's record names, for the `min box run` hint.
+        /// `None` for a record with no entry: the hint is left out.
+        entry: Option<String>,
     },
     /// `min box resume` named a box that is not stopped or exited. Exit 2.
     NotResumable {
@@ -859,12 +862,15 @@ impl std::fmt::Display for BoxAttachRefusal {
             Self::NoTerminalToResume {
                 address,
                 until_stopped,
+                entry,
             } => {
-                writeln!(f, "{address} has no terminal to resume.")?;
+                write!(f, "{address} has no terminal, so it cannot resume.")?;
                 if *until_stopped {
-                    write!(f, "Restart it with min box restart {address}.")
+                    write!(f, "\nRestart it with min box restart {address}.")
+                } else if let Some(hint) = super::run_again_hint(entry.as_deref()) {
+                    write!(f, "\n{hint}")
                 } else {
-                    write!(f, "Run it again with min box run <entry>.")
+                    Ok(())
                 }
             }
             Self::NotResumable {
@@ -2250,6 +2256,7 @@ pub(crate) async fn attach_target(
         let refusal = BoxAttachRefusal::NoTerminalToResume {
             address: address.to_owned(),
             until_stopped: record.lifetime.as_deref() == Some("until_stopped"),
+            entry: record.entry.clone(),
         };
         return Err(refuse(refusal, Some(box_id)));
     }
