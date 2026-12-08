@@ -19112,7 +19112,8 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
 
         // The start keeps the hints for the CLI to print, and the box's
         // contribution carries the variables.
-        let inputs = loadouts::prepare_activation_inputs(
+        let inputs = loadouts::prepare_activation_inputs_with_config(
+            &cfg,
             &global,
             &root,
             selection.clone(),
@@ -19133,7 +19134,9 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
     }
 
     let start = || {
-        loadouts::prepare_activation_inputs(
+        let cfg = crate::config::read_client_config(&global)?;
+        loadouts::prepare_activation_inputs_with_config(
+            &cfg,
             &global,
             &root,
             loadouts::LoadoutSelection::Defaults,
@@ -19273,7 +19276,8 @@ fn loadout_refusals_carry_earlier_0_7_hints() {
     assert_eq!(start_project_error(&carried.error).exit_code(), Some(3));
 
     let prepare = |selection, hooks| {
-        loadouts::prepare_activation_inputs(
+        loadouts::prepare_activation_inputs_with_config(
+            &cfg,
             &global,
             &root,
             selection,
@@ -24269,7 +24273,9 @@ fn sealed_box_ignores_broken_default_loadout() {
 
         let session = |entry: &str| -> anyhow::Result<loadouts::ActivationInputs> {
             let mode = session_loadout_mode(&root, Some(entry), &[])?;
-            loadouts::prepare_activation_inputs(
+            let cfg = crate::config::read_client_config(&global)?;
+            loadouts::prepare_activation_inputs_with_config(
+                &cfg,
                 &global,
                 &root,
                 loadouts::gate_selection(loadouts::LoadoutSelection::Defaults, mode),

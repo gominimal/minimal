@@ -768,7 +768,7 @@ impl ActivationInputs {
     }
 }
 
-/// What [`prepare_activation_inputs`] does with lifecycle hooks.
+/// What [`prepare_activation_inputs_with_config`] does with lifecycle hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookPrep {
     /// Stage the loadouts' scripts, check the project's own hooks, and size
@@ -784,12 +784,15 @@ pub(crate) enum HookPrep {
     Disabled,
 }
 
-/// Read the client config and user policy, resolve `selection` into the
-/// active loadouts, and stage/validate/compose everything an activation
-/// needs — the one sequence `min session activate`, `min task run`, and the
-/// dashboard all run. `project` is the activation's project root: the
-/// loadout hook scripts are anchored against it, its own hooks are checked,
-/// and its `[session]` hook timeouts size the finalize budget.
+/// Read the user policy, resolve `selection` into the active loadouts, and
+/// stage/validate/compose everything an activation needs: the one sequence
+/// `min session activate`, `min task run`, and the dashboard all run. `cfg`
+/// is the client config, which the caller reads first: the read can print
+/// store-rule refusals and organization-file errors, and the `min dash` TUI
+/// must print them before it takes over the screen. `project` is the
+/// activation's project root: the loadout hook scripts are anchored against
+/// it, its own hooks are checked, and its `[session]` hook timeouts size the
+/// finalize budget.
 ///
 /// Run before the daemon connection: a missing loadout, a malformed config, or
 /// a mistyped hook script must fail on this machine, not after a session
@@ -799,29 +802,6 @@ pub(crate) enum HookPrep {
 /// already read — and possibly amended — the policy passes it so composition
 /// and the later pending gate run under those rules even when persisting them
 /// failed.
-#[cfg(test)]
-pub(crate) fn prepare_activation_inputs(
-    global: &GlobalArgs,
-    project: &camino::Utf8Path,
-    selection: LoadoutSelection,
-    hooks: HookPrep,
-    user_policy_override: Option<boxes::core::policy::UserPolicy>,
-) -> Result<ActivationInputs, anyhow::Error> {
-    let cfg = read_client_config(global)?;
-    prepare_activation_inputs_with_config(
-        &cfg,
-        global,
-        project,
-        selection,
-        hooks,
-        user_policy_override,
-    )
-}
-
-/// [`prepare_activation_inputs`] with the client config already read, for a
-/// caller that must read it before it takes over the screen (the `min dash`
-/// TUI): the read can print store-rule refusals and organization-file
-/// errors, and those belong on the terminal the user still owns.
 pub(crate) fn prepare_activation_inputs_with_config(
     cfg: &boxes::client::config::Config,
     global: &GlobalArgs,

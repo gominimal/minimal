@@ -4909,25 +4909,8 @@ impl ActivationStep {
     }
 }
 
-/// Puts the root of the project at `dir` on the create request: the
-/// directory that holds the project's `minimal.toml`, found the way the
-/// upload finds it. The daemon records it as the box's project root
-/// (BOX-001).
-///
-/// # Errors
-///
-/// Fails on a broken `minimal.toml` in `dir` or a parent of it.
-#[cfg(test)]
-pub(crate) fn stamp_project_root(
-    request: &mut minimald_rpc::CreateSessionRequest,
-    dir: &camino::Utf8Path,
-) -> Result<(), anyhow::Error> {
-    let root = resolve_upload_root(dir)?;
-    set_project_root(request, root)
-}
-
 /// Puts `root` on the create request as the box's project root (BOX-001).
-fn set_project_root(
+pub(crate) fn set_project_root(
     request: &mut minimald_rpc::CreateSessionRequest,
     root: camino::Utf8PathBuf,
 ) -> Result<(), anyhow::Error> {
@@ -5745,7 +5728,7 @@ pub(crate) fn put_session_entry(
 /// # Errors
 ///
 /// Fails on a broken `minimal.toml` in `dir` or a parent of it.
-fn activation_project_root(
+pub(crate) fn activation_project_root(
     upload_root: Option<&camino::Utf8Path>,
     dir: &camino::Utf8Path,
 ) -> Result<camino::Utf8PathBuf, anyhow::Error> {
@@ -8193,7 +8176,7 @@ mod tests {
             boxes::BoxPolicy::default(),
         );
 
-        stamp_project_root(&mut request, &sub).unwrap();
+        set_project_root(&mut request, activation_project_root(None, &sub).unwrap()).unwrap();
 
         assert_eq!(
             request.config.project_root,
