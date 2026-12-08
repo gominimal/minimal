@@ -133,18 +133,21 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal run_pty_entry_exit2_hints_box_start
   - IF a run's arguments do not match the task's `args` schema THEN THE SYSTEM SHALL fail with exit 2 before it creates a box, and create nothing. WHERE the task declares no `args` schema THE SYSTEM SHALL ignore the extra words.
-    tier:   none
-    verify: none, pinned by the run phase's argument tests when the run moves onto the shared start path
+    tier:   T0
+    verify: cargo nextest run -p minimal task_run_refuses_a_bad_argument_before_create
     <!-- unwanted; the argument check reads only the host's `minimal.toml`, so it runs before any box exists -->
   - IF the entry's command is `cmdcmd`, is empty, or does not evaluate, THEN THE SYSTEM SHALL fail with exit 3, name the task, and create nothing.
-    tier:   none
-    verify: none, pinned by the run phase's command tests when the run moves onto the shared start path
+    tier:   T0
+    verify: cargo nextest run -p minimal task_run_refuses_a_task_with_no_command_before_create
+    verify: cargo nextest run -p minimal task_run_refuses_a_task_whose_command_does_not_evaluate
   - IF the box is created and its command does not start THEN THE SYSTEM SHALL fail with exit 1 and name the task and the box.
-    tier:   none
-    verify: none, pinned by the run phase's launch test when the run moves onto the shared start path
+    tier:   T0
+    verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
+    verify: cargo nextest run -p minimald a_task_launch_refusal_names_the_package_that_did_not_build
   - WHEN the user interrupts an attached run THE SYSTEM SHALL stop the box, keep its record, and exit with 130.
-    tier:   none
-    verify: none, pinned by the run phase's interrupt test when the run moves onto the shared start path
+    tier:   T0
+    verify: cargo nextest run -p minimal an_interrupted_entrypoint_run_says_it_stops_the_box
+    verify: ./scripts/session-e2e.sh task_run
     <!-- event-driven; whether the box ends with its run is an argument the run verb passes at creation, not a Box Spec key -->
 
 - **BCLI-011** THE SYSTEM SHALL provide `min task run` as the task noun's run verb and remove the previous hidden `min run` that only errored.
@@ -547,7 +550,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   verify:   cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
   verify:   cargo nextest run -p minimal project_type_entry_starts_by_its_root
   verify:   cargo nextest run -p mfile boxes_task_entries_read_as_tasks
-  <!-- event-driven; the architecture's Addressing: `min task run` narrows the search to entries whose type's built-in root is `task`, and `min box` searches every entry regardless of type. `[tasks.<name>]` is sugar for `type = "task"` (BOX-046), so an entry of a type that extends `task` is declared as `[boxes.<name>]`. The box host reads the task from the project's file too, so the file reads such an entry as a task (BOX-063). The box's command is read from the project's file on the client when the box is created. This ends the interim refusal of gominimal/minimal#3213 (gominimal/minimal#3996) -->
+  <!-- event-driven; the architecture's Addressing: `min task run` narrows the search to entries whose type's built-in root is `task`, and `min box` searches every entry regardless of type. `[tasks.<name>]` is sugar for `type = "task"` (BOX-046), so an entry of a type that extends `task` is declared as `[boxes.<name>]`. The file reads such an entry as a task (BOX-063). The box's command is read from the project's file on the client when the box is created. This ends the interim refusal of gominimal/minimal#3213 (gominimal/minimal#3996) -->
   - WHEN `min task run <entry>`, `min box run <entry>` or `min box start <entry>` runs an entry whose project Box Type's defaults set `network` THE SYSTEM SHALL send the create request with the network that BOX-064's layers resolve, the type's defaults under the entry's own tables and the command line's override flags (BCLI-024), as BOX-233 states, and the stored spec SHALL carry it.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_takes_its_type_network

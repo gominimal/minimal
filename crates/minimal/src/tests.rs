@@ -29113,6 +29113,29 @@ async fn task_run_refuses_a_task_with_no_command_before_create() {
     }
 }
 
+// BCLI-010: a task whose strings do not evaluate for the run's arguments
+// ends the run with exit 3 before any box exists, and the refusal names the
+// task and the evaluation's reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_run_refuses_a_task_whose_command_does_not_evaluate() {
+    let (err, created) = refused_task_run(
+        "[tasks.gen]\nbash = \"echo hi\"\nargs.a-b = \"string\"\nargs.a_b = \"string\"\n",
+        "gen",
+        &["--a-b", "x", "--a_b", "y"],
+    )
+    .await;
+    let refused = err
+        .downcast_ref::<task::TaskCommandRefused>()
+        .unwrap_or_else(|| panic!("the command refusal: {err:#}"));
+    assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
+    assert_eq!(
+        refused.to_string(),
+        "Task gen cannot run: task arguments `a_b` and `a-b` both bind the environment \
+         variable `MIN_ARG_A_B`; rename one of them."
+    );
+    assert!(!created, "the refused run created no box");
+}
+
 // A `bash` task's argument reaches its command as `MIN_ARG_<NAME>`, staged
 // with the task's own variables. A task variable of the same name is
 // refused with exit 3.
