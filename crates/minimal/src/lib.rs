@@ -25,6 +25,7 @@ pub mod prompt;
 pub mod resolver;
 pub mod task;
 pub mod theme;
+mod thread_reader;
 pub(crate) mod trusted_cas;
 pub mod update_check;
 pub mod zed;
