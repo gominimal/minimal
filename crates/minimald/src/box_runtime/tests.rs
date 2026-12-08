@@ -7742,9 +7742,10 @@ fn sealed_value_reaches_the_shell_launch_environment() {
 /// `launch_host` and `SandboxLauncher::launch` build it: the proxy variables,
 /// then the sealed values, join the connection layer; the git helper pairs
 /// follow them; the layers stack; the trust variables go under all of them;
-/// and the run's own variables are set on the command last. A real launch
-/// needs packages the unit-test host cannot build, so the order is followed
-/// here step by step over the same functions.
+/// and the run's own variables, less the names the connection layer sets,
+/// are set on the command last. A real launch needs packages the unit-test
+/// host cannot build, so the order is followed here step by step over the
+/// same functions.
 fn argv_entrypoint_env(
     record: &boxes::Record,
     mut attach_env: AttachEnv,
@@ -7771,6 +7772,7 @@ fn argv_entrypoint_env(
         .collect::<Vec<_>>();
     let git_env = crate::box_actor::bep_git_helper::launch_git_config_env(home, first, sealed);
     connection.extend(git_env);
+    let entrypoint = without_connection_names(attach_env.entrypoint, &connection);
     let mut env = layer_session_env(
         session_baseline_env("box-1", None),
         attach_env.inherited,
@@ -7780,7 +7782,7 @@ fn argv_entrypoint_env(
     .into_iter()
     .collect::<std::collections::BTreeMap<_, _>>();
     layer_trust_env(&mut env, !record.infrastructure_cas.is_empty(), true);
-    for (key, value) in attach_env.entrypoint {
+    for (key, value) in entrypoint {
         env.insert(key, value);
     }
     env
@@ -7788,11 +7790,12 @@ fn argv_entrypoint_env(
 
 /// What a box's argv entrypoint on pipes gets: the grant's sealed value, the
 /// proxy variables, the trust store's variables and the git helper pairs, as
-/// the box's login shell gets them. A run variable is set on the command
-/// after them, so a run variable named `HTTPS_PROXY` replaces the box's
-/// proxy address. A name the run drops leaves only the run's own value: a
-/// graph stack's `build_env_vars` value of that name reaches the argv
-/// through the composition.
+/// the box's login shell gets them. A run variable of a name the connection
+/// layer sets, such as `HTTPS_PROXY`, a delivery name or `GIT_CONFIG_COUNT`,
+/// leaves the box's value. Any other run variable reaches the argv. A name
+/// the run drops leaves only the run's own value: a graph stack's
+/// `build_env_vars` value of that name reaches the argv through the
+/// composition.
 #[test]
 fn an_argv_entrypoint_gets_the_box_connection_environment() {
     use crate::box_actor::entrypoint_env;
@@ -7842,6 +7845,8 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
                 "HTTPS_PROXY".to_string(),
                 "http://from-the-run:1".to_string(),
             ),
+            ("GH_TOKEN".to_string(), "from-the-run".to_string()),
+            ("GIT_CONFIG_COUNT".to_string(), "0".to_string()),
             ("STACK_VAR".to_string(), "from-the-run".to_string()),
         ],
         None,
@@ -7894,10 +7899,11 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
     assert_eq!(seen("LANG").as_deref(), Some("C.UTF-8"));
     assert_eq!(seen("RUN_VAR").as_deref(), Some("from-the-run"));
 
-    // The run's variables are set after the box's, so the run's value wins.
+    // A run variable of a name the connection layer sets leaves the box's
+    // value: the proxy address, the sealed value and the git pairs' count.
     assert_eq!(
         seen("HTTPS_PROXY").as_deref(),
-        Some("http://from-the-run:1"),
+        Some("http://100.64.255.252:8118"),
         "{stdout}"
     );
     // The run drops only its own value of a name. The stack's value comes

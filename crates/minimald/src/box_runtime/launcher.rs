@@ -761,6 +761,28 @@ pub(super) fn layer_session_env(
     env
 }
 
+/// Drops each entrypoint variable whose name the `connection` layer sets: the
+/// proxy variables, the sealed values and the git helper pairs stay the box's,
+/// as they do over a composition variable.
+pub(super) fn without_connection_names(
+    entrypoint: Vec<(String, String)>,
+    connection: &[(String, String)],
+) -> Vec<(String, String)> {
+    entrypoint
+        .into_iter()
+        .filter(|(key, _)| {
+            let set = connection.iter().any(|(name, _)| name == key);
+            if set {
+                tracing::debug!(
+                    variable = %key,
+                    "the box sets this variable for its connection; the run's value is not used"
+                );
+            }
+            !set
+        })
+        .collect()
+}
+
 /// The real [`BoxLauncher`]: evaluates a minimal context into a graph,
 /// builds a sandboxed `/bin/bash`, and wires it to a freshly opened PTY.
 pub(crate) struct SandboxLauncher {
@@ -1656,6 +1678,7 @@ impl BoxLauncher for SandboxLauncher {
                  the git credential helper is not set for the grant hosts"
             ),
         }
+        let entrypoint_vars = without_connection_names(entrypoint_vars, &connection);
         let env_vars = layer_session_env(
             session_baseline_env(&name, loadouts_display),
             attach_env.inherited,
