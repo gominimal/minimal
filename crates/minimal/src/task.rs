@@ -1525,8 +1525,8 @@ pub(crate) async fn run_entry_with(
     let inherit_cwd = declared.inherit_cwd;
     // The command the box starts as its first process, resolved from the
     // host's `minimal.toml` before anything is created: an argument the
-    // task's `args` schema refuses, `cmdcmd`, an empty `exec` or a string
-    // that does not evaluate ends the run here.
+    // task's `args` schema refuses, an empty `exec` or a string that does
+    // not evaluate ends the run here. The load already refused `cmdcmd`.
     let command = run_command(args.verb.command(), &args.entry, &declared, &args.args)?;
     join_run_command_env(args.verb.command(), &args.entry, &command, &mut task_env)?;
 
@@ -3323,7 +3323,7 @@ mod tests {
             error.to_string(),
             "found a broken minimal.toml while resolving tasks: `[boxes.default]` in \
              minimal.toml declares a task, and it sets no action. Set one of `exec`, \
-             `bash`, `cmdcmd` or `echo` in `[boxes.default]`."
+             `bash` or `echo` in `[boxes.default]`."
         );
         // A project with no task named `default` keeps the terminal refusal.
         let (_dir, project) = project_with("[tasks.build]\nexec = \"true\"\n");
@@ -3533,7 +3533,7 @@ mod tests {
             error.to_string(),
             "found a broken minimal.toml while resolving tasks: `[boxes.check]` in \
              minimal.toml declares a task, and it sets no action. Set one of `exec`, \
-             `bash`, `cmdcmd` or `echo` in `[boxes.check]`."
+             `bash` or `echo` in `[boxes.check]`."
         );
         declared_task(&project, "build").expect("the other task still runs");
     }

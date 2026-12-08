@@ -29506,30 +29506,36 @@ async fn task_run_refuses_a_bad_argument_before_create() {
     assert!(!created, "the refused run created no box");
 }
 
-// BCLI-010: a `cmdcmd` task, and a task whose `exec` is empty, end the run
-// with exit 3 before any box exists.
+// BCLI-010: a task whose `exec` is empty ends the run with exit 3 before
+// any box exists. A task that sets `cmdcmd`, which the task schema no
+// longer has, is refused by the load, with exit 3, before any box exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_task_with_no_command_before_create() {
-    for (toml, text) in [
-        (
-            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n",
-            "Task gen sets `cmdcmd`, which min task run does not run. Set `exec` or `bash` \
-             for gen in minimal.toml.",
-        ),
-        (
-            "[tasks.gen]\nexec = \"\"\n",
-            "Task gen has an empty `exec`, so min task run has no command to start. Set \
-             `exec` or `bash` for gen in minimal.toml.",
-        ),
-    ] {
-        let (err, created) = refused_task_run(toml, "gen", &[]).await;
-        let refused = err
-            .downcast_ref::<task::TaskCommandRefused>()
-            .unwrap_or_else(|| panic!("{toml}: the command refusal: {err:#}"));
-        assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
-        assert_eq!(refused.to_string(), text, "{toml}");
-        assert!(!created, "{toml}: the refused run created no box");
-    }
+    let (err, created) = refused_task_run("[tasks.gen]\nexec = \"\"\n", "gen", &[]).await;
+    let refused = err
+        .downcast_ref::<task::TaskCommandRefused>()
+        .unwrap_or_else(|| panic!("the command refusal: {err:#}"));
+    assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
+    assert_eq!(
+        refused.to_string(),
+        "Task gen has an empty `exec`, so min task run has no command to start. Set \
+         `exec` or `bash` for gen in minimal.toml."
+    );
+    assert!(!created, "the refused run created no box");
+
+    let (err, created) =
+        refused_task_run("[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n", "gen", &[]).await;
+    let refused = err
+        .downcast_ref::<task::TaskFileInvalid>()
+        .unwrap_or_else(|| panic!("the load refusal: {err:#}"));
+    assert_eq!(task::TaskFileInvalid::EXIT_CODE, 3);
+    assert_eq!(
+        refused.to_string(),
+        "found a broken minimal.toml while resolving tasks: `[tasks.gen]` in minimal.toml \
+         sets `cmdcmd`, which is not a box setting. The `cmdcmd` action was removed. Set \
+         the task's command in `exec` or `bash` of the same table."
+    );
+    assert!(!created, "the refused run created no box");
 }
 
 // BCLI-010: a task whose strings do not evaluate for the run's arguments
