@@ -1221,6 +1221,26 @@ impl BoxActor {
                 ),
             ))
         })?;
+        if spec
+            .as_deref()
+            .is_some_and(|spec| spec.entrypoint == mfile::spec::Entrypoint::Unstartable)
+        {
+            let name = registry_name(&record);
+            tracing::info!(
+                box_id = %record.id,
+                "launch refused: the stored spec names no command this release can start"
+            );
+            return Err(AttachError::ResumeRefused(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "box {name} cannot start. {}",
+                        box_runtime::unstartable_why(&format!("min box rm --force {name}"))
+                    ),
+                ),
+                3,
+            ));
+        }
         // A hook launch holds the shell. Every other launch starts the
         // spec's entrypoint, so a task box runs its task as its first
         // process, and the box ends when that process returns (BOX-038).
@@ -2276,7 +2296,9 @@ impl EntrypointKind {
     pub(crate) fn of_spec(spec: Option<&mfile::spec::BoxSpec>) -> Self {
         match spec.map(|spec| &spec.entrypoint) {
             None | Some(mfile::spec::Entrypoint::Shell) => Self::Shell,
-            Some(mfile::spec::Entrypoint::Exec(_)) => Self::Program,
+            Some(mfile::spec::Entrypoint::Exec(_) | mfile::spec::Entrypoint::Unstartable) => {
+                Self::Program
+            }
         }
     }
 

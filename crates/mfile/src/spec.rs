@@ -72,7 +72,8 @@ pub struct BoxSpec {
     /// Whether the box runs with a terminal. Serialized as `io.pty_enabled`.
     pub pty_enabled: bool,
     /// What the box runs as its first process. Serialized as
-    /// `execution.exec`, and left out for [`Entrypoint::Shell`].
+    /// `execution.exec`, and left out for [`Entrypoint::Shell`] and
+    /// [`Entrypoint::Unstartable`].
     pub entrypoint: Entrypoint,
     /// When the box's run is over. Serialized as `box.lifetime`.
     ///
@@ -194,28 +195,20 @@ pub enum Entrypoint {
     /// A program and its arguments. The first word is the program, and a
     /// word with no `/` names a program under `/usr/bin` in the box.
     Exec(Vec<String>),
+    /// No program this release can start: a task box whose spec was stored
+    /// before 0.7.0, when `execution.exec` did not exist. Such a box ran an
+    /// in-box helper this release no longer has. Serialized without an
+    /// `execution` table, as it was stored.
+    Unstartable,
 }
 
 impl Entrypoint {
-    /// The in-box command that runs the task named `task`,
-    /// `min task run <task>`: the first process of a task box whose spec
-    /// was stored before a spec named its run command.
-    fn legacy_task_helper(task: &str) -> Self {
-        Self::Exec(vec![
-            "min".to_string(),
-            "task".to_string(),
-            "run".to_string(),
-            task.to_string(),
-        ])
-    }
-
-    /// The entrypoint a stored spec that names none reads as: a spec
-    /// stored before 0.7.0, when `execution.exec` did not exist. A box whose
-    /// type's built-in root is `root` ran what that release ran for it, so
-    /// a task box from `entry` runs the in-box helper.
-    fn implied(root: &str, entry: &str) -> Self {
+    /// The entrypoint a stored spec with no `execution` table reads as: a
+    /// spec stored before 0.7.0. A session box, whose type's built-in root
+    /// is `root`, ran its shell. A task box is [`Self::Unstartable`].
+    fn implied(root: &str) -> Self {
         if root == boxes::TASK_BOX_TYPE {
-            Self::legacy_task_helper(entry)
+            Self::Unstartable
         } else {
             Self::Shell
         }
@@ -1007,9 +1000,10 @@ impl From<BoxSpec> for SpecDoc {
             stdout_mimetype: None,
         };
         io.take_kept(&mut kept);
+        let unstartable = spec.entrypoint == Entrypoint::Unstartable;
         let mut execution = DocExecution {
             exec: match spec.entrypoint {
-                Entrypoint::Shell => None,
+                Entrypoint::Shell | Entrypoint::Unstartable => None,
                 Entrypoint::Exec(argv) => Some(argv),
             },
             hooks_on_resume: spec.hooks_on_resume,
@@ -1041,7 +1035,7 @@ impl From<BoxSpec> for SpecDoc {
             hooks_enabled: spec.hooks_enabled,
             box_table,
             io,
-            execution: Some(execution),
+            execution: (!unstartable).then_some(execution),
             install,
             network,
             type_table: spec.type_root.map(|root| DocType { root }),
@@ -1092,7 +1086,6 @@ impl From<SpecDoc> for BoxSpec {
                 doc.type_table
                     .as_ref()
                     .map_or(doc.box_table.box_type.as_str(), |t| t.root.as_str()),
-                &doc.entry,
             ),
         };
         let lifetime = doc.box_table.lifetime;
@@ -1569,15 +1562,13 @@ mod tests {
     use super::*;
     use crate::{Session, Task};
 
-    /// The spec of the task `name`, read from its own table, that runs the
-    /// in-box helper. `None` for an interactive task.
+    /// The spec of the task `name`, read from its own table, whose run
+    /// command stands in as `<name>` alone. `None` for an interactive task.
     fn task_spec(name: &str, task: &Task, flags: SpecFlags) -> Option<BoxSpec> {
         if task.interactive {
             return None;
         }
-        let Entrypoint::Exec(argv) = Entrypoint::legacy_task_helper(name) else {
-            unreachable!("the helper is an argv")
-        };
+        let argv = vec![name.to_owned()];
         Some(BoxSpec::from_entry(
             EntrySource {
                 root: boxes::TASK_BOX_TYPE,
@@ -2058,15 +2049,7 @@ mod tests {
         let task: crate::Task = toml::from_str(r#"exec = ["cargo", "test"]"#).unwrap();
         let lint = task_spec("lint", &task, SpecFlags::default())
             .expect("a task that is not interactive has a spec");
-        assert_eq!(
-            lint.entrypoint,
-            Entrypoint::Exec(vec![
-                "min".to_string(),
-                "task".to_string(),
-                "run".to_string(),
-                "lint".to_string()
-            ])
-        );
+        assert_eq!(lint.entrypoint, Entrypoint::Exec(vec!["lint".to_string()]));
         assert_eq!(lint.lifetime, Lifetime::UntilComplete);
         assert!(!lint.pty_enabled);
 
@@ -2081,12 +2064,7 @@ mod tests {
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert_eq!(
             value["execution"]["exec"],
-            toml::Value::Array(vec![
-                "min".into(),
-                "task".into(),
-                "run".into(),
-                "lint".into()
-            ]),
+            toml::Value::Array(vec!["lint".into()]),
             "{text}"
         );
         assert_eq!(
@@ -2111,14 +2089,20 @@ mod tests {
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), until_stopped);
 
         // A v0 spec stored before `[execution]` and `box.lifetime` existed
-        // reads with the entrypoint its type implies and `until_complete`,
-        // so a resume starts the same program.
-        for spec in [&session, &lint] {
+        // reads with `until_complete` and the entrypoint its type implies:
+        // the shell for a session, so a resume starts the same program, and
+        // none a launch can start for a task.
+        for (spec, entrypoint) in [
+            (&session, Entrypoint::Shell),
+            (&lint, Entrypoint::Unstartable),
+        ] {
             let mut value: toml::Value = toml::from_str(&toml::to_string(spec).unwrap()).unwrap();
             value.as_table_mut().unwrap().remove("execution");
             value["box"].as_table_mut().unwrap().remove("lifetime");
             let text = toml::to_string(&value).unwrap();
-            assert_eq!(&toml::from_str::<BoxSpec>(&text).unwrap(), spec, "{text}");
+            let mut expected = spec.clone();
+            expected.entrypoint = entrypoint;
+            assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), expected, "{text}");
         }
 
         // An `[execution]` key that no schema of a spec names is refused,
@@ -2966,8 +2950,8 @@ mod tests {
         assert!(stored.get("type").is_none(), "{stored:?}");
 
         // A task spec takes its entry's project type the same way, and a
-        // stored task spec with no `execution` implies the task's
-        // entrypoint from its root.
+        // stored task spec with no `execution` reads as unstartable from its
+        // root, and writes back without an `execution` table.
         let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
         let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
         let mut expanded = toml::Table::new();
@@ -2978,7 +2962,17 @@ mod tests {
         let mut stored = toml::Table::try_from(&task).unwrap();
         stored.remove("execution");
         let read: BoxSpec = stored.try_into().unwrap();
-        assert_eq!(read.entrypoint, Entrypoint::legacy_task_helper("check"));
+        assert_eq!(read.entrypoint, Entrypoint::Unstartable);
         assert_eq!(read.type_root.as_deref(), Some(boxes::TASK_BOX_TYPE));
+        let written = toml::Table::try_from(&read).unwrap();
+        assert!(written.get("execution").is_none(), "{written:?}");
+        let again: BoxSpec = written.try_into().unwrap();
+        assert_eq!(again, read);
+
+        // A session spec with no `execution` reads as the shell.
+        let mut stored = toml::Table::try_from(&spec).unwrap();
+        stored.remove("execution");
+        let read: BoxSpec = stored.try_into().unwrap();
+        assert_eq!(read.entrypoint, Entrypoint::Shell);
     }
 }

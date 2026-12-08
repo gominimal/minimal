@@ -227,6 +227,10 @@ impl LaunchSpec {
         };
         match &spec.entrypoint {
             mfile::spec::Entrypoint::Shell => Ok(LaunchEntrypoint::Shell),
+            mfile::spec::Entrypoint::Unstartable => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the box's settings name no command this release can start",
+            )),
             mfile::spec::Entrypoint::Exec(_) if self.for_hooks => Ok(LaunchEntrypoint::Shell),
             mfile::spec::Entrypoint::Exec(argv) => {
                 let Some((program, args)) = argv.split_first() else {
@@ -2396,6 +2400,15 @@ pub(crate) fn stored_spec(bytes: &[u8]) -> io::Result<mfile::spec::BoxSpec> {
         )));
     }
     Ok(spec)
+}
+
+/// Why a box whose stored spec is [`mfile::spec::Entrypoint::Unstartable`]
+/// cannot start, ending with `rm`, the command that removes it.
+pub(crate) fn unstartable_why(rm: &str) -> String {
+    format!(
+        "It was created by a release before 0.7.0, and its settings name no command \
+         this release can start. Remove it with `{rm}`."
+    )
 }
 
 /// Restarts `record` from `spec` (BOX-025): the network mode, the policy

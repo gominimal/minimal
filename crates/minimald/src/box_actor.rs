@@ -1631,6 +1631,24 @@ impl BoxActor {
             .map_err(AttachError::LoadoutFailed)?;
         let stored = object.load_spec().map_err(AttachError::LoadoutFailed)?;
 
+        // A task box stored before 0.7.0 names no command. Refused before
+        // the terminal check, whose text does not say how to clear it.
+        let unstartable = stored
+            .as_deref()
+            .and_then(|bytes| box_runtime::stored_spec(bytes).ok())
+            .is_some_and(|spec| spec.entrypoint == mfile::spec::Entrypoint::Unstartable);
+        if unstartable {
+            tracing::info!(
+                refusal = "unstartable",
+                "resume: the stored spec names no command this release can start"
+            );
+            return Err(refused(
+                std::io::ErrorKind::InvalidInput,
+                3,
+                box_runtime::unstartable_why(&format!("min box rm {name}")),
+            ));
+        }
+
         // BOX-030: only a box whose spec sets `pty_enabled` resumes. A box
         // filed with no spec (a client that predates it, the dashboard
         // create) has only its Box Type to go by, and a session has a

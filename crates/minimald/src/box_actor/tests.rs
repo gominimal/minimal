@@ -17174,6 +17174,84 @@ async fn resume_non_pty_box_refuses_keeps_state() {
     .await;
 }
 
+/// The spec of a task box as a release before 0.7.0 stored it: no
+/// `execution` table.
+fn pre_0_7_task_spec() -> serde_json_lenient::Value {
+    let mut spec = resume_spec(false);
+    spec.as_object_mut()
+        .expect("a spec is an object")
+        .remove("execution");
+    spec
+}
+
+/// A resume of a task box stored before 0.7.0, which names no command, is
+/// refused with exit 3 and the command that removes it, ahead of the
+/// terminal check. The box stays stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_of_a_pre_0_7_task_box_is_refused() {
+    use boxes::core::record::RecordState;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_with_spec(
+        &mut client,
+        Some("legacy-task"),
+        "/uwu",
+        Some(resume_spec(false)),
+    )
+    .await;
+    let ending = stop_through_daemon(&server, id).await;
+    rewrite_spec(&server, id, &pre_0_7_task_spec()).await;
+
+    assert_resume_refused(
+        &server,
+        &mut client,
+        id,
+        RecordState::Stopped(ending),
+        &[
+            "session `legacy-task` cannot resume, and it stays stopped. \
+           It was created by a release before 0.7.0, and its settings name no command \
+           this release can start. Remove it with `min box rm legacy-task`.",
+        ],
+        3,
+    )
+    .await;
+}
+
+/// A launch of a running task box stored before 0.7.0 starts nothing: it
+/// is refused with exit 3 and the command that removes the running box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_of_a_pre_0_7_task_box_is_refused() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_with_spec(
+        &mut client,
+        Some("legacy-run"),
+        "/uwu",
+        Some(pre_0_7_task_spec()),
+    )
+    .await;
+    let handle = server
+        .state
+        .sessions_manager()
+        .await
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+
+    match handle.ensure_host("tester".to_string()).await {
+        Err(crate::box_actor::AttachError::ResumeRefused(error, 3)) => assert_eq!(
+            error.to_string(),
+            "box legacy-run cannot start. It was created by a release before 0.7.0, and its \
+             settings name no command this release can start. Remove it with \
+             `min box rm --force legacy-run`."
+        ),
+        Err(other) => panic!("the launch was refused for another reason: {other}"),
+        Ok(_) => panic!("a box that names no command launched a host"),
+    }
+}
+
 /// BOX-027: a resume runs no lifecycle hook but `on_attach`, on the attach
 /// that resumes the box. The box's `on_activate` ran once, at activation,
 /// and does not run again when the box resumes. The resume itself runs
