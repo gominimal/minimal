@@ -1049,15 +1049,24 @@ impl BoxActor {
         let obj = conf.record.object().await?;
         Self::create_dirs(&obj)?;
         // BEP-015: a GitHub grant box carries a git credential helper that
-        // answers with its sealed value. Written on every start, so a box
-        // from before the helper gets it too. A failed write removes a
+        // answers with its sealed value, and a box with no grant a hint
+        // helper that says how a box gets one. Written on every start, so a
+        // box from before the helper gets it too. A failed write removes a
         // helper from an earlier start. The box still starts: git then
         // sends no credential for the grant hosts, and a clone fails.
+        // A store reference's sealed value is a delivery too, so only the
+        // GitHub grants choose the helper.
         let home = obj.home_path();
-        if let Err(error) = bep_git_helper::install(
-            std::path::Path::new(home.as_str()),
-            &obj.record().sealed_deliveries,
-        ) {
+        let record = obj.record();
+        let github = bep_git_helper::github_deliveries(
+            &record.sealed_deliveries,
+            record
+                .policy
+                .credentialed_upstream
+                .as_ref()
+                .map(|upstream| &upstream.secrets),
+        );
+        if let Err(error) = bep_git_helper::install(std::path::Path::new(home.as_str()), &github) {
             tracing::warn!(%error, home = %home, "writing the git credential helper");
         }
 

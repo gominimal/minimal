@@ -1264,12 +1264,17 @@ fn expand_entry(
     // BOX-244, BCLI-088: the facts that decide whether a loadout's service
     // fits the box are the creation's, so the render shows what a creation
     // does. The network mode is the one a creation would settle on.
-    let early_mode: boxes::NetworkMode = match overrides.network {
-        Some(flag) => flag.into(),
-        None if box_type == boxes::TASK_BOX_TYPE => crate::cli::default_network_mode().into(),
-        None => super::box_verbs::project_egress(&root, Some(&entry.name))?
+    let session_egress = if box_type == boxes::TASK_BOX_TYPE {
+        None
+    } else {
+        Some(super::box_verbs::project_egress(&root, Some(&entry.name))?)
+    };
+    let early_mode: boxes::NetworkMode = match (overrides.network, &session_egress) {
+        (Some(flag), _) => flag.into(),
+        (None, Some(egress)) => egress
             .mode
             .unwrap_or_else(|| crate::cli::default_network_mode().into()),
+        (None, None) => crate::cli::default_network_mode().into(),
     };
     let selected = crate::SelectedLoadouts {
         loadouts: active.loadouts,
@@ -1289,6 +1294,14 @@ fn expand_entry(
         early_mode,
         None,
         super::box_verbs::selected_need_native_store(&selected),
+    );
+    // BEP-104: the GitHub service of the box's own `uses` gives a grant only
+    // where the creation would, so the render shows what a creation does.
+    let service_facts = own_uses_facts(
+        service_facts,
+        session_egress.as_ref().map(|egress| egress.uses.as_slice()),
+        task_rooted,
+        &bep::signin::HostKeychain,
     );
     let selected = crate::SelectedLoadouts {
         service_facts,
@@ -2220,10 +2233,60 @@ fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String
     }
 }
 
+/// `facts` with the GitHub grant of the box's own `uses` decided as the
+/// creation decides it (BEP-104). An entry rooted in `task`, a project type
+/// that extends it included, is created on the task path, which takes no
+/// GitHub grant (#3679), and so does an entry whose `uses` was not read.
+/// `keychain` is read only for an entry the session path creates.
+fn own_uses_facts(
+    facts: mfile::expand::ServiceFacts,
+    uses: Option<&[String]>,
+    task_rooted: bool,
+    keychain: &dyn bep::signin::Keychain,
+) -> mfile::expand::ServiceFacts {
+    match uses {
+        Some(uses) if !task_rooted => super::box_verbs::with_github_sign_in(facts, uses, keychain),
+        _ => mfile::expand::ServiceFacts {
+            github_grant: false,
+            ..facts
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use boxes::core::bep::{ActivationRefused, BepRefusal, GrantSource};
+
+    // BEP-104: the render takes the GitHub grant of the box's own `uses` only
+    // where the creation does. With a sign-in held, a session entry takes it.
+    // An entry rooted in `task`, a project type that extends `task` included,
+    // never does, as the task path takes none.
+    #[test]
+    fn own_uses_facts_give_a_task_rooted_entry_no_github_grant() {
+        use bep::signin::{Completed, Flow, Material, MemoryKeychain, store_sign_in};
+        let keychain = MemoryKeychain::default();
+        store_sign_in(
+            &keychain,
+            &Completed {
+                account: "octocat".into(),
+                flow: Flow::Device,
+                material: Material {
+                    instance: String::new(),
+                    access_token: "ghu_test_token".into(),
+                    refresh_token: "ghr_test_refresh".into(),
+                },
+                token_expires_at: 1_800_003_600,
+                refresh_expires_at: 1_800_086_400,
+            },
+        )
+        .unwrap();
+        let facts = mfile::expand::ServiceFacts::default();
+        let uses = vec!["github".to_string()];
+        assert!(own_uses_facts(facts, Some(&uses), false, &keychain).github_grant);
+        assert!(!own_uses_facts(facts, Some(&uses), true, &keychain).github_grant);
+        assert!(!own_uses_facts(facts, None, false, &keychain).github_grant);
+    }
 
     // #3971: `-o toml` prints a loadout's 0.7-key hints as it reads the
     // loadouts, as the start does. `-o json` and `-o yaml` hold them until
