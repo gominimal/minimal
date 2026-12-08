@@ -1554,8 +1554,8 @@ pub(crate) async fn run_entry_with(
     // failed. The box is removed, and it gives up its name hold and its
     // egress, as a run's removed box does.
     if let Err(error) = crate::client_file::finish_after_attach(Ok(())) {
-        crate::best_effort_destroy(&mut client, id, false).await;
-        release_task_box_holds(TaskBoxEnd::Remove, control_sock, id, &session_name).await;
+        let end = remove_task_box(&mut client, id).await;
+        release_task_box_holds(end, control_sock, id, &session_name).await;
         return Err(error);
     }
     // BCLI-081: a task box never has a terminal, so a run never attaches
@@ -1590,14 +1590,8 @@ pub(crate) async fn run_entry_with(
                 // gives up its name hold and its egress as an attached
                 // run's removed box does.
                 Err(e) => {
-                    crate::best_effort_destroy(&mut client, id, false).await;
-                    release_task_box_holds(
-                        TaskBoxEnd::Remove,
-                        control_sock.clone(),
-                        id,
-                        &session_name,
-                    )
-                    .await;
+                    let end = remove_task_box(&mut client, id).await;
+                    release_task_box_holds(end, control_sock.clone(), id, &session_name).await;
                     Err(e)
                 }
             }
@@ -1654,7 +1648,7 @@ pub(crate) async fn run_entry_with(
                                 "the daemon did not start the task box's entrypoint; \
                                  removing the box"
                             );
-                            crate::best_effort_destroy(&mut client, id, false).await;
+                            end = remove_task_box(&mut client, id).await;
                         }
                     }
                 }
@@ -1662,10 +1656,7 @@ pub(crate) async fn run_entry_with(
             }
             // The exec never started, so no entrypoint ran: the box is
             // removed, as the client always removed it.
-            Err(e) => {
-                crate::best_effort_destroy(&mut client, id, false).await;
-                (Err(e), TaskBoxEnd::Remove, false)
-            }
+            Err(e) => (Err(e), remove_task_box(&mut client, id).await, false),
         }
     }
     .instrument(span.clone())
@@ -1867,6 +1858,19 @@ pub(crate) fn kept_box_lines(why: Option<String>, box_name: &str) -> Vec<String>
     why.into_iter()
         .chain(std::iter::once(crate::kept_box_line(box_name)))
         .collect()
+}
+
+/// Removes a run's box with [`crate::best_effort_destroy`], and says what
+/// the run did with it: [`TaskBoxEnd::Remove`] only when the daemon
+/// confirmed the destroy. A box whose destroy failed or timed out may
+/// still exist, so it keeps its name hold and its egress, and
+/// `min box rm --force` releases them.
+async fn remove_task_box(client: &mut crate::client::Client, id: boxes::SessionId) -> TaskBoxEnd {
+    match crate::best_effort_destroy(client, id, false).await {
+        minimal_client::box_registration::CleanupOutcome::Destroyed => TaskBoxEnd::Remove,
+        minimal_client::box_registration::CleanupOutcome::Kept
+        | minimal_client::box_registration::CleanupOutcome::Unknown => TaskBoxEnd::Keep,
+    }
 }
 
 /// Releases what a task box held on the VM host daemon once its run

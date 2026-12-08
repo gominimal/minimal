@@ -27021,12 +27021,40 @@ fn a_detached_run_that_cannot_start_releases_its_holds() {
         .expect("the detach branch handles a failed exec open");
     let arm = &branch[failed..];
     let destroy = arm
-        .find("best_effort_destroy(")
+        .find("let end = remove_task_box(&mut client, id).await;")
         .expect("the failed open removes the box");
     let release = arm
-        .find("release_task_box_holds(\n                        TaskBoxEnd::Remove,")
+        .find("release_task_box_holds(end, ")
         .expect("the failed open releases the removed box's holds");
     assert!(destroy < release, "the holds go after the box: {arm}");
+}
+
+// A run's box gives up its holds only when the daemon confirmed its
+// destroy: a box whose destroy failed or timed out may still exist.
+#[test]
+fn a_run_releases_holds_only_for_a_destroyed_box() {
+    let source = include_str!("task.rs");
+    let helper = source
+        .find("async fn remove_task_box(")
+        .expect("the run removes its box through one helper");
+    let body = &source[helper..];
+    let body = &body[..body.find("\n}\n").expect("the helper ends")];
+    assert!(
+        body.contains("CleanupOutcome::Destroyed => TaskBoxEnd::Remove,"),
+        "{body}"
+    );
+    assert!(
+        body.contains("CleanupOutcome::Unknown => TaskBoxEnd::Keep,"),
+        "{body}"
+    );
+    let run = &source[source
+        .find("let run_guard = arm_task_run_interrupt(")
+        .unwrap()..];
+    let run = &run[..run.find("\n}\n").unwrap()];
+    assert!(
+        !run.contains("best_effort_destroy("),
+        "every removal goes through remove_task_box: {run}"
+    );
 }
 
 // CFW-007, CFW-008: a run whose client-file save failed removes its box,
@@ -27040,10 +27068,10 @@ fn a_run_whose_client_file_save_failed_removes_its_box_and_holds() {
     let arm = &source[failed..];
     let arm = &arm[..arm.find("\n    }\n").expect("the arm ends")];
     let destroy = arm
-        .find("crate::best_effort_destroy(&mut client, id, false)")
+        .find("let end = remove_task_box(&mut client, id).await;")
         .expect("the failed save removes the box");
     let release = arm
-        .find("release_task_box_holds(TaskBoxEnd::Remove,")
+        .find("release_task_box_holds(end,")
         .expect("the failed save releases the removed box's holds");
     let returned = arm
         .find("return Err(error);")
