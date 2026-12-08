@@ -5890,9 +5890,9 @@ pub(crate) struct LoadoutGithub {
 ///
 /// - A rule or default that allows the sign-in for the project keeps it.
 /// - One that denies it leaves the grant out.
-/// - An undecided sign-in is asked about here when `can_ask`, through
-///   `ask`: a yes keeps it and a no leaves it out. When the creation cannot
-///   ask, it is left out.
+/// - An undecided sign-in is asked about here through `ask`: a yes keeps it
+///   and a no leaves it out. With no `ask`, the creation cannot ask, and it
+///   is left out.
 ///
 /// A grant left out leaves the service's hosts in, so the box starts
 /// without the token instead of being refused. A policy that does not read
@@ -5908,10 +5908,11 @@ pub(crate) fn loadout_github_grant(
     entry: Option<&str>,
     own_uses: &[String],
     selected: &SelectedLoadouts,
-    can_ask: bool,
-    ask: &mut dyn FnMut(
-        &crate::credential_approval::Question,
-    ) -> anyhow::Result<crate::credential_approval::Answer>,
+    ask: Option<
+        &mut dyn FnMut(
+            &crate::credential_approval::Question,
+        ) -> anyhow::Result<crate::credential_approval::Answer>,
+    >,
 ) -> anyhow::Result<(mfile::expand::ServiceFacts, LoadoutGithub)> {
     use crate::credential_approval as approval;
     let unchanged = |facts| Ok((facts, LoadoutGithub::default()));
@@ -5987,13 +5988,13 @@ pub(crate) fn loadout_github_grant(
         "This box starts without your GitHub token.".to_owned(),
         format!("The loadout {loadout} names the github service."),
     ];
-    match decision.action {
-        boxes::credential_rules::CredentialAction::Allow => return unchanged(facts),
-        boxes::credential_rules::CredentialAction::Deny => lines.push(format!(
+    match (decision.action, ask) {
+        (boxes::credential_rules::CredentialAction::Allow, _) => return unchanged(facts),
+        (boxes::credential_rules::CredentialAction::Deny, _) => lines.push(format!(
             "{} denies your GitHub sign-in for {shown}.",
             approval::decided_by(&decision.source, &tables)
         )),
-        boxes::credential_rules::CredentialAction::Ask if can_ask => {
+        (boxes::credential_rules::CredentialAction::Ask, Some(ask)) => {
             let grants = boxes::core::bep::deserialize_project_secrets(toml::Value::Table(
                 toml::Table::from_iter([(variable.to_owned(), toml::Value::Table(grant))]),
             ))
@@ -6043,7 +6044,7 @@ pub(crate) fn loadout_github_grant(
                 Err(error) => return Err(error),
             }
         }
-        boxes::credential_rules::CredentialAction::Ask => {
+        (boxes::credential_rules::CredentialAction::Ask, None) => {
             if matches!(
                 decision.source,
                 boxes::credential_rules::Source::Rule { .. }
@@ -6326,6 +6327,16 @@ pub(crate) fn check_project_with(
     let can_ask_approval = prompts == ProjectPrompts::Terminal
         && !global.no_input
         && crate::can_prompt_interactively();
+    let mut ask_at_terminal = crate::credential_approval::ask_at_terminal;
+    let ask: Option<
+        &mut dyn FnMut(
+            &crate::credential_approval::Question,
+        ) -> anyhow::Result<crate::credential_approval::Answer>,
+    > = if can_ask_approval {
+        Some(&mut ask_at_terminal)
+    } else {
+        None
+    };
     let (service_facts, loadout_github) = loadout_github_grant(
         service_facts,
         global,
@@ -6333,8 +6344,7 @@ pub(crate) fn check_project_with(
         entry,
         &project_egress.uses,
         selected,
-        can_ask_approval,
-        &mut crate::credential_approval::ask_at_terminal,
+        ask,
     )?;
     if let Some(lines) = &loadout_github.note {
         // At a terminal the shell's first paint would hide the lines, and
@@ -9967,18 +9977,16 @@ mod tests {
             ..Default::default()
         };
         let facts = mfile::expand::ServiceFacts::default();
-        let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
         let decide =
-            |can_ask: bool,
-             own: &[String],
+            |own: &[String],
              selected: &SelectedLoadouts,
-             ask: &mut dyn FnMut(&Question) -> anyhow::Result<Answer>| {
-                loadout_github_grant(facts, &global, root, None, own, selected, can_ask, ask)
+             ask: Option<&mut dyn FnMut(&Question) -> anyhow::Result<Answer>>| {
+                loadout_github_grant(facts, &global, root, None, own, selected, ask)
                     .expect("decides")
             };
 
         // Undecided, and the creation cannot ask.
-        let (left, out) = decide(false, &[], &selected, &mut never);
+        let (left, out) = decide(&[], &selected, None);
         assert!(!left.loadout_github_grant);
         assert!(left.github_grant, "the box's own uses is not affected");
         let note = out.note.expect("the note").join("\n");
@@ -9998,7 +10006,7 @@ mod tests {
                 remember: false,
             })
         };
-        let (left, out) = decide(true, &[], &selected, &mut no);
+        let (left, out) = decide(&[], &selected, Some(&mut no));
         assert!(!left.loadout_github_grant);
         let note = out.note.expect("the note").join("\n");
         assert!(
@@ -10011,21 +10019,24 @@ mod tests {
                 remember: false,
             })
         };
-        let (kept, out) = decide(true, &[], &selected, &mut yes);
+        let (kept, out) = decide(&[], &selected, Some(&mut yes));
         assert!(kept.loadout_github_grant && out.note.is_none());
         assert_eq!(out.approved.as_deref(), Some("GH_TOKEN"));
 
         // The box's own uses, or no loadout naming the service: unchanged.
         let own = ["github".to_owned()];
-        let (kept, out) = decide(false, &own, &selected, &mut never);
+        let (kept, out) = decide(&own, &selected, None);
         assert!(kept.loadout_github_grant && out.note.is_none());
-        let (kept, out) = decide(false, &[], &SelectedLoadouts::default(), &mut never);
+        let (kept, out) = decide(&[], &SelectedLoadouts::default(), None);
         assert!(kept.loadout_github_grant && out.note.is_none());
 
         // A rule that denies it leaves it out, at a terminal too.
         std::fs::write(&policy, github_rule(&canonical, "deny")).unwrap();
+        let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
         for can_ask in [false, true] {
-            let (left, out) = decide(can_ask, &[], &selected, &mut never);
+            let ask: Option<&mut dyn FnMut(&Question) -> anyhow::Result<Answer>> =
+                if can_ask { Some(&mut never) } else { None };
+            let (left, out) = decide(&[], &selected, ask);
             assert!(!left.loadout_github_grant, "{can_ask}");
             let note = out.note.expect("the note").join("\n");
             assert!(note.contains("denies your GitHub sign-in"), "{note}");
@@ -10033,7 +10044,7 @@ mod tests {
 
         // A rule that asks names itself, and no allow rule is offered.
         std::fs::write(&policy, github_rule(&canonical, "ask")).unwrap();
-        let (left, out) = decide(false, &[], &selected, &mut never);
+        let (left, out) = decide(&[], &selected, None);
         assert!(!left.loadout_github_grant);
         let note = out.note.expect("the note").join("\n");
         assert!(
@@ -10044,7 +10055,7 @@ mod tests {
 
         // A rule that allows it keeps it.
         std::fs::write(&policy, github_rule(&canonical, "allow")).unwrap();
-        let (kept, out) = decide(false, &[], &selected, &mut never);
+        let (kept, out) = decide(&[], &selected, None);
         assert!(kept.loadout_github_grant && out.note.is_none());
 
         // A path that no rule can name gets no rule to add.
@@ -10053,8 +10064,7 @@ mod tests {
         std::fs::create_dir_all(&odd).unwrap();
         let odd = camino::Utf8Path::from_path(&odd).unwrap();
         let (left, out) =
-            loadout_github_grant(facts, &global, odd, None, &[], &selected, false, &mut never)
-                .unwrap();
+            loadout_github_grant(facts, &global, odd, None, &[], &selected, None).unwrap();
         assert!(!left.loadout_github_grant);
         let note = out.note.expect("the note").join("\n");
         assert!(note.contains("A rule cannot name this project"), "{note}");

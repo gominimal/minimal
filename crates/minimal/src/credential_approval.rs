@@ -633,9 +633,7 @@ pub fn approve(
     }
     let shown_root = project.main_root.as_ref().unwrap_or(&project.root);
     // A rule can name a root only when it is one exact path (BEP-106).
-    let nameable =
-        boxes::credential_rules::resolve_project(&shown_root.display().to_string(), Path::new("/"))
-            .is_some();
+    let nameable = rule_can_name(project);
     let asker_of = |variables: &[String]| -> Asker {
         let mut found = Asker::default();
         for variable in variables {
