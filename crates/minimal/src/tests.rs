@@ -24432,6 +24432,17 @@ fn type_commands_refuse_invalid_project_types_with_exit_3() {
             );
         }
         assert!(out.is_empty(), "{kind}: a refusal writes nothing to stdout");
+        // BCLI-020: a built-in type this release creates no box of is
+        // refused for itself, before the project is read, so a broken
+        // project does not hide the reason.
+        for name in ["agent", "service", "build", "container-build"] {
+            let err = type_show(&globals, name, None).expect_err("refused");
+            assert!(
+                err.downcast_ref::<cmd::types::BoxTypeUnsupported>()
+                    .is_some(),
+                "{kind}: {name}: {err:#}"
+            );
+        }
     }
     assert_eq!(cmd::types::BoxTypesInvalid::EXIT_CODE, 3);
 }

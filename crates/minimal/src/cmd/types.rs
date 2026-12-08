@@ -780,14 +780,16 @@ pub fn cmd_type_show_in(
     args: &TypeShowArgs,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let (dir, search_ancestors) = project_dir(global, cwd);
-    let types = load_types(&dir, search_ancestors, "show the box type")?;
-    if builtin(&args.name).is_some_and(|root| !mfile::expand::EXPANDABLE_ROOTS.contains(&root)) {
+    // BOX-063: a built-in type this release creates no box of is refused
+    // before the project is read, so the refusal does not depend on it.
+    if builtin(&args.name).is_some_and(|root| !mfile::expand::is_expandable_root(root)) {
         return Err(BoxTypeUnsupported {
             name: args.name.clone(),
         }
         .into());
     }
+    let (dir, search_ancestors) = project_dir(global, cwd);
+    let types = load_types(&dir, search_ancestors, "show the box type")?;
     if !types.contains(&args.name) {
         return Err(BoxTypeNotFound {
             name: args.name.clone(),
