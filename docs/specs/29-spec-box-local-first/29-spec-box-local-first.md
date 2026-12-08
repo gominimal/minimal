@@ -689,7 +689,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHERE two selected loadouts name one service, THE SYSTEM SHALL give one host set and one grant.
     tier:   T0
     verify: cargo nextest run -p mfile two_loadouts_naming_one_service_give_one_grant
-  - THE SYSTEM SHALL add each host of a service that a project or a loadout names, and that the egress does not already admit, only where the user policy allows that host, and keep the service's other hosts and its grant where it ignores one host.
+  - THE SYSTEM SHALL add each host of a service that a project or a loadout names, and that the egress does not already admit, only where the user policy allows that host. Where it ignores one host, the service's other hosts and its grant stay, and each keeps its own decision.
     tier:   T0
     verify: cargo nextest run -p minimal service_host_added_only_where_user_policy_allows
     <!-- ubiquitous; spec 32 (UPOL-203, UPOL-205). The grant has its own request, and BEP-105 to BEP-108 decide it -->
