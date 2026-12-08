@@ -1108,6 +1108,16 @@ pub struct DropBuildTableRequest {
     pub session_id: SessionId,
 }
 
+/// The guest says a box that runs to completion ended
+/// ([`BoxControlRequest::RevokeEndedRun`]): its run returned, or its start
+/// failed. The box keeps its record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeEndedRunRequest {
+    /// The id the host minted for the box.
+    #[serde(with = "boxes::box_id_hex")]
+    pub box_id: BoxId,
+}
+
 /// The box whose build row [`BoxControlRequest::RegisterBuildRow`] asks for.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegisterBuildRowRequest {
@@ -2041,6 +2051,11 @@ pub enum BoxControlRequest {
     /// The in-VM daemon's signal that a box is gone: its table ends. Answered
     /// with [`BoxControlReply::BuildTable`].
     DropBuildTable(DropBuildTableRequest),
+    /// The in-VM daemon's report that a box that runs to completion ended
+    /// (BEP-043): the host revokes the box's credentialed lane at the Box
+    /// Egress Proxy, as a destroy does, and keeps its row. Answered with
+    /// [`BoxControlReply::RunRevoked`].
+    RevokeEndedRun(RevokeEndedRunRequest),
     /// `min`'s request for the build row of a host-address box that has none
     /// (NET-169). The VM host daemon registers it from the rules it holds for
     /// the box, and from nothing the request carries. Served on the host's
@@ -2490,6 +2505,13 @@ pub enum BoxControlReply {
     BuildTable {
         /// The marker: always `true`.
         build_table: bool,
+    },
+    /// The answer to [`BoxControlRequest::RevokeEndedRun`]: whether the host
+    /// sent a revocation. `false` for a box it holds no credentialed lane
+    /// for. `run_revoked` is the marker.
+    RunRevoked {
+        /// Whether a revocation was sent.
+        run_revoked: bool,
     },
     /// The row-standing read's answer: whether the host holds a row at the
     /// switch address asked about. `row_standing` is required — the marker

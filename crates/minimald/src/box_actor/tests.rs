@@ -17548,6 +17548,70 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
     assert_eq!(exited.data["exit_code"], 0);
 }
 
+/// Ends the entrypoint of `session_id`'s box through a headless host, and
+/// waits for the host to end.
+async fn end_entrypoint_headless(server: &TestServer, session_id: SessionId) {
+    let manager = server.state.sessions_manager().await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .await
+        .unwrap()
+        .expect("session should resolve");
+    let host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an Active session launches a headless host");
+    host.feed_stdin(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), host.closed())
+        .await
+        .expect("the host ends with its entrypoint");
+}
+
+// BEP-043: the run of an `until_complete` box that ends on its own revokes
+// the box's credentialed lane, as a destroy does, and the box keeps its
+// record. A box that runs until it is stopped keeps its lane when its
+// entrypoint returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_run_revokes_its_lane_and_an_until_stopped_box_keeps_it() {
+    use super::host::run_end_revoke_seam;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let run = create_session(&mut client).await;
+    let stays = create_box_from(
+        &mut client,
+        until_stopped(crate::test_harness::create_session_req("stays", "/uwu")),
+        Default::default(),
+        true,
+    )
+    .await;
+    let manager = server.state.sessions_manager().await;
+
+    end_entrypoint_headless(&server, run).await;
+    record_once_exited(&manager, run).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !run_end_revoke_seam::revoked(run) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ended run revokes its lane");
+
+    end_entrypoint_headless(&server, stays).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let record = manager
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(stays))
+        .await
+        .unwrap()
+        .expect("the box keeps its record");
+    assert_eq!(record.status, boxes::BoxState::Active, "{record:?}");
+    assert!(
+        !run_end_revoke_seam::revoked(stays),
+        "a box that runs until it is stopped keeps its lane"
+    );
+}
+
 // BOX-038: an exec's `EnsureHost` is already queued when the entrypoint of
 // an `until_complete` box returns. The exit wins: the box ends `exited`
 // with its code and an `exited` event, and the exec is refused, so the
@@ -18017,6 +18081,10 @@ async fn a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start() {
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
         .expect("the failed start records an exited event");
     assert_eq!(exited.data["reason"], "stopped");
+    assert!(
+        super::host::run_end_revoke_seam::revoked(id),
+        "the failed start revokes the box's lane"
+    );
 }
 
 // The launch-failure refusal names a package that did not build, with the

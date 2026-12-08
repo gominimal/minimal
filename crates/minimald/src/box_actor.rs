@@ -2619,6 +2619,7 @@ impl BoxActor {
             "box exited: its entrypoint returned"
         );
         self.write_exited_event(ending).await;
+        self.revoke_ended_run().await;
         // No actor hosts an ended box (#2393), as after a stop.
         ControlFlow::Break(Teardown::SelfInitiated)
     }

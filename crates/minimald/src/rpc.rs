@@ -1231,6 +1231,7 @@ async fn serve_answerer_control(
                 | BoxControlRequest::OpenBuildGrant(_)
                 | BoxControlRequest::CloseBuildGrant(_)
                 | BoxControlRequest::DropBuildTable(_)
+                | BoxControlRequest::RevokeEndedRun(_)
                 | BoxControlRequest::RegisterBuildRow(_) => BoxControlReply::Error {
                     error: "the native daemon's control socket answers only the answerer \
                             verbs; boxes register over the daemon's RPC channels"

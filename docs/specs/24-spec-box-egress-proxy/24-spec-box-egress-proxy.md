@@ -874,6 +874,12 @@ Review, audit and revocation
     tier:   T0
     verify: ./scripts/session-e2e.sh bep_destroy_with_proxy_down_refuses_by_attachment
     <!-- unwanted; Gatehouse §6.10 v1.24 makes the host-side creator's attachment facts (NET-133) a v1 conformance requirement, so a destroyed box's values arrive from no live box and BEP-020 refuses them whether or not the record was written; a proxy that is down redeems nothing meanwhile; the record adds nothing the withdrawal lacks for a box id that never returns, and a revocation is never a reason to leave a box the operator asked to remove -->
+  - WHEN a box whose spec sets `lifetime = "until_complete"` reaches `exited`, or reaches `stopped` because the start of its first process failed, THE SYSTEM SHALL record a revocation naming the box's id, as a destroy records one, and keep the box's record.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_ended_run_revokes_its_lane_and_an_until_stopped_box_keeps_it
+    verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
+    verify: cargo nextest run -p minvmd an_ended_run_of_a_grant_box_revokes_its_id
+    <!-- event-driven; a task box that ends on its own is not destroyed, and keeps its record for `min task rm` and its logs. Without this, its sealed values stay redeemable by a co-resident box until the box is removed or the values expire. The box host reports the end to the VM host daemon, which revokes the box's lane only when it holds one. A box that runs until it is stopped keeps its lane when its entrypoint returns. A stop revokes nothing, so a restart brings the lane back -->
 
 - **BEP-044** WHEN `min auth logout` is run THE SYSTEM SHALL delete the sign-in item from the host keychain and refuse every sign-in reference to it at its next request.
   tier:     T0

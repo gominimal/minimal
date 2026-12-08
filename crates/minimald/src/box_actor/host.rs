@@ -2058,6 +2058,25 @@ impl BoxActor {
                 "the record is stopped, but its exited event could not be written"
             );
         }
+        self.revoke_ended_run().await;
+    }
+
+    /// Revokes the credentialed lane of a box that runs to completion once
+    /// its record says it ended, as its destroy would (BEP-043): the record
+    /// stays for `min task rm` and the logs, so a co-resident box must not
+    /// redeem the box's sealed values until then. The VM host daemon holds
+    /// the lane and decides whether the box has one. The report runs off
+    /// the actor, and a box with no host-minted id has no lane to revoke.
+    pub(super) async fn revoke_ended_run(&self) {
+        #[cfg(test)]
+        run_end_revoke_seam::observe(*self.record.id());
+        let Ok(Some(box_id)) = self.record.record().await.map(|record| record.box_id) else {
+            return;
+        };
+        let control = self.switch_control().await;
+        crate::traced::spawn(async move {
+            crate::net::listeners::revoke_ended_run(&control, box_id).await;
+        });
     }
 
     /// Whether a launch of this box that is not for hooks starts an argv,
@@ -3038,6 +3057,7 @@ impl BoxActor {
             "box exited: it ran past its timeout"
         );
         self.write_exited_event(ending).await;
+        self.revoke_ended_run().await;
         Ok(sent)
     }
 
@@ -3063,6 +3083,7 @@ impl BoxActor {
             "box exited: it ran past its timeout"
         );
         self.write_exited_event(ending).await;
+        self.revoke_ended_run().await;
         Err(std::io::Error::other(
             "the session already ended at its timeout",
         ))
@@ -3701,5 +3722,30 @@ pub(crate) mod restart_launch_seam {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
             .is_some_and(|seeded| seeded.remove(id))
+    }
+}
+
+/// Records each box whose ended run [`BoxActor::revoke_ended_run`] reported.
+#[cfg(test)]
+pub(crate) mod run_end_revoke_seam {
+    use std::sync::Mutex;
+
+    use boxes::SessionId;
+
+    static REVOKED: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+
+    pub(super) fn observe(id: SessionId) {
+        REVOKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id);
+    }
+
+    /// Whether the run of `id` was reported as ended.
+    pub(crate) fn revoked(id: SessionId) -> bool {
+        REVOKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&id)
     }
 }
