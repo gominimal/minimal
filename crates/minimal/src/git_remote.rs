@@ -42,13 +42,35 @@ pub async fn run(args: &[String]) -> Result<ExitCode, anyhow::Error> {
         .map(String::as_str)
         .context("usage: git-remote-min <remote-name> <url>")?;
 
-    let mut input = tokio::io::BufReader::new(read_on_thread(std::io::stdin()));
+    let mut input = tokio::io::BufReader::new(open_input(std::io::stdin(), spawn_input_thread)?);
     let mut output = tokio::io::stdout();
 
     let Some(service) = drive_protocol(&mut input, &mut output).await? else {
         return Ok(ExitCode::SUCCESS);
     };
     connect_and_bridge(&service, url, input, output).await
+}
+
+/// A boxed body for the thread that reads the helper's input.
+type InputThread = Box<dyn FnOnce() + Send + 'static>;
+
+/// Starts the thread that reads the helper's input.
+fn spawn_input_thread(body: InputThread) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("git-remote-min-input".into())
+        .spawn(body)
+        .map(drop)
+}
+
+/// [`read_on_thread`] for `run`, with the error git's user sees if the
+/// thread cannot start. Without the thread the helper has no input at all,
+/// so it must fail rather than read that as git closing the conversation.
+fn open_input<S, F>(source: S, spawn: F) -> Result<ThreadReader, anyhow::Error>
+where
+    S: std::io::Read + Send + 'static,
+    F: FnOnce(InputThread) -> std::io::Result<()>,
+{
+    read_on_thread(source, spawn).context("git-remote-min could not start reading git's input")
 }
 
 /// Reads `source` on a thread of its own and hands the bytes to async code.
@@ -60,9 +82,13 @@ pub async fn run(args: &[String]) -> Result<ExitCode, anyhow::Error> {
 /// so a pool read never returns and the helper never exits: the push hangs
 /// after the refusal is printed. A plain thread is not waited for, so the
 /// process ends when `main` returns.
-fn read_on_thread<S>(mut source: S) -> ThreadReader
+///
+/// `spawn` starts the thread ([`spawn_input_thread`] outside tests). If it
+/// fails, so does this: the reader would otherwise report end of file at once.
+fn read_on_thread<S, F>(mut source: S, spawn: F) -> std::io::Result<ThreadReader>
 where
     S: std::io::Read + Send + 'static,
+    F: FnOnce(InputThread) -> std::io::Result<()>,
 {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     let reader = move || {
@@ -81,17 +107,12 @@ where
             }
         }
     };
-    if let Err(e) = std::thread::Builder::new()
-        .name("git-remote-min-input".into())
-        .spawn(reader)
-    {
-        tracing::warn!(error = %e, "could not start the input thread");
-    }
-    ThreadReader {
+    spawn(Box::new(reader))?;
+    Ok(ThreadReader {
         rx,
         pending: Vec::new(),
         pos: 0,
-    }
+    })
 }
 
 /// The async end of [`read_on_thread`]: end of file when the thread ends.
@@ -347,7 +368,7 @@ mod tests {
         let (reader, writer) = std::io::pipe().unwrap();
         let rt = runtime();
         rt.block_on(async {
-            let mut input = read_on_thread(reader);
+            let mut input = read_on_thread(reader, spawn_input_thread).unwrap();
             tokio::spawn(async move {
                 let mut byte = [0u8; 1];
                 let _ = input.read(&mut byte).await;
@@ -391,10 +412,35 @@ mod tests {
     #[tokio::test]
     async fn read_on_thread_passes_bytes_then_eof() {
         use tokio::io::AsyncReadExt as _;
-        let mut input = read_on_thread(std::io::Cursor::new(b"capabilities\n\n".to_vec()));
+        let mut input = read_on_thread(
+            std::io::Cursor::new(b"capabilities\n\n".to_vec()),
+            spawn_input_thread,
+        )
+        .unwrap();
         let mut got = Vec::new();
         input.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"capabilities\n\n");
+    }
+
+    /// If the input thread cannot start, `run`'s input fails with a plain
+    /// message and the OS error, instead of a reader at end of file (which
+    /// `drive_protocol` takes as git finishing, so the helper exited 0).
+    /// The spawner stands in for `std::thread::Builder::spawn` failing.
+    #[test]
+    fn input_thread_that_cannot_start_is_an_error() {
+        let refuse = |_body: InputThread| -> std::io::Result<()> {
+            Err(std::io::Error::other("thread limit reached"))
+        };
+        let Err(err) = open_input(std::io::Cursor::new(b"capabilities\n\n".to_vec()), refuse)
+        else {
+            panic!("a reader without its thread was returned");
+        };
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains("could not start reading git's input"),
+            "{shown}"
+        );
+        assert!(shown.contains("thread limit reached"), "{shown}");
     }
 
     /// `connect` with a service outside the two git pack services must be
