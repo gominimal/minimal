@@ -501,9 +501,6 @@ fn every_create_session_asserts_the_daemon_build() {
             "tests.rs::entry_name_registers_and_creates_under_one_cleaned_name = asserts nothing",
             // A unit test's request, never sent: it checks the session spec's packages.
             "tests.rs::init_scaffolds_entry_shape_loads_and_starts_with_its_packages = asserts nothing",
-            // A unit test's request, never sent: it checks the name an
-            // interactive task's run requests (BCLI-069).
-            "tests.rs::interactive_task_name_flag_is_written = asserts nothing",
             // A test's request, sent only to the in-process test daemon,
             // which is this build: it checks the start's override flags.
             "tests.rs::planned_session_request_checked = asserts nothing",
@@ -4064,14 +4061,8 @@ fn task_create_request(project: &std::path::Path, run: &task::RunEntry) -> TaskC
     )
     .expect("the task entry expands")
     .expect("the project declares the task");
-    task::put_task_spec(
-        &mut request,
-        &run.entry,
-        Some(&mut spec),
-        Some(&expanded.spec),
-        &[],
-    )
-    .expect("the spec encodes");
+    task::put_task_spec(&mut request, &mut spec, Some(&expanded.spec), &[])
+        .expect("the spec encodes");
     request
 }
 
@@ -4171,29 +4162,6 @@ fn task_spec_stores_no_box_name() {
         plain.config.client_projection_digest(),
         named.config.client_projection_digest()
     );
-}
-
-// BCLI-069: an interactive task sends no spec. `--name` is still the
-// requested name, a written one. Without it the request carries the
-// entry's cleaned name as a fresh instance, which takes a number when
-// the name is taken (BCLI-070).
-#[test]
-fn interactive_task_name_flag_is_written() {
-    let mut request = minimald_rpc::CreateSessionRequest::new(
-        String::new(),
-        paths::HostAbsPath::try_new(camino::Utf8PathBuf::from("/tmp/project")).unwrap(),
-        boxes::NetworkMode::HostNet,
-        boxes::BoxPolicy::default(),
-    );
-    request.config.name = Some("api".to_owned());
-    task::put_task_spec(&mut request, "build_all", None, None, &[]).unwrap();
-    assert_eq!(request.config.name.as_deref(), Some("api"));
-    assert!(!request.fresh_instance, "a written name takes no number");
-
-    request.config.name = None;
-    task::put_task_spec(&mut request, "build_all", None, None, &[]).unwrap();
-    assert_eq!(request.config.name.as_deref(), Some("build-all"));
-    assert!(request.fresh_instance, "the entry's name takes a number");
 }
 
 /// The egress that `argv`, a `min session start` in a project with
@@ -26553,7 +26521,7 @@ async fn detached_start_or_stop_copies_no_exports() {
     // returns before the copy.
     let source = include_str!("task.rs");
     let detach = source
-        .find("        if args.detach {")
+        .find("    if args.detach {")
         .expect("the run path has a detach branch");
     let returned = source[detach..]
         .find("return detached")
@@ -28074,8 +28042,7 @@ fn run_spec(project: &std::path::Path, argv: &[&str]) -> serde_json_lenient::Val
     .expect("the project declares the task");
     task::put_task_spec(
         &mut request,
-        &run.entry,
-        Some(&mut spec),
+        &mut spec,
         Some(&expanded.spec),
         &run.other.vpn_network_names,
     )
@@ -28120,14 +28087,8 @@ fn task_spec_carries_expanded_secrets() {
     )
     .expect("the task entry expands")
     .expect("the project declares the task");
-    task::put_task_spec(
-        &mut request,
-        &run.entry,
-        Some(&mut spec),
-        Some(&expanded.spec),
-        &[],
-    )
-    .expect("the spec encodes");
+    task::put_task_spec(&mut request, &mut spec, Some(&expanded.spec), &[])
+        .expect("the spec encodes");
 
     let wire = request.spec.as_ref().expect("the run stores a spec");
     assert_eq!(wire["secrets"]["GH_TOKEN"]["source"], "broker", "{wire}");

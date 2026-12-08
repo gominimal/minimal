@@ -6773,8 +6773,7 @@ pub(crate) async fn activate_box(
     // BOX-163: a box the person did not name takes its entry's name. A
     // create under a name that a running box holds, the entry's name or a
     // `--name`, is refused: the command ends with exit 2, naming the
-    // holder. Only an interactive task asks for a fresh instance,
-    // `<name>-<n>` (`crate::task`).
+    // holder.
     let created = ActivationStep::CreateSession
         .run(async {
             let created = {
