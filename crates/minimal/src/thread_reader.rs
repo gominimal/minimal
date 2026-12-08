@@ -21,8 +21,11 @@ pub(crate) fn spawn_named(name: &str, body: ReaderThread) -> std::io::Result<()>
 /// the daemon ends a channel before git has sent anything (a fetch, clone or
 /// `ls-remote` of a session that has no repository), git keeps our stdin open
 /// while it waits for our stdout to close, so a pool read never returns and
-/// the helper never exits: the command hangs after the notice is printed. A
-/// plain thread is not waited for, so the process ends when `main` returns.
+/// the helper never exits: the command hangs after the notice is printed.
+/// `min proxy` is in the same place when the daemon closes the socket or the
+/// proxy's owner is gone: ssh holds its stdin open and silent until the
+/// proxy's stdout closes. A plain thread is not waited for, so the process
+/// ends when `main` returns.
 ///
 /// `spawn` starts the thread (usually [`spawn_named`]). If it
 /// fails, so does this: the reader would otherwise report end of file at once.

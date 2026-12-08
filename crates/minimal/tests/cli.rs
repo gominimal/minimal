@@ -76,6 +76,147 @@ async fn version_reports_broken_pipe_when_output_is_closed() {
     }));
 }
 
+// --- proxy ---
+
+/// A `min proxy` child that is killed if a test ends with it still running.
+struct ProxyChild(std::process::Child);
+
+impl Drop for ProxyChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs `min proxy --socket <sock>` (plus `extra`) the way ssh runs a
+/// `ProxyCommand`: its stdin is a pipe the caller holds open and never writes.
+fn spawn_proxy(
+    sock: &std::path::Path,
+    state: &std::path::Path,
+    extra: &[&str],
+) -> (ProxyChild, std::process::ChildStdin) {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_min"))
+        .env("MIN_PROVIDER", "local")
+        .args(["--minimal-dir".as_ref(), state.as_os_str()])
+        .args(["--config-dir".as_ref(), state.as_os_str()])
+        .args([
+            "--no-input".as_ref(),
+            "proxy".as_ref(),
+            "--socket".as_ref(),
+            sock.as_os_str(),
+        ])
+        .args(extra)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the min binary should be invocable");
+    let stdin = child.stdin.take().expect("stdin is piped");
+    (ProxyChild(child), stdin)
+}
+
+/// Accepts the proxy's connection, failing the test if none comes in time.
+fn accept_within(
+    listener: std::os::unix::net::UnixListener,
+    limit: std::time::Duration,
+) -> std::os::unix::net::UnixStream {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(listener.accept().map(|(conn, _)| conn));
+    });
+    rx.recv_timeout(limit)
+        .expect("the proxy should connect to the socket")
+        .expect("accept should succeed")
+}
+
+/// Waits up to `limit` for the proxy to exit and returns its status.
+fn exit_within(
+    proxy: &mut ProxyChild,
+    limit: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = proxy.0.try_wait().expect("try_wait") {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The proxy's stderr, once it has exited.
+fn proxy_stderr(proxy: &mut ProxyChild) -> String {
+    let mut err = String::new();
+    if let Some(mut pipe) = proxy.0.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut err);
+    }
+    err
+}
+
+/// When the daemon closes the socket, `min proxy` exits even though ssh
+/// still holds its stdin open and silent. The bridge future returning is
+/// not enough: a read of stdin left pending on the runtime's blocking pool
+/// would hold the process at runtime shutdown until ssh next wrote.
+#[test]
+fn proxy_process_exits_when_the_daemon_closes_with_stdin_open() {
+    use std::time::Duration;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("proxy.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let state = tempfile::TempDir::new().unwrap();
+
+    let (mut proxy, _ssh_stdin) = spawn_proxy(&sock, state.path(), &[]);
+    let conn = accept_within(listener, Duration::from_secs(10));
+    // Control: with the socket open the proxy keeps running.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        exit_within(&mut proxy, Duration::ZERO).is_none(),
+        "the proxy exited before the daemon closed: {}",
+        proxy_stderr(&mut proxy)
+    );
+
+    drop(conn);
+    let status = exit_within(&mut proxy, Duration::from_secs(5))
+        .expect("the proxy should exit once the daemon closes, with its stdin still open");
+    assert!(status.success(), "{status}: {}", proxy_stderr(&mut proxy));
+}
+
+/// When the proxy's owner is gone, `min proxy` exits even though ssh still
+/// holds its stdin open and silent and the daemon keeps the socket open.
+#[test]
+fn proxy_process_exits_when_its_owner_is_gone_with_stdin_open() {
+    use std::time::Duration;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let sock = dir.path().join("proxy.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let state = tempfile::TempDir::new().unwrap();
+    let mut owner = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("sleep spawns");
+    let owner_pid = owner.id().to_string();
+
+    let (mut proxy, _ssh_stdin) = spawn_proxy(&sock, state.path(), &["--owner", &owner_pid]);
+    let _conn = accept_within(listener, Duration::from_secs(10));
+    // Control: with the owner alive the proxy keeps running.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        exit_within(&mut proxy, Duration::ZERO).is_none(),
+        "the proxy exited before its owner was gone: {}",
+        proxy_stderr(&mut proxy)
+    );
+
+    owner.kill().expect("the owner is killable");
+    owner.wait().expect("the owner is reaped");
+    let status = exit_within(&mut proxy, Duration::from_secs(5))
+        .expect("the proxy should exit once its owner is gone, with its stdin still open");
+    assert!(status.success(), "{status}: {}", proxy_stderr(&mut proxy));
+}
+
 // --- finalize-install ---
 
 /// NET-122: `min finalize-install --show --json` with stdout piped (the
