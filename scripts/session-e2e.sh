@@ -7879,9 +7879,11 @@ EOF
   tp_expect 137 "" e2e-p-kill
   tp_expect 0 "ECHO_OK" e2e-p-nested
 
+  # The policy gates every variable the project names, the literal as
+  # well as the inherited one.
   mkdir -p "$XDG_CONFIG_HOME/minimal"
   e2e_policy '[vars]
-allow = ["E2E_P_INH"]'
+allow = ["E2E_P_LIT", "E2E_P_INH"]'
   export E2E_P_INH=from-the-host
   tp_expect 0 "LIT=a literal INH=from-the-host" e2e-p-vars
   unset E2E_P_INH
@@ -7973,11 +7975,13 @@ allow = ["E2E_P_INH"]'
   # cmdcmd and an empty exec are refused with exit 3 before any box exists.
   tp_ls_before="$(mnl ls 2>/dev/null | grep -c 'e2e-p-' || true)"
   tp_run "$TP_REF_DIR" e2e-p-cmdcmd
+  # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
   { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
     && grep -qF 'Task e2e-p-cmdcmd sets `cmdcmd`' "$WORK/tp.err" \
     && grep -qF 'Set `exec` or `bash` for e2e-p-cmdcmd in minimal.toml.' "$WORK/tp.err"; } \
     || tp_fail "a cmdcmd task was not refused with exit 3 and the cmdcmd text"
   tp_run "$TP_REF_DIR" e2e-p-empty
+  # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
   { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
     && grep -qF 'Task e2e-p-empty has an empty `exec`' "$WORK/tp.err" \
     && grep -qF 'Set `exec` or `bash` for e2e-p-empty in minimal.toml.' "$WORK/tp.err"; } \
