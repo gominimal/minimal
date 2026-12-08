@@ -3288,9 +3288,11 @@ fn wire_env_vars(
 /// composes from the expanded spec.
 ///
 /// A list the spec has no key for stays `None`. An entry whose type's
-/// built-in root is `task` sends `packages`, `lifecycle_hooks` and the
-/// `patches` of its own entry table. It sends no `env_vars`: the run stages
-/// the task's own for the box's first process. So `env_vars` and `patches`
+/// built-in root is `task` sends only `packages` and `lifecycle_hooks`. It
+/// sends no `env_vars` or `patches`: the run stages the task's own
+/// variables for the box's first process, and the box host mounts the
+/// task's own `patch` table, read from its entry table (`mfile::File::task`),
+/// for that process. So `env_vars` and `patches`
 /// from `[defaults]` and `[defaults.task]` do not reach a task box, and
 /// gominimal/minimal#3266 tracks that gap. The run refuses them in a layer
 /// of a project Box Type that extends `task` (BCLI-090). With hooks off
@@ -3431,23 +3433,14 @@ pub(crate) fn box_entry(
             .transpose()
             .map_err(format_error)?;
     }
-    // A task-rooted entry sends no `env_vars`: the run stages the task's
-    // own for the box's first process. Its `patches` are the entry's own
-    // table alone, expanded with no `[defaults]` layer, so the values of
-    // `[defaults]` and `[defaults.task]` do not reach the task box. A
-    // project type's are refused at the run (`refuse_task_type_env`).
-    if entry.root == Some(boxes::TASK_BOX_TYPE) {
-        let mut own = mfile::expand::Layers::default().with_file_defaults(
-            &toml::Table::new(),
-            entry.box_type.as_deref(),
-            &project_types,
-        );
-        (own.type_defaults, own.type_constraints) = entry_type_layers(&doc, &entry);
-        own.host_vars = host_vars(&own);
-        let own =
-            mfile::expand::expand(&entry, &own).map_err(|error| ProjectFileInvalid { error })?;
-        wire.patches = list(&own.spec, "patches").map_err(format_error)?;
-    } else {
+    // A task-rooted entry sends no `env_vars` or `patches`: the run stages
+    // the task's own variables for the box's first process, and the box host
+    // mounts the task's own `patch` table, read from its entry table, for
+    // that process. Sending the expansion's too would apply the entry's
+    // twice. The values of `[defaults]` and `[defaults.task]` do not reach
+    // the task box, which gominimal/minimal#3266 tracks. A project type's are
+    // refused at the run (`refuse_task_type_env`).
+    if entry.root != Some(boxes::TASK_BOX_TYPE) {
         wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
         wire.patches = list(spec, "patches").map_err(format_error)?;
     }

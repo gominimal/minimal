@@ -33098,3 +33098,56 @@ fn a_run_whose_name_is_held_at_registration_names_its_command() {
     assert!(other.downcast_ref::<crate::StartNameHeld>().is_none());
     assert_eq!(format!("{other:#}"), "boom");
 }
+
+// A task's own `~/` file patch, in either spelling, does not go on the
+// create request of its run: the box host mounts the task's own `patch`
+// table for the box's first process, as it did when it ran the task. The
+// `patches` spelling is the task table's map, never the box patch list, so
+// reading it as that list refused the run with exit 3.
+#[test]
+fn a_task_run_sends_no_patches_on_its_create_request() {
+    for key in ["patch", "patches"] {
+        let toml = format!(
+            "[tasks.e2e-p-patch]\n{key}.file.\"~/.e2e-p-patch\" = \"read-only\"\n\
+             bash = \"cat ~/.e2e-p-patch\"\n"
+        );
+        let project = task_project(&toml);
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let run = parsed_run(&["min", "task", "run", "e2e-p-patch"]);
+        let declared = task::declared_task(root, &run.entry).expect("the task is declared");
+        let BoxCreate {
+            options,
+            run: box_run,
+            ..
+        } = run.activation(
+            declared.clone(),
+            task::run_command(run.verb.command(), &run.entry, &declared, &run.args)
+                .expect("the task resolves"),
+            boxes::core::policy::UserPolicy::default(),
+            ProxyHost::at(None, None),
+        );
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_owned()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let mut contribution = boxes::wire::request::WireContribution::default();
+        crate::put_session_entry(
+            &mut request,
+            &mut contribution,
+            &crate::SessionEntryCreate {
+                dir: root,
+                project_root: root,
+                entry: options.entry.as_deref(),
+                box_name: options.box_name.as_deref(),
+                selected: &crate::SelectedLoadouts::default(),
+                global: None,
+            },
+            box_run.as_ref(),
+        )
+        .unwrap_or_else(|error| panic!("{key}: the spec encodes: {error:#}"));
+        let entry = contribution.entry.expect("the run sends its entry");
+        assert_eq!(entry.patches, None, "{key}: no box patch for a task run");
+    }
+}
