@@ -37,8 +37,7 @@ pub enum WireSource {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WireOrientation {
     /// Human-readable display list of the active loadouts (comma-joined
-    /// names, `default (built-in)` for the zero-config fallback, `none`
-    /// with `--no-loadouts`). Empty means "unknown" — a peer that
+    /// names, or `none` when no loadout applies). Empty means "unknown" — a peer that
     /// predates the field — and seeds nothing, leaving the banner
     /// template's own `${MINIMAL_LOADOUTS:-…}` fallback to render.
     #[serde(default)]

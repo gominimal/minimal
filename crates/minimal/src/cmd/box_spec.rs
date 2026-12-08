@@ -1295,14 +1295,47 @@ fn expand_entry(
         None,
         super::box_verbs::selected_need_native_store(&selected),
     );
-    // BEP-104: the GitHub service of the box's own `uses` gives a grant only
-    // where the creation would, so the render shows what a creation does.
+    // BEP-104: the GitHub service of the box's own `uses` or a loadout's
+    // gives a grant only where the creation would, so the render shows what
+    // a creation does.
+    let uses = session_egress.as_ref().map(|egress| {
+        egress
+            .uses
+            .iter()
+            .cloned()
+            .chain(super::box_verbs::selected_loadout_uses(&selected))
+            .collect::<Vec<_>>()
+    });
     let service_facts = own_uses_facts(
         service_facts,
-        session_egress.as_ref().map(|egress| egress.uses.as_slice()),
+        uses.as_deref(),
         task_rooted,
         &bep::signin::HostKeychain,
     );
+    // BEP-108: a rule that decides the sign-in for the project decides a
+    // loadout's GitHub grant in the render too. An undecided sign-in renders
+    // as approved, because a start at a terminal asks for it.
+    let service_facts = match &session_egress {
+        Some(egress) => {
+            let mut approve = |_: &crate::credential_approval::Question| -> anyhow::Result<_> {
+                Ok(crate::credential_approval::Answer {
+                    approve: true,
+                    remember: false,
+                })
+            };
+            super::box_verbs::loadout_github_grant(
+                service_facts,
+                global,
+                &root,
+                Some(&entry.name),
+                &egress.uses,
+                &selected,
+                Some(&mut approve),
+            )?
+            .0
+        }
+        None => service_facts,
+    };
     let selected = crate::SelectedLoadouts {
         service_facts,
         ..selected
@@ -2233,8 +2266,8 @@ fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String
     }
 }
 
-/// `facts` with the GitHub grant of the box's own `uses` decided as the
-/// creation decides it (BEP-104). An entry rooted in `task`, a project type
+/// `facts` with the GitHub grant of `uses`, the box's own and its loadouts',
+/// decided as the creation decides it (BEP-104). An entry rooted in `task`, a project type
 /// that extends it included, is created on the task path, which takes no
 /// GitHub grant (#3679), and so does an entry whose `uses` was not read.
 /// `keychain` is read only for an entry the session path creates.
