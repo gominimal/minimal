@@ -1337,7 +1337,7 @@ mod tests {
     /// host `local0`) and one behind the default VM's (label `vm`, host
     /// `local-minvmd0`), both under `dir`. The servers must outlive the
     /// test's connections.
-    async fn two_providers(dir: &tempfile::TempDir) -> [minimald::test_harness::TestServer; 2] {
+    async fn two_providers(dir: &tempfile::TempDir) -> Vec<minimald::test_harness::TestServer> {
         let mut servers = Vec::new();
         for host_dir in ["local-minimald0", "local-minvmd0"] {
             let host_dir = dir.path().join("providers").join(host_dir);
@@ -1346,7 +1346,7 @@ mod tests {
             server.listen_on_uds(&host_dir.join("ssh.sock")).await;
             servers.push(server);
         }
-        servers.try_into().unwrap_or_else(|_| unreachable!())
+        servers
     }
 
     /// The gate for this build, under which the provider labelled `vm`
