@@ -321,6 +321,12 @@ case "${1:-}" in
             echo "error: unrecognized subcommand 'stop'" >&2
             exit 2
         fi
+        # $HOME/stop.fail: a plain stop fails for a reason other than live
+        # sessions, and the daemon keeps running.
+        if [ -f "$HOME/stop.fail" ] && [ "${2:-}" != "--force" ]; then
+            echo "error: stop failed" >&2
+            exit 1
+        fi
         if [ -f "$HOME/sessions.live" ] && [ "${2:-}" != "--force" ]; then
             echo "daemon has active sessions; pass --force to shut down anyway" >&2
             exit 1
@@ -359,6 +365,13 @@ case "${1:-}" in
             # $HOME/respawn.notty names a terminal file that goes away at the
             # respawn: the user answered once, then left.
             if [ -s "$HOME/respawn.notty" ]; then rm -f "$(cat "$HOME/respawn.notty")"; fi
+        fi
+        # $HOME/stop.fail.stops: a plain stop that stops the daemon, then
+        # exits non-zero, as a dropped connection on a stop that went
+        # through does.
+        if [ -f "$HOME/stop.fail.stops" ] && [ "${2:-}" != "--force" ]; then
+            echo "error: connection closed" >&2
+            exit 1
         fi
         ;;
     finalize-install)
@@ -2184,7 +2197,103 @@ stop
 stop --force" "$(cat "$HL8F/stop.calls")" \
         "the closing stop asks, then tries the force stop once (R5.5)"
     want_ok "a failed closing force stop is reported (R5.5)" \
-        grep -q "the daemon on build old may still be running; run 'min stop --force'" "$OUT"
+        grep -qF "warning: the stop failed, so the daemon still runs build old." "$OUT"
+    want_ok "a failed closing force stop names the force stop (R5.5)" \
+        grep -qxF "run 'min stop --force' to stop it. That ends every session in it." "$OUT"
+
+    # The version check finds a daemon of the old build with a session the
+    # pre-swap stop never saw, and the user answers no: nothing is forced.
+    # The binaries are already in place, so the install still succeeds, and
+    # the run warns and names the force stop.
+    HL8N="$root/hl8n"; mkdir -p "$HL8N"
+    stage_live_upgrade "$HL8N" liverespawndecline
+    rm -f "$HL8N/sessions.live"
+    printf 'stale\n' >"$HL8N/daemon.running"
+    : >"$HL8N/daemon.reconnect"
+    : >"$HL8N/respawn.sessions"
+    printf 'n\n' >"$root/tty-no8n"
+    TTY_FILE="$root/tty-no8n"
+    run liverespawndecline "$HL8N"
+    TTY_FILE=
+    check 0 "$rc" "a declined closing stop does not abort the install (#1143)"
+    want_ok "the closing stop asks (#1143)" grep -q "Continue?" "$OUT"
+    check "stop
+stop" "$(cat "$HL8N/stop.calls")" \
+        "a declined closing stop is never forced (#1143)"
+    want_ok "the session survives the declined closing stop (#1143)" test -f "$HL8N/sessions.live"
+    want_ok "a declined closing stop warns (#1143)" \
+        grep -qF "warning: the daemon has active sessions, so it still runs build old." "$OUT"
+    want_ok "a declined closing stop names the force stop (#1143)" \
+        grep -qxF "run 'min stop --force' to end those sessions and stop it now." "$OUT"
+    want_ok "a declined closing stop names the plain stop (#1143)" \
+        grep -qxF "run 'min stop' to stop it after those sessions end." "$OUT"
+    want_err "a declined closing stop does not suggest a rerun (#1143)" \
+        grep -q -- "--force-stop" "$OUT"
+    check "$h_minimald" "$(hash_file "$HL8N/bin/minimald")" "the declined upgrade still completes (#1143)"
+    # The no-terminal run above (HL8) prints the same warning.
+    want_ok "with no terminal, the closing stop warns (#1143)" \
+        grep -qxF "warning: the daemon has active sessions, so it still runs build old." "$root/out.liverespawnsession"
+
+    # A plain closing stop that fails for another reason, with no session
+    # reported, is not escalated to a force stop: the daemon still answers on
+    # the old build, so the run says the stop failed and names the force stop.
+    HL8S="$root/hl8s"; mkdir -p "$HL8S"
+    stage_live_upgrade "$HL8S" liverespawnstopfail
+    rm -f "$HL8S/sessions.live"
+    printf 'stale\n' >"$HL8S/daemon.running"
+    : >"$HL8S/daemon.reconnect"
+    : >"$HL8S/stop.fail"
+    run liverespawnstopfail "$HL8S"
+    check 0 "$rc" "an upgrade whose closing stop fails still exits 0 (#1143)"
+    check "stop
+stop --force
+stop" "$(cat "$HL8S/stop.calls")" \
+        "a closing stop that fails is not escalated to --force (#1143)"
+    want_ok "a failed closing stop is reported (#1143)" \
+        grep -qxF "warning: the stop failed, so the daemon still runs build old." "$OUT"
+    want_ok "a failed closing stop names the force stop (#1143)" \
+        grep -qxF "run 'min stop --force' to stop it. That ends every session in it." "$OUT"
+
+    # A closing stop that exits non-zero after it stopped the daemon (a
+    # dropped connection) is a stop that worked: the daemon a client
+    # respawns serves the new build, and nothing is reported.
+    HL8D="$root/hl8d"; mkdir -p "$HL8D"
+    stage_live_upgrade "$HL8D" liverespawnstopdrop
+    rm -f "$HL8D/sessions.live"
+    printf 'stale\n' >"$HL8D/daemon.running"
+    : >"$HL8D/daemon.reconnect"
+    : >"$HL8D/stop.fail.stops"
+    run liverespawnstopdrop "$HL8D"
+    check 0 "$rc" "an upgrade whose closing stop drops its connection exits 0 (#1143)"
+    want_err "a closing stop that worked is not reported as failed (#1143)" \
+        grep -q "the stop failed" "$OUT"
+    check "$h_minimald" "$(hash_file "$HL8D/daemon.running")" \
+        "the daemon the run leaves is the one just installed (#1143)"
+
+    # The version check compares the short versions, as the CLI's gate does.
+    # Two builds that differ only in the commit `min version` adds in
+    # parentheses are no skew, and the daemon is left alone.
+    HL8V="$root/hl8v"; mkdir -p "$HL8V"
+    stage_live_upgrade "$HL8V" shortversionmatch
+    rm -f "$HL8V/sessions.live"
+    printf 'v1 (aaaaaaaa)\n' >"$HL8V/minver.client"
+    printf 'v1 (dirty bbbbbbbb)\n' >"$HL8V/minver.server"
+    run shortversionmatch "$HL8V"
+    check 0 "$rc" "an upgrade with a daemon on the same short version exits 0 (#1143)"
+    want_err "a daemon on the same short version is not stopped (#1143)" \
+        grep -q "stopping a daemon" "$OUT"
+    check "stop" "$(cat "$HL8V/stop.calls")" \
+        "only the pre-swap stop runs when the short versions match (#1143)"
+    # A different short version is a skew, and the long one is shown.
+    HL8W="$root/hl8w"; mkdir -p "$HL8W"
+    stage_live_upgrade "$HL8W" shortversionskew
+    rm -f "$HL8W/sessions.live"
+    printf 'v1 (aaaaaaaa)\n' >"$HL8W/minver.client"
+    printf 'v0 (aaaaaaaa)\n' >"$HL8W/minver.server"
+    run shortversionskew "$HL8W"
+    check 0 "$rc" "an upgrade with a daemon on another short version exits 0 (#1143)"
+    want_ok "a daemon on another short version is stopped (#1143)" \
+        grep -qxF "stopping a daemon still running from build v0 (aaaaaaaa)" "$OUT"
 
     # A yes to the pre-swap question covers only the sessions it listed. A
     # session the client opens in the respawned daemon after that yes is one
@@ -2388,7 +2497,9 @@ stop" "$(cat "$HL12/stop.calls")" \
     run nativeadvice "$HL13"
     check 0 "$rc" "an upgrade that leaves the native daemon running exits 0 (R5.5)"
     want_ok "the advice names the native provider (R5.5)" \
-        grep -qF "run 'min --provider local stop' after those sessions end, or 'min --provider local stop --force' to end them now." "$OUT"
+        grep -qxF "run 'min --provider local stop --force' to end those sessions and stop it now." "$OUT"
+    want_ok "the advice names the native provider's plain stop (R5.5)" \
+        grep -qxF "run 'min --provider local stop' to stop it after those sessions end." "$OUT"
 
     # A `min` with `min host stop` has no bare `min stop`. The installer stops
     # each local host that runs with `min host stop <host>`, after its own
@@ -3081,7 +3192,10 @@ case_uninstall() {
     run u11_decline "$HU11" --uninstall
     TTY_FILE=
     check 1 "$rc" "declining aborts the uninstall"
-    want_ok "the abort reports nothing was removed" grep -q "nothing was removed" "$OUT"
+    want_ok "the abort reports nothing was removed" \
+        grep -qF "install: aborted: nothing was removed. The daemon is still running." "$OUT"
+    want_ok "the declined abort names --force-stop (#1143)" \
+        grep -qxF "to end the sessions, run the uninstall again with --force-stop." "$OUT"
     want_err "declining never force-stops" grep -qx "stop --force" "$HU11/stop.calls"
     want_ok "the record survives the abort" test -f "$HU11/xdg-state/minimal/installed"
     want_ok "the binaries survive the abort" test -f "$HU11/bin/minimald"
@@ -3095,6 +3209,10 @@ case_uninstall() {
     check 1 "$rc" "an unconfirmable uninstall aborts"
     want_ok "the abort names the escape hatch" grep -q -- "--force-stop" "$OUT"
     want_err "nothing is asked without a terminal" grep -q "Continue?" "$OUT"
+    want_ok "the unconfirmable abort reports nothing was removed (#1143)" \
+        grep -qxF "install: aborted: nothing was removed. The daemon is still running." "$OUT"
+    check 1 "$(grep -c -- "--force-stop" "$OUT")" \
+        "the unconfirmable abort names --force-stop once (#1143)"
     want_ok "the record survives the abort" test -f "$HU12/xdg-state/minimal/installed"
 
     # --force-stop skips the question and the graceful stop entirely.
@@ -3109,16 +3227,56 @@ case_uninstall() {
     want_ok "--force-stop force-stops" grep -qx "stop --force" "$HU13/stop.calls"
     want_err "uninstall removed the binaries" test -e "$HU13/bin/minimald"
 
-    # --dry-run announces the stop and stops nothing.
+    # --dry-run announces the stop of a running daemon and stops nothing.
     HU14="$root/hu14"; mkdir -p "$HU14"
     run u14_install "$HU14"
     : >"$HU14/sessions.live"
+    printf 'running\n' >"$HU14/daemon.running"
     rm -f "$HU14/stop.calls"
     run u14_dry "$HU14" --uninstall --dry-run
     check 0 "$rc" "uninstall --dry-run with a live daemon exits 0"
     want_ok "dry-run announces the stop" grep -q "would stop the running daemon" "$OUT"
     want_err "dry-run stops nothing" test -e "$HU14/stop.calls"
     want_ok "dry-run keeps minimald" test -f "$HU14/bin/minimald"
+
+    # With no daemon running, --dry-run claims no stop (#1143).
+    HU14N="$root/hu14n"; mkdir -p "$HU14N"
+    run u14n_install "$HU14N"
+    rm -f "$HU14N/stop.calls" "$HU14N/daemon.running"
+    run u14n_dry "$HU14N" --uninstall --dry-run
+    check 0 "$rc" "uninstall --dry-run with no daemon exits 0 (#1143)"
+    want_err "dry-run with no daemon claims no stop (#1143)" grep -q "would stop" "$OUT"
+    want_err "dry-run with no daemon stops nothing (#1143)" test -e "$HU14N/stop.calls"
+
+    # A force stop that fails while the daemon still answers aborts the
+    # uninstall before anything is removed: with `min` gone, the user could
+    # no longer stop the daemon (#1143).
+    HUFS="$root/hufs"; mkdir -p "$HUFS"
+    run ufs_install "$HUFS"
+    : >"$HUFS/sessions.live"
+    : >"$HUFS/stopforce.fail"
+    printf 'running\n' >"$HUFS/daemon.running"
+    rm -f "$HUFS/stop.calls"
+    run ufs_stuck "$HUFS" --uninstall --force-stop
+    check 1 "$rc" "an uninstall whose daemon does not stop aborts (#1143)"
+    want_ok "the failed stop is reported (#1143)" \
+        grep -qxF "install: aborted: nothing was removed. The daemon is still running." "$OUT"
+    want_ok "the failed stop names the force stop (#1143)" \
+        grep -qxF "the stop failed. Run 'min stop --force', then run the uninstall again." "$OUT"
+    want_ok "min is kept while the daemon runs (#1143)" test -f "$HUFS/bin/min"
+    want_ok "the record is kept while the daemon runs (#1143)" \
+        test -f "$HUFS/xdg-state/minimal/installed"
+
+    # The same failed force stop with no daemon answering is nothing to stop,
+    # and the uninstall goes on.
+    HUFN="$root/hufn"; mkdir -p "$HUFN"
+    run ufn_install "$HUFN"
+    : >"$HUFN/stopforce.fail"
+    rm -f "$HUFN/stop.calls" "$HUFN/daemon.running"
+    run ufn_nodaemon "$HUFN" --uninstall --force-stop
+    check 0 "$rc" "a failed force stop with no daemon running does not stop the uninstall (#1143)"
+    want_err "no failure is reported when no daemon runs (#1143)" grep -q "the stop failed" "$OUT"
+    want_err "the uninstall removed min (#1143)" test -e "$HUFN/bin/min"
 
     # A daemon with no sessions stops gracefully on a plain uninstall: no
     # question, no --force.

@@ -966,10 +966,16 @@ do_uninstall() {
     # version skew. Same escalation as the upgrade swap: graceful stop, consent
     # on the terminal if sessions are live, --force after. Uninstall and the
     # upgrade share the once-guard, so a `min` removed here stays removed.
+    # A daemon that is still running after the stop aborts the uninstall
+    # before anything is removed: with `min` gone, nothing the user has left
+    # can stop it. The dry run names the stop only when a daemon answers.
     if [ "$dry_run" -eq 1 ]; then
-        say "  would stop the running daemon (it is stopped on the real run)"
+        if [ -x "$bindir/min" ] && daemon_answers; then
+            say "  would stop the running daemon (it is stopped on the real run)"
+        fi
     else
-        stop_running_daemon || die "aborted: the daemon is still running; nothing was removed"
+        stop_running_daemon || uninstall_stop_abort
+        [ "$daemon_still_running" -eq 0 ] || uninstall_stop_abort
     fi
 
     # Before the walk (which deletes `min` and the shipped loader), offer to
@@ -1282,7 +1288,7 @@ stop_command() {
         esac
         printf 'min host stop%s %s' "${1:+ $1}" "$_sh"
     else
-        printf '%s stop%s' "$_stale_min" "${1:+ $1}"
+        printf '%s stop%s' "${_stale_min:-min}" "${1:+ $1}"
     fi
 }
 
@@ -1320,6 +1326,7 @@ confirm_force_stop() {
             ;;
     esac
     say ""
+    stop_question_asked=0
     if ! (exec <"$_tty") 2>/dev/null; then
         if [ "${1:-pre}" = post ]; then
             say "there is no terminal to confirm on."
@@ -1335,6 +1342,7 @@ confirm_force_stop() {
         say "The uninstall keeps your boxes and their files. Only --purge deletes them."
     fi
     printf 'Stopping the daemon ends %s. Continue? [y/N] ' "$_ends" >&2
+    stop_question_asked=1
     _ans=
     read -r _ans <"$_tty" || _ans=
     case "$_ans" in
@@ -1434,8 +1442,49 @@ stop_running_daemon() {
                 return 1
                 ;;
         esac
+        # A failed stop with no daemon answering is the ordinary "nothing to
+        # stop" (no daemon, a `min` too old to stop). One that answers is
+        # still running: the uninstall must not remove `min` under it.
+        if daemon_answers; then
+            daemon_still_running=1
+        fi
     fi
     return 0
+}
+
+# Set when the force stop failed and a daemon still answers.
+daemon_still_running=0
+# Set by confirm_force_stop when it asked on the terminal, so a refusal can
+# tell a declined question from one it could not ask.
+stop_question_asked=0
+
+# Succeeds when a daemon the `min` on disk talks to is running. A `min` with
+# `min host stop` lists its local hosts. An older one runs `min version`,
+# which never starts a daemon and prints a server line only when one answers.
+daemon_answers() {
+    if min_has_host_stop; then
+        _da="$(live_hosts)" || return 1
+        [ -n "$_da" ]
+    else
+        "$bindir/min" version </dev/null 2>/dev/null | grep -q '^Server: '
+    fi
+}
+
+# Ends an uninstall whose daemon stop was refused or failed, before anything
+# is removed, and names the next step for the cause.
+uninstall_stop_abort() {
+    say "install: aborted: nothing was removed. The daemon is still running."
+    if [ "$daemon_still_running" -eq 1 ]; then
+        say "the stop failed. Run '$(stop_command --force)', then run the uninstall again."
+    elif [ "$stop_question_asked" -eq 1 ]; then
+        case "${_stop_out:-}" in
+            *"$boxes_unknown_msg"*)
+                say "to stop the daemon and every box that runs, run the uninstall again with --force-stop." ;;
+            *)
+                say "to end the sessions, run the uninstall again with --force-stop." ;;
+        esac
+    fi
+    exit 1
 }
 
 # Why the pre-swap stop refuses when `min host list` fails: with no host
@@ -1857,7 +1906,9 @@ installed=0 skipped=0
 # graceful again. A graceful stop refused for live sessions asks
 # on the terminal, as the pre-swap stop does. Declined, or with no terminal to
 # ask on, it leaves the daemon running and says how to stop it: the swaps are
-# done, so the install itself still succeeds.
+# done, so the install itself still succeeds. A stop that fails for any other
+# reason is never escalated to a force stop: if the daemon still answers on
+# the old build, the run says so and names the stop.
 #
 # The new `min` must reach the daemon the old one ran. On Linux a `min` from
 # before MIN_PROVIDER always ran the native daemon, and a new `min` with no
@@ -1880,35 +1931,56 @@ stop_stale_daemon() {
 
 stop_stale_daemon_now() {
     _stale_min="min${stale_provider:+ --provider $stale_provider}"
-    _vout="$("$bindir/min" version 2>&1 </dev/null)" || _vout=
-    _cv="$(printf '%s\n' "$_vout" | sed -n 's/^Client: minimal //p')"
-    _sv="$(printf '%s\n' "$_vout" | sed -n 's/^Server: minimald //p')"
-    [ -n "$_cv" ] && [ -n "$_sv" ] && [ "$_cv" != "$_sv" ] || return 0
+    _sv="$(skewed_daemon_version)" || return 0
     say "stopping a daemon still running from build $_sv"
     if [ "$force_stop" -eq 0 ] && { [ "$daemon_stop_consent" -eq 0 ] || ! sessions_seen_pre_swap; }; then
+        # The plain stop goes first. Only its refusal for live sessions (or
+        # for boxes it could not list) asks before a force stop: a force
+        # stop ends sessions, and no other failure is the user's consent.
         if _stop_out="$(min_stop 2>&1)"; then
             return 0
         fi
         case "$_stop_out" in
             *"$sessions_live_msg"*|*"$boxes_unknown_msg"*)
                 if confirm_force_stop post "$_stop_out"; then
-                    force_stop_stale "$_sv"
+                    force_stop_stale
                     return 0
                 fi
+                # Declined, or no terminal to ask on. The binaries are in
+                # place, so the install goes on and says how to stop it.
                 case "$_stop_out" in
                     *"$boxes_unknown_msg"*)
-                        say "the daemon did not list its boxes, so it is still running build $_sv." ;;
+                        say "warning: the daemon did not list its boxes, so it still runs build $_sv."
+                        say "run '$(stop_command --force)' to stop it now. That ends every box that runs in it."
+                        ;;
                     *)
-                        say "the daemon has active sessions, so it is still running build $_sv." ;;
+                        say "warning: the daemon has active sessions, so it still runs build $_sv."
+                        say "run '$(stop_command --force)' to end those sessions and stop it now."
+                        say "run '$(stop_command)' to stop it after those sessions end."
+                        ;;
                 esac
-                say "run '$(stop_command)' after those sessions end, or '$(stop_command --force)' to end them now."
                 return 0
                 ;;
         esac
-        # Any other failure falls through to the force stop, as the pre-swap
-        # stop does: no live sessions were reported, so none are at risk.
+        # Any other failure: the stop may still have worked (a dropped
+        # connection on a stop that went through), so ask the daemon again.
+        stale_stop_failed
+        return 0
     fi
-    force_stop_stale "$_sv"
+    force_stop_stale
+}
+
+# The build the running daemon reports when it differs from the new `min`'s,
+# in the long form `min version` prints. Fails when no daemon answers or the
+# builds match. The two are compared in the short form, the one the CLI's
+# version gate compares: the long form adds the commit of a dev build in
+# parentheses, and two builds that differ only there are no skew to the gate.
+skewed_daemon_version() {
+    _vout="$("$bindir/min" version 2>&1 </dev/null)" || _vout=
+    _cv="$(printf '%s\n' "$_vout" | sed -n 's/^Client: minimal //p')"
+    _skv="$(printf '%s\n' "$_vout" | sed -n 's/^Server: minimald //p')"
+    [ -n "$_cv" ] && [ -n "$_skv" ] && [ "${_cv%% (*}" != "${_skv%% (*}" ] || return 1
+    printf '%s\n' "$_skv"
 }
 
 # Succeeds when every live session the daemon lists now was in the list the
@@ -1922,11 +1994,19 @@ sessions_seen_pre_swap() {
 }
 
 # The post-swap force stop. It follows a "stopping a daemon" line, so a failed
-# stop is reported rather than left looking like success: a daemon of the old
-# build may still be serving, and the user is told how to stop it.
+# stop is reported rather than left looking like success.
 force_stop_stale() {
     min_stop --force >/dev/null 2>&1 && return 0
-    say "the daemon on build $1 may still be running; run '$(stop_command --force)'"
+    stale_stop_failed
+}
+
+# A post-swap stop that exited non-zero. When the daemon still answers on
+# another build, say so and name the stop: the install still succeeds, since
+# the binaries are in place. When it no longer answers, the stop worked.
+stale_stop_failed() {
+    _fsv="$(skewed_daemon_version)" || return 0
+    say "warning: the stop failed, so the daemon still runs build $_fsv."
+    say "run '$(stop_command --force)' to stop it. That ends every session in it."
 }
 
 # Set once the pre-swap stop has run and the first executable is about to be

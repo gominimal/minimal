@@ -450,8 +450,10 @@ pre-swap stop ends. That daemon runs from the binaries that the installer is
 replacing. An install can also start with no `min` on disk, so no pre-swap stop
 runs. The installer runs `<bin>/min version` with the newly installed `min`. It
 stops the daemon only when the daemon reports a version and that version is not
-the client's. When the versions match, or no daemon answers, it stops nothing
-and prints nothing.
+the client's. It compares the short versions, as the version gate of `min`
+does, so two builds that differ only in the commit that the long version adds
+match. When the versions match, or no daemon answers, it stops nothing and
+prints nothing.
 
 This **post-swap stop** never ends a session without consent. A session can
 open in a respawned daemon while the run continues. The stop is graceful unless
@@ -468,9 +470,10 @@ to end them now. It fills in the host when one host runs. An older `min` gets
 `min stop` and `min stop --force` in this advice. The advice never says to
 rerun the installer, which cannot do this stop, because a rerun replaces
 nothing. The upgrade still succeeds. Any other failure of the graceful stop
-falls through to the forced stop, as the pre-swap stop does. When the forced
-stop of the post-swap stop fails, the installer says the old daemon can still
-be running and names the forced stop command.
+never leads to the forced stop. When the graceful stop or the forced stop
+fails and the daemon still reports a different build, the installer says that the
+stop failed and names the forced stop command. When the daemon no longer
+answers, the stop worked, and the installer prints nothing.
 
 The post-swap stop also runs when the run dies after the pre-swap stop, for
 example on a failed download or checksum of a later component. The installer

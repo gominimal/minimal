@@ -67,6 +67,11 @@ Note: an upgrade that replaces a Minimal program stops the Minimal daemon,
 which ends any active sessions. The next `min` command that needs the daemon
 starts it again. When sessions are running, the installer lists them and asks
 on your terminal before ending them. If you answer no, nothing changes.
+A daemon can also still run the old build after the installer replaces the
+programs, for example when a `min` command started it again during the
+upgrade. When that daemon has sessions, the installer asks again. If you
+answer no, or no terminal is there to ask on, the upgrade finishes and the old
+daemon keeps running. The installer prints the command that stops it.
 A scripted upgrade can skip the question. Set `MINIMAL_INSTALL_FORCE_STOP=1`,
 or give the installer the flag:
 
@@ -329,7 +334,14 @@ curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- -
 This removes every file a previous install placed, including the shell
 integration. It stops your boxes and keeps them. Their files stay in the
 state directory of Minimal, and a later install of Minimal 0.8 or later finds
-them again. It accepts these flags:
+them again.
+
+The uninstall stops the Minimal daemon before it removes anything. When
+sessions are running, it lists them and asks on your terminal before ending
+them. If you answer no, there is no terminal to ask on, or the daemon does not
+stop, the uninstall removes nothing and prints the next step.
+
+The uninstall accepts these flags:
 
 - `--force` also removes files that you changed.
 - `--purge` also deletes the data, state and cache directories of Minimal.
@@ -337,4 +349,5 @@ them again. It accepts these flags:
   and asks before it deletes them. Without a terminal, it deletes them only
   with `--yes`.
 - `--yes` answers the `--purge` question with yes.
+- `--force-stop` ends running sessions without the question.
 - `--dry-run` shows what the command removes, and removes nothing.
