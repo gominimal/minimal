@@ -1282,6 +1282,7 @@ fn expand_entry(
                 .clone(),
         ),
         service_facts: mfile::expand::ServiceFacts::default(),
+        left_out_grants: std::collections::BTreeSet::new(),
     };
     // The store is probed only when a selected loadout names a stored secret.
     let service_facts = super::box_verbs::service_facts_for(

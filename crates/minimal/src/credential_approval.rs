@@ -535,6 +535,40 @@ fn by(source: &Source, tables: &Tables<'_>) -> String {
     }
 }
 
+/// The decision that `tables` give `credential` for `project`, as
+/// [`approve`] decides it.
+#[must_use]
+pub fn decision_for(credential: &Credential, project: &Project, tables: &Tables<'_>) -> Decision {
+    let place_user = tables.policy_path.display().to_string();
+    let place_org = tables.organization_path.display().to_string();
+    let table_list = [
+        Table {
+            place: &place_user,
+            rules: tables.user,
+        },
+        Table {
+            place: &place_org,
+            rules: tables.organization,
+        },
+    ];
+    decide(&table_list, credential, project)
+}
+
+/// Who gave a decision from `source`, in words: a rule, a default, or the
+/// user policy file when nothing speaks.
+#[must_use]
+pub fn decided_by(source: &Source, tables: &Tables<'_>) -> String {
+    by(source, tables)
+}
+
+/// Whether a rule can name the root of `project`: one exact path, with none
+/// of the characters a rule reads as a pattern (BEP-106).
+#[must_use]
+pub fn rule_can_name(project: &Project) -> bool {
+    let root = project.main_root.as_ref().unwrap_or(&project.root);
+    boxes::credential_rules::resolve_project(&root.display().to_string(), Path::new("/")).is_some()
+}
+
 /// Approve every credential of `secrets` for `project`, or refuse the
 /// creation (BEP-105, BEP-107, BEP-108).
 ///
@@ -589,9 +623,7 @@ pub fn approve(
     }
     let shown_root = project.main_root.as_ref().unwrap_or(&project.root);
     // A rule can name a root only when it is one exact path (BEP-106).
-    let nameable =
-        boxes::credential_rules::resolve_project(&shown_root.display().to_string(), Path::new("/"))
-            .is_some();
+    let nameable = rule_can_name(project);
     let asker_of = |variables: &[String]| -> Asker {
         let mut found = Asker::default();
         for variable in variables {
