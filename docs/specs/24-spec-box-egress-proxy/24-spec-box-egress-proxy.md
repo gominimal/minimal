@@ -1374,6 +1374,10 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p minimal a_run_that_cannot_ask_leaves_out_an_undecided_grant_it_did_not_declare
     <!-- unwanted; a run prints its lines before no box shell, so the note stays on screen. The note names the credential, what gave it, and why it is undecided, and gives the rule that approves it unless a rule asks at every creation or no rule can name the project path. A credential that the entry's own table or the project's `[secrets]` declares keeps the exit-2 refusal above, as the project wrote it. The left-out grant is out of the checks, the mint and the stored spec alike (BOX-244). The exact text is pinned in the test -->
+  - WHEN the decision of BEP-107 is `ask` because the organization's table says `ask`, and no rule with `@effect("ask")` of the user's policy matches, THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
+    tier:   T0
+    verify: cargo nextest run -p minimal organization_ask_offers_no_permanent_allow
+    <!-- event-driven; spec 32, UPOL-235. A `permit` that the user remembers would not change the outcome, because the organization's `ask` still holds -->
   - THE SYSTEM SHALL check that the user holds the credential of a grant, by BEP-104, before it asks or refuses under BEP-108.
     tier:   T0
     verify: cargo nextest run -p minimal missing_credential_refuses_before_approval_is_asked
@@ -1389,7 +1393,7 @@ Setting secrets
   - WHERE the person chooses to remember the answer, THE SYSTEM SHALL tell the person in the question that the answer applies to later creations in that project for that credential, and that `min` writes it to the user policy file.
     tier:   T0
     verify: cargo nextest run -p minimal approval_question_states_where_remembered_answer_is_kept
-  - THE SYSTEM SHALL NOT let `--yes` answer the question.
+  - THE SYSTEM SHALL NOT let `--yes` answer the question, and SHALL refuse the creation with exit 2 as it does with no terminal.
     tier:   T0
     verify: cargo nextest run -p minimal yes_flag_does_not_approve_a_credential
     <!-- ubiquitous; the flag would approve a credential for the project of any script -->
