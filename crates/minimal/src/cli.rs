@@ -2552,12 +2552,6 @@ pub struct InitArgs {
     /// Append a task entry with this name (the same as <ENTRY> --type task)
     #[arg(long, value_name = "NAME")]
     pub task: Option<String>,
-    /// Append an agent entry with this name (the same as <ENTRY> --type agent)
-    #[arg(long, value_name = "NAME")]
-    pub agent: Option<String>,
-    /// Append a service entry with this name (the same as <ENTRY> --type service)
-    #[arg(long, value_name = "NAME")]
-    pub service: Option<String>,
 }
 
 #[derive(Debug, Args)]

@@ -4315,28 +4315,39 @@ fn project_type_entry_starts_by_its_root() {
         "Cannot start check as a session. Its entry in minimal.toml has the type \"ci\"."
     );
 
-    // Another built-in root is refused by `min box start` with exit 2.
+    // BOX-063: another built-in root is refused by `min box start` as
+    // invalid configuration, exit 3, with the text `min box spec` gives.
     for (toml, text) in [
         (
             "[box_types.helper]\nextends = \"agent\"\n\n[boxes.bot]\ntype = \"helper\"\n",
-            "Cannot start bot. Its entry in minimal.toml has the type \"helper\", which \
-             extends the built-in type \"agent\". min box start starts only entries whose type \
-             is session or task, or a [box_types] type that extends one of them.",
+            "`[boxes.bot]` has the type `helper`, which extends `agent`. A box of type \
+             `agent` is not supported yet. The other entries of minimal.toml are not affected.",
         ),
         (
             "[boxes.bot]\ntype = \"agent\"\n",
-            "Cannot start bot. Its entry in minimal.toml has the type \"agent\". min box \
-             start starts only entries whose type is session or task, or a [box_types] type \
-             that extends one of them.",
+            "`[boxes.bot]` has the type `agent`. A box of type `agent` is not supported yet. \
+             The other entries of minimal.toml are not affected.",
+        ),
+        (
+            "[services.bot]\n",
+            "`[services.bot]` has the type `service`. A box of type `service` is not supported \
+             yet. The other entries of minimal.toml are not affected.",
         ),
     ] {
-        let refusal = refused_start(StartVerb::Box, toml, "bot");
+        let error = plan_start(
+            &typed_start(StartVerb::Box, Some("bot")),
+            &start_entries(toml),
+            true,
+        )
+        .expect_err("the start is refused");
+        let invalid = error
+            .downcast_ref::<crate::ProjectFileInvalid>()
+            .unwrap_or_else(|| panic!("{toml}: {error:#}"));
         assert!(
-            matches!(refusal, StartEntryRefusal::UnsupportedType { .. }),
-            "{toml}: {refusal:?}"
+            matches!(&invalid.error, mfile::Error::BoxType(e) if matches!(**e, mfile::box_types::BoxTypeError::Unsupported { .. })),
+            "{toml}: {error:#}"
         );
-        assert_eq!(refusal.exit_code(), 2, "{toml}");
-        assert_eq!(refusal.to_string(), text, "{toml}");
+        assert_eq!(invalid.error.to_string(), text, "{toml}");
     }
 
     // A type that does not resolve, and a missing type, are invalid
@@ -24063,7 +24074,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         ["NAME", "SOURCE", "EXTENDS", "BUILT-IN", "TYPE"],
         "{text}"
     );
-    let mut expected: Vec<Vec<&str>> = mfile::box_types::BUILTIN_BOX_TYPES
+    let mut expected: Vec<Vec<&str>> = mfile::expand::EXPANDABLE_ROOTS
         .iter()
         .map(|t| vec![*t, "builtin", "-", *t])
         .collect();
@@ -24094,7 +24105,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     let text = String::from_utf8(out).unwrap();
     assert_eq!(
         text.lines().count(),
-        1 + mfile::box_types::BUILTIN_BOX_TYPES.len(),
+        1 + mfile::expand::EXPANDABLE_ROOTS.len(),
         "{text}"
     );
     assert!(!text.contains("project"), "{text}");
@@ -24391,7 +24402,7 @@ fn type_show_names_the_type_and_source_of_each_value() {
     let project = project_with_box_types();
     let globals = type_globals(project.path());
 
-    for name in mfile::box_types::BUILTIN_BOX_TYPES {
+    for name in mfile::expand::EXPANDABLE_ROOTS {
         let text = type_show(&globals, name, None).expect("a built-in type shows");
         for line in [
             format!("Name:           {name}\n"),
@@ -24402,6 +24413,28 @@ fn type_show_names_the_type_and_source_of_each_value() {
             assert!(text.contains(&line), "missing {line:?}\n{text}");
         }
         assert!(!text.contains("Extends:"), "{text}");
+    }
+    // BOX-063: a built-in type that this release does not create a box of
+    // is refused with exit 3, not shown.
+    for name in ["agent", "service", "build", "container-build"] {
+        let err = type_show(&globals, name, None).expect_err("refused");
+        assert!(
+            err.downcast_ref::<cmd::types::BoxTypeUnsupported>()
+                .is_some(),
+            "{name}: {err:#}"
+        );
+        assert_eq!(cmd::types::BoxTypeUnsupported::EXIT_CODE, 3);
+        let expected = if name == "build" {
+            "min makes a box of type `build` for each package build, and never from an entry \
+             in minimal.toml. Run `min type list` to see the box types."
+                .to_owned()
+        } else {
+            format!(
+                "A box of type `{name}` is not supported yet. Run `min type list` to see the box \
+                 types."
+            )
+        };
+        assert_eq!(err.to_string(), expected, "{name}");
     }
 
     // A project type names the type and the source of every value, from the
@@ -24500,6 +24533,17 @@ fn type_commands_refuse_invalid_project_types_with_exit_3() {
             );
         }
         assert!(out.is_empty(), "{kind}: a refusal writes nothing to stdout");
+        // BCLI-020: a built-in type this release creates no box of is
+        // refused for itself, before the project is read, so a broken
+        // project does not hide the reason.
+        for name in ["agent", "service", "build", "container-build"] {
+            let err = type_show(&globals, name, None).expect_err("refused");
+            assert!(
+                err.downcast_ref::<cmd::types::BoxTypeUnsupported>()
+                    .is_some(),
+                "{kind}: {name}: {err:#}"
+            );
+        }
     }
     assert_eq!(cmd::types::BoxTypesInvalid::EXIT_CODE, 3);
 }
@@ -24612,7 +24656,7 @@ fn type_output_json_writes_type_objects() {
     let list: serde_json_lenient::Value =
         serde_json_lenient::from_str(&type_list(&globals, Some(TypeOutputFormat::Json))).unwrap();
     let rows = list.as_array().expect("an array");
-    assert_eq!(rows.len(), mfile::box_types::BUILTIN_BOX_TYPES.len() + 2);
+    assert_eq!(rows.len(), mfile::expand::EXPANDABLE_ROOTS.len() + 2);
     for row in rows {
         assert_eq!(row["schema"], "min/v1/type", "{row}");
     }
@@ -24733,7 +24777,7 @@ fn type_output_toml_writes_type_tables() {
     let list: toml::Table = toml::from_str(&type_list(&globals, Some(TypeOutputFormat::Toml)))
         .expect("the list is TOML");
     let rows = list["types"].as_array().expect("a [[types]] array");
-    assert_eq!(rows.len(), mfile::box_types::BUILTIN_BOX_TYPES.len() + 2);
+    assert_eq!(rows.len(), mfile::expand::EXPANDABLE_ROOTS.len() + 2);
     for row in rows {
         assert_eq!(row["schema"].as_str(), Some("min/v1/type"), "{row}");
     }
@@ -25250,7 +25294,7 @@ async fn spec_type_init_end_to_end() {
         .lines()
         .map(|line| line.split_whitespace().collect())
         .collect();
-    for builtin in mfile::box_types::BUILTIN_BOX_TYPES {
+    for builtin in mfile::expand::EXPANDABLE_ROOTS {
         assert!(
             rows.contains(&vec![builtin, "builtin", "-", builtin]),
             "{ran}"

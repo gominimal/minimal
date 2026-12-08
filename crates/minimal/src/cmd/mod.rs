@@ -56,7 +56,7 @@ pub use project::*;
 pub use secret::SecretRuleConflict;
 pub use secret::{cmd_secret_list, cmd_secret_rm, cmd_secret_set};
 pub use session::*;
-pub use types::{BoxTypeNotFound, BoxTypesCause, BoxTypesInvalid};
+pub use types::{BoxTypeNotFound, BoxTypeUnsupported, BoxTypesCause, BoxTypesInvalid};
 
 pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
     // A command with no `--provider` takes `MIN_PROVIDER`, then the
