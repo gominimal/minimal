@@ -1503,6 +1503,12 @@ daemon_check_command() {
 # Ends an uninstall whose daemon stop was refused or failed, before anything
 # is removed, and names the next step for the cause.
 uninstall_stop_abort() {
+    # A failed `min host list` found no daemon to stop, so whether one runs
+    # is unknown. hosts_unknown_refusal already named the check.
+    if [ "$hosts_unknown_refused" -eq 1 ]; then
+        say "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs."
+        exit 1
+    fi
     if [ "$daemon_still_running" = unknown ]; then
         say "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs."
         say "the stop failed. Run '$(daemon_check_command)' to see whether the daemon runs."
@@ -1534,7 +1540,9 @@ declined_stop_hint() {
 
 # Why the pre-swap stop refuses when `min host list` fails: with no host
 # list, this run cannot find the daemon to stop.
+hosts_unknown_refused=0
 hosts_unknown_refusal() {
+    hosts_unknown_refused=1
     say ""
     say "warning: 'min host list' failed, so this run cannot find the daemon to stop."
     say "run '$bindir/min host list' to see why."
@@ -2190,8 +2198,12 @@ while read -r comp _ _ _ want kind dest src; do
         bin|lib)
             stop_running_daemon || {
                 rm -f "$tmp"
-                say "install: aborted: no executables were replaced. The daemon is still running."
-                declined_stop_hint install
+                if [ "$hosts_unknown_refused" -eq 1 ]; then
+                    say "install: aborted: no executables were replaced. This run cannot tell whether the daemon still runs."
+                else
+                    say "install: aborted: no executables were replaced. The daemon is still running."
+                    declined_stop_hint install
+                fi
                 exit 1
             }
             # A failed copy aborts after the stop above. The trap only stops

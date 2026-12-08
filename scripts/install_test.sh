@@ -2703,6 +2703,12 @@ stop" "$(cat "$HL12/stop.calls")" \
             test -e "$HS9/stop.calls"
         want_err "the hosts abort adds no rerun line ${_hl_args:-graceful} (#1143)" \
             grep -q "run the install again" "$OUT"
+        want_ok "the hosts abort says it cannot tell whether the daemon runs ${_hl_args:-graceful} (#1143)" \
+            grep -qxF "install: aborted: no executables were replaced. This run cannot tell whether the daemon still runs." "$OUT"
+        want_err "the hosts abort does not claim the daemon runs ${_hl_args:-graceful} (#1143)" \
+            grep -q "The daemon is still running" "$OUT"
+        check 1 "$(grep -c "min host list' to see" "$OUT")" \
+            "the hosts abort names the min host list check once ${_hl_args:-graceful} (#1143)"
         check "stale" "$(cat "$HS9/bin/minimald")" \
             "nothing is installed when the hosts are not listed ${_hl_args:-graceful} (BCLI-042)"
     done
@@ -3401,6 +3407,31 @@ case_uninstall() {
     want_ok "the dry run says it cannot tell whether a daemon runs (#1143)" \
         grep -qxF "  would stop the daemon if one is running (this run cannot tell whether one is)" "$OUT"
     want_err "the dry run stops nothing (#1143)" test -e "$HUFD/stop.calls"
+
+    # A host listing that fails before the stop finds no daemon to stop: the
+    # uninstall aborts, says it cannot tell whether the daemon runs, and
+    # never claims it does (#1143).
+    for _hl_args in "" --force-stop; do
+        HUHL="$root/huhl${_hl_args}"; mkdir -p "$HUHL"
+        run "uhl_install${_hl_args}" "$HUHL"
+        write_min_stub "$HUHL/bin/min" host-stop
+        : >"$HUHL/host.running"
+        : >"$HUHL/hostlist.fail"
+        rm -f "$HUHL/stop.calls"
+        # shellcheck disable=SC2086 # empty or one word on purpose
+        run "uhl_unlisted${_hl_args}" "$HUHL" --uninstall $_hl_args
+        check 1 "$rc" "an uninstall whose hosts are not listed aborts ${_hl_args:-graceful} (#1143)"
+        want_ok "the uninstall hosts abort says it cannot tell ${_hl_args:-graceful} (#1143)" \
+            grep -qxF "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs." "$OUT"
+        want_err "the uninstall hosts abort does not claim the daemon runs ${_hl_args:-graceful} (#1143)" \
+            grep -q "The daemon is still running" "$OUT"
+        check 1 "$(grep -c "min host list' to see" "$OUT")" \
+            "the uninstall hosts abort names the min host list check once ${_hl_args:-graceful} (#1143)"
+        want_err "no host is stopped when the hosts are not listed ${_hl_args:-graceful} (#1143)" \
+            test -e "$HUHL/stop.calls"
+        want_ok "min is kept when the hosts are not listed ${_hl_args:-graceful} (#1143)" \
+            test -f "$HUHL/bin/min"
+    done
 
     # A daemon with no sessions stops gracefully on a plain uninstall: no
     # question, no --force.
