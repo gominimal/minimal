@@ -478,6 +478,9 @@ fn every_create_session_asserts_the_daemon_build() {
             "task.rs::task_box_network_flags_reach_the_create_request = asserts nothing",
             // A unit test's request, never sent: it checks the stored spec.
             "task.rs::task_type_entry_run_takes_its_type_network = asserts nothing",
+            // A unit test's request, never sent: it checks that a task run
+            // puts no box patches on its create request.
+            "tests.rs::a_task_run_sends_no_patches_on_its_create_request = asserts nothing",
             // A unit test's request, never sent: it reads the spec a
             // `min box start` stores, and only that spec reaches the daemon.
             "tests.rs::box_start_detach_then_wait_copies_declared_file_exports = asserts nothing",
