@@ -184,6 +184,50 @@ the files but no repository. The agent cannot commit there, and
 [The git remote helper](../reference/cli-min.md#git-push-min---the-git-remote-helper)
 describes fetch and push over `min://`.
 
+## Run the agent as a task
+
+A [task](./tasks.md) runs one command in a box of its own, with no terminal.
+This task entry runs `claude -p` with a prompt that you give on the command
+line:
+
+```toml
+[tasks.agent]
+packages = ["base", "git", "claude"]
+args.prompt = "string"
+exec = "claude -p %{prompt}"
+network = { uses = ["claude-code", "claude-code-oauth-token"] }
+```
+
+Run it on the host:
+
+```shell
+min task run agent --prompt "fix the failing test in src/lib.rs"
+```
+
+The box holds a copy of the project at `/workbench`, and Claude Code works
+there. Claude Code writes its answer to the standard output of
+`min task run`, and the command exits with the exit code of Claude Code. The
+prompt reaches `claude` as one argument, whatever spaces or shell syntax it
+holds. [`args`](../reference/tasks.md#args) describes task arguments.
+
+The box stays when the task ends. `min task list` lists task boxes.
+`min box show <box>` shows the box, and `min box rm <box>` removes it. With
+`--detach`, `min task run` prints the box's id and returns at once. Then
+`min task logs <box>` shows the output.
+
+The task asks you to approve the Claude token as a session does. With no
+terminal, or with `--no-input`, it cannot ask, and the run refuses with exit
+code 2.
+[Approve a credential for a project](./secrets-and-services.md#approve-a-credential-for-a-project)
+gives the rule to add.
+
+Without a `mode` in its `network`, the task box uses `host_ip` and reaches
+every host that the host reaches. Leave `own_ip` out of a task that uses the
+Claude token. The token needs a host where Minimal runs in a VM, and on such
+a host `min task run` refuses `own_ip`.
+[`task run`](../reference/cli-min.md#task-run) lists the flags of the
+command.
+
 ## Network rules of a box
 
 `min box show --network <box>` prints the network rules the box runs under:
