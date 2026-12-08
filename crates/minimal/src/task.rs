@@ -1882,8 +1882,21 @@ pub(crate) async fn run_entry(
                 open_task_box_run(&mut client, id, &args.entry, &task_cwd, &task_env).await;
             match channel {
                 Ok(channel) => detach_run(channel, id, &mut std::io::stdout()).await,
+                // The exec never started, so the box is removed, and it
+                // gives up its name hold and its egress as an attached
+                // run's removed box does.
                 Err(e) => {
                     crate::best_effort_destroy(&mut client, id, false).await;
+                    release_task_box_holds(
+                        TaskBoxEnd::Remove,
+                        crate::vm_host_control_sock(
+                            crate::daemon_host_kind(global),
+                            global.minimal_dir.as_deref(),
+                        ),
+                        id,
+                        &session_name,
+                    )
+                    .await;
                     Err(e)
                 }
             }

@@ -26687,6 +26687,31 @@ async fn detached_start_or_stop_copies_no_exports() {
     );
 }
 
+// A `--detach` run whose exec cannot open removes its box, and releases the
+// box's name hold and `host_ip` egress with it, as an attached run does.
+#[test]
+fn a_detached_run_that_cannot_start_releases_its_holds() {
+    let source = include_str!("task.rs");
+    let detach = source
+        .find("    if args.detach {")
+        .expect("the run path has a detach branch");
+    let returned = source[detach..]
+        .find("return detached")
+        .expect("the detach branch returns");
+    let branch = &source[detach..detach + returned];
+    let failed = branch
+        .find("Err(e) => {")
+        .expect("the detach branch handles a failed exec open");
+    let arm = &branch[failed..];
+    let destroy = arm
+        .find("best_effort_destroy(")
+        .expect("the failed open removes the box");
+    let release = arm
+        .find("release_task_box_holds(\n                        TaskBoxEnd::Remove,")
+        .expect("the failed open releases the removed box's holds");
+    assert!(destroy < release, "the holds go after the box: {arm}");
+}
+
 // BOX-185: an attached task run that starts in a folder below the project
 // root copies its exports to the project root that the box's record names,
 // and writes nothing below the folder the run started in.
