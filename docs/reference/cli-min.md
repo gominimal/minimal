@@ -411,6 +411,14 @@ host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
 that name. The box stays when the task ends: `min box show <NAME>` shows it
 and `min box rm <NAME>` removes it.
 
+When the task's program does not exist, the command exits with exit code
+127. When the program exists but cannot run, such as a file without the
+execute permission, it exits with exit code 126. The box then ends as
+exited, with that code. If the command does not start for another reason,
+`min task run` prints that the task did not start and exits with exit code
+125. The box stays, stopped. The last line names the box and
+`min box rm <NAME>`, which removes it.
+
 A name from `--name` or the task's `[box] name` is a written name. When a box
 on the host has the written name, in any state, the command refuses with exit
 code 2 and creates nothing. The refusal says that another box has the name.

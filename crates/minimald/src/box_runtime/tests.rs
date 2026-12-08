@@ -7793,11 +7793,11 @@ fn argv_entrypoint_env(
     env
 }
 
-/// A run's first process exits 125 when its program does not start. A hook
-/// launch of the same box starts the shell and keeps the sandbox's status,
-/// as does a box that runs until it is stopped.
+/// A run's first process exits 125 when a setup step before its exec
+/// fails. A hook launch of the same box starts the shell and keeps the
+/// sandbox's status, as does a box that runs until it is stopped.
 #[test]
-fn a_runs_unstarted_program_exits_125() {
+fn a_runs_failed_setup_step_exits_125() {
     use mfile::spec::{BoxSpec, SpecFlags};
     use std::sync::Arc;
 

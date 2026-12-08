@@ -197,6 +197,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   | `stopped` | a stop, the entrypoint having exited before a signal ended it | `stopped` | the entrypoint's exit status | none |
   | `stopped` | a stop whose signal ended the entrypoint (BOX-013) | `stopped` | none | that signal's number |
   | `stopped` | set at daemon start (BOX-154) | `stopped` | none | none |
+  | `stopped` | the start of the box's first process failed for a reason other than its program (BOX-245) | `stopped` | none | none |
 
 - **BOX-012** WHEN the daemon restarts THE SYSTEM SHALL reap only records in `pending` or `materializing`.
   tier:     T2
@@ -678,6 +679,15 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald resume_of_a_pre_0_7_task_box_is_refused
     verify: cargo nextest run -p minimald a_launch_of_a_pre_0_7_task_box_is_refused
     <!-- unwanted; such a box's first process was an in-box helper that ran the task in a sandbox nested in the box, and the box host no longer serves that helper. No release from 0.7 on stores a task box that can start without a run command, so the refusal clears a stale record rather than migrating it. The refusal comes before the terminal check, whose text does not say how to clear the record. The stored spec's reading names the type's root once, as legacy type resolution; the launch decides from the entrypoint it reads -->
+  - IF the program of a box's run command is not found THEN THE SYSTEM SHALL end the box `exited` with `exit_code` 127. IF the system finds the program and cannot execute it THEN THE SYSTEM SHALL end the box `exited` with `exit_code` 126.
+    tier:   T0
+    verify: cargo nextest run -p sandbox a_program_that_does_not_exist_exits_127
+    verify: cargo nextest run -p sandbox a_program_that_cannot_be_executed_exits_126
+    <!-- unwanted; the architecture's box record paragraph: an entrypoint that cannot be executed leaves an `exited` box with its code, not a failed creation. The exec's errno decides the code, and a program that runs and exits 127 or 126 keeps its own code -->
+  - IF the start of a box's first process fails for a reason other than its program THEN THE SYSTEM SHALL set the record to `stopped` with no `exit_code` and no `signal`. It SHALL record an `exited` event with `reason = "stopped"` and keep the record.
+    tier:   T0
+    verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
+    <!-- unwanted; the architecture's box record paragraph: such a start leaves the record as a daemon restart leaves one (BOX-154), and a `run` returns 125 (BCLI-010). A step of the sandbox's own setup that fails after the process forked exits 125 for a run, and the record keeps `exited` with that code, because the code alone cannot tell it from a program that exits 125 -->
   - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 3 before it creates a box, and the refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it, and offer only a change that clears the refusal.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_lifetime_other_than_until_complete

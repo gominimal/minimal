@@ -1831,7 +1831,7 @@ impl BoxActor {
                 2,
             ));
         }
-        let (_, launched) = self
+        let launched = self
             .launch_host(
                 session_hnd,
                 conn_username,
@@ -1847,7 +1847,16 @@ impl BoxActor {
                 LaunchPhase::Attached,
                 false,
             )
-            .await?;
+            .await;
+        let (_, launched) = match launched {
+            Ok(launched) => launched,
+            Err(error) => {
+                if entrypoint_run {
+                    self.end_on_failed_start(&error).await;
+                }
+                return Err(error);
+            }
+        };
 
         let host = launched.0.clone();
         let BoxInner::Active { host: slot, .. } = &mut self.inner else {
@@ -1982,6 +1991,71 @@ impl BoxActor {
                 %error,
                 "the task started, but the box's record still says a daemon restart \
                  destroys it"
+            );
+        }
+    }
+
+    /// Ends the box when the launch of a run's first process failed: sets
+    /// the record to `stopped` with neither code nor signal and records an
+    /// `exited` event, as a daemon restart does for a box it finds with no
+    /// process. The box keeps its record. A failed exec of the program is
+    /// not this: the process started, and exits 127 or 126.
+    ///
+    /// Changes nothing when the record is not running, or when a host still
+    /// runs.
+    async fn end_on_failed_start(&mut self, error: &AttachError) {
+        let box_id = *self.record.id();
+        if self.has_live_host() {
+            return;
+        }
+        match self.record.record().await {
+            Ok(record) if record.status == BoxState::Active => {}
+            Ok(_) => return,
+            Err(read) => {
+                tracing::warn!(
+                    box_id = %box_id,
+                    error = %read,
+                    "the run's start failed, but the record could not be read; the box is not \
+                     ended"
+                );
+                return;
+            }
+        }
+        self.timeout_deadline = None;
+        self.stop_running(false).await;
+        self.mark_name_stopped().await;
+        let ending = boxes::core::record::StopEnding::AtDaemonStart;
+        if let Err(write) = self.write_stopped_record(ending).await {
+            tracing::warn!(
+                box_id = %box_id,
+                error = %write,
+                "the run's start failed, but the record could not be set to stopped"
+            );
+            return;
+        }
+        // The box is kept, so a daemon restart keeps it too.
+        self.clear_ends_with_run().await;
+        self.started_recorded = false;
+        self.start_failed_recorded = true;
+        tracing::info!(
+            box_id = %box_id,
+            %error,
+            "box stopped: the launch of its run's first process failed"
+        );
+        let event = match self.record.object().await {
+            Ok(object) => crate::box_manager::write_box_event(
+                &object,
+                boxes::events::BoxEventType::Exited,
+                stopped_event_data(ending),
+            )
+            .map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(event) = event {
+            tracing::warn!(
+                box_id = %box_id,
+                error = %event,
+                "the record is stopped, but its exited event could not be written"
             );
         }
     }

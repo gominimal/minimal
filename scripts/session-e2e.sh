@@ -7969,10 +7969,10 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   # joined: a bare `%{task_packages}` does not evaluate.
   tp_expect 0 "PKGS=base coreutils" e2e-p-pkgs
 
-  # A missing program fails the sandbox's exec, which exits 125.
+  # A missing program fails the sandbox's exec, which exits 127.
   tp_run "$TP_DIR" e2e-p-missing
-  [ "$tp_rc" = 125 ] || tp_fail "a task whose program is missing did not exit 125"
-  echo "task run parity e2e-p-missing: exit 125 OK"
+  [ "$tp_rc" = 127 ] || tp_fail "a task whose program is missing did not exit 127"
+  echo "task run parity e2e-p-missing: exit 127 OK"
 
   # A bad argument exits 2 before any box exists, and the usage line names
   # the verb typed.

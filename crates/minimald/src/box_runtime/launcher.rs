@@ -163,8 +163,8 @@ pub(crate) struct LaunchSpec {
     pub(crate) for_hooks: bool,
 }
 
-/// The status a run's first process exits with when its program does not
-/// start ([`LaunchSpec::unstarted_program_code`]).
+/// The status a run's first process exits with when a setup step before
+/// the exec of its program fails ([`LaunchSpec::unstarted_program_code`]).
 pub(crate) const UNSTARTED_RUN_CODE: i32 = 125;
 
 /// Whether a launch in `mode` places the box in a classifier leaf. Only a
@@ -406,10 +406,12 @@ impl LaunchSpec {
 }
 
 impl LaunchSpec {
-    /// The status the box's first process exits with when its program does
-    /// not start, for a box whose argv entrypoint is a run that the box
-    /// ends with: 125, the status a task whose command never started exits
-    /// with. `None` keeps the sandbox's own status for every other launch.
+    /// The status the box's first process exits with when a setup step
+    /// before the exec of its program fails, for a box whose argv
+    /// entrypoint is a run that the box ends with: 125, a run's start that
+    /// failed. `None` keeps the sandbox's own status for every other
+    /// launch. A failed exec exits 127 or 126 whatever this says
+    /// ([`sandbox::exec_failure_code`]).
     pub(crate) fn unstarted_program_code(&self, entrypoint: &LaunchEntrypoint) -> Option<i32> {
         let runs = matches!(entrypoint, LaunchEntrypoint::Argv { .. })
             && self

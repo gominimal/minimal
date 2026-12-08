@@ -857,6 +857,9 @@ pub struct BoxActor {
     /// nothing: a launch could run an `until_complete` entrypoint a second
     /// time (BOX-038).
     exit_unsettled: bool,
+    /// Set by [`Self::end_on_failed_start`] once it set the record to
+    /// `stopped`, for the `EnsureHost` arm to end the actor.
+    start_failed_recorded: bool,
 
     /// Set from a [`Self::resume`] that set the record to `running` until
     /// its [`Self::finish_resume`]. The attach's launch then writes no
@@ -989,6 +992,7 @@ impl BoxActor {
             // No launch yet, so no loop to watch.
             entrypoint_watch: None,
             exit_unsettled: false,
+            start_failed_recorded: false,
             resume_in_flight: false,
             resume_attach_minted: false,
             // Read from the events file by the first `record_started`.
@@ -2788,7 +2792,15 @@ impl BoxActor {
                 );
             }
             BoxMessage::EnsureHost(r, session_hnd, conn_username) => {
-                let _ = r.send(self.ensure_host(session_hnd, conn_username).await);
+                let ensured = self.ensure_host(session_hnd, conn_username).await;
+                let start_failed = ensured.is_err() && self.start_failed_recorded;
+                self.start_failed_recorded = false;
+                let _ = r.send(ensured);
+                if start_failed {
+                    // The run's start failed and the record says `stopped`:
+                    // no actor hosts an ended box (#2393).
+                    return ControlFlow::Break(Teardown::SelfInitiated);
+                }
             }
             BoxMessage::GetWorkspaceDelta(r) => match &self.inner {
                 BoxInner::Active {

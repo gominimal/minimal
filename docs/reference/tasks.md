@@ -360,8 +360,7 @@ the box's copy of `minimal.toml`, which anything in the box can edit, and holds 
 policy, so it does not mount host paths for a task. The daemon refuses a task that declares any
 other entry, such as an absolute path, with exit 3. Its message names the task and the entry. The
 daemon mounts none of that task's patches. For `min task run <task>` on the host, the box exists
-first. The daemon refuses when the box starts the task's command. An attached run then removes the
-box. A `--detach` run has already printed the box's id and returned, so the box stays:
+first. The daemon refuses when the box starts the task's command, and the box stays, stopped:
 `min box rm <box>` removes it.
 A [loadout](./loadouts.md) copies host files in at activation, where your `[patches]` policy judges
 them: the session gets a copy taken then, not a live mount, so it does not stand in for a socket, a

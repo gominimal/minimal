@@ -2102,7 +2102,11 @@ mod tests {
             let text = toml::to_string(&value).unwrap();
             let mut expected = spec.clone();
             expected.entrypoint = entrypoint;
-            assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), expected, "{text}");
+            assert_eq!(
+                toml::from_str::<BoxSpec>(&text).unwrap(),
+                expected,
+                "{text}"
+            );
         }
 
         // An `[execution]` key that no schema of a spec names is refused,

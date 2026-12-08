@@ -333,7 +333,8 @@ pub(crate) fn entrypoint_launch_refusal(
 
 /// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3
 /// for a patch entry that is not under `~/`, a refusal for the project's
-/// configuration; else 1.
+/// configuration; else [`RUN_START_FAILED_EXIT`]. Either way the box's
+/// actor set the record to `stopped`, and the box stays.
 pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i32 {
     match error {
         crate::box_actor::AttachError::SpawnFailed(err)
@@ -341,9 +342,13 @@ pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i
         {
             i32::from(crate::env::EXIT_CONFIG)
         }
-        _ => 1,
+        _ => RUN_START_FAILED_EXIT,
     }
 }
+
+/// The exit code of a run whose box could not start its first process for
+/// a reason other than the program itself: 125, a box runtime failure.
+pub(crate) const RUN_START_FAILED_EXIT: i32 = 125;
 
 /// How often a task run checks whether its box's entrypoint ended, and
 /// whether the box's record keeps the end.

@@ -17979,22 +17979,44 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
     assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
 }
 
-// A task box whose entrypoint cannot launch fails the run with exit 1. The
-// refusal names the task and the box; the launcher's own error stays in the
-// log.
+// A task box whose entrypoint cannot launch fails the run with exit 125.
+// The refusal names the task and the box; the launcher's own error stays in
+// the log. The box keeps its record, `stopped` with neither code nor
+// signal, and an `exited` event says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start() {
+    use boxes::core::record::{RecordState, StopEnding};
+
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let id = create_task_box(&mut client, &["/nonexistent/task-program"]).await;
 
     let outcome = run_task_box(&mut client, id).await;
-    assert_eq!(outcome.exit_status, Some(1), "{outcome:?}");
+    assert_eq!(outcome.exit_status, Some(125), "{outcome:?}");
     assert!(outcome.stdout.is_empty(), "{outcome:?}");
     assert_eq!(
         String::from_utf8_lossy(&outcome.stderr),
         "Task check did not start in box check, because the box could not start its command.\n"
     );
+
+    let manager = server.state.sessions_manager().await;
+    let record = manager
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("a box whose start failed keeps its record");
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Stopped(StopEnding::AtDaemonStart)
+    );
+    assert_eq!((record.exit_code, record.signal), (None, None));
+    let mut events = manager.box_events(id).await.unwrap();
+    let events = events.read_new().unwrap();
+    let exited = events
+        .iter()
+        .find(|e| e.kind == boxes::events::BoxEventType::Exited)
+        .expect("the failed start records an exited event");
+    assert_eq!(exited.data["reason"], "stopped");
 }
 
 // The launch-failure refusal names a package that did not build, with the
@@ -18023,7 +18045,7 @@ fn a_task_launch_refusal_names_the_package_that_did_not_build() {
 
 // A launch that a task's patch entry outside `~/` refuses prints the
 // daemon's own task-run refusal and exits 3; any other launch failure
-// exits 1.
+// exits 125.
 #[test]
 fn a_task_launch_refused_for_a_patch_entry_exits_3() {
     let refusal = "refused task 'peek': its `patch.file` entry `/etc/hosts` is not under `~/`";
@@ -18038,7 +18060,7 @@ fn a_task_launch_refused_for_a_patch_entry_exits_3() {
     assert_eq!(crate::exec::entrypoint_launch_exit(&refused), 3);
     assert_eq!(
         crate::exec::entrypoint_launch_exit(&crate::box_actor::AttachError::NoPty),
-        1
+        125
     );
 }
 

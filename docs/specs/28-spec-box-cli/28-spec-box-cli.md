@@ -140,10 +140,18 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_task_with_no_command_before_create
     verify: cargo nextest run -p minimal task_run_refuses_a_task_whose_command_does_not_evaluate
-  - IF the box is created and its command does not start THEN THE SYSTEM SHALL fail with exit 1 and name the task and the box.
+  - IF the box's entrypoint is not found THEN THE SYSTEM SHALL end the box `exited` with exit code 127, and the command SHALL exit 127. IF the system finds the entrypoint and cannot execute it THEN THE SYSTEM SHALL end the box `exited` with exit code 126. The command SHALL exit 126.
+    <!-- unwanted; the architecture's exit-code table and its box record paragraph: an entrypoint that cannot be executed leaves an `exited` box with its code, not a failed creation. A program that runs and exits 127 or 126 itself keeps its code, so only the code tells the two apart -->
+    tier:   T0
+    verify: cargo nextest run -p sandbox a_program_that_does_not_exist_exits_127
+    verify: cargo nextest run -p sandbox a_program_that_cannot_be_executed_exits_126
+    verify: ./scripts/session-e2e.sh task_run
+  - IF the box's first process does not start for another reason THEN THE SYSTEM SHALL fail with exit 125 and name the task and the box. It SHALL keep the box with its record `stopped`, with neither exit code nor signal. It SHALL name the kept box and `min box rm <box>`.
+    <!-- unwanted; the architecture's box record paragraph: a start that fails for another reason while the daemon is up leaves the record `stopped` with neither code nor signal, and a `run` returns 125. A patch entry outside `~/` stays exit 3, a refusal for the project's configuration -->
     tier:   T0
     verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
     verify: cargo nextest run -p minimald a_task_launch_refusal_names_the_package_that_did_not_build
+    verify: cargo nextest run -p minimald a_task_launch_refused_for_a_patch_entry_exits_3
   - WHEN the user interrupts an attached run THE SYSTEM SHALL stop the box, keep its record, and exit with 130.
     tier:   T0
     verify: cargo nextest run -p minimal an_interrupted_entrypoint_run_says_it_stops_the_box

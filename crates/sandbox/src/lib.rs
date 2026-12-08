@@ -457,9 +457,9 @@ pub struct Container {
     /// hakoniwa by path, sorted by where they land (inbox#1152; see the
     /// `session_bind` module).
     session_binds: Vec<session_bind::SessionBind>,
-    /// The status a command from this container exits with when its
-    /// pre-exec closure fails, so its program never started. Set by
-    /// [`Container::set_unstarted_program_code`].
+    /// The status a command from this container exits with when a setup
+    /// step of its pre-exec closure fails, so its program never started.
+    /// Set by [`Container::set_unstarted_program_code`].
     unstarted_code: i32,
 }
 
@@ -518,9 +518,10 @@ impl Container {
     }
 
     /// Makes each command from this container exit with `code`, rather
-    /// than [`UNSTARTED_PROGRAM_CODE`], when its program never starts: the
-    /// exec fails, or a step before it does. A program that starts and
-    /// exits with any code keeps that code.
+    /// than [`UNSTARTED_PROGRAM_CODE`], when a step before the exec of its
+    /// program fails. A failed exec exits 127 or 126 as
+    /// [`exec_failure_code`] says, and a program that starts and exits with
+    /// any code keeps that code.
     pub fn set_unstarted_program_code(&mut self, code: i32) {
         self.unstarted_code = code;
     }
@@ -1920,13 +1921,37 @@ fn exec_box_program(
 }
 
 /// Execs `program` with `args`, or reports the failed exec and exits with
-/// `exit.code`. Once the exec succeeds, the program's own exit code is the
-/// process's.
+/// [`exec_failure_code`]. Once the exec succeeds, the program's own exit
+/// code is the process's.
 #[cfg(target_os = "linux")]
 fn exec_or_exit(program: &str, args: &[String], exit: &ChildExit<'_>) -> ! {
     let e = execv_in_child(program, args);
-    exit_child(&format!("exec {program}"), &e, exit)
+    let exit = ChildExit {
+        report: exit.report,
+        code: exec_failure_code(&e, exit.code),
+    };
+    exit_child(&format!("exec {program}"), &e, &exit)
 }
+
+/// The status a failed exec of the box's program exits with: 127 when the
+/// program is not found ([`PROGRAM_NOT_FOUND_CODE`]), 126 when it is found
+/// but cannot be executed ([`PROGRAM_NOT_EXECUTABLE_CODE`]), and
+/// `otherwise` for any other errno.
+#[cfg(target_os = "linux")]
+pub fn exec_failure_code(err: &std::io::Error, otherwise: i32) -> i32 {
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR) => PROGRAM_NOT_FOUND_CODE,
+        Some(libc::EACCES | libc::ENOEXEC) => PROGRAM_NOT_EXECUTABLE_CODE,
+        _ => otherwise,
+    }
+}
+
+/// The status of a box's first process whose program was not found.
+pub const PROGRAM_NOT_FOUND_CODE: i32 = 127;
+
+/// The status of a box's first process whose program was found but cannot
+/// be executed.
+pub const PROGRAM_NOT_EXECUTABLE_CODE: i32 = 126;
 
 /// The first descriptor a box process is not handed on purpose: 0, 1 and 2
 /// are its standard streams, and every launch and injection hands it nothing
@@ -2433,17 +2458,18 @@ fn exit_child(what: &str, err: &std::io::Error, exit: &ChildExit<'_>) -> ! {
     exit_child_hinted(what, err, None, exit)
 }
 
-/// Where a failed pre-exec closure reports, and the status it exits with:
-/// [`UNSTARTED_PROGRAM_CODE`] unless the container sets another
-/// ([`Container::set_unstarted_program_code`]).
+/// Where a failed pre-exec closure reports, and the status a failed setup
+/// step exits with: [`UNSTARTED_PROGRAM_CODE`] unless the container sets
+/// another ([`Container::set_unstarted_program_code`]). A failed exec exits
+/// with [`exec_failure_code`].
 #[cfg(target_os = "linux")]
 struct ChildExit<'a> {
     report: Option<&'a Path>,
     code: i32,
 }
 
-/// The status a box's first process exits with when its program never
-/// started: 127, the shell's "cannot run" status.
+/// The status a box's first process exits with when a step before the
+/// exec of its program failed: 127, the shell's "cannot run" status.
 pub const UNSTARTED_PROGRAM_CODE: i32 = 127;
 
 /// [`exit_child`], with what the failure most likely means appended to the
@@ -9867,12 +9893,30 @@ mod unstarted_program_tests {
     }
 
     #[test]
-    fn a_program_that_does_not_exist_exits_with_the_unstarted_code() {
-        assert_eq!(status_of("/no/such/program", &[], 125), Some(125));
+    fn a_program_that_does_not_exist_exits_127() {
         assert_eq!(
-            status_of("/no/such/program", &[], UNSTARTED_PROGRAM_CODE),
-            Some(127)
+            status_of("/no/such/program", &[], 125),
+            Some(PROGRAM_NOT_FOUND_CODE)
         );
+        assert_eq!(status_of("/no/such/dir/program", &[], 125), Some(127));
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_executed_exits_126() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_executable = dir.path().join("script");
+        std::fs::write(&not_executable, "#!/bin/sh\nexit 0\n").unwrap();
+        let path: &'static str =
+            Box::leak(not_executable.to_str().unwrap().to_owned().into_boxed_str());
+        assert_eq!(status_of(path, &[], 125), Some(PROGRAM_NOT_EXECUTABLE_CODE));
+    }
+
+    #[test]
+    fn an_exec_failure_with_another_errno_exits_with_the_unstarted_code() {
+        let e2big = std::io::Error::from_raw_os_error(libc::E2BIG);
+        assert_eq!(exec_failure_code(&e2big, 125), 125);
+        let enoexec = std::io::Error::from_raw_os_error(libc::ENOEXEC);
+        assert_eq!(exec_failure_code(&enoexec, 125), 126);
     }
 
     #[test]
