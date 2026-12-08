@@ -7781,16 +7781,13 @@ pub(crate) async fn activate_box(
                                 .and_then(|registration| registration.box_id),
                         )
                         .await;
-                        let count = summary.count();
-                        let snippet = summary.as_toml_snippet();
-                        bail!(
-                            "{count} item{s} would require interactive approval, but \
-                     --no-prompt was set (or stdin/stderr is not a terminal).\n\n\
-                     Add the following to {}:\n\n{snippet}\n\
-                     Then re-run this command.",
-                            policy_path.display(),
-                            s = if count == 1 { "" } else { "s" },
-                        );
+                        bail!(approval_refusal_message(
+                            summary.count(),
+                            args.no_prompt,
+                            global.no_input,
+                            &policy_path,
+                            &summary.as_toml_snippet(),
+                        ));
                     }
                     collected_patches.extend(approved_patches_from_verdict(&verdict));
                     let submitted = submit_verdict_and_wait(&mut client, session_id, verdict).await;

@@ -5737,6 +5737,46 @@ fn composition_failure_does_not_blame_config_for_git_lock() {
     );
 }
 
+/// The approval refusal names the one fact that made the start
+/// non-interactive, in the order the two creators test them.
+#[test]
+fn approval_refusal_names_the_cause_that_applies() {
+    let path = std::path::Path::new("/home/dev/.config/minimal/user_policy.toml");
+    let snippet = "[vars]\nFOO = \"allow\"\n";
+    for (count, no_prompt, no_input, expected) in [
+        (
+            1,
+            true,
+            true,
+            "1 item would require interactive approval, but --no-prompt was set.\n\n\
+             Add the following to /home/dev/.config/minimal/user_policy.toml:\n\n\
+             [vars]\nFOO = \"allow\"\n\nThen re-run this command.",
+        ),
+        (
+            2,
+            false,
+            true,
+            "2 items would require interactive approval, but --no-input was set.\n\n\
+             Add the following to /home/dev/.config/minimal/user_policy.toml:\n\n\
+             [vars]\nFOO = \"allow\"\n\nThen re-run this command.",
+        ),
+        (
+            3,
+            false,
+            false,
+            "3 items would require interactive approval, but stdin/stderr is not a \
+             terminal.\n\n\
+             Add the following to /home/dev/.config/minimal/user_policy.toml:\n\n\
+             [vars]\nFOO = \"allow\"\n\nThen re-run this command.",
+        ),
+    ] {
+        assert_eq!(
+            approval_refusal_message(count, no_prompt, no_input, path, snippet),
+            expected
+        );
+    }
+}
+
 /// Every site that reports an uncomposable session goes through the one
 /// helper: the refused `ConfigureLoadout` and the headless gating bail in
 /// each creator, plus the interactive gating bail they share via

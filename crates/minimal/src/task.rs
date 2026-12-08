@@ -1772,16 +1772,13 @@ pub(crate) async fn run_entry(
             let summary = hooks.into_summary();
             if summary.count() > 0 {
                 crate::send_abort(&mut client, session_id).await;
-                let count = summary.count();
-                let snippet = summary.as_toml_snippet();
-                bail!(
-                    "{count} item{s} would require interactive approval, but \
-                     stdin/stderr is not a terminal.\n\n\
-                     Add the following to {}:\n\n{snippet}\n\
-                     Then re-run this command.",
-                    policy_path.display(),
-                    s = if count == 1 { "" } else { "s" },
-                );
+                bail!(crate::approval_refusal_message(
+                    summary.count(),
+                    false,
+                    global.no_input,
+                    &policy_path,
+                    &summary.as_toml_snippet(),
+                ));
             }
             collected_patches.extend(crate::approved_patches_from_verdict(&verdict));
             crate::submit_verdict_and_wait(&mut client, session_id, verdict).await?;
