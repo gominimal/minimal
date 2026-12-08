@@ -246,6 +246,40 @@ impl LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// The directory backing the box's `/state` and its in-box package
+    /// state: the durable directory of the spec's `state_key` when the spec
+    /// names a non-empty one, else `cache`, the box's own cache directory.
+    /// `ctx` is the project's context, which re-validates the key as one
+    /// directory name under the daemon's state base.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` with mctx's refusal when the key does not resolve to
+    /// a directory under the state base.
+    pub(crate) fn state_base(
+        &self,
+        ctx: &mctx::Context,
+        cache: paths::DaemonAbsPath,
+    ) -> io::Result<paths::DaemonAbsPath> {
+        let Some(spec) = self.spec.as_deref() else {
+            return Ok(cache);
+        };
+        let Some(key) = spec.state_key.as_deref().filter(|key| !key.is_empty()) else {
+            return Ok(cache);
+        };
+        let dir = ctx
+            .task_state_dir(&spec.entry, key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        camino::Utf8PathBuf::try_from(dir)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+            .and_then(|dir| {
+                paths::DaemonAbsPath::try_new(dir)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+            })
+    }
+}
+
+impl LaunchSpec {
     /// Whether `entrypoint` runs on three pipes, not on the box's terminal:
     /// an argv entrypoint of a box whose spec does not set
     /// `io.pty_enabled`. Such a box speaks the pipeline contract, so a task
@@ -1320,6 +1354,9 @@ impl BoxLauncher for SandboxLauncher {
         .await
         .map_err(io::Error::other)?;
         let graph = graph_result.map_err(io::Error::other)?;
+        // Resolved before anything is reserved, so a key the state base
+        // refuses leaves nothing to release.
+        let state_base = self.spec.state_base(&ctx, paths.cache)?;
 
         // NET-079: the classifier leaf this host-address box's egress verdict
         // is decided on, decided *before anything is reserved* and before its
@@ -1716,7 +1753,7 @@ impl BoxLauncher for SandboxLauncher {
             // Boxed: inlined, this reaches the cache fetchers' client stack and
             // the launch future's layout overruns rustc's query depth (128).
             let mut env_args =
-                crate::env::EnvArgs::new(name, paths.working, paths.home, paths.cache, session)
+                crate::env::EnvArgs::new(name, paths.working, paths.home, state_base, session)
                     .with_session_id(session_id)
                     .with_packages(packages)
                     .with_resolved_env_vars(env_vars)

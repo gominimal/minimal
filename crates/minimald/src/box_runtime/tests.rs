@@ -10088,3 +10088,58 @@ fn an_abandoned_launch_kills_the_program_the_supervisor_forked() {
     }
     assert!(ended, "the program the supervisor forked is killed with it");
 }
+
+/// A spec's non-empty `state_key` backs the box's `/state` with the durable
+/// directory mctx resolves for the entry and key; no key, or an empty one,
+/// keeps the box's own cache directory; a key that is not one directory
+/// name is refused with mctx's text.
+#[test]
+fn a_specs_state_key_picks_the_boxs_state_base() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let (_repo, _state, ctx) = crate::task_patches::fixture_ctx("");
+    let cache = test_paths().cache;
+    let launch = |key: Option<&str>| {
+        let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+        spec.entry = "build".to_string();
+        spec.state_key = key.map(str::to_string);
+        LaunchSpec {
+            spec: Some(Arc::new(spec)),
+            for_hooks: false,
+        }
+    };
+
+    let durable = launch(Some("dev"))
+        .state_base(&ctx, cache.clone())
+        .expect("a one-name key resolves");
+    assert_eq!(
+        durable.as_utf8_path().as_std_path(),
+        ctx.task_state_dir("build", "dev").unwrap().as_path(),
+        "the launcher backs /state with the directory make_env resolves"
+    );
+    assert_ne!(durable, cache);
+
+    for key in [None, Some("")] {
+        assert_eq!(
+            launch(key).state_base(&ctx, cache.clone()).unwrap(),
+            cache,
+            "state key {key:?} keeps the box's cache directory"
+        );
+    }
+    assert_eq!(
+        LaunchSpec::default()
+            .state_base(&ctx, cache.clone())
+            .unwrap(),
+        cache,
+        "a box filed with no spec keeps its cache directory"
+    );
+
+    let refused = launch(Some("..")).state_base(&ctx, cache).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        refused.to_string(),
+        "Task `build` has the state key \"..\", and it names the parent directory. Set \
+         `state_key` on the task or in `[defaults.task]` to one directory name, such as \"dev\"."
+    );
+}

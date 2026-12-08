@@ -100,6 +100,12 @@ pub struct BoxSpec {
     /// `BoxActor::end_on_timeout`, BOX-037). An `until_stopped` box runs
     /// past it.
     pub timeout: Option<u64>,
+    /// The key that names the durable directory backing the box's
+    /// `/state`, when the spec names a non-empty one. Serialized as
+    /// `execution.state_key`, and left out when `None`. Any box that names
+    /// one gets that directory, whatever its type. With none, `/state` is
+    /// the box's own directory.
+    pub state_key: Option<String>,
     /// The box's network settings.
     pub network: SpecNetwork,
     /// The expanded spec's `lifecycle_hooks`, each with the `declared_by`
@@ -417,6 +423,12 @@ impl BoxSpec {
             hooks_enabled: flags.hooks_enabled,
             hooks_on_resume,
             timeout,
+            // Any entry may name a state key, whatever its type.
+            state_key: extra
+                .and_then(|(t, _)| t.get("state_key"))
+                .and_then(toml::Value::as_str)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned),
             network: SpecNetwork {
                 mode: flags.network,
                 policy: flags.policy,
@@ -780,6 +792,9 @@ struct DocExecution {
         deserialize_with = "stored_timeout"
     )]
     timeout: Option<u64>,
+    /// Absent from a spec that names no state key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_oom: Option<StoredExport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -962,6 +977,7 @@ impl From<BoxSpec> for SpecDoc {
             },
             hooks_on_resume: spec.hooks_on_resume,
             timeout: spec.timeout,
+            state_key: spec.state_key,
             on_oom: None,
             restart: None,
         };
@@ -1028,6 +1044,11 @@ impl From<SpecDoc> for BoxSpec {
         }
         let hooks_on_resume = doc.execution.as_ref().is_some_and(|e| e.hooks_on_resume);
         let timeout = doc.execution.as_ref().and_then(|e| e.timeout);
+        let state_key = doc
+            .execution
+            .as_mut()
+            .and_then(|e| e.state_key.take())
+            .filter(|key| !key.is_empty());
         let entrypoint = match doc.execution {
             Some(execution) => execution.exec.map_or(Entrypoint::Shell, Entrypoint::Exec),
             None => Entrypoint::implied(
@@ -1051,6 +1072,7 @@ impl From<SpecDoc> for BoxSpec {
             hooks_enabled: doc.hooks_enabled,
             hooks_on_resume,
             timeout,
+            state_key,
             network: SpecNetwork {
                 mode: doc.network.mode,
                 policy: doc.network.policy,
@@ -1855,6 +1877,7 @@ mod tests {
                 hooks_enabled: false,
                 hooks_on_resume: false,
                 timeout: None,
+                state_key: None,
                 network: SpecNetwork {
                     mode: boxes::NetworkMode::OwnIp,
                     policy: policy.clone(),
