@@ -814,11 +814,17 @@ async fn boxes_run_as_a_nonzero_kernel_uid() {
     };
     for (key, expected) in [("kernel_uid", kernel_uid), ("kernel_gid", kernel_gid)] {
         let value = reported(&report, key, what);
-        assert_ne!(
-            value, "0",
-            "{what}: the box's id must map onto a non-zero kernel id, or the kernel \
-             treats the box as root wherever it compares the kernel id: {key} {value}"
-        );
+        // The uid is never 0: a root daemon that gets this far runs its
+        // boxes as the box kernel uid, and any other daemon's uid is not 0.
+        // The gid can be: an unprivileged daemon whose primary group is 0
+        // maps the box's gid onto it, as it should.
+        if key == "kernel_uid" || kernel_ids {
+            assert_ne!(
+                value, "0",
+                "{what}: the box's id must map onto a non-zero kernel id, or the kernel \
+                 treats the box as root wherever it compares the kernel id: {key} {value}"
+            );
+        }
         assert_eq!(
             value,
             expected.to_string(),
