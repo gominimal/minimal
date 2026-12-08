@@ -1046,14 +1046,11 @@ pub(crate) fn launch_proxy_env(
     subnet: switch::SwitchSubnet,
     host: paths::HostKind,
 ) -> Vec<(String, String)> {
-    use boxes::core::bep::Steering;
     let Some(upstream) = record.policy.credentialed_upstream.as_ref() else {
         return Vec::new();
     };
     let bep = &upstream.bep;
-    let steered =
-        matches!(bep.resolved_steering(), Steering::ProxyEnv | Steering::Both) || bep.proxy_env;
-    if !steered || !boxes::CredentialedUpstream::in_effect(record.network, host) {
+    if !bep.steers_proxy_env() || !boxes::CredentialedUpstream::in_effect(record.network, host) {
         return Vec::new();
     }
     let proxy = format!(

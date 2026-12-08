@@ -275,14 +275,16 @@ impl std::fmt::Display for RunNeedsTerminal {
 impl std::error::Error for RunNeedsTerminal {}
 
 /// The refusal of a run whose task sets, in `env_vars`, a variable that its
-/// box keeps for its proxy or git credential helper, when the box has a
-/// credentialed upstream ([`boxes::core::bep::is_connection_var`]). The run
-/// refuses it before it creates anything, and `main.rs` ends the command
-/// with [`Self::EXIT_CODE`].
+/// box sets for its connection ([`crate::ConnectionVars`]): a proxy
+/// variable of a box that points its environment at the Box Egress Proxy,
+/// or a git credential helper pair of a box with a credentialed upstream.
+/// The run refuses it before it creates anything, and `main.rs` ends the
+/// command with [`Self::EXIT_CODE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSetsConnectionVar {
     task: String,
     name: String,
+    proxy: bool,
 }
 
 impl RunSetsConnectionVar {
@@ -292,40 +294,48 @@ impl RunSetsConnectionVar {
 
 impl std::fmt::Display for RunSetsConnectionVar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { task, name } = self;
+        let Self { task, name, proxy } = self;
+        let why = if *proxy {
+            format!(
+                "Its box sends its traffic through the Box Egress Proxy, so the box sets `{name}` itself."
+            )
+        } else {
+            format!(
+                "Its box has a credentialed upstream, so the box keeps `{name}` for its git \
+                 credential helper."
+            )
+        };
         write!(
             f,
-            "Task {task} sets `{name}` in `env_vars`. Its box has a credentialed upstream, \
-             so the box keeps `{name}` for its proxy and git credential helper. Remove \
-             `{name}` from the `env_vars` of task {task} in minimal.toml."
+            "Task {task} sets `{name}` in `env_vars`. {why} Remove `{name}` from the \
+             `env_vars` of task {task} in minimal.toml."
         )
     }
 }
 
 impl std::error::Error for RunSetsConnectionVar {}
 
-/// Refuses the first variable of `task_env` that a box with a credentialed
-/// upstream keeps for its connection, when `credentialed` says the box has
-/// one. Any other variable, or any variable of a box with none, passes.
+/// Refuses the first variable of `task_env` that the box sets for its
+/// connection, as `vars` says: a proxy variable where `vars.proxy`, and a
+/// git credential helper pair where `vars.git`. Any other variable passes.
 pub(crate) fn refuse_connection_vars(
     task: &str,
     task_env: &minimald_rpc::taskenv::TaskEnv,
-    credentialed: bool,
+    vars: crate::ConnectionVars,
 ) -> Result<(), RunSetsConnectionVar> {
-    if !credentialed {
-        return Ok(());
-    }
-    match task_env
-        .set
-        .keys()
-        .find(|name| boxes::core::bep::is_connection_var(name))
-    {
-        Some(name) => Err(RunSetsConnectionVar {
+    let refused = task_env.set.keys().find_map(|name| {
+        if !boxes::core::bep::is_connection_var(name) {
+            return None;
+        }
+        let proxy = boxes::core::bep::PROXY_ENV_VARIABLES.contains(&name.as_str());
+        let set = if proxy { vars.proxy } else { vars.git };
+        set.then(|| RunSetsConnectionVar {
             task: task.to_string(),
             name: name.clone(),
-        }),
-        None => Ok(()),
-    }
+            proxy,
+        })
+    });
+    refused.map_or(Ok(()), Err)
 }
 
 /// The refusal of a run whose arguments do not match its task's `args`
@@ -1447,10 +1457,10 @@ pub(crate) async fn run_entry_with(
     // The box is created as every box the command line starts is created,
     // and ends with its run (NET-131).
     let create = args.activation(declared, command, amended_policy, proxy);
-    // BOX-243: a variable the box keeps for its proxy or git credential
+    // BOX-243: a variable the box sets for its proxy or git credential
     // helper is refused here, before any create or approval.
-    let credentialed = crate::run_declares_credentialed_upstream(global, &create, &utf8_path)?;
-    refuse_connection_vars(&args.entry, &task_env, credentialed)?;
+    let vars = crate::run_box_connection_vars(global, &create, &utf8_path)?;
+    refuse_connection_vars(&args.entry, &task_env, vars)?;
     let active = match crate::activate_box(global, create).await {
         Ok(active) => active,
         Err(error) => {

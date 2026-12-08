@@ -141,6 +141,17 @@ impl BepSettings {
         self.steering.unwrap_or_default()
     }
 
+    /// Whether a box with these settings points its environment at the
+    /// proxy (BEP-012): its steering is `proxy_env` or `both`, or it sets
+    /// `proxy_env`.
+    #[must_use]
+    pub fn steers_proxy_env(&self) -> bool {
+        matches!(
+            self.resolved_steering(),
+            Steering::ProxyEnv | Steering::Both
+        ) || self.proxy_env
+    }
+
     /// Whether nothing is declared.
     #[must_use]
     pub fn is_empty(&self) -> bool {

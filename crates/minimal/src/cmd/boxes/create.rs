@@ -6473,22 +6473,23 @@ pub(crate) fn check_project_with(
     })
 }
 
-/// Whether the box that `create` would make from the project at `project`
-/// declares a credentialed upstream, read as [`check_project_with`] reads
-/// it: the box's network, the selected loadouts and the service facts with
-/// the GitHub grant of the box's own `uses`, then the entry's grants and the
-/// `--credentialed-upstream` flag. Nothing is asked and nothing is created.
+/// The variables the box that `create` would make from the project at
+/// `project` sets for its connection, read as [`check_project_with`] reads
+/// its credentialed upstream: the box's network, the selected loadouts and
+/// the service facts with the GitHub grant of the box's own `uses`, then the
+/// entry's grants and the `--credentialed-upstream` flag. Nothing is asked
+/// and nothing is created.
 ///
 /// # Errors
 ///
 /// The errors of the same steps of [`check_project_with`]: a `minimal.toml`
 /// that does not load, network settings the box cannot have, or a loadout
 /// that does not read.
-pub(crate) fn run_declares_credentialed_upstream(
+pub(crate) fn run_box_connection_vars(
     global: &GlobalArgs,
     create: &BoxCreate,
     project: &camino::Utf8Path,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<ConnectionVars> {
     let args = &create.args;
     let entry = create.options.entry.as_deref();
     let selected = selected_loadouts_for(global, project, entry, args)?;
@@ -6513,7 +6514,44 @@ pub(crate) fn run_declares_credentialed_upstream(
         ..selected
     };
     let (bep, secrets, _, _) = project_bep_and_grants(project, entry, &selected)?;
-    Ok(credentialed_upstream_for(args.credentialed_upstream, &bep, &secrets).is_some())
+    let upstream = credentialed_upstream_for(args.credentialed_upstream, &bep, &secrets);
+    Ok(ConnectionVars::of(
+        upstream.as_ref(),
+        network.into(),
+        daemon_host_kind(global),
+    ))
+}
+
+/// The variables a box sets for its connection, so a run cannot set them
+/// for the box's first process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ConnectionVars {
+    /// The git credential helper's `GIT_CONFIG_*` pairs (BEP-015), set for
+    /// a box with a credentialed upstream.
+    pub(crate) git: bool,
+    /// The proxy variables (BEP-012), set where the box's settings steer
+    /// its environment at the proxy and the upstream is in effect for its
+    /// network on its host.
+    pub(crate) proxy: bool,
+}
+
+impl ConnectionVars {
+    /// The variables a box with `upstream`, `network` on a host of `kind`
+    /// sets for its connection.
+    pub(crate) fn of(
+        upstream: Option<&boxes::CredentialedUpstream>,
+        network: boxes::NetworkMode,
+        kind: paths::HostKind,
+    ) -> Self {
+        let Some(upstream) = upstream else {
+            return Self::default();
+        };
+        Self {
+            git: true,
+            proxy: upstream.bep.steers_proxy_env()
+                && boxes::CredentialedUpstream::in_effect(network, kind),
+        }
+    }
 }
 
 /// Approve every credential of `secrets` for the project at `project`, or

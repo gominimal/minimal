@@ -28846,11 +28846,11 @@ async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
 }
 
 // BOX-243: a run whose box has a credentialed upstream refuses a task
-// variable named like one the box keeps for its proxy or its git credential
-// helper, with exit 3, before anything is created or approved.
+// variable named like one the box keeps for its git credential helper,
+// with exit 3, before anything is created or approved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_variable_its_credentialed_box_keeps() {
-    for name in ["HTTPS_PROXY", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0"] {
+    for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0"] {
         let (err, created) = run_credentialed_task_setting(name).await;
         let refused = err
             .downcast_ref::<task::RunSetsConnectionVar>()
@@ -28860,8 +28860,8 @@ async fn task_run_refuses_a_variable_its_credentialed_box_keeps() {
             refused.to_string(),
             format!(
                 "Task ci sets `{name}` in `env_vars`. Its box has a credentialed upstream, so \
-                 the box keeps `{name}` for its proxy and git credential helper. Remove \
-                 `{name}` from the `env_vars` of task ci in minimal.toml."
+                 the box keeps `{name}` for its git credential helper. Remove `{name}` from \
+                 the `env_vars` of task ci in minimal.toml."
             )
         );
         assert!(!created, "{name}: the refused run created no box");
@@ -28882,16 +28882,11 @@ async fn task_run_refuses_a_variable_named_like_its_secret() {
     assert!(!created, "the refused run created no box");
 }
 
-// BOX-243: with no credentialed upstream, the same names pass the run's
-// check.
-#[test]
-fn a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable() {
+/// The variables the box of a `min task run ci` of the project `toml` sets
+/// for its connection, on a VM host with no proxy.
+fn run_connection_vars_of(toml: &str) -> crate::ConnectionVars {
     let project = tempfile::tempdir().unwrap();
-    std::fs::write(
-        project.path().join(mfile::MFILE_NAME),
-        "[tasks.ci]\nexec = [\"true\"]\nenv_vars = { HTTPS_PROXY = \"from-the-task\" }\n",
-    )
-    .unwrap();
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let global = GlobalArgs {
@@ -28920,13 +28915,108 @@ fn a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable() {
         boxes::core::policy::UserPolicy::default(),
         ProxyHost::at(None, None),
     );
-    assert!(!run_declares_credentialed_upstream(&global, &create, path).unwrap());
+    run_box_connection_vars(&global, &create, path).unwrap()
+}
+
+// BOX-243: with no credentialed upstream the box sets none of the
+// connection variables, so a run may set them.
+#[test]
+fn a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable() {
+    let vars = run_connection_vars_of(
+        "[tasks.ci]\nexec = [\"true\"]\nenv_vars = { HTTPS_PROXY = \"from-the-task\" }\n",
+    );
+    assert_eq!(vars, crate::ConnectionVars::default());
     let set = minimald_rpc::taskenv::TaskEnv {
+        set: [
+            ("HTTPS_PROXY".to_string(), "from-the-task".to_string()),
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+        ]
+        .into(),
+        drop: Default::default(),
+    };
+    assert!(task::refuse_connection_vars("ci", &set, vars).is_ok());
+}
+
+// BOX-243: a task box with a credentialed upstream applies no
+// `network.bep`, so its steering is `dns` and it sets no proxy variable. A
+// run may set the proxy variables, and not the git helper pairs.
+#[test]
+fn a_dns_steered_box_keeps_a_task_proxy_variable() {
+    let vars = run_connection_vars_of(&credentialed_task_setting("HTTPS_PROXY"));
+    assert_eq!(
+        vars,
+        crate::ConnectionVars {
+            git: true,
+            proxy: false
+        }
+    );
+    let proxy = minimald_rpc::taskenv::TaskEnv {
         set: [("HTTPS_PROXY".to_string(), "from-the-task".to_string())].into(),
         drop: Default::default(),
     };
-    assert!(task::refuse_connection_vars("ci", &set, false).is_ok());
-    assert!(task::refuse_connection_vars("ci", &set, true).is_err());
+    assert!(task::refuse_connection_vars("ci", &proxy, vars).is_ok());
+}
+
+// BOX-243: a box that points its environment at the proxy, where its
+// upstream is in effect, sets the proxy variables, so a run's value is
+// refused with a text that names the proxy.
+#[test]
+fn a_box_steered_at_the_proxy_refuses_a_task_proxy_variable() {
+    use boxes::core::bep::{BepSettings, Steering};
+    let upstream = |bep| boxes::CredentialedUpstream {
+        bep,
+        ..Default::default()
+    };
+    let proxy_env = upstream(BepSettings {
+        steering: Some(Steering::ProxyEnv),
+        ..Default::default()
+    });
+    let vm = paths::HostKind::Minvmd;
+    assert_eq!(
+        crate::ConnectionVars::of(Some(&proxy_env), boxes::NetworkMode::HostNet, vm),
+        crate::ConnectionVars {
+            git: true,
+            proxy: true
+        }
+    );
+    let flagged = upstream(BepSettings {
+        proxy_env: true,
+        ..Default::default()
+    });
+    assert!(crate::ConnectionVars::of(Some(&flagged), boxes::NetworkMode::HostNet, vm).proxy);
+    assert!(
+        !crate::ConnectionVars::of(Some(&proxy_env), boxes::NetworkMode::NoNet, vm).proxy,
+        "an upstream out of effect sets no proxy variable"
+    );
+    assert!(
+        !crate::ConnectionVars::of(
+            Some(&upstream(BepSettings::default())),
+            boxes::NetworkMode::HostNet,
+            vm
+        )
+        .proxy,
+        "a dns-steered box sets no proxy variable"
+    );
+
+    let set = minimald_rpc::taskenv::TaskEnv {
+        set: [("NO_PROXY".to_string(), "from-the-task".to_string())].into(),
+        drop: Default::default(),
+    };
+    let refused = task::refuse_connection_vars(
+        "ci",
+        &set,
+        crate::ConnectionVars {
+            git: true,
+            proxy: true,
+        },
+    )
+    .expect_err("the proxy variable is refused");
+    assert_eq!(
+        refused.to_string(),
+        "Task ci sets `NO_PROXY` in `env_vars`. Its box sends its traffic through the Box \
+         Egress Proxy, so the box sets `NO_PROXY` itself. Remove `NO_PROXY` from the \
+         `env_vars` of task ci in minimal.toml."
+    );
 }
 
 /// The detached `min task run <task> <args>` of a project whose
