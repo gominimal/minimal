@@ -499,6 +499,10 @@ fn config_in(temp: &TempDir, deny_all_opt_out: bool) -> Config {
         // here for a reason no test is about. A gate test fixes a verdict
         // through `ServerStateHandle::set_user_namespace_gate`.
         user_namespace_gate: crate::server::UsernsGate::Off,
+        // The tempdir, not the host's home: a Box Egress Proxy published on
+        // the test host would otherwise decide which creates the harness
+        // daemon refuses.
+        home: Some(temp.path().to_path_buf()),
     }
 }
 

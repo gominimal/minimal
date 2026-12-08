@@ -1294,6 +1294,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         // (NET-143). The preflight below switches it off under
         // `MINIMALD_USERNS_GATE=off`.
         user_namespace_gate: minimald::server::UsernsGate::Live,
+        // Where the create gate looks for the Box Egress Proxy's published
+        // identity (BOX-081).
+        home: std::env::home_dir(),
     };
     // Ensure the SSH host key is accessible in a instance-specific known_hosts file.
     // R1.2: load once and reuse in the vsock beacon so there is no redundant disk read.
