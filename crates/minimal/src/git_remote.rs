@@ -77,11 +77,11 @@ where
 ///
 /// Not `tokio::io::stdin()`: that reads on the runtime's blocking pool, where
 /// a read cannot be cancelled, and the runtime's shutdown waits for it. When
-/// the daemon ends a channel before git has sent anything (a refused push or
-/// fetch), git keeps our stdin open while it waits for our stdout to close,
-/// so a pool read never returns and the helper never exits: the push hangs
-/// after the refusal is printed. A plain thread is not waited for, so the
-/// process ends when `main` returns.
+/// the daemon ends a channel before git has sent anything (a fetch, clone or
+/// `ls-remote` of a session that has no repository), git keeps our stdin open
+/// while it waits for our stdout to close, so a pool read never returns and
+/// the helper never exits: the command hangs after the notice is printed. A
+/// plain thread is not waited for, so the process ends when `main` returns.
 ///
 /// `spawn` starts the thread ([`spawn_input_thread`] outside tests). If it
 /// fails, so does this: the reader would otherwise report end of file at once.
