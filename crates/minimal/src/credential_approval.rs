@@ -275,6 +275,9 @@ fn main_worktree_root(root: &Path) -> Option<PathBuf> {
     Some(main_top.join(below))
 }
 
+/// A function that puts a question to the person and returns the answer.
+pub type Ask<'a> = &'a mut dyn FnMut(&Question) -> anyhow::Result<Answer>;
+
 /// What the person answers at the question (BEP-108).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {

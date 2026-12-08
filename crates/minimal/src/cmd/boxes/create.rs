@@ -5908,11 +5908,7 @@ pub(crate) fn loadout_github_grant(
     entry: Option<&str>,
     own_uses: &[String],
     selected: &SelectedLoadouts,
-    ask: Option<
-        &mut dyn FnMut(
-            &crate::credential_approval::Question,
-        ) -> anyhow::Result<crate::credential_approval::Answer>,
-    >,
+    ask: Option<crate::credential_approval::Ask<'_>>,
 ) -> anyhow::Result<(mfile::expand::ServiceFacts, LoadoutGithub)> {
     use crate::credential_approval as approval;
     let unchanged = |facts| Ok((facts, LoadoutGithub::default()));
@@ -6328,11 +6324,7 @@ pub(crate) fn check_project_with(
         && !global.no_input
         && crate::can_prompt_interactively();
     let mut ask_at_terminal = crate::credential_approval::ask_at_terminal;
-    let ask: Option<
-        &mut dyn FnMut(
-            &crate::credential_approval::Question,
-        ) -> anyhow::Result<crate::credential_approval::Answer>,
-    > = if can_ask_approval {
+    let ask: Option<crate::credential_approval::Ask<'_>> = if can_ask_approval {
         Some(&mut ask_at_terminal)
     } else {
         None
@@ -9977,13 +9969,11 @@ mod tests {
             ..Default::default()
         };
         let facts = mfile::expand::ServiceFacts::default();
-        let decide =
-            |own: &[String],
-             selected: &SelectedLoadouts,
-             ask: Option<&mut dyn FnMut(&Question) -> anyhow::Result<Answer>>| {
-                loadout_github_grant(facts, &global, root, None, own, selected, ask)
-                    .expect("decides")
-            };
+        let decide = |own: &[String],
+                      selected: &SelectedLoadouts,
+                      ask: Option<crate::credential_approval::Ask<'_>>| {
+            loadout_github_grant(facts, &global, root, None, own, selected, ask).expect("decides")
+        };
 
         // Undecided, and the creation cannot ask.
         let (left, out) = decide(&[], &selected, None);
@@ -10034,7 +10024,7 @@ mod tests {
         std::fs::write(&policy, github_rule(&canonical, "deny")).unwrap();
         let mut never = |_: &Question| -> anyhow::Result<Answer> { panic!("asked") };
         for can_ask in [false, true] {
-            let ask: Option<&mut dyn FnMut(&Question) -> anyhow::Result<Answer>> =
+            let ask: Option<crate::credential_approval::Ask<'_>> =
                 if can_ask { Some(&mut never) } else { None };
             let (left, out) = decide(&[], &selected, ask);
             assert!(!left.loadout_github_grant, "{can_ask}");
