@@ -14488,10 +14488,11 @@ async fn run_box_exec_on_host(host: &ExecHost, request: &cmd::BoxExecRequest) ->
 }
 
 /// What one scripted exec channel answers: after `delay`, these messages,
-/// then the close.
+/// then the close, or nothing more and no close when `hang` is set.
 struct Script {
     delay: std::time::Duration,
     msgs: Vec<russh::ChannelMsg>,
+    hang: bool,
 }
 
 /// A daemon's answer on an exec channel: `stdout`, `stderr`, then `status`.
@@ -14515,6 +14516,7 @@ fn answer(stdout: &[u8], stderr: &[u8], status: u32) -> Script {
     Script {
         delay: std::time::Duration::ZERO,
         msgs,
+        hang: false,
     }
 }
 
@@ -14528,6 +14530,7 @@ struct ScriptedChannels {
 struct ScriptedChannel {
     delay: std::time::Duration,
     msgs: std::collections::VecDeque<russh::ChannelMsg>,
+    hang: bool,
 }
 
 impl cmd::ExecChannel for ScriptedChannel {
@@ -14535,7 +14538,10 @@ impl cmd::ExecChannel for ScriptedChannel {
         if !self.delay.is_zero() {
             tokio::time::sleep(std::mem::take(&mut self.delay)).await;
         }
-        self.msgs.pop_front()
+        match self.msgs.pop_front() {
+            None if self.hang => std::future::pending().await,
+            next => next,
+        }
     }
 
     async fn eof(&mut self) -> Result<(), anyhow::Error> {
@@ -14559,6 +14565,7 @@ impl cmd::ExecChannels for ScriptedChannels {
         Ok(ScriptedChannel {
             delay: script.delay,
             msgs: script.msgs.into(),
+            hang: script.hang,
         })
     }
 }
@@ -14606,6 +14613,184 @@ fn exec_form(
         mode,
         timeout_secs,
     })
+}
+
+/// The modes of `min box exec`, as its flags give them.
+const EXEC_MODES: [&[&str]; 3] = [&[], &["--detach"], &["-t"]];
+
+// #4099: a box removed before its exec's command started is answered with
+// the daemon's removed line and exit 2, and `min box exec` says so in its
+// own words, in every mode.
+#[tokio::test]
+async fn box_exec_says_the_box_was_removed_before_the_command_started() {
+    for flags in EXEC_MODES {
+        let (run, _) = run_scripted_exec(
+            &box_exec_request("web", flags, &["true"]),
+            vec![answer(
+                b"",
+                minimald_rpc::exec::BOX_REMOVED_TEXT.as_bytes(),
+                u32::from(minimald_rpc::exec::BOX_REMOVED_EXIT),
+            )],
+        )
+        .await;
+        assert_eq!(run.exit, 2, "{flags:?}\n{run}");
+        assert_eq!(
+            run.message().as_deref(),
+            Some("web was removed before the command started."),
+            "{flags:?}\n{run}"
+        );
+        assert_eq!(run.stderr, "", "{flags:?}: no other words\n{run}");
+    }
+}
+
+// #4099: a host that answers the exec request with a bare failure, and
+// keeps the channel open, no longer keeps `min box exec` waiting.
+#[tokio::test]
+async fn box_exec_ends_when_the_host_refuses_the_request_and_keeps_the_channel() {
+    for flags in EXEC_MODES {
+        let refused = Script {
+            delay: std::time::Duration::ZERO,
+            msgs: vec![russh::ChannelMsg::Failure],
+            hang: true,
+        };
+        let (run, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_scripted_exec(&box_exec_request("web", flags, &["true"]), vec![refused]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{flags:?}: min box exec hung on a refused request"));
+        assert_eq!(run.exit, 1, "{flags:?}\n{run}");
+        assert_eq!(
+            run.message().as_deref(),
+            Some("The host of web did not run the command. Run `min box show web` to see the box."),
+            "{flags:?}\n{run}"
+        );
+    }
+}
+
+// #4099: `--timeout` bounds the whole command, the time before it starts
+// included. A host that never answers ends the wait with exit 124 once the
+// timeout and its grace have passed, in every mode.
+#[tokio::test(start_paused = true)]
+async fn box_exec_timeout_bounds_a_host_that_never_answers() {
+    for flags in EXEC_MODES {
+        let mut words = flags.to_vec();
+        words.extend(["--timeout", "2s"]);
+        let silent = Script {
+            delay: std::time::Duration::ZERO,
+            msgs: Vec::new(),
+            hang: true,
+        };
+        let started = tokio::time::Instant::now();
+        let (run, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            run_scripted_exec(&box_exec_request("web", &words, &["true"]), vec![silent]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{flags:?}: --timeout did not bound the wait"));
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_secs(2) + cmd::EXEC_TIMEOUT_GRACE,
+            "{flags:?}\n{run}"
+        );
+        assert_eq!(run.exit, BoxExecTimedOut::EXIT_CODE, "{flags:?}\n{run}");
+        assert_eq!(
+            run.message().as_deref(),
+            Some(
+                "min stopped waiting for web after the command's timeout of 2s, because the \
+                 box's host did not answer."
+            ),
+            "{flags:?}\n{run}"
+        );
+    }
+}
+
+// #4099: against a real daemon, an exec for a box the daemon no longer has
+// is answered and returns at once, with the removed refusal. Before the
+// fix the daemon answered a bare failure and never closed the channel.
+#[tokio::test]
+async fn box_exec_into_a_box_the_host_no_longer_has_returns_at_once() {
+    let host = exec_host().await;
+    let local = local_hosts(&host.global)
+        .expect("the local hosts")
+        .remove(0);
+    for flags in EXEC_MODES {
+        let client = cmd::gated_box_host_client(&local)
+            .await
+            .expect("a host client");
+        let gone = boxes::SessionId::mint();
+        let mut channels = cmd::HostChannels::new(client, gone, "gone");
+        let request = box_exec_request("gone", flags, &["true"]);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            cmd::exec_over(
+                &mut channels,
+                &request,
+                cmd::TtyAttach::Pipes,
+                None,
+                &mut stdout,
+                &mut stderr,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{flags:?}: min box exec hung on a removed box"));
+        let run = ExecRun::of(result, &stdout, &stderr);
+        assert_eq!(run.exit, 2, "{flags:?}\n{run}");
+        assert_eq!(
+            run.message().as_deref(),
+            Some("gone was removed before the command started."),
+            "{flags:?}\n{run}"
+        );
+    }
+}
+
+// #4099: six `min box exec` racing `min box rm --force` against a real
+// daemon all return. Each run either ran, or ends with a refusal that names
+// why: the box was removed, is not running, or no longer has its name.
+#[tokio::test]
+async fn box_exec_racing_a_forced_removal_never_hangs() {
+    for round in 0..3 {
+        let host = exec_host().await;
+        let execs = (0..6u64).map(|i| {
+            let host = &host;
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(15 * i)).await;
+                let request = box_exec_request("web", &["--timeout", "20s"], &["true"]);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    run_box_exec_on_host_with(host, &request, false),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("round {round}, exec {i}: min box exec hung"))
+            }
+        });
+        let rm = async {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            cmd::rm_box_on_hosts(
+                local_hosts(&host.global).expect("the local hosts"),
+                "web",
+                true,
+                &mut confirmed_rm(),
+            )
+            .await
+            .expect("the forced removal");
+        };
+        let (runs, ()) = tokio::join!(futures::future::join_all(execs), rm);
+        for run in runs {
+            let refused = run.message().is_some_and(|m| {
+                m == "web was removed before the command started."
+                    || m.starts_with("web is ")
+                    || m.starts_with("web stopped before the command started.")
+                    || m.starts_with("No box named web.")
+            });
+            assert!(
+                run.error.is_none() || refused,
+                "round {round}: an unexpected ending\n{run}"
+            );
+            assert_ne!(run.exit, BoxExecTimedOut::EXIT_CODE, "round {round}\n{run}");
+        }
+    }
 }
 
 // BCLI-053: `min box exec web -- <cmd>` sends the command to the box as

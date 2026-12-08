@@ -102,7 +102,7 @@ else goes to stderr for that failure. The command still exits non-zero.
 | `github_sign_in_required` | 3 | The box spec needs a GitHub sign-in, and you are not signed in. Run `min auth login` |
 | `gatehouse_unenrolled_node` | 5 | The box spec asks for a grant that this host cannot give, because the host is not enrolled |
 | `audit_self_unsupported_unenrolled` | 1 | `min box audit self` inside a box on a host that is not enrolled. On the host, run `min box audit <box>` |
-| `timeout` | 124 | A box ran past its own timeout, or `min box exec --timeout` ended the command |
+| `timeout` | 124 | A box ran past its own timeout, `min box exec --timeout` ended the command, or `min box exec` stopped waiting for a host that did not answer within the command's timeout |
 | `wait_timeout` | 124 | `min box wait --timeout` ran out before the box ended |
 | `policy_unavailable` | 1 | The command found the box but did not read its network policy |
 | `output_failed` | 1 | The command did not write its JSON output to stdout, for example on a full disk |
@@ -752,14 +752,17 @@ no notice and exits 254, as an attach the daemon ends does. With
 |------|-------|-------------|
 | `--tty` | `-t` | Give the command a terminal and connect this terminal to it. The command's exec id is printed on stderr, so stdout has only the command's output. Refused when stdin is not a terminal |
 | `--detach` | | Start the command and return at once. Only the command's exec id is printed, on stdout. Cannot be combined with `--tty` |
-| `--timeout <DURATION>` | | Stop the command when it runs for longer than this: a number of seconds, or a number followed by `s`, `m` or `h`, such as `30s`, `5m` or `1h`. The command then ends with exit code 124 |
+| `--timeout <DURATION>` | | Stop the command when it runs for longer than this: a number of seconds, or a number followed by `s`, `m` or `h`, such as `30s`, `5m` or `1h`. The command then ends with exit code 124. When the box's host does not answer, `min` stops waiting 5 seconds after the timeout and exits 124. With `--tty`, that bound ends at the command's exec id |
 
 `min box show <BOX>` lists the box's running commands with their exec ids.
 `min box logs <BOX> --exec <ID>` shows what one of them printed.
 
 The command refuses a box that is not running, and exits with code 2. It does
 not start the box. When the box stopped or exited and has a terminal, the
-refusal names `min box resume --detach <BOX>`, which starts it.
+refusal names `min box resume --detach <BOX>`, which starts it. When something
+removes the box before the command starts, such as `min box rm --force`,
+`min` prints `<BOX> was removed before the command started.` and exits with
+code 2.
 
 ### `box rm`
 

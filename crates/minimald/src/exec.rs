@@ -210,8 +210,12 @@ pub(crate) async fn handle_exec(
     {
         Ok(Some(h)) => h,
         Ok(None) => {
+            // A box removed while its exec was on the way: accept and answer,
+            // so the client gets a status and its channel closes. A bare
+            // `channel_failure` leaves the channel open and the client
+            // waiting for a status that never comes (#4099).
             tracing::warn!(%session_id, "execution request rejected: unknown session");
-            session.channel_failure(id)?;
+            answer_box_removed(session, id, channel)?;
             return Ok(());
         }
         Err(e) => {
@@ -283,7 +287,7 @@ pub(crate) async fn handle_exec(
             Ok(record) => record,
             Err(e) => {
                 tracing::warn!(%session_id, error = %e, "execution request rejected: the box is gone");
-                session.channel_failure(id)?;
+                answer_box_removed(session, id, channel)?;
                 return Ok(());
             }
         };
@@ -311,7 +315,7 @@ pub(crate) async fn handle_exec(
             Ok(exec_box) => exec_box.exec_gate(),
             Err(e) => {
                 tracing::warn!(%session_id, error = %e, "execution request rejected: the box is gone");
-                session.channel_failure(id)?;
+                answer_box_removed(session, id, channel)?;
                 return Ok(());
             }
         };
@@ -515,6 +519,28 @@ pub(crate) async fn handle_exec(
         }
     }
 
+    Ok(())
+}
+
+/// Accepts the exec on channel `id` and answers it with
+/// [`minimald_rpc::exec::BOX_REMOVED_TEXT`] and its status, for a box that
+/// was removed before the command started (#4099). The answer closes the
+/// channel, so the client does not wait on it.
+fn answer_box_removed(
+    session: &mut Session,
+    id: ChannelId,
+    channel: Channel<Msg>,
+) -> Result<(), russh::Error> {
+    session.channel_success(id)?;
+    spawn(async move {
+        answer_exec(
+            channel,
+            b"",
+            minimald_rpc::exec::BOX_REMOVED_TEXT.as_bytes(),
+            u32::from(minimald_rpc::exec::BOX_REMOVED_EXIT),
+        )
+        .await;
+    });
     Ok(())
 }
 
@@ -1599,9 +1625,40 @@ mod trace_tests {
         format!("00-{TRACE}-{PARENT}-01")
     }
 
+    /// What a fresh server answers `command` for a session it does not
+    /// know: a git verb is refused at the request layer, and any other
+    /// command is answered as one whose box was removed before it started,
+    /// so its channel closes (#4099).
+    fn assert_unknown_session_answer(
+        command: &str,
+        outcome: Result<crate::test_harness::ExecOutcome, ExecRejected>,
+    ) {
+        if command.starts_with("git-") {
+            assert_eq!(
+                outcome.err(),
+                Some(ExecRejected),
+                "{command}: an unknown session"
+            );
+            return;
+        }
+        let answered = outcome.expect("an exec for an unknown session is answered");
+        assert_eq!(
+            answered.stderr,
+            minimald_rpc::exec::BOX_REMOVED_TEXT.as_bytes(),
+            "{command}"
+        );
+        assert_eq!(
+            answered.exit_status,
+            Some(u32::from(minimald_rpc::exec::BOX_REMOVED_EXIT)),
+            "{command}"
+        );
+    }
+
     /// `command` on `argv`'s channel of a fresh server, with the client's
     /// `TRACEPARENT` and `MINIMAL_SESSION_ID` naming no session: the request
-    /// is refused after the lookup. Returns what the spans looked like.
+    /// is refused or answered after the lookup
+    /// ([`assert_unknown_session_answer`]). Returns what the spans looked
+    /// like.
     async fn exec_unknown_session(command: &str) -> SpanLog {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
@@ -1614,7 +1671,7 @@ mod trace_tests {
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
         let outcome = client.exec(&env, false, command, b"").await;
-        assert_eq!(outcome.err(), Some(ExecRejected), "an unknown session");
+        assert_unknown_session_answer(command, outcome);
         log
     }
 
@@ -1743,7 +1800,7 @@ mod trace_tests {
             (minimald_rpc::trace::OTEL_ENV, minimald_rpc::trace::OTEL_OFF),
         ];
         let outcome = client.exec(&off, false, command, b"").await;
-        assert_eq!(outcome.err(), Some(ExecRejected), "an unknown session");
+        assert_unknown_session_answer(command, outcome);
         let exec = log.one("exec", "telemetry", super::OPT_OUT);
         assert_eq!(exec.field("command"), None, "no command line: {exec:?}");
         assert_eq!(exec.field("parent_span_id"), None, "{exec:?}");
@@ -1776,7 +1833,7 @@ mod trace_tests {
             (minimald_rpc::trace::TRACEPARENT_ENV, tp.as_str()),
         ];
         let outcome = client.exec(&on, false, command, b"").await;
-        assert_eq!(outcome.err(), Some(ExecRejected), "an unknown session");
+        assert_unknown_session_answer(command, outcome);
         assert!(
             exported().iter().any(|(name, _)| name == "exec"),
             "a client that did not opt out is exported: {:?}",
