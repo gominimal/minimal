@@ -7620,7 +7620,7 @@ mod tests {
 
     #[test]
     fn uses_derives_no_github_grant_without_a_sign_in_or_a_proxy() {
-        let file = "[defaults.network]\nuses = [\"github\", \"anthropic-oauth-token\"]\n\
+        let file = "[defaults.network]\nuses = [\"github\", \"claude-code-oauth-token\"]\n\
                     [sessions.dev]\nnetwork = { mode = \"own_ip\" }\n";
         for facts in [
             ServiceFacts {
@@ -7645,7 +7645,7 @@ mod tests {
             // The list stays, so the client still adds the service's hosts.
             assert_eq!(
                 e.spec["network"]["uses"],
-                toml::Value::Array(vec!["github".into(), "anthropic-oauth-token".into()])
+                toml::Value::Array(vec!["github".into(), "claude-code-oauth-token".into()])
             );
         }
         // Without a sign-in, a stored secret still derives its grant.
