@@ -213,19 +213,22 @@ pub fn version_skew_lead(cli: &str, daemon: &str, host: Option<&str>) -> String 
 /// The steps that put the daemon on `host` on the new build, for a
 /// version-skew refusal. `None` names `min host list` and a `<host>`
 /// placeholder. `min host stop` stops each running box before the daemon
-/// (BCLI-049), so the steps say that the stop ends the boxes.
+/// (BCLI-049), so the steps say that the stop ends the boxes. The daemon
+/// can stay up: a box did not stop, or a daemon of an older release, which
+/// cannot list its boxes, refused while boxes run on it. `--force` is the
+/// step for both.
 #[must_use]
 pub fn version_skew_stop_steps(host: Option<&str>) -> String {
     match host {
         Some(host) => format!(
             "Run `min host stop {host}` to stop each running box on {host} and then its daemon. \
-             If a box does not stop, `min host stop {host} --force` force-stops each box \
-             and then the daemon."
+             If the daemon does not stop, run `min host stop {host} --force`, which force-stops \
+             each box and then the daemon."
         ),
         None => "Run `min host list` to find the host. \
                  Run `min host stop <host>` to stop each running box on that host and then its daemon. \
-                 If a box does not stop, `min host stop <host> --force` force-stops each box \
-                 and then the daemon."
+                 If the daemon does not stop, run `min host stop <host> --force`, which \
+                 force-stops each box and then the daemon."
             .to_string(),
     }
 }

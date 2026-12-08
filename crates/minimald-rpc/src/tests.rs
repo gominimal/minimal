@@ -771,8 +771,8 @@ fn version_skew_message_names_both_builds_the_recovery_and_the_override() {
          A command run across two builds can fail partway through and remove what it created. \
          Run `min host list` to find the host. \
          Run `min host stop <host>` to stop each running box on that host and then its daemon. \
-         If a box does not stop, `min host stop <host> --force` force-stops each box and then \
-         the daemon. \
+         If the daemon does not stop, run `min host stop <host> --force`, which force-stops each \
+         box and then the daemon. \
          Then run this command again. \
          Set MINIMAL_ALLOW_VERSION_SKEW=1 to continue anyway."
     );
@@ -792,8 +792,8 @@ fn version_skew_parts_name_a_known_host() {
         version_skew_stop_steps(Some("dev.local-minvmd0")),
         "Run `min host stop dev.local-minvmd0` to stop each running box on dev.local-minvmd0 \
          and then its daemon. \
-         If a box does not stop, `min host stop dev.local-minvmd0 --force` force-stops each box \
-         and then the daemon."
+         If the daemon does not stop, run `min host stop dev.local-minvmd0 --force`, which \
+         force-stops each box and then the daemon."
     );
 }
 

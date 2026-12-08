@@ -542,17 +542,32 @@ pub(crate) fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
 }
 
 /// Whether `e`, the error of a oneshot RPC, means the daemon did not
-/// answer: the call timed out, or the connection was lost before a reply.
-/// A refusal or a failure the daemon reported is an answer, and so is a
-/// reply that did not decode, unless the reply was empty.
+/// answer: the call timed out, the connection was lost before a reply, or
+/// the daemon does not serve the RPC ([`rpc_not_served`]). A refusal or a
+/// failure the daemon reported is an answer, and so is a reply that did
+/// not decode, unless the reply was empty.
 pub(crate) fn rpc_unanswered(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
-        if cause.downcast_ref::<russh::Error>().is_some() {
+        if cause.downcast_ref::<russh::Error>().is_some()
+            || cause.downcast_ref::<client::RpcNotServed>().is_some()
+        {
             return true;
         }
         let text = cause.to_string();
         // The client's deadline, and a channel that closed without a byte.
         text.contains(" RPC timed out after ") || text.ends_with("(daemon replied: )")
+    })
+}
+
+/// Whether `e`, the error of a oneshot RPC, means the daemon does not serve
+/// that RPC, as a daemon of an older release does not serve one added after
+/// it: it refused the RPC's subsystem request, or closed the channel without
+/// a byte. A daemon that answers nothing at all, before a deadline, is not
+/// this case.
+pub(crate) fn rpc_not_served(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause.downcast_ref::<client::RpcNotServed>().is_some()
+            || cause.to_string().ends_with("(daemon replied: )")
     })
 }
 

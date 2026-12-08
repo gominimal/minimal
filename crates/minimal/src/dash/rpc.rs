@@ -1402,8 +1402,8 @@ mod tests {
                  created. \
                  Run `min host stop local-minvmd0` to stop each running box on local-minvmd0 \
                  and then its daemon. \
-                 If a box does not stop, `min host stop local-minvmd0 --force` force-stops each \
-                 box and then the daemon. \
+                 If the daemon does not stop, run `min host stop local-minvmd0 --force`, which \
+                 force-stops each box and then the daemon. \
                  The dashboard lists local-minvmd0 again when its daemon runs the same build as \
                  this min. \
                  Run `MINIMAL_ALLOW_VERSION_SKEW=1 min dash` to use it anyway.",

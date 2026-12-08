@@ -1301,6 +1301,11 @@ stops the daemon without waiting for it to shut down cleanly. On a VM host,
 `--force` stops the VM from this machine, and data not yet written to disk
 inside the VM can be lost.
 
+A daemon of an older release on a native host cannot list its boxes, so
+`min host stop` sends it the daemon stop alone. Without `--force`, that
+daemon refuses to stop while boxes run on it. With `--force`, it stops and
+its boxes end.
+
 ### `auth login` (alias: `min login`)
 
 ```
