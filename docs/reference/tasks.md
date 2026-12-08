@@ -353,11 +353,13 @@ prompt.
 A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
 patch in only paths under `~/`, which expands to the session's home. The daemon reads the task from
 the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
-policy, so it does not mount host paths for a task. A task that declares any other entry, such as an
-absolute path, is refused before anything is read or mounted, with exit 3 and a message naming the
-task and the entry. A [loadout](./loadouts.md) copies host files in at activation, where your
-`[patches]` policy judges them: the session gets a copy taken then, not a live mount, so it does
-not stand in for a socket, a read-write host directory or a file that changes later.
+policy, so it does not mount host paths for a task. The daemon refuses a task that declares any
+other entry, such as an absolute path, with exit 3. Its message names the task and the entry. The
+daemon mounts none of that task's patches. For `min task run <task>` on the host, the box exists
+first. The daemon refuses when the box starts the task's command, and the run then removes the box.
+A [loadout](./loadouts.md) copies host files in at activation, where your `[patches]` policy judges
+them: the session gets a copy taken then, not a live mount, so it does not stand in for a socket, a
+read-write host directory or a file that changes later.
 
 Inside a session, the in-sandbox `min run <task>` helper can run a task from a nested task
 sandbox. Such a task cannot declare patches, because `~/` there names another home than the
