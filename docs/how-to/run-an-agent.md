@@ -1,17 +1,29 @@
 ---
-description: Change the box an agent runs in. Add tools, host files, environment variables and start hooks, run several agents at once, and see what an agent can reach.
+description: Run Claude Code in a box, and change the box an agent runs in. Add tools, host files, environment variables and start hooks, run several agents at once, and see what an agent can reach.
 ---
 
 # Run an agent
 
-[Get started](../guide/getting-started.md) ends with Claude Code running in a
-[box](../guide/glossary.md#box). This page starts from that box and shows how
-to change it for a project.
+[Get started](../guide/getting-started.md) ends with a
+[box](../guide/glossary.md#box) that has GitHub access. This page adds
+Claude Code to that box and shows how to change the box for a project.
 
-## Start from the Get started box
+## Add Claude Code to the Get started box
 
-The project's `minimal.toml` has one session
-[entry](../guide/glossary.md#entry) with two keys:
+Claude Code needs a Claude subscription token, which this page calls the
+Claude token. Install [Claude Code](https://code.claude.com/docs/en/setup)
+on the host, and run `claude setup-token` there to print the Claude token.
+Store it under the name of its [service](../guide/glossary.md#service):
+
+```shell
+min secret set claude-code-oauth-token
+```
+
+The command asks for the Claude token at the terminal and does not show it.
+[Secrets and services](./secrets-and-services.md) explains where `min`
+keeps it.
+
+Then add a session [entry](../guide/glossary.md#entry) to `minimal.toml`:
 
 ```toml
 [sessions.default]
@@ -19,13 +31,23 @@ packages = ["base", "git", "gh", "claude"]
 network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
 ```
 
-`packages` lists the tools in the box. `network` sets what the box reaches.
-[GitHub access](./github-access.md) explains the `github` service, and
-[Secrets and services](./secrets-and-services.md) explains the other two.
+`packages` lists the tools in the box, with those of `[defaults.session]`.
+The `claude` package is Claude Code with the Minimal session plugin.
 
-`min session start` creates the box and attaches your terminal to it. Run
-`claude` at its prompt. An edit to `minimal.toml` applies to the next box you
-start, not to a box that already runs.
+`uses` lists three services. `github` gives the box GitHub access through
+your sign-in, as [GitHub access](./github-access.md) explains.
+`claude-code` opens the hosts that Claude Code needs.
+`claude-code-oauth-token` sets `CLAUDE_CODE_OAUTH_TOKEN` in the box to a
+[sealed secret](../guide/glossary.md#sealed-secret) that stands for the
+stored Claude token. The `uses` of the entry replaces the list that
+`[defaults.network]` sets, so keep `github` in it. With `mode = "own_ip"`,
+the box connects to the hosts of these three services and to nothing else.
+
+`min session start` asks you to approve the Claude token for this project.
+Choose `Yes, and remember`. It then creates the box and attaches your
+terminal to it. Run `claude` at its prompt. Claude Code reads
+`CLAUDE_CODE_OAUTH_TOKEN` to authenticate. An edit to `minimal.toml` applies
+to the next box you start, not to a box that already runs.
 
 ## Add tools
 
@@ -43,8 +65,8 @@ To add a tool to a running box, run `min add` inside the box:
 min add ripgrep
 ```
 
-This installs the package in the box and records it in the box's copy of
-`minimal.toml`. The file on the host does not change. To give later boxes
+This installs the package in the box. It also records the package in the
+box's copy of `minimal.toml`, and leaves the file on the host as it was. To give later boxes
 the tool, run this on the host:
 
 ```shell
@@ -56,7 +78,7 @@ inside the box.
 
 ## Bring in host files
 
-A box holds a copy of the project and no other file from the host. A
+Of the files on the host, a box gets only its copy of the project. A
 [file patch](../guide/glossary.md#file-patch) copies one host file or
 directory into the box. Each file patch names a `source` on the host and a
 `dest` under the home directory of the box user:
@@ -74,8 +96,8 @@ A relative `source` resolves against the project directory. `min` refuses a
 
 The agent, and every program it runs, can read a patched file. Do not patch
 `~/.ssh`, a token file or any other file that holds a key. A credential
-reaches a box through a [service](./secrets-and-services.md), and the box
-then holds no copy of it.
+reaches a box through a [service](./secrets-and-services.md), and its value
+never enters the box.
 
 `min` checks each file patch against your
 [user policy](../reference/user-policy.md) when it creates the box. When the
@@ -115,7 +137,7 @@ Every process in the box reads an inherited variable. Do not inherit an API
 key or a token. Store it with `min secret set`, as
 [Secrets and services](./secrets-and-services.md) shows.
 
-## Run setup when the box starts
+## Start hooks
 
 A lifecycle hook runs a script inside the box. `on_activate` runs when `min`
 creates the box. This hook fetches the project's Rust dependencies:
@@ -132,8 +154,8 @@ allows the project. When the policy does not decide, `min` asks you. When an
 
 ## Run several agents
 
-Each `min session start` creates one box, and each box holds its own copy of
-the project. Give every agent a box of its own, so that no agent edits the
+Each `min session start` creates one box, and each box has a separate copy
+of the project. Give every agent a box of its own, so that no agent edits the
 files of another:
 
 ```shell
@@ -162,7 +184,7 @@ the files but no repository. The agent cannot commit there, and
 [The git remote helper](../reference/cli-min.md#git-push-min---the-git-remote-helper)
 describes fetch and push over `min://`.
 
-## See what the agent can reach
+## Network rules of a box
 
 `min box show --network <box>` prints the network rules the box runs under:
 

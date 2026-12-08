@@ -49,29 +49,20 @@ Stop and ask your user before pasting any credential into a box.
 
 ## Onboard a project
 
-You need a GitHub account, [Claude Code](https://code.claude.com/docs/en/setup) on your computer and a Claude subscription token. Claude Code prints the token when you run `claude setup-token` on your computer. Paste the token when `min secret set` asks for the value. Run the commands from the root of your repository. The installer puts `min` on your PATH in new shells. When it prints that `min` is not on your PATH in this shell yet, start a new shell or run the `export PATH` command that it prints. After `min init` writes `minimal.toml`, set the two lines shown below before you run `min session start`.
+You need a GitHub account. Run the commands from the root of your repository. The installer puts `min` on your PATH in new shells. When it prints that `min` is not on your PATH in this shell yet, start a new shell or run the `export PATH` command that it prints.
 
-### Start in five commands
+### Start in four commands
 
 ```shell
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
 min auth login
-min secret set claude-code-oauth-token
 min init
-# set the two lines below in minimal.toml, then run:
 min session start
 ```
 
-Set these two lines under `[sessions.default]` in `minimal.toml`:
+`min auth login` asks you to install the Minimal GitHub App on your account. `min init` writes `minimal.toml`. When the repository's `origin` is on github.com, that file gives every box `git` and GitHub access through your sign-in. `min session start` asks you to approve your GitHub sign-in for this project. Choose `Yes, and remember`. It then creates the box and attaches your terminal to it.
 
-```toml
-packages = ["base", "git", "gh", "claude"]
-network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
-```
-
-In `uses`, `github` gives the box GitHub access through your sign-in. `claude-code` opens the hosts that Claude Code needs. `claude-code-oauth-token` delivers the stored Claude token as `CLAUDE_CODE_OAUTH_TOKEN`.
-
-`min auth login` asks you to install the Minimal GitHub App on your account. `min session start` asks you to approve your GitHub sign-in and the Claude token for this project. Choose `Yes, and remember` for each. It then creates the box and attaches your terminal to it. Run `claude` in the box to start Claude Code.
+[Secrets and services](docs/how-to/secrets-and-services.md) shows how to store an API key or a token and let a box use it. [Run an agent](docs/how-to/run-an-agent.md) shows how to run Claude Code or another agent in the box.
 
 ## Documentation
 
