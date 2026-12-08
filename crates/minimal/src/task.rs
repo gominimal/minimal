@@ -3230,6 +3230,62 @@ mod tests {
         );
     }
 
+    // The create checks the lifetime of the spec it sends, not only the
+    // one the run read first: a lifetime that `minimal.toml` changes to
+    // `until_stopped` after the run's own check is refused, exit 3, and
+    // the request carries no spec. An `until_complete` entry passes.
+    #[test]
+    fn a_run_refuses_the_lifetime_of_the_spec_it_sends() {
+        let (dir, project) = project_with("[tasks.p]\nexec = \"true\"\n");
+        let declared = declared_task(&project, "p").expect("the entry is a task");
+        let stamp = |declared: mfile::Task| {
+            let net = box_network(&project, "p", None, &crate::EgressArgs::default())
+                .expect("the task's network resolves");
+            let mut request = minimald_rpc::CreateSessionRequest::new(
+                String::new(),
+                paths::HostAbsPath::try_new(project.clone()).unwrap(),
+                net.mode,
+                net.policy,
+            );
+            let stamped = crate::stamp_session_spec_with(
+                &mut request,
+                &project,
+                Some("p"),
+                None,
+                None,
+                &crate::SelectedLoadouts::default(),
+                Some(&crate::EntrypointRun {
+                    command: run_command("min task run", "p", &declared, &[])
+                        .expect("the task resolves"),
+                    declared,
+                    verb: "min task run",
+                }),
+            );
+            (stamped, request.spec)
+        };
+        let (stamped, spec) = stamp(declared.clone());
+        stamped.expect("an until_complete task passes");
+        assert!(spec.is_some());
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[tasks.p]\nexec = \"true\"\nlifetime = \"until_stopped\"\n",
+        )
+        .unwrap();
+        let (stamped, spec) = stamp(declared);
+        let error = stamped.expect_err("the changed lifetime is refused");
+        let refused = error
+            .downcast_ref::<RunLifetimeRefused>()
+            .expect("a lifetime refusal");
+        assert_eq!(RunLifetimeRefused::EXIT_CODE, 3);
+        assert_eq!(
+            refused.to_string(),
+            "Task p has lifetime \"until_stopped\", which [tasks.p] in minimal.toml sets. \
+             min task run runs a task only with lifetime \"until_complete\", which ends the \
+             box when the task's command ends. Set lifetime = \"until_complete\" in [tasks.p]."
+        );
+        assert!(spec.is_none(), "nothing is sent");
+    }
+
     // BCLI-090: a `[boxes.default]` task entry with no action is refused as
     // a task, exit 3, and never as the implicit session's terminal, exit 2.
     #[test]

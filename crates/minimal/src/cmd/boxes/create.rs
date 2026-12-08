@@ -5690,6 +5690,48 @@ pub(crate) fn put_run_spec(
     Ok(())
 }
 
+/// Refuses the run spec `spec` of `entry` when its lifetime is not
+/// `until_complete`. The run checked the lifetime before it created
+/// anything ([`refuse_run_lifetime`]), but the spec is built from a later
+/// read of `minimal.toml`, so this checks the spec the create sends. The
+/// refusal names the table that sets the lifetime when `minimal.toml`
+/// still sets it, and the entry's own table otherwise.
+///
+/// # Errors
+///
+/// [`crate::task::RunLifetimeRefused`], exit 3.
+fn refuse_built_run_lifetime(
+    dir: &camino::Utf8Path,
+    entry: &str,
+    verb: &'static str,
+    spec: &mfile::spec::BoxSpec,
+) -> anyhow::Result<()> {
+    let lifetime = match spec.lifetime {
+        mfile::spec::Lifetime::UntilComplete => return Ok(()),
+        mfile::spec::Lifetime::UntilStopped => "until_stopped",
+    };
+    refuse_run_lifetime(dir, entry, verb)?;
+    let entry_table = project_file_bytes(dir)
+        .ok()
+        .flatten()
+        .and_then(|bytes| mfile::entry::read_entries(&bytes).ok())
+        .and_then(|entries| entries.into_iter().find(|found| found.name == entry))
+        .map_or_else(
+            || format!("[tasks.{entry}]"),
+            |found| format!("[{}.{}]", found.table.key(), found.name),
+        );
+    Err(crate::task::RunLifetimeRefused {
+        task: entry.to_owned(),
+        verb,
+        lifetime: lifetime.to_owned(),
+        key: "lifetime",
+        layer: entry_table.clone(),
+        entry_table,
+        removable: false,
+    }
+    .into())
+}
+
 /// [`stamp_session_spec_as`] over the loadouts the create selected, so the
 /// stored spec is the whole expansion, the loadout layer included
 /// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
@@ -5718,6 +5760,7 @@ pub(crate) fn stamp_session_spec_with(
         let entry = entry.expect("a run starts the entry it names");
         let mut spec =
             task_box_spec_from(entry, &run.declared, expanded.as_ref(), flags, &run.command)?;
+        refuse_built_run_lifetime(dir, entry, run.verb, &spec)?;
         if request.config.name.is_none() {
             request.config.name = name.map(str::to_string);
         }
