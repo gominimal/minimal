@@ -148,6 +148,17 @@ if [ "$_on_vm" -eq 1 ]; then
         ls) exit 0 ;;
     esac
 fi
+# $HOME/probe.fail.after_stop: once a stop fails, `min version` and `min
+# host list` fail too. The file may hold N: only a failing stop that is at
+# least the Nth stop call does that.
+probe_fail_after_stop() {
+    [ -f "$HOME/probe.fail.after_stop" ] || return 0
+    _pf_n="$(cat "$HOME/probe.fail.after_stop")"
+    _pf_calls="$(wc -l <"$HOME/stop.calls" | tr -d ' ')"
+    [ "$_pf_calls" -ge "${_pf_n:-1}" ] || return 0
+    : >"$HOME/version.fail"
+    : >"$HOME/hostlist.fail"
+}
 comp_target() {
     case "$1" in
         bash) printf '%s/bash-completion/completions/min\n' "${XDG_DATA_HOME:-$HOME/.local/share}" ;;
@@ -181,6 +192,11 @@ case "${1:-}" in
         for _s in "$@"; do comp_install "$_s"; done
         ;;
     version)
+        # $HOME/version.fail: `min version` itself fails.
+        if [ -f "$HOME/version.fail" ]; then
+            echo "error: the state directory cannot be read" >&2
+            exit 1
+        fi
         # The post-swap probe contract: client line always, server line only
         # when a daemon answers. $HOME/minver.client / minver.server override
         # the reported versions (default: matching, so ordinary scenarios
@@ -250,6 +266,12 @@ case "${1:-}" in
             stop)
                 [ "${3:-}" = --help ] && exit 0
                 printf '%s\n' "$*" >>"$HOME/stop.calls"
+                # $HOME/hoststop.fail: the host stop fails, and the host runs on.
+                if [ -f "$HOME/hoststop.fail" ]; then
+                    probe_fail_after_stop
+                    echo "error: the daemon did not answer" >&2
+                    exit 1
+                fi
                 # `min host stop` stops every running box, then the daemon.
                 rm -f "$HOME/host.running" "$HOME/daemon.running" \
                     "$HOME/sessions.live" "$HOME/sessions.ids"
@@ -324,6 +346,7 @@ case "${1:-}" in
         # $HOME/stop.fail: a plain stop fails for a reason other than live
         # sessions, and the daemon keeps running.
         if [ -f "$HOME/stop.fail" ] && [ "${2:-}" != "--force" ]; then
+            probe_fail_after_stop
             echo "error: stop failed" >&2
             exit 1
         fi
@@ -333,6 +356,7 @@ case "${1:-}" in
         fi
         # $HOME/stopforce.fail: a forced stop fails and the daemon keeps running.
         if [ -f "$HOME/stopforce.fail" ] && [ "${2:-}" = "--force" ]; then
+            probe_fail_after_stop
             echo "error: stop failed" >&2
             exit 1
         fi
@@ -2260,6 +2284,26 @@ stop" "$(cat "$HL8S/stop.calls")" \
     want_ok "a failed closing stop names the force stop (#1143)" \
         grep -qxF "run 'min stop --force' to stop it. That ends every session in it." "$OUT"
 
+    # The same failed closing stop, but `min version` fails after it: this
+    # run cannot tell whether the old daemon still runs, and says so rather
+    # than take the failure for a stop that worked (#1143).
+    HL8K="$root/hl8k"; mkdir -p "$HL8K"
+    stage_live_upgrade "$HL8K" liverespawnprobefail
+    rm -f "$HL8K/sessions.live"
+    printf 'stale\n' >"$HL8K/daemon.running"
+    : >"$HL8K/daemon.reconnect"
+    : >"$HL8K/stop.fail"
+    # The third stop call is the failed closing stop.
+    printf '3\n' >"$HL8K/probe.fail.after_stop"
+    run liverespawnprobefail "$HL8K"
+    check 0 "$rc" "an upgrade whose probe fails after the closing stop exits 0 (#1143)"
+    want_ok "the unknown closing stop is reported (#1143)" \
+        grep -qxF "warning: the stop failed. This run cannot tell whether the daemon still runs build old." "$OUT"
+    want_ok "the unknown closing stop names min version (#1143)" \
+        grep -qxF "run 'min version' to see the build the daemon runs." "$OUT"
+    want_ok "the unknown closing stop names the force stop (#1143)" \
+        grep -qxF "if it shows build old, run 'min stop --force' to stop it. That ends every session in it." "$OUT"
+
     # A closing stop that exits non-zero after it stopped the daemon (a
     # dropped connection) is a stop that worked: the daemon a client
     # respawns serves the new build, and nothing is reported.
@@ -3305,6 +3349,58 @@ case_uninstall() {
     check 0 "$rc" "a failed force stop with no daemon running does not stop the uninstall (#1143)"
     want_err "no failure is reported when no daemon runs (#1143)" grep -q "the stop failed" "$OUT"
     want_err "the uninstall removed min (#1143)" test -e "$HUFN/bin/min"
+
+    # A failed force stop whose follow-up host listing fails too proves
+    # nothing: the uninstall cannot tell whether the daemon still runs, so it
+    # aborts, removes nothing and names the checks (#1143).
+    HUFU="$root/hufu"; mkdir -p "$HUFU"
+    run ufu_install "$HUFU"
+    write_min_stub "$HUFU/bin/min" host-stop
+    : >"$HUFU/host.running"
+    : >"$HUFU/hoststop.fail"
+    : >"$HUFU/probe.fail.after_stop"
+    rm -f "$HUFU/stop.calls"
+    run ufu_unknown "$HUFU" --uninstall --force-stop
+    check 1 "$rc" "an uninstall that cannot tell whether the daemon runs aborts (#1143)"
+    check "host stop --force local0" "$(cat "$HUFU/stop.calls")" \
+        "the forced host stop was tried once (#1143)"
+    want_ok "the unknown abort says nothing was removed (#1143)" \
+        grep -qxF "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs." "$OUT"
+    want_ok "the unknown abort names the host listing (#1143)" \
+        grep -qxF "the stop failed. Run 'min host list' to see whether the daemon runs." "$OUT"
+    want_ok "the unknown abort names the force stop (#1143)" \
+        grep -qxF "run 'min host stop --force <host>' to stop it, then run the uninstall again." "$OUT"
+    want_ok "min is kept when the daemon state is unknown (#1143)" test -f "$HUFU/bin/min"
+    want_ok "the record is kept when the daemon state is unknown (#1143)" \
+        test -f "$HUFU/xdg-state/minimal/installed"
+
+    # The same with an older `min`: its `min version` fails after the failed
+    # stop, and the abort names `min version` as the check (#1143).
+    HUFV="$root/hufv"; mkdir -p "$HUFV"
+    run ufv_install "$HUFV"
+    : >"$HUFV/stopforce.fail"
+    : >"$HUFV/probe.fail.after_stop"
+    rm -f "$HUFV/stop.calls"
+    run ufv_unknown "$HUFV" --uninstall --force-stop
+    check 1 "$rc" "an older min whose version probe fails aborts the uninstall (#1143)"
+    want_ok "the unknown abort names min version (#1143)" \
+        grep -qxF "the stop failed. Run 'min version' to see whether the daemon runs." "$OUT"
+    want_ok "the unknown abort names min stop --force (#1143)" \
+        grep -qxF "run 'min stop --force' to stop it, then run the uninstall again." "$OUT"
+    want_ok "min is kept when the older probe fails (#1143)" test -f "$HUFV/bin/min"
+
+    # A dry run whose host listing fails cannot tell whether a daemon runs,
+    # and says so instead of claiming a stop or staying silent (#1143).
+    HUFD="$root/hufd"; mkdir -p "$HUFD"
+    run ufd_install "$HUFD"
+    write_min_stub "$HUFD/bin/min" host-stop
+    : >"$HUFD/hostlist.fail"
+    rm -f "$HUFD/stop.calls"
+    run ufd_dry "$HUFD" --uninstall --dry-run
+    check 0 "$rc" "a dry run with a failed host listing exits 0 (#1143)"
+    want_ok "the dry run says it cannot tell whether a daemon runs (#1143)" \
+        grep -qxF "  would stop the daemon if one is running (this run cannot tell whether one is)" "$OUT"
+    want_err "the dry run stops nothing (#1143)" test -e "$HUFD/stop.calls"
 
     # A daemon with no sessions stops gracefully on a plain uninstall: no
     # question, no --force.

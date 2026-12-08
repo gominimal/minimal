@@ -472,7 +472,9 @@ rerun the installer, which cannot do this stop, because a rerun replaces
 nothing. The upgrade still succeeds. Any other failure of the graceful stop
 never leads to the forced stop. When the graceful stop or the forced stop
 fails and the daemon still reports a different build, the installer says that the
-stop failed and names the forced stop command. When the daemon no longer
+stop failed and names the forced stop command. When `min version` fails after
+the stop, the installer says that it cannot tell whether the daemon still runs,
+and names `min version` and the forced stop command. When the daemon no longer
 answers, the stop worked, and the installer prints nothing.
 
 The post-swap stop also runs when the run dies after the pre-swap stop, for

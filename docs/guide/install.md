@@ -338,8 +338,9 @@ them again.
 
 The uninstall stops the Minimal daemon before it removes anything. When
 sessions are running, it lists them and asks on your terminal before ending
-them. If you answer no, there is no terminal to ask on, or the daemon does not
-stop, the uninstall removes nothing and prints the next step.
+them. If you answer no, there is no terminal to ask on, or the stop fails, the
+uninstall removes nothing and prints the next step. A failed stop leaves the
+daemon running, or leaves the installer unable to tell whether it runs.
 
 The uninstall accepts these flags:
 

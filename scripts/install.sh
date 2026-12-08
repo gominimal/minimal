@@ -968,14 +968,18 @@ do_uninstall() {
     # upgrade share the once-guard, so a `min` removed here stays removed.
     # A daemon that is still running after the stop aborts the uninstall
     # before anything is removed: with `min` gone, nothing the user has left
-    # can stop it. The dry run names the stop only when a daemon answers.
+    # can stop it. The dry run names the stop only when a daemon answers, or
+    # when this run cannot tell whether one does.
     if [ "$dry_run" -eq 1 ]; then
-        if [ -x "$bindir/min" ] && daemon_answers; then
-            say "  would stop the running daemon (it is stopped on the real run)"
+        if [ -x "$bindir/min" ]; then
+            case "$(daemon_state)" in
+                running) say "  would stop the running daemon (it is stopped on the real run)" ;;
+                unknown) say "  would stop the daemon if one is running (this run cannot tell whether one is)" ;;
+            esac
         fi
     else
         stop_running_daemon || uninstall_stop_abort
-        [ "$daemon_still_running" -eq 0 ] || uninstall_stop_abort
+        [ "$daemon_still_running" = 0 ] || uninstall_stop_abort
     fi
 
     # Before the walk (which deletes `min` and the shipped loader), offer to
@@ -1444,37 +1448,69 @@ stop_running_daemon() {
         esac
         # A failed stop with no daemon answering is the ordinary "nothing to
         # stop" (no daemon, a `min` too old to stop). One that answers is
-        # still running: the uninstall must not remove `min` under it.
-        if daemon_answers; then
-            daemon_still_running=1
-        fi
+        # still running, and a probe that fails proves nothing: either way
+        # the uninstall must not remove `min` under it.
+        case "$(daemon_state)" in
+            running) daemon_still_running=1 ;;
+            unknown) daemon_still_running=unknown ;;
+        esac
     fi
     return 0
 }
 
-# Set when the force stop failed and a daemon still answers.
+# Set to 1 when the force stop failed and a daemon still answers, and to
+# unknown when it failed and the probe after it failed too.
 daemon_still_running=0
 # Set by confirm_force_stop when it asked on the terminal, so a refusal can
 # tell a declined question from one it could not ask.
 stop_question_asked=0
 
-# Succeeds when a daemon the `min` on disk talks to is running. A `min` with
-# `min host stop` lists its local hosts. An older one runs `min version`,
-# which never starts a daemon and prints a server line only when one answers.
-daemon_answers() {
+# Prints running, stopped or unknown for the daemon the `min` on disk talks
+# to. A `min` with `min host stop` lists its local hosts. An older one runs
+# `min version`, which never starts a daemon and prints a server line only
+# when one answers. A listing or a `min version` that fails is unknown, never
+# stopped: it cannot show that no daemon runs.
+daemon_state() {
     if min_has_host_stop; then
-        _da="$(live_hosts)" || return 1
-        [ -n "$_da" ]
+        if ! _da="$(live_hosts)"; then
+            echo unknown
+        elif [ -n "$_da" ]; then
+            echo running
+        else
+            echo stopped
+        fi
+        return 0
+    fi
+    if ! _da="$("$bindir/min" version 2>/dev/null </dev/null)" \
+        || ! printf '%s\n' "$_da" | grep -q '^Client: '; then
+        echo unknown
+    elif printf '%s\n' "$_da" | grep -q '^Server: '; then
+        echo running
     else
-        "$bindir/min" version </dev/null 2>/dev/null | grep -q '^Server: '
+        echo stopped
+    fi
+}
+
+# The command that shows whether a daemon runs, for advice.
+daemon_check_command() {
+    if min_has_host_stop; then
+        printf 'min host list'
+    else
+        printf '%s version' "${_stale_min:-min}"
     fi
 }
 
 # Ends an uninstall whose daemon stop was refused or failed, before anything
 # is removed, and names the next step for the cause.
 uninstall_stop_abort() {
+    if [ "$daemon_still_running" = unknown ]; then
+        say "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs."
+        say "the stop failed. Run '$(daemon_check_command)' to see whether the daemon runs."
+        say "run '$(stop_command --force)' to stop it, then run the uninstall again."
+        exit 1
+    fi
     say "install: aborted: nothing was removed. The daemon is still running."
-    if [ "$daemon_still_running" -eq 1 ]; then
+    if [ "$daemon_still_running" = 1 ]; then
         say "the stop failed. Run '$(stop_command --force)', then run the uninstall again."
     else
         declined_stop_hint uninstall
@@ -1952,7 +1988,7 @@ stop_stale_daemon_now() {
         case "$_stop_out" in
             *"$sessions_live_msg"*|*"$boxes_unknown_msg"*)
                 if confirm_force_stop post "$_stop_out"; then
-                    force_stop_stale
+                    force_stop_stale "$_sv"
                     return 0
                 fi
                 # Declined, or no terminal to ask on. The binaries are in
@@ -1973,22 +2009,24 @@ stop_stale_daemon_now() {
         esac
         # Any other failure: the stop may still have worked (a dropped
         # connection on a stop that went through), so ask the daemon again.
-        stale_stop_failed
+        stale_stop_failed "$_sv"
         return 0
     fi
-    force_stop_stale
+    force_stop_stale "$_sv"
 }
 
 # The build the running daemon reports when it differs from the new `min`'s,
-# in the long form `min version` prints. Fails when no daemon answers or the
-# builds match. The two are compared in the short form, the one the CLI's
+# in the long form `min version` prints. Exits 1 when no daemon answers or
+# the builds match, and 2 when `min version` fails or prints no client line,
+# so nothing is known. The two are compared in the short form, the one the CLI's
 # version gate compares: the long form adds the commit of a dev build in
 # parentheses, and two builds that differ only there are no skew to the gate.
 skewed_daemon_version() {
-    _vout="$("$bindir/min" version 2>&1 </dev/null)" || _vout=
+    _vout="$("$bindir/min" version 2>&1 </dev/null)" || return 2
     _cv="$(printf '%s\n' "$_vout" | sed -n 's/^Client: minimal //p')"
+    [ -n "$_cv" ] || return 2
     _skv="$(printf '%s\n' "$_vout" | sed -n 's/^Server: minimald //p')"
-    [ -n "$_cv" ] && [ -n "$_skv" ] && [ "${_cv%% (*}" != "${_skv%% (*}" ] || return 1
+    [ -n "$_skv" ] && [ "${_cv%% (*}" != "${_skv%% (*}" ] || return 1
     printf '%s\n' "$_skv"
 }
 
@@ -2006,14 +2044,24 @@ sessions_seen_pre_swap() {
 # stop is reported rather than left looking like success.
 force_stop_stale() {
     min_stop --force >/dev/null 2>&1 && return 0
-    stale_stop_failed
+    stale_stop_failed "$1"
 }
 
-# A post-swap stop that exited non-zero. When the daemon still answers on
-# another build, say so and name the stop: the install still succeeds, since
-# the binaries are in place. When it no longer answers, the stop worked.
+# A post-swap stop that exited non-zero, of the daemon on build $1. When the
+# daemon still answers on another build, say so and name the stop: the
+# install still succeeds, since the binaries are in place. When it no longer
+# answers, the stop worked. When `min version` fails, nothing is known, and
+# that is reported too, never taken as a stop that worked.
 stale_stop_failed() {
-    _fsv="$(skewed_daemon_version)" || return 0
+    _frc=0
+    _fsv="$(skewed_daemon_version)" || _frc=$?
+    if [ "$_frc" -eq 2 ]; then
+        say "warning: the stop failed. This run cannot tell whether the daemon still runs build $1."
+        say "run '${_stale_min:-min} version' to see the build the daemon runs."
+        say "if it shows build $1, run '$(stop_command --force)' to stop it. That ends every session in it."
+        return 0
+    fi
+    [ "$_frc" -eq 0 ] || return 0
     say "warning: the stop failed, so the daemon still runs build $_fsv."
     say "run '$(stop_command --force)' to stop it. That ends every session in it."
 }
