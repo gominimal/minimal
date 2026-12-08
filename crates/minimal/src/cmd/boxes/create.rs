@@ -5419,12 +5419,13 @@ pub(crate) fn take_expanded_exports(spec: &mut mfile::spec::BoxSpec, expanded: &
 }
 
 /// The run of a box that ends when its entrypoint returns: the declared
-/// task its entry names, the arguments typed after the entry's name, and
-/// the command that runs it, such as `min task run`, for its refusals.
+/// task its entry names, the command its box starts as its first process,
+/// resolved once from the arguments typed after the entry's name, and the
+/// verb that runs it, such as `min task run`, for its refusals.
 pub(crate) struct EntrypointRun {
     pub(crate) declared: mfile::Task,
-    pub(crate) args: Vec<String>,
-    pub(crate) command: &'static str,
+    pub(crate) command: mctx::RunCommand,
+    pub(crate) verb: &'static str,
 }
 
 /// Puts the stored spec of a box that ends with its run on `request`
@@ -5493,8 +5494,7 @@ pub(crate) fn stamp_session_spec_with(
         session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
     if let Some(run) = run {
         let entry = entry.expect("a run starts the entry it names");
-        let command = crate::task::run_command(run.command, entry, &run.declared, &run.args)?;
-        let mut spec = task_box_spec(entry, &run.declared, flags, &command)?;
+        let mut spec = task_box_spec(entry, &run.declared, flags, &run.command)?;
         if request.config.name.is_none() {
             request.config.name = name.map(str::to_string);
         }
@@ -6284,7 +6284,7 @@ pub(crate) fn check_project_with(
             kind,
             mode_layer.as_deref(),
             egress.policy.is_some(),
-            run.command,
+            run.verb,
         )?;
     }
     // BOX-240, BOX-241: what the selected loadouts bring joins after the
@@ -10442,11 +10442,15 @@ mod tests {
                 },
             )
             .unwrap();
-            let run = run.then(|| EntrypointRun {
-                declared: crate::task::declared_task(&self.root, "build")
-                    .expect("the task is declared"),
-                args: Vec::new(),
-                command: "min task run",
+            let run = run.then(|| {
+                let declared =
+                    crate::task::declared_task(&self.root, "build").expect("the task is declared");
+                EntrypointRun {
+                    command: crate::task::run_command("min task run", "build", &declared, &[])
+                        .expect("the task resolves"),
+                    declared,
+                    verb: "min task run",
+                }
             });
             let flags = flag_egress(&args.egress).expect("the flags parse");
             check_project_with(
@@ -10883,10 +10887,12 @@ mod tests {
             ..Default::default()
         };
         let check = |task: &str| {
+            let declared = crate::task::declared_task(&f.root, task).expect("the task is declared");
             let run = EntrypointRun {
-                declared: crate::task::declared_task(&f.root, task).expect("the task is declared"),
-                args: Vec::new(),
-                command: "min task run",
+                command: crate::task::run_command("min task run", task, &declared, &[])
+                    .expect("the task resolves"),
+                declared,
+                verb: "min task run",
             };
             check_project_with(
                 &global,

@@ -4036,7 +4036,9 @@ fn task_create_request(project: &std::path::Path, run: &task::RunEntry) -> TaskC
         creating_verb,
         ..
     } = run.activation(
-        declared,
+        declared.clone(),
+        task::run_command(run.verb.command(), &run.entry, &declared, &run.args)
+            .expect("the task resolves"),
         boxes::core::policy::UserPolicy::default(),
         ProxyHost::at(None, None),
     );
@@ -4094,12 +4096,15 @@ fn task_entry_start_sends_name_flag_as_requested_name() {
 
     // The run's create carries the name as `--name` does for a start, and
     // ends with the run, filed under the task verb.
+    let declared = task::declared_task(
+        camino::Utf8Path::from_path(project.path()).unwrap(),
+        &run.entry,
+    )
+    .expect("the task is declared");
     let create = run.activation(
-        task::declared_task(
-            camino::Utf8Path::from_path(project.path()).unwrap(),
-            &run.entry,
-        )
-        .expect("the task is declared"),
+        declared.clone(),
+        task::run_command(run.verb.command(), &run.entry, &declared, &run.args)
+            .expect("the task resolves"),
         boxes::core::policy::UserPolicy::default(),
         ProxyHost::at(None, None),
     );
@@ -4109,8 +4114,8 @@ fn task_entry_start_sends_name_flag_as_requested_name() {
     assert!(!create.args.attach, "a run attaches no terminal");
     assert_eq!(create.creating_verb, minimald_rpc::CreatingVerb::Task);
     let entrypoint = create.run.as_ref().expect("the box ends with its run");
-    assert_eq!(entrypoint.command, "min box run");
-    assert!(entrypoint.args.is_empty());
+    assert_eq!(entrypoint.verb, "min box run");
+    assert_eq!(entrypoint.command.argv, vec!["/bin/make".to_owned()]);
 }
 
 // BCLI-079: a start of a task entry without `--name` sends the entry's
@@ -19909,6 +19914,10 @@ pub(crate) fn run_network(
         ..
     } = run.activation(
         mfile::Task::default(),
+        mctx::RunCommand {
+            argv: vec!["/bin/true".to_owned()],
+            env: Default::default(),
+        },
         boxes::core::policy::UserPolicy::default(),
         ProxyHost::at(None, None),
     );
@@ -24129,6 +24138,10 @@ fn run_activation_inputs(
     }
     .activation(
         mfile::Task::default(),
+        mctx::RunCommand {
+            argv: vec!["/bin/true".to_owned()],
+            env: Default::default(),
+        },
         boxes::core::policy::UserPolicy::default(),
         ProxyHost::at(None, None),
     );
@@ -28658,7 +28671,9 @@ fn a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable() {
         args: vec![],
     });
     let create = run.activation(
-        declared,
+        declared.clone(),
+        task::run_command(run.verb.command(), &run.entry, &declared, &run.args)
+            .expect("the task resolves"),
         boxes::core::policy::UserPolicy::default(),
         ProxyHost::at(None, None),
     );

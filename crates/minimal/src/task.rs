@@ -486,7 +486,7 @@ pub(crate) enum RunVerb {
 }
 
 impl RunVerb {
-    fn command(self) -> &'static str {
+    pub(crate) fn command(self) -> &'static str {
         match self {
             Self::Task => "min task run",
             Self::Box => "min box run",
@@ -513,12 +513,13 @@ pub(crate) struct RunEntry {
 impl RunEntry {
     /// The create of this run's box (BCLI-024, BCLI-075, BCLI-076): the
     /// run's flags on the activation's, with no attach, and the `run` of
-    /// the declared task `declared`, which the box ends with. `policy` is
-    /// the user policy the task's variables were gated by, and `proxy` the
-    /// host's proxy facts.
+    /// the declared task `declared`, which the box ends with by running
+    /// `command`. `policy` is the user policy the task's variables were
+    /// gated by, and `proxy` the host's proxy facts.
     pub(crate) fn activation(
         &self,
         declared: mfile::Task,
+        command: mctx::RunCommand,
         policy: boxes::core::policy::UserPolicy,
         proxy: crate::ProxyHost,
     ) -> crate::BoxCreate {
@@ -544,8 +545,8 @@ impl RunEntry {
             },
             run: Some(crate::EntrypointRun {
                 declared,
-                args: self.args.clone(),
-                command: self.verb.command(),
+                command,
+                verb: self.verb.command(),
             }),
             creating_verb: minimald_rpc::CreatingVerb::Task,
             user_policy: Some(policy),
@@ -1414,7 +1415,7 @@ pub(crate) async fn run_entry_with(
 
     // The box is created as every box the command line starts is created,
     // and ends with its run (NET-131).
-    let create = args.activation(declared, amended_policy, proxy);
+    let create = args.activation(declared, command, amended_policy, proxy);
     // BOX-243: a variable the box keeps for its proxy or git credential
     // helper is refused here, before any create or approval.
     let credentialed = crate::run_declares_credentialed_upstream(global, &create, &utf8_path)?;
@@ -3036,9 +3037,10 @@ mod tests {
                 None,
                 &crate::SelectedLoadouts::default(),
                 Some(&crate::EntrypointRun {
+                    command: run_command(verb.command(), "check", &declared, &[])
+                        .expect("the task resolves"),
                     declared,
-                    args: Vec::new(),
-                    command: verb.command(),
+                    verb: verb.command(),
                 }),
             )
             .expect("the spec encodes");
