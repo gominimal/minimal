@@ -181,7 +181,8 @@ edit that you make to that file on the host while the task runs is lost.
   exits with 125.
 - `min task run --detach` copies nothing. Run `min box wait <box>` to wait
   for the box and copy its exports. Run it in the project that created the
-  box. In another project or directory, it copies nothing.
+  box, or in a folder inside that project. Anywhere else, it copies
+  nothing.
 
 ## See task runs and read logs
 
