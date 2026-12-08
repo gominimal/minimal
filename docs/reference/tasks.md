@@ -167,7 +167,7 @@ description = "Run the dev server with hot reload"
 ```
 
 
-### `state_key` - Persist state between invocations
+### `state_key` - Persist state between invocations {#state_key}
 
 _Optional_
 
@@ -362,10 +362,13 @@ policy, so it does not mount host paths for a task. A task that declares any oth
 absolute path, is refused before anything is read or mounted, with exit 3 and a message naming the
 task and the entry. A [loadout](./loadouts.md) copies host files in at activation, where your
 `[patches]` policy judges them: the session gets a copy taken then, not a live mount, so it does
-not stand in for a socket, a read-write host directory or a file that changes later. A task a
-task's sandbox runs in turn with the in-sandbox `min run <task>` helper may declare no patches at
-all on the daemon, since `~/` there is not the session's home. Its refusal suggests
-`min task run <task>` only when every entry is under `~/`.
+not stand in for a socket, a read-write host directory or a file that changes later.
+
+Inside a session, the in-sandbox `min run <task>` helper can run a task from a nested task
+sandbox. Such a task cannot declare patches, because `~/` there names another home than the
+session's. Its refusal suggests `min task run <task>` only when every entry is under `~/`. A
+`min run <task>` from the command of a task that `min task run` started follows the `~/` rule
+above.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
 under `/home` or `/workbench`. It mounts the mapping on top of the read-write session mounts, so a

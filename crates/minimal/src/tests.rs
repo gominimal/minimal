@@ -32662,6 +32662,47 @@ fn at_risk_rows_escape_control_characters() {
     }
 }
 
+// A session entry that sets `state_key` gets it on its stored spec as
+// `execution.state_key`, as a task does, so its `/state` is the key's
+// durable directory. A session entry without one stores no key.
+#[test]
+fn a_session_entrys_state_key_is_stamped_on_its_spec() {
+    for (toml, key) in [
+        (
+            "[sessions.default]\nstate_key = \"shared\"\n",
+            Some("shared"),
+        ),
+        ("[sessions.default]\npackages = [\"git\"]\n", None),
+    ] {
+        let project = tempfile::tempdir().expect("a project dir");
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+        let start = parsed_start(&["min", "box", "start"]);
+        let StartPlan::Session { args, options, .. } =
+            plan_start(&start, &start_entries(toml), true).expect("the start is planned")
+        else {
+            panic!("the default entry is a session");
+        };
+        let mut request = planned_session_request(&args, &options, root);
+        crate::stamp_session_spec_with(
+            &mut request,
+            root,
+            None,
+            None,
+            None,
+            &crate::SelectedLoadouts::default(),
+            None,
+        )
+        .expect("the spec goes on the request");
+        let spec = request.spec.expect("the request carries a spec");
+        assert_eq!(
+            spec["execution"]["state_key"].as_str(),
+            key,
+            "{toml}: {spec}"
+        );
+    }
+}
+
 // A task entry's expansion carries the state key its declared task
 // hydrates, whether `[tasks.x]` or `[defaults.task]` sets it.
 #[test]

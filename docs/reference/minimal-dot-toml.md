@@ -373,6 +373,7 @@ A session entry applies these keys:
 | `network` | The box's network mode and its egress and ingress rules. See [`[defaults]`](#defaults) |
 | `secrets` | Variables whose sealed values come from the credential broker or your secret store. See [`min secret`](./cli-min.md#secret-set-secret-list-and-secret-rm) |
 | `exec_enabled` | `false` stops `min box exec` from running a command in the box. It can also go under `[io]` |
+| `state_key` | One directory name, such as `dev`. Its durable directory backs the box's `/state` and outlives the box. Every box of the project that names the same key shares that directory, as a [task](./tasks.md#state_key) does. A key that is not one directory name stops the box from starting |
 | `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
 
 A session box always has a terminal, and its first process is its login
