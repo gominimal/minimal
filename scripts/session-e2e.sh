@@ -15200,9 +15200,11 @@ proof_bep_second_box_needs_no_sign_in() {
 # A task run with a brokered GitHub secret: with a sign-in held and the Box
 # Egress Proxy running, `min task run` of a task that declares a GitHub
 # grant runs headless with no sign-in prompt. The task's command sees
-# GH_TOKEN as a sealed value and HTTPS_PROXY set, no plaintext token
-# appears in its output, and `git ls-remote` of a github.com repository
-# succeeds through the proxy. The repository is E2E_BEP_PRIVATE_REPO when
+# GH_TOKEN as a sealed value and NODE_EXTRA_CA_CERTS set to the box's added
+# CAs, no plaintext token appears in its output, and `git ls-remote` of a
+# github.com repository succeeds through the proxy. A task box applies no
+# network.bep, so its steering is dns and it gets no proxy variables. A run
+# on a VM host refuses own_ip, so both runs use host_ip. The repository is E2E_BEP_PRIVATE_REPO when
 # set, else a public one. A twin task with no grant sees no GH_TOKEN, and
 # with E2E_BEP_PRIVATE_REPO set its `git ls-remote` of that repository
 # fails. The same gates as the second-box proof above record a lane without
@@ -15225,14 +15227,13 @@ proof_bep_task_run_with_a_brokered_secret() {
       printf "bash = 'env; GIT_TERMINAL_PROMPT=0 timeout 120 git ls-remote https://github.com/%s HEAD > /dev/null && echo LS_REMOTE_OK || echo LS_REMOTE_FAILED'\n" "$tb_repo"
     done
     printf '\n[tasks.e2e-bep-task.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
-    printf '\n[tasks.e2e-bep-task.network.bep]\nsteering = "proxy_env"\n'
   } > "$GRANT_SEED_DIR/minimal.toml"
   mkdir "$GRANT_SEED_DIR/.git"
 
   # Headless, as in the second-box proof: a sign-in prompt has no terminal
   # to ask on, so a run that needed one fails here.
   (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
-    --network own_ip --credentialed-upstream \
+    --network host_ip --credentialed-upstream \
     --allow-dns-hosts github.com --allow-dns-hosts api.github.com \
     --allow-dns-hosts codeload.github.com \
     e2e-bep-task </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
@@ -15261,8 +15262,8 @@ proof_bep_task_run_with_a_brokered_secret() {
     echo "::error::the output of 'min task run e2e-bep-task' holds a plaintext GitHub token"
     fail
   fi
-  if ! grep -qE '^HTTPS_PROXY=.+' "$WORK/$tb_case.out"; then
-    echo "::error::the task's command has no HTTPS_PROXY, so its traffic does not go through the Box Egress Proxy"
+  if ! grep -qE '^NODE_EXTRA_CA_CERTS=.+' "$WORK/$tb_case.out"; then
+    echo "::error::the task's command has no NODE_EXTRA_CA_CERTS, so it does not trust the Box Egress Proxy's CA"
     fail
   fi
   if ! grep -qx 'LS_REMOTE_OK' "$WORK/$tb_case.out"; then
@@ -15273,7 +15274,7 @@ proof_bep_task_run_with_a_brokered_secret() {
   echo "e2e-bep-task: GH_TOKEN holds a sealed value (${#tb_value} characters), no plaintext token, git ls-remote of $tb_repo OK"
 
   (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
-    --network own_ip \
+    --network host_ip \
     --allow-dns-hosts github.com --allow-dns-hosts codeload.github.com \
     e2e-bep-task-nogrant </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
   tb_rc=$?
