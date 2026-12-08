@@ -309,7 +309,9 @@ impl From<sandbox::Error> for Error {
             )),
             sandbox::Error::Network(e) => Self::Other(anyhow::anyhow!(e.to_string())),
             sandbox::Error::BoxIdsRefused(why) => Self::Other(anyhow::anyhow!(why)),
-            sandbox::Error::BoxIdmapFailed(why) => Self::Other(anyhow::anyhow!(why)),
+            // Wrapped whole, so its cause stays reachable through `source()`;
+            // its text is the same either way.
+            e @ sandbox::Error::BoxIdmapFailed(_) => Self::Other(anyhow::Error::new(e)),
         }
     }
 }

@@ -3163,7 +3163,7 @@ fn box_idmap_userns() -> Result<std::sync::Arc<std::os::fd::OwnedFd>, Error> {
         &[(0, config::BOX_KERNEL_UID, 1)],
         &[(0, config::BOX_KERNEL_GID, 1)],
     )
-    .map_err(|e| Error::BoxIdmapFailed(box_idmap_failed(&e)))?;
+    .map_err(|e| Error::BoxIdmapFailed(Box::new(e)))?;
     // Two launches racing here each made one; either maps the same ids, and
     // the one that lost the race is closed when it drops.
     let _lost_race = USERNS.set(std::sync::Arc::new(userns));
@@ -3172,16 +3172,6 @@ fn box_idmap_userns() -> Result<std::sync::Arc<std::os::fd::OwnedFd>, Error> {
             .get()
             .expect("the idmap namespace was set just above"),
     ))
-}
-
-/// The text of [`Error::BoxIdmapFailed`]: no box can start, and `cause`, the
-/// failure to make the namespace [`box_idmap_userns`] keeps, says why.
-#[cfg(target_os = "linux")]
-fn box_idmap_failed(cause: &dyn std::fmt::Display) -> String {
-    format!(
-        "the box cannot start: the daemon could not set up the id mapping that lets a box use \
-         its own files: {cause}"
-    )
 }
 
 /// Options for [`Sandbox::bind_mount`].
@@ -9270,17 +9260,29 @@ int main(void) {
     }
 
     /// A box idmap that cannot be made is shown as its own text: that the box
-    /// cannot start, and the cause, with no I/O wording or path around it.
+    /// cannot start, and the cause, with no I/O wording or path around it. The
+    /// cause stays the error's source.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_box_idmap_is_shown_as_itself() {
         let cause = std::io::Error::from_raw_os_error(libc::EPERM);
+        let shown = cause.to_string();
+        let failed = Error::BoxIdmapFailed(Box::new(cause));
         assert_eq!(
-            Error::BoxIdmapFailed(box_idmap_failed(&cause)).to_string(),
+            failed.to_string(),
             format!(
                 "the box cannot start: the daemon could not set up the id mapping that lets a \
-                 box use its own files: {cause}"
+                 box use its own files: {shown}"
             )
+        );
+        let source = std::error::Error::source(&failed).expect("the cause, as the source");
+        assert_eq!(source.to_string(), shown);
+        assert_eq!(
+            source
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(libc::EPERM),
+            "the source is the cause itself, not its text"
         );
     }
 
