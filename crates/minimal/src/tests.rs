@@ -27023,6 +27023,28 @@ fn a_detached_run_that_cannot_start_releases_its_holds() {
     assert!(destroy < release, "the holds go after the box: {arm}");
 }
 
+// CFW-007, CFW-008: a run whose client-file save failed removes its box,
+// then releases the box's name hold and `host_ip` egress, and fails.
+#[test]
+fn a_run_whose_client_file_save_failed_removes_its_box_and_holds() {
+    let source = include_str!("task.rs");
+    let failed = source
+        .find("if let Err(error) = crate::client_file::finish_after_attach(Ok(())) {")
+        .expect("the run checks its client-file saves after activation");
+    let arm = &source[failed..];
+    let arm = &arm[..arm.find("\n    }\n").expect("the arm ends")];
+    let destroy = arm
+        .find("crate::best_effort_destroy(&mut client, id, false)")
+        .expect("the failed save removes the box");
+    let release = arm
+        .find("release_task_box_holds(TaskBoxEnd::Remove,")
+        .expect("the failed save releases the removed box's holds");
+    let returned = arm
+        .find("return Err(error);")
+        .expect("the failed save fails the run");
+    assert!(destroy < release && release < returned, "{arm}");
+}
+
 // BOX-185: an attached task run that starts in a folder below the project
 // root copies its exports to the project root that the box's record names,
 // and writes nothing below the folder the run started in.
