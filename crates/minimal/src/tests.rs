@@ -14781,6 +14781,43 @@ async fn box_exec_into_a_box_the_host_no_longer_has_returns_at_once() {
     }
 }
 
+// #4099: the answer bound counts the answers a real host still owes once
+// the channel is open. Against the harness daemon, the answers that come
+// before anything else on an exec channel number `replies_to_exec()`: the
+// host's open has read the session env request's answer, so the exec's is
+// the one left. A count one too high would keep the bound armed past the
+// host taking the command, and end a silent command at the client's clock.
+#[tokio::test]
+async fn box_exec_counts_the_answers_a_real_host_still_owes() {
+    use cmd::ExecChannels as _;
+
+    let host = exec_host().await;
+    let local = local_hosts(&host.global)
+        .expect("the local hosts")
+        .remove(0);
+    let client = cmd::gated_box_host_client(&local)
+        .await
+        .expect("a host client");
+    let mut channels = cmd::HostChannels::new(client, host.web, "web");
+    let request = box_exec_request("web", &[], &["true"]);
+    let mut channel = channels
+        .open(&request.wire())
+        .await
+        .expect("the channel opens");
+    let mut answers = 0;
+    let first_other = loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(30), channel.wait())
+            .await
+            .expect("the host answers");
+        match msg {
+            Some(russh::ChannelMsg::Success) => answers += 1,
+            Some(russh::ChannelMsg::WindowAdjusted { .. }) => {}
+            other => break other,
+        }
+    };
+    assert_eq!(answers, channels.replies_to_exec(), "then {first_other:?}");
+}
+
 // #4099: six `min box exec` racing `min box rm --force` against a real
 // daemon all return. Each run either ran, or ends with a refusal that names
 // why: the box was removed, is not running, or no longer has its name.

@@ -653,18 +653,6 @@ impl Client {
         self.exec_channel(Some(session_id), command, task_env).await
     }
 
-    /// How many answers the daemon owes on a channel that
-    /// [`Self::open_session_exec_channel`] opens with `task_env`: one for
-    /// each request it sends that asks for one, the exec last. A client
-    /// that waits for the daemon to take the command counts these.
-    #[must_use]
-    pub fn session_exec_replies(task_env: &minimald_rpc::taskenv::TaskEnv) -> usize {
-        // `MINIMAL_SESSION_ID`, each task env name, the drop list when
-        // there is one, then the exec: the requests `exec_channel` sends
-        // with `want_reply`.
-        1 + task_env.set.len() + usize::from(!task_env.drop.is_empty()) + 1
-    }
-
     async fn exec_channel(
         &mut self,
         session_id: Option<boxes::SessionId>,

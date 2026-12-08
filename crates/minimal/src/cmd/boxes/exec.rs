@@ -132,9 +132,10 @@ pub(crate) trait ExecChannels {
     type Channel: ExecChannel;
     /// Opens a channel that carries the exec form `wire` to the box.
     async fn open(&mut self, wire: &str) -> Result<Self::Channel, anyhow::Error>;
-    /// How many answers the host owes on a channel [`Self::open`] opens
-    /// before it has taken the command: one, the exec's, unless the
-    /// opening asks for more.
+    /// How many answers the host still owes, once [`Self::open`] has
+    /// returned, before it has taken the command: the exec's. The host's
+    /// open reads the first answer, the session env request's, before it
+    /// returns (`Client::exec_channel`).
     fn replies_to_exec(&self) -> usize {
         1
     }
@@ -158,10 +159,6 @@ impl<'a> HostChannels<'a> {
 
 impl ExecChannels for HostChannels<'_> {
     type Channel = russh::Channel<russh::client::Msg>;
-
-    fn replies_to_exec(&self) -> usize {
-        client::Client::session_exec_replies(&minimald_rpc::taskenv::TaskEnv::default())
-    }
 
     async fn open(&mut self, wire: &str) -> Result<Self::Channel, anyhow::Error> {
         let (id, target) = (self.id, self.target);
@@ -438,8 +435,8 @@ where
 
 /// How long `min box exec` waits for its box's host to take the command
 /// (#4099). From the start of the command, the host has the request's
-/// `--timeout` to answer the `replies` requests that ask for an answer, the
-/// exec's among them. Once it has, or once the command writes or ends, the
+/// `--timeout` to open the channel and give the `replies` answers still
+/// owed after the open, the exec's last. Once it has, or once the command writes or ends, the
 /// host's own timeout bounds the command, as it does from the spawn.
 #[derive(Debug, Clone)]
 pub(crate) struct AnswerBound {
