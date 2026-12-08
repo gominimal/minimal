@@ -799,6 +799,7 @@ pub(crate) enum HookPrep {
 /// already read — and possibly amended — the policy passes it so composition
 /// and the later pending gate run under those rules even when persisting them
 /// failed.
+#[cfg(test)]
 pub(crate) fn prepare_activation_inputs(
     global: &GlobalArgs,
     project: &camino::Utf8Path,

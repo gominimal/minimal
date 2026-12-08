@@ -1,20 +1,13 @@
-//! `min task run <task>`: run a declared project task in an ephemeral
-//! session.
+//! `min task run <task>` and `min box run <entry>`: run a declared task in
+//! a box of its own.
 //!
-//! The activate→exec→end loop as one command: create a session for the
-//! project (named `task-<task>-<hex>`), upload the project per the normal
-//! activate rules, exec the canonical in-box `min task run <task>` over the
-//! native SSH exec channel with the task's output streamed through, exit
-//! with the task's exit code, and leave the session's end to the daemon —
-//! it owns the box the run created, so it destroys it once the task's exit
-//! status is on the wire (NET-131), whether or not this client is still
-//! here.
-//!
-//! Deliberately composed from the same client/RPC primitives `activate_box`
-//! uses (`BoxConfig`, `CreateSession`, the upload gates,
-//! `ConfigureLoadout`, the gating hooks, `FinalizeSession`) rather than
-//! refactored out of it: a few duplicated lines of glue keep
-//! `activate_box`'s diff at zero.
+//! This module holds the commands and the run phase. The box is created by
+//! `activate_box`, the create of every box the command line starts, as a
+//! box that ends with its run. Then the run execs the box's entrypoint, the
+//! canonical in-box `min task run <task>`, over the native SSH exec channel
+//! with the task's output streamed through, and exits with the task's exit
+//! code. The box ends when its entrypoint returns, whether or not this
+//! client is still here (NET-131).
 
 use std::io::Read as _;
 
@@ -70,257 +63,6 @@ fn entrypoint_run_request(task: &str, cwd: &str) -> minimald_rpc::exec::ExecRequ
         args: Vec::new(),
         cwd: cwd.to_string(),
     }
-}
-
-/// The spec of the task box a run creates (BOX-068): the declared task's
-/// spec, with the arguments the user typed after the task name appended to
-/// its entrypoint, `min task run <task> <args...>`.
-///
-/// # Errors
-///
-/// Refuses an interactive task, whose type denies a terminal, as
-/// [`RunNeedsTerminal`].
-pub(crate) fn task_box_spec(
-    task: &str,
-    declared: &mfile::Task,
-    flags: mfile::spec::SpecFlags,
-    args: &[String],
-) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
-    let mut spec = mfile::spec::BoxSpec::for_task(task, declared, flags)
-        .ok_or_else(|| RunNeedsTerminal::new(task))?;
-    // `--` ends the in-box run's own options, so an argument such as
-    // `--path` reaches the task and not the in-box parser.
-    if let mfile::spec::Entrypoint::Exec(argv) = &mut spec.entrypoint
-        && !args.is_empty()
-    {
-        argv.push("--".to_string());
-        argv.extend(args.iter().cloned());
-    }
-    Ok(spec)
-}
-
-/// Puts the `[[file_exports]]` items of the task entry's expansion,
-/// `expanded`, on the task box's `spec` (BOX-203). The expansion holds the
-/// items of `[defaults]` and the task's type too, so the command that waits
-/// for the box copies each of them when the box ends.
-pub(crate) fn take_expanded_exports(spec: &mut mfile::spec::BoxSpec, expanded: &toml::Table) {
-    spec.file_exports = mfile::expand::stored_file_exports(expanded);
-    tracing::debug!(
-        entry = %spec.entry,
-        exports = spec.file_exports.as_ref().map_or(0, Vec::len),
-        "put the expanded task entry's file exports on the box spec"
-    );
-}
-
-/// Puts the stored spec of a task run on `request` (BOX-068), through
-/// [`crate::put_run_spec`]. Then each `--vpn-network-names` value,
-/// `vpn_network_names`, goes on the stored spec (BCLI-024). That edits the
-/// stored JSON, so it runs after the spec is put, and once.
-///
-/// # Errors
-///
-/// Fails when the spec does not encode.
-pub(crate) fn put_task_spec(
-    request: &mut minimald_rpc::CreateSessionRequest,
-    spec: &mut mfile::spec::BoxSpec,
-    expanded: Option<&toml::Table>,
-    vpn_network_names: &[String],
-) -> Result<(), anyhow::Error> {
-    crate::put_run_spec(request, spec, expanded)?;
-    crate::add_vpn_network_names(request, vpn_network_names)
-}
-
-/// Refuses a run whose sent `spec` carries a `source = "broker"` secret
-/// where no node-local proxy serves boxes (BOX-081, #3650). `absence` says
-/// why no proxy serves boxes, or gives `None` when one does. It is read
-/// only for a spec with a brokered secret.
-///
-/// The refusal is the daemon's for the same spec: it names each brokered
-/// secret, in name order, and exits 5 (`gatehouse_unenrolled_node`).
-///
-/// Interim until #3679: `min task run` sends no proxy root certificate, so
-/// the daemon refuses a brokered task secret on every host, also on a host
-/// with a proxy. A session box can use the same secret. #3679 tracks the
-/// task path.
-///
-/// # Errors
-///
-/// [`boxes::core::bep::ActivationRefused`] for a brokered secret with no
-/// proxy.
-pub(crate) fn refuse_unserved_broker_secrets(
-    spec: Option<&serde_json_lenient::Value>,
-    absence: impl FnOnce() -> Option<boxes::core::bep::ProxyAbsence>,
-) -> Result<(), boxes::core::bep::ActivationRefused> {
-    let Some(secrets) = spec
-        .and_then(|spec| spec.get("secrets"))
-        .and_then(serde_json_lenient::Value::as_object)
-    else {
-        return Ok(());
-    };
-    let brokered: std::collections::BTreeMap<&String, &serde_json_lenient::Value> = secrets
-        .iter()
-        .filter(|(_, grant)| grant.get("source").and_then(|s| s.as_str()) == Some("broker"))
-        .collect();
-    if brokered.is_empty() {
-        return Ok(());
-    }
-    let Some(cause) = absence() else {
-        return Ok(());
-    };
-    // The text says "secret" in place of "GitHub grant" when any of them
-    // asks for no `github:` scope.
-    let not_github = brokered.values().any(|grant| {
-        !grant
-            .get("scopes")
-            .and_then(|s| s.as_array())
-            .is_some_and(|scopes| {
-                scopes
-                    .iter()
-                    .filter_map(|scope| scope.as_str())
-                    .any(|scope| scope.starts_with("github:"))
-            })
-    });
-    let names: Vec<String> = brokered.keys().map(|name| (*name).clone()).collect();
-    tracing::info!(
-        secrets = ?names,
-        code = boxes::core::bep::GATEHOUSE_UNENROLLED_NODE,
-        "refused a task run: the spec carries a brokered secret and no proxy serves boxes"
-    );
-    // The secrets can come from the task's table or from a default, so
-    // the refusal names no table.
-    Err(boxes::core::bep::unenrolled_node(
-        names, not_github, cause, None,
-    ))
-}
-
-/// The network a run gives task `task`'s box (NET-060), from
-/// [`task_box_network`].
-#[derive(Debug)]
-pub(crate) struct TaskBoxNetwork {
-    pub(crate) mode: boxes::NetworkMode,
-    pub(crate) policy: boxes::BoxPolicy,
-    /// The hint for each legacy key spelling the project file uses.
-    pub(crate) hints: Vec<String>,
-    /// The table of minimal.toml whose `network.mode` the box took, such
-    /// as `[tasks.build]`. `None` when `--network` or the default set it.
-    pub(crate) mode_layer: Option<String>,
-}
-
-/// The network mode and box policy of task `task`'s box (NET-060). The
-/// mode is `--network`, else the `network.mode` the project's
-/// `minimal.toml` declares for the task, else `host_ip`. The egress is the
-/// one the file declares for the task with the egress flags applied by
-/// [`crate::effective_egress`], as an activation applies them. With no flag
-/// and no declaration, the box is a `host_ip` box with the default policy.
-/// An `own_ip` box with no egress gets the deny-all default where the box
-/// is created (NET-074), as an activation's does. `--network none` clears
-/// the egress and the ingress that the file declares for the task.
-///
-/// # Errors
-///
-/// An invalid egress flag or project file, an egress flag on a `none` box
-/// (NET-065), and `own_ip` on a host that runs boxes in a VM.
-fn task_box_network(
-    project: &camino::Utf8Path,
-    task: &str,
-    verb: RunVerb,
-    network: Option<crate::CliNetworkMode>,
-    flags: &crate::EgressArgs,
-    kind: paths::HostKind,
-) -> Result<TaskBoxNetwork, anyhow::Error> {
-    let flag_egress = crate::flag_egress(flags)?;
-    let mut project_egress = crate::task_project_egress(project, task, network)?;
-    // BCLI-024: `--network none` clears the egress and the ingress the
-    // task's layers set, as it does for a session box.
-    crate::clear_file_network_on_none_flag(&mut project_egress, network);
-    let file_policy = project_egress.policy.is_some();
-    let mut egress =
-        crate::effective_egress(project_egress.policy, flag_egress, flags.deny_all_egress);
-    tracing::debug!(
-        egress = ?egress.policy,
-        sources = ?egress.sources,
-        "the task box's effective egress"
-    );
-    let (mode, mode_layer) = match (network, project_egress.mode) {
-        (Some(flag), _) => (flag.into(), None),
-        (None, Some(mode)) => (mode, project_egress.mode_layer.clone()),
-        (None, None) => (
-            crate::parse_network_mode(crate::NETWORK_DEFAULT)
-                .map_err(anyhow::Error::msg)?
-                .into(),
-            None,
-        ),
-    };
-    // gominimal/arch#209: the services the task `uses`, once the mode and
-    // every flag are known.
-    crate::resolve_services(
-        &project_egress.uses,
-        mode,
-        flags.deny_all_egress,
-        &mut egress,
-    );
-    let own_ip_available = kind != paths::HostKind::Minvmd;
-    crate::refuse_egress_on_none(
-        mode,
-        egress.policy.is_some(),
-        flags,
-        project_egress.layer.as_deref().filter(|_| file_policy),
-        own_ip_available,
-    )?;
-    crate::refuse_own_ip_run_on_vm_host(
-        mode,
-        kind,
-        mode_layer.as_deref(),
-        egress.policy.is_some(),
-        verb.command(),
-    )?;
-    Ok(TaskBoxNetwork {
-        mode,
-        policy: boxes::BoxPolicy::new(egress.policy, None),
-        hints: project_egress.hints,
-        mode_layer,
-    })
-}
-
-/// Applies the run's other `[network]` override flags to the box's
-/// network (BCLI-024): `--dynamic-ingress` and `--dynamic-range` set the
-/// ingress policy, `--credentialed-upstream` declares the lane to the
-/// Box Egress Proxy, and `--quic443` sets the stance on UDP to port 443.
-/// Each flag changes only its own key. `--vpn-network-names` is applied to
-/// the spec, by [`crate::add_vpn_network_names`], which refuses it when
-/// the box has no spec.
-///
-/// # Errors
-///
-/// A dynamic ingress flag on a box that is not `own_ip`, as an activation
-/// refuses it.
-pub(crate) fn apply_run_overrides(
-    network: &mut TaskBoxNetwork,
-    other: &crate::BoxOverrideArgs,
-) -> Result<(), anyhow::Error> {
-    crate::refuse_dynamic_ingress_off_own_ip(
-        network.mode,
-        other.dynamic_ingress,
-        other.dynamic_range,
-    )?;
-    if other.dynamic_ingress.is_some() || other.dynamic_range.is_some() {
-        let ingress = network
-            .policy
-            .ingress
-            .get_or_insert_with(boxes::IngressPolicy::default);
-        ingress.dynamic_ingress = other.dynamic_ingress;
-        ingress.dynamic_allowed_range = other.dynamic_range;
-    }
-    // A task entry declares no secret grants on this path, so the flag is
-    // the only source of the declaration, with the default proxy settings.
-    if other.credentialed_upstream && network.policy.credentialed_upstream.is_none() {
-        network.policy.credentialed_upstream = Some(boxes::CredentialedUpstream::default());
-    }
-    // `--quic443` replaces the stance, and no flag keeps the declared one.
-    if other.quic443.is_some() {
-        network.policy.quic443 = other.quic443;
-    }
-    Ok(())
 }
 
 /// The long flags of `min task run` and `min box run` that set the box's
@@ -559,6 +301,50 @@ pub(crate) struct RunEntry {
     /// the entry's `[box] name`, else no name.
     pub box_name: Option<String>,
     pub args: Vec<String>,
+}
+
+impl RunEntry {
+    /// The create of this run's box (BCLI-024, BCLI-075, BCLI-076): the
+    /// run's flags on the activation's, with no attach, and the `run` of
+    /// the declared task `declared`, which the box ends with. `policy` is
+    /// the user policy the task's variables were gated by, and `proxy` the
+    /// host's proxy facts.
+    pub(crate) fn activation(
+        &self,
+        declared: mfile::Task,
+        policy: boxes::core::policy::UserPolicy,
+        proxy: crate::ProxyHost,
+    ) -> crate::BoxCreate {
+        let mut args = crate::ActivateArgs::unflagged();
+        args.name.clone_from(&self.box_name);
+        args.attach = false;
+        args.network = self.network;
+        args.egress.clone_from(&self.egress);
+        let other = &self.other;
+        args.dynamic_ingress = other.dynamic_ingress;
+        args.dynamic_range = other.dynamic_range;
+        args.credentialed_upstream = other.credentialed_upstream;
+        args.no_loadouts = other.no_loadouts;
+        args.no_hooks = other.no_hooks;
+        crate::BoxCreate {
+            args,
+            options: crate::ActivationOptions {
+                offer_scaffold: false,
+                entry: Some(self.entry.clone()),
+                box_name: self.box_name.clone(),
+                quic443: other.quic443,
+                vpn_network_names: other.vpn_network_names.clone(),
+            },
+            run: Some(crate::EntrypointRun {
+                declared,
+                args: self.args.clone(),
+                command: self.verb.command(),
+            }),
+            creating_verb: minimald_rpc::CreatingVerb::Task,
+            user_policy: Some(policy),
+            proxy_host: proxy,
+        }
+    }
 }
 
 impl From<TaskRunArgs> for RunEntry {
@@ -1320,6 +1106,16 @@ pub(crate) async fn run_entry(
     global: &GlobalArgs,
     args: RunEntry,
 ) -> Result<boxes::SessionId, anyhow::Error> {
+    run_entry_with(global, args, crate::ProxyHost::this_host()).await
+}
+
+/// [`run_entry`], with `proxy` giving the host's proxy paths and keychain.
+/// A test gives its own.
+pub(crate) async fn run_entry_with(
+    global: &GlobalArgs,
+    args: RunEntry,
+    proxy: crate::ProxyHost,
+) -> Result<boxes::SessionId, anyhow::Error> {
     // A network flag typed after the task's first argument would reach the
     // task and leave the box's network unset, so the run refuses it.
     let typed = std::env::args_os()
@@ -1344,8 +1140,6 @@ pub(crate) async fn run_entry(
         .with_context(|| format!("Cannot resolve project path '{}'", effective_path.display()))?;
     let utf8_path = camino::Utf8PathBuf::from_path_buf(project_path)
         .map_err(|_| anyhow::anyhow!("Project path is not valid UTF-8"))?;
-    let abs_path =
-        paths::HostAbsPath::try_new(utf8_path.clone()).context("Invalid project path")?;
 
     // The task must be declared before anything touches the daemon: a typo'd
     // name fails instantly, listing what IS declared, without a session ever
@@ -1375,41 +1169,23 @@ pub(crate) async fn run_entry(
     // It is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose
     // type's built-in root is `task` (BCLI-090).
     let declared = declared_task(&utf8_path, &args.entry)?;
-    // NET-060: the box's network and egress, refused here, before the
-    // daemon, when the run cannot honour them.
-    let box_network = task_box_network(
-        &utf8_path,
-        &args.entry,
-        args.verb,
-        args.network,
-        &args.egress,
-        crate::daemon_host_kind(global),
-    )?;
-    let mut box_network = box_network;
-    apply_run_overrides(&mut box_network, &args.other)?;
-    // A legacy key spelling still loads, with its hint. This command prints
-    // its own lines on stderr, and runs no shell for them to precede.
-    for hint in &box_network.hints {
-        eprintln!("{hint}");
-    }
-
-    // Read before `ensure_daemon` because the env resolution below is
-    // gated on it: a malformed policy, or a variable the policy refuses,
-    // must fail with no session built.
+    // Read before the create because the env resolution below is gated on
+    // it: a malformed policy, or a variable the policy refuses, must fail
+    // with no box built.
     let policy_path = crate::config::user_policy_path(global);
     let user_policy = crate::config::read_user_policy(global)?;
 
     // Resolve the task's `env_vars` here, against this shell, and carry the
     // values to the daemon on the exec channel (#585). Done alongside the
-    // declared-task check, before `ensure_daemon`, so an unset inherited
-    // variable also fails with no session built.
+    // declared-task check, before the create, so an unset inherited
+    // variable also fails with no box built.
     let source = boxes::core::source::Source::Project {
         path: paths::HostPath::try_new(utf8_path.clone()).context("Invalid project path")?,
     };
     // The policy amended by the task-env gating: persisted to disk on the
-    // interactive path, and carried into `prepare_activation_inputs` below as
-    // an override, so composition and the pending gate run under the approved
-    // rules even when that save failed.
+    // interactive path, and carried into the create as an override, so
+    // composition and the pending gate run under the approved rules even
+    // when that save failed.
     let (task_env, amended_policy) = gate_task_env(
         global,
         &declared,
@@ -1419,384 +1195,62 @@ pub(crate) async fn run_entry(
         &policy_path,
         |k| std::env::var(k),
     )?;
-
-    crate::ensure_daemon(global)?;
-
-    // The constructor turns hooks on. `--no-hooks` turns them off, as on
-    // an activation (BCLI-076): the stored spec and the expanded entry then
-    // carry no hook.
-    //
-    // BCLI-069, BCLI-079, BCLI-080: the request carries `--name`, else
-    // `put_task_spec` puts the entry's `[box] name` on it, else it carries
-    // no name. The daemon numbers a derived name that is taken (BCLI-070),
-    // and refuses a written name that is taken (BOX-163).
-    let mut request = minimald_rpc::CreateSessionRequest::new(
-        String::new(),
-        abs_path.clone(),
-        box_network.mode,
-        box_network.policy,
-    );
-    request.config.name = args.box_name.clone();
-    request.config.hooks_enabled = !args.other.no_hooks;
-    // Refused by a daemon of another build before it allocates anything;
-    // `None` under the skew override.
-    request.must_match_version = minimal_client::version_assertion();
-    // The task box runs its task as its entrypoint and keeps its record
-    // when the task returns (BOX-038). Every created box stores its spec
-    // (BOX-068). The box is marked at create, so a daemon restart before its
-    // task starts destroys it rather than resuming it (NET-131). The daemon
-    // clears the mark when the task box's entrypoint starts.
-    let mut spec = task_box_spec(
-        &args.entry,
-        &declared,
-        crate::spec_flags(&request),
-        &args.args,
-    )?;
-    // The task's timeout, for the line a run past it prints (BOX-037).
-    let timeout_secs = spec.timeout;
-    request.config.ends_with_run = true;
-    // BOX-001: the record's type is the one the expanded spec names: the
-    // entry's type, `task` or a project type built on it. Both verbs
-    // resolve the entry as a declared task (`declared_task`). The creating
-    // verb is the type a spec-less create files the box under.
-    request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
-
-    // Upload per the normal activate rules: tarball sync (the default), the
-    // same empty/`$HOME` and non-VCS-root gates, no `--sync` escape hatch.
-    let upload_root = crate::resolve_upload_root(&utf8_path)?;
-    crate::stamp_project_root(&mut request, &upload_root)?;
-
-    // BOX-068: the task's expanded entry rides on the contribution, and the
-    // daemon composes the project's part of the box from it. One span
-    // covers the expansion and the compose call that sends it.
-    // An open task's loadouts are layers of the expansion, as `min box
-    // spec` shows them, so the spec sent carries their keys, their
-    // `trusted_cas` among them.
-    let selected = crate::task_selected_loadouts(
-        global,
-        &upload_root,
-        &args.entry,
-        args.other.no_loadouts,
-        amended_policy.vars().ignore().clone(),
-    )?;
-    let entry_span = tracing::info_span!("box_entry", box_type = boxes::TASK_BOX_TYPE);
-    let expanded = entry_span.in_scope(|| {
-        crate::task_box_entry(
-            &upload_root,
-            &args.entry,
-            request.config.hooks_enabled,
-            &selected,
-            Some(global),
-        )
-    })?;
-    put_task_spec(
-        &mut request,
-        &mut spec,
-        expanded.as_ref().map(|expanded| &expanded.spec),
-        &args.other.vpn_network_names,
-    )?;
-    // Only the client configuration's CAs go to the host's own trust
-    // store, which every box on the host shares.
-    if let Some(expanded) = &expanded {
-        request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
-    }
-    // BOX-220: the request carries the project name, so the daemon derives
-    // a task box's name from `[project] name` as it does a session box's.
-    request.config.project_name = crate::project_name_at(&upload_root)?;
-    // BOX-081, #3650: the run sends no proxy root certificate. So where no
-    // proxy serves boxes, the daemon refuses each brokered secret of the
-    // spec. The run refuses it here first, with exit 5, before a box exists.
-    // Interim until #3679: with no root certificate, the daemon refuses a
-    // brokered task secret also where a proxy serves boxes.
-    refuse_unserved_broker_secrets(request.spec.as_ref(), || crate::host_proxy_absence(global))?;
-    // BEP-105, BEP-108: a task box holds a `[secrets]` credential only in a
-    // project the user approved for it, as a session box does. The checks that
-    // the box can hold the credential at all come first, so nobody is asked to
-    // approve one that is then refused.
-    if let Some(expanded) = &expanded {
-        crate::approve_spec_secrets(global, &upload_root, &expanded.spec)?;
-    }
-
-    // Loadouts and user policy, resolved before the daemon connection so a
-    // broken loadout fails loudly client-side, and through the same shared
-    // helper an activate uses so the staged hook scripts and the finalize
-    // budget match. The helper gets the resolved project root, not the
-    // directory `min task run` was invoked from, so a task started in a
-    // subdirectory still finds the project's config.
-    let inputs = task_activation_inputs(
-        global,
-        &upload_root,
-        &args.entry,
-        args.other.no_loadouts,
-        args.other.no_hooks,
-        amended_policy,
-    )?;
-    inputs.announce_loadouts();
-
-    let initial_policy = inputs.initial_policy;
-    let compose_options = inputs.compose_options;
-    let hook_scripts = inputs.hook_scripts;
-    let finalize_hook_budget = inputs.hook_budget;
-    let mut contribution = inputs.contribution;
-    let user_policy = inputs.user_policy;
-    contribution.entry = expanded.map(|expanded| Box::new(expanded.wire));
     // Sent only for a task that declares `inherit_cwd`; any other task
     // starts at the root of the uploaded tree.
-    let task_cwd = if declared.inherit_cwd {
+    let inherit_cwd = declared.inherit_cwd;
+
+    // The box is created as every box the command line starts is created,
+    // and ends with its run (NET-131).
+    let active =
+        match crate::activate_box(global, args.activation(declared, amended_policy, proxy)).await {
+            Ok(active) => active,
+            Err(error) => {
+                // BCLI-069: a written name that a box has refuses the run with
+                // exit 2, and names that box to a caller who may read it.
+                let mut error = match error.downcast::<minimald_rpc::HeldNameRefusal>() {
+                    Ok(refusal) => anyhow::Error::new(crate::StartNameHeld {
+                        command: args.verb.command(),
+                        entry: args.entry.clone(),
+                        refusal,
+                        verb: None,
+                    }),
+                    Err(error) => error,
+                };
+                crate::read_holder_verb(global, &mut error).await;
+                return Err(error);
+            }
+        };
+    let crate::ActiveBox {
+        id,
+        name,
+        mut client,
+        control_sock,
+        numbered_line,
+        project_root: upload_root,
+        timeout: timeout_secs,
+        ..
+    } = active;
+    // A box whose name cannot be read back goes by its id.
+    let session_name = name.unwrap_or_else(|| id.to_string());
+    let run_guard = arm_task_run_interrupt(global, id, session_name.clone());
+    // CFW-007, CFW-008: print what was not saved, and fail for a write that
+    // failed. The box is removed, and it gives up its name hold and its
+    // egress, as a run's removed box does.
+    if let Err(error) = crate::client_file::finish_after_attach(Ok(())) {
+        crate::best_effort_destroy(&mut client, id, false).await;
+        release_task_box_holds(TaskBoxEnd::Remove, control_sock, id, &session_name).await;
+        return Err(error);
+    }
+    // BCLI-081: a task box never has a terminal, so a run never attaches
+    // one, and a box that took a number gets its one stderr line.
+    if let Some(line) = numbered_line {
+        eprintln!("{line}");
+    }
+    let task_cwd = if inherit_cwd {
         task_run_cwd(&upload_root, &utf8_path)
     } else {
         String::new()
     };
-
-    // Not `connect_daemon`: like `min session start`, this creates a session
-    // and the version gate rides on that `CreateSession` rather than on a
-    // `GetVersion` ahead of it.
-    let mut client = crate::connect_daemon_unchecked(global).await?;
-
-    use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
-    tracing::info!(
-        task = %args.entry,
-        requested_name = ?request.config.name,
-        fresh_instance = request.fresh_instance,
-        "creating the task box"
-    );
-    let resp = client
-        .oneshot_rpc::<CreateSession>(request.clone())
-        .await
-        .map_err(|error| crate::session_rpc_failed(crate::SessionRpc::CreateSession, error))?;
-    let created = match resp {
-        minimald_rpc::CreateSessionReply::Ok(r) => r,
-        minimald_rpc::CreateSessionReply::Err {
-            error,
-            code,
-            exit_code,
-            hint,
-        } => {
-            // BCLI-069: a written name that a box has refuses the run with
-            // exit 2, and names that box to a caller who may read it.
-            let error = crate::create_refusal(error, code, exit_code, hint);
-            return Err(match error.downcast::<minimald_rpc::HeldNameRefusal>() {
-                Ok(refusal) => anyhow::Error::new(
-                    crate::StartNameHeld::read(
-                        &mut client,
-                        args.verb.command(),
-                        &args.entry,
-                        refusal,
-                    )
-                    .await,
-                ),
-                Err(error) => error,
-            });
-        }
-    };
-    // A daemon too old to know the field ignored it and echoes no version;
-    // that silence is the skew. Caught here, before the upload and the
-    // finalize, with the record still unfinalized and reapable.
-    minimal_client::ensure_version_reported(created.daemon_version.as_deref())?;
-    let id = created.id;
-    // What `min session start` prints once its box exists: the
-    // advisory for egress this host cannot enforce on a `host_ip` box, the
-    // deny-all default note, and how a subnet flag is read. Best-effort: a
-    // stderr that cannot take them must not fail a box that exists.
-    if let Err(error) = crate::write_run_notices(
-        &mut std::io::stderr(),
-        &request,
-        &created,
-        &args.egress,
-        box_network.mode_layer.as_deref(),
-    ) {
-        tracing::debug!(%error, "the run's network notices did not print");
-    }
-    // BCLI-081: a task box never has a terminal, so a run never attaches
-    // one, and a box that took a number gets its one stderr line.
-    let holder_verb = crate::numbered_holder_verb(&mut client, false, &created).await;
-    if let Some(line) = crate::numbered_line_for_start(false, &created, holder_verb) {
-        eprintln!("{line}");
-    }
-    // A `host_ip` task box has its egress admitted on the VM host daemon
-    // before it runs anything (NET-085), or the host gate drops
-    // every frame it sends outside the VM. The guard retires it on an early
-    // return; the run's end retires it through `release_task_name_hold`.
-    let mut host_ip_residency = crate::HostIpResidency::admit_declaring(
-        crate::vm_host_control_sock(
-            crate::daemon_host_kind(global),
-            global.minimal_dir.as_deref(),
-        ),
-        id,
-        request.config.network,
-        request.config.policy.egress.as_ref(),
-        request.config.policy.credentialed_upstream.is_some(),
-    )
-    .await;
-    // The daemon named the box `<task>-<n>`. A box whose name cannot be read
-    // back goes by its id.
-    let session_name = crate::daemon_box_name(&mut client, id)
-        .await
-        .unwrap_or_else(|| id.to_string());
-    tracing::info!(session_id = %id, box_name = %session_name, "the daemon named the task box");
-
-    // Until the session is Active, a Ctrl-C must abort the half-built
-    // session exactly as during an activate.
-    let interrupt_guard = crate::arm_activation_interrupt(global, id);
-
-    let headless = global.no_input || !crate::can_prompt_interactively();
-    let decision =
-        crate::decide_workspace_upload(&upload_root, headless, std::env::home_dir().as_deref());
-    // `min task run` has no `--sync` flags, so it warns rather than refuses:
-    // an undeclared root starts empty, and a `$HOME` skip names the lifecycle
-    // hooks it drops. The box still starts, as it did before the shared gate.
-    crate::cli_workspace_upload(
-        &mut client,
-        id,
-        &utf8_path,
-        &upload_root,
-        decision,
-        // `--no-hooks` already turned the hooks off, so a skip drops none.
-        if args.other.no_hooks {
-            crate::DroppedHooksPolicy::Ignore
-        } else {
-            crate::DroppedHooksPolicy::Warn
-        },
-    )
-    .await?;
-
-    // Client-side loadout patches land in the composition whether the
-    // configure response is Materialized or Pending; daemon-side patches
-    // approved through a Pending gate are appended below.
-    let mut collected_patches = minimal_client::contribution_patch_uploads(&contribution);
-
-    let configured = client
-        .oneshot_rpc::<ConfigureLoadout>(ConfigureLoadoutRequest {
-            session_id: id,
-            contribution,
-        })
-        .instrument(entry_span)
-        .await
-        .map_err(|error| crate::session_rpc_failed(crate::SessionRpc::ConfigureLoadout, error))?;
-    let configured = match configured {
-        minimald_rpc::Errorable::Ok(r) => r,
-        // Same failure, same wording as an activate: the user knows the
-        // directory, not the daemon-side step that broke.
-        minimald_rpc::Errorable::Err { error } => {
-            bail!(crate::composition_failure_message(&utf8_path, &error));
-        }
-    };
-
-    // Pending gating: the same two lanes as `activate_box` — the
-    // interactive prompt on a real terminal, the collect-and-abort
-    // `NoPromptHook` anywhere else (there is no `--no-prompt` flag here;
-    // a non-TTY implies it).
-    if let minimald_rpc::ConfigureLoadoutResponse::Pending { response } = configured {
-        let non_interactive = global.no_input || !crate::can_prompt_interactively();
-        if non_interactive {
-            let session_id = response.session_id;
-            let hooks = crate::prompt::NoPromptHook::new();
-            let verdict =
-                match crate::compute_verdict(response, user_policy, compose_options, &hooks) {
-                    Ok((verdict, _final_policy)) => verdict,
-                    Err(e) => {
-                        crate::send_abort(&mut client, session_id).await;
-                        bail!(crate::composition_failure_message(
-                            &utf8_path,
-                            &e.to_string()
-                        ));
-                    }
-                };
-            let summary = hooks.into_summary();
-            if summary.count() > 0 {
-                crate::send_abort(&mut client, session_id).await;
-                bail!(crate::approval_refusal_message(
-                    summary.count(),
-                    false,
-                    global.no_input,
-                    &policy_path,
-                    &summary.as_toml_snippet(),
-                ));
-            }
-            collected_patches.extend(crate::approved_patches_from_verdict(&verdict));
-            crate::submit_verdict_and_wait(&mut client, session_id, verdict).await?;
-        } else {
-            let hooks = crate::prompt::InteractivePrompt::new(&policy_path, user_policy.clone());
-            let result = crate::drive_pending_to_active(
-                &mut client,
-                response,
-                user_policy,
-                compose_options,
-                &hooks,
-                &utf8_path,
-            )
-            .await;
-            if let Ok((_, _, ref approved)) = result {
-                collected_patches.extend(approved.iter().cloned());
-            }
-            let final_policy = hooks.into_final_policy();
-            if final_policy != initial_policy {
-                match crate::prompt::save_user_policy(&policy_path, &final_policy) {
-                    Ok(()) => eprintln!("Updated {}", policy_path.display()),
-                    Err(e) => {
-                        crate::client_file::defer(&crate::prompt::policy_save_report(
-                            &policy_path,
-                            &final_policy,
-                            &e,
-                        ));
-                    }
-                }
-            }
-            result?;
-            crate::client_file::finish_after_attach(Ok(()))?;
-        }
-    }
-    let _ = initial_policy;
-
-    // NET-165: the task box's table goes to the host side before it runs, as
-    // an activation's does.
-    let control_sock = crate::vm_host_control_sock(
-        crate::daemon_host_kind(global),
-        global.minimal_dir.as_deref(),
-    );
-    let task_addresses = crate::hold_requester_build_row(
-        control_sock.as_deref(),
-        id,
-        request.config.network,
-        request.config.policy.egress.as_ref(),
-        created.deny_all_opt_out == Some(true),
-    )
-    .await;
-    crate::prepare_build_boxes(
-        &mut client,
-        crate::BuildBoxActivation {
-            global,
-            session_id: id,
-            project_dir: abs_path.as_utf8_path().as_std_path().to_path_buf(),
-            control_sock,
-            task_addresses,
-            network: request.config.network,
-        },
-    )
-    .await;
-
-    minimal_client::dedup_patch_uploads(&mut collected_patches);
-    if let Err(e) = crate::upload_and_finalize(
-        &mut client,
-        id,
-        &collected_patches,
-        &hook_scripts,
-        finalize_hook_budget,
-    )
-    .await
-    {
-        // Unconditional: a task box is its run's own, and one whose finalize
-        // completed after the client gave up has no exec whose end would
-        // destroy it, so a kept box would be stranded. Only an activation's
-        // cleanup keeps a finished session (inbox#690).
-        crate::best_effort_destroy(&mut client, id, false).await;
-        return Err(e);
-    }
-
-    // Active: from here an interrupt stops the box rather than aborting a
-    // draft.
-    drop(interrupt_guard);
-    let run_guard = arm_task_run_interrupt(global, id, session_name.clone());
 
     // One span for the run, from the request to the exit code.
     let span = tracing::info_span!(
@@ -1822,10 +1276,7 @@ pub(crate) async fn run_entry(
                     crate::best_effort_destroy(&mut client, id, false).await;
                     release_task_box_holds(
                         TaskBoxEnd::Remove,
-                        crate::vm_host_control_sock(
-                            crate::daemon_host_kind(global),
-                            global.minimal_dir.as_deref(),
-                        ),
+                        control_sock.clone(),
                         id,
                         &session_name,
                     )
@@ -1839,9 +1290,6 @@ pub(crate) async fn run_entry(
         span.in_scope(|| {
             tracing::info!(outcome = ?detached.as_ref().map(|()| "detached"), "run detached");
         });
-        if let Some(residency) = host_ip_residency.as_mut() {
-            residency.keep();
-        }
         drop(run_guard);
         return detached.map(|()| id);
     }
@@ -1911,19 +1359,7 @@ pub(crate) async fn run_entry(
             "task run ended"
         );
     });
-    if let Some(residency) = host_ip_residency.as_mut() {
-        residency.keep();
-    }
-    release_task_box_holds(
-        end,
-        crate::vm_host_control_sock(
-            crate::daemon_host_kind(global),
-            global.minimal_dir.as_deref(),
-        ),
-        id,
-        &session_name,
-    )
-    .await;
+    release_task_box_holds(end, control_sock, id, &session_name).await;
     drop(run_guard);
     run_outcome(outcome?, timed_out, &args.entry).map(|()| id)
 }
@@ -2035,8 +1471,8 @@ pub(crate) fn exit_after_exports(
 }
 
 /// Copies the declared exports of the task box `id` after an attached
-/// run, to `upload_root`: the project root that `stamp_project_root` put
-/// on the create request, so the record's project root (BOX-185). A run
+/// run, to `upload_root`: the project root that the create put on its
+/// request, so the record's project root (BOX-185). A run
 /// that starts in a folder below the project root copies to the root too.
 /// A run with no exit status lost its connection, and the box can still
 /// run, so the copy happens only when the record shows that the box ended.
@@ -2152,52 +1588,6 @@ pub(crate) async fn release_task_name_hold(
     crate::release_held_box_name(control_sock, id, Some(name), None).await;
 }
 
-/// The loadouts and user policy of the box `min task run` creates for task
-/// `entry` in the project at `project`. The config's `default_loadouts`
-/// apply, unless `--no-loadouts` (`no_loadouts`) selects none (BCLI-075).
-/// `--no-hooks` (`no_hooks`) disables every hook.
-///
-/// BOX-175: the task's loadout mode is read first, before any loadout
-/// file. A sealed task, the task type's default, selects none. So a broken
-/// default loadout cannot fail it, and nothing prints about the skipped
-/// defaults (BOX-171).
-///
-/// `HookPrep::StageOnly` keeps this path's own behaviour: a task's hooks
-/// reach the daemon inside the uploaded mfile, and this command never
-/// refused a project whose hook script the staging check rejects.
-pub(crate) fn task_activation_inputs(
-    global: &crate::GlobalArgs,
-    project: &camino::Utf8Path,
-    entry: &str,
-    no_loadouts: bool,
-    no_hooks: bool,
-    policy: boxes::core::policy::UserPolicy,
-) -> anyhow::Result<crate::loadouts::ActivationInputs> {
-    let mode = crate::task_loadout_mode(project, entry)?;
-    let selection = crate::loadouts::gate_selection(
-        crate::loadouts::LoadoutSelection::from_flags(&[], no_loadouts),
-        mode,
-    );
-    let hook_prep = if no_hooks {
-        crate::loadouts::HookPrep::Disabled
-    } else {
-        crate::loadouts::HookPrep::StageOnly
-    };
-    let inputs = crate::loadouts::prepare_activation_inputs(
-        global,
-        project,
-        selection,
-        hook_prep,
-        Some(policy),
-    )
-    .map_err(crate::print_file_refusal)?;
-    // The loads of the project's minimal.toml print nothing. Its legacy-table
-    // hints and unknown-field warnings print here, on stderr, each once, with
-    // the hints for a selected loadout's 0.7 keys (#3971).
-    inputs.diagnostics.print();
-    Ok(inputs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2216,7 +1606,7 @@ mod tests {
             interactive: true,
             ..mfile::Task::default()
         };
-        let refused = task_box_spec("sh", &interactive, Default::default(), &[])
+        let refused = crate::task_box_spec("sh", &interactive, Default::default(), &[])
             .expect_err("an interactive task is refused");
         assert!(
             refused.downcast_ref::<RunNeedsTerminal>().is_some(),
@@ -2224,7 +1614,7 @@ mod tests {
         );
 
         // The arguments ride the entrypoint's argv.
-        let spec = task_box_spec(
+        let spec = crate::task_box_spec(
             "check",
             &mfile::Task::default(),
             mfile::spec::SpecFlags::default(),
@@ -2246,7 +1636,7 @@ mod tests {
         };
         assert_eq!(run.args, ["--path", "prod"]);
         // A run with no arguments adds no separator.
-        let spec = task_box_spec(
+        let spec = crate::task_box_spec(
             "check",
             &mfile::Task::default(),
             mfile::spec::SpecFlags::default(),
@@ -3082,14 +2472,38 @@ mod tests {
         (dir, path)
     }
 
-    /// [`task_box_network`] for task `task` on a native host.
+    /// The network of the box that a run of task `task` by `verb`, with
+    /// `network` and `flags`, creates on a host of kind `kind`
+    /// ([`crate::tests::run_network`]).
+    fn run_network(
+        project: &camino::Utf8Path,
+        task: &str,
+        verb: RunVerb,
+        network: Option<crate::CliNetworkMode>,
+        flags: &crate::EgressArgs,
+        kind: paths::HostKind,
+    ) -> Result<crate::tests::RunNetwork, anyhow::Error> {
+        let run = RunEntry {
+            verb,
+            entry: task.to_owned(),
+            detach: false,
+            network,
+            egress: flags.clone(),
+            other: crate::BoxOverrideArgs::default(),
+            box_name: None,
+            args: Vec::new(),
+        };
+        crate::tests::run_network(project, &run, kind)
+    }
+
+    /// [`run_network`] of `min task run` on a native host.
     fn box_network(
         project: &camino::Utf8Path,
         task: &str,
         network: Option<crate::CliNetworkMode>,
         flags: &crate::EgressArgs,
-    ) -> Result<TaskBoxNetwork, anyhow::Error> {
-        task_box_network(
+    ) -> Result<crate::tests::RunNetwork, anyhow::Error> {
+        run_network(
             project,
             task,
             RunVerb::Task,
@@ -3112,7 +2526,7 @@ mod tests {
         assert!(net.hints.is_empty());
         assert_eq!(net.mode_layer, None);
         // The same on a VM host, where `host_ip` is the default too.
-        let net = task_box_network(
+        let net = run_network(
             &project,
             "build",
             RunVerb::Box,
@@ -3129,25 +2543,38 @@ mod tests {
 
     /// gominimal/arch#209: a task that `uses` a service runs with the
     /// service's hosts in its egress. On a `host_ip` task with no egress
-    /// section, which admits every name, it adds nothing.
+    /// section, which admits every name, it adds nothing. A service whose
+    /// secret is a store reference gives the task that secret, which meets
+    /// the refusals a session's does: here the host's lack of a box DNS
+    /// resolver, with exit 3.
     #[test]
     fn task_box_network_resolves_the_services_it_uses() {
         let (_dir, project) = project_with(
-            "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n",
+            "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"claude-ai-connectors\"] }\n",
         );
         let net = box_network(&project, "build", None, &crate::EgressArgs::default())
             .expect("the task runs");
         assert_eq!(
             net.policy.egress.and_then(|e| e.allow_dns_hosts),
-            Some(vec!["api.linear.app".to_owned()])
+            Some(vec!["mcp-proxy.anthropic.com".to_owned()])
         );
         let (_dir, project) = project_with(
-            "[tasks.build]\nexec = 'true'\nnetwork = { uses = [\"linear-api-key\"] }\n",
+            "[tasks.build]\nexec = 'true'\nnetwork = { uses = [\"claude-ai-connectors\"] }\n",
         );
         let net = box_network(&project, "build", None, &crate::EgressArgs::default())
             .expect("the task runs");
         assert_eq!(net.mode, boxes::NetworkMode::HostNet);
         assert_eq!(net.policy, boxes::BoxPolicy::default());
+
+        let (_dir, project) = project_with(
+            "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n",
+        );
+        let error = box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect_err("the service's secret needs a box DNS resolver");
+        let refused = error
+            .downcast_ref::<boxes::core::bep::ActivationRefused>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(refused.exit_code(), 3, "{error:#}");
     }
 
     /// BCLI-024, gominimal/arch#200: `min task run --network none` clears
@@ -3208,9 +2635,9 @@ mod tests {
              [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"no-net\"\n\n\
              [tasks.online]\nexec = 'true'\n",
         );
-        crate::task_project_egress(&project, "offline", None)
+        crate::project_egress_for(&project, Some("offline"), None)
             .expect("no-net clears the inherited ingress");
-        let refusal = crate::task_project_egress(&project, "online", None)
+        let refusal = crate::project_egress_for(&project, Some("online"), None)
             .expect_err("the ingress reaches no task box");
         assert!(
             refusal
@@ -3229,7 +2656,7 @@ mod tests {
             "[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
              [tasks.coder]\nexec = 'true'\nnetwork = { mode = \"own_ip\" }\n",
         );
-        let error = task_box_network(
+        let error = run_network(
             &project,
             "coder",
             RunVerb::Task,
@@ -3292,7 +2719,7 @@ mod tests {
 
         // On a VM host the file's own_ip is refused, naming where it came
         // from. The task declares egress, so `none` is not offered.
-        let error = task_box_network(
+        let error = run_network(
             &project,
             "coder",
             RunVerb::Box,
@@ -3328,7 +2755,7 @@ mod tests {
         let (_dir, project) = project_with(CI_TASK_PROJECT);
         let mut specs = Vec::new();
         for verb in [RunVerb::Task, RunVerb::Box] {
-            let net = task_box_network(
+            let net = run_network(
                 &project,
                 "check",
                 verb,
@@ -3353,14 +2780,11 @@ mod tests {
                 net.policy,
             );
             let declared = declared_task(&project, "check").expect("the entry is a task");
-            let mut spec = task_box_spec("check", &declared, crate::spec_flags(&request), &[])
-                .expect("a task has a spec");
-            let expanded = crate::task_box_entry(
+            let expanded = crate::session_box_expansion(
                 &project,
-                "check",
+                Some("check"),
                 true,
                 &crate::SelectedLoadouts::default(),
-                None,
             )
             .expect("the entry expands")
             .expect("the project declares the entry");
@@ -3370,8 +2794,20 @@ mod tests {
                 Some(&["make".to_owned()][..]),
                 "{verb:?}: the type's packages are the box's"
             );
-            put_task_spec(&mut request, &mut spec, Some(&expanded.spec), &[])
-                .expect("the spec encodes");
+            crate::stamp_session_spec_with(
+                &mut request,
+                &project,
+                Some("check"),
+                None,
+                None,
+                &crate::SelectedLoadouts::default(),
+                Some(&crate::EntrypointRun {
+                    declared,
+                    args: Vec::new(),
+                    command: verb.command(),
+                }),
+            )
+            .expect("the spec encodes");
             let stored: mfile::spec::BoxSpec =
                 serde_json_lenient::from_value(request.spec.clone().expect("a spec"))
                     .expect("the spec reads");
@@ -3407,12 +2843,11 @@ mod tests {
         let (_dir, project) = project_with("[boxes.build]\ntype = \"task\"\nexec = \"make\"\n");
         declared_task(&project, "build").expect("a [boxes] task entry is a task");
         assert!(
-            crate::task_box_entry(
+            crate::session_box_expansion(
                 &project,
-                "build",
+                Some("build"),
                 true,
                 &crate::SelectedLoadouts::default(),
-                None
             )
             .expect("the entry expands")
             .is_some()
@@ -3554,7 +2989,7 @@ mod tests {
         ] {
             let (_dir, project) = project_with(&toml);
             for verb in [RunVerb::Task, RunVerb::Box] {
-                let refusal = task_box_network(
+                let refusal = run_network(
                     &project,
                     "check",
                     verb,
@@ -3686,7 +3121,7 @@ mod tests {
         assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
         assert_eq!(request.config.policy.egress.as_ref(), Some(&expected));
         let declared = declared_task(&project, "build").unwrap();
-        let spec = task_box_spec("build", &declared, crate::spec_flags(&request), &[])
+        let spec = crate::task_box_spec("build", &declared, crate::spec_flags(&request), &[])
             .expect("a non-interactive task has a spec");
         assert_eq!(spec.network.mode, boxes::NetworkMode::OwnIp);
         assert_eq!(spec.network.policy.egress, Some(expected));
@@ -4081,7 +3516,7 @@ mod tests {
             boxes::EffectiveEgress::DenyAll
         );
 
-        let error = task_box_network(
+        let error = run_network(
             &project,
             "build",
             RunVerb::Task,

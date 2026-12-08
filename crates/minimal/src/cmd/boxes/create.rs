@@ -826,27 +826,6 @@ pub struct StartNameHeld {
 impl StartNameHeld {
     /// The exit code of the held-name refusal.
     pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
-
-    /// The refusal of `command` for `entry`, with the verb that the stored
-    /// spec of the box that has the name gives, when the caller may read
-    /// that box.
-    pub(crate) async fn read(
-        client: &mut client::Client,
-        command: &'static str,
-        entry: &str,
-        refusal: minimald_rpc::HeldNameRefusal,
-    ) -> Self {
-        let verb = match (&refusal.holder_name, refusal.holder) {
-            (Some(_), Some(id)) => stored_holder_verb(client, id).await,
-            _ => None,
-        };
-        Self {
-            command,
-            entry: entry.to_string(),
-            refusal,
-            verb,
-        }
-    }
 }
 
 impl std::fmt::Display for StartNameHeld {
@@ -1047,7 +1026,8 @@ pub(crate) fn plan_start(
     // an entry of a project Box Type starts as its root does (BOX-059). The
     // root's constraints fix `pty_enabled` (BOX-160): `true` for `session`
     // and `false` for `task`. So the root says whether the box has a
-    // terminal, which is what the two paths differ in.
+    // terminal. Both boxes are created by `activate_box`. The root decides
+    // what the start does once the box is active: attach, or run detached.
     match entry.root {
         // A session box has a terminal: its spec sets `pty_enabled`
         // (`BoxSpec::for_session_entry`). The activation builds the spec
@@ -1447,8 +1427,7 @@ pub(crate) fn start_refusal(error: anyhow::Error, verb: StartVerb, entry: &str) 
 }
 
 /// [`start_refusal`], with the verb that goes back into the box that has
-/// a held name, read from that box's stored spec (BCLI-069). The verb is
-/// left out when the host cannot give the spec.
+/// a held name ([`read_holder_verb`]).
 async fn start_error(
     global: &GlobalArgs,
     error: anyhow::Error,
@@ -1456,6 +1435,16 @@ async fn start_error(
     entry: &str,
 ) -> anyhow::Error {
     let mut error = start_refusal(error, verb, entry);
+    read_holder_verb(global, &mut error).await;
+    error
+}
+
+/// Puts on a [`StartNameHeld`] `error` the verb that goes back into the box
+/// that has the name, read from that box's stored spec over a new
+/// connection (BCLI-069). The verb is left out when the caller may not read
+/// that box or the host cannot give its spec. Any other error is left as
+/// it is.
+pub(crate) async fn read_holder_verb(global: &GlobalArgs, error: &mut anyhow::Error) {
     if let Some(held) = error.downcast_mut::<StartNameHeld>()
         && let (Some(_), Some(id)) = (&held.refusal.holder_name, held.refusal.holder)
     {
@@ -1466,7 +1455,6 @@ async fn start_error(
             }
         }
     }
-    error
 }
 
 /// Settings of an activation that no `min session activate` flag carries.
@@ -2264,43 +2252,6 @@ pub(crate) fn session_loadout_mode_and_diagnostics(
     Ok((mode, diagnostics))
 }
 
-/// The loadout mode of the box `min task run` creates for task `task` in
-/// the project at `project`: its task entry, a `[tasks.<task>]` entry or a
-/// `[boxes.<task>]` entry whose type's built-in root is `task` (BCLI-090),
-/// read through its type chain, or the bare task entry when the project
-/// declares none. A task takes no `--loadout`.
-///
-/// # Errors
-///
-/// As [`session_loadout_mode`].
-pub(crate) fn task_loadout_mode(
-    project: &camino::Utf8Path,
-    task: &str,
-) -> anyhow::Result<mfile::expand::LoadoutMode> {
-    let (bytes, diagnostics) = project_file_read(project).map_err(print_file_refusal)?;
-    diagnostics.print();
-    task_loadout_mode_of(bytes.as_deref(), task)
-}
-
-/// [`task_loadout_mode`] of the project file `bytes`, `None` when the
-/// project has none.
-fn task_loadout_mode_of(
-    bytes: Option<&[u8]>,
-    task: &str,
-) -> anyhow::Result<mfile::expand::LoadoutMode> {
-    let declared = match bytes {
-        Some(bytes) => mfile::entry::read_entries(bytes)
-            .map_err(|error| ProjectFileInvalid { error })?
-            .into_iter()
-            .find(|e| e.name == task && e.root == Some(boxes::TASK_BOX_TYPE)),
-        None => None,
-    };
-    let entry = declared
-        .unwrap_or_else(|| bare_entry(task, mfile::entry::EntryTable::Tasks, boxes::TASK_BOX_TYPE));
-    loadouts::entry_loadout_gate(bytes, &entry, &[])
-        .map_err(|error| ProjectFileInvalid { error }.into())
-}
-
 /// An entry the file does not declare: `[<table>.<name>]` of `box_type`,
 /// with no keys of its own.
 fn bare_entry(
@@ -2345,23 +2296,6 @@ pub(crate) fn project_egress_for(
 ) -> anyhow::Result<ProjectEgress> {
     match project_file_bytes(project)? {
         Some(bytes) => project_egress_from(&bytes, entry, network),
-        None => Ok(ProjectEgress::default()),
-    }
-}
-
-/// The [`ProjectEgress`] of task `task` in the project: as
-/// [`project_egress`] reads it for a session, with the layers of the
-/// defaults of each type in the entry's type chain, `[defaults]`,
-/// `[defaults.<type>]` and the task's entry. The policy is `None` when there
-/// is no project file, the file declares no entry named `task` whose type's
-/// built-in root is `task` (BCLI-090), or no layer declares egress.
-pub(crate) fn task_project_egress(
-    project: &camino::Utf8Path,
-    task: &str,
-    network: Option<crate::CliNetworkMode>,
-) -> anyhow::Result<ProjectEgress> {
-    match project_file_bytes(project)? {
-        Some(bytes) => task_egress_from(&bytes, task, network),
         None => Ok(ProjectEgress::default()),
     }
 }
@@ -2457,26 +2391,6 @@ fn entry_egress_refusing_task_keys(
     entry_egress(file, entry)
 }
 
-/// [`task_project_egress`] over the bytes of a `minimal.toml`.
-fn task_egress_from(
-    bytes: &[u8],
-    task: &str,
-    network: Option<crate::CliNetworkMode>,
-) -> anyhow::Result<ProjectEgress> {
-    let file: toml::Table = toml::from_slice(bytes).map_err(|e| ProjectFileInvalid {
-        error: mfile::Error::Format(e),
-    })?;
-    let entries =
-        mfile::entry::read_entries(bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let Some(entry) = entries
-        .into_iter()
-        .find(|entry| entry.name == task && entry.root == Some(boxes::TASK_BOX_TYPE))
-    else {
-        return Ok(ProjectEgress::default());
-    };
-    entry_egress_refusing_task_keys(&file, entry, network)
-}
-
 /// The keys of a project Box Type's defaults that do not reach a task box:
 /// a task box takes its variables and patches from its own entry table only
 /// (#3266). `env_vars` and `patches` are their spec spellings, `patch` is
@@ -2553,7 +2467,7 @@ fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> a
 
 /// The `[network]` keys a task box takes from `minimal.toml`: the mode, the
 /// egress in its nested or its flat spelling, `vpn_network_names`, which
-/// `put_task_spec` keeps on the stored spec, and `uses`, which the run
+/// [`put_run_spec`] keeps on the stored spec, and `uses`, which the create
 /// resolves into the egress (gominimal/arch#209). Every other key reaches
 /// a task box only by its run flag. This list is interim (#3671): it goes
 /// with [`refuse_unapplied_task_network`].
@@ -2572,7 +2486,7 @@ pub(crate) fn applies_network_bep(entry: &mfile::entry::BoxEntry) -> bool {
 /// `patches` that a task entry's project Box Type sets (#3266, BCLI-090).
 /// The message names
 /// the key, the table and the next step. `min task run` and `min box spec` both
-/// read the task's network through `task_project_egress`, so the text
+/// read the task's network through [`project_egress_for`], so the text
 /// fits both commands. An invalid project `minimal.toml` refuses the same
 /// way, so the command ends with exit 3 (`main.rs`), the code the
 /// architecture gives an invalid project file.
@@ -2608,9 +2522,9 @@ impl std::error::Error for TaskNetworkUnapplied {}
 /// refused.
 ///
 /// This is interim (#3671): the refusal and [`TASK_NETWORK_KEYS`] go when
-/// `task_box_network`/`put_task_spec` carry `quic443`, `bep`, `ingress`
-/// and `dynamic_ingress` from the expanded entry onto the task box's
-/// policy and stored spec.
+/// the create of a task box carries `quic443`, `bep`, `ingress` and
+/// `dynamic_ingress` from the expanded entry onto its policy and stored
+/// spec.
 fn refuse_unapplied_task_network(
     file: &toml::Table,
     entry: &mfile::entry::BoxEntry,
@@ -3169,94 +3083,6 @@ pub(crate) fn session_box_expansion_with_rules(
         None => pick_session_entry(&entries)?,
     };
     box_entry(project, &bytes, picked, hooks_enabled, selected, global).map(Some)
-}
-
-/// The expanded task entry `task` of the project at `project`: a
-/// `[tasks.<task>]` entry, or a `[boxes.<task>]` entry whose type's built-in
-/// root is `task` (BCLI-090). It is for the daemon to compose the task box
-/// from (BOX-068), with the expanded spec
-/// that the stored spec reads its `[[file_exports]]` and `[secrets]` from
-/// (BOX-203, BOX-071). With `global`, the client's `[secret-store-rules]`
-/// are read for a task with a store reference. `None` when the project
-/// declares no such entry. `selected` is the task's gated loadouts, from
-/// [`task_selected_loadouts`], so an open task's loadout keys, its
-/// `trusted_cas` among them, reach the spec the run sends, as
-/// `min box spec` shows them.
-///
-/// # Errors
-///
-/// Fails with exit 3 on a `minimal.toml` whose entry does not expand, and
-/// on a client configuration whose store rules do not read.
-pub(crate) fn task_box_entry(
-    project: &camino::Utf8Path,
-    task: &str,
-    hooks_enabled: bool,
-    selected: &SelectedLoadouts,
-    global: Option<&GlobalArgs>,
-) -> anyhow::Result<Option<BoxEntryExpansion>> {
-    let Some(bytes) = project_file_bytes(project)? else {
-        return Ok(None);
-    };
-    let entries =
-        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let Some(entry) = entries
-        .into_iter()
-        .find(|entry| entry.name == task && entry.root == Some(boxes::TASK_BOX_TYPE))
-    else {
-        return Ok(None);
-    };
-    box_entry(project, &bytes, entry, hooks_enabled, selected, global).map(Some)
-}
-
-/// The gated loadouts of the box `min task run` creates for `task` in the
-/// project at `project`, as [`crate::task::task_activation_inputs`] selects
-/// them: the config's `default_loadouts` under an open task, none under a
-/// sealed one or with `--no-loadouts` (`no_loadouts`). `ignore` is the user
-/// policy's var `ignore` list. Prints nothing: the activation inputs print
-/// the file and configuration diagnostics, each once.
-///
-/// # Errors
-///
-/// As [`task_loadout_mode`], and fails on a client configuration or a
-/// selected loadout that does not read.
-pub(crate) fn task_selected_loadouts(
-    global: &GlobalArgs,
-    project: &camino::Utf8Path,
-    task: &str,
-    no_loadouts: bool,
-    ignore: boxes::core::policy::VarNameGlobs,
-) -> anyhow::Result<SelectedLoadouts> {
-    let (bytes, _diagnostics) = project_file_read(project).map_err(print_file_refusal)?;
-    let mode = task_loadout_mode_of(bytes.as_deref(), task)?;
-    let selection = loadouts::gate_selection(
-        loadouts::LoadoutSelection::from_flags(&[], no_loadouts),
-        mode,
-    );
-    if selection == loadouts::LoadoutSelection::None {
-        return Ok(SelectedLoadouts {
-            service_facts: task_service_facts(),
-            ..SelectedLoadouts::default()
-        });
-    }
-    let (config, _lines) = crate::config::read_client_config_with_diagnostics(global)?;
-    let active = loadouts::resolve_active_loadouts(selection, &config, global)?;
-    Ok(SelectedLoadouts {
-        loadouts: active.loadouts,
-        ignore: Some(ignore),
-        service_facts: task_service_facts(),
-    })
-}
-
-/// The service facts of a task box. A task run sends no proxy root
-/// certificate, so the daemon refuses every brokered secret of a task
-/// (#3679). The GitHub service of the task's `network.uses` then adds its
-/// hosts and no grant (BEP-104), so a project that uses GitHub for its
-/// sessions still runs its tasks.
-pub(crate) fn task_service_facts() -> mfile::expand::ServiceFacts {
-    mfile::expand::ServiceFacts {
-        github_grant: false,
-        ..mfile::expand::ServiceFacts::default()
-    }
 }
 
 /// Whether `name` is a secret grant's variable name: `[A-Z_][A-Z0-9_]*`.
@@ -4283,13 +4109,6 @@ pub(crate) fn proxy_present(
         && control.is_some_and(|control| std::os::unix::net::UnixStream::connect(control).is_ok())
 }
 
-/// [`proxy_absence`] of this host: the proxy's published identity and
-/// control socket, the `bep` program that `min secret` names, and the log
-/// the host daemon writes the proxy's output to.
-pub(crate) fn host_proxy_absence(global: &GlobalArgs) -> Option<boxes::core::bep::ProxyAbsence> {
-    ProxyHost::this_host().absence(global)
-}
-
 /// What a box's creation reads of the host about the Box Egress Proxy:
 /// where the proxy publishes its identity and its control socket, the
 /// keychain that holds the GitHub sign-in, and the store that keeps the
@@ -4311,6 +4130,21 @@ impl ProxyHost {
             control: crate::mint::control_path(),
             keychain: std::sync::Arc::new(bep::signin::HostKeychain),
             client_keys: std::sync::Arc::new(crate::mint::HostClientKeyStore),
+        }
+    }
+
+    /// A host whose proxy identity and control socket are at `identity`
+    /// and `control`, with an empty keychain.
+    #[cfg(test)]
+    pub(crate) fn at(
+        identity: Option<std::path::PathBuf>,
+        control: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            identity,
+            control,
+            keychain: std::sync::Arc::new(bep::signin::MemoryKeychain::default()),
+            ..Self::this_host()
         }
     }
 
@@ -5083,6 +4917,7 @@ impl ActivationStep {
 /// # Errors
 ///
 /// Fails on a broken `minimal.toml` in `dir` or a parent of it.
+#[cfg(test)]
 pub(crate) fn stamp_project_root(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
@@ -5556,6 +5391,46 @@ pub(crate) fn stamp_session_spec_as(
     )
 }
 
+/// The spec of the task box a run creates (BOX-068): the declared task's
+/// spec, with the arguments the user typed after the task name appended to
+/// its entrypoint, `min task run <task> <args...>`.
+///
+/// # Errors
+///
+/// Refuses an interactive task, whose type denies a terminal, as
+/// [`crate::task::RunNeedsTerminal`].
+pub(crate) fn task_box_spec(
+    task: &str,
+    declared: &mfile::Task,
+    flags: mfile::spec::SpecFlags,
+    args: &[String],
+) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
+    let mut spec = mfile::spec::BoxSpec::for_task(task, declared, flags)
+        .ok_or_else(|| crate::task::RunNeedsTerminal::new(task))?;
+    // `--` ends the in-box run's own options, so an argument such as
+    // `--path` reaches the task and not the in-box parser.
+    if let mfile::spec::Entrypoint::Exec(argv) = &mut spec.entrypoint
+        && !args.is_empty()
+    {
+        argv.push("--".to_string());
+        argv.extend(args.iter().cloned());
+    }
+    Ok(spec)
+}
+
+/// Puts the `[[file_exports]]` items of the task entry's expansion,
+/// `expanded`, on the task box's `spec` (BOX-203). The expansion holds the
+/// items of `[defaults]` and the task's type too, so the command that waits
+/// for the box copies each of them when the box ends.
+pub(crate) fn take_expanded_exports(spec: &mut mfile::spec::BoxSpec, expanded: &toml::Table) {
+    spec.file_exports = mfile::expand::stored_file_exports(expanded);
+    tracing::debug!(
+        entry = %spec.entry,
+        exports = spec.file_exports.as_ref().map_or(0, Vec::len),
+        "put the expanded task entry's file exports on the box spec"
+    );
+}
+
 /// The run of a box that ends when its entrypoint returns: the declared
 /// task its entry names, the arguments typed after the entry's name, and
 /// the command that runs it, such as `min task run`, for its refusals.
@@ -5589,7 +5464,7 @@ pub(crate) fn put_run_spec(
         // BOX-001: the spec names the entry's own Box Type, such as a
         // project type that extends `task`, and its built-in root.
         spec.take_entry_type(expanded);
-        crate::task::take_expanded_exports(spec, expanded);
+        take_expanded_exports(spec, expanded);
         // The expansion holds the names `[defaults]` and the entry's
         // type declare too. A `--vpn-network-names` value adds to them.
         spec.network.vpn_network_names = mfile::spec::entry_vpn_network_names(expanded);
@@ -5616,7 +5491,7 @@ pub(crate) fn put_run_spec(
 /// # Errors
 ///
 /// As [`stamp_session_spec_as`]. With `run`, refuses an entry whose type
-/// denies a terminal, as [`crate::task::task_box_spec`] does.
+/// denies a terminal, as [`task_box_spec`] does.
 pub(crate) fn stamp_session_spec_with(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
@@ -5631,7 +5506,7 @@ pub(crate) fn stamp_session_spec_with(
         session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
     if let Some(run) = run {
         let entry = entry.expect("a run starts the entry it names");
-        let mut spec = crate::task::task_box_spec(entry, &run.declared, flags, &run.args)?;
+        let mut spec = task_box_spec(entry, &run.declared, flags, &run.args)?;
         if request.config.name.is_none() {
             request.config.name = name.map(str::to_string);
         }
@@ -6126,7 +6001,7 @@ pub(crate) fn service_facts_for(
         network_none: network == boxes::NetworkMode::NoNet,
         // Whether this box can be registered with the proxy at all. Narrowed
         // for the box's own `uses` by [`with_github_sign_in`], and false for
-        // a task ([`task_service_facts`]).
+        // a box that ends with its run ([`check_project_with`]).
         github_grant: proxy_registers_box(daemon_host_kind(global), network),
     }
 }
@@ -6620,48 +6495,6 @@ fn approve_credentials(
     )
 }
 
-/// The approval of BEP-105 for the `[secrets]` of an expanded `spec` of a box
-/// the command creates outside the session path, such as a task box. The
-/// grants and the project root are read as the session path reads them, so a
-/// task cannot hold a credential that a session could not. `project` is where
-/// the command found the project.
-///
-/// # Errors
-///
-/// A `[secrets]` that does not parse, and the refusals of
-/// [`crate::credential_approval`].
-pub(crate) fn approve_spec_secrets(
-    global: &GlobalArgs,
-    project: &camino::Utf8Path,
-    spec: &toml::Table,
-) -> Result<(), anyhow::Error> {
-    let Some(secrets) = spec.get("secrets") else {
-        return Ok(());
-    };
-    let secrets: boxes::core::bep::SecretGrants =
-        boxes::core::bep::deserialize_project_secrets(secrets.clone()).map_err(|error| {
-            ProjectFileInvalid {
-                error: mfile::Error::Format(error),
-            }
-        })?;
-    let cannot_ask = if global.no_input {
-        Some(crate::credential_approval::CannotAsk::NoInput)
-    } else if !can_prompt_interactively() {
-        Some(crate::credential_approval::CannotAsk::NoTerminal)
-    } else {
-        None
-    };
-    let root = crate::cmd::project::resolve_upload_root_quiet(project)
-        .unwrap_or_else(|_| project.to_path_buf());
-    approve_credentials(
-        global,
-        &root,
-        &secrets,
-        cannot_ask,
-        &std::collections::BTreeMap::new(),
-    )
-}
-
 /// Who asked for each grant of `secrets`, for the approval's question and
 /// refusal (BEP-108): a service of the box's `uses`, a loadout's service with
 /// the hosts it adds, or the `[secrets]` table that declares it.
@@ -6834,6 +6667,11 @@ pub(crate) struct ActiveBox {
     /// The stderr line of a box that took a number, printed with the id.
     pub(crate) numbered_line: Option<String>,
     pub(crate) attach: bool,
+    /// The project root the record holds (BOX-001), where the box's tree
+    /// was uploaded from.
+    pub(crate) project_root: camino::Utf8PathBuf,
+    /// The `execution.timeout` of the box's stored spec, in seconds.
+    pub(crate) timeout: Option<u64>,
 }
 
 impl std::fmt::Debug for ActiveBox {
@@ -6846,6 +6684,8 @@ impl std::fmt::Debug for ActiveBox {
             .field("control_sock", &self.control_sock)
             .field("numbered_line", &self.numbered_line)
             .field("attach", &self.attach)
+            .field("project_root", &self.project_root)
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -6865,6 +6705,8 @@ pub(crate) async fn enter_active_box(
         control_sock,
         numbered_line,
         attach,
+        project_root: _,
+        timeout: _,
     } = active;
     println!("{id}");
     crate::output::record_box_id(&id.to_string());
@@ -7158,6 +7000,13 @@ pub(crate) async fn activate_box(
             Ok(UploadPlan::Workspace { root, decision })
         })
         .await?;
+
+    // The stored spec's timeout, for a caller that reports a run past it
+    // (BOX-037).
+    let timeout = request
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.get("execution")?.get("timeout")?.as_u64());
 
     // Deliberately not `connect_daemon`: this path's version gate travels on
     // the `CreateSession` below rather than on a `GetVersion` sent ahead of it.
@@ -8184,15 +8033,14 @@ pub(crate) async fn activate_box(
     // — its unfinalized session reaped with the connection — leaves no
     // hold behind; the destroy releases it ([`release_held_box_name`]).
     // Only this activate/destroy pair holds on the client's own account:
-    // `min task run` (task.rs) mints an ephemeral, auto-generated host_ip
-    // session through raw `CreateSession`/`DestroySession` RPCs and never
-    // passes through here, so its run neither holds nor releases its name
-    // — a task box's name is not meant to be reached, and widening the
-    // interim to that path is a design ruling for the name-registry work,
-    // not a change a review pass may make in passing. The re-hold before
-    // an attach or exec ([`rehold_held_name_before_attach`]) does not tell
-    // a task session apart, though: it holds the name of any named host_ip
-    // session without a box row that a client attaches to or execs into.
+    // a box that ends with its run, such as the box of `min task run`,
+    // takes no hold here — its name is not meant to be reached, and
+    // widening the interim to it is a design ruling for the name-registry
+    // work, not a change a review pass may make in passing. The re-hold
+    // before an attach or exec ([`rehold_held_name_before_attach`]) does
+    // not tell such a box apart, though: it holds the name of any named
+    // host_ip session without a box row that a client attaches to or
+    // execs into.
     // A task run releases such a hold by its session's id once it removes
     // or destroys its box (`release_task_name_hold`). A box the run keeps
     // holds it until its reap releases it. A run whose
@@ -8241,6 +8089,8 @@ pub(crate) async fn activate_box(
         control_sock,
         numbered_line,
         attach: args.attach,
+        project_root,
+        timeout,
     })
 }
 
@@ -11002,28 +10852,54 @@ mod tests {
     #[test]
     fn task_secrets_need_project_approval_like_a_session_box() {
         let f = LoadoutCreate::new();
-        let spec: toml::Table = toml::from_str(
-            "[secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\nstore = \"keychain\"\n\
-             id = \"claude-code-oauth-token\"\n",
+        f.rule();
+        std::fs::write(
+            f.root.join(mfile::MFILE_NAME),
+            "[tasks.ci]\nexec = [\"true\"]\n\n\
+             [tasks.ci.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"claude-code-oauth-token\"\n\n\
+             [tasks.plain]\nexec = [\"true\"]\n",
         )
         .unwrap();
         let global = crate::GlobalArgs {
             config_dir: Some(f.config.path().to_path_buf()),
             no_input: true,
+            provider: Some(crate::Provider::LocalMinvmd),
             ..Default::default()
         };
-        let err = approve_spec_secrets(&global, &f.root, &spec).unwrap_err();
+        let check = |task: &str| {
+            let run = EntrypointRun {
+                declared: crate::task::declared_task(&f.root, task).expect("the task is declared"),
+                args: Vec::new(),
+                command: "min task run",
+            };
+            check_project_with(
+                &global,
+                &mut crate::cli::ActivateArgs::unflagged(),
+                &f.root,
+                Some(task),
+                None,
+                (Vec::new(), None),
+                ProjectPrompts::Terminal,
+                &EveryItemStore,
+                &SelectedLoadouts::default(),
+                Some(true),
+                &ProxyHost::at(None, None),
+                Some(&run),
+            )
+        };
+        let err = check("ci").unwrap_err();
         assert_eq!(
             err.downcast_ref::<crate::credential_approval::CredentialRefusal>()
                 .expect("an approval refusal")
                 .exit_code(),
             2
         );
-        // A spec with no `[secrets]` asks nothing.
-        approve_spec_secrets(&global, &f.root, &toml::Table::new()).unwrap();
+        // A task with no `[secrets]` asks nothing.
+        check("plain").unwrap();
         // With the project approved, the task passes.
         f.approve();
-        approve_spec_secrets(&global, &f.root, &spec).unwrap();
+        check("ci").unwrap();
     }
 
     #[test]
@@ -11238,7 +11114,10 @@ mod tests {
             ..facts
         };
         assert!(!with_github_sign_in(unregistered, &github, &Unreadable).github_grant);
-        assert!(!task_service_facts().github_grant);
+        let run = RunProject::new("[tasks.build]\nexec = [\"make\"]\n")
+            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
+            .expect("the run's checks pass");
+        assert!(!run.service_facts.github_grant);
     }
 
     /// BEP-104: only a box that the host registers with the proxy can hold
@@ -12088,7 +11967,7 @@ mod tests {
         )
         .expect("write minimal.toml");
         let root = camino::Utf8Path::from_path(project.path()).expect("utf-8 project dir");
-        let run = task_project_egress(root, "build", None).expect_err("min task run refuses");
+        let run = project_egress_for(root, Some("build"), None).expect_err("min task run refuses");
         let global = GlobalArgs {
             repo_dir: Some(project.path().to_path_buf()),
             minimal_dir: Some(home.path().join("state")),
@@ -12133,7 +12012,7 @@ mod tests {
             std::fs::write(project.path().join(mfile::MFILE_NAME), toml)
                 .expect("write minimal.toml");
             let root = camino::Utf8Path::from_path(project.path()).expect("utf-8 project dir");
-            task_project_egress(root, "build", None)
+            project_egress_for(root, Some("build"), None)
                 .unwrap_or_else(|err| panic!("{toml}: the task is not refused: {err:#}"));
         }
     }
