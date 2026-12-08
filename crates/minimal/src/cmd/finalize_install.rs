@@ -19,6 +19,13 @@ pub(crate) const PICKED_UP: &str = "Running boxes pick this up on their next sta
 pub(crate) const NEEDS_LOGIN: &str = "KVM group membership starts at your next login: log out \
      and back in, or restart the daemon from a new login.";
 
+/// The first line of what a run whose script ended with an error prints,
+/// over one line per item ([`run_report`]). Each step runs on its own, so
+/// the steps after a failed one still ran; the error can also be `sudo`'s,
+/// before any step ran, so the line claims neither.
+pub(crate) const RUN_FAILED: &str =
+    "min finalize-install: the install script ended with an error, shown above.";
+
 /// The file route a caller without a terminal is pointed at.
 pub(crate) const SCRIPT_POINTER: &str =
     "f=$(mktemp) && min finalize-install --show --script > \"$f\" && sudo sh \"$f\"";
@@ -100,6 +107,23 @@ pub(crate) fn tpm_access_sentence() -> String {
         .unwrap_or_default()
 }
 
+/// The line ahead of the first block: the status the script ends with,
+/// 0 until a block fails. See [`Plan::script`].
+const STEP_STATUS_START: &str = "# Each step runs on its own: a step that fails does not stop the steps after it.\n\
+     minimal_status=0\n";
+
+/// The lines after each block's subshell: the block's status, kept when it
+/// is the first that failed.
+const STEP_STATUS_RECORD: &str = ")\n\
+     minimal_step=$?\n\
+     set -e\n\
+     [ \"$minimal_status\" -ne 0 ] || minimal_status=$minimal_step\n";
+
+/// The script's last lines: it exits with the status of the first step
+/// that failed, 0 when none did.
+const STEP_STATUS_END: &str = "\n# The status of the first step that failed, 0 when none did.\n\
+     exit \"$minimal_status\"\n";
+
 /// One item's state on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,14 +161,9 @@ pub(crate) struct Item {
     #[serde(skip)]
     script: Option<String>,
     /// The id of the item whose block this one runs just ahead of, while
-    /// that item is missing too. A step that refuses ends the script, so a
-    /// step that must not wait on another one runs before it.
+    /// that item is missing too.
     #[serde(skip)]
     script_before: Option<&'static str>,
-    /// A line the script runs after every block, for a block that records
-    /// its status in place of ending the script.
-    #[serde(skip)]
-    script_end: Option<&'static str>,
 }
 
 impl Item {
@@ -159,7 +178,6 @@ impl Item {
             cause: None,
             script: None,
             script_before: None,
-            script_end: None,
         }
     }
 
@@ -180,7 +198,6 @@ impl Item {
             cause: None,
             script: Some(script),
             script_before: None,
-            script_end: None,
         }
     }
 
@@ -195,7 +212,6 @@ impl Item {
             cause: Some(cause),
             script: None,
             script_before: None,
-            script_end: None,
         }
     }
 
@@ -210,7 +226,6 @@ impl Item {
             cause: Some(cause),
             script: None,
             script_before: None,
-            script_end: None,
         }
     }
 }
@@ -291,9 +306,8 @@ impl Plan {
         );
         let mut script = crate::resolver::script_header(&what, crate::resolver::FINALIZE_SHOWN_BY);
         // The blocks keep plan order. A block that must run before another
-        // item's block moves to just ahead of it, so that step refusing does
-        // not keep it from running. Two items that carry the same block run
-        // it once.
+        // item's block moves to just ahead of it. Two items that carry the
+        // same block run it once.
         let moved = |item: &Item| {
             item.script_before
                 .is_some_and(|id| missing.iter().any(|other| other.id == id))
@@ -308,28 +322,27 @@ impl Plan {
             );
             ordered.push(item);
         }
+        // Each block runs in a subshell of its own under `set -e`, so a step
+        // that refuses ends its own block and not the steps after it
+        // (#4115: a DNS step that refused skipped deny-all egress). No block
+        // reads what another one sets. The script ends with the status of the
+        // first block that failed, and the run reports each item.
+        script.push_str(STEP_STATUS_START);
         let mut blocks: Vec<&str> = Vec::new();
-        let mut ends: Vec<&str> = Vec::new();
         for item in ordered {
             let block = item.script.as_deref().unwrap_or_default();
             if blocks.contains(&block) {
                 continue;
             }
             blocks.push(block);
-            script.push('\n');
+            script.push_str("\nset +e\n(\nset -e\n");
             script.push_str(block);
-            if let Some(end) = item.script_end.filter(|end| !ends.contains(end)) {
-                ends.push(end);
+            if !block.ends_with('\n') {
+                script.push('\n');
             }
+            script.push_str(STEP_STATUS_RECORD);
         }
-        // A block that recorded its status ends the script with it here,
-        // after the blocks that come later had their turn.
-        if !ends.is_empty() {
-            script.push('\n');
-            for end in ends {
-                script.push_str(end);
-            }
-        }
+        script.push_str(STEP_STATUS_END);
         Some(script)
     }
 
@@ -506,9 +519,9 @@ pub async fn cmd_finalize_install(
     }
     let status = run_script_as_root(&script, SCRIPT_POINTER)?;
     if !status.success() {
-        // A step that refuses ends the script, and a step that ran ahead of
-        // it can still have installed its item. The host is read again, so
-        // each item the script carried reports its own result.
+        // A step that refuses ends its own block, and the other blocks still
+        // run. The host is read again, so each item the script carried
+        // reports its own result.
         let after = plan_for_this_host(global, args.ct_mark_mask, args.tpm).await;
         eprint!("{}", run_report(&plan, &after));
         exit(status.code().unwrap_or(1));
@@ -527,20 +540,20 @@ pub async fn cmd_finalize_install(
 
 /// The lines a completed run prints before its closing lines: one `✓` line
 /// for each item the script carried, in the form [`run_report`] gives an
-/// installed item. The script is `set -e` and carries every missing item,
-/// so an exit of 0 means each one's step ran (#3939).
+/// installed item. The script carries every missing item and exits 0 only
+/// when every block ran to its end, so an exit of 0 means each one's step
+/// ran (#3939).
 pub(crate) fn installed_lines(ran: &Plan) -> String {
     ran.missing()
         .map(|item| format!("  ✓ {}: installed\n", item.label))
         .collect()
 }
 
-/// What a run whose script stopped with an error reports: one line per
-/// item the script carried, read from `after`, the host as it is once the
+/// What a run whose script ended with an error reports: one line per item
+/// the script carried, read from `after`, the host as it is once the
 /// script ended. An item is installed when `after` lists it as done.
 pub(crate) fn run_report(ran: &Plan, after: &Plan) -> String {
-    let mut out =
-        String::from("min finalize-install: the install script stopped with the error above.\n");
+    let mut out = format!("{RUN_FAILED}\n");
     for item in ran.missing() {
         let done = after
             .items
@@ -1834,7 +1847,6 @@ pub(crate) mod linux {
             // The wording is the task's diagnostics line (#2607).
             Some(_) => Item {
                 script_before: Some(CLASSIFIER_ID),
-                script_end: Some(QUIC443_HELPER_END),
                 ..Item::missing(
                     QUIC443_HELPER_ID,
                     QUIC443_HELPER_LABEL,
@@ -1866,14 +1878,14 @@ pub(crate) mod linux {
     /// The QUIC block helper's block: the classifier step's helper-only
     /// mode, from a staged copy of the bytes this binary carries. The copy
     /// the boot unit runs is left alone, and the staged copy is removed
-    /// whether the step installs or refuses.
+    /// whether the step installs or refuses. The block then ends with the
+    /// step's status, which [`Plan::script`] records like any block's.
     fn quic443_helper_steps(operator: &str) -> String {
         let staged = format!("{CLASSIFIER_PROGRAM_PATH}.quic443");
         format!(
             "# The QUIC block helper and its sudoers rule, from the egress classifier's\n\
-             # step in its helper-only mode. It runs ahead of the classifier step, so a\n\
-             # classifier step that refuses leaves the helper installed. A helper step\n\
-             # that fails does not stop the steps after it. The script ends with its status.\n\
+             # step in its helper-only mode. It runs ahead of the classifier step. The\n\
+             # staged copy is removed whether the step installs or fails.\n\
              mkdir -p {ANSWERER_PROGRAM_DIR}\n\
              cat > {staged} <<\\{CLASSIFIER_SCRIPT_HEREDOC}\n\
              {CLASSIFIER_SCRIPT}\
@@ -1881,15 +1893,10 @@ pub(crate) mod linux {
              chmod 0755 {staged}\n\
              quic443_status=0\n\
              {CLASSIFIER_QUIET} {staged} --user '{operator}' --quic443-helper-only || quic443_status=$?\n\
-             rm -f {staged}\n"
+             rm -f {staged}\n\
+             exit \"$quic443_status\"\n"
         )
     }
-
-    /// The script's last line while the QUIC block helper's block runs: a
-    /// helper step that failed ends the script with its status, after the
-    /// blocks that follow it ran.
-    const QUIC443_HELPER_END: &str = "# The QUIC block helper step's status, recorded above.\n\
-         [ \"$quic443_status\" -eq 0 ] || exit \"$quic443_status\"\n";
 
     /// The classifier item and the QUIC block helper item over this host's
     /// reads, in that order.
@@ -2666,7 +2673,7 @@ pub(crate) mod linux {
              getent group {GVPROXY_USER} >/dev/null || groupadd --system {GVPROXY_USER}\n\
              getent passwd {GVPROXY_USER} >/dev/null || useradd --system --gid {GVPROXY_USER} \
              --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin {GVPROXY_USER}\n\
-             # Each group has one login member. Another member stops the script\n\
+             # Each group has one login member. Another member stops this step\n\
              # here, and nobody is removed from a group.\n\
              for group in {VMM_USER} {GVPROXY_USER}; do\n\
              \x20 members=$(getent group \"$group\" | cut -d: -f4)\n\
@@ -4122,6 +4129,135 @@ mod tests {
         );
     }
 
+    /// #4115: a DNS step that refuses ends its own block and not the
+    /// script. The statements after the failed one in that block do not
+    /// run, so no refusal is weakened, and the deny-all egress step after it
+    /// still installs, as does the item after that. The script ends with the
+    /// status of the first step that failed.
+    #[test]
+    fn deny_all_installs_after_the_dns_step_refuses() {
+        use crate::resolver::{ANSWERER_PROGRAM_DIR, CLASSIFIER_SCRIPT};
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("a temp dir");
+        let lib = root.path().join("lib");
+        let units = root.path().join("units");
+        let var = root.path().join("var");
+        let bin = root.path().join("bin");
+        let marks = root.path().join("marks");
+        for dir in [&lib, &units, &var, &bin, &marks] {
+            std::fs::create_dir_all(dir).expect("a scratch dir");
+        }
+        let systemctl = bin.join("systemctl");
+        std::fs::write(&systemctl, "#!/bin/sh\nexit 0\n").expect("a systemctl stub");
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
+            .expect("the stub is executable");
+        let sock = root.path().join("home/alice/ssh.sock");
+        let [classifier, helper] =
+            classifier_and_quic443_helper_missing(sock.to_str().expect("the temp root is UTF-8"));
+        let names_mark = marks.join("names");
+        let names = Item::missing(
+            "names",
+            "names",
+            "names is missing".to_string(),
+            "installs names".to_string(),
+            format!(
+                "# names\n\
+                 echo \"minimal: {}, on the path to {}, is not a root-owned directory; \
+                 Minimal's DNS service was not installed\" >&2\n\
+                 false\n\
+                 : > '{}'\n",
+                lib.display(),
+                lib.display(),
+                names_mark.display()
+            ),
+        );
+        let kvm = Item::missing(
+            KVM_ID,
+            "kvm",
+            "kvm is missing".to_string(),
+            "installs kvm".to_string(),
+            format!("# kvm\n: > '{}'\n", marks.join("kvm").display()),
+        );
+        let plan = Plan {
+            items: vec![names, classifier, helper, kvm],
+        };
+        // The step stubbed: every call installs.
+        let stub = format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+             \x20 if [ \"$arg\" = --quic443-helper-only ]; then exit 0; fi\n\
+             done\n\
+             : > '{}'\n\
+             exit 0\n",
+            marks.join("classifier").display()
+        );
+        let script = plan
+            .script()
+            .expect("a script while items are missing")
+            .replace(CLASSIFIER_SCRIPT, &stub)
+            .replace(ANSWERER_PROGRAM_DIR, &lib.display().to_string())
+            .replace("/etc/systemd/system", &units.display().to_string())
+            .replace("/var/lib/minimal", &var.display().to_string());
+        let output = crate::resolver::tests::run_confined(root.path(), &bin, &script);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Minimal's DNS service was not installed"),
+            "the DNS step refused: {stderr}"
+        );
+        assert!(
+            !names_mark.exists(),
+            "the DNS step stops at its failed statement: {stderr}"
+        );
+        assert!(
+            marks.join("classifier").exists(),
+            "the deny-all egress step ran after the DNS step refused: {stderr}"
+        );
+        assert!(
+            marks.join("kvm").exists(),
+            "the item after the deny-all egress step ran too: {stderr}"
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "the script ends with the DNS step's status: {stderr}"
+        );
+    }
+
+    /// The script around the blocks: it starts the status at 0, runs each
+    /// block in a subshell of its own under `set -e` with the script's
+    /// `set -e` lifted around it, records the first status that is not 0,
+    /// and exits with it.
+    #[test]
+    fn finalize_install_script_runs_each_block_on_its_own() {
+        let plan = Plan {
+            items: vec![missing("names", "names"), missing(KVM_ID, "kvm")],
+        };
+        let script = plan.script().unwrap();
+        let body = script
+            .split_once("set -eu\n")
+            .expect("the header ends with set -eu")
+            .1;
+        let block = |name: &str| {
+            format!(
+                "\nset +e\n(\nset -e\n{}\
+                 )\nminimal_step=$?\nset -e\n\
+                 [ \"$minimal_status\" -ne 0 ] || minimal_status=$minimal_step\n",
+                missing(KVM_ID, name).script.unwrap()
+            )
+        };
+        assert_eq!(
+            body,
+            format!(
+                "# Each step runs on its own: a step that fails does not stop the steps after \
+                 it.\nminimal_status=0\n{}{}\n\
+                 # The status of the first step that failed, 0 when none did.\n\
+                 exit \"$minimal_status\"\n",
+                block("names"),
+                block("kvm")
+            )
+        );
+    }
+
     /// After a script that stopped with an error, the run reports each item
     /// the script carried on its own line: the helper installed, the
     /// classifier not. An item that was done before the run is not listed.
@@ -4163,7 +4299,7 @@ mod tests {
         };
         assert_eq!(
             run_report(&ran, &after),
-            "min finalize-install: the install script stopped with the error above.\n\
+            "min finalize-install: the install script ended with an error, shown above.\n\
              \x20 ✗ deny-all egress enforcement for boxes that share this machine's address \
              (--network host_ip with --deny-all-egress): not installed\n\
              \x20 ✓ QUIC block helper: installed\n"

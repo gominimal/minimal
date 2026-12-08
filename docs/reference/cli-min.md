@@ -1208,9 +1208,14 @@ without a prompt, it prints the summary and
 `f=$(mktemp) && min finalize-install --show --script > "$f" && sudo sh "$f"`,
 runs nothing, and exits 1.
 
-The script is plain POSIX `sh` and stops at the first statement that fails.
-Its header says what it configures and that it must run as root. A comment
-introduces each step.
+The script is plain POSIX `sh`. Its header says what it configures and that
+it must run as root. A comment introduces each step. Each step runs on its
+own and stops at its first statement that fails. A step that fails does not
+stop the steps after it. The script then exits with the status of the first
+step that failed. When the script ends with an error, `min finalize-install`
+prints `min finalize-install: the install script ended with an error, shown above.`
+and then one line for each item the script carried, `installed` or
+`not installed`.
 
 | Flag | Description |
 |---|---|
