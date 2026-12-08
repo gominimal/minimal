@@ -1144,7 +1144,7 @@ mod tests {
 
         // A refusal with no defined error stays `unspecified`.
         let failure = answer(BepRefusal::SteeringOffWithProxyEnv {
-            table: "[defaults.session.network.bep]".into(),
+            table: Some("[defaults.session.network.bep]".into()),
         });
         assert_eq!(failure.code(), "unspecified");
         assert!(failure.hint().is_empty());

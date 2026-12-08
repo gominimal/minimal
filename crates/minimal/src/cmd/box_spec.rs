@@ -1406,7 +1406,8 @@ fn expand_entry(
     // The tables a refusal names: the layer that set `secrets`, and the
     // layer that set `network.bep`, the table the proxy reads.
     let secrets_table = setting_table(&expansion.report, entry, "secrets", "secrets");
-    let bep_table = setting_table(&expansion.report, entry, "network.bep", "network.bep");
+    let bep_table = super::box_verbs::applies_network_bep(entry)
+        .then(|| setting_table(&expansion.report, entry, "network.bep", "network.bep"));
     for (var, id) in &store_ids {
         if layers.store_rules.contains_key(id) {
             for key in ["authorities", "inject"] {
@@ -1794,7 +1795,7 @@ fn expand_entry(
     let mut rows = Vec::new();
     let tables = BepTables {
         secrets: &secrets_table,
-        network_bep: &bep_table,
+        network_bep: bep_table.as_deref(),
     };
     proxy_rows(
         global,

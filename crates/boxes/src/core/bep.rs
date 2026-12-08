@@ -471,14 +471,16 @@ pub struct ActivationSpec<'a> {
 /// The minimal.toml tables that a refusal tells the person to edit: the
 /// table that set the box's grants, and the table that set its proxy
 /// settings. `min box start` reads both from `[defaults.session]`, and
-/// `min box spec <entry>` names the layer that set each (BCLI-021).
+/// `min box spec <entry>` names the layer that set each (BCLI-021). A box
+/// whose entry applies no `network.bep` has no proxy settings table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BepTables<'a> {
     /// The table that holds the grants, such as `[defaults.session.secrets]`.
     pub secrets: &'a str,
     /// The table that holds the proxy settings, such as
-    /// `[defaults.session.network.bep]`.
-    pub network_bep: &'a str,
+    /// `[defaults.session.network.bep]`. `None` when the box's entry
+    /// applies no `network.bep`, so a refusal names no remedy that sets it.
+    pub network_bep: Option<&'a str>,
 }
 
 /// The table that `min box start` reads the grants from.
@@ -489,7 +491,7 @@ impl BepTables<'static> {
     /// `[defaults.session.network.bep]`.
     pub const SESSION: Self = Self {
         secrets: SESSION_SECRETS_TABLE,
-        network_bep: "[defaults.session.network.bep]",
+        network_bep: Some("[defaults.session.network.bep]"),
     };
 }
 
@@ -635,15 +637,19 @@ pub enum BepRefusal {
     },
     /// BEP-010: `steering = "off"` with `proxy_env = true`.
     SteeringOffWithProxyEnv {
-        /// The minimal.toml table that holds the setting, as the text names it.
-        table: String,
+        /// The minimal.toml table that holds the setting, as the text names
+        /// it. `None` when the box's entry applies no `network.bep`: the text
+        /// then names no table and no remedy.
+        table: Option<String>,
     },
     /// BEP-017: `dns` or `both` steering with no box-zone resolver.
     NoResolver {
         /// The resolved steering mode.
         steering: Steering,
-        /// The minimal.toml table that holds the setting, as the text names it.
-        table: String,
+        /// The minimal.toml table that holds the setting, as the text names
+        /// it. `None` when the box's entry applies no `network.bep`: the text
+        /// then names no remedy.
+        table: Option<String>,
     },
     /// BEP-056: an `installation` grant on an un-enrolled host.
     InstallationUnenrolled {
@@ -805,6 +811,46 @@ impl fmt::Display for UnenrolledPlace<'_> {
     }
 }
 
+/// The [`BepRefusal::SteeringOffWithProxyEnv`] text. With no table the
+/// box's entry applies no `network.bep`, so the text names no remedy.
+fn write_steering_off(f: &mut fmt::Formatter<'_>, table: Option<&str>) -> fmt::Result {
+    match table {
+        Some(table) => write!(
+            f,
+            "This box sets steering = \"off\" and proxy_env = true in \
+             {}. \
+             With steering off the box does not trust the proxy, so every HTTPS \
+             request through the proxy fails. Remove proxy_env, or set \
+             steering = \"proxy_env\".",
+            Place(table)
+        ),
+        None => f.write_str(
+            "This box sets steering = \"off\" and proxy_env = true. \
+             With steering off the box does not trust the proxy, so every HTTPS \
+             request through the proxy fails.",
+        ),
+    }
+}
+
+/// The [`BepRefusal::NoResolver`] text. With no table the box's entry
+/// applies no `network.bep`, so the text names no remedy.
+fn write_no_resolver(
+    f: &mut fmt::Formatter<'_>,
+    steering: Steering,
+    table: Option<&str>,
+) -> fmt::Result {
+    write!(
+        f,
+        "This box declares a secret with steering = \"{}\", but this host has no \
+         box DNS resolver.",
+        steering.word(),
+    )?;
+    match table {
+        Some(table) => write!(f, " Set steering = \"proxy_env\" in {}.", Place(table)),
+        None => Ok(()),
+    }
+}
+
 impl fmt::Display for BepRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -823,23 +869,10 @@ impl fmt::Display for BepRefusal {
                 grants.join(", "),
                 Place(table)
             ),
-            Self::SteeringOffWithProxyEnv { table } => write!(
-                f,
-                "This box sets steering = \"off\" and proxy_env = true in \
-                 {}. \
-                 With steering off the box does not trust the proxy, so every HTTPS \
-                 request through the proxy fails. Remove proxy_env, or set \
-                 steering = \"proxy_env\".",
-                Place(table)
-            ),
-            Self::NoResolver { steering, table } => write!(
-                f,
-                "This box declares a secret with steering = \"{}\", but this host has no \
-                 box DNS resolver. Set steering = \"proxy_env\" in \
-                 {}.",
-                steering.word(),
-                Place(table)
-            ),
+            Self::SteeringOffWithProxyEnv { table } => write_steering_off(f, table.as_deref()),
+            Self::NoResolver { steering, table } => {
+                write_no_resolver(f, *steering, table.as_deref())
+            }
             Self::InstallationUnenrolled { grant, table } => write!(
                 f,
                 "The GitHub secret {grant} sets mode = \"installation\", but this host is \
@@ -1082,7 +1115,7 @@ pub fn refusals(
     // BEP-010: `off` injects no CA, so a proxy environment cannot work.
     if steering == Steering::Off && spec.bep.proxy_env {
         out.push(BepRefusal::SteeringOffWithProxyEnv {
-            table: spec.tables.network_bep.to_owned(),
+            table: spec.tables.network_bep.map(str::to_owned),
         });
     }
 
@@ -1090,7 +1123,7 @@ pub fn refusals(
     if !host.box_zone_resolver && steering.needs_resolver() && spec.has_credentialed_upstream() {
         out.push(BepRefusal::NoResolver {
             steering,
-            table: spec.tables.network_bep.to_owned(),
+            table: spec.tables.network_bep.map(str::to_owned),
         });
     }
 
@@ -1536,7 +1569,7 @@ mod tests {
             ("[tasks.ci.secrets]", "[boxes.dev.network.bep]"),
         ] {
             let s = || secrets.to_owned();
-            let n = || network_bep.to_owned();
+            let n = || Some(network_bep.to_owned());
             let cases = [
                 (
                     BepRefusal::NoNetworkWithGrant {
@@ -1662,7 +1695,7 @@ mod tests {
         // A value set outside a minimal.toml table names its source as it is.
         let overridden = BepRefusal::NoResolver {
             steering: Steering::Dns,
-            table: "the command line".into(),
+            table: Some("the command line".into()),
         };
         assert!(
             overridden
@@ -1670,6 +1703,52 @@ mod tests {
                 .ends_with("Set steering = \"proxy_env\" in the command line."),
             "{overridden}"
         );
+    }
+
+    // An entry that applies no `network.bep` gets no table, so the text
+    // names no step that sets the steering or proxy_env.
+    #[test]
+    fn bep_refusals_without_a_network_bep_table_name_no_remedy() {
+        for (steering, word) in [(Steering::Dns, "dns"), (Steering::Both, "both")] {
+            let refusal = BepRefusal::NoResolver {
+                steering,
+                table: None,
+            };
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "This box declares a secret with steering = \"{word}\", but this host \
+                     has no box DNS resolver."
+                )
+            );
+        }
+        assert_eq!(
+            BepRefusal::SteeringOffWithProxyEnv { table: None }.to_string(),
+            "This box sets steering = \"off\" and proxy_env = true. With steering off the \
+             box does not trust the proxy, so every HTTPS request through the proxy fails."
+        );
+
+        let secrets = grants(github_grant(None));
+        let bep = BepSettings::default();
+        let spec = ActivationSpec {
+            network: NetworkMode::HostNet,
+            egress: None,
+            bep: &bep,
+            secrets: &secrets,
+            tables: BepTables {
+                secrets: "[tasks.ci.secrets]",
+                network_bep: None,
+            },
+        };
+        let refused = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect_err("BEP-017");
+        assert_eq!(
+            refused.refusals,
+            vec![BepRefusal::NoResolver {
+                steering: Steering::Dns,
+                table: None,
+            }]
+        );
+        assert_eq!(refused.exit_code(), 3);
     }
 
     // BCLI-021, BCLI-078: the checks fill the table from the spec's tables,
@@ -1709,7 +1788,7 @@ mod tests {
             secrets: &secrets,
             tables: BepTables {
                 secrets: "[tasks.ci.secrets]",
-                network_bep: "[tasks.ci.network.bep]",
+                network_bep: Some("[tasks.ci.network.bep]"),
             },
         };
         let found = refusals(&spec, HostFacts::LOCAL, &[]);
@@ -1718,7 +1797,9 @@ mod tests {
             .map(|refusal| match refusal {
                 BepRefusal::BrokerScopeNotGithub { table, .. } => ("BEP-032", table.as_str()),
                 BepRefusal::NoNetworkWithGrant { table, .. } => ("BEP-009", table.as_str()),
-                BepRefusal::NoResolver { table, .. } => ("BEP-017", table.as_str()),
+                BepRefusal::NoResolver { table, .. } => {
+                    ("BEP-017", table.as_deref().expect("a table"))
+                }
                 other => panic!("unexpected refusal {other:?}"),
             })
             .collect();
@@ -1791,7 +1872,7 @@ mod tests {
         assert!(require_sign_in(&SecretGrants::new(), false).is_ok());
         // Another refusal has no defined error, and no `-o json` hint.
         let steering_off = BepRefusal::SteeringOffWithProxyEnv {
-            table: BepTables::SESSION.network_bep.into(),
+            table: BepTables::SESSION.network_bep.map(str::to_owned),
         };
         assert_eq!(steering_off.code(), None);
         assert_eq!(steering_off.next_step(), None);
@@ -2405,7 +2486,7 @@ mod tests {
         assert_eq!(
             refused.refusals,
             vec![BepRefusal::SteeringOffWithProxyEnv {
-                table: "[defaults.session.network.bep]".into()
+                table: Some("[defaults.session.network.bep]".into())
             }]
         );
         assert_eq!(refused.exit_code(), 3);
@@ -2478,7 +2559,7 @@ mod tests {
                     refused.refusals,
                     vec![BepRefusal::NoResolver {
                         steering: bep.resolved_steering(),
-                        table: "[defaults.session.network.bep]".into(),
+                        table: Some("[defaults.session.network.bep]".into()),
                     }],
                     "{case}"
                 );

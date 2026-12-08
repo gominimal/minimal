@@ -22551,6 +22551,45 @@ async fn box_spec_task_entry_refusal_names_the_task_secrets_table() {
     assert!(!text.contains("[defaults.session."), "{text}");
 }
 
+// BEP-017: on a host with no box DNS resolver, `min box spec <task>`
+// refuses a brokered secret under the default `dns` steering. A task box
+// applies no `network.bep`, so the refusal names no table to set it in.
+#[tokio::test]
+async fn box_spec_task_entry_no_resolver_refusal_names_no_network_bep() {
+    let file = "[tasks.ci]\n\
+                echo = 'x'\n\
+                [tasks.ci.secrets.GH_TOKEN]\n\
+                source = \"broker\"\n\
+                scopes = [\"github:user-token\"]\n";
+    let (_project, global) = spec_project(file);
+    assert_eq!(cmd::daemon_host_kind(&global), paths::HostKind::Minimald);
+    let error = box_spec_text(
+        &global,
+        &["min", "box", "spec", "ci", "--network", "host_ip"],
+    )
+    .await
+    .expect_err("the grant is refused");
+    let refused = error
+        .downcast_ref::<boxes::core::bep::ActivationRefused>()
+        .expect("an activation refusal");
+    assert_eq!(refused.exit_code(), 3);
+    assert_eq!(
+        refused.refusals,
+        vec![boxes::core::bep::BepRefusal::NoResolver {
+            steering: boxes::core::bep::Steering::Dns,
+            table: None,
+        }]
+    );
+    let text = refused.to_string();
+    assert!(
+        text.lines().any(|line| line
+            == "This box declares a secret with steering = \"dns\", but this host has no \
+                box DNS resolver."),
+        "{text}"
+    );
+    assert!(!text.contains("network.bep"), "{text}");
+}
+
 // BCLI-021: `min box spec <entry>` selects the loadouts `min box start`
 // selects, from the same client config, and names them: a `loadouts` field
 // in JSON and YAML, and a comment line in the TOML header. A loadout that

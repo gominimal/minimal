@@ -1758,13 +1758,18 @@ fn project_secrets_table(project: &camino::Utf8Path, entry: Option<&str>) -> Str
 }
 
 /// Where the entry `entry` of the project sets `network.bep`, as a refusal
-/// names it. The `min box start` default when the entry does not expand.
-fn project_network_bep_table(project: &camino::Utf8Path, entry: Option<&str>) -> String {
+/// names it, or `None` when the entry applies no `network.bep`. The
+/// `min box start` default when the entry does not expand.
+fn project_network_bep_table(project: &camino::Utf8Path, entry: Option<&str>) -> Option<String> {
     session_box_expansion(project, entry, true, &SelectedLoadouts::default())
         .ok()
         .flatten()
         .map_or_else(
-            || boxes::core::bep::BepTables::SESSION.network_bep.to_owned(),
+            || {
+                boxes::core::bep::BepTables::SESSION
+                    .network_bep
+                    .map(str::to_owned)
+            },
             |expanded| expanded.network_bep_table,
         )
 }
@@ -2554,6 +2559,14 @@ fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> a
 /// with [`refuse_unapplied_task_network`].
 const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
 
+/// Whether a box of `entry` applies the `network.bep` its layers set. A
+/// task-rooted entry does not: [`TASK_NETWORK_KEYS`] leaves `bep` out. A
+/// refusal about the proxy settings then names no table to set them in.
+/// Interim, as that list is.
+pub(crate) fn applies_network_bep(entry: &mfile::entry::BoxEntry) -> bool {
+    entry.root != Some(boxes::TASK_BOX_TYPE)
+}
+
 /// A `network` key that a task's own layers declare and that a task box
 /// does not apply, such as `quic443`, interim (#3671), or an `env_vars` or
 /// `patches` that a task entry's project Box Type sets (#3266, BCLI-090).
@@ -3044,7 +3057,8 @@ pub(crate) struct BoxEntryExpansion {
     /// ([`secrets_table`]).
     pub(crate) secrets_table: String,
     /// The layer that set the entry's `network.bep`, as a refusal names it.
-    pub(crate) network_bep_table: String,
+    /// `None` when the entry applies no `network.bep` ([`applies_network_bep`]).
+    pub(crate) network_bep_table: Option<String>,
     /// The `[network]` of each selected loadout (BOX-239), which the client
     /// joins to the egress after the last layer (BOX-240).
     pub(crate) loadout_network: Vec<mfile::expand::LoadoutNetwork>,
@@ -3447,8 +3461,9 @@ pub(crate) fn box_entry(
         .map(|(box_type, _)| box_type.clone())
         .collect();
     let secrets_table = secrets_table(&full.report, &entry, bytes);
-    let network_bep_table =
-        crate::cmd::box_spec::setting_table(&full.report, &entry, "network.bep", "network.bep");
+    let network_bep_table = applies_network_bep(&entry).then(|| {
+        crate::cmd::box_spec::setting_table(&full.report, &entry, "network.bep", "network.bep")
+    });
     Ok(BoxEntryExpansion {
         wire,
         spec: full.spec,
@@ -6419,7 +6434,7 @@ pub(crate) fn check_project_with(
         trusted_cas,
         boxes::core::bep::BepTables {
             secrets: &secrets_table,
-            network_bep: &network_bep_table,
+            network_bep: network_bep_table.as_deref(),
         },
     )?;
     // BEP-034/035/036: each store reference needs a rule that admits
