@@ -1402,10 +1402,16 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
             entry,
             args,
             options,
-        } => match activate_box(global, args, options).await {
-            Ok(()) => Ok(()),
-            Err(error) => Err(start_error(global, error, start.verb, &entry).await),
-        },
+        } => {
+            let started = match activate_box(global, BoxCreate::session(args, options)).await {
+                Ok(active) => enter_active_box(global, active).await,
+                Err(error) => Err(error),
+            };
+            match started {
+                Ok(()) => Ok(()),
+                Err(error) => Err(start_error(global, error, start.verb, &entry).await),
+            }
+        }
         StartPlan::Detached { entry, run } => {
             // The run names its own command in a held-name refusal. The
             // person typed this start's command (BCLI-069).
@@ -6478,15 +6484,119 @@ fn grant_askers(
         .collect()
 }
 
-/// The activation flow that bare `min` and `min session start` share.
-/// `options` carries `offer_scaffold`, which gates the `minimal.toml`
-/// scaffold offer.
+/// What [`activate_box`] creates a box from: the flags, the settings no
+/// flag carries, and the host facts about the Box Egress Proxy.
+pub(crate) struct BoxCreate {
+    pub(crate) args: ActivateArgs,
+    pub(crate) options: ActivationOptions,
+    pub(crate) proxy_host: ProxyHost,
+}
+
+impl BoxCreate {
+    /// A box created from `args` and `options`, with this host's proxy facts.
+    pub(crate) fn session(args: ActivateArgs, options: impl Into<ActivationOptions>) -> Self {
+        Self {
+            args,
+            options: options.into(),
+            proxy_host: ProxyHost::this_host(),
+        }
+    }
+}
+
+/// A box [`activate_box`] left active, with what the caller needs to
+/// report it and attach to it.
+pub(crate) struct ActiveBox {
+    pub(crate) id: boxes::SessionId,
+    /// The name the daemon gave the box.
+    pub(crate) name: Option<String>,
+    /// The activation's daemon connection, held until the caller is done.
+    pub(crate) client: client::Client,
+    pub(crate) kind: paths::HostKind,
+    pub(crate) network: boxes::NetworkMode,
+    pub(crate) control_sock: Option<std::path::PathBuf>,
+    /// The stderr line of a box that took a number, printed with the id.
+    pub(crate) numbered_line: Option<String>,
+    pub(crate) attach: bool,
+}
+
+impl std::fmt::Debug for ActiveBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveBox")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("network", &self.network)
+            .field("control_sock", &self.control_sock)
+            .field("numbered_line", &self.numbered_line)
+            .field("attach", &self.attach)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The end of a start from the command line: print the box's id and its
+/// lines, then attach this terminal to the box when the start asked to.
+pub(crate) async fn enter_active_box(
+    global: &GlobalArgs,
+    active: ActiveBox,
+) -> Result<(), anyhow::Error> {
+    let ActiveBox {
+        id,
+        name: box_name,
+        client: _client,
+        kind,
+        network,
+        control_sock,
+        numbered_line,
+        attach,
+    } = active;
+    println!("{id}");
+    crate::output::record_box_id(&id.to_string());
+    if let Some(line) = &numbered_line {
+        eprintln!("{line}");
+    }
+
+    // T126 (NET-138): a `host_ip` box on a VM host names each of its
+    // mirrored ports that another program on the host holds. Printed only
+    // when the activation does not attach, so no line is lost under the
+    // shell's first paint.
+    if !attach && kind == paths::HostKind::Minvmd && network == boxes::NetworkMode::HostNet {
+        crate::resolver::print_mirror_collisions(control_sock.clone()).await;
+    }
+
+    if attach {
+        // Chain into attach. Announce the freshly created session first: the
+        // bare id printed to stdout above is the scripting contract, while this
+        // stderr line tells an interactive operator which session they just
+        // created and are entering.
+        if should_announce_box(global) {
+            eprintln!(
+                "Created session {}",
+                box_announce_label(&id, box_name.as_deref())
+            );
+        }
+        let attach_args = AttachArgs {
+            session: Some(id.to_string()),
+        };
+        let attached = cmd_attach(global, attach_args).await;
+        return crate::client_file::finish_after_attach(attached);
+    }
+
+    // No attach: nothing paints over the lines, so they print now (CFW-012).
+    crate::client_file::finish_after_attach(Ok(()))
+}
+
+/// The activation flow that bare `min` and `min session start` share: it
+/// creates the box and leaves it active. `create.options` carries
+/// `offer_scaffold`, which gates the `minimal.toml` scaffold offer.
 pub(crate) async fn activate_box(
     global: &GlobalArgs,
-    mut args: ActivateArgs,
-    options: impl Into<ActivationOptions>,
-) -> Result<(), anyhow::Error> {
-    let options: ActivationOptions = options.into();
+    create: BoxCreate,
+) -> Result<ActiveBox, anyhow::Error> {
+    let BoxCreate {
+        mut args,
+        options,
+        proxy_host,
+    } = create;
     let offer_scaffold = options.offer_scaffold;
     let (utf8_path, abs_path, port_mappings, egress) = ActivationStep::CheckArguments
         .run(async {
@@ -6520,7 +6630,7 @@ pub(crate) async fn activate_box(
         service_facts,
     } = ActivationStep::CheckProject
         .run(async {
-            check_project(
+            check_project_with(
                 global,
                 &mut args,
                 &utf8_path,
@@ -6530,6 +6640,8 @@ pub(crate) async fn activate_box(
                 ProjectPrompts::Terminal,
                 &bep::store::HostStore,
                 &early_selected,
+                None,
+                &proxy_host,
             )
         })
         .await?;
@@ -6866,7 +6978,7 @@ pub(crate) async fn activate_box(
             global.config_dir.clone(),
             control_sock.clone(),
             proxy_log_path(global.minimal_dir.as_deref()),
-            &ProxyHost::this_host(),
+            &proxy_host,
         ))
         .await?;
 
@@ -7777,43 +7889,16 @@ pub(crate) async fn activate_box(
         })
         .await?;
 
-    println!("{id}");
-    crate::output::record_box_id(&id.to_string());
-    if let Some(line) = &numbered_line {
-        eprintln!("{line}");
-    }
-
-    // T126 (NET-138): a `host_ip` box on a VM host names each of its
-    // mirrored ports that another program on the host holds. Printed only
-    // when the activation does not attach, so no line is lost under the
-    // shell's first paint.
-    if !args.attach
-        && kind == paths::HostKind::Minvmd
-        && request.config.network == boxes::NetworkMode::HostNet
-    {
-        crate::resolver::print_mirror_collisions(control_sock.clone()).await;
-    }
-
-    if args.attach {
-        // Chain into attach. Announce the freshly created session first: the
-        // bare id printed to stdout above is the scripting contract, while this
-        // stderr line tells an interactive operator which session they just
-        // created and are entering.
-        if should_announce_box(global) {
-            eprintln!(
-                "Created session {}",
-                box_announce_label(&id, box_name.as_deref())
-            );
-        }
-        let attach_args = AttachArgs {
-            session: Some(id.to_string()),
-        };
-        let attached = cmd_attach(global, attach_args).await;
-        return crate::client_file::finish_after_attach(attached);
-    }
-
-    // No attach: nothing paints over the lines, so they print now (CFW-012).
-    crate::client_file::finish_after_attach(Ok(()))
+    Ok(ActiveBox {
+        id,
+        name: box_name,
+        client,
+        kind,
+        network: request.config.network,
+        control_sock,
+        numbered_line,
+        attach: args.attach,
+    })
 }
 
 /// The normalized form of each subnet flag entry, so the stored policy
@@ -8367,7 +8452,7 @@ mod tests {
             no_prompt: true,
             attach: false,
         };
-        let err = activate_box(&global, args, false)
+        let err = activate_box(&global, BoxCreate::session(args, false))
             .await
             .expect_err("the grant box is refused");
         let refused = err
@@ -8924,7 +9009,7 @@ mod tests {
             no_prompt: true,
             attach: false,
         };
-        let err = activate_box(&global, args, false)
+        let err = activate_box(&global, BoxCreate::session(args, false))
             .await
             .expect_err("the broken project file is refused");
         assert!(
@@ -12114,9 +12199,12 @@ mod activation_step_tests {
         let subscriber = tracing_subscriber::registry().with(Capture(seen.clone()));
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let error = super::activate_box(&crate::cli::GlobalArgs::default(), cli.args, false)
-            .await
-            .expect_err("a missing project path ends the activation");
+        let error = super::activate_box(
+            &crate::cli::GlobalArgs::default(),
+            super::BoxCreate::session(cli.args, false),
+        )
+        .await
+        .expect_err("a missing project path ends the activation");
         let expected = format!("Cannot resolve project path '{}'", missing.display());
         assert_eq!(error.to_string(), expected);
 
