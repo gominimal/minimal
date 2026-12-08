@@ -286,7 +286,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   <!-- Acceptance criteria, for the EARS step:
        - A rule that names a project becomes a rule with `principal == Project::"<root>"`. A rule that names none becomes a `forbid` with no principal scope.
        - An `allow` becomes a `permit`, a `deny` a `forbid` and an `ask` a `forbid` with `@effect("ask")`.
-       - `action_for_unspecified` of `ask` needs no rule, because a request with no matching rule is already Undecided. The other defaults cannot be written exactly in Cedar, so they appear as comments, as S19 states.
+       - No `action_for_unspecified` default becomes a rule. Each appears as a comment that holds the suggested rule, as S19 states. A default of `ask` needs the comment because an organization's default of `allow` decides a request that no user rule matches.
        - The default policy for a new user shows commented examples of the new rules.
   -->
 
@@ -803,11 +803,11 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_headless_no_trust_prompt
 
-- **UPOL-107** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided and no other request for the same item has the outcome Ignored or Denied THEN THE SYSTEM SHALL fail with exit 2 and print an error that says `min` cannot ask because it has no prompt, and says the user can run it again with a terminal or add a rule to `<config>/minimal/user_policy.cedar`.
+- **UPOL-107** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, and no other request for the same item has the outcome Ignored or Denied THEN THE SYSTEM SHALL fail with exit 2 and print an error that says `min` cannot ask because it has no prompt, and says the user can run it again with a terminal or add a rule to `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_headless_undecided_fails
 
-- **UPOL-108** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, no `@effect("ask")` rule matches it, and no other request for the same item has the outcome Ignored or Denied THEN THE SYSTEM SHALL print one ready-to-paste Cedar rule for each such Undecided request and name `<config>/minimal/user_policy.cedar`.
+- **UPOL-108** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, and no other request for the same item has the outcome Ignored or Denied THEN THE SYSTEM SHALL print one ready-to-paste Cedar rule for each such Undecided request and name `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_headless_prints_rules
 
@@ -1058,15 +1058,15 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   property: for every Deny with at least one matched rule that has the ask mark, no matched rule without a mark, and no evaluation error, the request gets the outcome Undecided, whatever other matched rules have the ignore mark.
   harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
 
-- **UPOL-184** WHILE `min` runs interactively, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")` THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
+- **UPOL-184** WHILE `min` runs interactively, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, and no other request for the same item has the outcome Ignored or Denied, THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
   tier:     T0
   verify:   just test-one upol_ask_rule_prompt_choices
 
-- **UPOL-185** WHILE `min` runs interactively, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")` THE SYSTEM SHALL name in the prompt the `@id` of each such rule, or its position in the file when the rule has no `@id`.
+- **UPOL-185** WHILE `min` runs interactively, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, and no other request for the same item has the outcome Ignored or Denied, THE SYSTEM SHALL name in the prompt the `@id` of each such rule, or its position in the file when the rule has no `@id`.
   tier:     T0
   verify:   just test-one upol_ask_rule_prompt_names_rule
 
-- **UPOL-186** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")` THEN THE SYSTEM SHALL fail with exit 2 and print an error. The error says `min` cannot ask because it has no prompt. It names the `@id` of each such rule, or its position in the file when the rule has no `@id`. It also says the user can run the command again with a terminal, or change or remove the rule in `<config>/minimal/user_policy.cedar`.
+- **UPOL-186** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, and no other request for the same item has the outcome Ignored or Denied, THEN THE SYSTEM SHALL fail with exit 2 and print an error. The error says `min` cannot ask because it has no prompt. It names the `@id` of each such rule, or its position in the file when the rule has no `@id`. It also says the user can run the command again with a terminal, or change or remove the rule in `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_ask_rule_headless_fails_naming_rule
 
@@ -1092,7 +1092,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_missing_credential_refused_before_decision
   <!-- without the order, `min` can ask the user to approve a credential and then refuse because none exists (BEP-104, BEP-108) -->
 
-- **UPOL-192** WHEN the user passes `--yes` and an `accessBoxCredential` request has the outcome Undecided THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-108 states for a run with no prompt.
+- **UPOL-192** WHEN the user passes `--yes` and the decision of UPOL-234 for an `accessBoxCredential` request requires a question THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-108 states for a run with no prompt.
   tier:     T0
   verify:   just test-one upol_yes_flag_does_not_answer_credential_prompt
 
@@ -1134,10 +1134,11 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_network_credential_coexist_requests_for_every_principal
   property: for every box, every credential, egress item, ingress item, network mode and certificate that has the outcome Allowed gets one coexist request for each principal in the box.
 
-- **UPOL-196** THE SYSTEM SHALL let a credential, an egress item, an ingress item, a network mode or a certificate take effect in a box only when its request and every coexist request on it have the outcome Allowed.
+- **UPOL-196** THE SYSTEM SHALL let a credential, an egress item, an ingress item, a network mode or a certificate that has a request take effect in a box only when its request and every coexist request on it have the outcome Allowed.
   tier:     T1
   verify:   just test-one upol_network_credential_needs_request_and_coexist
   property: for every set of outcomes for the request and the coexist requests on an item, of any length, the item takes effect only when every outcome equals Allowed, and the activation fails when any outcome equals Denied.
+  <!-- ubiquitous; a value with no request (UPOL-206, UPOL-212) needs no outcome to take effect, and it has the outcome Allowed in the verdict (UPOL-217). It has no coexist request either, because the user's own act or a default that no principal set is not a principal's setting -->
 
 - **UPOL-197** IF a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Denied THEN THE SYSTEM SHALL exit 5 and print an error that says the box did not start, names the project, loadout or package that asked, names the item, and names the `@id` of the rule that refused it, or its position in the file when the rule has no `@id`.
   tier:     T0
@@ -1151,10 +1152,10 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_network_credential_prompt_names_principal_and_item
 
-- **UPOL-229** WHILE `min` runs interactively, WHEN the request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided, no coexist request on the item has the outcome Ignored or Denied when `min` decides it as if the request were Allowed, and the item has no other reason to be left out THE SYSTEM SHALL ask one question for the item and each coexist request that has the outcome Undecided, and apply the answer to all of them.
+- **UPOL-229** WHILE `min` runs interactively, WHEN a request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided or Allowed, at least two requests among it and its coexist requests have the outcome Undecided, and no coexist request has the outcome Ignored or Denied when `min` decides it as if the request were Allowed THE SYSTEM SHALL ask one question for the item and each request that has the outcome Undecided, and apply the answer to all of them. WHERE a matching `@effect("ask")` rule holds any request that the question covers, THE SYSTEM SHALL offer only the choices of UPOL-184.
   tier:     T0
   verify:   just test-one upol_network_credential_one_prompt_per_item
-  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. `min` decides the coexist requests first, as if the request were Allowed, so that a Denied or Ignored coexist request settles the item before the user answers. An allow once is for the request and for each coexist request. An allow permanently writes one `permit` for each of them. A deny permanently writes one `forbid` on the request only, and none on a coexist request. An ask rule on any of them keeps UPOL-184 -->
+  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. `min` decides the coexist requests first, as if the request were Allowed, so that a Denied or Ignored coexist request settles the item before the user answers. An allow once is for the request and for each coexist request. An allow permanently writes one `permit` for each of them. A deny permanently writes one `forbid` on the request only, and none on a coexist request. The choices of UPOL-184 apply to the whole question when an ask rule holds any request in it, so no answer writes a permanent `permit` for that request. UPOL-085 does not apply to such a question -->
 
 - **UPOL-200** WHEN `min` asks the user about an `accessBoxCredential` request THE SYSTEM SHALL say in the prompt which project and which credential it asks about, and what an approval lets the code in the box do with the credential, at the breadth of the grant.
   tier:     T0
@@ -1232,7 +1233,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_ignored_network_items_in_verdict_and_record
 
-- **UPOL-217** WHEN `min` returns its verdicts to the daemon THE SYSTEM SHALL carry one entry for each egress item, ingress item, network mode and certificate that the box declares, with the outcome Allowed, Ignored or Denied.
+- **UPOL-217** WHEN `min` returns its verdicts to the daemon THE SYSTEM SHALL carry one entry for each egress item, ingress item, network mode and certificate that the box declares, with the outcome Allowed, Ignored or Denied. A value that makes no request (UPOL-206, UPOL-212) has the outcome Allowed.
   tier:     T0
   verify:   just test-one upol_verdict_covers_network_and_certificate_items
 
@@ -1248,10 +1249,10 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_convert_credential_rule_without_project
 
-- **UPOL-221** WHEN `min policy convert` meets an `action_for_unspecified` of `ask` in `[credential-rules]` THE SYSTEM SHALL NOT write a rule for it.
+- **UPOL-221** WHEN `min policy convert` meets an `action_for_unspecified` of `ask` in `[credential-rules]` THE SYSTEM SHALL write it into the output file as a comment that holds the suggested rule, and say in the comment that a default of `allow` in an organization's table decides a request that no rule of the user's policy matches.
   tier:     T0
-  verify:   just test-one upol_convert_unspecified_ask_writes_no_rule
-  <!-- event-driven; a request that no rule matches is already Undecided. An `allow` default is a `permit` with no principal scope, and a `deny` default is a `forbid` with an `unless` condition that lists the projects with rules of their own. Both are expressible, but `min policy convert` does not write them. A blanket allow is the risk that BEP-106 names, so UPOL-121 writes each as a comment that holds the suggested rule, and the user reviews it (UPOL-164) -->
+  verify:   just test-one upol_convert_unspecified_ask_writes_comment
+  <!-- event-driven; a request that no rule matches is Undecided, and the user's policy has no vote for it (BEP-107). An organization's `allow` default then decides it with no question, so the user's old default of `ask` would stop working without a sign. UPOL-121 writes every default that `min policy convert` does not convert as a comment, and the user reviews it (UPOL-164). The suggested rule for `ask` is a `forbid` with `@effect("ask")` and an `unless` condition that lists the projects with rules of their own. A `permit` for a listed project has no effect on a plain ask rule, so the rule must not match them. An `allow` default is a `permit` with no principal scope, and a `deny` default is a `forbid` with an `unless` condition. A blanket allow is the risk that BEP-106 names -->
 
 - **UPOL-222** THE SYSTEM SHALL write into the default policy commented examples of a rule that approves a credential for one project, a rule that asks about a credential, a rule on an egress host or subnet, a rule on an ingress port and a rule on the `host_ip` network mode.
   tier:     T0
