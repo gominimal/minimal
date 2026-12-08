@@ -854,8 +854,12 @@ fi
 # Hermetic user config: the CLI resolves loadouts and config.toml under
 # XDG_CONFIG_HOME, and the sandbox proof below asserts the orientation banner
 # of a box with no loadout. An operator's own `default_loadouts`/`default.toml`
-# must not leak into the canonical proof.
+# must not leak into the canonical proof. `write_default = false` keeps `min`
+# from writing its default loadout into the empty loadouts directory, so the
+# boxes below carry no loadout packages. Later writes append to this file.
 export XDG_CONFIG_HOME="$WORK/config"
+mkdir -p "$XDG_CONFIG_HOME/minimal"
+printf '[loadouts]\nwrite_default = false\n' >"$XDG_CONFIG_HOME/minimal/config.toml"
 
 # BEP-105: a box that holds a [secrets] credential needs an approval for its
 # project, and a project file cannot supply one. The sessions below start
@@ -9095,9 +9099,9 @@ fi
 # Orientation banner: the first interactive prompt must have printed the
 # two orientation lines, with the ACTUAL session name and loadout list
 # interpolated in-shell from the $MINIMAL_* vars (daemon baseline +
-# client-composed). XDG_CONFIG_HOME is hermetic (see the export above) and
-# holds no `default` loadout, so the box has no loadout (UPOL-080) and the
-# banner still prints (UPOL-081).
+# client-composed). XDG_CONFIG_HOME is hermetic (see the export above),
+# holds no `default` loadout and sets `write_default = false`, so the box has
+# no loadout (UPOL-080) and the banner still prints (UPOL-081).
 if [[ "$attach_out" != *"minimal · session $SESSION_NAME · loadout none"* ]]; then
   echo "::error::attach output lacks the orientation banner line (session name + loadout list)"
   echo "--- attach output ---"; printf '%s\n' "$attach_out"

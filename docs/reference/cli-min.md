@@ -912,8 +912,9 @@ loadout names that loadout as its layer, such as `loadout dev`. Each
 variable of `env_vars` shows once, with the value that the box gets, and
 names the layer that set that value. With no `--loadout` and no
 `default_loadouts`, your `default` loadout file applies when you have one.
-An entry
-with `loadout_mode = "sealed"` applies no loadout.
+When you have no loadout, `min` writes the `default` loadout first. To stop
+it, set `write_default = false` under `[loadouts]` in `config.toml`. An
+entry with `loadout_mode = "sealed"` applies no loadout.
 
 The spec holds each CA certificate of
 [`trusted_cas`](./minimal-dot-toml.md#trusted_cas) as PEM text. Beside the

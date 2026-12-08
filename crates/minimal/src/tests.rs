@@ -21635,7 +21635,13 @@ fn spec_project(toml: &str) -> (tempfile::TempDir, GlobalArgs) {
     let project = tempfile::tempdir().expect("a project dir");
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).expect("write minimal.toml");
     let config = project.path().join("config");
-    std::fs::create_dir_all(&config).expect("a config dir");
+    // No default loadout is written, so the spec is the project's own.
+    std::fs::create_dir_all(config.join("minimal")).expect("a config dir");
+    std::fs::write(
+        config.join("minimal/config.toml"),
+        "[loadouts]\nwrite_default = false\n",
+    )
+    .expect("write config.toml");
     let global = GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
         config_dir: Some(config),

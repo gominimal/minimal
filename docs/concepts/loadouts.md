@@ -246,9 +246,10 @@ take precedence over them:
 2. One or more `--loadout NAME` applies exactly those, and the config's
    `default_loadouts` are ignored for that start.
 3. Neither flag applies the `default_loadouts` list. When that list is
-   empty, the start applies your `default` loadout when you have one. The
-   installer writes a `default` loadout that names the `github` service when
-   you have none.
+   empty, the start applies your `default` loadout when you have one. When
+   you have no loadout at all, `min` first writes a `default` loadout with
+   common Linux tools and the `github` service. Set `write_default = false`
+   under `[loadouts]` in `config.toml` to stop it.
 
 So the defaults are your baseline, `--loadout` is an explicit override for a
 one-off session, and `--no-loadouts` is the clean-room escape hatch.
@@ -266,10 +267,10 @@ both layouts, one row per loadout, with the name, description, and a per-kind
 summary of what it contributes:
 
 ```
-  NAME     DESCRIPTION                      CONTRIBUTES
-  default  GitHub hosts and sign-in         0 pkg / 0 var / 0 patch
-* dev      helix + zellij with my dotfiles  2 pkg / 1 var / 2 patch
-  extra                                     1 pkg / 0 var / 0 patch
+  NAME     DESCRIPTION                                   CONTRIBUTES
+  default  common Linux tools, GitHub hosts and sign-in  18 pkg / 0 var / 0 patch
+* dev      helix + zellij with my dotfiles               2 pkg / 1 var / 2 patch
+  extra                                                  1 pkg / 0 var / 0 patch
 
 * default (from `[loadouts].default_loadouts`)
 ```

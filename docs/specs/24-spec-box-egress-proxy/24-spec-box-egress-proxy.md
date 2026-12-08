@@ -1293,7 +1293,7 @@ Setting secrets
   - IF the grant that a service of a selected loadout's `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
     tier:   T0
     verify: cargo nextest run -p mfile loadout_github_service_takes_hosts_without_a_sign_in
-    <!-- unwanted; the installer writes a `default` loadout that names `github`, so every new user's box names the service through a loadout, and one who never signed in still gets a box. It decides the grant as the requirement above decides it for the box's own `uses`. A host that no proxy serves still leaves the loadout's service out whole (BOX-241) -->
+    <!-- unwanted; `min` writes a `default` loadout that names `github` into an empty loadouts directory, so every new user's box names the service through a loadout, and one who never signed in still gets a box. It decides the grant as the requirement above decides it for the box's own `uses`. A host that no proxy serves still leaves the loadout's service out whole (BOX-241) -->
 
 - **BEP-105** THE SYSTEM SHALL create a box that holds a `[secrets]` credential only in a project that the user approved for that credential.
   tier:     T0

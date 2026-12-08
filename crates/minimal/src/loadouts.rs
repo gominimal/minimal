@@ -140,8 +140,49 @@ pub(crate) fn gate_selection(
 }
 
 /// Filename stem of the `default` loadout, which applies when no flag is
-/// given and `default_loadouts` is empty. The installer writes one.
+/// given and `default_loadouts` is empty.
 const DEFAULT_LOADOUT_NAME: &str = "default";
+
+/// The `default` loadout that `min` writes to an empty loadouts directory.
+pub(crate) const SHIPPED_DEFAULT_LOADOUT: &str = include_str!("default-loadout.toml");
+
+/// Writes [`SHIPPED_DEFAULT_LOADOUT`] as `<loadouts_dir>/default.toml` when
+/// `enabled` is set and the directory holds no loadout in either layout,
+/// a broken one included. The write never replaces a file: when another
+/// process writes `default.toml` first, that file stays. A failure is
+/// logged and leaves the directory as it was, so the start goes on.
+fn write_default_loadout(loadouts_dir: &paths::HostAbsPath, enabled: bool) {
+    use std::io::Write as _;
+    if !enabled {
+        return;
+    }
+    let dir = loadouts_dir.as_utf8_path().as_std_path();
+    match boxes::client::disk::list_loadouts(dir) {
+        Ok(entries) if entries.is_empty() => {}
+        Err(boxes::client::disk::ListError::NotFound { .. }) => {}
+        Ok(_) => return,
+        Err(error) => {
+            tracing::debug!(%error, "the loadouts directory does not list, so no default loadout is written");
+            return;
+        }
+    }
+    let path = dir.join(format!("{DEFAULT_LOADOUT_NAME}.toml"));
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| tempfile::NamedTempFile::new_in(dir))
+        .and_then(|mut file| {
+            file.write_all(SHIPPED_DEFAULT_LOADOUT.as_bytes())?;
+            file.persist_noclobber(&path).map_err(|e| e.error)
+        });
+    match written {
+        Ok(_) => tracing::info!(path = %path.display(), "wrote the default loadout"),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => tracing::warn!(
+            %error,
+            path = %path.display(),
+            "could not write the default loadout"
+        ),
+    }
+}
 
 /// The loadouts resolved for a session activation.
 #[derive(Debug)]
@@ -172,6 +213,8 @@ pub(crate) struct ActiveLoadouts {
 ///
 /// With no flags and an empty `default_loadouts`, applies the `default`
 /// loadout when one is on disk, in either layout, and nothing otherwise.
+/// Before it looks, it writes the shipped `default` loadout to a loadouts
+/// directory that holds none, unless `[loadouts].write_default` is false.
 pub(crate) fn resolve_active_loadouts(
     selection: LoadoutSelection,
     cfg: &boxes::client::config::Config,
@@ -190,6 +233,7 @@ pub(crate) fn resolve_active_loadouts(
         LoadoutSelection::Defaults => {
             let configured = cfg.loadouts.default_loadouts.clone();
             if configured.is_empty() {
+                write_default_loadout(&loadouts_dir, cfg.loadouts.write_default);
                 // Probed through the resolver rather than a bare
                 // `exists()` so both layouts are found by one rule,
                 // and so a `default` that exists but is broken
@@ -1284,38 +1328,87 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         );
     }
 
-    /// The default loadout the installer writes, `scripts/default-loadout.toml`.
-    const SHIPPED_DEFAULT_LOADOUT: &str = include_str!("../../../scripts/default-loadout.toml");
+    /// A client config with `[loadouts].write_default = false`.
+    fn config_without_write() -> boxes::client::config::Config {
+        let mut cfg = boxes::client::config::Config::default();
+        cfg.loadouts.write_default = false;
+        cfg
+    }
 
-    /// The shipped default loadout loads through the same reader as any
-    /// loadout file, names the `github` service, and sets no variable: the
-    /// banner and the prompt come with the session shell (UPOL-080).
-    #[test]
-    fn shipped_default_loadout_uses_github_and_sets_no_vars() {
-        let tmp = tempfile::tempdir().unwrap();
-        let loadouts = tmp.path().join("minimal/loadouts");
-        std::fs::create_dir_all(&loadouts).unwrap();
-        std::fs::write(loadouts.join("default.toml"), SHIPPED_DEFAULT_LOADOUT).unwrap();
-        let global = GlobalArgs {
-            config_dir: Some(tmp.path().to_path_buf()),
+    /// `GlobalArgs` whose config directory is `dir`.
+    fn global_in(dir: &std::path::Path) -> GlobalArgs {
+        GlobalArgs {
+            config_dir: Some(dir.to_path_buf()),
             ..GlobalArgs::default()
-        };
+        }
+    }
+
+    /// With no loadout on disk, the default selection writes the shipped
+    /// `default` loadout and applies it. It names the `github` service and
+    /// sets no variable: the banner and the prompt come with the session
+    /// shell (UPOL-080).
+    #[test]
+    fn default_selection_writes_the_shipped_default_into_an_empty_dir() {
+        let tmp = tempfile::tempdir().unwrap();
         let out = resolve_active_loadouts(
             LoadoutSelection::Defaults,
             &boxes::client::config::Config::default(),
-            &global,
+            &global_in(tmp.path()),
         )
         .expect("the shipped default loadout resolves");
+        let written = tmp.path().join("minimal/loadouts/default.toml");
+        assert_eq!(
+            std::fs::read_to_string(&written).unwrap(),
+            SHIPPED_DEFAULT_LOADOUT
+        );
         assert_eq!(out.loadouts.len(), 1);
         let l = &out.loadouts[0];
         assert!(l.vars().is_empty(), "{:?}", l.vars());
-        assert!(l.packages().is_empty() && l.lifecycle_hooks().is_empty());
+        assert!(l.packages().iter().any(|p| p == "coreutils"));
+        assert!(l.lifecycle_hooks().is_empty());
         let layer = crate::loadout_layer(l, None).expect("the layer");
+        mfile::expand::check_loadout_vars(&layer).expect("nothing to refuse");
         assert_eq!(
             layer.table["network"]["uses"],
             toml::Value::Array(vec!["github".into()])
         );
         assert_eq!(loadout_display_list(&out), "default");
+    }
+
+    /// No file is written when `write_default` is false, when the
+    /// directory holds any loadout, or when a selection other than the
+    /// defaults is made. An edited `default.toml` is never replaced.
+    #[test]
+    fn default_loadout_is_written_only_into_an_empty_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loadouts = tmp.path().join("minimal/loadouts");
+        let default = loadouts.join("default.toml");
+        let global = global_in(tmp.path());
+
+        let out =
+            resolve_active_loadouts(LoadoutSelection::Defaults, &config_without_write(), &global)
+                .unwrap();
+        assert!(out.loadouts.is_empty());
+        assert!(!default.exists(), "write_default = false");
+
+        let cfg = boxes::client::config::Config::default();
+        resolve_active_loadouts(LoadoutSelection::None, &cfg, &global).unwrap();
+        assert!(!default.exists(), "--no-loadouts");
+
+        std::fs::create_dir_all(&loadouts).unwrap();
+        std::fs::write(loadouts.join("dev.toml"), "description = \"d\"\n").unwrap();
+        let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+        assert!(out.loadouts.is_empty());
+        assert!(!default.exists(), "another loadout exists");
+
+        std::fs::remove_file(loadouts.join("dev.toml")).unwrap();
+        std::fs::write(&default, "description = \"mine\"\n").unwrap();
+        let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+        assert_eq!(out.loadouts[0].description(), Some("mine"));
+        assert_eq!(
+            std::fs::read_to_string(&default).unwrap(),
+            "description = \"mine\"\n"
+        );
     }
 
     /// The display list interpolated into the banner: comma-joined names
@@ -1358,13 +1451,13 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         );
     }
 
-    /// No flags, an empty `default_loadouts` and no `default` loadout on
-    /// disk apply no loadout (UPOL-080).
+    /// No flags, an empty `default_loadouts`, `write_default = false` and
+    /// no `default` loadout on disk apply no loadout (UPOL-080).
     #[test]
     fn resolve_active_loadouts_defaults_without_a_default_applies_none() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("minimal/loadouts")).unwrap();
-        let cfg = boxes::client::config::Config::default();
+        let cfg = config_without_write();
         let global = GlobalArgs {
             repo_dir: None,
             minimal_dir: None,
@@ -1549,7 +1642,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             camino::Utf8PathBuf::from_path_buf(loadouts.clone()).unwrap(),
         )
         .unwrap();
-        let cfg = boxes::client::config::Config::default();
+        let cfg = config_without_write();
         let global = GlobalArgs {
             repo_dir: None,
             minimal_dir: None,

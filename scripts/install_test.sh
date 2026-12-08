@@ -5548,42 +5548,6 @@ case_shim_links_removed() {
     want_ok "sl: with the link gone it is the plain no-op (R7.2)" grep -q "nothing to uninstall (no install record" "$OUT"
 }
 
-case_default_loadout() {
-    # --- The default loadout ---------------------------------------------------
-    # A fresh install writes scripts/default-loadout.toml to the loadouts
-    # directory under XDG_CONFIG_HOME. A rerun keeps the file the user edited,
-    # a `default/` directory-layout loadout stops the write, and --uninstall
-    # leaves the file, because it is the user's from the moment it lands.
-    HD="$root/h-dl"; mkdir -p "$HD"
-    dl="$HD/xdg-config/minimal/loadouts/default.toml"
-    run dl_install "$HD"
-    check 0 "$rc" "default loadout: install exits 0"
-    want_ok "default loadout: written byte for byte from scripts/default-loadout.toml" \
-        cmp -s "$here/default-loadout.toml" "$dl"
-    want_ok "default loadout: the row names the file" \
-        grep -qE "default loadout.* installed " "$OUT"
-    want_err "default loadout: the install record does not list it" \
-        grep -q "default.toml" "$HD/xdg-state/minimal/installed"
-
-    printf 'description = "mine"\n' >"$dl"
-    run dl_upgrade "$HD"
-    check 0 "$rc" "default loadout: rerun exits 0"
-    check 'description = "mine"' "$(cat "$dl")" "default loadout: an upgrade keeps the user's file"
-    want_ok "default loadout: the rerun says it kept the file" \
-        grep -qE "default loadout.* kept " "$OUT"
-
-    run dl_uninstall "$HD" --uninstall
-    check 0 "$rc" "default loadout: uninstall exits 0"
-    want_ok "default loadout: uninstall leaves the file" test -f "$dl"
-
-    HDD="$root/h-dl-dir"; mkdir -p "$HDD/xdg-config/minimal/loadouts/default"
-    printf 'description = "dir"\n' >"$HDD/xdg-config/minimal/loadouts/default/loadout.toml"
-    run dl_dir "$HDD"
-    check 0 "$rc" "default loadout: install over a directory-layout default exits 0"
-    want_err "default loadout: no default.toml beside a directory-layout default" \
-        test -e "$HDD/xdg-config/minimal/loadouts/default.toml"
-}
-
 # --- Case dispatch -----------------------------------------------------------
 # Every scenario group above is one named case. No argument runs them all, in
 # the order the linear script used to have; one argument runs exactly that
@@ -5623,7 +5587,6 @@ case_for() {
         refuses_0_7_over_0_8_state)         case_refuses_0_7_over_0_8_state ;;
         refuses_0_7_after_uninstall)        case_refuses_0_7_after_uninstall ;;
         shim_links_removed)                 case_shim_links_removed ;;
-        default_loadout)                    case_default_loadout ;;
         *)
             echo "install_test: unknown case '$1' (known cases listed in the dispatch)" >&2
             exit 2
@@ -5646,7 +5609,7 @@ case "${1:-}" in
             bep_installs_beside_minvmd state_archive_on_upgrade_from_0_7 \
             state_archive_refuses_short_space refuses_0_7_over_0_8_state \
             refuses_0_7_after_uninstall \
-            shim_links_removed default_loadout; do
+            shim_links_removed; do
             case_for "$_c"
         done
         ;;

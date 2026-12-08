@@ -343,8 +343,9 @@ pub enum Command {
     /// start and min box start apply the loadouts you name with --loadout,
     /// else the ones that the default_loadouts key of the [loadouts] table
     /// in config.toml lists. With neither, min applies your loadout named
-    /// default, when you have one. The installer writes a default loadout
-    /// when you have none.
+    /// default, when you have one. When you have no loadout, min writes a
+    /// default loadout first, unless write_default = false is set in the
+    /// [loadouts] table.
     #[command(
         visible_alias = "loadouts",
         after_long_help = "Examples:\n  min loadout list\n  min session start --loadout <name>"

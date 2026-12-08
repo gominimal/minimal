@@ -539,16 +539,28 @@ When a session is activated with no loadout flags and an empty
 `default_loadouts`, the loadout named `default` applies:
 `<config>/minimal/loadouts/default.toml` or
 `<config>/minimal/loadouts/default/loadout.toml`. It is an ordinary
-loadout file. Edit it or delete it like any other. When you delete it,
-`min` applies none.
+loadout file. Edit it or delete it like any other.
 
-The installer writes `default.toml` when no `default` loadout exists in
-either layout. An upgrade never replaces a `default` loadout that is
-already there, and `--uninstall` leaves the file. The file the installer
-writes names the `github` service:
+A start can have no loadout flag and an empty `default_loadouts`. When the
+loadouts directory is then empty, `min` writes `default.toml` there
+before it resolves the loadouts. `min box spec` does
+the same, so it shows what the start does. `min` never replaces a
+`default` loadout that is already there, and it writes nothing while the
+directory holds any other loadout. If you delete the file and have no
+other loadout, `min` writes it again. To stop that, set
+`write_default = false` under [`[loadouts]`](#client-config).
+
+The file `min` writes adds common Linux tools and names the `github`
+service:
 
 ```toml
-description = "GitHub hosts and sign-in"
+description = "common Linux tools, GitHub hosts and sign-in"
+
+packages = [
+    "ca-certificates", "coreutils", "findutils", "gawk", "git", "grep",
+    "gzip", "inetutils", "iproute2", "less", "man-db", "openssh", "patch",
+    "procps-ng", "sed", "tar", "unzip", "util-linux",
+]
 
 [network]
 uses = ["github"]
@@ -573,12 +585,14 @@ under a `[loadouts]` section:
 [loadouts]
 default_loadouts = ["helix", "fish"]
 follow_symlinks  = false
+write_default    = true
 ```
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `default_loadouts` | `[]` | Loadouts (by filename stem) applied to each new session when no `--loadout`/`--no-loadouts` flag is given |
 | `follow_symlinks` | `false` | Follow symlinks while enumerating loadout patch sources. Turn on when your dotfile tree is a symlink farm (stow, chezmoi) and you want the walk to descend through the links |
+| `write_default` | `true` | Write the [`default` loadout](#default-loadout) to an empty loadouts directory. Set it to `false` to keep the directory empty |
 
 A missing file is equivalent to the defaults; unknown keys are rejected so
 a typo (`[loadout]` for `[loadouts]`) fails loudly.
@@ -664,10 +678,10 @@ Two caveats on that per-channel model:
 layouts, one row per loadout that loads:
 
 ```
-  NAME     DESCRIPTION                      CONTRIBUTES
-  default  GitHub hosts and sign-in         0 pkg / 0 var / 0 patch
-* dev      helix + zellij with my dotfiles  2 pkg / 4 var / 5 patch
-  extra                                     1 pkg / 0 var / 0 patch
+  NAME     DESCRIPTION                                   CONTRIBUTES
+  default  common Linux tools, GitHub hosts and sign-in  18 pkg / 0 var / 0 patch
+* dev      helix + zellij with my dotfiles               2 pkg / 4 var / 5 patch
+  extra                                                  1 pkg / 0 var / 0 patch
 
 * default (from `[loadouts].default_loadouts`)
 ```

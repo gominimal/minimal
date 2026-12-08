@@ -1,0 +1,34 @@
+# The default loadout. min applies it to a box you start with no --loadout
+# flag while [loadouts].default_loadouts in config.toml is empty. min wrote
+# this file because your loadouts directory held no loadout. Edit it or delete
+# it. To stop min writing it again, set write_default = false under
+# [loadouts] in config.toml.
+description = "common Linux tools, GitHub hosts and sign-in"
+
+# Tools people expect in a Linux terminal.
+packages = [
+    "ca-certificates",
+    "coreutils",
+    "findutils",
+    "gawk",
+    "git",
+    "grep",
+    "gzip",
+    "inetutils",
+    "iproute2",
+    "less",
+    "man-db",
+    "openssh",
+    "patch",
+    "procps-ng",
+    "sed",
+    "tar",
+    "unzip",
+    "util-linux",
+]
+
+# Gives the box GitHub's hosts. After you run `min auth login` on your
+# computer, new session boxes that a Box Egress Proxy serves also get your
+# GitHub token as GH_TOKEN.
+[network]
+uses = ["github"]
