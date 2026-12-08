@@ -1716,7 +1716,7 @@ when nobody uploaded it, it expired, or someone already deleted it.
 
 ```
 min init [-y|--yes]
-min add <--session|--runtime|--build|--task <TASK>> <PACKAGES>...
+min add <--box|--runtime|--build|--task <TASK>> <PACKAGES>...
 min update
 ```
 
