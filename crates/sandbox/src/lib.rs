@@ -3353,8 +3353,9 @@ impl<C: Channel> Sandbox<C> {
     /// bind's source, each missing name made with `mkdirat` or an exclusive,
     /// `O_NOFOLLOW` create. A relative link that stays in the bind (a
     /// `lib64 -> lib` alias) is followed from where it is, as the launch's
-    /// mount follows it. A link that leaves the bind, an absolute link and a
-    /// `..` above the bind are not followed: nothing is made behind them, and
+    /// mount follows it. A link that leaves the bind, an absolute link, a
+    /// `..` above the bind, and a file target through a link whose target
+    /// ends in `/` are not followed: nothing is made behind them, and
     /// the target is left to hakoniwa with a warning, since the launch fails
     /// if it does not already exist.
     fn precreate_mount_target(
@@ -3412,8 +3413,8 @@ impl<C: Channel> Sandbox<C> {
                     mount_target = %target,
                     error = %e,
                     "sandbox launch: a mount target lies behind a link that leaves its \
-                     idmapped bind, or an absolute one; it is not made ahead of the launch, \
-                     which fails if it is missing"
+                     idmapped bind, an absolute one, or one naming a directory where a file \
+                     goes; it is not made ahead of the launch, which fails if it is missing"
                 );
                 Ok(())
             }
@@ -9386,6 +9387,29 @@ int main(void) {
         assert!(
             made.is_empty(),
             "made through a link out of the bind: {made:?}"
+        );
+    }
+
+    /// A file target whose name is a link to a path ending in `/` is not
+    /// made: the link names a directory, so a file there would only fail the
+    /// mount and stay behind in the bind. The call succeeds and leaves the
+    /// target to the launch, as for a link out of the bind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_target_is_not_made_through_a_link_that_names_a_directory() {
+        let (_tmp, base) = make_base_with_synth();
+        let sandbox = Sandbox::new(base.clone(), Config::new("test-precreate-dir-link"), ())
+            .unwrap_or_else(|e| panic!("the sandbox: {e}"));
+        let home = base.join("home");
+        fs::create_dir(&home).expect("the bind's source");
+        std::os::unix::fs::symlink("missing/", home.join("settings.ini")).expect("the link");
+        let owned = vec![("/home/box".to_string(), home.clone())];
+        sandbox
+            .precreate_mount_target(&owned, "/home/box/settings.ini", true)
+            .unwrap_or_else(|e| panic!("a target through a directory link is left alone: {e}"));
+        assert!(
+            fs::symlink_metadata(home.join("missing")).is_err(),
+            "nothing was made where the link leads"
         );
     }
 

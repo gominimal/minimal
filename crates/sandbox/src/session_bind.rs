@@ -174,6 +174,9 @@ pub(crate) enum Why {
     /// The path goes on, by a name or a `..`, after `at` (relative to the
     /// tree), which is not a directory.
     NotDir { at: PathBuf },
+    /// The link at `link` points at `to`, which ends in `/` and so names a
+    /// directory, and the path ends there where a file goes.
+    DirLinkForFile { link: PathBuf, to: PathBuf },
     /// The kernel refused the path with this errno (`EXDEV`, `ELOOP`) and a
     /// walk of it afterwards found nothing to blame: a link the box changed
     /// in between, or a `/proc` magic link.
@@ -200,7 +203,7 @@ impl Refused {
     pub(crate) fn errno(&self) -> i32 {
         match self.why {
             Why::Loop => libc::ELOOP,
-            Why::NotDir { .. } => libc::ENOTDIR,
+            Why::NotDir { .. } | Why::DirLinkForFile { .. } => libc::ENOTDIR,
             Why::Kernel(errno) => errno,
             Why::Climbs | Why::LinkClimbs { .. } | Why::Absolute { .. } => libc::EXDEV,
         }
@@ -266,6 +269,14 @@ impl std::fmt::Display for Refused {
                 "`{}`, on the patch path `{path}`, is not a directory, so the path cannot go \
                  on after it. Name the patch by a path through directories.",
                 self.show(at)
+            ),
+            Why::DirLinkForFile { link, to } => write!(
+                f,
+                "{} is a symbolic link to `{}`, which ends in `/` and so names a directory, \
+                 but a file goes there. Point that link at the file without the trailing `/`, \
+                 or remove it.",
+                self.the_link(link),
+                to.display()
             ),
             Why::Kernel(libc::ELOOP) => write!(
                 f,
@@ -785,10 +796,14 @@ struct Make<'c> {
 
 /// One step of a [`walk`]: a name to look up, or a `..` with the link whose
 /// target it is in (an index into the walk's links; `None` for the patch
-/// path itself), for a refusal.
+/// path itself), for a refusal. `Dir` follows the last step of a link's
+/// target that ends in `/`, which the kernel reads as a directory: what the
+/// walk has reached there must be one (the index is the link's, for a
+/// refusal). `Path::components` drops that `/`, so it is kept here.
 enum Part {
     Name(OsString),
     Up(Option<usize>),
+    Dir(usize),
 }
 
 /// Walks `rel` beneath the directory `root`, the tree `view`, one name at a
@@ -820,9 +835,10 @@ fn walk(
     rel: &Path,
     make: Option<Make<'_>>,
 ) -> io::Result<()> {
-    walk_pass(root, view, rel, None)?;
+    let is_file = make.is_some_and(|make| make.is_file);
+    walk_pass(root, view, rel, None, is_file)?;
     match make {
-        Some(make) => walk_pass(root, view, rel, Some(make)),
+        Some(make) => walk_pass(root, view, rel, Some(make), is_file),
         None => Ok(()),
     }
 }
@@ -836,6 +852,7 @@ fn walk_pass(
     view: TreeView<'_>,
     rel: &Path,
     make: Option<Make<'_>>,
+    is_file: bool,
 ) -> io::Result<()> {
     let mut todo = Vec::new();
     push_parts(&mut todo, rel, None)?;
@@ -853,6 +870,16 @@ fn walk_pass(
         }
         let name = match part {
             Part::Name(name) => name,
+            // What was reached is a directory, or the check above refused
+            // it; a file to be made where a directory must be is refused
+            // here, before anything is made.
+            Part::Dir(i) => {
+                if is_file && todo.is_empty() {
+                    let (link, to) = links[i].clone();
+                    return Err(refused(view, rel, Why::DirLinkForFile { link, to }));
+                }
+                continue;
+            }
             Part::Up(from) => {
                 if reached.pop().is_none() {
                     let why = match from {
@@ -915,8 +942,9 @@ fn walk_pass(
 }
 
 /// Pushes the steps of `path` onto `todo`, first step last, each `..` marked
-/// with the link `from` it came from. An absolute `path` is refused by the
-/// caller first; here it is invalid input.
+/// with the link `from` it came from, and a [`Part::Dir`] after them when
+/// `path` is a link's target that ends in `/`. An absolute `path` is
+/// refused by the caller first; here it is invalid input.
 fn push_parts(todo: &mut Vec<Part>, path: &Path, from: Option<usize>) -> io::Result<()> {
     let mut parts = Vec::new();
     for component in path.components() {
@@ -927,6 +955,14 @@ fn push_parts(todo: &mut Vec<Part>, path: &Path, from: Option<usize>) -> io::Res
             Component::RootDir | Component::Prefix(_) => {
                 return Err(io::Error::from(io::ErrorKind::InvalidInput));
             }
+        }
+    }
+    // A link's target that ends in `/` (or `/.`) names a directory, which
+    // `components` does not say.
+    if let Some(link) = from {
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+            parts.push(Part::Dir(link));
         }
     }
     todo.extend(parts.into_iter().rev());
@@ -1661,6 +1697,48 @@ mod tests {
             identity(&point),
             identity_of(&home.join("x/d.json")),
             "a dangling mount point gets its target made, as a file"
+        );
+    }
+
+    /// A link whose target ends in `/` names a directory, which
+    /// `Path::components` does not say. Where a file goes (a file patch, a
+    /// file's mount point), such a link is refused before anything is made,
+    /// so no file is left where the kernel wants a directory. A directory
+    /// goes there as before, and a link without the `/` still names a file
+    /// (`a_dangling_link_in_the_home_gets_its_target_made_in_the_home`).
+    #[test]
+    fn a_link_to_a_directory_path_takes_no_file() {
+        let (_root, home, _outside) = home_and_outside();
+        std::os::unix::fs::symlink("missing/", home.join(".e.json")).unwrap();
+        std::os::unix::fs::symlink("gone/.", home.join(".f.json")).unwrap();
+        let home_fd = open_dir(&home).unwrap();
+        for (path, target) in [(".e.json", "missing"), (".f.json", "gone")] {
+            let err = create_beneath(&home, HOME, Path::new(path), true, b"{}").unwrap_err();
+            assert!(
+                matches!(why(&err, path), Why::DirLinkForFile { .. }),
+                "{path}: {err}"
+            );
+            assert_eq!(errno_of(&err), Some(libc::ENOTDIR), "{path}");
+            let err = resolve_or_create(home_fd.as_fd(), HOME, Path::new(path), true).unwrap_err();
+            assert!(
+                matches!(why(&err, path), Why::DirLinkForFile { .. }),
+                "{path}: {err}"
+            );
+            assert!(
+                std::fs::symlink_metadata(home.join(target)).is_err(),
+                "{path}: `{target}` was left behind in the home"
+            );
+        }
+        create_beneath(&home, HOME, Path::new(".e.json"), false, b"").unwrap();
+        assert!(
+            home.join("missing").is_dir(),
+            "a directory goes where the link names one"
+        );
+        create_beneath(&home, HOME, Path::new(".e.json/inner"), true, b"{}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("missing/inner")).unwrap(),
+            "{}",
+            "a file below the directory the link names is made"
         );
     }
 
