@@ -643,9 +643,8 @@ pub(crate) const ATTACH_ENV_JSON: &str =
 /// Trigger half of the launcher-baseline orientation banner: evaluates the
 /// [`BASELINE_MOTD`] payload at the first interactive prompt, then unsets
 /// both vars so the banner prints exactly once and never for
-/// non-interactive commands. Identical to the MOTD recipe the built-in
-/// `default` loadout ships and `docs/reference/loadouts.md` ("Vars in the
-/// attach shell") documents.
+/// non-interactive commands. Identical to the MOTD recipe that
+/// `docs/reference/loadouts.md` ("Vars in the attach shell") documents.
 ///
 /// It carries nothing but the banner. The per-attach environment is refreshed
 /// by the shell hooks the daemon installs into the rootfs (`crate::env`),
@@ -674,14 +673,16 @@ pub(super) const SESSION_WORKSPACE_ROOT: &str = constcat::concat!("/", sandbox::
 /// template tests [`SESSION_WORKSPACE_ROOT`] directly (both mfile
 /// layouts, `minimal.toml` and `.minimal/minimal.toml`) when it prints,
 /// which stays correct across skipped uploads, an in-session `min init`,
-/// and attaches from unrelated host directories. TTY-gated, plain text —
-/// `NO_COLOR`-safe, no box drawing.
+/// and attaches from unrelated host directories. TTY-gated plain text with
+/// no escape sequences, so it renders the same under `NO_COLOR`. It prints
+/// the minimal mark, the orientation lines, and the commands that add and
+/// find packages.
 pub(super) const BASELINE_MOTD: &str = constcat::concat!(
-    r#"[ -t 1 ] && { printf 'minimal · session %s · loadout %s\ndetach: %s' "${MINIMAL_SESSION_NAME:-unnamed}" "${MINIMAL_LOADOUTS:-none}" "${MINIMAL_DETACH_HINT:-ctrl-] then d}"; [ -f "#,
+    r#"[ -t 1 ] && { printf '\n     ████  ████▄\n  ▄▄▄ ▀███▄ ▀███▄\n  ▀███  ▀███  ▀███\n\n'; printf '  minimal · session %s · loadout %s\n  detach: %s' "${MINIMAL_SESSION_NAME:-unnamed}" "${MINIMAL_LOADOUTS:-none}" "${MINIMAL_DETACH_HINT:-ctrl-] then d}"; [ -f "#,
     SESSION_WORKSPACE_ROOT,
     r#"/minimal.toml ] || [ -f "#,
     SESSION_WORKSPACE_ROOT,
-    r#"/.minimal/minimal.toml ] || printf ' · no minimal.toml here — min init to add one'; printf '\n'; }"#,
+    r#"/.minimal/minimal.toml ] || printf ' · no minimal.toml here — min init to add one'; printf '\n\n  Add tools to this box:   min add --box <pkg>\n  Search the registry:     min search <query>\n\n'; }"#,
 );
 
 /// The launcher-baseline environment seeded beneath every other layer of
@@ -690,17 +691,15 @@ pub(super) const BASELINE_MOTD: &str = constcat::concat!(
 /// field carries a display list) and the once-only orientation banner
 /// pair. ALL orientation env is seeded here, daemon-side, from typed
 /// data — none of it rides the user var lane, so user vars and policy
-/// can never collide with it. Sitting on the lowest layer means any
-/// composed `PROMPT_COMMAND` — a user loadout's, or the built-in
-/// default's — overrides the baseline banner cleanly, while the identity
-/// vars stay available for that override to interpolate.
+/// can never collide with it. Sitting on the lowest layer means a
+/// loadout's composed `PROMPT_COMMAND` overrides the baseline banner
+/// cleanly, while the identity vars stay available for that override to
+/// interpolate.
 ///
 /// `loadouts_display` is `None` when the composition carries no display
 /// list (a client that predates the orientation field, or no
-/// composition at all): the var is then left unset so each template's
-/// own `${MINIMAL_LOADOUTS:-…}` fallback renders — the baseline banner
-/// falls back to `none`, the built-in default loadout's MOTD to
-/// `default (built-in)`, each correct for the context it prints in.
+/// composition at all): the var is then left unset so the banner's own
+/// `${MINIMAL_LOADOUTS:-none}` fallback renders.
 pub(super) fn session_baseline_env(
     session_name: &str,
     loadouts_display: Option<&str>,
@@ -1837,8 +1836,7 @@ impl BoxLauncher for SandboxLauncher {
                 command.env("SHELL", &shell.program);
                 // The session default `PS1` is bash's, so a shell with its
                 // own prompt grammar needs the equivalent in that grammar —
-                // handed the bash one, zsh renders `\[\033[…\]\u@\h` as
-                // literal text. Skipped when the composition set `PS1`: that
+                // handed the bash one, zsh renders `\w\$` as literal text. Skipped when the composition set `PS1`: that
                 // is the user's own prompt, in whatever syntax they meant.
                 if let Some(prompt) = shell.prompt
                     && !composed_prompt
