@@ -3189,8 +3189,8 @@ async fn the_closure_report_is_removed_only_once_the_boxs_fate_is_known() {
 
 /// While a start gate holds the box's program, its closure report stays: the
 /// exec's failure is appended only after the release, so the watch's window
-/// opens at the release, not at the spawn, and the line it carries is still
-/// read.
+/// opens at the release, not at the spawn, and the report is taken a window
+/// after the release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_closure_report_outlasts_a_held_start_gate() {
     let dir = tempfile::tempdir().expect("a temp dir for the closure report");
@@ -3213,6 +3213,37 @@ async fn the_closure_report_outlasts_a_held_start_gate() {
     assert!(!watching.is_finished(), "the watch waits for the release");
 
     drop(release);
+    tokio::time::timeout(Duration::from_secs(5), watching)
+        .await
+        .expect("the watch ends once the release's window is over")
+        .expect("the watch ends on its own");
+    assert!(
+        !report.exists(),
+        "the report is taken a window after the release"
+    );
+}
+
+/// A failure line the closure appends after the gate's release is read: the
+/// watch's window here is ten seconds, so a watch that ends within five can
+/// only have ended on that line, not at the end of its window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_appended_after_the_release_is_read() {
+    let dir = tempfile::tempdir().expect("a temp dir for the closure report");
+    let report = dir.path().join("a-gated-closure");
+    std::fs::write(&report, "cover cgroup2\n").expect("the cover the closure took");
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let watching = crate::traced::spawn(super::report_box_closure(
+        report.clone(),
+        "a session".to_string(),
+        Duration::from_secs(10),
+        async move {
+            let _ = released.await;
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!watching.is_finished(), "the watch waits for the release");
+
+    drop(release);
     let mut appended = std::fs::OpenOptions::new()
         .append(true)
         .open(&report)
@@ -3221,11 +3252,11 @@ async fn the_closure_report_outlasts_a_held_start_gate() {
         .expect("the exec's failure, appended after the release");
     tokio::time::timeout(Duration::from_secs(5), watching)
         .await
-        .expect("the watch ends once the release's window is over")
+        .expect("the failure line ends the watch long before its ten-second window")
         .expect("the watch ends on its own");
     assert!(
         !report.exists(),
-        "the report is taken once the box's fate is known after the release"
+        "the failure line settles the box's fate, and the report is taken then"
     );
 }
 
