@@ -14749,7 +14749,7 @@ fn only_a_github_grant_delivery_chooses_the_git_credential_helper() {
     let store = SecretGrant {
         source: GrantSource::Store {
             store: "keychain".to_string(),
-            id: "anthropic-oauth-token".to_string(),
+            id: "claude-code-oauth-token".to_string(),
         },
         scopes: Vec::new(),
         mode: None,
