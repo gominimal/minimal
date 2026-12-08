@@ -2563,7 +2563,10 @@ fn repo_and_minimal_dir_are_accepted_after_the_subcommand() {
 /// refuse headless, naming `--force` — EOF must never read as consent.
 #[test]
 fn destroy_gate_fires_only_for_dirty_or_unknowable_state() {
-    let dirty = || AtRiskState::Dirty(vec!["1 file with uncommitted changes:".to_string()]);
+    let dirty = || AtRiskState::Dirty {
+        lines: vec!["1 file with uncommitted changes:".to_string()],
+        files_at_risk: true,
+    };
 
     // --force proceeds promptless regardless of state or mode.
     for state in [AtRiskState::Clean, dirty(), AtRiskState::Unknowable] {
@@ -2647,7 +2650,7 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
         uncommitted: vec!["M src/main.rs".to_string(), "A notes.md".to_string()],
         unpushed_commits: 2,
     })) {
-        AtRiskState::Dirty(lines) => lines,
+        AtRiskState::Dirty { lines, .. } => lines,
         other => panic!("expected Dirty, got {other:?}"),
     };
     assert_eq!(lines[0], "2 files with uncommitted changes:");
@@ -2663,7 +2666,7 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
         uncommitted: vec![],
         unpushed_commits: 1,
     })) {
-        AtRiskState::Dirty(lines) => lines,
+        AtRiskState::Dirty { lines, .. } => lines,
         other => panic!("expected Dirty, got {other:?}"),
     };
     assert_eq!(lines, vec!["1 commit not pushed to any remote".to_string()]);
@@ -2672,7 +2675,7 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
     let lines = match assess_at_risk(Some(R::ChangedSinceActivation {
         rows: vec!["A scratch.txt".to_string()],
     })) {
-        AtRiskState::Dirty(lines) => lines,
+        AtRiskState::Dirty { lines, .. } => lines,
         other => panic!("expected Dirty, got {other:?}"),
     };
     assert_eq!(
@@ -11373,7 +11376,10 @@ async fn box_rm_without_force_gates_changed_files() {
         "1 file with uncommitted changes:".to_owned(),
         "  notes.txt".to_owned(),
     ];
-    let dirty = AtRiskState::Dirty(changed.clone());
+    let dirty = AtRiskState::Dirty {
+        lines: changed.clone(),
+        files_at_risk: true,
+    };
     let question = "Remove web? This permanently deletes its files.".to_owned();
 
     // A clean box: removed, and nobody is asked.
@@ -11406,8 +11412,8 @@ async fn box_rm_without_force_gates_changed_files() {
         assert_eq!(
             box_command_ending(&Err(err)),
             (
-                "web has changed files, so it was not removed. \
-                 Removing it deletes them. \
+                "web has changed files, so it was not removed. Removing it deletes them.\n\
+                 1 file with uncommitted changes:\n  notes.txt\n\
                  Run min box rm web --force to remove it anyway."
                     .to_owned(),
                 2
@@ -11415,6 +11421,26 @@ async fn box_rm_without_force_gates_changed_files() {
             "no_input {no_input}, stdin_is_terminal {stdin_is_terminal}"
         );
     }
+
+    // A git box whose only risk is an unpushed commit, such as one on a
+    // detached HEAD, says so instead of claiming changed files. The state is
+    // what `assess_at_risk` renders from the daemon's answer.
+    let unpushed = assess_at_risk(Some(minimald_rpc::SessionDeltaResponse::Vcs {
+        uncommitted: vec![],
+        unpushed_commits: 1,
+    }));
+    let err = rm_gate("web", false, &unpushed, &mut headless_rm()).expect_err("refused headless");
+    assert_eq!(
+        box_command_ending(&Err(err)),
+        (
+            "web has commits not pushed to any remote, so it was not removed. \
+             Removing it deletes them.\n\
+             1 commit not pushed to any remote\n\
+             Run min box rm web --force to remove it anyway."
+                .to_owned(),
+            2
+        ),
+    );
 
     // A state that cannot be read is gated too: asked on a terminal, with
     // a line that says so.
@@ -31159,6 +31185,46 @@ async fn a_session_stores_exec_enabled_for_the_exec_gate() {
                 .and_then(|kept| kept.0.as_bool()),
             stored,
             "{defaults:?} / {body:?}"
+        );
+    }
+}
+
+// A row of the at-risk listing names a file in the box, so a control
+// character in its name is escaped before the prompt or the refusal prints
+// it: a newline cannot add a line, and an escape sequence cannot move the
+// cursor or clear the screen.
+#[test]
+fn at_risk_rows_escape_control_characters() {
+    use minimald_rpc::SessionDeltaResponse as R;
+    let rows = vec!["A evil\nname".to_owned(), "M \u{1b}[2Jx".to_owned()];
+    for (resp, header) in [
+        (
+            R::ChangedSinceActivation { rows: rows.clone() },
+            "2 files differ from activation (may include committed work):",
+        ),
+        (
+            R::Vcs {
+                uncommitted: rows.clone(),
+                unpushed_commits: 0,
+            },
+            "2 files with uncommitted changes:",
+        ),
+    ] {
+        let AtRiskState::Dirty {
+            lines,
+            files_at_risk,
+        } = assess_at_risk(Some(resp))
+        else {
+            panic!("changed rows are at risk");
+        };
+        assert!(files_at_risk);
+        assert_eq!(
+            lines,
+            [
+                header.to_owned(),
+                "  A evil\\nname".to_owned(),
+                "  M \\u{1b}[2Jx".to_owned(),
+            ]
         );
     }
 }
