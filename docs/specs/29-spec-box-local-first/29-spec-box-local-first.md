@@ -663,6 +663,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile loadout_egress_lists_left_out_in_none_deny_all_and_names_only_without_name_rules
     <!-- optional-feature; the lists give reach with no credential. The reasons of BOX-241 that concern a grant, a layer that delivers the variable name and a host that cannot carry the grant, do not apply to them -->
+  - THE SYSTEM SHALL join to the egress only the hosts and subnets of a loadout's `[network]` table that the user policy allows, and leave out an item that the policy ignores.
+    tier:   T0
+    verify: cargo nextest run -p minimal loadout_egress_joins_only_what_user_policy_allows
+    <!-- ubiquitous; spec 32 (UPOL-202, UPOL-204). The gate decides each item before the lists join, so an ignored item never reaches the egress. A command-line flag is the user's own act and makes no request -->
 
 - **BOX-241** WHERE a selected loadout names a service, THE SYSTEM SHALL resolve the service as the box's own `uses` resolves it (BEP-102 and BEP-103), and leave the service out whole, with its hosts and its grant, where the box cannot take it.
   tier:     T0
@@ -685,6 +689,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHERE two selected loadouts name one service, THE SYSTEM SHALL give one host set and one grant.
     tier:   T0
     verify: cargo nextest run -p mfile two_loadouts_naming_one_service_give_one_grant
+  - THE SYSTEM SHALL add each host of a service that a project or a loadout names only where the user policy allows that host, and keep the service's other hosts and its grant where it ignores one host.
+    tier:   T0
+    verify: cargo nextest run -p minimal service_host_added_only_where_user_policy_allows
+    <!-- ubiquitous; spec 32 (UPOL-203, UPOL-205). The grant has its own request, and BEP-105 to BEP-108 decide it -->
 
 - **BOX-242** THE SYSTEM SHALL treat `uses` as a key of `network`, as BOX-048 states, and let a layer that sets `uses = []` drop the services it inherits.
   tier:     T0
