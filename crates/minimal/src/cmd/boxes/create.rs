@@ -10877,9 +10877,12 @@ mod tests {
         project
             .check(&mut flagged(), true, false)
             .expect("a box that stays up takes own_ip");
-        project
-            .check(&mut flagged(), false, true)
-            .expect("a run takes own_ip on a native host");
+        // macOS always runs boxes in a VM, whatever the provider.
+        if cfg!(not(target_os = "macos")) {
+            project
+                .check(&mut flagged(), false, true)
+                .expect("a run takes own_ip on a native host");
+        }
 
         let project = RunProject::new(
             "[tasks.build]\nexec = [\"make\"]\n\
@@ -10929,7 +10932,7 @@ mod tests {
     #[test]
     fn checks_name_the_table_that_set_the_mode() {
         let project =
-            RunProject::new("[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"own_ip\" }\n");
+            RunProject::new("[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"host_ip\" }\n");
         let checks = project
             .check(&mut crate::cli::ActivateArgs::unflagged(), false, true)
             .expect("the checks pass");
@@ -10937,7 +10940,7 @@ mod tests {
         let checks = project
             .check(
                 &mut crate::cli::ActivateArgs {
-                    network: Some(crate::CliNetworkMode::OwnIp),
+                    network: Some(crate::CliNetworkMode::HostNet),
                     ..crate::cli::ActivateArgs::unflagged()
                 },
                 false,
