@@ -4034,7 +4034,8 @@ type TaskCreate = minimald_rpc::CreateSessionRequest;
 
 /// The create request of `run` in the project at `project`, built as
 /// `task::run_entry` builds it: the run's box name on the request, then
-/// `task::put_task_spec` with the declared task's spec and the expansion.
+/// `task::put_task_spec` with the declared task's spec, the expansion and
+/// the run's `--vpn-network-names` values.
 fn task_create_request(project: &std::path::Path, run: &task::RunEntry) -> TaskCreate {
     let root = camino::Utf8Path::from_path(project).unwrap();
     let mut request = minimald_rpc::CreateSessionRequest::new(
@@ -4061,8 +4062,13 @@ fn task_create_request(project: &std::path::Path, run: &task::RunEntry) -> TaskC
     )
     .expect("the task entry expands")
     .expect("the project declares the task");
-    task::put_task_spec(&mut request, &mut spec, Some(&expanded.spec), &[])
-        .expect("the spec encodes");
+    task::put_task_spec(
+        &mut request,
+        &mut spec,
+        Some(&expanded.spec),
+        &run.other.vpn_network_names,
+    )
+    .expect("the spec encodes");
     request
 }
 
@@ -28106,6 +28112,153 @@ fn task_spec_carries_expanded_secrets() {
     let read: mfile::spec::BoxSpec =
         serde_json_lenient::from_value(wire.clone()).expect("the daemon reads the sent spec");
     assert!(read.kept_keys.contains_key("secrets"), "{read:?}");
+}
+
+/// A project whose `[boxes.check]` entry has the type `ci`, which extends
+/// `task` and adds a package.
+const CI_TYPE_TASK_FILE: &str = "[box_types.ci]\nextends = \"task\"\n\n\
+    [box_types.ci.defaults]\npackages = [\"make\"]\n\n\
+    [boxes.check]\ntype = \"ci\"\nexec = \"make check\"\n";
+
+/// The runs whose create requests `task_run_create_requests_are_pinned`
+/// pins, each as the project's `minimal.toml` and the command line.
+const PINNED_TASK_RUNS: [(&str, &[&str]); 6] = [
+    (BROKER_TASK_FILE, &["min", "task", "run", "ci"]),
+    (CI_TYPE_TASK_FILE, &["min", "box", "run", "check"]),
+    (DECLARED_EXPORTS_FILE, &["min", "task", "run", "build"]),
+    (
+        DECLARED_EXPORTS_FILE,
+        &["min", "task", "run", "--vpn-network-names", "corp", "build"],
+    ),
+    (
+        NAMED_TASK_FILE,
+        &["min", "task", "run", "--name", "api", "build"],
+    ),
+    (
+        UNNAMED_TASK_FILE,
+        &["min", "task", "run", "build", "--fast", "x"],
+    ),
+];
+
+// BOX-068, BOX-071, BOX-211: the create request of each pinned run carries
+// this stored spec, this client projection digest, this requested name and
+// no fresh-instance mark.
+#[test]
+fn task_run_create_requests_are_pinned() {
+    use serde_json_lenient::json;
+    let unchanged = "z7-Mi5DqXHq3dHwHa2Y4x_yetglRtqKwiNm_hb_WCQk";
+    let expected: [(serde_json_lenient::Value, &str, Option<&str>); 6] = [
+        (
+            json!({
+                "box": { "lifetime": "until_complete", "type": "task" },
+                "entry": "ci",
+                "execution": { "exec": ["min", "task", "run", "ci"] },
+                "hooks_enabled": true,
+                "install": { "packages": [] },
+                "io": { "pty_enabled": false },
+                "network": { "egress": null, "ingress": null, "mode": "host_ip" },
+                "secrets": {
+                    "GH_TOKEN": { "scopes": ["github:contents:read"], "source": "broker" }
+                },
+                "v": 0
+            }),
+            "_d-34-8Wk2NCvYEi7rJX5_6kFUlf72qNnQjf93D-uFk",
+            None,
+        ),
+        (
+            json!({
+                "box": { "lifetime": "until_complete", "type": "ci" },
+                "entry": "check",
+                "execution": { "exec": ["min", "task", "run", "check"] },
+                "hooks_enabled": true,
+                "install": { "packages": [] },
+                "io": { "pty_enabled": false },
+                "network": { "egress": null, "ingress": null, "mode": "host_ip" },
+                "type": { "root": "task" },
+                "v": 0
+            }),
+            "-3I1hDkSq_x8Zphupesk638THlbcewd1I8S2ST8QC88",
+            None,
+        ),
+        (
+            json!({
+                "box": { "lifetime": "until_complete", "type": "task" },
+                "entry": "build",
+                "execution": { "exec": ["min", "task", "run", "build"] },
+                "file_exports": [{ "path": "out/report.txt" }],
+                "hooks_enabled": true,
+                "install": { "packages": [] },
+                "io": { "pty_enabled": false },
+                "network": { "egress": null, "ingress": null, "mode": "host_ip" },
+                "v": 0
+            }),
+            unchanged,
+            None,
+        ),
+        (
+            json!({
+                "box": { "lifetime": "until_complete", "type": "task" },
+                "entry": "build",
+                "execution": { "exec": ["min", "task", "run", "build"] },
+                "file_exports": [{ "path": "out/report.txt" }],
+                "hooks_enabled": true,
+                "install": { "packages": [] },
+                "io": { "pty_enabled": false },
+                "network": {
+                    "egress": null,
+                    "ingress": null,
+                    "mode": "host_ip",
+                    "vpn_network_names": ["corp"]
+                },
+                "v": 0
+            }),
+            unchanged,
+            None,
+        ),
+        (
+            json!({
+                "box": { "lifetime": "until_complete", "type": "task" },
+                "entry": "build",
+                "execution": { "exec": ["min", "task", "run", "build"] },
+                "hooks_enabled": true,
+                "install": { "packages": [] },
+                "io": { "pty_enabled": false },
+                "network": { "egress": null, "ingress": null, "mode": "host_ip" },
+                "v": 0
+            }),
+            unchanged,
+            Some("api"),
+        ),
+        (
+            json!({
+                "box": { "lifetime": "until_complete", "type": "task" },
+                "entry": "build",
+                "execution": {
+                    "exec": ["min", "task", "run", "build", "--", "--fast", "x"]
+                },
+                "hooks_enabled": true,
+                "install": { "packages": [] },
+                "io": { "pty_enabled": false },
+                "network": { "egress": null, "ingress": null, "mode": "host_ip" },
+                "v": 0
+            }),
+            unchanged,
+            None,
+        ),
+    ];
+    for ((toml, argv), (spec, digest, name)) in PINNED_TASK_RUNS.into_iter().zip(expected) {
+        let project = task_project(toml);
+        let request = task_create_request(project.path(), &parsed_run(argv));
+        assert_eq!(request.spec.as_ref(), Some(&spec), "{argv:?}");
+        assert_eq!(run_spec(project.path(), argv), spec, "{argv:?}");
+        assert_eq!(
+            request.config.client_projection_digest(),
+            Some(digest),
+            "{argv:?}"
+        );
+        assert_eq!(request.config.name.as_deref(), name, "{argv:?}");
+        assert!(!request.fresh_instance, "{argv:?}");
+    }
 }
 
 // #3650, BOX-081: `min task run ci` of a task with a brokered secret, on a
