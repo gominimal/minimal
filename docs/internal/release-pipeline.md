@@ -590,7 +590,10 @@ artifact on every platform.
   as `/usr/local` on Fedora atomic, passes only when root owns it and its
   target passes the same check: the target and each parent directory of it up
   to `/`, with any link among them under the same rule. The check follows at
-  most 40 links, which ends a loop. The sticky bit does not count: it
+  most 40 links, which ends a loop.
+  The steps that install the egress classifier and the QUIC block helper write
+  into the same directory, so each runs the same check before it writes
+  anything there. Each stages its copy under an exclusive `mktemp` name. The sticky bit does not count: it
   only limits who can rename or remove an entry, and some macOS hosts set it
   on `/Library/PrivilegedHelperTools`.
   Both destinations pass on a stock host: `/Library/PrivilegedHelperTools` on

@@ -325,9 +325,12 @@ impl Plan {
         // Each block runs in a subshell of its own under `set -e`, so a step
         // that refuses ends its own block and not the steps after it
         // (#4115: a DNS step that refused skipped deny-all egress). No block
-        // reads what another one sets. The script ends with the status of the
-        // first block that failed, and the run reports each item.
-        script.push_str(STEP_STATUS_START);
+        // reads what another one sets. A block that writes into a root-owned
+        // directory checks that directory itself before it writes, so a
+        // directory one step refuses is refused by every step that writes
+        // there. The script ends with the status of the first block that
+        // failed, and the run reports each item.
+        let mut body = String::from(STEP_STATUS_START);
         let mut blocks: Vec<&str> = Vec::new();
         for item in ordered {
             let block = item.script.as_deref().unwrap_or_default();
@@ -335,14 +338,17 @@ impl Plan {
                 continue;
             }
             blocks.push(block);
-            script.push_str("\nset +e\n(\nset -e\n");
-            script.push_str(block);
+            body.push_str("\nset +e\n(\nset -e\n");
+            body.push_str(block);
             if !block.ends_with('\n') {
-                script.push('\n');
+                body.push('\n');
             }
-            script.push_str(STEP_STATUS_RECORD);
+            body.push_str(STEP_STATUS_RECORD);
         }
-        script.push_str(STEP_STATUS_END);
+        body.push_str(STEP_STATUS_END);
+        // The directory check's function, once, at the top level: every
+        // block's subshell inherits it.
+        script.push_str(&crate::resolver::with_root_dirs_function(&body));
         Some(script)
     }
 
@@ -1636,25 +1642,34 @@ pub(crate) mod linux {
             "# The egress classifier: its privileged step, from a root-owned copy of the\n\
              # bytes this binary carries, with no source identity (an un-enrolled host\n\
              # translates nothing; an association adds the reserved addresses later).\n\
-             mkdir -p {ANSWERER_PROGRAM_DIR}\n\
-             cat > {CLASSIFIER_PROGRAM_PATH}.new <<\\{CLASSIFIER_SCRIPT_HEREDOC}\n\
+             # The directory the copy lives in, and every directory on its path, must\n\
+             # be root's and closed to others before anything is written there.\n\
+             {root_dir}\
+             # The new copy is staged under an exclusive name, then renamed into place.\n\
+             classifier_new=$(mktemp \"{ANSWERER_PROGRAM_DIR}/.{CLASSIFIER_PROGRAM_NAME}.XXXXXX\")\n\
+             cat > \"$classifier_new\" <<\\{CLASSIFIER_SCRIPT_HEREDOC}\n\
              {CLASSIFIER_SCRIPT}\
              {CLASSIFIER_SCRIPT_HEREDOC}\n\
-             chmod 0755 {CLASSIFIER_PROGRAM_PATH}.new\n\
+             chmod 0755 \"$classifier_new\"\n\
              # The new copy stays only once its step has installed. A step that refuses\n\
              # (a connection-mark conflict, say) changes nothing, and the units below are\n\
              # not reached, so the copy they run goes back to the previous one (or away,\n\
-             # when there was none) and the next boot restores what this host had.\n\
+             # when there was none) and the next boot restores what this host had. The\n\
+             # previous copy waits under an exclusive name too; a .prev an earlier\n\
+             # release left is removed.\n\
              rm -f {CLASSIFIER_PROGRAM_PATH}.prev\n\
-             [ ! -e {CLASSIFIER_PROGRAM_PATH} ] || cp -p {CLASSIFIER_PROGRAM_PATH} \
-             {CLASSIFIER_PROGRAM_PATH}.prev\n\
-             mv -f {CLASSIFIER_PROGRAM_PATH}.new {CLASSIFIER_PROGRAM_PATH}\n\
+             classifier_prev=\n\
+             if [ -e {CLASSIFIER_PROGRAM_PATH} ]; then\n\
+             \x20 classifier_prev=$(mktemp \"{ANSWERER_PROGRAM_DIR}/.{CLASSIFIER_PROGRAM_NAME}.prev.XXXXXX\")\n\
+             \x20 cp -p {CLASSIFIER_PROGRAM_PATH} \"$classifier_prev\"\n\
+             fi\n\
+             mv -f \"$classifier_new\" {CLASSIFIER_PROGRAM_PATH}\n\
              if {CLASSIFIER_QUIET} {CLASSIFIER_PROGRAM_PATH} --user '{operator}'{mask}; then\n\
-             \x20 rm -f {CLASSIFIER_PROGRAM_PATH}.prev\n\
+             \x20 [ -z \"$classifier_prev\" ] || rm -f \"$classifier_prev\"\n\
              else\n\
              \x20 classifier_status=$?\n\
-             \x20 if [ -e {CLASSIFIER_PROGRAM_PATH}.prev ]; then\n\
-             \x20   mv -f {CLASSIFIER_PROGRAM_PATH}.prev {CLASSIFIER_PROGRAM_PATH}\n\
+             \x20 if [ -n \"$classifier_prev\" ]; then\n\
+             \x20   mv -f \"$classifier_prev\" {CLASSIFIER_PROGRAM_PATH}\n\
              \x20 else\n\
              \x20   rm -f {CLASSIFIER_PROGRAM_PATH}\n\
              \x20 fi\n\
@@ -1749,7 +1764,9 @@ pub(crate) mod linux {
              no:*) ;;\n\
              *'{PLACE_NO_HOLDER}'*) ;;\n\
              *) echo '{note}' ;;\n\
-             esac\n"
+             esac\n",
+            root_dir =
+                crate::resolver::root_dir_steps(ANSWERER_PROGRAM_DIR, "root", CLASSIFIER_WHAT),
         )
     }
 
@@ -1876,27 +1893,44 @@ pub(crate) mod linux {
     const CLASSIFIER_QUIET: &str = "MINIMAL_CLASSIFIER_QUIET=1";
 
     /// The QUIC block helper's block: the classifier step's helper-only
-    /// mode, from a staged copy of the bytes this binary carries. The copy
-    /// the boot unit runs is left alone, and the staged copy is removed
-    /// whether the step installs or refuses. The block then ends with the
-    /// step's status, which [`Plan::script`] records like any block's.
+    /// mode, from a copy of the bytes this binary carries staged under an
+    /// exclusive name, once the directory it is staged in and every
+    /// directory on its path have passed the root-owned check. The copy the
+    /// boot unit runs is left alone, and the staged copy is removed whether
+    /// the step installs or refuses. The block then ends with the step's
+    /// status, which [`Plan::script`] records like any block's.
     fn quic443_helper_steps(operator: &str) -> String {
-        let staged = format!("{CLASSIFIER_PROGRAM_PATH}.quic443");
         format!(
             "# The QUIC block helper and its sudoers rule, from the egress classifier's\n\
              # step in its helper-only mode. It runs ahead of the classifier step. The\n\
-             # staged copy is removed whether the step installs or fails.\n\
-             mkdir -p {ANSWERER_PROGRAM_DIR}\n\
-             cat > {staged} <<\\{CLASSIFIER_SCRIPT_HEREDOC}\n\
+             # directory the step is staged in, and every directory on its path, must be\n\
+             # root's and closed to others first. The staged copy is removed whether the\n\
+             # step installs or fails.\n\
+             {root_dir}\
+             quic443_staged=$(mktemp \"{ANSWERER_PROGRAM_DIR}/.{CLASSIFIER_PROGRAM_NAME}.quic443.XXXXXX\")\n\
+             cat > \"$quic443_staged\" <<\\{CLASSIFIER_SCRIPT_HEREDOC}\n\
              {CLASSIFIER_SCRIPT}\
              {CLASSIFIER_SCRIPT_HEREDOC}\n\
-             chmod 0755 {staged}\n\
+             chmod 0755 \"$quic443_staged\"\n\
              quic443_status=0\n\
-             {CLASSIFIER_QUIET} {staged} --user '{operator}' --quic443-helper-only || quic443_status=$?\n\
-             rm -f {staged}\n\
-             exit \"$quic443_status\"\n"
+             {CLASSIFIER_QUIET} \"$quic443_staged\" --user '{operator}' --quic443-helper-only || quic443_status=$?\n\
+             rm -f \"$quic443_staged\"\n\
+             exit \"$quic443_status\"\n",
+            root_dir =
+                crate::resolver::root_dir_steps(ANSWERER_PROGRAM_DIR, "root", QUIC443_HELPER_WHAT),
         )
     }
+
+    /// What a refusal of the QUIC block helper's directory says was not
+    /// installed.
+    const QUIC443_HELPER_WHAT: &str = "the QUIC block helper";
+
+    /// What a refusal of the classifier step's directory says was not
+    /// installed.
+    const CLASSIFIER_WHAT: &str = "deny-all egress enforcement";
+
+    /// The classifier copy's file name, which its staged names start with.
+    const CLASSIFIER_PROGRAM_NAME: &str = "install-host-classifier.sh";
 
     /// The classifier item and the QUIC block helper item over this host's
     /// reads, in that order.
@@ -3845,7 +3879,7 @@ mod tests {
             assert!(
                 item.script
                     .as_deref()
-                    .is_some_and(|block| block.contains(crate::resolver::CLASSIFIER_PROGRAM_PATH)),
+                    .is_some_and(|block| block.contains("--quic443-helper-only")),
                 "the step is the classifier step's helper-only mode"
             );
             let summary = Plan {
@@ -3925,6 +3959,24 @@ mod tests {
             1,
             "one classifier step: {run}"
         );
+    }
+
+    /// The classifier step's staged and kept copies left in `dir`: the
+    /// exclusive names the helper and classifier blocks make, and the
+    /// `.prev` an earlier release used.
+    fn staged_copies(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| {
+                        name.starts_with(".install-host-classifier.sh.")
+                            || name.ends_with(".prev")
+                            || name.ends_with(".new")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// A host where the classifier step and the QUIC block helper are both
@@ -4025,8 +4077,9 @@ mod tests {
             "the classifier step ran and refused: {stderr}"
         );
         assert!(
-            !lib.join("install-host-classifier.sh.quic443").exists(),
-            "the helper's staged copy is removed"
+            staged_copies(&lib).is_empty(),
+            "the helper's staged copy is removed: {:?}",
+            staged_copies(&lib)
         );
         assert!(
             !lib.join("install-host-classifier.sh").exists(),
@@ -4124,8 +4177,187 @@ mod tests {
             "the script ends with the helper step's status: {stderr}"
         );
         assert!(
-            !lib.join("install-host-classifier.sh.quic443").exists(),
-            "the helper's staged copy is removed"
+            staged_copies(&lib).is_empty(),
+            "the helper's staged copy is removed: {:?}",
+            staged_copies(&lib)
+        );
+    }
+
+    /// The whole finalize-install script for the three items that write
+    /// into the program directory: the names item with its DNS service
+    /// copy, the classifier step and the QUIC block helper. Every host path
+    /// is moved under `root`, and `lib` stands for the program directory.
+    /// The classifier step is stubbed: its run marks `marks/classifier`,
+    /// its helper-only run `marks/quic443`.
+    fn writing_blocks_script(
+        root: &std::path::Path,
+        lib: &std::path::Path,
+        marks: &std::path::Path,
+    ) -> String {
+        use crate::resolver::{ANSWERER_PROGRAM_DIR, AnswererInstall, CLASSIFIER_SCRIPT};
+        use sha2::Digest as _;
+        let at = |path: &str| root.join(path).display().to_string();
+        let source = root.join("src/minzoned");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let bytes = b"the DNS service program\n";
+        std::fs::write(&source, bytes).unwrap();
+        let install = AnswererInstall {
+            operator: "alice".to_string(),
+            operator_uid: 1000,
+            channel: at("run/minimal/answerer.sock"),
+            channel_dir: at("run/minimal"),
+            source: source.display().to_string(),
+            sha256: hex::encode(sha2::Sha256::digest(bytes)),
+            bundle: Vec::new(),
+            requirement: None,
+            controls: vec![at("state/control.sock")],
+        };
+        let names = names_item(
+            crate::resolver::NamesVerdict::Missing {
+                facts: vec!["the resolver is not configured".to_string()],
+                install: Some(install),
+            },
+            15353,
+        );
+        let sock = root.join("home/alice/ssh.sock");
+        let [classifier, helper] =
+            classifier_and_quic443_helper_missing(sock.to_str().expect("the temp root is UTF-8"));
+        let stub = format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+             \x20 if [ \"$arg\" = --quic443-helper-only ]; then : > '{}'; exit 0; fi\n\
+             done\n\
+             : > '{}'\n\
+             exit 0\n",
+            marks.join("quic443").display(),
+            marks.join("classifier").display()
+        );
+        Plan {
+            items: vec![names, classifier, helper],
+        }
+        .script()
+        .expect("a script while items are missing")
+        .replace(CLASSIFIER_SCRIPT, &stub)
+        .replace(ANSWERER_PROGRAM_DIR, &lib.display().to_string())
+        .replace("/etc/systemd/system", &at("units"))
+        .replace("/var/lib/minimal", &at("var"))
+        .replace("/sys/class/net", &at("sys"))
+    }
+
+    /// Every file under `dir`, with its mode and length, and `dir`'s own
+    /// mode: what a step that writes there would change.
+    fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut out = Vec::new();
+        let mut walk = vec![dir.to_path_buf()];
+        while let Some(at) = walk.pop() {
+            let meta = std::fs::symlink_metadata(&at).unwrap();
+            out.push((at.display().to_string(), meta.mode(), meta.len()));
+            if meta.is_dir() {
+                for entry in std::fs::read_dir(&at).unwrap() {
+                    walk.push(entry.unwrap().path());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// #4120 review: a program directory that group or others can write is
+    /// refused by every step that writes into it, not only the DNS step.
+    /// The whole script runs, the directory is exactly as it was before,
+    /// and each writing step says it refused and what it did not install.
+    #[test]
+    fn every_step_refuses_a_writable_program_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for mode in [0o775, 0o777] {
+            let root = tempfile::tempdir().expect("a temp dir");
+            let base = root.path().canonicalize().expect("the temp dir resolves");
+            let lib = base.join("lib");
+            let marks = base.join("marks");
+            let bin = base.join("bin");
+            for dir in [&lib, &marks, &bin, &base.join("units"), &base.join("var")] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::write(lib.join("install-host-classifier.sh"), "the copy before\n").unwrap();
+            std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(mode)).unwrap();
+            let script = writing_blocks_script(&base, &lib, &marks);
+            let before = snapshot(&lib);
+            let output = crate::resolver::tests::run_confined(&base, &bin, &script);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                snapshot(&lib),
+                before,
+                "no step creates, stages or writes anything in a {mode:o} directory: {stderr}"
+            );
+            for what in [
+                "Minimal's DNS service",
+                "the QUIC block helper",
+                "deny-all egress enforcement",
+            ] {
+                assert!(
+                    stderr.contains(&format!(
+                        "minimal: {lib}, on the path to {lib}, is not a root-owned directory \
+                         closed to group and other writes; {what} was not installed\n",
+                        lib = lib.display()
+                    )),
+                    "the step that installs {what} refuses the {mode:o} directory: {stderr}"
+                );
+            }
+            assert!(
+                !marks.join("classifier").exists() && !marks.join("quic443").exists(),
+                "neither classifier run starts: {stderr}"
+            );
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+        }
+    }
+
+    /// #4115 for every writing step: with the program directory behind a
+    /// root-owned link to a closed directory (Fedora atomic's
+    /// `/usr/local -> ../var/usrlocal`), no step refuses the directory, and
+    /// the classifier step and the QUIC block helper install through it.
+    #[test]
+    fn every_step_accepts_a_program_directory_behind_a_root_owned_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("a temp dir");
+        let base = root.path().canonicalize().expect("the temp dir resolves");
+        let real = base.join("var/usrlocal/lib/minimal");
+        let marks = base.join("marks");
+        let bin = base.join("bin");
+        for dir in [&real, &marks, &bin, &base.join("usr"), &base.join("units")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [
+            "var",
+            "var/usrlocal",
+            "var/usrlocal/lib",
+            "var/usrlocal/lib/minimal",
+            "usr",
+        ] {
+            std::fs::set_permissions(base.join(dir), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink("../var/usrlocal", base.join("usr/local")).unwrap();
+        let lib = base.join("usr/local/lib/minimal");
+        let script = writing_blocks_script(&base, &lib, &marks);
+        let output = crate::resolver::tests::run_confined(&base, &bin, &script);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains(", on the path to "),
+            "no step refuses the linked directory: {stderr}"
+        );
+        assert!(
+            marks.join("quic443").exists(),
+            "the helper installs: {stderr}"
+        );
+        assert!(
+            marks.join("classifier").exists() && real.join("install-host-classifier.sh").exists(),
+            "the classifier step installs its copy through the link: {stderr}"
+        );
+        assert!(
+            staged_copies(&real).is_empty(),
+            "{:?}",
+            staged_copies(&real)
         );
     }
 
@@ -4980,9 +5212,10 @@ mod tests {
     #[test]
     fn classifier_step_places_the_daemon_on_every_start() {
         use crate::resolver::{
-            CLASSIFIER_PROGRAM_PATH, CLASSIFIER_SCRIPT, CLASSIFIER_SCRIPT_HEREDOC,
-            CLASSIFIER_TREE_RECORD, CLASSIFIER_UNIT_SERVICE_PATH, LEGACY_PLACE_UNIT_PATH_PATH,
-            LEGACY_PLACE_UNIT_SERVICE_PATH, PLACE_UNIT_SERVICE_PATH, PLACE_UNIT_SOCKET_PATH,
+            ANSWERER_PROGRAM_DIR, CLASSIFIER_PROGRAM_PATH, CLASSIFIER_SCRIPT,
+            CLASSIFIER_SCRIPT_HEREDOC, CLASSIFIER_TREE_RECORD, CLASSIFIER_UNIT_SERVICE_PATH,
+            LEGACY_PLACE_UNIT_PATH_PATH, LEGACY_PLACE_UNIT_SERVICE_PATH, PLACE_UNIT_SERVICE_PATH,
+            PLACE_UNIT_SOCKET_PATH,
         };
         use linux::{
             Cgroup2Mount, ClassifierFacts, DAEMON_RUNNING_NOTE, PLACE_NO_HOLDER,
@@ -5008,10 +5241,17 @@ mod tests {
         );
         let script = item.script.expect("a missing item carries its block");
         for line in [
-            format!("cat > {CLASSIFIER_PROGRAM_PATH}.new <<\\{CLASSIFIER_SCRIPT_HEREDOC}\n"),
+            format!(
+                "minimal_root_dirs \"{ANSWERER_PROGRAM_DIR}\" \"deny-all egress enforcement\"\n"
+            ),
+            format!(
+                "classifier_new=$(mktemp \"{ANSWERER_PROGRAM_DIR}/.install-host-classifier.sh.\
+                 XXXXXX\")\n"
+            ),
+            format!("cat > \"$classifier_new\" <<\\{CLASSIFIER_SCRIPT_HEREDOC}\n"),
             format!("{CLASSIFIER_SCRIPT}{CLASSIFIER_SCRIPT_HEREDOC}\n"),
-            format!("chmod 0755 {CLASSIFIER_PROGRAM_PATH}.new\n"),
-            format!("mv -f {CLASSIFIER_PROGRAM_PATH}.new {CLASSIFIER_PROGRAM_PATH}\n"),
+            "chmod 0755 \"$classifier_new\"\n".to_string(),
+            format!("mv -f \"$classifier_new\" {CLASSIFIER_PROGRAM_PATH}\n"),
             format!(
                 "if MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
             ),
@@ -5265,13 +5505,11 @@ mod tests {
             );
         }
         assert!(!units.join("minimald-place.socket").exists());
+        let dir = copy.parent().expect("the copy has a directory");
         assert!(
-            !copy.with_extension("sh.new").exists(),
-            "no staged copy is left"
-        );
-        assert!(
-            !copy.with_extension("sh.prev").exists(),
-            "no kept copy is left"
+            staged_copies(dir).is_empty(),
+            "no staged or kept copy is left: {:?}",
+            staged_copies(dir)
         );
         assert!(
             !root.path().join("var/finalize-install-classifier").exists(),
@@ -5310,9 +5548,11 @@ mod tests {
             installing,
             "an installed step replaces the copy"
         );
+        let dir = copy.parent().expect("the copy has a directory");
         assert!(
-            !copy.with_extension("sh.prev").exists(),
-            "no kept copy is left"
+            staged_copies(dir).is_empty(),
+            "no kept copy is left: {:?}",
+            staged_copies(dir)
         );
         assert!(
             !units.join("minimald-place.path").exists(),
