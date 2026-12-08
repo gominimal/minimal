@@ -32318,3 +32318,32 @@ fn at_risk_rows_escape_control_characters() {
         );
     }
 }
+
+// A task entry's expansion carries the state key its declared task
+// hydrates, whether `[tasks.x]` or `[defaults.task]` sets it.
+#[test]
+fn a_task_entrys_expansion_carries_its_declared_state_key() {
+    for toml in [
+        "[tasks.x]\nexec = [\"true\"]\nstate_key = \"k\"\n",
+        "[defaults.task]\nstate_key = \"k\"\n\n[tasks.x]\nexec = [\"true\"]\n",
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let declared = task::declared_task(root, "x").expect("the task is declared");
+        let expanded = crate::session_box_expansion(
+            root,
+            Some("x"),
+            true,
+            &crate::SelectedLoadouts::default(),
+        )
+        .expect("the entry expands")
+        .expect("the project declares the entry");
+        assert_eq!(declared.state_key.as_deref(), Some("k"), "{toml}");
+        assert_eq!(
+            expanded.spec.get("state_key").and_then(toml::Value::as_str),
+            declared.state_key.as_deref(),
+            "{toml}"
+        );
+    }
+}
