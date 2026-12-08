@@ -10206,7 +10206,7 @@ mod tests {
         assert!(!with_github_sign_in(facts, &github, &none).github_grant);
         // A service that is not the sign-in, or no proxy, reads no keychain.
         let other = vec![
-            "anthropic-oauth-token".to_string(),
+            "claude-code-oauth-token".to_string(),
             "claude-code".to_string(),
         ];
         assert!(with_github_sign_in(facts, &other, &Unreadable).github_grant);
