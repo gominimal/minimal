@@ -17,8 +17,12 @@ pub(crate) enum AtRiskState {
     /// since activation. Destroy proceeds without a prompt.
     Clean,
     /// At-risk work, with the rendered listing lines to print above the
-    /// confirm.
-    Dirty(Vec<String>),
+    /// confirm. `files_at_risk` is false when the only work at risk is
+    /// commits that no remote has, so the refusal names commits, not files.
+    Dirty {
+        lines: Vec<String>,
+        files_at_risk: bool,
+    },
     /// The state could not be determined: gate, but without a listing.
     Unknowable,
     /// The daemon tried to check the files and said what failed: gate, and
@@ -70,8 +74,10 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
     /// Cap on listing rows, matching the shell-exit prompt's.
     const ROWS_SHOWN: usize = 10;
     fn push_capped(rows: &[String], out: &mut Vec<String>) {
+        // A row names a file in the box, so its control characters are
+        // escaped before any surface prints it.
         for row in rows.iter().take(ROWS_SHOWN) {
-            out.push(format!("  {row}"));
+            out.push(format!("  {}", escape_controls(row)));
         }
         if rows.len() > ROWS_SHOWN {
             out.push(format!("  ... and {} more", rows.len() - ROWS_SHOWN));
@@ -100,7 +106,10 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
                     "{unpushed_commits} commit{s} not pushed to any remote"
                 ));
             }
-            AtRiskState::Dirty(lines)
+            AtRiskState::Dirty {
+                lines,
+                files_at_risk: !uncommitted.is_empty(),
+            }
         }
         Some(R::ChangedSinceActivation { rows }) => {
             if rows.is_empty() {
@@ -118,7 +127,10 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
                 "{n} {noun} {verb} from activation (may include committed work):"
             )];
             push_capped(&rows, &mut lines);
-            AtRiskState::Dirty(lines)
+            AtRiskState::Dirty {
+                lines,
+                files_at_risk: true,
+            }
         }
     }
 }
@@ -395,8 +407,13 @@ pub struct BoxRunningRefusal {
 enum RmRefusalCause {
     /// The box is running.
     Running,
-    /// The box has changed files, and no person was there to confirm.
-    ChangedFiles,
+    /// The box has work that removing it deletes, and no person was there
+    /// to confirm. Holds the at-risk lines the prompt would have shown, and
+    /// whether any of them is a file rather than only unpushed commits.
+    WorkAtRisk {
+        lines: Vec<String>,
+        files_at_risk: bool,
+    },
     /// The box's files could not be checked, and no person was there to
     /// confirm. Holds what failed, when the daemon said.
     Unchecked(Option<CheckFailure>),
@@ -414,11 +431,20 @@ impl BoxRunningRefusal {
         }
     }
 
-    /// The headless refusal for the box `target`, which has changed files.
-    pub(crate) fn changed_files(target: impl Into<String>) -> Self {
+    /// The headless refusal for the box `target`, which has the work at
+    /// risk that `lines` lists. `files_at_risk` is false when that work is
+    /// only commits that no remote has.
+    pub(crate) fn work_at_risk(
+        target: impl Into<String>,
+        lines: Vec<String>,
+        files_at_risk: bool,
+    ) -> Self {
         Self {
             target: target.into(),
-            cause: RmRefusalCause::ChangedFiles,
+            cause: RmRefusalCause::WorkAtRisk {
+                lines,
+                files_at_risk,
+            },
         }
     }
 
@@ -441,12 +467,26 @@ impl std::fmt::Display for BoxRunningRefusal {
                 "{target} is running. Stop it with min box stop {target}, \
                  or remove it now with min box rm {target} --force."
             ),
-            RmRefusalCause::ChangedFiles => write!(
-                f,
-                "{target} has changed files, so it was not removed. \
-                 Removing it deletes them. \
-                 Run min box rm {target} --force to remove it anyway."
-            ),
+            RmRefusalCause::WorkAtRisk {
+                lines,
+                files_at_risk,
+            } => {
+                // Only unpushed commits: no file has changed, so the
+                // headline names the commits.
+                let what = if *files_at_risk {
+                    "changed files"
+                } else {
+                    "commits not pushed to any remote"
+                };
+                writeln!(
+                    f,
+                    "{target} has {what}, so it was not removed. Removing it deletes them."
+                )?;
+                for line in lines {
+                    writeln!(f, "{line}")?;
+                }
+                write!(f, "Run min box rm {target} --force to remove it anyway.")
+            }
             RmRefusalCause::Unchecked(failure) => {
                 write!(
                     f,
@@ -490,7 +530,7 @@ pub(crate) fn box_rm_request(id: boxes::SessionId, force: bool) -> minimald_rpc:
 
 /// The error for a daemon answer to a verb on the box `target` names. A
 /// box removed after its address resolved is the not-found refusal.
-fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
+pub(crate) fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
     if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
         BoxAddressRefusal::NotFound {
             address: target.to_owned(),
@@ -684,7 +724,7 @@ pub(crate) fn rm_gate(
         Ok(DestroyGate::Confirm) => {
             let unchecked = format!("The files of {target} could not be checked for changes.");
             let lines = match at_risk {
-                AtRiskState::Dirty(lines) => lines.clone(),
+                AtRiskState::Dirty { lines, .. } => lines.clone(),
                 AtRiskState::Unreadable(failure) => vec![unchecked, failure.sentence()],
                 _ => vec![unchecked],
             };
@@ -696,7 +736,10 @@ pub(crate) fn rm_gate(
             }
         }
         Err(_) => Err(match at_risk {
-            AtRiskState::Dirty(_) => BoxRunningRefusal::changed_files(target),
+            AtRiskState::Dirty {
+                lines,
+                files_at_risk,
+            } => BoxRunningRefusal::work_at_risk(target, lines.clone(), *files_at_risk),
             AtRiskState::Unreadable(failure) => {
                 BoxRunningRefusal::unchecked(target, Some(failure.clone()))
             }

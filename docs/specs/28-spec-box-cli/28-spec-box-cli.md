@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-12-02
+updated: 2026-12-07
 ---
 
 # BCLI — The box grammar (`min box`, the type nouns, and the migration from the session verbs)
@@ -103,6 +103,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF `min box attach`, `min session attach` or `min box resume` resumes a `pty_enabled` box while a running box on its host holds its name THEN THE SYSTEM SHALL report BOX-025's refusal. It SHALL exit 2 and name the running box. It SHALL check in the order BOX-025 states. Its hint offers to rename the running box with `min box rename`, or to resume this box by its `box_id` after renaming it. The hint also notes that another box can hold a volume this box declares. The volumes spec proposed in gominimal/minimal#1990 (BVOL) defines that refusal and its exit code.
     tier:   T0
     verify: cargo nextest run -p minimal resume_name_conflict_exit2_names_holder
+  - WHERE `min box resume` runs with `--detach` THE SYSTEM SHALL resume a stopped or exited box whose spec sets `pty_enabled` as BOX-025 defines. It SHALL NOT attach a terminal, and SHALL exit 0 once the box runs. It SHALL NOT need a client TTY. It SHALL leave a running box as it is and exit 0. It SHALL report the other refusals of BCLI-007 and BCLI-009 as `min box resume` reports them.
+    <!-- a script that only execs into a session box has no other way to start it after a stop: `min box exec` does not start a box (BCLI-053), and `min box restart` needs `lifetime = "until_stopped"` (BCLI-074). The daemon resumes with no client attached, with an attach's resume checks and events, and starts the box as a restart does -->
+    tier:   T0
+    verify: cargo nextest run -p minimal resume_detached_finds_stopped_pty_and_running_boxes
 
 - **BCLI-009** IF `min box attach`, `min session attach` or `min box resume` targets a stopped or exited box whose spec does not set `pty_enabled` THEN THE SYSTEM SHALL report BOX-030's refusal. It SHALL exit 2 and choose the hint by `lifetime`. The hint names `min box restart <box>` for a box whose spec sets `lifetime = "until_stopped"`, and `min box run <entry>` for a box that runs to completion. It SHALL check in the order BOX-025 states. So a non-PTY resume whose name a running box holds reports this refusal, and not BCLI-007's name hint.
   <!-- the refusal itself is BOX-030's. The hint follows `lifetime`, not type: design principle 8 (L338). Re-establishing an enrolled box's identity belongs to the identity plane and composes with this (see Design reasoning) -->
@@ -616,6 +620,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- the presentation half of BOX-149's exec operation; the architecture's exit-code table puts the state refusal under 2 and the `exec_enabled` refusal under 5 (L363, L366) -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_exec_runs_command_and_exits_with_its_code
+  - IF `min box exec` targets a stopped or exited box whose spec sets `pty_enabled` THEN THE SYSTEM SHALL name `min box resume --detach <box>` in its refusal. It SHALL NOT start the box.
+    <!-- the hint names the command BCLI-007's `--detach` form gives a script. The exec itself does not start the box, so a script loop does not bring back a box the user stopped, and an exec does not run hooks or bind ports as a side effect -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_exec_refusal_names_resume_detached_for_a_box_that_can_resume
   - WHERE `min box exec` runs with `-t` THE SYSTEM SHALL request a PTY exec as BOX-149 defines and print its exec id to stderr. It SHALL write nothing but the exec's output to stdout.
     tier:   T0
     verify: cargo nextest run -p minimal box_exec_tty_prints_exec_id_to_stderr

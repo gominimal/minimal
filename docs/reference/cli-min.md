@@ -618,13 +618,24 @@ exits. `min session attach` is the same command for session boxes only.
 ### `box resume`
 
 ```
-min box resume <BOX>
+min box resume [--detach] <BOX>
 ```
 
 Starts a stopped or exited box that has a terminal again, from the spec it
 was created with, and attaches this terminal to it. The command refuses a box
 that is not stopped or exited. To attach to a running box, use
 `min box attach`.
+
+| Flag | Description |
+|------|-------------|
+| `--detach` | Start the box and return with exit code 0 once it runs, without attaching. It works without a terminal on stdin. When the box runs already, the command leaves it as it is and exits 0 |
+
+A script that runs commands in a box with `min box exec` starts the box
+first, because `min box exec` refuses a box that is not running:
+
+```
+min box resume --detach web && min box exec web -- make test
+```
 
 ### `box restart`
 
@@ -744,6 +755,10 @@ no notice and exits 254, as an attach the daemon ends does. With
 
 `min box show <BOX>` lists the box's running commands with their exec ids.
 `min box logs <BOX> --exec <ID>` shows what one of them printed.
+
+The command refuses a box that is not running, and exits with code 2. It does
+not start the box. When the box stopped or exited and has a terminal, the
+refusal names `min box resume --detach <BOX>`, which starts it.
 
 ### `box rm`
 

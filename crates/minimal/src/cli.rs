@@ -876,12 +876,14 @@ pub enum BoxCommand {
     /// stopped or exited box, which starts again. --exec attaches to a
     /// command that min box exec -t started.
     Attach(BoxAttachArgs),
-    /// Start a stopped box again and attach this terminal to it
+    /// Start a stopped box again, and attach this terminal to it unless --detach
     ///
     /// It works on a stopped or exited box that has a terminal. The box
     /// starts from the spec it was created with. min refuses a box that is
     /// not stopped or exited. To attach to a running box, use min box
-    /// attach.
+    /// attach. --detach starts the box and returns without attaching, and
+    /// needs no terminal. With --detach, a box that runs already is left as
+    /// it is.
     Resume(BoxResumeArgs),
     /// Create a box from an entry of minimal.toml
     ///
@@ -1293,7 +1295,7 @@ pub struct BoxAttachArgs {
     pub exec: Option<String>,
 }
 
-// BCLI-007, BCLI-009: `min box resume <box>`.
+// BCLI-007, BCLI-009: `min box resume <box> [--detach]`.
 #[derive(Debug, Args)]
 pub struct BoxResumeArgs {
     /// The box: its name, its id or the start of its id
@@ -1301,6 +1303,12 @@ pub struct BoxResumeArgs {
     /// You can also name the box as provider/host/name.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
+    /// Start the box and return without attaching
+    ///
+    /// min needs no terminal, and exits 0 once the box runs. A box that
+    /// runs already is left as it is, and min exits 0.
+    #[arg(long)]
+    pub detach: bool,
 }
 
 // BOX-019 (BCLI-060, BCLI-004): `min box rm <box> [--force]`.
@@ -1396,6 +1404,9 @@ pub enum BoxExecRefusal {
         target: String,
         /// The box's state as its host names it, such as `stopped`.
         state: String,
+        /// The box is stopped or exited and has a terminal, so
+        /// `min box resume --detach` starts it (BCLI-053).
+        resumable: bool,
     },
     /// The box's spec sets `[io] exec_enabled = false`. Exit 5.
     ExecDisabled {
@@ -1412,6 +1423,9 @@ pub enum BoxExecRefusal {
     StoppedBeforeStart {
         /// The box as the user named it.
         target: String,
+        /// The box is stopped or exited and has a terminal, so
+        /// `min box resume --detach` starts it (BCLI-053).
+        resumable: bool,
     },
     /// The box's host could not apply the box's network rules to the
     /// command, so the command never started. Exit 5.
@@ -1461,11 +1475,19 @@ impl std::fmt::Display for BoxExecRefusal {
                  Stdin is not a terminal. Run `min box exec {target} -- <command>` \
                  without -t, or run it from a terminal."
             ),
-            // BOX-149, BCLI-053: the refusal names the box's state.
-            Self::NotRunning { target, state } => write!(
-                f,
-                "{target} is {state}. Only a running box can run a command."
-            ),
+            // BOX-149, BCLI-053: the refusal names the box's state, and
+            // the command that starts a box that can resume.
+            Self::NotRunning {
+                target,
+                state,
+                resumable,
+            } => {
+                write!(
+                    f,
+                    "{target} is {state}. Only a running box can run a command."
+                )?;
+                write_resume_hint(f, target, *resumable)
+            }
             Self::ExecDisabled { target } => write!(
                 f,
                 "{target} does not allow exec (its spec sets [io] exec_enabled = false)."
@@ -1474,8 +1496,9 @@ impl std::fmt::Display for BoxExecRefusal {
                 f,
                 "{target} does not allow exec: its spec cannot be read, so exec stays off."
             ),
-            Self::StoppedBeforeStart { target } => {
-                write!(f, "{target} stopped before the command started.")
+            Self::StoppedBeforeStart { target, resumable } => {
+                write!(f, "{target} stopped before the command started.")?;
+                write_resume_hint(f, target, *resumable)
             }
             Self::NetworkRulesNotApplied { target, cause } => write!(
                 f,
@@ -1488,6 +1511,21 @@ impl std::fmt::Display for BoxExecRefusal {
 }
 
 impl std::error::Error for BoxExecRefusal {}
+
+/// The sentence a `min box exec` refusal for a box that can resume ends
+/// with: the command that starts the box `target` (BCLI-053). Nothing when
+/// the box cannot resume.
+fn write_resume_hint(
+    f: &mut std::fmt::Formatter<'_>,
+    target: &str,
+    resumable: bool,
+) -> std::fmt::Result {
+    if resumable {
+        write!(f, " Run `min box resume --detach {target}` to start it.")
+    } else {
+        Ok(())
+    }
+}
 
 /// A refusal of `min box stop`, `min box logs` or `min box wait` with
 /// `--exec <id>` (BCLI-055, BCLI-056, BCLI-057): the text is not an exec
