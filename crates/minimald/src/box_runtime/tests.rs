@@ -7799,18 +7799,26 @@ fn argv_entrypoint_env(
 #[test]
 fn an_argv_entrypoint_gets_the_box_connection_environment() {
     use crate::box_actor::entrypoint_env;
-    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+    use mfile::spec::{BoxSpec, SpecFlags};
     use std::sync::Arc;
 
     const SEALED: &str = "v1.sealed-to-this-host";
-    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
-    spec.entrypoint = Entrypoint::Exec(vec![
-        "/bin/sh".to_string(),
-        "-c".to_string(),
-        "env".to_string(),
-    ]);
-    spec.pty_enabled = false;
-    spec.lifetime = mfile::spec::Lifetime::UntilComplete;
+    // A task box's spec as a run stamps it: the task's command is the
+    // box's first process.
+    let spec = BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "ci",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "env".to_string(),
+            ]),
+        },
+        SpecFlags::default(),
+    );
+    assert_eq!(spec.lifetime, mfile::spec::Lifetime::UntilComplete);
     let launch = LaunchSpec {
         spec: Some(Arc::new(spec)),
         for_hooks: false,
