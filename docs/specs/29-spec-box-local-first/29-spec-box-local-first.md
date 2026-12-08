@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-12-04
+updated: 2026-12-08
 ---
 
 # BOX — Box — one record and one spec for every session and task on a stock install
@@ -648,6 +648,20 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF a variable of a selected loadout has the name of a grant of a layer or of any loadout THEN THE SYSTEM SHALL refuse the expansion with exit 3 before it leaves any loadout grant out.
     tier:   T0
     verify: cargo nextest run -p mfile loadout_variable_named_like_grant_refused_exit3
+  - IF the expanded spec declares a credentialed upstream, and a run's declared `env_vars` name a variable that the box sets for its proxy or its git credential helper, THEN THE SYSTEM SHALL refuse the run with exit 3, name the variable, and create nothing.
+    tier:   T0
+    verify: cargo nextest run -p minimal task_run_refuses_a_variable_its_credentialed_box_keeps
+    verify: cargo nextest run -p minimal task_run_refuses_a_variable_named_like_its_secret
+    verify: cargo nextest run -p minimal a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable
+    <!-- unwanted; the run's command is the box's first process, so it starts with the box's proxy and git variables, and a run variable of the same name would replace them in silence. One list of these names serves the client's refusal and the box host's environment. A box with no credentialed upstream sets none of them, so a run may set them -->
+
+- **BOX-245** THE SYSTEM SHALL start a box's first process from the run command its stored spec names, or from the login shell when the spec names none, through one launch path for every box, so that the process gets the box's environment, trust store, sealed values and egress steering. A run's own variables SHALL NOT replace a variable the box sets for its network or its credentials, and no launch decision SHALL read the Box Type's name or root.
+  tier:     none
+  verify:   none, the launch path is shared by construction and BOX-243's run sub-requirement pins the variables
+  <!-- ubiquitous; a task box is a box, not a box nested in another, so its command gets what the box holds: on a VM-backed host with `host_ip` egress, the sealed token, the proxy root certificate and the steering. A native host has no proxy, so it delivers none of them -->
+  - WHEN the box host reads a spec stored before run commands existed THE SYSTEM SHALL read it as the release that stored it meant.
+    tier:   none
+    verify: none, a read of legacy stored data with no new behaviour to observe
     <!-- unwanted; a grant that BOX-241 would leave out still holds its name against a loadout's variable -->
   - WHERE two sealed grants of one name come from the layers, THE SYSTEM SHALL keep the declared grant, leave out the derived one and say so.
     tier:   T0
@@ -846,7 +860,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   | `[args]` (BOX-052) | top level | permanent |
   | `[project]`, one key `name` (BOX-214) | top level | permanent |
   | `args` (BOX-052) | a task entry | permanent |
-  | `state_key` (BOX-051) | `[defaults.task]` | task-only with today's meaning, retired when Box Volumes land, a volume replacing it |
+  | `state_key` (BOX-051) | `[defaults.task]` | a box attribute (`execution.state_key`) that backs `/state` for any box whose spec carries it, whatever its type; with no key, `/state` belongs to the box and goes with its record; retired when Box Volumes land, a volume replacing it |
   | `authorities`, `inject` (BOX-071) | a `source = "store"` entry in `[secrets]` | written by expansion from the client's `[secret-store-rules]`, never by the project |
 
 - **BOX-079** THE SYSTEM SHALL accept `[network] mode` values `none`, `host_ip` and `own_ip`, and accept for one release the legacy spellings `no-net`, `host-net` and `own-ip` that NET-037 names for the `--network` flag, printing a hint naming the new value and writing the new value, never the legacy spelling, into the expanded spec and its projection.
@@ -874,7 +888,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
 
 
 - **BOX-185** WHEN a `min` command that waits for a box sees it end after its entrypoint started, or `min box wait` finds it already ended, whether its entrypoint exited with any code, it timed out, it ran out of memory or it was stopped, THE SYSTEM SHALL copy each path that its expanded spec's `[[file_exports]]` declares, from `/workbench/<path>` in the box's retained filesystem (BOX-017) to the same `<path>` under the project root, from the client, before the command exits. The commands that wait are an attached `min task run` or `min box run`, `min box attach`, a `min box start` that attaches, and `min box wait`.
-  <!-- event-driven; decided 2026-11-12 and 2026-11-13 (gominimal/minimal#2668, gominimal/arch#180 ruling 1): the command that waits for the box copies, on the client, after the box ends, on every end, whatever the TTY; `run --detach` followed by `min box wait` gives the same files as `run`; an export path is relative to the project root as the architecture's box.toml states, and the box's copy of the project is /workbench, as `min box cp` already reads it; a task with no spec of its own is destroyed when it ends (NET-131), so it keeps no filesystem and copies nothing -->
+  <!-- event-driven; decided 2026-11-12 and 2026-11-13 (gominimal/minimal#2668, gominimal/arch#180 ruling 1): the command that waits for the box copies, on the client, after the box ends, on every end, whatever the TTY; `run --detach` followed by `min box wait` gives the same files as `run`; an export path is relative to the project root as the architecture's box.toml states, and the box's copy of the project is /workbench, as `min box cp` already reads it -->
   tier:     T0
   verify:   cargo nextest run -p minimal waiting_command_copies_file_exports_after_box_ends
 
@@ -1079,7 +1093,7 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 - Organization Box Types: resolving a type from an organization registry, and refusing a project type that redefines an organization type's name: the Gatehouse directory work, gominimal/inbox#579. Until it lands, BOX-059 resolves only built-in and project types, and `type.source` in the projection (BOX-071) is `builtin` or `project`.
 - `[network] vpn_network_names`, which this spec accepts and carries but does not enforce, warned of at creation (BOX-076): the mesh spec MRF (gominimal/minimal#1420).
 - Spec sections that the architecture defines and BOX-076 refuses as not supported yet, until their owners implement them: `[[file_imports]]`, whose copy at creation stays with gominimal/arch#163 and whose schema validation the Agent Box epic gominimal/inbox#678 owns; `[[github_imports]]`, gominimal/minimal#4072 (the clone is the broker's creation-time mint under Gatehouse §6.3); `[otel]`, the observability epic gominimal/inbox#515 and the Agent Box epic gominimal/inbox#678's telemetry receiver; `[nesting]`, gominimal/inbox#568; and `volumes`, `docs/specs/27-spec-box-volumes`. The refusal also covers `github_token_mode`, gominimal/minimal#4073; the `io.*_mimetype` keys, gominimal/minimal#4074; `install.raw_packages`, gominimal/minimal#4075; and an entry's `[params]`, gominimal/arch#100. Each key leaves the not-supported-yet list when its feature ships. `[[file_exports]]` is no longer on this list: BOX-185 to BOX-204 copy it, and its schema validation stays with gominimal/inbox#678. A project's `[secret-store-rules]`, `[package-file-rules]` and `[loadout-file-rules]` are not carried: BOX-076 leaves them out with a warning, as BEP-037 does for the first.
-- A session entry's task action keys, such as `exec`, `bash`, `cmdcmd` and `echo`: BOX-076 accepts them on every entry, and a session ignores them, because its first process is its login shell. Refusing them on a session entry is gominimal/minimal#4069.
+- A session entry's task action keys, such as `exec`, `bash`, `cmdcmd` and `echo`: BOX-076 accepts them on every entry, and a session ignores them, because its first process is its login shell. Refusing them on a session-rooted entry, because the root's constraints leave a session no run command, is gominimal/minimal#4069.
 - A Box Type's `constraints` naming a key that no entry may set, such as `restart`: BOX-156 resolves such a constraint, and it constrains nothing. Refusing it is gominimal/minimal#4070.
 - Nesting, the `local-box` provider, and running `min` inside a box, including `min box spec self` and the project name of a root that is a box's own copy of its project: gominimal/inbox#568.
 - Memory and resource declaration, admission, the per-box cgroup limit, OOM handling and `enforced`/`advisory` reporting (epic story S15): the resources spec (gominimal/inbox#698; BRES), written from that epic. BOX-076 refuses `[machine]` and `on_oom` as not supported yet until it lands.

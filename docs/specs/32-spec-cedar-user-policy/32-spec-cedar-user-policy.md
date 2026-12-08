@@ -5,7 +5,7 @@ owner: evanspearman
 epic: gominimal/inbox#1231
 arch: https://github.com/gominimal/arch/blob/327e1b57d16b31ae1f4249cb317e3bd5b22e98b8/architecture.md
 arch_sha: "327e1b57d16b31ae1f4249cb317e3bd5b22e98b8"
-updated: 2026-11-16
+updated: 2026-12-08
 ---
 
 # UPOL — Cedar user policy
@@ -935,6 +935,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
 - **UPOL-141** WHEN `min task run` starts a task that declares patches THE SYSTEM SHALL send the daemon a verdict that names each allowed key with its kind and mode, and each dropped key.
   tier:     T0
   verify:   just test-one upol_task_patch_verdict_sent
+  <!-- a task box that `min task run` creates on the host takes its patches through the box patch path, copied into its home at creation under the client's verdict; UPOL-141 to UPOL-143 govern a task that the in-box `min run` starts -->
 
 - **UPOL-142** THE SYSTEM SHALL mount for a task only the patch keys that the verdict allows.
   tier:     T2
