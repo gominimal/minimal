@@ -715,9 +715,11 @@ pub fn interpolate_task_strings(
     task: &mfile::Task,
     parsed_args: Option<&args::ArgsSet>,
 ) -> Result<mfile::Task, Error> {
-    let args = parsed_args
+    let mut args = parsed_args
         .map(|args| args.iter().collect::<Vec<_>>())
         .unwrap_or_default();
+    // By name, so a refusal names two clashing arguments in one order.
+    args.sort_by(|a, b| a.0.cmp(b.0));
     match &task.action {
         mfile::TaskAction::Exec(mfile::StrOrList::Single(template)) => {
             if template.contains([SENTINEL_OPEN, SENTINEL_CLOSE]) {
