@@ -740,9 +740,10 @@ def judge_kani(rundir, cutdir, run_id):
     if not lines:
         sys.exit('--judge-kani: no live control of the cut names a Kani harness; nothing written')
     with open(outp, 'w') as w:
-        w.write('# run %s; tree %s; verifier Kani %s\n' % (
+        # the version line as cargo kani printed it, which already names Kani (`Kani Rust Verifier 0.68.0 ...`)
+        w.write('# run %s; tree %s; verifier %s\n' % (
             run_id, cut_tree, (said + ' (KANI-VERSION.txt in the run directory, as written)') if said
-            else 'unknown: the run directory holds no KANI-VERSION.txt'))
+            else 'Kani, version unknown: the run directory holds no KANI-VERSION.txt'))
         w.write('# evidence: the sha256 of each control\'s evidence text (controls.py), as the cut wrote it\n')
         w.write('# verdict: the last verdict Kani printed for the harness on the control\'s copy; FAILED is the '
                 'harness seeing the edit, and is written only with a failed check named (not_judged otherwise), of a run that '

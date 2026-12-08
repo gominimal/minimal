@@ -8,7 +8,9 @@ CUT is a directory controls.py --cut wrote: one changed copy of the crate's src 
 copies.tsv. For each control of the cut that names Kani harnesses (its kani field in controls.toml beside this
 script), and each harness, the copy's files are put over crates/netcore/src of a checkout, the one harness is run
 there (--harness NAME --exact, with the pairing's features), its output is written to
-RUN/<the copy's directory>/kani/<harness>.txt, and the checkout's files are put back as they were.
+RUN/<the copy's directory>/kani/<harness>.txt, and the checkout's files are put back as they were. The pairing,
+the output's file name and the tree hash are controls.py's own (kani_pairs, kani_log, tree_hash), the names the
+judge reads the run by; a kani field kani_pairs refuses is refused here, before anything runs.
 
 A checkout is a working tree of the repository at the commit the cut was made from: its crates/netcore/src must
 have the cut's tree hash before each run, or nothing is run in it. One harness runs at a time in a checkout; give
@@ -31,10 +33,8 @@ controls.py --check binds it.
 """
 import concurrent.futures
 import fcntl
-import hashlib
 import importlib.util
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -57,21 +57,6 @@ def options(arguments):
     return found
 
 
-def tree_hash(src):
-    """The crate's tree as controls.py names it: over the names and contents of src/*.rs."""
-    digest = hashlib.sha256()
-    for name in sorted(os.listdir(src)):
-        if name.endswith(".rs"):
-            with open(os.path.join(src, name), "rb") as file:
-                digest.update(name.encode() + b"\0" + hashlib.sha256(file.read()).digest())
-    return digest.hexdigest()[:16]
-
-
-def log_name(harness):
-    """As controls.py's kani_log names it."""
-    return re.sub(r"[^A-Za-z0-9]+", "_", harness) + ".txt"
-
-
 def stop(process):
     """Kills the process group a run leads (started with start_new_session), every process in it."""
     try:
@@ -80,14 +65,14 @@ def stop(process):
         pass
 
 
-def one(checkout, tree, job, cut, run, command, seconds, memory):
+def one(gate, checkout, tree, job, cut, run, command, seconds, memory):
     """Runs one harness on one copy in checkout. Returns (control, harness, what happened)."""
     control, directory, harness, features = job
     src = os.path.join(checkout, "crates", "netcore", "src")
-    out = os.path.join(run, directory, "kani", log_name(harness))
+    out = os.path.join(run, directory, "kani", gate.kani_log(harness))
     if os.path.exists(out):
         return control, harness, "skipped: %s exists" % out
-    if tree_hash(src) != tree:
+    if gate.tree_hash(src) != tree:
         return control, harness, "not run: %s is not the tree %s the cut was made from" % (src, tree)
     copy = os.path.join(cut, directory, "src")
     kept = {}
@@ -140,8 +125,9 @@ def one(checkout, tree, job, cut, run, command, seconds, memory):
 
 def main():
     given = options(sys.argv[1:])
-    # controls.py's own evidence digest, loaded by its path so that no other file answers the import. Loaded
-    # first: controls.py starts itself again isolated (-I -B) when it is not, and with it this script, before
+    # controls.py, loaded by its path so that no other file answers the import: its evidence digest, and the names
+    # the judge reads a run by (tree_hash, kani_log, kani_pairs), so that the runner and the judge cannot drift
+    # apart. Loaded first: controls.py starts itself again isolated (-I -B) when it is not, and with it this script, before
     # anything here is held or written.
     spec = importlib.util.spec_from_file_location("kani_controls_evidence", os.path.join(HERE, "controls.py"))
     gate = importlib.util.module_from_spec(spec)
@@ -196,19 +182,25 @@ def main():
         table = controls.get(control, {})
         if table.get("state") != "live" or (only is not None and control not in only):
             continue
-        if table.get("kani") and gate.evidence(table) != digest:
+        if not table.get("kani"):
+            continue
+        pairs = gate.kani_pairs(table)
+        if pairs is None:
+            sys.exit("kani_controls.py: %s's kani field is one controls.py's kani_pairs refuses (not a list of full "
+                     "names, a harness named twice, or two harnesses whose outputs would be one file); nothing run"
+                     % control)
+        if gate.evidence(table) != digest:
             changed.append(control)
-        for entry in table.get("kani", []):
-            harness, _, features = entry.partition(" ")
+        for harness, features in pairs:
             jobs.append((control, directory, harness, features))
     if not jobs:
         sys.exit("kani_controls.py: no live control of the cut names a Kani harness; nothing run")
     outputs = {}
     for control, directory, harness, _ in jobs:
-        other = outputs.setdefault((directory, log_name(harness)), harness)
+        other = outputs.setdefault((directory, gate.kani_log(harness)), harness)
         if other != harness:
             sys.exit("kani_controls.py: %s names %s and %s, whose outputs would be one file, %s; nothing run"
-                     % (control, other, harness, log_name(harness)))
+                     % (control, other, harness, gate.kani_log(harness)))
     if changed:
         sys.exit("kani_controls.py: %s changed after the cut (its evidence digest is not the one copies.tsv names): "
                  "cut again; nothing run" % ", ".join(changed[:5] + (["..."] if len(changed) > 5 else [])))
@@ -238,7 +230,7 @@ def main():
     queues = [jobs[index::len(checkouts)] for index in range(len(checkouts))]
 
     def drain(index):
-        return [one(checkouts[index], tree, job, cut, run, command, seconds, memory) for job in queues[index]]
+        return [one(gate, checkouts[index], tree, job, cut, run, command, seconds, memory) for job in queues[index]]
 
     results = []
     with concurrent.futures.ThreadPoolExecutor(len(checkouts)) as pool:

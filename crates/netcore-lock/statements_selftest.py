@@ -1079,6 +1079,8 @@ RUNNER = [
      "a run is made in a fresh directory"),
     ("two harnesses of one control whose outputs would be one file are refused", "collide",
      "whose outputs would be one file"),
+    ("a pairing that names no harness's full name is refused, as controls.py's kani_pairs refuses it", "malformed",
+     "kani field is one controls.py's kani_pairs refuses"),
     ("a control whose pairing changed after the cut is refused before anything runs", "changed",
      "changed after the cut"),
     ("a checkout another run holds is refused before its tree is read", "locked",
@@ -1154,6 +1156,9 @@ def runner_attempt(what, case, says, verbose):
         if case == "collide":
             # after the cut, which refuses such a pairing itself: the runner's own refusal comes first
             pair_judged(manifest, ["frame::proofs::kani_a_::b", "frame::proofs::kani_a::b"])
+        if case == "malformed":
+            # after the cut too: a bare name, which the runner once split at its first space and ran
+            pair_judged(manifest, ["kani_parse_frame_matches_the_reference"])
         if case == "changed":
             # the same harness with features: the cut's digest for the control is of the pairing before
             pair_judged(manifest, [KANI_HARNESS + " kani-full"])
