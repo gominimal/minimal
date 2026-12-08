@@ -74,8 +74,9 @@ pub const INJECTION_BOX_STOPPED_TEXT: &str = "The box stopped before the command
 
 /// The exit code of an exec whose box was removed before the command
 /// started: the daemon no longer has the box when it takes the request.
-/// The architecture's exit code for a box that is not running.
-pub const BOX_REMOVED_EXIT: u8 = 2;
+/// The architecture's exit code for a box that is not found, as for a box
+/// that `min box rm` removed.
+pub const BOX_REMOVED_EXIT: u8 = 4;
 
 /// The line the daemon answers an exec with when it ends with
 /// [`BOX_REMOVED_EXIT`]. `min box exec` reads it as a refusal.

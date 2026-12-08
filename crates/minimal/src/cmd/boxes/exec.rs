@@ -132,6 +132,12 @@ pub(crate) trait ExecChannels {
     type Channel: ExecChannel;
     /// Opens a channel that carries the exec form `wire` to the box.
     async fn open(&mut self, wire: &str) -> Result<Self::Channel, anyhow::Error>;
+    /// How many answers the host owes on a channel [`Self::open`] opens
+    /// before it has taken the command: one, the exec's, unless the
+    /// opening asks for more.
+    fn replies_to_exec(&self) -> usize {
+        1
+    }
 }
 
 /// The exec channels of the box `id` on the daemon `client` reaches.
@@ -152,6 +158,10 @@ impl<'a> HostChannels<'a> {
 
 impl ExecChannels for HostChannels<'_> {
     type Channel = russh::Channel<russh::client::Msg>;
+
+    fn replies_to_exec(&self) -> usize {
+        client::Client::session_exec_replies(&minimald_rpc::taskenv::TaskEnv::default())
+    }
 
     async fn open(&mut self, wire: &str) -> Result<Self::Channel, anyhow::Error> {
         let (id, target) = (self.id, self.target);
@@ -426,41 +436,53 @@ where
     exec_over(&mut channels, request, attach, input, out, err).await
 }
 
-/// How long after its `--timeout` `min box exec` stops waiting on its own
-/// clock. The box's host ends a command at its timeout and says so, so this
-/// bound is reached only when the host never answers: a command that never
-/// started, or a host that is gone (#4099).
-pub(crate) const EXEC_TIMEOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// When `min box exec` stops waiting for `request`, from `started`: its
-/// `--timeout` and [`EXEC_TIMEOUT_GRACE`]. `None` without a timeout.
-fn exec_deadline(
-    request: &BoxExecRequest,
-    started: tokio::time::Instant,
-) -> Option<tokio::time::Instant> {
-    let secs = request.timeout_secs?;
-    started.checked_add(std::time::Duration::from_secs(secs).checked_add(EXEC_TIMEOUT_GRACE)?)
+/// How long `min box exec` waits for its box's host to take the command
+/// (#4099). From the start of the command, the host has the request's
+/// `--timeout` to answer the `replies` requests that ask for an answer, the
+/// exec's among them. Once it has, or once the command writes or ends, the
+/// host's own timeout bounds the command, as it does from the spawn.
+#[derive(Debug, Clone)]
+pub(crate) struct AnswerBound {
+    at: tokio::time::Instant,
+    replies: usize,
+    target: String,
+    secs: u64,
 }
 
-/// Awaits `work` until `deadline`, and past it ends with
-/// [`BoxExecTimedOut::unanswered`], exit 124. Dropping `work` drops its channel,
-/// and the box's host then ends a command that is still running.
-async fn until_exec_deadline<T>(
-    deadline: Option<tokio::time::Instant>,
-    request: &BoxExecRequest,
-    work: impl std::future::Future<Output = Result<T, anyhow::Error>>,
-) -> Result<T, anyhow::Error> {
-    let (Some(deadline), Some(secs)) = (deadline, request.timeout_secs) else {
-        return work.await;
-    };
-    match tokio::time::timeout_at(deadline, work).await {
-        Ok(done) => done,
-        Err(_) => {
-            tracing::info!(
-                verb = "box exec",
-                "the box's host did not answer within the exec's timeout; ending the wait"
-            );
-            Err(BoxExecTimedOut::unanswered(&request.target, secs).into())
+impl AnswerBound {
+    /// The bound of `request`, started at `started`, for a channel whose
+    /// opening asks for `replies` answers. `None` without a `--timeout`.
+    fn of(request: &BoxExecRequest, replies: usize, started: tokio::time::Instant) -> Option<Self> {
+        let secs = request.timeout_secs?;
+        Some(Self {
+            at: started.checked_add(std::time::Duration::from_secs(secs))?,
+            replies,
+            target: request.target.clone(),
+            secs,
+        })
+    }
+
+    /// The end of a wait that this bound ran out on: exit 124.
+    fn ran_out(&self) -> anyhow::Error {
+        tracing::info!(
+            verb = "box exec",
+            "the box's host did not take the command within its timeout; ending the wait"
+        );
+        BoxExecTimedOut::unanswered(&self.target, self.secs).into()
+    }
+
+    /// Awaits `work` until the bound, and past it ends with
+    /// [`BoxExecTimedOut::unanswered`]. Dropping `work` drops its channel.
+    async fn around<T>(
+        bound: Option<&Self>,
+        work: impl std::future::Future<Output = Result<T, anyhow::Error>>,
+    ) -> Result<T, anyhow::Error> {
+        let Some(bound) = bound else {
+            return work.await;
+        };
+        match tokio::time::timeout_at(bound.at, work).await {
+            Ok(done) => done,
+            Err(_) => Err(bound.ran_out()),
         }
     }
 }
@@ -470,9 +492,9 @@ async fn until_exec_deadline<T>(
 /// `out`; or with a terminal, the exec id on `err` and then the command's
 /// output on `out`. Returns the exit code to end with.
 ///
-/// `--timeout` bounds the whole wait, the time before the command starts
-/// included ([`exec_deadline`]). With a terminal it bounds the wait for the
-/// exec id: the attach that follows ends when the host ends the command.
+/// `--timeout` also bounds the wait for the box's host to take the command
+/// ([`AnswerBound`]), so a host that never answers ends the command with
+/// exit 124 rather than a wait without end.
 pub(crate) async fn exec_over<C, O, E>(
     channels: &mut C,
     request: &BoxExecRequest,
@@ -488,48 +510,17 @@ where
 {
     use minimald_rpc::exec::ExecMode;
 
-    let deadline = exec_deadline(request, tokio::time::Instant::now());
-    match request.mode {
-        ExecMode::Attached | ExecMode::Detached => {
-            until_exec_deadline(
-                deadline,
-                request,
-                exec_over_unbounded(channels, request, attach, input, out, err, None),
-            )
-            .await
-        }
-        ExecMode::Tty => {
-            exec_over_unbounded(channels, request, attach, input, out, err, deadline).await
-        }
-    }
-}
-
-/// [`exec_over`] with no bound of its own. `start_deadline` bounds the
-/// open and the exec id answer of a tty exec.
-#[allow(clippy::too_many_arguments)]
-async fn exec_over_unbounded<C, O, E>(
-    channels: &mut C,
-    request: &BoxExecRequest,
-    attach: TtyAttach,
-    input: ExecInput,
-    out: &mut O,
-    err: &mut E,
-    start_deadline: Option<tokio::time::Instant>,
-) -> Result<i32, anyhow::Error>
-where
-    C: ExecChannels,
-    O: tokio::io::AsyncWrite + Unpin,
-    E: tokio::io::AsyncWrite + Unpin,
-{
-    use minimald_rpc::exec::ExecMode;
-
     let target = request.target.as_str();
     let started = std::time::Instant::now();
-    let channel =
-        until_exec_deadline(start_deadline, request, channels.open(&request.wire())).await?;
+    let bound = AnswerBound::of(
+        request,
+        channels.replies_to_exec(),
+        tokio::time::Instant::now(),
+    );
+    let channel = AnswerBound::around(bound.as_ref(), channels.open(&request.wire())).await?;
     match request.mode {
         ExecMode::Attached => {
-            let relayed = relay_box_channel(channel, input, out, err, true).await?;
+            let relayed = relay_box_channel(channel, input, out, err, true, bound.as_ref()).await?;
             let status = relayed_status(target, relayed, err).await?;
             // The daemon ends an attached exec at its timeout with 124 and
             // says nothing more. Only a run that asked for a timeout, and
@@ -545,7 +536,7 @@ where
             }
             Ok(status)
         }
-        ExecMode::Detached => match started_exec_id(target, channel, err).await? {
+        ExecMode::Detached => match started_exec_id(target, channel, err, bound.as_ref()).await? {
             Ok(exec_id) => {
                 out.write_all(format!("{exec_id}\n").as_bytes()).await?;
                 out.flush().await?;
@@ -554,13 +545,7 @@ where
             Err(status) => Ok(status),
         },
         ExecMode::Tty => {
-            let exec_id = match until_exec_deadline(
-                start_deadline,
-                request,
-                started_exec_id(target, channel, err),
-            )
-            .await?
-            {
+            let exec_id = match started_exec_id(target, channel, err, bound.as_ref()).await? {
                 Ok(exec_id) => exec_id,
                 Err(status) => return Ok(status),
             };
@@ -572,7 +557,7 @@ where
                     let attach_wire =
                         minimald_rpc::exec::ExecRequest::ExecAttach(exec_id.clone()).encode();
                     let channel = channels.open(&attach_wire).await?;
-                    let relayed = relay_box_channel(channel, input, out, err, false).await?;
+                    let relayed = relay_box_channel(channel, input, out, err, false, None).await?;
                     relayed_status(target, relayed, err).await?
                 }
                 TtyAttach::Terminal {
@@ -616,6 +601,7 @@ async fn relay_box_channel<C, O, E>(
     out: &mut O,
     err: &mut E,
     hold_refusal: bool,
+    bound: Option<&AnswerBound>,
 ) -> Result<Relayed, anyhow::Error>
 where
     C: ExecChannel,
@@ -645,7 +631,21 @@ where
     let mut seen_output = false;
     let mut status = None;
     let mut refused = false;
-    while let Some(msg) = channel.wait().await {
+    // The answers the host still owes before it has taken the command.
+    let mut owed = bound.map(|bound| bound.replies);
+    loop {
+        let next = match (bound, owed) {
+            (Some(bound), Some(_)) => tokio::time::timeout_at(bound.at, channel.wait())
+                .await
+                .map_err(|_| bound.ran_out())?,
+            _ => channel.wait().await,
+        };
+        let Some(msg) = next else { break };
+        owed = match (&msg, owed) {
+            (russh::ChannelMsg::Success, Some(n)) if n > 1 => Some(n - 1),
+            (russh::ChannelMsg::Failure, owed) => owed,
+            _ => None,
+        };
         match msg {
             russh::ChannelMsg::Data { data } => {
                 release_held(&mut held, err).await?;
@@ -893,13 +893,14 @@ async fn started_exec_id<C, E>(
     target: &str,
     channel: C,
     err: &mut E,
+    bound: Option<&AnswerBound>,
 ) -> Result<Result<minimald_rpc::exec::ExecId, i32>, anyhow::Error>
 where
     C: ExecChannel,
     E: tokio::io::AsyncWrite + Unpin,
 {
     let mut answer = Vec::new();
-    let relayed = relay_box_channel(channel, None, &mut answer, err, true).await?;
+    let relayed = relay_box_channel(channel, None, &mut answer, err, true, bound).await?;
     let status = relayed_status(target, relayed, err).await?;
     if status != 0 {
         return Ok(Err(status));
@@ -928,8 +929,15 @@ where
     let wire = minimald_rpc::exec::ExecRequest::ExecWait(exec_id.clone()).encode();
     let channel = channels.open(&wire).await?;
     let mut said = Vec::new();
-    let relayed =
-        relay_box_channel(channel, None, &mut tokio::io::sink(), &mut said, false).await?;
+    let relayed = relay_box_channel(
+        channel,
+        None,
+        &mut tokio::io::sink(),
+        &mut said,
+        false,
+        None,
+    )
+    .await?;
     let status = relayed_status(target, relayed, &mut said).await?;
     // The daemon's `timeout_message` says why a wait ended with 124.
     if status == i32::from(BoxExecTimedOut::EXIT_CODE)
@@ -1070,7 +1078,7 @@ where
     let wire = minimald_rpc::exec::ExecRequest::ExecOutput(exec_id.clone()).encode();
     let channel = channels.open(&wire).await?;
     let mut said = Vec::new();
-    let relayed = relay_box_channel(channel, None, out, &mut said, false).await?;
+    let relayed = relay_box_channel(channel, None, out, &mut said, false, None).await?;
     let status = relayed_status(target, relayed, &mut said).await?;
     if status != 0 && String::from_utf8_lossy(&said).contains(NO_EXEC_MARK) {
         return Err(BoxExecIdRefusal::Unknown {
