@@ -437,22 +437,13 @@ pub(super) fn watch_quic443_exit(
 
 /// The variables a task run hands the next entrypoint launch of its box
 /// (T43). `min task run` resolves a task's `env_vars` against the caller's
-/// shell and sends them on the run's exec channel. The box's entrypoint is
-/// the in-box `min task run`, which fills the task's `inherit` variables
-/// from its own environment, so the values must reach the launch that
-/// starts it. The exec stages them here by box id, and the next
-/// [`BoxActor::ensure_host`] of the box takes them, whether it launches or
-/// not, so no value outlives the run it was sent for.
-///
-/// The run also stages the names the client's `[vars] ignore` matched
-/// (`TaskExec::drop_env`). The in-box `min task run` reads the task's
-/// declarations again from the uploaded `minimal.toml`, so a launch of the
-/// entrypoint records the names for the box ([`record`], [`drops`]), and
-/// the daemon's in-box run removes each of them from the task's variables
-/// before it fills any `inherit` one. A dropped name then never reaches the
-/// task, as on the old path. A run that joins an entrypoint already running
-/// records nothing: the in-box run it relays is the one that launch
-/// started, with that launch's names.
+/// shell and sends them on the run's exec channel, so the values must reach
+/// the launch that starts the box's entrypoint, the task's command. The
+/// exec stages them here by box id, and the next [`BoxActor::ensure_host`]
+/// of the box takes them, whether it launches or not, so no value outlives
+/// the run it was sent for. The run also stages the names the client's
+/// `[vars] ignore` matched (`TaskExec::drop_env`), and the launch leaves
+/// them out.
 ///
 /// Interim: a seam beside the actor, because the actor's `EnsureHost`
 /// message carries no environment. The values move into that message
@@ -475,12 +466,6 @@ pub(crate) mod entrypoint_env {
     static STAGED: LazyLock<Mutex<HashMap<boxes::SessionId, Staged>>> =
         LazyLock::new(Mutex::default);
 
-    /// The names to drop for each box whose entrypoint a launch started
-    /// with any. Replaced by the box's next entrypoint launch. A stopped box
-    /// keeps its record, and its names with it. They are removed when the
-    /// box is destroyed ([`forget`]).
-    static DROPS: LazyLock<Mutex<HashMap<boxes::SessionId, Drops>>> = LazyLock::new(Mutex::default);
-
     /// Stages `vars`, `start_dir` and `drops` for the next entrypoint
     /// launch of box `id`, in place of any staged before. Only a task run
     /// that relays the box's entrypoint stages, so a staged entry also
@@ -494,12 +479,11 @@ pub(crate) mod entrypoint_env {
     }
 
     /// Takes what is staged for box `id`: the launch's entrypoint
-    /// variables (`AttachEnv::entrypoint`), and the names to drop. A staged directory rides among the
-    /// variables under [`crate::box_runtime::START_DIR_KEY`], which the
+    /// variables (`AttachEnv::entrypoint`). A staged directory rides among
+    /// the variables under [`crate::box_runtime::START_DIR_KEY`], which the
     /// launch takes out and starts the entrypoint in. A dropped name is left
-    /// out of them. Only a launch records the names for the box's in-box run
-    /// ([`record`]). `None` when no run staged anything.
-    pub(crate) fn take(id: &boxes::SessionId) -> Option<(Vars, Drops)> {
+    /// out of them. `None` when no run staged anything.
+    pub(crate) fn take(id: &boxes::SessionId) -> Option<Vars> {
         let (mut vars, start_dir, dropped) = STAGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -510,46 +494,16 @@ pub(crate) mod entrypoint_env {
         if let Some(dir) = start_dir {
             vars.push((crate::box_runtime::START_DIR_KEY.to_string(), dir));
         }
-        Some((vars, dropped))
+        Some(vars)
     }
 
-    /// Records `dropped` as the names box `id`'s in-box run drops, in place
-    /// of any a launch recorded before. Called by a launch of the box's
-    /// entrypoint only.
-    pub(crate) fn record(id: boxes::SessionId, dropped: Drops) {
-        let mut recorded = DROPS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if dropped.is_empty() {
-            recorded.remove(&id);
-        } else {
-            recorded.insert(id, dropped);
-        }
-    }
-
-    /// Removes all that is staged or recorded for box `id`. Called when the
-    /// box is destroyed, so neither map keeps an entry for a box that is
-    /// gone.
+    /// Removes what is staged for box `id`. Called when the box is
+    /// destroyed, so the map keeps no entry for a box that is gone.
     pub(crate) fn forget(id: &boxes::SessionId) {
         STAGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
-        DROPS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
-    }
-
-    /// The names the launch of box `id`'s entrypoint recorded to drop from
-    /// its task's variables. Empty for a box no task run launched.
-    pub(crate) fn drops(id: &boxes::SessionId) -> Drops {
-        DROPS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
-            .cloned()
-            .unwrap_or_default()
     }
 }
 
@@ -1710,7 +1664,7 @@ impl BoxActor {
         // Taken first, so a staged value never waits for a later launch.
         let staged = entrypoint_env::take(self.record.id());
         let entrypoint_run = staged.is_some();
-        let (staged_env, staged_drops) = staged.unwrap_or_default();
+        let staged_env = staged.unwrap_or_default();
         let holds_host_row = {
             let record = self
                 .record
@@ -1856,13 +1810,6 @@ impl BoxActor {
                 ),
                 2,
             ));
-        }
-        // Only a launch records the run's dropped names: a run that joined
-        // the running host above relays the in-box run an earlier launch
-        // started, with that launch's names. Recorded before the launch, so
-        // the in-box run the entrypoint starts finds them.
-        if entrypoint_run {
-            entrypoint_env::record(*self.record.id(), staged_drops);
         }
         let (_, launched) = self
             .launch_host(

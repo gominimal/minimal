@@ -7896,8 +7896,8 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
         None,
         std::collections::BTreeSet::from(["STACK_VAR".to_string()]),
     );
-    let (run_vars, dropped) = entrypoint_env::take(&id).expect("the run staged its variables");
-    assert!(dropped.contains("STACK_VAR"));
+    let run_vars = entrypoint_env::take(&id).expect("the run staged its variables");
+    assert!(!run_vars.iter().any(|(name, _)| name == "STACK_VAR"));
     let env = argv_entrypoint_env(
         &record,
         AttachEnv {
@@ -9624,8 +9624,6 @@ async fn task_box_exits_with_code_and_output_after_client_drop() {
                 false,
                 &minimald_rpc::exec::ExecRequest::TaskRun {
                     task: "check".to_string(),
-                    owns_box: false,
-                    args: vec![],
                     cwd: String::new(),
                 }
                 .encode(),

@@ -1817,9 +1817,9 @@ impl BoxChannel {
         self.has_packages = new_has_packages;
     }
 
-    /// Implements `min task run <task> [args...]`: runs the task and, for a
-    /// helper that sends its argv, relays the task's exit code as `exit:<n>`
-    /// so the helper exits with it. A task box's entrypoint is that helper.
+    /// Implements the in-box `min task run <task> [args...]`: runs the task
+    /// in a sandbox of its own and, for a helper that sends its argv, relays
+    /// the task's exit code as `exit:<n>` so the helper exits with it.
     /// `trace` is what the request's trace hands the task
     /// ([`run_task_trace`]).
     async fn run_task(
@@ -1897,8 +1897,7 @@ impl BoxChannel {
         // A variable the caller does not set, or sets to a value that is not
         // valid UTF-8, refuses the run with the text the laptop's `min task
         // run` prints for both.
-        if let Err(name) = run_task_vars(&mut task.vars, self.session_id.as_ref(), relays, &request)
-        {
+        if let Err(name) = run_task_vars(&mut task.vars, relays, &request) {
             let _ = writeln!(stream, "{}", inherit_refusal(task_name, &name));
             return relay_refusal_exit(stream, relays, task_name, EXIT_USAGE);
         }
@@ -2927,35 +2926,24 @@ pub(crate) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Settles an in-box run's task variables. First each name the client's
-/// `[vars] ignore` matched for box `box_id`'s entrypoint run goes (see
-/// [`crate::box_actor::entrypoint_env`]), so a dropped name never reaches
-/// the task, whatever the uploaded `minimal.toml` declares for it. Then a
-/// relaying helper's caller fills the `inherit` ones
-/// ([`inherit_from_caller`]).
+/// Settles an in-box run's task variables: a relaying helper's caller fills
+/// the `inherit` ones ([`inherit_from_caller`]).
 fn run_task_vars(
     vars: &mut BTreeMap<String, EnvVarValue>,
-    box_id: Option<&boxes::SessionId>,
     relays: bool,
     request: &TaskRunRequest,
 ) -> Result<(), String> {
-    if let Some(id) = box_id {
-        let drops = crate::box_actor::entrypoint_env::drops(id);
-        vars.retain(|name, _| !drops.contains(name));
-    }
     if relays {
         inherit_from_caller(vars, &request.env, &request.invalid_env)?;
     }
     Ok(())
 }
 
-/// Adds the trace variables to an in-box run's task variables (TEL-023), as
-/// the sandboxed task path adds them (`minimald_rpc::taskenv::with_trace`).
-/// Since T43 a task box's entrypoint is the in-box `min task run`: the
-/// exec's `TRACEPARENT` reaches that helper, and the helper hands it on as
-/// the request's trace prefix, but the task runs in a sandbox of its own
-/// whose variables are the task's alone. Without this the task got no
-/// `TRACEPARENT`, and a `min` it ran started a trace of its own.
+/// Adds the trace variables to an in-box run's task variables (TEL-023).
+/// The helper hands the exec's `TRACEPARENT` on as the request's trace
+/// prefix, but the task runs in a sandbox of its own whose variables are
+/// the task's alone. Without this the task got no `TRACEPARENT`, and a
+/// `min` it ran started a trace of its own.
 ///
 /// `trace` is what the request's trace hands the task
 /// ([`channel_request_span`]): the request span's context, so the task's
@@ -5555,63 +5543,6 @@ exit $rc
         });
         drop((out, err));
         assert_eq!(read_all(rx), "msg:to stdout\nerr:to stderr\n");
-    }
-
-    /// T43: a name the client's `[vars] ignore` matched never reaches the
-    /// task on the entrypoint path. The run stages it, the launch takes it,
-    /// and the in-box run drops it before it fills `inherit` variables. That
-    /// holds for a name the uploaded `minimal.toml` gives a value, and for
-    /// an `inherit` one whose value the helper's caller still has.
-    #[test]
-    fn task_entrypoint_drops_ignored_vars() {
-        use crate::box_actor::entrypoint_env;
-
-        let id = boxes::SessionId::mint();
-        entrypoint_env::stage(
-            id,
-            vec![
-                ("KEPT".to_string(), "k".to_string()),
-                ("IGNORED_TOKEN".to_string(), "leak".to_string()),
-            ],
-            None,
-            BTreeSet::from(["IGNORED_TOKEN".to_string(), "IGNORED_FIXED".to_string()]),
-        );
-        // The launch: the dropped name is not among its variables, and the
-        // launch records the names for the in-box run.
-        let (launch_vars, dropped) = entrypoint_env::take(&id).expect("the run staged");
-        assert_eq!(launch_vars, vec![("KEPT".to_string(), "k".to_string())]);
-        entrypoint_env::record(id, dropped);
-
-        // The in-box run, as the helper sends it with the caller's value.
-        let request = TaskRunRequest::parse(&format!(
-            "/workbench{RUN_GROUP_SEP}lint{RUN_GROUP_SEP}IGNORED_TOKEN=caller{RUN_ITEM_SEP}KEPT=k"
-        ));
-        let mut vars = BTreeMap::from([
-            ("IGNORED_TOKEN".to_string(), EnvVarValue::Inherit),
-            (
-                "IGNORED_FIXED".to_string(),
-                EnvVarValue::Value("from-toml".to_string()),
-            ),
-            ("KEPT".to_string(), EnvVarValue::Inherit),
-        ]);
-        assert_eq!(run_task_vars(&mut vars, Some(&id), true, &request), Ok(()));
-        assert_eq!(
-            vars,
-            BTreeMap::from([("KEPT".to_string(), EnvVarValue::Value("k".to_string()))]),
-            "only the kept variable reaches the task"
-        );
-
-        // A box no task run launched drops nothing.
-        let mut vars = BTreeMap::from([(
-            "IGNORED_FIXED".to_string(),
-            EnvVarValue::Value("v".to_string()),
-        )]);
-        let other = boxes::SessionId::mint();
-        assert_eq!(
-            run_task_vars(&mut vars, Some(&other), false, &request),
-            Ok(())
-        );
-        assert_eq!(vars.len(), 1);
     }
 
     /// TEL-023 on a task box (T43): the task an in-box `min task run` runs

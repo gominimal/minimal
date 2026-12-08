@@ -2867,15 +2867,11 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
 
 /// The task reaches the daemon as a named form, so a task whose name
 /// collides with a program on the session's `PATH` is still a task —
-/// nothing is inferred from the text (gominimal/inbox#558). `min session
-/// run` sends no owns-box flag (NET-131): the task runs in a session
-/// someone else keeps.
+/// nothing is inferred from the text (gominimal/inbox#558).
 #[test]
 fn session_run_encodes_a_task_form_not_a_command() {
     let request = minimald_rpc::exec::ExecRequest::TaskRun {
         task: "check".to_string(),
-        owns_box: false,
-        args: vec![],
         cwd: String::new(),
     };
     let wire = request.encode();
@@ -2883,8 +2879,6 @@ fn session_run_encodes_a_task_form_not_a_command() {
         minimald_rpc::exec::ExecRequest::parse(&wire),
         Ok(minimald_rpc::exec::ExecRequest::TaskRun {
             task: "check".to_string(),
-            owns_box: false,
-            args: vec![],
             cwd: String::new(),
         })
     );

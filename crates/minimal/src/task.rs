@@ -57,15 +57,13 @@ pub(crate) fn exit_outcome(code: Option<u32>) -> Result<(), anyhow::Error> {
 /// The exec request of a task run whose command is its box's entrypoint.
 /// The daemon starts the entrypoint, relays its output and returns its exit
 /// code. The task's arguments ride the entrypoint's argv, not the request,
-/// and the run owns no box: the box ends when its entrypoint returns, and
-/// keeps its record (BOX-038). `cwd` is the invocation directory relative
+/// and the box ends when its entrypoint returns, and keeps its record
+/// (BOX-038). `cwd` is the invocation directory relative
 /// to the uploaded tree (see [`task_run_cwd`]): the entrypoint starts
 /// there, for a task that declares `inherit_cwd`.
 fn entrypoint_run_request(task: &str, cwd: &str) -> minimald_rpc::exec::ExecRequest {
     minimald_rpc::exec::ExecRequest::TaskRun {
         task: task.to_string(),
-        owns_box: false,
-        args: Vec::new(),
         cwd: cwd.to_string(),
     }
 }
@@ -1382,9 +1380,9 @@ where
     Ok(exit_status)
 }
 
-/// Run a declared task in an ephemeral session: create, upload, exec the
-/// canonical in-box `min task run <task>`, relay its exit code, and let the
-/// daemon end the session with the run (NET-131).
+/// Run a declared task in a box of its own: create the box with the task's
+/// command as its first process, relay that process's output and exit
+/// code, and let the box end when the process returns.
 pub async fn cmd_task_run(global: &GlobalArgs, args: TaskRunArgs) -> Result<(), anyhow::Error> {
     run_entry(global, args.into()).await.map(drop)
 }
@@ -1990,13 +1988,11 @@ mod tests {
         )
         .expect("a task that is not interactive has a spec");
         assert_eq!(spec.state_key, None);
-        // The run sends no arguments and owns no box.
+        // The run sends only the task's name and directory.
         assert_eq!(
             entrypoint_run_request("check", ""),
             minimald_rpc::exec::ExecRequest::TaskRun {
                 task: "check".to_string(),
-                owns_box: false,
-                args: vec![],
                 cwd: String::new(),
             }
         );

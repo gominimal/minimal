@@ -2100,12 +2100,10 @@ async fn ensure_host_launches_an_unattached_host_and_then_reuses_it() {
     );
 }
 
-/// T43: only a launch records a task run's dropped names. A second run
-/// that joins the host the first launched relays the in-box run that
-/// launch started, so its own `[vars] ignore` names leave the recorded
-/// ones as they were. It still takes what it staged.
+/// T43: a second run that joins the host the first launched takes what it
+/// staged, so no staged value waits for a later launch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_joining_task_run_keeps_the_launch_recorded_drops() {
+async fn a_joining_task_run_takes_what_it_staged() {
     use crate::box_actor::entrypoint_env;
     use std::collections::BTreeSet;
 
@@ -2119,13 +2117,16 @@ async fn a_joining_task_run_keeps_the_launch_recorded_drops() {
         .unwrap()
         .expect("session should resolve");
 
-    let launched = BTreeSet::from(["LAUNCH_TOKEN".to_string()]);
-    entrypoint_env::stage(session_id, Vec::new(), None, launched.clone());
+    entrypoint_env::stage(
+        session_id,
+        Vec::new(),
+        None,
+        BTreeSet::from(["LAUNCH_TOKEN".to_string()]),
+    );
     let host = handle
         .ensure_host("tester".to_string())
         .await
         .expect("an Active session should be able to launch a host");
-    assert_eq!(entrypoint_env::drops(&session_id), launched);
 
     entrypoint_env::stage(
         session_id,
@@ -2138,11 +2139,6 @@ async fn a_joining_task_run_keeps_the_launch_recorded_drops() {
         .await
         .expect("a second request should be served by the running host");
     assert!(again.same_host(&host), "the second run launched a host");
-    assert_eq!(
-        entrypoint_env::drops(&session_id),
-        launched,
-        "a joining run replaced the names the launch recorded"
-    );
     assert!(
         entrypoint_env::take(&session_id).is_none(),
         "the joining run left its staged values for a later launch"
@@ -2214,25 +2210,28 @@ async fn a_task_runs_variables_reach_only_its_entrypoint() {
     );
 }
 
-/// T43: destroying a box removes the dropped names a launch recorded for
-/// it, so the daemon keeps no entry per task box once the box is gone.
+/// T43: destroying a box removes what a run staged for it, so the daemon
+/// keeps no entry per task box once the box is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn destroying_a_box_forgets_its_recorded_drops() {
+async fn destroying_a_box_forgets_what_a_run_staged() {
     use crate::box_actor::entrypoint_env;
     use std::collections::BTreeSet;
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
-    let dropped = BTreeSet::from(["IGNORED_TOKEN".to_string()]);
-    entrypoint_env::record(session_id, dropped.clone());
-    assert_eq!(entrypoint_env::drops(&session_id), dropped);
+    entrypoint_env::stage(
+        session_id,
+        vec![("RUN_VAR".to_string(), "v".to_string())],
+        None,
+        BTreeSet::new(),
+    );
 
     destroy_session(&mut client, session_id).await;
 
     assert!(
-        entrypoint_env::drops(&session_id).is_empty(),
-        "the destroyed box's recorded names outlived it"
+        entrypoint_env::take(&session_id).is_none(),
+        "the destroyed box's staged values outlived it"
     );
     assert!(!record_exists(&mut client, session_id).await);
 }
@@ -3717,7 +3716,6 @@ async fn box_has_no_idle_stop() {
     for stop_line in [
         "session host killed on request",
         "session process exited; reaped by the host loop",
-        "run box ended",
         "reaped unfinalized session after its connection closed",
     ] {
         assert!(
@@ -17647,8 +17645,6 @@ async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
 fn task_box_run_request() -> String {
     minimald_rpc::exec::ExecRequest::TaskRun {
         task: "check".to_string(),
-        owns_box: false,
-        args: vec![],
         cwd: String::new(),
     }
     .encode()
@@ -20354,28 +20350,4 @@ fn a_daemon_side_task_runs_in_the_box_leaf() {
     let open = super::setup::box_task_leaf(root, "open").expect("the allowed box's leaf");
     assert_eq!(open.dir(), allow_dir);
     assert!(!open.is_deny());
-}
-
-/// NET-079: a task of a box whose launch placed it in a classifier leaf is
-/// refused when the task's context has no leaf, so it never runs outside
-/// the box's egress verdict. A box that was never placed runs its task.
-#[test]
-fn a_daemon_side_task_of_a_placed_box_without_its_leaf_is_refused() {
-    let refusal =
-        crate::exec::task_leaf_refusal(Some(boxes::HostIpEnforcement::PerBox), "sealed", false)
-            .expect_err("a placed box with no leaf has its task refused");
-    assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
-    assert_eq!(
-        refusal.to_string(),
-        "the task for box sealed did not start: box sealed runs under \
-         egress rules, and its shell is not running to apply them to the \
-         task. Run `min session attach sealed` to start its shell, then \
-         run the task again."
-    );
-    crate::exec::task_leaf_refusal(Some(boxes::HostIpEnforcement::PerBox), "sealed", true)
-        .expect("a placed box with its leaf runs its task");
-    for enforcement in [None, Some(boxes::HostIpEnforcement::None)] {
-        crate::exec::task_leaf_refusal(enforcement, "plain", false)
-            .expect("a box that was never placed runs its task without a leaf");
-    }
 }

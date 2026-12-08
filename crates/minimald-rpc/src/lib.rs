@@ -193,6 +193,23 @@ pub fn version_skew_message(cli: &str, daemon: &str) -> Option<String> {
     })
 }
 
+/// How [`older_client_skew_message`] names the client's build, which the
+/// request does not carry.
+pub const OLDER_CLIENT: &str = "an older build";
+
+/// The daemon's refusal of a request only a `min` of an older build sends,
+/// such as a task run from before T43 ([`exec::ExecParseError::OlderClient`]).
+/// The daemon is `daemon`. The skew override does not apply: the daemon no
+/// longer serves the request, so the text leaves the override out.
+#[must_use]
+pub fn older_client_skew_message(daemon: &str) -> String {
+    format!(
+        "{} {} Then run this command again.",
+        version_skew_lead(OLDER_CLIENT, daemon, None),
+        version_skew_stop_steps(None),
+    )
+}
+
 /// The sentences every version-skew refusal opens with: the two builds, and
 /// why a pair of them is refused. `host` is the host's name as
 /// `min host list` prints it, when the caller knows it.
