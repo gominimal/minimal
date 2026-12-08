@@ -534,7 +534,7 @@ explains the model.
 
 | Key | Value |
 |---|---|
-| `mode` | `"none"`, `"host_ip"` or `"own_ip"`. A `none` box has no network. A `host_ip` box shares the network of its host, and this is the default. An `own_ip` box has an address of its own and reaches only what `egress` and `uses` allow. On a host whose operator opts out of the deny-all default, an `own_ip` box with no `egress` has allow-all egress. [The `min` reference](cli-min.md#egress-flags) describes the opt-out. |
+| `mode` | `"none"`, `"host_ip"` or `"own_ip"`. A `none` box has no network. A `host_ip` box shares the network of its host, and this is the default. An `own_ip` box has an address of its own and reaches only what `egress` and `uses` allow. On a host whose operator opts out of the deny-all default, an `own_ip` box with no `egress` has allow-all egress. With the opt-out, an `egress` table without `allow_subnets` also lets the box reach every address. [The `min` reference](cli-min.md#egress-flags) describes the opt-out. |
 | `egress` | A table of the outbound connections the box can make. Its keys are `allow_dns_hosts`, `allow_subnets`, `deny_subnets` and `allow_protocols`. |
 | `ingress` | A list of the ports the box publishes, such as `[{ proto = "tcp", port = 8080 }]`. |
 | `uses` | A list of [service](../guide/glossary.md#service) names from the [Service Library](../guide/glossary.md#service-library). |
