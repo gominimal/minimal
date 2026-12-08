@@ -197,10 +197,15 @@ add to the entry's rules for one box.
 ## Where secrets stay
 
 A box never holds the value of a credential that Minimal manages. The values
-stay in the [host keychain](../guide/glossary.md#host-keychain). On Linux with no
-Secret Service, they stay in the
+stay in the [host keychain](../guide/glossary.md#host-keychain). On Linux, a
+session that has no Secret Service keeps them in the
 [encrypted file store](../reference/cli-min.md#the-encrypted-file-store-on-linux)
-instead. Your
+instead. A credential stays in the store that took it, because nothing moves
+between the two. After Secret Service held your secrets on a machine, a
+session that cannot reach it does not fall back to the file store.
+`min auth login` and `min secret set` fail in that session.
+[After Secret Service held your secrets](../reference/cli-min.md#after-secret-service-held-your-secrets)
+gives the recovery steps. Your
 [GitHub sign-in](../guide/glossary.md#github-sign-in) is there after
 `min auth login`, and so is each secret you store with
 [`min secret set`](../reference/cli-min.md#secret-set-secret-list-and-secret-rm).
