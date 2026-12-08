@@ -91,7 +91,7 @@ const KNOWN_SHELLS: &[KnownShell] = &[
         // handed the session default it prints them literally. Same
         // prompt, zsh's syntax. A `~/.zshrc` that sets its own `PROMPT`
         // still wins: it runs after this.
-        prompt: Some("%F{green}%n@%m%f:%F{blue}%~%f%# "),
+        prompt: Some("minimal:%~%# "),
     },
     KnownShell {
         binary: "fish",
@@ -363,8 +363,8 @@ mod tests {
 
     /// zsh cannot read the bash-syntax `PS1` that `sandbox` sets as the
     /// session default — handed it, zsh prints the escapes as text
-    /// (`\[\033[01;32m\]\u@\h…` on the prompt line). It gets the same
-    /// prompt in its own grammar instead.
+    /// (`minimal:\w\$` on the prompt line). It gets the same prompt in its
+    /// own grammar instead.
     #[test]
     fn zsh_gets_a_prompt_in_its_own_syntax() {
         let rootfs = rootfs_with(&["zsh"]);
@@ -375,7 +375,7 @@ mod tests {
             !prompt.contains(r"\u") && !prompt.contains(r"\["),
             "a zsh prompt must not carry bash escapes: {prompt}",
         );
-        assert!(prompt.contains("%n@%m"), "got: {prompt}");
+        assert!(prompt.starts_with("minimal:%~"), "got: {prompt}");
     }
 
     /// bash and `sh` are the same binary, and the session default is
