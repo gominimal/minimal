@@ -3770,7 +3770,7 @@ mod tests {
             error.to_string(),
             "found a broken minimal.toml while resolving tasks: `[boxes.default]` in \
              minimal.toml declares a task, and it sets no action. Set one of `exec`, \
-             `bash`, `cmdcmd` or `echo` in `[boxes.default]`."
+             `bash` or `echo` in `[boxes.default]`."
         );
         // A project with no task named `default` keeps the terminal refusal.
         let (_dir, project) = project_with("[tasks.build]\nexec = \"true\"\n");
@@ -3980,7 +3980,7 @@ mod tests {
             error.to_string(),
             "found a broken minimal.toml while resolving tasks: `[boxes.check]` in \
              minimal.toml declares a task, and it sets no action. Set one of `exec`, \
-             `bash`, `cmdcmd` or `echo` in `[boxes.check]`."
+             `bash` or `echo` in `[boxes.check]`."
         );
         declared_task(&project, "build").expect("the other task still runs");
     }

@@ -3811,7 +3811,7 @@ mod tests {
             (
                 "[box_types.ci]\nextends = \"task\"\n[boxes.check]\ntype = \"ci\"\n",
                 "`[boxes.check]` in minimal.toml declares a task, and it sets no action. \
-                 Set one of `exec`, `bash`, `cmdcmd` or `echo` in `[boxes.check]`.",
+                 Set one of `exec`, `bash` or `echo` in `[boxes.check]`.",
             ),
             (
                 "[boxes.check]\ntype = \"task\"\nexec = \"true\"\ninteractive = \"yes\"\n",

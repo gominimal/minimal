@@ -602,7 +602,7 @@ impl fmt::Display for Error {
                     None => write!(
                         f,
                         "`{header}` in minimal.toml declares a task, and it sets no \
-                         action. Set one of `exec`, `bash`, `cmdcmd` or `echo` in `{header}`."
+                         action. Set one of `exec`, `bash` or `echo` in `{header}`."
                     ),
                     Some(source) => write!(
                         f,
