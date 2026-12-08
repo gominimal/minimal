@@ -17,10 +17,10 @@ machine.
 
 Every package in a box comes from a
 [Minimal Registry](../guide/glossary.md#minimal-registry), or from the
-`packages/` directory of the project. A Minimal Registry
+`packages/` directory of the project. Each Minimal Registry
 is a git repository of [build specs](../guide/glossary.md#build-spec) and
-[stacks](../guide/glossary.md#stack). A build spec is the file that says how
-to build one package. A stack is a named set of tools for a language. The
+[stacks](../guide/glossary.md#stack). The build spec of a package says how to
+build it, and a stack gives the tools for a language. The
 public registry is [gominimal/pkgs](https://github.com/gominimal/pkgs).
 
 The `[upstream]` table of [`minimal.toml`](../reference/minimal-dot-toml.md#upstream)
@@ -34,11 +34,11 @@ locked_commit = "<commit hash>"
 ```
 
 `locked_commit` is the [registry pin](../guide/glossary.md#registry-pin).
-Minimal reads every build spec and stack of the registry at that commit, so
-the pin fixes the version of every package that the registry defines. Two
-people who start a box from the same `minimal.toml` get the same registry
-packages. The pin does not cover the packages in the project's own
-`packages/` directory or the packages that a loadout adds. A change to either
+Minimal reads every build spec and stack of the registry at that commit. So
+the pin fixes the version of every package that the registry defines.
+Everyone who starts a box from the same `minimal.toml` gets the same
+registry packages. The packages in the project's own `packages/` directory
+and the packages that a loadout adds are outside the pin. A change to either
 one can change the packages of a box. The pin moves only when you run
 [`min update`](../reference/cli-min.md#init-add-update). That command sets
 `locked_commit` to the current head of `branch` and leaves the change in your
@@ -47,10 +47,10 @@ working tree for you to review and commit.
 ### Layers and sideloads
 
 A registry can have an `[upstream]` of its own. An organization can keep an
-internal registry whose upstream is the public one, add private packages and
-stacks to it, and point its projects at it. Each registry in that chain is a
-layer. A layer gets the definitions of its upstream and adds its own. A name
-that two layers define is an error. The project is the last layer. It can
+internal registry with private packages and stacks, whose upstream is the
+public one. Its projects then name the internal registry. Each registry in
+that chain is a layer, which gets the definitions of its upstream and adds
+its own. When two layers define one name, that is an error. The project is the last layer. It can
 define packages in its own `packages/` directory, beside `minimal.toml`. A
 [sideload](../reference/minimal-dot-toml.md#sideload) adds the packages and
 stacks of one more repository. Minimal builds them with the package versions
@@ -78,9 +78,8 @@ any of them gives a new spec hash, and so a new package. One spec hash names
 the same build spec and the same dependencies on every machine.
 
 The spec hash is also the cache key. When a box needs a package, Minimal looks
-in the local cache first. If the package is not there, Minimal fetches the
-built package from the remote cache. If the remote cache does not have it,
-Minimal builds it on your machine.
+in the local cache first, then fetches the built package from the remote
+cache. When neither cache has it, Minimal builds it on your machine.
 
 ## Stacks
 
@@ -104,10 +103,10 @@ lists the stacks in the public registry. The
 [stack specs reference](../reference/stack-specs.md) gives the keys of a
 stack file, for when you write your own.
 
-## How a box is isolated
+## Isolation of a box {#how-a-box-is-isolated}
 
 Every box runs in a [sandbox](../guide/glossary.md#sandbox). On Linux the
-sandbox is made of namespaces, mounts and cgroups. The mounts give the box a
+sandbox consists of namespaces, mounts and cgroups. The mounts give the box a
 file system of its own. It holds the box's packages and their runtime
 dependencies. A session and a task each hold a copy of the project files, at
 `/workbench`. By default the box holds nothing from above the project root. A
@@ -125,8 +124,9 @@ sandbox. Where `minimald` runs depends on your machine:
   `local-minvmd` provider. That needs `/dev/kvm` to open for your user, and
   `min` selects it by default only then.
 - On Linux with the `local` provider, `minimald` runs on the host, and each
-  box is a sandbox on the host's kernel. `min` selects `local` when KVM is
-  not available, and you can select it with `--provider local`,
+  box is a sandbox on the host's kernel. When no flag, `MIN_PROVIDER` or
+  `provider` key names a provider, `min` selects `local` if KVM is not
+  available. You can select it with `--provider local`,
   `MIN_PROVIDER=local` or `provider = "local"`.
 
 With the micro-VM, two boundaries separate a box from your machine: the box's
@@ -153,22 +153,23 @@ box, builds under the network rules of that box.
 full.
 
 When the build ends, Minimal keeps the files that the build spec names as its
-outputs and stores them in the cache under the spec hash.
+outputs. It stores them in the cache under the spec hash.
 
-## What the network allows
+## Network modes and egress {#what-the-network-allows}
 
-A box's [network mode](../guide/glossary.md#network-mode) is the `network.mode`
-key of its entry, or the `--network` flag. It has three values:
+The `network.mode` key of an entry, or the `--network` flag, sets the
+[network mode](../guide/glossary.md#network-mode) of the box. It has three
+values:
 
 | Mode | What the box gets |
 |---|---|
-| `none` | No network. |
+| `none` | A box without a network. |
 | `host_ip` | The network of the machine that `minimald` runs on. On a VM-backed host that is the micro-VM's network, not your machine's network. This is the default. |
 | `own_ip` | An address and a network namespace of its own. |
 
 An `own_ip` box reaches no external address until its entry or an egress flag
 allows one.
-[Egress](../guide/glossary.md#egress) rules say what it may reach.
+[Egress](../guide/glossary.md#egress) rules say what it can reach.
 `allow_dns_hosts` lists host names and `allow_subnets` lists address ranges:
 
 ```toml
@@ -184,8 +185,8 @@ runs the box and does not enforce the box's egress rules. Use `own_ip` for a
 box that runs an agent, because Minimal enforces its egress rules on every
 host.
 
-A [service](../guide/glossary.md#service) is a named set of hosts, such
-as `github`, that an entry can allow by name.
+A [service](../guide/glossary.md#service), such as `github`, is a set of
+hosts with a name that an entry can allow.
 
 The [`minimal.toml` reference](../reference/minimal-dot-toml.md#defaults)
 describes how the `network` keys of an entry and of `[defaults]` combine. The
@@ -203,13 +204,13 @@ instead. Your
 `min auth login`, and so is each secret you store with
 [`min secret set`](../reference/cli-min.md#secret-set-secret-list-and-secret-rm).
 
-A box that may use a credential gets a
+A box that can use a credential gets a
 [sealed secret](../guide/glossary.md#sealed-secret) in the credential's
 environment variable. The sealed secret is not the credential. Tools in the
 box send it as if it were. The
 [Box Egress Proxy](../guide/glossary.md#box-egress-proxy) runs outside the
 box and outside the micro-VM. It receives the box's request and checks that
-the destination is a host the credential may go to. For a stored secret, your
+the credential can go to the destination host. For a stored secret, your
 [secret rule](../guide/glossary.md#secret-rule) names those hosts. The proxy
 then replaces the sealed secret with the real credential and sends the request
 on.
