@@ -15220,8 +15220,10 @@ proof_bep_second_box_needs_no_sign_in() {
 # CAs, no plaintext token appears in its output, and `git ls-remote` of a
 # github.com repository succeeds through the proxy. A task box applies no
 # network.bep, so its steering is dns and it gets no proxy variables. A run
-# on a VM host refuses own_ip, so both runs use host_ip. The repository is E2E_BEP_PRIVATE_REPO when
-# set, else a public one. A twin task with no grant sees no GH_TOKEN, and
+# on a VM host refuses own_ip, so both runs use host_ip. A VM host that
+# decides per box refuses a host_ip allow list, so the runs declare none,
+# and a host_ip box with no egress section admits every name. The
+# repository is E2E_BEP_PRIVATE_REPO when set, else a public one. A twin task with no grant sees no GH_TOKEN, and
 # with E2E_BEP_PRIVATE_REPO set its `git ls-remote` of that repository
 # fails. The same gates as the second-box proof above record a lane without
 # the proxy as NOT RUN.
@@ -15250,8 +15252,6 @@ proof_bep_task_run_with_a_brokered_secret() {
   # to ask on, so a run that needed one fails here.
   (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
     --network host_ip --credentialed-upstream \
-    --allow-dns-hosts github.com --allow-dns-hosts api.github.com \
-    --allow-dns-hosts codeload.github.com \
     e2e-bep-task </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
   tb_rc=$?
   tb_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
@@ -15291,7 +15291,6 @@ proof_bep_task_run_with_a_brokered_secret() {
 
   (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
     --network host_ip \
-    --allow-dns-hosts github.com --allow-dns-hosts codeload.github.com \
     e2e-bep-task-nogrant </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
   tb_rc=$?
   tb_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
