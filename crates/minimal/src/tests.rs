@@ -32972,6 +32972,52 @@ fn a_task_entrys_expansion_carries_its_declared_state_key() {
     }
 }
 
+// A task's run spec takes the `state_key` of the entry's expansion: one
+// that the type's defaults set reaches the spec, and an empty key on the
+// entry clears `[defaults.task]`'s.
+#[test]
+fn a_task_run_spec_takes_the_state_key_of_its_expansion() {
+    for (toml, want) in [
+        (
+            "[box_types.ci]\nextends = \"task\"\ndefaults = { state_key = \"shared\" }\n\n\
+             [boxes.x]\ntype = \"ci\"\nexec = [\"true\"]\n",
+            Some("shared"),
+        ),
+        (
+            "[defaults.task]\nstate_key = \"d\"\n\n[tasks.x]\nexec = [\"true\"]\nstate_key = \"\"\n",
+            None,
+        ),
+        (
+            "[defaults.task]\nstate_key = \"d\"\n\n[tasks.x]\nexec = [\"true\"]\n",
+            Some("d"),
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let declared = task::declared_task(root, "x").expect("the task is declared");
+        let expanded = crate::session_box_expansion(
+            root,
+            Some("x"),
+            true,
+            &crate::SelectedLoadouts::default(),
+        )
+        .expect("the entry expands")
+        .expect("the project declares the entry");
+        let command =
+            task::run_command("min task run", "x", &declared, &[]).expect("the task resolves");
+        let spec = crate::task_box_spec_from(
+            "x",
+            &declared,
+            Some(&expanded),
+            mfile::spec::SpecFlags::default(),
+            &command,
+        )
+        .expect("the spec builds");
+        assert_eq!(spec.state_key.as_deref(), want, "{toml}");
+    }
+}
+
 // The acceptance of a task box, daemon half: a run's activation creates
 // its box on the daemon through the one create path. The record is filed
 // under the task's type with the project's name, and the daemon stores the

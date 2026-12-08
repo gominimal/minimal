@@ -5582,8 +5582,9 @@ pub(crate) fn task_box_spec(
 /// [`task_box_spec`] built from the task entry's `expansion` over its
 /// layers, as a session's spec is, when there is one: the packages,
 /// lifetime, timeout, `hooks_on_resume`, `exec_enabled` and `trusted_cas`
-/// that `[defaults]` and the entry's type chain set reach the spec too.
-/// Without one, the spec is the declared task's own table.
+/// that `[defaults]` and the entry's type chain set reach the spec too,
+/// as does its `state_key`. Without one, the spec is the declared task's
+/// own table and its `state_key`.
 ///
 /// # Errors
 ///
@@ -5618,7 +5619,9 @@ pub(crate) fn task_box_spec_from(
         },
         flags,
     );
-    spec.state_key = declared.state_key.clone().filter(|key| !key.is_empty());
+    if expansion.is_none() {
+        spec.state_key = declared.state_key.clone().filter(|key| !key.is_empty());
+    }
     Ok(spec)
 }
 
