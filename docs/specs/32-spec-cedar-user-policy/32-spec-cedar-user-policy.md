@@ -243,7 +243,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
        - The trust rule of S16 covers credentials, as it covers every action of the project.
        - `min` mints no sealed member and sends no store reference for a credential until the request and every coexist request on it are Allowed.
        - The user holds the credential before `min` decides or asks. Otherwise `min` refuses as BEP-104 states.
-       - `--yes` never answers the question about a credential, and never answers a request that an ask rule holds. It answers an undecided network or certificate request as allow once. A denial exits 5. An undecided request with no prompt exits 2.
+       - `--yes` never answers the question about a credential, never answers a request that an ask rule holds, and never answers the trust prompt. In those cases the command fails with exit 2. It answers an undecided network or certificate request as allow once, for a principal that already has a rule. `--no-prompt` overrides it. A denial exits 5. An undecided request with no prompt exits 2.
        - `min task run` decides the same request with the project as principal and the task in `context.box`.
        - The prompt says which project and which credential it asks about, and what an approval lets the code in the box do with the credential, at the breadth of the grant.
   -->
@@ -1092,7 +1092,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_missing_credential_refused_before_decision
   <!-- without the order, `min` can ask the user to approve a credential and then refuse because none exists (BEP-104, BEP-108) -->
 
-- **UPOL-192** THE SYSTEM SHALL NOT let the `--yes` flag answer a prompt about an `accessBoxCredential` request.
+- **UPOL-192** WHEN the user passes `--yes` and an `accessBoxCredential` request has the outcome Undecided THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-108 states for a run with no prompt.
   tier:     T0
   verify:   just test-one upol_yes_flag_does_not_answer_credential_prompt
 
@@ -1100,10 +1100,30 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_yes_flag_answers_network_prompts_once
 
-- **UPOL-231** THE SYSTEM SHALL NOT let the `--yes` flag answer a request that a matching `@effect("ask")` rule holds.
+- **UPOL-231** WHEN the user passes `--yes` and a matching `@effect("ask")` rule holds a request THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-186 states.
   tier:     T0
   verify:   just test-one upol_yes_flag_does_not_answer_ask_rule
   <!-- ubiquitous; the user wrote the ask rule to keep the question. A credential keeps its own rule in UPOL-192 -->
+
+- **UPOL-232** WHEN the user passes `--yes` and UPOL-095 would ask about a principal with the trust prompt THE SYSTEM SHALL NOT answer the trust prompt, and SHALL fail with exit 2 and an error. The error says that `--yes` does not trust a project or a loadout, names the principal, and says that the user can run the command again with a terminal.
+  tier:     T0
+  verify:   just test-one upol_yes_flag_does_not_answer_trust_prompt
+  <!-- unwanted; a trust answer writes a standing rule for every action of the principal, and `--yes` is a flag for one run. So `--yes` answers only the request of a principal that already has a rule in its scope -->
+
+- **UPOL-233** WHERE the user passes `--no-prompt` with `--yes` THE SYSTEM SHALL answer no request with `--yes`.
+  tier:     T0
+  verify:   just test-one upol_no_prompt_overrides_yes_flag
+  <!-- optional-feature; `--no-prompt` is the stricter flag -->
+
+- **UPOL-234** WHEN the user policy gives an `accessBoxCredential` request the outcome Undecided THE SYSTEM SHALL decide the credential with the organization's table as BEP-107 states, and ask the user only when that decision is `ask`.
+  tier:     T0
+  verify:   just test-one upol_undecided_credential_consults_organization_table
+  <!-- event-driven; the organization's table is out of scope here, and BEP-107 states how the two decide together. An organization `allow` with no user rule allows with no question. An Ignored outcome of the user's policy is final unless the organization's table denies -->
+
+- **UPOL-235** WHEN `min` asks the user about an `accessBoxCredential` request because the organization's table decides `ask`, and no `@effect("ask")` rule of the user's policy matches it, THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
+  tier:     T0
+  verify:   just test-one upol_organization_ask_prompt_choices
+  <!-- event-driven; a `permit` that the user writes would not change the outcome, because the organization's `ask` still holds. This is the reason of UPOL-184 -->
 
 - **UPOL-193** WHEN `min task run` starts a task THE SYSTEM SHALL decide for the task's box the same credential, egress, ingress, network mode and certificate requests that a session box gets, with the same principals and with the task in `context.box`.
   tier:     T0
@@ -1127,14 +1147,14 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_network_credential_ignored_left_out
 
-- **UPOL-199** WHILE `min` runs interactively, WHEN a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided and no other request on the item has the outcome Ignored or Denied THE SYSTEM SHALL ask the user with a prompt that names the item and each principal that the prompt covers.
+- **UPOL-199** WHILE `min` runs interactively, WHEN a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided and no other request on the item has the outcome Ignored or Denied THE SYSTEM SHALL ask the user with a prompt that names the item and the principal of each request that the question covers.
   tier:     T0
   verify:   just test-one upol_network_credential_prompt_names_principal_and_item
 
-- **UPOL-229** WHILE `min` runs interactively, WHEN the request on a credential, an egress item, an ingress item, a network mode or a certificate and one or more coexist requests on it have the outcome Undecided THE SYSTEM SHALL ask one question for the item, and apply the answer to the request and to each such coexist request.
+- **UPOL-229** WHILE `min` runs interactively, WHEN the request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided, no coexist request on the item has the outcome Ignored or Denied when `min` decides it as if the request were Allowed, and the item has no other reason to be left out THE SYSTEM SHALL ask one question for the item and each coexist request that has the outcome Undecided, and apply the answer to all of them.
   tier:     T0
   verify:   just test-one upol_network_credential_one_prompt_per_item
-  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. An allow once is for the request and for each coexist request. A permanent answer writes one rule for each of them. An ask rule on any of them keeps UPOL-184 -->
+  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. `min` decides the coexist requests first, as if the request were Allowed, so that a Denied or Ignored coexist request settles the item before the user answers. An allow once is for the request and for each coexist request. An allow permanently writes one `permit` for each of them. A deny permanently writes one `forbid` on the request only, and none on a coexist request. An ask rule on any of them keeps UPOL-184 -->
 
 - **UPOL-200** WHEN `min` asks the user about an `accessBoxCredential` request THE SYSTEM SHALL say in the prompt which project and which credential it asks about, and what an approval lets the code in the box do with the credential, at the breadth of the grant.
   tier:     T0
@@ -1321,7 +1341,7 @@ No requirement is at T3. This repository has no Lean project, and nobody can ext
 
 **The consent of a store item is a rule with no principal.** BEP-094 and BEP-097 give an item a consent of `allow`, `ask` or `deny` that has no project. The first release of `[credential-rules]` accepts only `ask` and `deny` for it. A `forbid` rule with no principal scope on `BoxCredential::"store:<store>:<item>"` does the same in Cedar. `@effect("ask")` is the `ask`. An `allow` of the consent has no rule, because with no rule the project approval decides. A separate `StoreItem` resource was the alternative. This spec did not take it, because it asks the user two questions about one thing.
 
-**Network settings are requests, with coexist.** UPOL-195 to 215 and 229 to 231. The settings that open a way from the box to the network, or from the network to the box, are `setBoxEgress`, `setBoxIngress` and `setBoxNetworkMode`. They follow `setBoxVariable`: the principal defines a setting in the box. Each has a coexist action, as a host file has. So a loadout that holds a secret can refuse a box that shares the host network or opens egress to a host. The coexist check on host values covers the way out of a box only indirectly, and a rule on the egress item states the intent. Egress to every address is the subnet `0.0.0.0/0` after expansion, so no separate kind exists for it. Only `host_ip` is a request, because `none` and `own_ip` are narrower. Spec 29 BOX-238 already names the principal of each value. UPOL-206 gives a value with no principal no request. A command-line flag is the user's own act, and the other layers have no project or loadout behind them. The request and the coexist action stay separate, so a user can write an elaborate policy. In practice an approval needs the coexist approvals, so one question covers both (UPOL-229). The flag `--yes` answers a network request once and never a credential or an ask rule (UPOL-192, UPOL-230, UPOL-231).
+**Network settings are requests, with coexist.** UPOL-195 to 215 and 229 to 231. The settings that open a way from the box to the network, or from the network to the box, are `setBoxEgress`, `setBoxIngress` and `setBoxNetworkMode`. They follow `setBoxVariable`: the principal defines a setting in the box. Each has a coexist action, as a host file has. So a loadout that holds a secret can refuse a box that shares the host network or opens egress to a host. The coexist check on host values covers the way out of a box only indirectly, and a rule on the egress item states the intent. Egress to every address is the subnet `0.0.0.0/0` after expansion, so no separate kind exists for it. Only `host_ip` is a request, because `none` and `own_ip` are narrower. Spec 29 BOX-238 already names the principal of each value. UPOL-206 gives a value with no principal no request. A command-line flag is the user's own act, and the other layers have no project or loadout behind them. The request and the coexist action stay separate, so a user can write an elaborate policy. In practice an approval needs the coexist approvals, so one question covers both (UPOL-229). The flag `--yes` answers a network request once and never a credential, an ask rule or the trust prompt (UPOL-192, UPOL-230 to UPOL-233). One flag can therefore approve egress to every address, the `host_ip` mode and a CA certificate for a principal that has a rule. The user accepted that trade-off, because the flag is the user's own act for one run and writes no rule.
 
 **An Ignored item leaves out that item.** UPOL-205. A service adds several hosts and a credential. If the user ignores one host, the rest of the service stays in place. A user who wants none of it ignores the credential and the hosts. Dropping the whole service on one Ignored host was the alternative. This spec did not take it, because it hides the reach of a rule.
 
