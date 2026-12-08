@@ -27,13 +27,11 @@
 //!
 //! A reader of a stored spec branches on `v` before it reads anything else.
 //!
-//! [`BoxSpec::for_session`] and [`BoxSpec::for_task`] are an interim
-//! builder. #2410 (T16, BOX-064) replaces them with the expansion over the
+//! [`BoxSpec::from_entry`] is an interim builder. #2410 (T16, BOX-064) replaces them with the expansion over the
 //! Box Type, `[defaults]`, `[upstream]` and loadouts. The interim ends when
 //! that expander lands, writes this file, and bumps [`BOX_SPEC_VERSION`].
 
 use crate::expand::{ExpansionReport, Layer, Origin};
-use crate::{Session, Task};
 
 /// The version of the Box Spec shape that [`BoxSpec`] serializes.
 pub const BOX_SPEC_VERSION: u32 = 0;
@@ -198,10 +196,10 @@ pub enum Entrypoint {
 }
 
 impl Entrypoint {
-    /// The entrypoint of a task box: the in-box command that runs the task
-    /// named `task`, `min task run <task>`.
-    #[must_use]
-    pub fn for_task(task: &str) -> Self {
+    /// The in-box command that runs the task named `task`,
+    /// `min task run <task>`: the first process of a task box whose spec
+    /// was stored before a spec named its run command.
+    fn legacy_task_helper(task: &str) -> Self {
         Self::Exec(vec![
             "min".to_string(),
             "task".to_string(),
@@ -210,11 +208,13 @@ impl Entrypoint {
         ])
     }
 
-    /// The entrypoint a box whose type's built-in root is `root`, from
-    /// `entry`, gets when its spec names none: a spec stored before `execution.exec` existed.
+    /// The entrypoint a stored spec that names none reads as: a spec
+    /// stored before 0.7.0, when `execution.exec` did not exist. A box whose
+    /// type's built-in root is `root` ran what that release ran for it, so
+    /// a task box from `entry` runs the in-box helper.
     fn implied(root: &str, entry: &str) -> Self {
         if root == boxes::TASK_BOX_TYPE {
-            Self::for_task(entry)
+            Self::legacy_task_helper(entry)
         } else {
             Self::Shell
         }
@@ -292,78 +292,114 @@ impl Default for SpecFlags {
     }
 }
 
-impl BoxSpec {
-    /// The spec of a session box, from the project's `[session]` table
-    /// (`None` when the project has none) and the flags.
-    #[must_use]
-    pub fn for_session(session: Option<&Session>, flags: SpecFlags) -> Self {
-        let packages = session.map_or(&[][..], |s| s.packages.as_slice());
-        let extra = session.map(|s| settings_of(&s.extra));
-        Self::build(
-            boxes::SESSION_BOX_TYPE,
-            DEFAULT_SESSION_ENTRY,
-            packages,
-            true,
-            Entrypoint::Shell,
-            extra.as_ref().map(|t| (t, None)),
-            flags,
-        )
-    }
+/// The settings an entry's spec is built from.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum EntrySettings<'a> {
+    /// No settings: the implicit entry of a project with no `minimal.toml`.
+    #[default]
+    None,
+    /// An entry read from its own table, without an expansion: the keys the
+    /// table keeps among the ones it does not read itself, and its
+    /// packages.
+    Table {
+        extra: &'a std::collections::HashMap<String, toml::Value>,
+        packages: &'a [String],
+    },
+    /// An entry expanded over its layers (BOX-064). `report` is the
+    /// expansion's record of the layer that set each key, and `type_chain`
+    /// names the types of the entry's type chain, the root first, as
+    /// [`crate::expand::Layers::type_defaults`] orders them.
+    Expanded {
+        spec: &'a toml::Table,
+        report: &'a ExpansionReport,
+        type_chain: &'a [String],
+    },
+}
 
-    /// The spec of a session box from the session entry `entry`, expanded
-    /// over its layers into `expanded` (BOX-064). The spec takes the
-    /// entry's packages, lifetime, timeout and `hooks_on_resume` from the
-    /// expansion, and each value the flags set from `flags`.
-    ///
-    /// `report` is the expansion's record of the layer that set each key.
-    /// `type_chain` names the types of the entry's type chain, the root
-    /// first, as [`crate::expand::Layers::type_defaults`] orders them.
-    /// A setting that the expansion keeps both flat and under its section
-    /// takes the form that the later layer set. Within the type chain's
-    /// defaults, the more derived type is the later layer. The packages
-    /// are the expanded `packages`, each once.
-    #[must_use]
-    pub fn for_session_entry(
-        entry: &str,
-        expanded: &toml::Table,
-        report: &ExpansionReport,
-        type_chain: &[String],
-        flags: SpecFlags,
-    ) -> Self {
-        let ranking = Ranking { report, type_chain };
-        let packages = expanded_packages(expanded);
-        let mut spec = Self::build(
-            boxes::SESSION_BOX_TYPE,
-            entry,
-            &packages,
-            true,
-            Entrypoint::Shell,
-            Some((expanded, Some(ranking))),
-            flags,
-        );
-        spec.take_entry_type(expanded);
-        spec
-    }
+/// What a box's spec is built from: the entry, its settings and the
+/// command its box runs as its first process.
+#[derive(Debug, Clone)]
+pub struct EntrySource<'a> {
+    /// The built-in type the entry's type is built on (BOX-059). An
+    /// expansion that names a project type puts that type on the spec,
+    /// built on this one ([`BoxSpec::take_entry_type`]).
+    pub root: &'a str,
+    /// The entry's name.
+    pub entry: &'a str,
+    /// The entry's settings.
+    pub settings: EntrySettings<'a>,
+    /// The argv the box runs as its first process. `None` runs the box's
+    /// login shell.
+    pub run: Option<Vec<String>>,
+}
 
-    /// The spec of a task box, from the `[tasks.<name>]` entry and the
-    /// flags. A task's spec carries the request's box policy.
-    ///
-    /// `None` for an interactive task. The `task` Box Type denies a
-    /// terminal, so no `task` spec has `pty_enabled = true`.
-    #[must_use]
-    pub fn for_task(name: &str, task: &Task, flags: SpecFlags) -> Option<Self> {
-        if task.interactive {
-            return None;
+impl Default for EntrySource<'_> {
+    /// The implicit `default` session entry, with no settings.
+    fn default() -> Self {
+        Self {
+            root: boxes::SESSION_BOX_TYPE,
+            entry: DEFAULT_SESSION_ENTRY,
+            settings: EntrySettings::None,
+            run: None,
         }
-        Some(Self::build(
-            boxes::TASK_BOX_TYPE,
-            name,
-            &task.packages,
-            false,
-            Entrypoint::for_task(name),
-            Some((&settings_of(&task.extra), None)),
-            flags,
-        ))
+    }
+}
+
+impl BoxSpec {
+    /// The spec of a box from the entry `source`, and each value the flags
+    /// set from `flags`.
+    ///
+    /// A box with a run command runs it on pipes, with no terminal. A box
+    /// with none runs its login shell on a terminal. An expanded entry gives
+    /// its packages, lifetime, timeout and `hooks_on_resume`, and its Box
+    /// Type. A setting that the expansion keeps both flat and under its
+    /// section takes the form that the later layer set. Within the type
+    /// chain's defaults, the more derived type is the later layer. An entry
+    /// read from its own table keeps the `until_complete` lifetime.
+    #[must_use]
+    pub fn from_entry(source: EntrySource<'_>, flags: SpecFlags) -> Self {
+        let (pty_enabled, entrypoint) = match source.run {
+            Some(argv) => (false, Entrypoint::Exec(argv)),
+            None => (true, Entrypoint::Shell),
+        };
+        match source.settings {
+            EntrySettings::None => Self::build(
+                source.root,
+                source.entry,
+                &[],
+                pty_enabled,
+                entrypoint,
+                None,
+                flags,
+            ),
+            EntrySettings::Table { extra, packages } => Self::build(
+                source.root,
+                source.entry,
+                packages,
+                pty_enabled,
+                entrypoint,
+                Some((&settings_of(extra), None)),
+                flags,
+            ),
+            EntrySettings::Expanded {
+                spec: expanded,
+                report,
+                type_chain,
+            } => {
+                let ranking = Ranking { report, type_chain };
+                let mut spec = Self::build(
+                    source.root,
+                    source.entry,
+                    &expanded_packages(expanded),
+                    pty_enabled,
+                    entrypoint,
+                    Some((expanded, Some(ranking))),
+                    flags,
+                );
+                spec.take_entry_type(expanded);
+                spec
+            }
+        }
     }
 
     fn build(
@@ -1530,12 +1566,73 @@ pub fn ignored_section_warnings(expansion: &crate::expand::Expansion) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Session, Task};
+
+    /// The spec of the task `name`, read from its own table, that runs the
+    /// in-box helper. `None` for an interactive task.
+    fn task_spec(name: &str, task: &Task, flags: SpecFlags) -> Option<BoxSpec> {
+        if task.interactive {
+            return None;
+        }
+        let Entrypoint::Exec(argv) = Entrypoint::legacy_task_helper(name) else {
+            unreachable!("the helper is an argv")
+        };
+        Some(BoxSpec::from_entry(
+            EntrySource {
+                root: boxes::TASK_BOX_TYPE,
+                entry: name,
+                settings: EntrySettings::Table {
+                    extra: &task.extra,
+                    packages: &task.packages,
+                },
+                run: Some(argv),
+            },
+            flags,
+        ))
+    }
+
+    /// The spec of the `default` session entry, from the project's
+    /// `[session]` table when it has one.
+    fn session_spec(session: Option<&Session>, flags: SpecFlags) -> BoxSpec {
+        BoxSpec::from_entry(
+            EntrySource {
+                settings: session.map_or(EntrySettings::None, |session| EntrySettings::Table {
+                    extra: &session.extra,
+                    packages: &session.packages,
+                }),
+                ..EntrySource::default()
+            },
+            flags,
+        )
+    }
+
+    /// The spec of the expanded session entry `entry`.
+    fn entry_spec(
+        entry: &str,
+        expanded: &toml::Table,
+        report: &ExpansionReport,
+        type_chain: &[String],
+        flags: SpecFlags,
+    ) -> BoxSpec {
+        BoxSpec::from_entry(
+            EntrySource {
+                entry,
+                settings: EntrySettings::Expanded {
+                    spec: expanded,
+                    report,
+                    type_chain,
+                },
+                ..EntrySource::default()
+            },
+            flags,
+        )
+    }
 
     // BOX-068, BOX-179: the stored spec keeps each hook with its declarer,
     // and a spec with no hook list writes no key.
     #[test]
     fn spec_lifecycle_hooks_round_trip_with_declared_by() {
-        let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+        let mut spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let table = toml::Table::try_from(&spec).unwrap();
         assert!(!table.contains_key("lifecycle_hooks"));
 
@@ -1567,7 +1664,7 @@ mod tests {
     // written, and every other unknown key is still refused.
     #[test]
     fn stored_spec_with_file_exports_round_trips() {
-        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let table = toml::Table::try_from(&spec).unwrap();
         assert!(!table.contains_key("file_exports"));
 
@@ -1611,7 +1708,7 @@ mod tests {
     // key, so its bytes are as before.
     #[test]
     fn stored_spec_with_cas_round_trips() {
-        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let table = toml::Table::try_from(&spec).unwrap();
         assert!(!table.contains_key("trusted_cas"));
         assert!(!table.contains_key("infrastructure_cas"));
@@ -1649,7 +1746,7 @@ mod tests {
     // through a read and a write.
     #[test]
     fn stored_spec_with_env_vars_and_patches_round_trips() {
-        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let old = toml::Table::try_from(&spec).unwrap();
         assert!(!old.contains_key("env_vars") && !old.contains_key("patches"));
         let read: BoxSpec = old.clone().try_into().unwrap();
@@ -1699,7 +1796,7 @@ mod tests {
     // a write keep each key the typed spec does not read.
     #[test]
     fn stored_spec_with_every_expansion_key_reads_back() {
-        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let mut stored = toml::Table::try_from(&spec).unwrap();
         for (section, shape) in SECTIONS {
             let KeyShape::Keys(keys) = shape else {
@@ -1861,7 +1958,7 @@ mod tests {
             hooks_enabled: false,
         };
 
-        let session = BoxSpec::for_session(file.session.as_ref(), flags.clone());
+        let session = session_spec(file.session.as_ref(), flags.clone());
         assert_eq!(
             session,
             BoxSpec {
@@ -1891,12 +1988,12 @@ mod tests {
             }
         );
 
-        let empty = BoxSpec::for_session(None, SpecFlags::default());
+        let empty = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         assert!(empty.packages.is_empty());
         assert_eq!(empty.network.mode, boxes::NetworkMode::default());
         assert!(empty.hooks_enabled, "the default flags leave hooks on");
 
-        let lint = BoxSpec::for_task("lint", &file.tasks["lint"], flags.clone())
+        let lint = task_spec("lint", &file.tasks["lint"], flags.clone())
             .expect("a task that is not interactive has a spec");
         assert_eq!(lint.box_type, "task");
         assert_eq!(lint.entry, "lint");
@@ -1908,7 +2005,7 @@ mod tests {
         assert_eq!(lint.network.policy, policy);
 
         // The task type denies a terminal, so an interactive task has no spec.
-        assert_eq!(BoxSpec::for_task("tui", &file.tasks["tui"], flags), None);
+        assert_eq!(task_spec("tui", &file.tasks["tui"], flags), None);
 
         // The spec writes the `box.toml` tables and the mode's spec word,
         // and round-trips.
@@ -1939,7 +2036,7 @@ mod tests {
             (boxes::NetworkMode::HostNet, "host_ip"),
             (boxes::NetworkMode::OwnIp, "own_ip"),
         ] {
-            let spec = BoxSpec::for_session(
+            let spec = session_spec(
                 None,
                 SpecFlags {
                     network: mode,
@@ -1958,7 +2055,7 @@ mod tests {
     #[test]
     fn spec_carries_entrypoint_lifetime_and_terminal_flag() {
         let task: crate::Task = toml::from_str(r#"exec = ["cargo", "test"]"#).unwrap();
-        let lint = BoxSpec::for_task("lint", &task, SpecFlags::default())
+        let lint = task_spec("lint", &task, SpecFlags::default())
             .expect("a task that is not interactive has a spec");
         assert_eq!(
             lint.entrypoint,
@@ -1972,7 +2069,7 @@ mod tests {
         assert_eq!(lint.lifetime, Lifetime::UntilComplete);
         assert!(!lint.pty_enabled);
 
-        let session = BoxSpec::for_session(None, SpecFlags::default());
+        let session = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         assert_eq!(session.entrypoint, Entrypoint::Shell);
         assert_eq!(session.lifetime, Lifetime::UntilComplete);
         assert!(session.pty_enabled);
@@ -2071,7 +2168,7 @@ mod tests {
             ("plain", None),
             ("both", Some(false)),
         ] {
-            let spec = BoxSpec::for_task(task, &file.tasks[task], SpecFlags::default()).unwrap();
+            let spec = task_spec(task, &file.tasks[task], SpecFlags::default()).unwrap();
             assert_eq!(
                 spec.kept_keys
                     .get("io.exec_enabled")
@@ -2111,13 +2208,13 @@ mod tests {
         )
         .unwrap();
 
-        let session = BoxSpec::for_session(file.session.as_ref(), SpecFlags::default());
+        let session = session_spec(file.session.as_ref(), SpecFlags::default());
         assert!(session.hooks_on_resume);
-        let lint = BoxSpec::for_task("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
+        let lint = task_spec("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
         assert!(lint.hooks_on_resume);
-        let plain = BoxSpec::for_task("plain", &file.tasks["plain"], SpecFlags::default()).unwrap();
+        let plain = task_spec("plain", &file.tasks["plain"], SpecFlags::default()).unwrap();
         assert!(!plain.hooks_on_resume);
-        assert!(!BoxSpec::for_session(None, SpecFlags::default()).hooks_on_resume);
+        assert!(!BoxSpec::from_entry(EntrySource::default(), SpecFlags::default()).hooks_on_resume);
 
         // The key writes as `execution.hooks_on_resume` and reads back.
         for spec in [&session, &lint] {
@@ -2166,9 +2263,9 @@ mod tests {
         )
         .unwrap();
 
-        let session = BoxSpec::for_session(file.session.as_ref(), SpecFlags::default());
+        let session = session_spec(file.session.as_ref(), SpecFlags::default());
         assert_eq!(session.timeout, Some(8 * 3600));
-        let lint = BoxSpec::for_task("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
+        let lint = task_spec("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
         assert_eq!(lint.timeout, Some(90));
         for spec in [&session, &lint] {
             let text = toml::to_string(spec).unwrap();
@@ -2183,7 +2280,7 @@ mod tests {
         }
 
         for name in ["zero", "plain"] {
-            let spec = BoxSpec::for_task(name, &file.tasks[name], SpecFlags::default()).unwrap();
+            let spec = task_spec(name, &file.tasks[name], SpecFlags::default()).unwrap();
             assert_eq!(spec.timeout, None, "{name}");
             let text = toml::to_string(&spec).unwrap();
             let value: toml::Value = toml::from_str(&text).unwrap();
@@ -2191,7 +2288,7 @@ mod tests {
             assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
         }
         assert_eq!(
-            BoxSpec::for_session(None, SpecFlags::default()).timeout,
+            BoxSpec::from_entry(EntrySource::default(), SpecFlags::default()).timeout,
             None
         );
     }
@@ -2200,12 +2297,12 @@ mod tests {
     #[test]
     fn spec_names_box_from_box_name_else_entry() {
         let task: crate::Task = toml::from_str(r#"exec = ["cargo", "test"]"#).unwrap();
-        let mut spec = BoxSpec::for_task("lint", &task, SpecFlags::default())
+        let mut spec = task_spec("lint", &task, SpecFlags::default())
             .expect("a task that is not interactive has a spec");
         assert_eq!(spec.name, None, "the interim builder sets no name");
         assert_eq!(spec.box_name(), "lint", "no `[box] name`: the entry's name");
 
-        let session = BoxSpec::for_session(None, SpecFlags::default());
+        let session = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         assert_eq!(session.box_name(), DEFAULT_SESSION_ENTRY);
 
         // An unset name is left out of the bytes, so a v0 spec stored
@@ -2243,8 +2340,7 @@ mod tests {
             [sessions.plain]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         let paths: Vec<_> = spec
             .file_exports
             .as_ref()
@@ -2268,7 +2364,7 @@ mod tests {
         let plain = expand_in(file, "plain").expect("plain expands");
         let mut plain_spec = plain.spec.clone();
         plain_spec.remove("file_exports");
-        let spec = BoxSpec::for_session_entry(
+        let spec = entry_spec(
             "plain",
             &plain_spec,
             &plain.report,
@@ -2295,14 +2391,14 @@ mod tests {
             "#,
         )
         .unwrap();
-        let build = BoxSpec::for_task("build", &file.tasks["build"], SpecFlags::default()).unwrap();
+        let build = task_spec("build", &file.tasks["build"], SpecFlags::default()).unwrap();
         let exports = build.file_exports.as_ref().expect("the spec stores them");
         assert_eq!(exports.len(), 1, "{exports:?}");
         assert_eq!(
             crate::expand::file_export_path(&exports[0].0),
             Some("dist/out.txt")
         );
-        let plain = BoxSpec::for_task("plain", &file.tasks["plain"], SpecFlags::default()).unwrap();
+        let plain = task_spec("plain", &file.tasks["plain"], SpecFlags::default()).unwrap();
         assert_eq!(plain.file_exports, None);
     }
 
@@ -2320,8 +2416,7 @@ mod tests {
             packages = ["ripgrep"]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.lifetime, Lifetime::UntilStopped, "{:?}", dev.spec);
         assert_eq!(spec.entry, "dev");
         assert_eq!(spec.packages, vec!["git".to_string()]);
@@ -2336,7 +2431,7 @@ mod tests {
         );
 
         let plain = expand_in(file, "plain").expect("plain expands");
-        let spec = BoxSpec::for_session_entry(
+        let spec = entry_spec(
             "plain",
             &plain.spec,
             &plain.report,
@@ -2348,7 +2443,7 @@ mod tests {
 
         // The flat key reads the same as the `box` table's.
         let flat: toml::Table = toml::from_str(r#"lifetime = "until_stopped""#).unwrap();
-        let spec = BoxSpec::for_session_entry(
+        let spec = entry_spec(
             "dev",
             &flat,
             &ExpansionReport::default(),
@@ -2370,9 +2465,9 @@ mod tests {
             "#,
         )
         .unwrap();
-        let session = BoxSpec::for_session(file.session.as_ref(), SpecFlags::default());
+        let session = session_spec(file.session.as_ref(), SpecFlags::default());
         assert_eq!(session.lifetime, Lifetime::UntilComplete);
-        let lint = BoxSpec::for_task("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
+        let lint = task_spec("lint", &file.tasks["lint"], SpecFlags::default()).unwrap();
         assert_eq!(lint.lifetime, Lifetime::UntilComplete);
     }
 
@@ -2395,8 +2490,7 @@ mod tests {
         "#;
         let (dev, chain) = expand_typed(file, "dev");
         assert_eq!(chain, ["session", "a", "b"]);
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &chain, SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &chain, SpecFlags::default());
         assert_eq!(spec.lifetime, Lifetime::UntilStopped, "{:?}", dev.spec);
     }
 
@@ -2412,8 +2506,7 @@ mod tests {
             lifetime = "until_stopped"
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.lifetime, Lifetime::UntilStopped, "{:?}", dev.spec);
 
         // The other way round: the entry's flat key beats a default's
@@ -2426,8 +2519,7 @@ mod tests {
             lifetime = "until_complete"
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.lifetime, Lifetime::UntilComplete, "{:?}", dev.spec);
     }
 
@@ -2443,8 +2535,7 @@ mod tests {
             packages = ["b", "a"]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.packages, ["a", "c", "b"], "{:?}", dev.spec);
     }
 
@@ -2545,8 +2636,7 @@ mod tests {
             [sessions.plain]
         "#;
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.network.vpn_network_names, ["corp", "lab"]);
 
         let stored = toml::Table::try_from(&spec).unwrap();
@@ -2560,7 +2650,7 @@ mod tests {
         assert!(read.kept_keys.is_empty(), "{:?}", read.kept_keys);
 
         let plain = expand_in(file, "plain").expect("plain expands");
-        let spec = BoxSpec::for_session_entry(
+        let spec = entry_spec(
             "plain",
             &plain.spec,
             &plain.report,
@@ -2597,8 +2687,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let build =
-            BoxSpec::for_task("build", &task_file.tasks["build"], SpecFlags::default()).unwrap();
+        let build = task_spec("build", &task_file.tasks["build"], SpecFlags::default()).unwrap();
         assert_eq!(build.network.vpn_network_names, ["corp"]);
     }
 
@@ -2845,8 +2934,7 @@ mod tests {
         let file = "[box_types.netsess]\nextends = \"session\"\n\n\
                     [boxes.net]\ntype = \"netsess\"\n\n[sessions.dev]\n";
         let (net, chain) = expand_typed(file, "net");
-        let spec =
-            BoxSpec::for_session_entry("net", &net.spec, &net.report, &chain, SpecFlags::default());
+        let spec = entry_spec("net", &net.spec, &net.report, &chain, SpecFlags::default());
         assert_eq!(spec.box_type, "netsess");
         assert_eq!(spec.type_root.as_deref(), Some(boxes::SESSION_BOX_TYPE));
         assert_eq!(spec.root(), boxes::SESSION_BOX_TYPE);
@@ -2870,8 +2958,7 @@ mod tests {
         assert_eq!(facts.root, "session");
 
         let dev = expand_in(file, "dev").expect("dev expands");
-        let spec =
-            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        let spec = entry_spec("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
         assert_eq!(spec.box_type, boxes::SESSION_BOX_TYPE);
         assert_eq!(spec.type_root, None);
         let stored = toml::Table::try_from(&spec).unwrap();
@@ -2881,8 +2968,7 @@ mod tests {
         // stored task spec with no `execution` implies the task's
         // entrypoint from its root.
         let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
-        let mut task =
-            BoxSpec::for_task("check", &file.tasks["check"], SpecFlags::default()).unwrap();
+        let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
         let mut expanded = toml::Table::new();
         expanded.insert("type".to_owned(), toml::Value::String("ci".to_owned()));
         task.take_entry_type(&expanded);
@@ -2891,7 +2977,7 @@ mod tests {
         let mut stored = toml::Table::try_from(&task).unwrap();
         stored.remove("execution");
         let read: BoxSpec = stored.try_into().unwrap();
-        assert_eq!(read.entrypoint, Entrypoint::for_task("check"));
+        assert_eq!(read.entrypoint, Entrypoint::legacy_task_helper("check"));
         assert_eq!(read.type_root.as_deref(), Some(boxes::TASK_BOX_TYPE));
     }
 }

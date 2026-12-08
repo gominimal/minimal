@@ -234,7 +234,10 @@ async fn create_session(client: &mut TestClient) -> SessionId {
 fn until_stopped(
     mut req: minimald_rpc::CreateSessionRequest,
 ) -> minimald_rpc::CreateSessionRequest {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     req
@@ -2248,7 +2251,10 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.entrypoint =
         mfile::spec::Entrypoint::Exec(vec!["/bin/sleep".to_string(), "600".to_string()]);
@@ -2354,7 +2360,10 @@ async fn launch_refuses_unreadable_stored_spec() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    let spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
     let session_id =
         create_session_with_spec(&mut client, Some("bad-spec"), "/tmp", Some(spec.clone())).await;
@@ -16322,7 +16331,10 @@ fn of_container_on_a_pid_the_daemon_did_not_spawn_signals_nothing() {
 /// `task` type, as the `session` root allows only a terminal (BOX-160).
 /// Create it with [`create_task_with_spec`].
 fn resume_spec(pty_enabled: bool) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = pty_enabled;
     if !pty_enabled {
         spec.box_type = boxes::TASK_BOX_TYPE.to_string();
@@ -16846,7 +16858,10 @@ async fn resume_refuses_stored_spec_its_root_excludes_keeps_state() {
     let ending = stop_through_daemon(&server, id).await;
     let record_path = record_dir(&server, id).await.join("record.json");
     let pty_spec_of_type = |box_type: &str| {
-        let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+        let mut spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        );
         spec.pty_enabled = true;
         spec.box_type = box_type.to_string();
         serde_json_lenient::to_value(&spec).expect("a spec serializes")
@@ -17197,7 +17212,10 @@ async fn resume_runs_only_on_attach_hook() {
 
 /// A session spec with a terminal that sets `hooks_on_resume` (BOX-028).
 fn hooks_on_resume_spec() -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = true;
     spec.hooks_on_resume = true;
     serde_json_lenient::to_value(&spec).expect("a spec serializes")
@@ -17575,6 +17593,20 @@ async fn until_complete_exit_record_write_retries_after_failure() {
     );
 }
 
+/// The spec of a box from the task entry `check` that runs `argv` as its
+/// first process, as a run stamps it.
+fn task_entry_spec(argv: Vec<String>) -> mfile::spec::BoxSpec {
+    mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "check",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(argv),
+        },
+        mfile::spec::SpecFlags::default(),
+    )
+}
+
 /// Creates and finalizes a task box for task `check` whose entrypoint is
 /// `argv`, as `min task run` creates one (T43), and returns its id.
 async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
@@ -17582,13 +17614,7 @@ async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
     };
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(argv.iter().map(ToString::to_string).collect());
+    let spec = task_entry_spec(argv.iter().map(ToString::to_string).collect());
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     // Marked as `min task run` marks it (NET-131).
@@ -18098,14 +18124,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_refuses_a_run_b
     let marker = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint =
-        mfile::spec::Entrypoint::Exec(vec!["/bin/sleep".to_string(), "600".to_string()]);
+    let spec = task_entry_spec(vec!["/bin/sleep".to_string(), "600".to_string()]);
     let mut req = own_ip_handed_session_req(
         "check",
         std::net::Ipv4Addr::new(100, 64, 128, 24),
@@ -18177,13 +18196,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_runs_a_task_beh
         })
         .expect("the report door stand-in lives");
 
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(vec![
+    let spec = task_entry_spec(vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
         "echo task-ran; exit 7".to_string(),
@@ -18281,14 +18294,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_plain_exec_keep
     let marker = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint =
-        mfile::spec::Entrypoint::Exec(vec!["/bin/sleep".to_string(), "600".to_string()]);
+    let spec = task_entry_spec(vec!["/bin/sleep".to_string(), "600".to_string()]);
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
@@ -18586,13 +18592,7 @@ async fn create_task_box_with_timeout(
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
     };
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(argv.iter().map(ToString::to_string).collect());
+    let mut spec = task_entry_spec(argv.iter().map(ToString::to_string).collect());
     spec.timeout = Some(timeout);
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
@@ -18626,7 +18626,10 @@ fn timeout_session_spec(
     lifetime: mfile::spec::Lifetime,
     timeout: u64,
 ) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = true;
     spec.lifetime = lifetime;
     spec.timeout = Some(timeout);
@@ -19059,7 +19062,10 @@ async fn timeout_record_write_failure_refuses_resume_and_stop_keeps_timeout() {
 /// `task` type, as the `session` root allows only a terminal (BOX-160).
 /// Create it with [`create_task_with_spec`].
 fn until_stopped_spec(pty_enabled: bool) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.pty_enabled = pty_enabled;
     if !pty_enabled {
@@ -19547,7 +19553,10 @@ async fn restart_refuses_stored_spec_its_root_excludes_keeps_state() {
 /// project type and `type.root` its root. The lifetime is `until_stopped`,
 /// so the box restarts.
 fn project_type_spec(box_type: &str, root: &str, pty_enabled: bool) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.pty_enabled = pty_enabled;
     spec.box_type = box_type.to_string();
@@ -19885,7 +19894,10 @@ async fn restart_runs_only_resume_hooks() {
     assert!(!detached.exists(), "on_detach ran on a restart");
     assert!(!destroyed.exists(), "on_destroy ran on a restart");
 
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.hooks_on_resume = true;
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
@@ -20180,7 +20192,10 @@ async fn restart_argv_box_behind_hook_shell_with_host_row_fails_stopped() {
         },
     )
     .await;
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.hooks_on_resume = true;
     spec.entrypoint =

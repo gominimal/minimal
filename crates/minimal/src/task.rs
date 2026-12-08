@@ -599,8 +599,18 @@ fn refuse_terminal_entry(file: Option<&mfile::File>, entry: &str) -> Result<(), 
     if is_task || entry != mfile::spec::DEFAULT_SESSION_ENTRY {
         return Ok(());
     }
-    let spec = mfile::spec::BoxSpec::for_session(
-        file.and_then(|file| file.session.as_ref()),
+    let settings = file.and_then(|file| file.session.as_ref()).map_or(
+        mfile::spec::EntrySettings::None,
+        |session| mfile::spec::EntrySettings::Table {
+            extra: &session.extra,
+            packages: &session.packages,
+        },
+    );
+    let spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            settings,
+            ..mfile::spec::EntrySource::default()
+        },
         mfile::spec::SpecFlags::default(),
     );
     if spec.pty_enabled {

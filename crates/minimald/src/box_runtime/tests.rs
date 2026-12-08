@@ -7803,7 +7803,7 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
     use std::sync::Arc;
 
     const SEALED: &str = "v1.sealed-to-this-host";
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.entrypoint = Entrypoint::Exec(vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
@@ -7968,7 +7968,7 @@ fn launch_cas_come_from_the_stored_spec() {
     let ca = |pem: &str| SpecCa {
         pem: pem.to_owned(),
     };
-    let plain = BoxSpec::for_session(None, SpecFlags::default());
+    let plain = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     let trusting = BoxSpec {
         trusted_cas: Some(vec![ca("trusted")]),
         ..plain.clone()
@@ -8469,12 +8469,19 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
     use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
     use std::sync::Arc;
 
-    let session = Arc::new(BoxSpec::for_session(None, SpecFlags::default()));
-    let task = mfile::Task::default();
-    let task = Arc::new(
-        BoxSpec::for_task("lint", &task, SpecFlags::default())
-            .expect("a task that is not interactive has a spec"),
-    );
+    let session = Arc::new(BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        SpecFlags::default(),
+    ));
+    let task = Arc::new(BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "lint",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(vec!["make".to_string(), "lint".to_string()]),
+        },
+        SpecFlags::default(),
+    ));
     let launch = |spec: Option<Arc<BoxSpec>>, for_hooks: bool| LaunchSpec { spec, for_hooks };
 
     // The decision, for every kind of launch.
@@ -8485,8 +8492,8 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
     assert_eq!(
         launch(Some(task.clone()), false).entrypoint().unwrap(),
         LaunchEntrypoint::Argv {
-            program: "/usr/bin/min".to_string(),
-            args: vec!["task".to_string(), "run".to_string(), "lint".to_string()],
+            program: "/usr/bin/make".to_string(),
+            args: vec!["lint".to_string()],
         },
         "a bare program word names the program under /usr/bin"
     );
@@ -9053,7 +9060,7 @@ async fn box_output_logged_from_start_complete_after_disconnect_past_cap_keeps_n
     let stored = StoredBox::new();
     let past_cap = boxes::store::LOG_CAP + boxes::store::LOG_CAP / 8;
     let script = format!("head -c {past_cap} /dev/zero | tr '\\0' a; printf 'newest\\n'; sleep 60");
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.entrypoint = Entrypoint::Exec(vec!["/bin/sh".to_string(), "-c".to_string(), script]);
     let launcher = MockLauncher::default().and_spec(LaunchSpec {
         spec: Some(Arc::new(spec)),
@@ -9104,7 +9111,7 @@ async fn a_fast_entrypoint_on_pipes_keeps_its_output_for_a_late_run() {
     use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
 
     let stored = StoredBox::new();
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.pty_enabled = false;
     spec.entrypoint = Entrypoint::Exec(vec![
         "/bin/sh".to_string(),
@@ -9174,7 +9181,7 @@ async fn a_second_take_of_entrypoint_streams_is_refused_while_the_first_reads() 
         r#"while [ ! -e '{}' ]; do sleep 0.05; done; echo first-out; echo first-err >&2; sleep 60"#,
         mark.display()
     );
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.pty_enabled = false;
     spec.entrypoint = Entrypoint::Exec(vec!["/bin/sh".to_string(), "-c".to_string(), script]);
     let launcher = MockLauncher::default().and_spec(LaunchSpec {
@@ -9235,7 +9242,7 @@ async fn box_output_logged_from_start_complete_after_disconnect() {
         r#"printf 'early\n'; read x; printf 'during:%s\n' "$x"; while [ ! -e '{}' ]; do sleep 0.05; done; printf 'after\n'; sleep 60"#,
         mark.display()
     );
-    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.entrypoint = Entrypoint::Exec(vec!["/bin/sh".to_string(), "-c".to_string(), script]);
     let launcher = MockLauncher::default().and_spec(LaunchSpec {
         spec: Some(Arc::new(spec)),
@@ -9460,13 +9467,15 @@ async fn create_task_box_for_run(
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
     };
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
+    let spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "check",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(argv.iter().map(ToString::to_string).collect()),
+        },
         mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(argv.iter().map(ToString::to_string).collect());
+    );
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.config.ends_with_run = true;
@@ -9854,7 +9863,10 @@ async fn restart_records_restart_reason_before_start() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.pty_enabled = true;
     let mut req = crate::test_harness::create_session_req("restart-reason", "/uwu");
@@ -10101,7 +10113,8 @@ fn a_specs_state_key_picks_the_boxs_state_base() {
     let (_repo, _state, ctx) = crate::task_patches::fixture_ctx("");
     let cache = test_paths().cache;
     let launch = |key: Option<&str>| {
-        let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+        let mut spec =
+            BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
         spec.entry = "build".to_string();
         spec.state_key = key.map(str::to_string);
         LaunchSpec {

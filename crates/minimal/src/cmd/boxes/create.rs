@@ -1029,8 +1029,8 @@ pub(crate) fn plan_start(
     // terminal. Both boxes are created by `activate_box`. The root decides
     // what the start does once the box is active: attach, or run detached.
     match entry.root {
-        // A session box has a terminal: its spec sets `pty_enabled`
-        // (`BoxSpec::for_session_entry`). The activation builds the spec
+        // A session box has a terminal: its spec runs no command, so it
+        // sets `pty_enabled` (`BoxSpec::from_entry`). The activation builds the spec
         // from the picked entry's own expansion (`stamp_session_spec_as`),
         // its type's defaults included (BOX-233).
         Some(boxes::SESSION_BOX_TYPE) => {
@@ -5398,9 +5398,21 @@ pub(crate) fn task_box_spec(
     flags: mfile::spec::SpecFlags,
     command: &mctx::RunCommand,
 ) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
-    let mut spec = mfile::spec::BoxSpec::for_task(task, declared, flags)
-        .ok_or_else(|| crate::task::RunNeedsTerminal::new(task))?;
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(command.argv.clone());
+    if declared.interactive {
+        return Err(crate::task::RunNeedsTerminal::new(task).into());
+    }
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: task,
+            settings: mfile::spec::EntrySettings::Table {
+                extra: &declared.extra,
+                packages: &declared.packages,
+            },
+            run: Some(command.argv.clone()),
+        },
+        flags,
+    );
     spec.state_key = declared.state_key.clone().filter(|key| !key.is_empty());
     Ok(spec)
 }
@@ -5504,14 +5516,19 @@ pub(crate) fn stamp_session_spec_with(
         }
     } else {
         let mut spec = match &expanded {
-            Some(expanded) => mfile::spec::BoxSpec::for_session_entry(
-                &expanded.wire.name,
-                &expanded.spec,
-                &expanded.report,
-                &expanded.type_chain,
+            Some(expanded) => mfile::spec::BoxSpec::from_entry(
+                mfile::spec::EntrySource {
+                    entry: &expanded.wire.name,
+                    settings: mfile::spec::EntrySettings::Expanded {
+                        spec: &expanded.spec,
+                        report: &expanded.report,
+                        type_chain: &expanded.type_chain,
+                    },
+                    ..mfile::spec::EntrySource::default()
+                },
                 flags,
             ),
-            None => mfile::spec::BoxSpec::for_session(None, flags),
+            None => mfile::spec::BoxSpec::from_entry(mfile::spec::EntrySource::default(), flags),
         };
         if let Some(entry) = entry {
             spec.entry = entry.to_string();
@@ -8317,9 +8334,11 @@ mod tests {
 
         // The task path: the declared task's spec, through the same helper.
         let file = mfile::File::from_dir_recursive(dir.path()).unwrap();
-        let task =
-            mfile::spec::BoxSpec::for_task("lint", &file.tasks["lint"], spec_flags(&request))
-                .expect("a task that is not interactive has a spec");
+        let lint = &file.tasks["lint"];
+        let command =
+            crate::task::run_command("min task run", "lint", lint, &[]).expect("the task resolves");
+        let task = task_box_spec("lint", lint, spec_flags(&request), &command)
+            .expect("a task that is not interactive has a spec");
         put_spec(&mut request, &task).unwrap();
         let wire = request.spec.clone().unwrap();
         assert_eq!(wire["box"]["type"], boxes::TASK_BOX_TYPE);
@@ -12459,7 +12478,7 @@ mod tests {
             policy: boxes::BoxPolicy::new(effective.policy, None),
             hooks_enabled: true,
         };
-        let spec = mfile::spec::BoxSpec::for_session(None, flags);
+        let spec = mfile::spec::BoxSpec::from_entry(mfile::spec::EntrySource::default(), flags);
         assert_eq!(spec.network.policy.egress, Some(expected));
 
         // `[sessions.default]` replaces `[defaults]`, and the flat legacy key

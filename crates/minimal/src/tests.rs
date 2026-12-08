@@ -2266,7 +2266,8 @@ fn created_box_name_is_the_request_name_else_derived() {
         "no spec: the project name"
     );
 
-    let mut spec = mfile::spec::BoxSpec::for_session(None, spec_flags(&request));
+    let mut spec =
+        mfile::spec::BoxSpec::from_entry(mfile::spec::EntrySource::default(), spec_flags(&request));
     put_spec(&mut request, &spec).unwrap();
     assert_eq!(created_box_name(&request).as_deref(), Some("foo"));
 
@@ -2290,7 +2291,8 @@ fn entry_name_registers_and_creates_under_one_cleaned_name() {
         boxes::BoxPolicy::default(),
     );
     request.config.name = minimal_client::box_name::request_name(None);
-    let mut spec = mfile::spec::BoxSpec::for_session(None, spec_flags(&request));
+    let mut spec =
+        mfile::spec::BoxSpec::from_entry(mfile::spec::EntrySource::default(), spec_flags(&request));
     spec.entry = "My App".to_string();
     put_spec(&mut request, &spec).unwrap();
     assert_eq!(created_box_name(&request).as_deref(), Some("foo-myapp"));
@@ -12274,7 +12276,10 @@ impl AttachHost {
 /// A box spec with a terminal whose `lifetime` is `lifetime`, as a project
 /// entry stores it at creation.
 fn restart_spec(lifetime: mfile::spec::Lifetime) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = lifetime;
     spec.pty_enabled = true;
     serde_json_lenient::to_value(&spec).expect("a spec serializes")
@@ -20098,7 +20103,10 @@ async fn start_and_run_take_every_network_key_flag() {
             network.mode,
             network.policy,
         );
-        let spec = mfile::spec::BoxSpec::for_session(None, spec_flags(&request));
+        let spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            spec_flags(&request),
+        );
         put_spec(&mut request, &spec).unwrap();
         add_vpn_network_names(&mut request, &run.other.vpn_network_names).unwrap();
         let sent = request.spec.as_ref().unwrap();
@@ -27208,7 +27216,9 @@ async fn create_stores_client_digest_equal_to_daemon_digest() {
     task.config.name = None;
     task.fresh_instance = true;
     let file = mfile::File::from_dir_recursive(project.path()).expect("the project loads");
-    let spec = mfile::spec::BoxSpec::for_task("lint", &file.tasks["lint"], spec_flags(&task))
+    let lint = &file.tasks["lint"];
+    let command = task::run_command("min task run", "lint", lint, &[]).expect("the task resolves");
+    let spec = crate::task_box_spec("lint", lint, spec_flags(&task), &command)
         .expect("a task that is not interactive has a spec");
     put_spec(&mut task, &spec).unwrap();
 
@@ -28056,7 +28066,10 @@ async fn resumed_box_copies_at_next_end_only() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let here = paths::HostAbsPath::try_new(project.path().to_str().unwrap()).unwrap();
     let mut daemon = server.connect().await;
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = true;
     let mut spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
     spec["file_exports"] = serde_json_lenient::json!([{ "path": "notes.md" }]);
@@ -30211,7 +30224,10 @@ async fn daemon_only_broker_refusal_exits_5() {
     request.config.name = None;
     request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     request.config.root_certificate = Some(ROOT_PEM.to_string());
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.box_type = boxes::TASK_BOX_TYPE.to_string();
     spec.pty_enabled = false;
     spec.entry = "brokered".to_string();
@@ -30263,7 +30279,10 @@ async fn daemon_only_admission_refusal_exits_3() {
     let mut daemon = server.connect().await;
     let mut request = minimald::test_harness::create_session_req("rooted", "/tmp");
     request.config.creating_verb = minimald_rpc::CreatingVerb::Session;
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = false;
     request.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
 

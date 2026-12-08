@@ -4269,7 +4269,10 @@ mod create_naming_tests {
         request.config.project_name = Some("web".to_string());
         // A `task` spec is created under the task verb (BOX-160).
         request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
-        let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+        let mut spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        );
         spec.box_type = boxes::TASK_BOX_TYPE.to_string();
         spec.pty_enabled = false;
         spec.entry = entry.to_string();
@@ -4743,7 +4746,10 @@ mod unenrolled_refusal_tests {
         req.config.name = None;
         req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
         req.config.root_certificate = Some(ROOT_PEM.to_string());
-        let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+        let mut spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        );
         spec.box_type = boxes::TASK_BOX_TYPE.to_string();
         spec.pty_enabled = false;
         spec.entry = "brokered".to_string();
@@ -4792,7 +4798,10 @@ mod admission_refusal_tests {
         let mut client = server.connect().await;
         let mut req = create_session_req("rooted", "/uwu");
         req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
-        let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+        let mut spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        );
         spec.pty_enabled = false;
         req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
         match client.call::<CreateSession>(&req).await {
