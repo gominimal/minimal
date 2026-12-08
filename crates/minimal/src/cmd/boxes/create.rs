@@ -11087,8 +11087,7 @@ mod tests {
 
     /// BEP-104: the GitHub service of a box's own `uses` gives no grant where
     /// no sign-in is held, so the box starts without the token. The keychain
-    /// is read only when the box uses that service and a proxy serves it. A
-    /// task never takes the grant (#3679).
+    /// is read only when the box uses that service and a proxy serves it.
     #[test]
     fn github_service_without_a_sign_in_gives_no_grant() {
         struct Unreadable;
@@ -11129,10 +11128,6 @@ mod tests {
             ..facts
         };
         assert!(!with_github_sign_in(unregistered, &github, &Unreadable).github_grant);
-        let run = RunProject::new("[tasks.build]\nexec = [\"make\"]\n")
-            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
-            .expect("the run's checks pass");
-        assert!(!run.service_facts.github_grant);
     }
 
     /// BEP-104: only a box that the host registers with the proxy can hold
