@@ -115,6 +115,32 @@ What changes in 0.8:
   that ran commands in a session starts the box first:
   `min box resume --detach <box> && min box exec <box> -- <cmd>`. When the
   box runs already, `min box resume --detach` leaves it as it is.
+- `min session list` lists the session boxes of the current project only.
+  In 0.7 it listed every session. `min session list --all` lists the session
+  boxes of every project, and `min ls` lists every box.
+- `min ls --json` and `min session list --json` write one JSON array, with one
+  object for each box. 0.7 wrote one object that held the boxes in a
+  `sessions` array. That object's other keys, such as `daemon_version`,
+  `resource_pool` and `vms`, are gone. In each box object:
+  - `project_path` is now `project`, the project root. It can be a parent of
+    the folder the box started from. A script that reads `project_path` must
+    read `project`.
+  - `status` is now `state`. 0.7 printed `active` for every session that
+    finished starting. 0.8 prints `running`, `stopped` or `exited` for such a
+    box. `pending` and `materializing` keep their names.
+  - `attrs` is gone. The terminal title is `title`. `last_activity` is the
+    time of the box's last output. Before the box writes any output, it is
+    the time of its last input.
+  - `git`, `shared_port_collisions` and `vm` are gone.
+  - `id`, `name`, `loopback_address`, `egress_posture` and
+    `host_ip_enforcement` keep their names. 0.7 left out the last three when
+    the daemon reported no value. 0.8 writes them as `null`.
+- While a package build runs for a box, `min ls --json` also writes a row for
+  the build. That row has `"type": "build"` and `"id": null`, and it has no
+  `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` or
+  `last_activity` key.
+- `min ls --raw` and `min session list --raw` are gone. `min ls -o json` and
+  `min session list --all -o json` list the boxes with their ids.
 
 Your boxes from 0.7 stay after the upgrade. They stay stopped until you use
 them. `min box list --all` lists them. `min box attach <box>` starts a box
