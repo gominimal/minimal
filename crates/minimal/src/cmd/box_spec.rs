@@ -1298,7 +1298,6 @@ fn expand_entry(
     let service_facts = own_uses_facts(
         service_facts,
         Some(entry_egress.uses.as_slice()),
-        task_rooted,
         &bep::signin::HostKeychain,
     );
     let selected = crate::SelectedLoadouts {
@@ -2192,18 +2191,15 @@ fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String
 }
 
 /// `facts` with the GitHub grant of the box's own `uses` decided as the
-/// creation decides it (BEP-104). An entry rooted in `task`, a project type
-/// that extends it included, is created on the task path, which takes no
-/// GitHub grant (#3679), and so does an entry whose `uses` was not read.
-/// `keychain` is read only for an entry the session path creates.
+/// creation decides it (BEP-104). An entry whose `uses` was not read takes
+/// no GitHub grant, and `keychain` is then not read.
 fn own_uses_facts(
     facts: mfile::expand::ServiceFacts,
     uses: Option<&[String]>,
-    task_rooted: bool,
     keychain: &dyn bep::signin::Keychain,
 ) -> mfile::expand::ServiceFacts {
     match uses {
-        Some(uses) if !task_rooted => super::box_verbs::with_github_sign_in(facts, uses, keychain),
+        Some(uses) => super::box_verbs::with_github_sign_in(facts, uses, keychain),
         _ => mfile::expand::ServiceFacts {
             github_grant: false,
             ..facts
@@ -2216,12 +2212,10 @@ mod tests {
     use super::*;
     use boxes::core::bep::{ActivationRefused, BepRefusal, GrantSource};
 
-    // BEP-104: the render takes the GitHub grant of the box's own `uses` only
-    // where the creation does. With a sign-in held, a session entry takes it.
-    // An entry rooted in `task`, a project type that extends `task` included,
-    // never does, as the task path takes none.
+    // BEP-104: the render takes the GitHub grant of the box's own `uses` as
+    // the creation does. With a sign-in held, any entry takes it.
     #[test]
-    fn own_uses_facts_give_a_task_rooted_entry_no_github_grant() {
+    fn own_uses_facts_give_the_github_grant_of_the_uses() {
         use bep::signin::{Completed, Flow, Material, MemoryKeychain, store_sign_in};
         let keychain = MemoryKeychain::default();
         store_sign_in(
@@ -2241,9 +2235,8 @@ mod tests {
         .unwrap();
         let facts = mfile::expand::ServiceFacts::default();
         let uses = vec!["github".to_string()];
-        assert!(own_uses_facts(facts, Some(&uses), false, &keychain).github_grant);
-        assert!(!own_uses_facts(facts, Some(&uses), true, &keychain).github_grant);
-        assert!(!own_uses_facts(facts, None, false, &keychain).github_grant);
+        assert!(own_uses_facts(facts, Some(&uses), &keychain).github_grant);
+        assert!(!own_uses_facts(facts, None, &keychain).github_grant);
     }
 
     // #3971: `-o toml` prints a loadout's 0.7-key hints as it reads the

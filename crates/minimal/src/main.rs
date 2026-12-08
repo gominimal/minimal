@@ -281,7 +281,10 @@ fn answer_failure(
 /// (`minimal::task::RunFlagMisplaced`), 3
 /// when the activation refused the box spec
 /// (`boxes::core::bep::ActivationRefused`) or found the project's
-/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a client
+/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a run's task
+/// sets a variable its box keeps (`minimal::task::RunSetsConnectionVar`)
+/// or gives no command its box can start
+/// (`minimal::task::TaskCommandRefused`), a client
 /// `config.toml`'s `trusted_cas` invalid
 /// (`minimal::config::TrustedCasConfigInvalid`), or a GitHub
 /// grant undeliverable (`minimal::GrantNotDelivered`), 7 when the VM host could not
@@ -326,6 +329,23 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
         .is_some()
     {
         return minimal::task::RunNeedsTerminal::EXIT_CODE;
+    }
+    // BCLI-010: a run's arguments that its task's `args` schema refuses.
+    if e.downcast_ref::<minimal::task::TaskArgsRefused>().is_some() {
+        return minimal::task::TaskArgsRefused::EXIT_CODE;
+    }
+    // BCLI-010: a run whose task gives no command its box can start.
+    if e.downcast_ref::<minimal::task::TaskCommandRefused>()
+        .is_some()
+    {
+        return minimal::task::TaskCommandRefused::EXIT_CODE;
+    }
+    // BOX-243: a run whose task sets a variable its box keeps for its
+    // proxy or git credential helper.
+    if e.downcast_ref::<minimal::task::RunSetsConnectionVar>()
+        .is_some()
+    {
+        return minimal::task::RunSetsConnectionVar::EXIT_CODE;
     }
     // `min task run` or `min box run` with a network flag among the task's
     // arguments: a usage error.

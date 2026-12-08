@@ -1,13 +1,18 @@
 //! `min task run <task>` and `min box run <entry>`: run a declared task in
 //! a box of its own.
 //!
-//! This module holds the commands and the run phase. The box is created by
-//! `activate_box`, the create of every box the command line starts, as a
-//! box that ends with its run. Then the run execs the box's entrypoint, the
-//! canonical in-box `min task run <task>`, over the native SSH exec channel
-//! with the task's output streamed through, and exits with the task's exit
-//! code. The box ends when its entrypoint returns, whether or not this
-//! client is still here (NET-131).
+//! This module holds the commands and the run phase. The run reads the
+//! declared task from the host's `minimal.toml` and resolves its command
+//! before anything is created: the argv for the typed arguments, and the
+//! variables those arguments set. The box is created by `activate_box`, the
+//! create of every box the command line starts, with that argv as its
+//! spec's `execution.exec` and the task's `state_key` as its
+//! `execution.state_key`. The box starts the command as its first process,
+//! through the launch path of every box. The run then asks for that process
+//! over the native SSH exec channel, stages the task's variables for it,
+//! streams its output through, and exits with its exit code. The box ends
+//! when its first process returns, whether or not this client is still
+//! here (NET-131).
 
 use std::io::Read as _;
 
@@ -49,7 +54,7 @@ pub(crate) fn exit_outcome(code: Option<u32>) -> Result<(), anyhow::Error> {
     }
 }
 
-/// The exec request of a task run whose task is its box's entrypoint (T43).
+/// The exec request of a task run whose command is its box's entrypoint.
 /// The daemon starts the entrypoint, relays its output and returns its exit
 /// code. The task's arguments ride the entrypoint's argv, not the request,
 /// and the run owns no box: the box ends when its entrypoint returns, and
@@ -268,6 +273,208 @@ impl std::fmt::Display for RunNeedsTerminal {
 }
 
 impl std::error::Error for RunNeedsTerminal {}
+
+/// The refusal of a run whose task sets, in `env_vars`, a variable that its
+/// box keeps for its proxy or git credential helper, when the box has a
+/// credentialed upstream ([`boxes::core::bep::is_connection_var`]). The run
+/// refuses it before it creates anything, and `main.rs` ends the command
+/// with [`Self::EXIT_CODE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSetsConnectionVar {
+    task: String,
+    name: String,
+}
+
+impl RunSetsConnectionVar {
+    /// The invalid-configuration code of the architecture's exit-code table.
+    pub const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for RunSetsConnectionVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { task, name } = self;
+        write!(
+            f,
+            "Task {task} sets `{name}` in `env_vars`. Its box has a credentialed upstream, \
+             so the box keeps `{name}` for its proxy and git credential helper. Remove \
+             `{name}` from the `env_vars` of task {task} in minimal.toml."
+        )
+    }
+}
+
+impl std::error::Error for RunSetsConnectionVar {}
+
+/// Refuses the first variable of `task_env` that a box with a credentialed
+/// upstream keeps for its connection, when `credentialed` says the box has
+/// one. Any other variable, or any variable of a box with none, passes.
+pub(crate) fn refuse_connection_vars(
+    task: &str,
+    task_env: &minimald_rpc::taskenv::TaskEnv,
+    credentialed: bool,
+) -> Result<(), RunSetsConnectionVar> {
+    if !credentialed {
+        return Ok(());
+    }
+    match task_env
+        .set
+        .keys()
+        .find(|name| boxes::core::bep::is_connection_var(name))
+    {
+        Some(name) => Err(RunSetsConnectionVar {
+            task: task.to_string(),
+            name: name.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of a run whose arguments do not match its task's `args`
+/// schema. The run refuses it before it creates anything, and `main.rs`
+/// ends the command with [`Self::EXIT_CODE`]. It prints the styled usage on
+/// a terminal and the plain one otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskArgsRefused {
+    plain: String,
+    ansi: String,
+}
+
+impl TaskArgsRefused {
+    /// The usage code of the architecture's exit-code table.
+    pub const EXIT_CODE: u8 = 2;
+}
+
+impl std::fmt::Display for TaskArgsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::io::IsTerminal as _;
+        if std::io::stderr().is_terminal() {
+            f.write_str(&self.ansi)
+        } else {
+            f.write_str(&self.plain)
+        }
+    }
+}
+
+impl std::error::Error for TaskArgsRefused {}
+
+/// Why a run has no command to start for its task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoRunCommand {
+    /// The task's action is `cmdcmd`.
+    Steps,
+    /// The task's `exec` names no program.
+    Empty,
+    /// The task's strings do not evaluate.
+    Evaluation(String),
+    /// The task's `env_vars` sets a name its arguments set too.
+    ArgVar(String),
+}
+
+/// The refusal of a run whose task gives no command its box can start. The
+/// run refuses it before it creates anything, and `main.rs` ends the
+/// command with [`Self::EXIT_CODE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCommandRefused {
+    task: String,
+    verb: &'static str,
+    reason: NoRunCommand,
+}
+
+impl TaskCommandRefused {
+    /// The invalid-configuration code of the architecture's exit-code table.
+    pub const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for TaskCommandRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { task, verb, reason } = self;
+        match reason {
+            NoRunCommand::Steps => write!(
+                f,
+                "Task {task} sets `cmdcmd`, which {verb} does not run. Set `exec` or `bash` \
+                 for {task} in minimal.toml."
+            ),
+            NoRunCommand::Empty => write!(
+                f,
+                "Task {task} has an empty `exec`, so {verb} has no command to start. Set \
+                 `exec` or `bash` for {task} in minimal.toml."
+            ),
+            NoRunCommand::Evaluation(error) => {
+                write!(
+                    f,
+                    "Task {task} cannot run: {}.",
+                    error.trim_end_matches('.')
+                )
+            }
+            NoRunCommand::ArgVar(name) => write!(
+                f,
+                "Task {task} sets `{name}` in `env_vars`, and {verb} sets `{name}` from the \
+                 task's arguments. Rename `{name}` in the `env_vars` of task {task} in \
+                 minimal.toml."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TaskCommandRefused {}
+
+/// The command the box of a run of `task` starts as its first process: the
+/// declared task's argv for the typed `args`, and the variables its
+/// arguments set. `verb` names the command in a refusal.
+///
+/// # Errors
+///
+/// [`TaskArgsRefused`] for arguments that do not match the task's `args`
+/// schema, and [`TaskCommandRefused`] for a `cmdcmd` action, an empty
+/// `exec` or strings that do not evaluate.
+pub(crate) fn run_command(
+    verb: &'static str,
+    task: &str,
+    declared: &mfile::Task,
+    args: &[String],
+) -> Result<mctx::RunCommand, anyhow::Error> {
+    let refused = |reason| TaskCommandRefused {
+        task: task.to_string(),
+        verb,
+        reason,
+    };
+    mctx::task_run_command(declared, verb, task, args).map_err(|error| match error {
+        mctx::RunCommandError::Usage { plain, ansi } => TaskArgsRefused { plain, ansi }.into(),
+        mctx::RunCommandError::Steps => refused(NoRunCommand::Steps).into(),
+        mctx::RunCommandError::NoCommand => refused(NoRunCommand::Empty).into(),
+        mctx::RunCommandError::Other(error) => {
+            refused(NoRunCommand::Evaluation(error.to_string())).into()
+        }
+    })
+}
+
+/// Adds the variables `command` sets from the task's arguments to
+/// `task_env`, the variables the run stages for its box's first process.
+///
+/// # Errors
+///
+/// [`TaskCommandRefused`] when the task's `env_vars` sets one of them too.
+pub(crate) fn join_run_command_env(
+    verb: &'static str,
+    task: &str,
+    command: &mctx::RunCommand,
+    task_env: &mut minimald_rpc::taskenv::TaskEnv,
+) -> Result<(), TaskCommandRefused> {
+    if let Some(name) = command
+        .env
+        .keys()
+        .find(|name| task_env.set.contains_key(*name))
+    {
+        return Err(TaskCommandRefused {
+            task: task.to_string(),
+            verb,
+            reason: NoRunCommand::ArgVar(name.clone()),
+        });
+    }
+    task_env
+        .set
+        .extend(command.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    Ok(())
+}
 
 /// The verb a run came from: `min task run` or `min box run`. Both share
 /// one run path ([`run_entry`]). The verb only names the command in the
@@ -1186,7 +1393,7 @@ pub(crate) async fn run_entry_with(
     // interactive path, and carried into the create as an override, so
     // composition and the pending gate run under the approved rules even
     // when that save failed.
-    let (task_env, amended_policy) = gate_task_env(
+    let (mut task_env, amended_policy) = gate_task_env(
         global,
         &declared,
         &args.entry,
@@ -1198,28 +1405,38 @@ pub(crate) async fn run_entry_with(
     // Sent only for a task that declares `inherit_cwd`; any other task
     // starts at the root of the uploaded tree.
     let inherit_cwd = declared.inherit_cwd;
+    // The command the box starts as its first process, resolved from the
+    // host's `minimal.toml` before anything is created: an argument the
+    // task's `args` schema refuses, `cmdcmd`, an empty `exec` or a string
+    // that does not evaluate ends the run here.
+    let command = run_command(args.verb.command(), &args.entry, &declared, &args.args)?;
+    join_run_command_env(args.verb.command(), &args.entry, &command, &mut task_env)?;
 
     // The box is created as every box the command line starts is created,
     // and ends with its run (NET-131).
-    let active =
-        match crate::activate_box(global, args.activation(declared, amended_policy, proxy)).await {
-            Ok(active) => active,
-            Err(error) => {
-                // BCLI-069: a written name that a box has refuses the run with
-                // exit 2, and names that box to a caller who may read it.
-                let mut error = match error.downcast::<minimald_rpc::HeldNameRefusal>() {
-                    Ok(refusal) => anyhow::Error::new(crate::StartNameHeld {
-                        command: args.verb.command(),
-                        entry: args.entry.clone(),
-                        refusal,
-                        verb: None,
-                    }),
-                    Err(error) => error,
-                };
-                crate::read_holder_verb(global, &mut error).await;
-                return Err(error);
-            }
-        };
+    let create = args.activation(declared, amended_policy, proxy);
+    // BOX-243: a variable the box keeps for its proxy or git credential
+    // helper is refused here, before any create or approval.
+    let credentialed = crate::run_declares_credentialed_upstream(global, &create, &utf8_path)?;
+    refuse_connection_vars(&args.entry, &task_env, credentialed)?;
+    let active = match crate::activate_box(global, create).await {
+        Ok(active) => active,
+        Err(error) => {
+            // BCLI-069: a written name that a box has refuses the run with
+            // exit 2, and names that box to a caller who may read it.
+            let mut error = match error.downcast::<minimald_rpc::HeldNameRefusal>() {
+                Ok(refusal) => anyhow::Error::new(crate::StartNameHeld {
+                    command: args.verb.command(),
+                    entry: args.entry.clone(),
+                    refusal,
+                    verb: None,
+                }),
+                Err(error) => error,
+            };
+            crate::read_holder_verb(global, &mut error).await;
+            return Err(error);
+        }
+    };
     let crate::ActiveBox {
         id,
         name,
@@ -1592,8 +1809,8 @@ pub(crate) async fn release_task_name_hold(
 mod tests {
     use super::*;
 
-    // BOX-038, T43: `min task run` creates a task box whose entrypoint is
-    // the task, with the typed arguments on its argv. The run asks the
+    // BOX-038: `min task run` creates a task box whose entrypoint is the
+    // task's resolved command, with the typed arguments on its argv. The run asks the
     // daemon for that entrypoint, owns no box, and returns the code the
     // daemon relays as its own. The box is kept, and the run says how to
     // remove it. The daemon half, which runs the entrypoint and relays its
@@ -1606,44 +1823,61 @@ mod tests {
             interactive: true,
             ..mfile::Task::default()
         };
-        let refused = crate::task_box_spec("sh", &interactive, Default::default(), &[])
-            .expect_err("an interactive task is refused");
+        let command = |argv: &[&str]| mctx::RunCommand {
+            argv: argv.iter().map(|word| (*word).to_string()).collect(),
+            env: Default::default(),
+        };
+        let refused = crate::task_box_spec(
+            "sh",
+            &interactive,
+            Default::default(),
+            &command(&["/bin/sh"]),
+        )
+        .expect_err("an interactive task is refused");
         assert!(
             refused.downcast_ref::<RunNeedsTerminal>().is_some(),
             "got: {refused}"
         );
 
-        // The arguments ride the entrypoint's argv.
+        // The box's first process is the task's resolved command.
         let spec = crate::task_box_spec(
             "check",
             &mfile::Task::default(),
             mfile::spec::SpecFlags::default(),
-            &["--path".to_string(), "prod".to_string()],
+            &command(&["/bin/make", "check", "--path", "prod"]),
         )
         .expect("a task that is not interactive has a spec");
-        let argv = ["min", "task", "run", "check", "--", "--path", "prod"];
         assert_eq!(
             spec.entrypoint,
-            mfile::spec::Entrypoint::Exec(argv.map(String::from).to_vec())
+            mfile::spec::Entrypoint::Exec(
+                ["/bin/make", "check", "--path", "prod"]
+                    .map(String::from)
+                    .to_vec()
+            )
         );
-        // The run inside the box reads `--path` as the task's, not as its own flag.
-        let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(argv).expect("the argv parses");
-        let Some(crate::cli::Command::Task(crate::cli::TaskArgs {
-            command: crate::cli::TaskCommand::Run(run),
-        })) = cli.command
-        else {
-            panic!("the argv is a task run");
+        assert_eq!(spec.state_key, None);
+        // The task's state key backs the box's `/state`. An empty key is
+        // none.
+        let keyed = |key: &str| mfile::Task {
+            state_key: Some(key.to_string()),
+            ..mfile::Task::default()
         };
-        assert_eq!(run.args, ["--path", "prod"]);
-        // A run with no arguments adds no separator.
         let spec = crate::task_box_spec(
             "check",
-            &mfile::Task::default(),
+            &keyed("cache"),
             mfile::spec::SpecFlags::default(),
-            &[],
+            &command(&["/bin/true"]),
         )
         .expect("a task that is not interactive has a spec");
-        assert_eq!(spec.entrypoint, mfile::spec::Entrypoint::for_task("check"));
+        assert_eq!(spec.state_key.as_deref(), Some("cache"));
+        let spec = crate::task_box_spec(
+            "check",
+            &keyed(""),
+            mfile::spec::SpecFlags::default(),
+            &command(&["/bin/true"]),
+        )
+        .expect("a task that is not interactive has a spec");
+        assert_eq!(spec.state_key, None);
         // The run sends no arguments and owns no box.
         assert_eq!(
             entrypoint_run_request("check", ""),
@@ -2823,7 +3057,7 @@ mod tests {
             assert_eq!(stored.lifetime, mfile::spec::Lifetime::UntilComplete);
             assert_eq!(
                 stored.entrypoint,
-                mfile::spec::Entrypoint::for_task("check"),
+                mfile::spec::Entrypoint::Exec(vec!["/bin/make".into(), "check".into()]),
                 "{verb:?}"
             );
             assert_eq!(
@@ -3121,7 +3355,8 @@ mod tests {
         assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
         assert_eq!(request.config.policy.egress.as_ref(), Some(&expected));
         let declared = declared_task(&project, "build").unwrap();
-        let spec = crate::task_box_spec("build", &declared, crate::spec_flags(&request), &[])
+        let command = run_command("min task run", "build", &declared, &[]).unwrap();
+        let spec = crate::task_box_spec("build", &declared, crate::spec_flags(&request), &command)
             .expect("a non-interactive task has a spec");
         assert_eq!(spec.network.mode, boxes::NetworkMode::OwnIp);
         assert_eq!(spec.network.policy.egress, Some(expected));

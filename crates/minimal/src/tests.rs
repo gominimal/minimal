@@ -20218,13 +20218,11 @@ async fn start_no_hooks_stores_no_hooks() {
         );
         request.config.hooks_enabled = !run.other.no_hooks;
         let declared = task::declared_task(task_root, &run.entry).expect("the task is declared");
-        let spec = crate::task_box_spec(
-            &run.entry,
-            &declared,
-            crate::spec_flags(&request),
-            &run.args,
-        )
-        .expect("a non-interactive task has a spec");
+        let command = task::run_command("min task run", &run.entry, &declared, &run.args)
+            .expect("the task has a command");
+        let spec =
+            crate::task_box_spec(&run.entry, &declared, crate::spec_flags(&request), &command)
+                .expect("a non-interactive task has a spec");
         crate::put_spec(&mut request, &spec).expect("the spec encodes");
         let stored: mfile::spec::BoxSpec =
             serde_json_lenient::from_value(request.spec.clone().unwrap()).unwrap();
@@ -28318,7 +28316,9 @@ const PINNED_TASK_RUNS: [(&str, &[&str]); 6] = [
 
 // BOX-068, BOX-071, BOX-211: the create request of each pinned run carries
 // this stored spec, this client projection digest, this requested name and
-// no fresh-instance mark.
+// no fresh-instance mark. The spec's `execution.exec` is the task's own
+// command, resolved by the client. A task with no `args` schema ignores
+// the words typed after its name.
 #[test]
 fn task_run_create_requests_are_pinned() {
     use serde_json_lenient::json;
@@ -28328,7 +28328,7 @@ fn task_run_create_requests_are_pinned() {
             json!({
                 "box": { "lifetime": "until_complete", "type": "task" },
                 "entry": "ci",
-                "execution": { "exec": ["min", "task", "run", "ci"] },
+                "execution": { "exec": ["/bin/true"] },
                 "hooks_enabled": true,
                 "install": { "packages": [] },
                 "io": { "pty_enabled": false },
@@ -28345,7 +28345,7 @@ fn task_run_create_requests_are_pinned() {
             json!({
                 "box": { "lifetime": "until_complete", "type": "ci" },
                 "entry": "check",
-                "execution": { "exec": ["min", "task", "run", "check"] },
+                "execution": { "exec": ["/bin/make", "check"] },
                 "hooks_enabled": true,
                 "install": { "packages": [] },
                 "io": { "pty_enabled": false },
@@ -28360,7 +28360,7 @@ fn task_run_create_requests_are_pinned() {
             json!({
                 "box": { "lifetime": "until_complete", "type": "task" },
                 "entry": "build",
-                "execution": { "exec": ["min", "task", "run", "build"] },
+                "execution": { "exec": ["/bin/make"] },
                 "file_exports": [{ "path": "out/report.txt" }],
                 "hooks_enabled": true,
                 "install": { "packages": [] },
@@ -28375,7 +28375,7 @@ fn task_run_create_requests_are_pinned() {
             json!({
                 "box": { "lifetime": "until_complete", "type": "task" },
                 "entry": "build",
-                "execution": { "exec": ["min", "task", "run", "build"] },
+                "execution": { "exec": ["/bin/make"] },
                 "file_exports": [{ "path": "out/report.txt" }],
                 "hooks_enabled": true,
                 "install": { "packages": [] },
@@ -28395,7 +28395,7 @@ fn task_run_create_requests_are_pinned() {
             json!({
                 "box": { "lifetime": "until_complete", "type": "task" },
                 "entry": "build",
-                "execution": { "exec": ["min", "task", "run", "build"] },
+                "execution": { "exec": ["/bin/make"] },
                 "hooks_enabled": true,
                 "install": { "packages": [] },
                 "io": { "pty_enabled": false },
@@ -28409,9 +28409,7 @@ fn task_run_create_requests_are_pinned() {
             json!({
                 "box": { "lifetime": "until_complete", "type": "task" },
                 "entry": "build",
-                "execution": {
-                    "exec": ["min", "task", "run", "build", "--", "--fast", "x"]
-                },
+                "execution": { "exec": ["/bin/make"] },
                 "hooks_enabled": true,
                 "install": { "packages": [] },
                 "io": { "pty_enabled": false },
@@ -28525,6 +28523,318 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
         listed.sessions.is_empty(),
         "the refused runs created no box"
     );
+}
+
+/// A task `ci` with a brokered secret, so its box has a credentialed
+/// upstream, and `env_vars` setting `name`.
+fn credentialed_task_setting(name: &str) -> String {
+    format!(
+        "[tasks.ci]\nexec = [\"true\"]\nenv_vars = {{ {name} = \"from-the-task\" }}\n\n\
+         [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:contents:read\"]\n"
+    )
+}
+
+/// The `min task run ci` of [`credentialed_task_setting`], under a user
+/// policy that allows `name`, on a VM host with no proxy. Returns the run's
+/// error and whether the host holds a box after it.
+async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        credentialed_task_setting(name),
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("user_policy.toml"),
+        format!("[vars]\n{name} = \"allow\"\n"),
+    )
+    .unwrap();
+    let proxy = tempfile::tempdir().unwrap();
+    let sock = state.path().join("providers/local-minimald0/ssh.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let server = minimald::test_harness::TestServer::new().await;
+    server.listen_on_uds(&sock).await;
+    let global = GlobalArgs {
+        repo_dir: Some(project.path().to_path_buf()),
+        minimal_dir: Some(state.path().to_path_buf()),
+        config_dir: Some(config.path().to_path_buf()),
+        no_input: true,
+        provider: Some(crate::Provider::LocalMinvmd),
+        ..Default::default()
+    };
+    let run = task::RunEntry::from(TaskRunArgs {
+        task: "ci".into(),
+        name: None,
+        network: None,
+        egress: EgressArgs::default(),
+        other: crate::BoxOverrideArgs::default(),
+        detach: true,
+        args: vec![],
+    });
+    let no_proxy = ProxyHost::at(
+        Some(proxy.path().join("identity")),
+        Some(proxy.path().join("control.sock")),
+    );
+    let err = task::run_entry_with(&global, run, no_proxy)
+        .await
+        .expect_err("the run is refused");
+    let listed = server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    (err, !listed.sessions.is_empty())
+}
+
+// BOX-243: a run whose box has a credentialed upstream refuses a task
+// variable named like one the box keeps for its proxy or its git credential
+// helper, with exit 3, before anything is created or approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_run_refuses_a_variable_its_credentialed_box_keeps() {
+    for name in ["HTTPS_PROXY", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0"] {
+        let (err, created) = run_credentialed_task_setting(name).await;
+        let refused = err
+            .downcast_ref::<task::RunSetsConnectionVar>()
+            .unwrap_or_else(|| panic!("{name}: the connection-variable refusal: {err:#}"));
+        assert_eq!(task::RunSetsConnectionVar::EXIT_CODE, 3);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Task ci sets `{name}` in `env_vars`. Its box has a credentialed upstream, so \
+                 the box keeps `{name}` for its proxy and git credential helper. Remove \
+                 `{name}` from the `env_vars` of task ci in minimal.toml."
+            )
+        );
+        assert!(!created, "{name}: the refused run created no box");
+    }
+}
+
+// BOX-243: a task variable with the name of one of its own `[secrets]`
+// grants is refused by the expansion, before the run's own check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_run_refuses_a_variable_named_like_its_secret() {
+    let (err, created) = run_credentialed_task_setting("GH_TOKEN").await;
+    assert!(
+        err.downcast_ref::<task::RunSetsConnectionVar>().is_none(),
+        "{err:#}"
+    );
+    let text = format!("{err:#}");
+    assert!(text.contains("GH_TOKEN"), "{text}");
+    assert!(!created, "the refused run created no box");
+}
+
+// BOX-243: with no credentialed upstream, the same names pass the run's
+// check.
+#[test]
+fn a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[tasks.ci]\nexec = [\"true\"]\nenv_vars = { HTTPS_PROXY = \"from-the-task\" }\n",
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let global = GlobalArgs {
+        repo_dir: Some(project.path().to_path_buf()),
+        minimal_dir: Some(state.path().to_path_buf()),
+        config_dir: Some(config.path().to_path_buf()),
+        no_input: true,
+        provider: Some(crate::Provider::LocalMinvmd),
+        ..Default::default()
+    };
+    let path = camino::Utf8Path::from_path(project.path()).unwrap();
+    let declared = task::declared_task(path, "ci").unwrap();
+    let run = task::RunEntry::from(TaskRunArgs {
+        task: "ci".into(),
+        name: None,
+        network: None,
+        egress: EgressArgs::default(),
+        other: crate::BoxOverrideArgs::default(),
+        detach: true,
+        args: vec![],
+    });
+    let create = run.activation(
+        declared,
+        boxes::core::policy::UserPolicy::default(),
+        ProxyHost::at(None, None),
+    );
+    assert!(!run_declares_credentialed_upstream(&global, &create, path).unwrap());
+    let set = minimald_rpc::taskenv::TaskEnv {
+        set: [("HTTPS_PROXY".to_string(), "from-the-task".to_string())].into(),
+        drop: Default::default(),
+    };
+    assert!(task::refuse_connection_vars("ci", &set, false).is_ok());
+    assert!(task::refuse_connection_vars("ci", &set, true).is_err());
+}
+
+/// The detached `min task run <task> <args>` of a project whose
+/// `minimal.toml` is `toml`, on a VM host with a test daemon. Returns the
+/// run's error and whether the host holds a box after it.
+async fn refused_task_run(toml: &str, task: &str, args: &[&str]) -> (anyhow::Error, bool) {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let proxy = tempfile::tempdir().unwrap();
+    let sock = state.path().join("providers/local-minimald0/ssh.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let server = minimald::test_harness::TestServer::new().await;
+    server.listen_on_uds(&sock).await;
+    let global = GlobalArgs {
+        repo_dir: Some(project.path().to_path_buf()),
+        minimal_dir: Some(state.path().to_path_buf()),
+        config_dir: Some(config.path().to_path_buf()),
+        no_input: true,
+        provider: Some(crate::Provider::LocalMinvmd),
+        ..Default::default()
+    };
+    let run = task::RunEntry::from(TaskRunArgs {
+        task: task.into(),
+        name: None,
+        network: None,
+        egress: EgressArgs::default(),
+        other: crate::BoxOverrideArgs::default(),
+        detach: true,
+        args: args.iter().map(|arg| (*arg).to_string()).collect(),
+    });
+    let no_proxy = ProxyHost::at(
+        Some(proxy.path().join("identity")),
+        Some(proxy.path().join("control.sock")),
+    );
+    let err = task::run_entry_with(&global, run, no_proxy)
+        .await
+        .expect_err("the run is refused");
+    let listed = server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    (err, !listed.sessions.is_empty())
+}
+
+// BCLI-010: an argument the task's `args` schema refuses ends the run with
+// exit 2 and the usage of the verb typed, before any box exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_run_refuses_a_bad_argument_before_create() {
+    let (err, created) = refused_task_run(
+        "[tasks.greet]\nexec = \"echo %{name}\"\nargs.name = \"string\"\n",
+        "greet",
+        &["--bad"],
+    )
+    .await;
+    let refused = err
+        .downcast_ref::<task::TaskArgsRefused>()
+        .unwrap_or_else(|| panic!("the argument refusal: {err:#}"));
+    assert_eq!(task::TaskArgsRefused::EXIT_CODE, 2);
+    let text = refused.to_string();
+    assert!(text.contains("min task run greet"), "{text}");
+    assert!(
+        text.ends_with("error: failed parsing arguments for task"),
+        "{text}"
+    );
+    assert!(!created, "the refused run created no box");
+}
+
+// BCLI-010: a `cmdcmd` task, and a task whose `exec` is empty, end the run
+// with exit 3 before any box exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_run_refuses_a_task_with_no_command_before_create() {
+    for (toml, text) in [
+        (
+            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n",
+            "Task gen sets `cmdcmd`, which min task run does not run. Set `exec` or `bash` \
+             for gen in minimal.toml.",
+        ),
+        (
+            "[tasks.gen]\nexec = \"\"\n",
+            "Task gen has an empty `exec`, so min task run has no command to start. Set \
+             `exec` or `bash` for gen in minimal.toml.",
+        ),
+    ] {
+        let (err, created) = refused_task_run(toml, "gen", &[]).await;
+        let refused = err
+            .downcast_ref::<task::TaskCommandRefused>()
+            .unwrap_or_else(|| panic!("{toml}: the command refusal: {err:#}"));
+        assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
+        assert_eq!(refused.to_string(), text, "{toml}");
+        assert!(!created, "{toml}: the refused run created no box");
+    }
+}
+
+// A `bash` task's argument reaches its command as `MIN_ARG_<NAME>`, staged
+// with the task's own variables. A task variable of the same name is
+// refused with exit 3.
+#[test]
+fn a_bash_task_argument_joins_the_run_variables() {
+    let declared: mfile::Task =
+        toml::from_str("bash = \"echo %{name}\"\nargs.name = \"string\"\n").unwrap();
+    let command = task::run_command(
+        "min task run",
+        "greet",
+        &declared,
+        &["--name".to_string(), "it's".to_string()],
+    )
+    .unwrap();
+    let mut env = minimald_rpc::taskenv::TaskEnv::default();
+    task::join_run_command_env("min task run", "greet", &command, &mut env).unwrap();
+    assert_eq!(
+        env.set.get("MIN_ARG_NAME").map(String::as_str),
+        Some("it's")
+    );
+
+    let mut clash = minimald_rpc::taskenv::TaskEnv::default();
+    clash
+        .set
+        .insert("MIN_ARG_NAME".to_string(), "from-the-task".to_string());
+    let refused = task::join_run_command_env("min task run", "greet", &command, &mut clash)
+        .expect_err("the clash is refused");
+    assert_eq!(
+        refused.to_string(),
+        "Task greet sets `MIN_ARG_NAME` in `env_vars`, and min task run sets `MIN_ARG_NAME` \
+         from the task's arguments. Rename `MIN_ARG_NAME` in the `env_vars` of task greet in \
+         minimal.toml."
+    );
+    assert_eq!(
+        clash.set.get("MIN_ARG_NAME").map(String::as_str),
+        Some("from-the-task")
+    );
+}
+
+// BOX-051: a task's `state_key`, from its own table or from
+// `[defaults.task]`, is stamped as the spec's `execution.state_key`. An
+// empty key stamps none.
+#[test]
+fn a_task_state_key_is_stamped_on_its_spec() {
+    for (toml, want) in [
+        ("[tasks.t]\nexec = \"true\"\nstate_key = \"k\"\n", Some("k")),
+        (
+            "[defaults.task]\nstate_key = \"d\"\n\n[tasks.t]\nexec = \"true\"\n",
+            Some("d"),
+        ),
+        ("[tasks.t]\nexec = \"true\"\nstate_key = \"\"\n", None),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let path = camino::Utf8Path::from_path(project.path()).unwrap();
+        let declared = task::declared_task(path, "t").unwrap();
+        let command = task::run_command("min task run", "t", &declared, &[]).unwrap();
+        let spec =
+            crate::task_box_spec("t", &declared, mfile::spec::SpecFlags::default(), &command)
+                .unwrap();
+        assert_eq!(spec.state_key.as_deref(), want, "{toml}");
+        let written = toml::Table::try_from(&spec).unwrap();
+        assert_eq!(
+            written
+                .get("execution")
+                .and_then(|e| e.get("state_key"))
+                .and_then(toml::Value::as_str),
+            want,
+            "{toml}"
+        );
+    }
 }
 
 // BOX-203, BCLI-024: `min task run --vpn-network-names corp build` stores a

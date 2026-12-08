@@ -3121,9 +3121,9 @@ fn wire_env_vars(
 /// composes from the expanded spec.
 ///
 /// A list the spec has no key for stays `None`. An entry whose type's
-/// built-in root is `task` sends only `packages` and `lifecycle_hooks`. It
-/// sends no `env_vars` or `patches`: the task takes them from its own entry
-/// table, which the box host reads (`mfile::File::task`). So those keys
+/// built-in root is `task` sends `packages`, `lifecycle_hooks` and the
+/// `patches` of its own entry table. It sends no `env_vars`: the run stages
+/// the task's own for the box's first process. So `env_vars` and `patches`
 /// from `[defaults]` and `[defaults.task]` do not reach a task box, and
 /// gominimal/minimal#3266 tracks that gap. The run refuses them in a layer
 /// of a project Box Type that extends `task` (BCLI-090). With hooks off
@@ -3264,13 +3264,23 @@ pub(crate) fn box_entry(
             .transpose()
             .map_err(format_error)?;
     }
-    // A task-rooted entry sends no `env_vars` or `patches`: the box host
-    // applies the task's own, from its entry table, when the task runs, so
-    // sending the expansion's too would apply the entry's twice. The values
-    // of `[defaults]` and `[defaults.task]` do not reach the task box, which
-    // gominimal/minimal#3266 tracks. A project type's are refused at the run
-    // (`refuse_task_type_env`).
-    if entry.root != Some(boxes::TASK_BOX_TYPE) {
+    // A task-rooted entry sends no `env_vars`: the run stages the task's
+    // own for the box's first process. Its `patches` are the entry's own
+    // table alone, expanded with no `[defaults]` layer, so the values of
+    // `[defaults]` and `[defaults.task]` do not reach the task box. A
+    // project type's are refused at the run (`refuse_task_type_env`).
+    if entry.root == Some(boxes::TASK_BOX_TYPE) {
+        let mut own = mfile::expand::Layers::default().with_file_defaults(
+            &toml::Table::new(),
+            entry.box_type.as_deref(),
+            &project_types,
+        );
+        (own.type_defaults, own.type_constraints) = entry_type_layers(&doc, &entry);
+        own.host_vars = host_vars(&own);
+        let own =
+            mfile::expand::expand(&entry, &own).map_err(|error| ProjectFileInvalid { error })?;
+        wire.patches = list(&own.spec, "patches").map_err(format_error)?;
+    } else {
         wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
         wire.patches = list(spec, "patches").map_err(format_error)?;
     }
@@ -5375,8 +5385,8 @@ pub(crate) fn stamp_session_spec_as(
 }
 
 /// The spec of the task box a run creates (BOX-068): the declared task's
-/// spec, with the arguments the user typed after the task name appended to
-/// its entrypoint, `min task run <task> <args...>`.
+/// spec, whose first process is `command`, the task's resolved command, and
+/// whose `/state` is backed by the task's non-empty `state_key`.
 ///
 /// # Errors
 ///
@@ -5386,18 +5396,12 @@ pub(crate) fn task_box_spec(
     task: &str,
     declared: &mfile::Task,
     flags: mfile::spec::SpecFlags,
-    args: &[String],
+    command: &mctx::RunCommand,
 ) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
     let mut spec = mfile::spec::BoxSpec::for_task(task, declared, flags)
         .ok_or_else(|| crate::task::RunNeedsTerminal::new(task))?;
-    // `--` ends the in-box run's own options, so an argument such as
-    // `--path` reaches the task and not the in-box parser.
-    if let mfile::spec::Entrypoint::Exec(argv) = &mut spec.entrypoint
-        && !args.is_empty()
-    {
-        argv.push("--".to_string());
-        argv.extend(args.iter().cloned());
-    }
+    spec.entrypoint = mfile::spec::Entrypoint::Exec(command.argv.clone());
+    spec.state_key = declared.state_key.clone().filter(|key| !key.is_empty());
     Ok(spec)
 }
 
@@ -5489,7 +5493,8 @@ pub(crate) fn stamp_session_spec_with(
         session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
     if let Some(run) = run {
         let entry = entry.expect("a run starts the entry it names");
-        let mut spec = task_box_spec(entry, &run.declared, flags, &run.args)?;
+        let command = crate::task::run_command(run.command, entry, &run.declared, &run.args)?;
+        let mut spec = task_box_spec(entry, &run.declared, flags, &command)?;
         if request.config.name.is_none() {
             request.config.name = name.map(str::to_string);
         }
@@ -6235,7 +6240,7 @@ pub(crate) fn check_project_with(
     // BOX-241, BOX-244: what decides whether a loadout's service fits the
     // box, then the one expansion that includes the selected loadouts. The
     // grant checks below, the mint and the stored spec read it.
-    let mut facts = service_facts_for(
+    let facts = service_facts_for(
         global,
         args.egress.deny_all_egress,
         store,
@@ -6244,12 +6249,6 @@ pub(crate) fn check_project_with(
         selected_need_native_store(selected),
         proxy,
     );
-    // A box that ends with its run takes no GitHub grant, because the
-    // commands of its run get none from the box. The GitHub service then
-    // adds its hosts and no grant (BEP-104), and no keychain is read.
-    if ends_with_run {
-        facts.github_grant = false;
-    }
     let service_facts = with_github_sign_in(facts, &project_egress.uses, &*proxy.keychain);
     let selected = SelectedLoadouts {
         service_facts,
@@ -6438,6 +6437,49 @@ pub(crate) fn check_project_with(
         service_facts,
         mode_layer,
     })
+}
+
+/// Whether the box that `create` would make from the project at `project`
+/// declares a credentialed upstream, read as [`check_project_with`] reads
+/// it: the box's network, the selected loadouts and the service facts with
+/// the GitHub grant of the box's own `uses`, then the entry's grants and the
+/// `--credentialed-upstream` flag. Nothing is asked and nothing is created.
+///
+/// # Errors
+///
+/// The errors of the same steps of [`check_project_with`]: a `minimal.toml`
+/// that does not load, network settings the box cannot have, or a loadout
+/// that does not read.
+pub(crate) fn run_declares_credentialed_upstream(
+    global: &GlobalArgs,
+    create: &BoxCreate,
+    project: &camino::Utf8Path,
+) -> anyhow::Result<bool> {
+    let args = &create.args;
+    let entry = create.options.entry.as_deref();
+    let selected = selected_loadouts_for(global, project, entry, args)?;
+    let (port_mappings, _) = flag_network_overrides(args)?;
+    let mut project_egress = project_egress_for(project, entry, args.network)?;
+    let (network, _) = session_box_network(args, &mut project_egress, port_mappings)?;
+    let facts = service_facts_for(
+        global,
+        args.egress.deny_all_egress,
+        &bep::store::HostStore,
+        network.into(),
+        None,
+        selected_need_native_store(&selected),
+        &create.proxy_host,
+    );
+    let selected = SelectedLoadouts {
+        service_facts: with_github_sign_in(
+            facts,
+            &project_egress.uses,
+            &*create.proxy_host.keychain,
+        ),
+        ..selected
+    };
+    let (bep, secrets, _, _) = project_bep_and_grants(project, entry, &selected)?;
+    Ok(credentialed_upstream_for(args.credentialed_upstream, &bep, &secrets).is_some())
 }
 
 /// Approve every credential of `secrets` for the project at `project`, or
@@ -10427,32 +10469,22 @@ mod tests {
         }
     }
 
-    // A box that ends with its run takes no GitHub grant from its own
-    // `uses`: the GitHub service adds its hosts and no grant. The same
-    // entry without a run takes the grant.
+    // BEP-104: a box that ends with its run takes the GitHub grant of its
+    // own `uses`, as the same entry without a run does. With no sign-in
+    // held, the checks refuse both alike.
     #[test]
-    fn a_run_takes_no_github_grant_from_its_uses() {
+    fn a_run_takes_the_github_grant_of_its_uses() {
         let project = RunProject::new(
             "[tasks.build]\nexec = [\"make\"]\n\
              network = { mode = \"host_ip\", uses = [\"github\"], \
              egress = { allow_dns_hosts = [\"x.example\"] } }\n",
         );
-        let checks = project
-            .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
-            .expect("the run's checks pass");
-        assert!(
-            checks.github_grants.is_empty(),
-            "{:?}",
-            checks.github_grants
-        );
-        assert!(!checks.service_facts.github_grant);
-        let hosts = checks.policy.egress.unwrap().allow_dns_hosts.unwrap();
-        assert!(hosts.contains(&"github.com".to_owned()), "{hosts:?}");
-
-        let err = project
-            .check(&mut crate::cli::ActivateArgs::unflagged(), true, false)
-            .expect_err("without a run, the entry takes the grant, which the checks refuse here");
-        assert!(err.to_string().contains("GH_TOKEN"), "{err}");
+        for run in [true, false] {
+            let err = project
+                .check(&mut crate::cli::ActivateArgs::unflagged(), true, run)
+                .expect_err("the entry takes the grant, which the checks refuse here");
+            assert!(err.to_string().contains("GH_TOKEN"), "run {run}: {err}");
+        }
     }
 
     // A box that ends with its run cannot be `own_ip` on a host that runs
