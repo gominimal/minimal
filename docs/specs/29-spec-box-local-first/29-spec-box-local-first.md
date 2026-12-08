@@ -673,6 +673,12 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHEN the box host reads a spec stored before run commands existed THE SYSTEM SHALL read it as the release that stored it meant.
     tier:   none
     verify: none, a read of legacy stored data with no new behaviour to observe
+  - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 3 before it creates a box, and the refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it, and offer only a change that clears the refusal.
+    tier:   T0
+    verify: cargo nextest run -p minimal task_run_refuses_a_lifetime_other_than_until_complete
+    verify: cargo nextest run -p minimal task_run_takes_an_unset_or_until_complete_lifetime
+    verify: cargo nextest run -p minimal task_run_with_another_lifetime_creates_no_box
+    <!-- unwanted; a run ends with its command, and the box host ends a box with its command only under `until_complete` (BOX-038). A run's spec comes from the whole expansion, so `[defaults]`, `[defaults.<type>]` or a type's defaults can give a task another lifetime, and its box would outlive the command the run waits for. Setting `until_complete` in the entry's own table always clears the refusal, because every other layer of the file ranks under the entry. Removing the key from the named table clears it only when no other layer sets another lifetime -->
 
 - **BOX-168** THE SYSTEM SHALL supply `loadout_mode = "open"` as the type default of the `session` built-in root.
   tier:     T0

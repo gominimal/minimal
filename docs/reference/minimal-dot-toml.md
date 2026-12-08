@@ -421,6 +421,10 @@ run when a more specific table sets `mode = "none"`, or when the run uses
 `--network none`, because that mode clears it. A task's box takes its
 [`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
 the task expands from, `[defaults]` included, and the task's own table wins.
+A `lifetime` other than `until_complete` in any of those layers refuses the
+task's run with exit code 3, before any box exists. To run it, set
+`lifetime = "until_complete"` in the task's own table, or remove `lifetime`
+from each layer that sets another value.
 `min box start` refuses an entry of another built-in type, or of a type
 that extends one, with exit code 2. An entry whose type does not resolve,
 or that has no `type`, is invalid configuration: a start refuses it with
