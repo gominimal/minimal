@@ -2237,7 +2237,7 @@ mod tests {
             };
             let e = anyhow::Error::new(minimal::ProjectFileInvalid { error });
             let mut stderr = Vec::new();
-            answer_failure(&e, false, false, None, &mut stderr);
+            let _ = answer_failure(&e, false, false, None, &mut stderr);
             String::from_utf8(stderr).unwrap()
         };
         let project = printed("minimal.toml", true);

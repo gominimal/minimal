@@ -52,6 +52,7 @@ const KVM_DEVICE: &str = "/dev/kvm";
 /// Open [`KVM_DEVICE`] for reading and writing, as a VM boot does. `Ok` is
 /// the test of whether this user may open KVM: a user outside the `kvm`
 /// group gets a permission error from a device that exists.
+#[cfg(target_os = "linux")]
 pub(crate) fn open_kvm_device() -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .read(true)

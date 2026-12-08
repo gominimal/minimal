@@ -4122,6 +4122,7 @@ impl Drop for PlannedLaunch {
 
 /// The network plan a sandbox's built-in configuration implies. See
 /// [`Sandbox::built_in_plan`].
+#[cfg(target_os = "linux")]
 fn plan_from_config(config: &config::Config) -> network::NetPlan {
     // A resolver the plan names wins; `setup_dns_config` fills in the host's
     // only where the plan is silent.
@@ -4595,6 +4596,7 @@ fn socket_family_filter_for_plan(
 /// synthesized only if the rootfs has none; named servers replace whatever is
 /// there, unlinking first because the rootfs is a hardlink farm over the
 /// package cache.
+#[cfg(target_os = "linux")]
 fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), Error> {
     let etc_resolv = rootfs.join("etc").join("resolv.conf");
     match resolver {
@@ -4650,6 +4652,7 @@ fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), 
 /// serialized across the whole read-merge-rename, and each call stages under
 /// its own temp name, so concurrent calls neither collide on the temp nor
 /// drop an entry another call merged in.
+#[cfg(target_os = "linux")]
 fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) -> Result<(), Error> {
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4707,6 +4710,7 @@ fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) ->
 /// `/proc` also counts as disabled on purpose, since stripping only drops the
 /// `::1` lines and keeps the IPv4 `localhost` mapping. On other platforms IPv6
 /// is always assumed available (the caller is Linux-only in practice).
+#[cfg(target_os = "linux")]
 fn ipv6_disabled() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -4725,6 +4729,7 @@ fn ipv6_disabled() -> bool {
 /// parses as IPv6 (`::1`, `ff02::1`, a zoned `fe80::1%eth0`) is dropped, and
 /// an `ip6-*` alias on an IPv4 line is removed while the line's other names
 /// are kept. Comments, blank lines, and every other IPv4 entry survive.
+#[cfg(target_os = "linux")]
 fn strip_ipv6_hosts_entries(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     for line in body.lines() {
@@ -4771,12 +4776,30 @@ fn strip_ipv6_hosts_entries(body: &str) -> String {
 /// Whether `body` already answers `entry` — a line whose whitespace-separated
 /// fields carry both the address and the name, in tab- or space-separated
 /// form, and whether it was written by this function or shipped by the rootfs.
+#[cfg(target_os = "linux")]
 fn hosts_entry_present(body: &str, entry: &network::HostEntry) -> bool {
     let address = entry.address.to_string();
     body.lines().any(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         fields.contains(&address.as_str()) && fields.contains(&entry.name.as_str())
     })
+}
+
+/// Test-only: true, with the reason printed, when the test suite runs inside a
+/// minimal box (the daemon seeds `MINIMAL_SESSION_NAME` in every box). A box is
+/// already a sandbox: it has no IPv6 and its seccomp filter and `NoNewPrivs`
+/// refuse the bind remounts, so tests that assert those host capabilities skip
+/// there rather than fail on a setup the box cannot give.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
+    if std::env::var_os("MINIMAL_SESSION_NAME").is_none() {
+        return false;
+    }
+    eprintln!(
+        "skipping {test}: this suite runs inside a minimal box, which has no IPv6 and refuses \
+         the nested mounts the test makes"
+    );
+    true
 }
 
 #[cfg(test)]
@@ -5350,6 +5373,7 @@ mod tests {
     /// namespace gets no tap and the host's resolver only when asked; an
     /// isolated one gets no tap and no resolver; a resolver the plan names is
     /// kept. The mode half is `minimald::net::provider`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_mode_bounds_the_network_access() {
         let plan_for = |plan, dns| {
@@ -5376,6 +5400,7 @@ mod tests {
     }
 
     /// The plan's resolver is what reaches `/etc/resolv.conf`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_plan_names_the_resolver_the_rootfs_gets() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -5410,6 +5435,7 @@ mod tests {
     /// static `/etc/hosts` entry — the plan carries it and the container build
     /// writes it, keeping whatever the rootfs ships and leaving the hardlinked
     /// package cache untouched.
+    #[cfg(target_os = "linux")]
     #[test]
     fn hosts_entry_names_host_min_internal() {
         let plan = tokio::runtime::Builder::new_current_thread()
@@ -5460,6 +5486,7 @@ mod tests {
     /// `/etc/hosts` still ships IPv6 entries. Stripping them keeps resolvers
     /// from handing out `::1` for `localhost`, which makes programs fail with
     /// `EAFNOSUPPORT`. IPv4 entries, comments, and blank lines survive.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_drops_only_ipv6() {
         let shipped = "\
@@ -5480,6 +5507,7 @@ ff02::2\tip6-allrouters
 
     /// A bare `::1 localhost` line carries no `ip6-*` alias, so only parsing
     /// the address as IPv6 catches it; zoned link-local addresses go too.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_drops_bare_v6_addresses() {
         let shipped = "127.0.0.1 localhost\n::1 localhost\nfe80::1%eth0 link\n";
@@ -5492,6 +5520,7 @@ ff02::2\tip6-allrouters
 
     /// An `ip6-*` alias on an IPv4 line goes, but the line's other names stay:
     /// dropping the whole line would lose the IPv4 `localhost` mapping.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_keeps_ipv4_names_beside_ip6_aliases() {
         let shipped = "127.0.0.1 localhost ip6-localhost # loopback\n127.0.0.2 ip6-only\n";
@@ -5504,6 +5533,7 @@ ff02::2\tip6-allrouters
 
     /// A plan with no entries of its own still has the shipped IPv6 entries
     /// stripped, and an unchanged file is not rewritten.
+    #[cfg(target_os = "linux")]
     #[test]
     fn write_hosts_strips_ipv6_without_plan_entries() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -5543,6 +5573,7 @@ ff02::2\tip6-allrouters
 
     /// Concurrent `write_hosts` calls over one rootfs keep the shipped lines
     /// and every call's entry, and none fails on a shared temp file.
+    #[cfg(target_os = "linux")]
     #[test]
     fn write_hosts_concurrent_writers_lose_nothing() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6947,6 +6978,12 @@ int main(void) {
         // then call `socket(2)` for real.  A control child runs unfiltered,
         // so a family the kernel itself cannot create (no AF_VSOCK driver,
         // say) is told apart from one the filter refused.
+        //
+        // Everything above runs the program in a simulator, so it runs in a
+        // box too. Only the live probes skip there: the box has no IPv6.
+        if crate::skip_in_minimal_box("none_plan_refuses_vsock_family") {
+            return;
+        }
         let unfiltered = probe_socket_families_in_child(None)
             .expect("running the unfiltered socket-family probe");
         let filtered = probe_socket_families_in_child(Some(socket_family_filter_for_none_box()))
@@ -7208,6 +7245,13 @@ int main(void) {
         // filter is installed in a forked child and every probed family is
         // asked for for real, with the unfiltered control child from above as
         // the witness for what the kernel could do on its own.
+        //
+        // The per-plan loop above runs the programs in a simulator, so it
+        // runs in a box too. Only the live probes skip there: the box has no
+        // IPv6.
+        if crate::skip_in_minimal_box("every_box_refuses_namespace_bypass_families") {
+            return;
+        }
         let unfiltered = probe_socket_families_in_child(None)
             .expect("running the unfiltered socket-family probe");
         let confined =
