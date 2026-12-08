@@ -598,18 +598,6 @@ pub enum StartEntryRefusal {
     /// (<https://github.com/gominimal/minimal/issues/3163> for `--ingress`,
     /// <https://github.com/gominimal/minimal/issues/3237> for `--loadout`).
     FlagUnsupported { entry: String, flag: &'static str },
-    /// `min box start` named an entry whose type's built-in root is
-    /// `agent`, `service`, `build` or `container-build`. The refusal for an
-    /// `agent` or `service` root is an interim.
-    /// <https://github.com/gominimal/minimal/issues/3197> tracks the start
-    /// of those entries. An entry whose type resolves to no root is invalid
-    /// configuration instead ([`type_unresolved_refusal`], exit 3).
-    UnsupportedType {
-        entry: String,
-        box_type: String,
-        /// The built-in root of `box_type`.
-        root: &'static str,
-    },
 }
 
 impl StartEntryRefusal {
@@ -622,10 +610,7 @@ impl StartEntryRefusal {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Unknown { .. } | Self::NotSession { .. } => 4,
-            Self::Several { .. }
-            | Self::DefaultBlocked { .. }
-            | Self::FlagUnsupported { .. }
-            | Self::UnsupportedType { .. } => 2,
+            Self::Several { .. } | Self::DefaultBlocked { .. } | Self::FlagUnsupported { .. } => 2,
         }
     }
 }
@@ -716,26 +701,6 @@ impl std::fmt::Display for StartEntryRefusal {
                  take {flag}. Run min box start {entry} without {flag}.",
                 entry = printable(entry),
             ),
-            Self::UnsupportedType {
-                entry,
-                box_type,
-                root,
-            } => {
-                write!(
-                    f,
-                    "Cannot start {entry}. Its entry in {file} has {kind}",
-                    entry = printable(entry),
-                    kind = entry_kind(Some(box_type)),
-                )?;
-                if box_type != root {
-                    write!(f, ", which extends the built-in type \"{root}\"")?;
-                }
-                write!(
-                    f,
-                    ". min box start starts only entries whose type is session or task, or a \
-                     [box_types] type that extends one of them."
-                )
-            }
         }
     }
 }
@@ -1070,6 +1035,14 @@ pub(crate) fn plan_start(
             crate::cmd::session::pick_session_start_entry(entries, start.entry.as_deref())?
         }
     };
+    // BOX-063: an entry of a type this release does not expand is refused as
+    // invalid configuration, exit 3, as `min box spec` refuses it.
+    if let Some(refused) = mfile::expand::unsupported_entry(&entry) {
+        return Err(ProjectFileInvalid {
+            error: mfile::Error::BoxType(Box::new(refused)),
+        }
+        .into());
+    }
     // The entry's built-in root decides the path, never its type's name, so
     // an entry of a project Box Type starts as its root does (BOX-059). The
     // root's constraints fix `pty_enabled` (BOX-160): `true` for `session`
@@ -1153,17 +1126,9 @@ pub(crate) fn plan_start(
         }),
         // A type that resolves to no root is invalid configuration: exit 3
         // with the reason (BOX-059).
-        None => Err(type_unresolved_refusal(&entry)),
-        // An entry whose root is `agent`, `service`, `build` or
-        // `container-build`. The `agent` and `service` roots are an interim
-        // refusal until gominimal/minimal#3197 lets `min box start` start
-        // them.
-        Some(root) => Err(StartEntryRefusal::UnsupportedType {
-            box_type: entry.box_type.unwrap_or_else(|| root.to_owned()),
-            entry: entry.name,
-            root,
-        }
-        .into()),
+        // `unsupported_entry` above refused every other root, so only an
+        // entry whose type resolves to no root reaches here.
+        None | Some(_) => Err(type_unresolved_refusal(&entry)),
     }
 }
 
@@ -7704,11 +7669,6 @@ mod tests {
             StartEntryRefusal::NotSession {
                 entry: bad.clone(),
                 box_type: Some(boxes::TASK_BOX_TYPE.to_owned()),
-            },
-            StartEntryRefusal::UnsupportedType {
-                entry: bad.clone(),
-                box_type: "agent".to_owned(),
-                root: "agent",
             },
         ];
         let mut texts: Vec<String> = refusals.iter().map(ToString::to_string).collect();

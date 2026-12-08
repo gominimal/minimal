@@ -203,9 +203,6 @@ impl BoxTypeError {
     }
 }
 
-/// The issue that tracks the box types this release does not create.
-pub const UNSUPPORTED_TYPES_ISSUE: &str = "gominimal/inbox#678";
-
 impl BoxTypeError {
     /// The message with the names and keys as `minimal.toml` wrote them.
     fn write_raw(&self, f: &mut String) -> fmt::Result {
@@ -305,8 +302,7 @@ impl BoxTypeError {
                 }
                 write!(
                     f,
-                    ". This release cannot create a box of type `{root}`. \
-                     {UNSUPPORTED_TYPES_ISSUE} tracks it. \
+                    ". A box of type `{root}` is not supported yet. \
                      The other entries of minimal.toml are not affected."
                 )
             }

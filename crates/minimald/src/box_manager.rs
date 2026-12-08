@@ -1733,7 +1733,9 @@ impl std::fmt::Display for UnknownRootRefusal {
                  or set it to `{builtin_type}`, then create the box again."
             );
         }
-        let builtins: Vec<String> = mfile::box_types::BUILTIN_BOX_TYPES
+        // The built-in types a person can write: the ones this release
+        // creates a box of from an entry (BOX-063).
+        let builtins: Vec<String> = mfile::expand::EXPANDABLE_ROOTS
             .iter()
             .map(|b| format!("`{b}`"))
             .collect();

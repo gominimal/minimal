@@ -439,6 +439,9 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::BoxTypeNotFound>().is_some() {
         return minimal::BoxTypeNotFound::EXIT_CODE;
     }
+    if e.downcast_ref::<minimal::BoxTypeUnsupported>().is_some() {
+        return minimal::BoxTypeUnsupported::EXIT_CODE;
+    }
     // BEP-007: a GitHub grant the box cannot receive in its environment.
     if e.downcast_ref::<minimal::GrantNotDelivered>().is_some() {
         return 3;
@@ -1524,14 +1527,6 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (
-                StartEntryRefusal::UnsupportedType {
-                    entry: entry(),
-                    box_type: "agent".to_owned(),
-                    root: "agent",
-                },
-                2,
-            ),
         ] {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");

@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use mfile::box_types::{BUILTIN_BOX_TYPES, BoxTypeError, BoxTypes, ResolvedType, builtin};
+use mfile::box_types::{BoxTypeError, BoxTypes, ResolvedType, builtin};
 use serde::Serialize;
 
 use crate::{GlobalArgs, TypeListArgs, TypeOutputFormat, TypeShowArgs};
@@ -75,11 +75,13 @@ pub struct TypeRow {
     pub root: String,
 }
 
-/// The rows of `min type list`: the built-in types in their fixed order,
-/// then the project types by name.
+/// The rows of `min type list`: the built-in types that this release
+/// creates boxes of (`EXPANDABLE_ROOTS`), in their fixed order, then the
+/// project types by name. The other built-in types are not supported yet,
+/// so the list does not show them (BOX-063).
 #[must_use]
 pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
-    let mut rows: Vec<TypeRow> = BUILTIN_BOX_TYPES
+    let mut rows: Vec<TypeRow> = mfile::expand::EXPANDABLE_ROOTS
         .iter()
         .map(|name| TypeRow {
             name: (*name).to_owned(),
@@ -356,6 +358,32 @@ impl std::fmt::Display for BoxTypeNotFound {
 }
 
 impl std::error::Error for BoxTypeNotFound {}
+
+/// `min type show` named a built-in type that this release does not create
+/// a box of (BOX-063): `agent`, `service`, `build` or `container-build`.
+#[derive(Debug)]
+pub struct BoxTypeUnsupported {
+    /// The built-in type the user named.
+    pub name: String,
+}
+
+impl BoxTypeUnsupported {
+    /// The exit code of the refusal: 3, as for an entry of that type.
+    pub const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for BoxTypeUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "A box of type `{}` is not supported yet. Run `min type list` to see the box \
+             types.",
+            printable(&self.name)
+        )
+    }
+}
+
+impl std::error::Error for BoxTypeUnsupported {}
 
 /// An object with its `min/v1/type` stamp first, for the TOML and YAML
 /// forms. The JSON form takes its stamp from [`write_object`].
@@ -747,6 +775,12 @@ pub fn cmd_type_show_in(
 ) -> anyhow::Result<()> {
     let (dir, search_ancestors) = project_dir(global, cwd);
     let types = load_types(&dir, search_ancestors, "show the box type")?;
+    if builtin(&args.name).is_some_and(|root| !mfile::expand::EXPANDABLE_ROOTS.contains(&root)) {
+        return Err(BoxTypeUnsupported {
+            name: args.name.clone(),
+        }
+        .into());
+    }
     if !types.contains(&args.name) {
         return Err(BoxTypeNotFound {
             name: args.name.clone(),

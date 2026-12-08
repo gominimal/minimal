@@ -58,6 +58,33 @@ pub use crate::box_types::BUILTIN_BOX_TYPES;
 /// The built-in roots whose entries this release expands (BOX-063).
 pub const EXPANDABLE_ROOTS: [&str; 2] = ["session", "task"];
 
+/// The refusal of an entry that this release does not expand (BOX-063): an
+/// `[agents.*]` or `[services.*]` entry, or one whose built-in root, as
+/// [`BoxEntry::root`] resolved it, is not in [`EXPANDABLE_ROOTS`]. `None`
+/// for an entry it expands, and for one whose type does not resolve, which
+/// [`BoxTypes::resolve_entry`] refuses instead.
+///
+/// It is the one place that decides it: [`expandable_type`], `min box
+/// spec`, `min box start` and `min init` all refuse through it.
+#[must_use]
+pub fn unsupported_entry(entry: &BoxEntry) -> Option<BoxTypeError> {
+    let refuse = |box_type: &str, root: &'static str| BoxTypeError::Unsupported {
+        table: entry.table.key(),
+        entry: entry.name.clone(),
+        box_type: box_type.to_owned(),
+        root,
+    };
+    // A sugar table for a refused type is refused whatever its `type`.
+    match entry.table {
+        EntryTable::Agents => return Some(refuse("agent", "agent")),
+        EntryTable::Services => return Some(refuse("service", "service")),
+        EntryTable::Boxes | EntryTable::Sessions | EntryTable::Tasks => {}
+    }
+    let root = entry.root?;
+    (!EXPANDABLE_ROOTS.contains(&root))
+        .then(|| refuse(entry.box_type.as_deref().unwrap_or(root), root))
+}
+
 /// Resolves the type of `entry` and checks that this release expands it:
 /// its type, or its type's built-in root, is `session` or `task`, and it
 /// does not come from `[agents.*]` or `[services.*]` (BOX-063).
@@ -73,21 +100,19 @@ pub const EXPANDABLE_ROOTS: [&str; 2] = ["session", "task"];
 /// errors of [`BoxTypes::resolve_entry`] for an entry whose type does not
 /// resolve. Each exits 3.
 pub fn expandable_type(entry: &BoxEntry, types: &BoxTypes) -> Result<ResolvedType, BoxTypeError> {
-    let refuse = |box_type: &str, root: &'static str| BoxTypeError::Unsupported {
-        table: entry.table.key(),
-        entry: entry.name.clone(),
-        box_type: box_type.to_owned(),
-        root,
-    };
-    // A sugar table for a refused type is refused whatever its `type`.
-    match entry.table {
-        EntryTable::Agents => return Err(refuse("agent", "agent")),
-        EntryTable::Services => return Err(refuse("service", "service")),
-        EntryTable::Boxes | EntryTable::Sessions | EntryTable::Tasks => {}
+    if let Some(refused) = unsupported_entry(entry) {
+        return Err(refused);
     }
     let resolved = types.resolve_entry(entry)?;
     if !EXPANDABLE_ROOTS.contains(&resolved.root) {
-        return Err(refuse(&resolved.name, resolved.root));
+        // `entry.root` came from the same file, so this matches what
+        // `unsupported_entry` saw; it is kept for an entry built by hand.
+        return Err(BoxTypeError::Unsupported {
+            table: entry.table.key(),
+            entry: entry.name.clone(),
+            box_type: resolved.name.clone(),
+            root: resolved.root,
+        });
     }
     Ok(resolved)
 }
@@ -741,6 +766,11 @@ impl Expansion {
 /// "store"` reference that a layer gives an `upstream` or `inject`,
 /// [`Error::InvalidSpecKey`] that names `secrets.<name>.<key>`.
 pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
+    // BOX-063: an entry of a type this release does not expand is refused
+    // here, so every command that expands an entry refuses it alike.
+    if let Some(refused) = unsupported_entry(entry) {
+        return Err(Error::BoxType(Box::new(refused)));
+    }
     let upstream = upstream_layer(layers);
     let mut ordered = layers_to_entry(entry, layers, &upstream);
     // BOX-166, BOX-167, BOX-170: the layers up to and including the entry
@@ -5024,13 +5054,20 @@ mod tests {
                 msg.starts_with(&format!("`{header}` has the type `{box_type}`")),
                 "{msg}"
             );
-            assert!(msg.contains(&format!("a box of type `{root}`")), "{msg}");
-            // A build box is min's to make, so no epic is named for it.
+            assert!(
+                msg.to_lowercase()
+                    .contains(&format!("a box of type `{root}`")),
+                "{msg}"
+            );
+            // A build box is min's to make. Every other root is not
+            // supported yet, and the text names no tracker a user cannot
+            // act on.
             assert_eq!(
-                msg.contains("gominimal/inbox#678"),
+                msg.contains("is not supported yet"),
                 root != "build",
                 "{msg}"
             );
+            assert!(!msg.contains("gominimal/inbox"), "{msg}");
         }
         assert_eq!(
             expand_typed(TYPED_FILE, "builder")
@@ -5046,8 +5083,7 @@ mod tests {
                 .expect_err("refused")
                 .to_string(),
             "`[boxes.assistant]` has the type `helper`, which extends `agent`. \
-             This release cannot create a box of type `agent`. \
-             gominimal/inbox#678 tracks it. \
+             A box of type `agent` is not supported yet. \
              The other entries of minimal.toml are not affected."
         );
 
@@ -5551,9 +5587,8 @@ mod tests {
                 .expect("expands");
             assert_no_loadout(&e, name);
         }
-        // The agent root supplies no `loadout_mode`, and the gate seals an
-        // entry whose layers set none. This release refuses `[agents.*]`
-        // before expansion, so expand the entry past that check.
+        // `[agents.*]` is refused by the expansion itself (BOX-063), so
+        // its loadout mode is never decided.
         let helper = Layers {
             type_defaults: vec![(
                 "agent".to_owned(),
@@ -5562,9 +5597,11 @@ mod tests {
             loadouts: one(whole_loadout()),
             ..Layers::default()
         };
-        let e = expand_in(file, "helper", helper).expect("expands");
-        assert_eq!(e.spec.get("loadout_mode"), None);
-        assert_no_loadout(&e, "helper");
+        let refused = expand_in(file, "helper", helper).expect_err("refused");
+        assert!(
+            matches!(&refused, Error::BoxType(e) if matches!(**e, BoxTypeError::Unsupported { .. })),
+            "{refused:?}"
+        );
         for name in ["ci", "reopened", "lint"] {
             let e = expand_typed_with(file, name, whole_loadout())
                 .expect("the type resolves")
