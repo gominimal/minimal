@@ -56,6 +56,76 @@ async fn start_kill_sigkills_a_plain_child() {
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
 }
 
+/// Whether `pid` names a process that has not ended (a zombie has ended).
+#[cfg(target_os = "linux")]
+fn alive(pid: libc::pid_t) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The state follows the command name, which ends at the last ')'.
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])),
+        Err(_) => false,
+    }
+}
+
+/// A stop of a push's or fetch's git (`TokioExec`, as on a client that
+/// goes away) ends what the command started too, such as a post-receive
+/// hook blocked on a FIFO the box swapped in: the command's whole process
+/// group is killed. The control: the same command started without a group
+/// of its own, stopped the same way, leaves its child running.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_git_command_leaves_nothing_running() {
+    use tokio::io::AsyncBufReadExt as _;
+
+    use super::{Process as _, TokioProcess};
+
+    let dir = tempfile::tempdir().unwrap();
+    let exec = TokioExec {
+        argv: "sleep 600 & echo $!; wait".to_owned(),
+        cwd: paths::DaemonAbsPath::try_new(dir.path().to_str().unwrap()).unwrap(),
+        env: std::collections::BTreeMap::new(),
+        drop_env: std::collections::BTreeSet::new(),
+    };
+    let control = {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(&exec.argv)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        TokioProcess::new(cmd.spawn().unwrap())
+    };
+    for (mut process, grouped) in [(exec.spawn().unwrap(), true), (control, false)] {
+        let stdout = process.child.stdout.take().unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(stdout)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let sleep: libc::pid_t = line.trim().parse().unwrap();
+        assert!(alive(sleep));
+        process.start_kill().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), process.child.wait())
+            .await
+            .expect("the command exits on SIGKILL")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while alive(sleep) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if grouped {
+            assert!(!alive(sleep), "the command's child outlived the stop");
+        } else {
+            assert!(
+                alive(sleep),
+                "the control's child ended without a group kill"
+            );
+            // SAFETY: `sleep` is the control's own child, still running.
+            unsafe { libc::kill(sleep, libc::SIGKILL) };
+        }
+    }
+}
+
 /// A child that ignores SIGTERM is not waited on forever: after the grace
 /// period, `wait` escalates to SIGKILL.
 #[tokio::test]
@@ -6928,6 +6998,11 @@ fn client_stderr_lines_do_not_name_the_daemon() {
             "git --version: /usr/bin/git: No such file or directory".to_owned(),
         )),
         super::git::refusal_notice(&crate::box_git::Refusal::Changed),
+        super::git::refusal_notice(&crate::box_git::Refusal::NotPlain(
+            "\"/var/lib/minimald/w/.git/objects\"".to_owned(),
+        )),
+        super::git::refusal_notice(&crate::box_git::Refusal::Alternates),
+        super::git::refusal_notice(&crate::box_git::Refusal::ManyEntries),
         super::git::INIT_FAILED_NOTICE.to_owned(),
         super::git::NOT_CHECKED_NOTICE.to_owned(),
         super::run::start_failed_notice("build", &"the session is gone"),

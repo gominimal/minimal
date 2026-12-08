@@ -24,7 +24,13 @@
 //!   directory or attribute file is a symlink or not of its expected kind,
 //!   whose `.git` is a file (naming a directory elsewhere), which names
 //!   another common directory, or whose configuration includes other files:
-//!   each would have git read configuration from outside the workspace. A
+//!   each would have git read configuration from outside the workspace. The
+//!   same holds for the repository's data: a repository is refused when
+//!   anything under `.git` other than `hooks` (which the daemon's hooks
+//!   path leaves unread) is a symlink, a FIFO or a device, or when it borrows
+//!   objects from other repositories (`objects/info/alternates`), since git
+//!   would follow either to read and write objects, refs and logs outside the
+//!   workspace, as the daemon. A
 //!   configuration with a `hook` section is refused too: git 2.54 and later
 //!   run the command it names for an event, whatever the hooks path, and no
 //!   one setting turns every such hook off. A
@@ -39,7 +45,8 @@
 //!   layout and the configuration files and refuses the command (or
 //!   discards its answer) on any difference. A push relies instead on its
 //!   post-receive hook, which compares the files with the bytes the daemon
-//!   checked before each git command it runs (its diff and checkout).
+//!   checked, and checks the layout and the entries under `.git` again,
+//!   before each git command it runs (its diff and checkout).
 //!   Receive-pack, upload-pack and `git init` are not rechecked: they run no
 //!   driver, and `git init` has no repository yet. The box can still change
 //!   the files between the last check and git's own read: git opens them by
@@ -207,6 +214,12 @@ const MAX_CONFIG_STDERR: u64 = 64 << 10;
 /// configuration is a few kilobytes even with many remotes and branches.
 pub(crate) const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
+/// Most entries under a repository's `.git` the daemon looks at
+/// ([`plain_entries`]); more refuses the repository. Far above what git
+/// leaves (it packs loose objects past a few thousand), and a bound on the
+/// walk a box can make the daemon do.
+pub(crate) const MAX_GIT_ENTRIES: usize = 1 << 20;
+
 /// The oldest git whose commands read `GIT_CONFIG_COUNT` (2.31) and
 /// `GIT_CONFIG_GLOBAL` (2.32). An older one ignores both without an error.
 pub(crate) const MIN_GIT: (u32, u32) = (2, 32);
@@ -268,6 +281,17 @@ pub(crate) enum Refusal {
     /// derived its overrides from them ([`BoxRepo::recheck`]).
     #[error("the repository's configuration changed while the daemon used it")]
     Changed,
+    /// An entry under `.git` (outside `hooks`) that is a symlink, a FIFO
+    /// or a device. Its path, for the daemon's log only
+    /// ([`Self::detail`]): the box chose the name.
+    #[error("the repository's .git holds a symlink or a special file")]
+    NotPlain(String),
+    /// An `objects/info/alternates` file: git would read objects from the
+    /// repositories it names.
+    #[error("the repository borrows objects from another repository")]
+    Alternates,
+    #[error("the repository's .git holds more than {max} entries", max = MAX_GIT_ENTRIES)]
+    ManyEntries,
 }
 
 /// [`MIN_GIT`] as git writes a version.
@@ -325,14 +349,25 @@ impl Refusal {
             Self::Changed => "try again, with nothing in the session rewriting .git/config \
                               or .git/config.worktree"
                 .to_owned(),
+            Self::NotPlain(_) => "replace each symlink and special file under .git in the \
+                                  session (find .git -path .git/hooks -prune -o ! -type d \
+                                  ! -type f ! -type s -print lists them)"
+                .to_owned(),
+            Self::Alternates => {
+                "run git repack -a -d, then remove .git/objects/info/alternates in the session"
+                    .to_owned()
+            }
+            Self::ManyEntries => "run git gc in the session".to_owned(),
         }
     }
 
-    /// The daemon-side detail of a [`Refusal::Config`] or
-    /// [`Refusal::HostGit`], for the log only.
+    /// The daemon-side detail of a [`Refusal::Config`],
+    /// [`Refusal::HostGit`] or [`Refusal::NotPlain`], for the log only.
     pub(crate) fn detail(&self) -> Option<&str> {
         match self {
-            Self::Config(_, detail) | Self::HostGit(detail) => Some(detail.as_str()),
+            Self::Config(_, detail) | Self::HostGit(detail) | Self::NotPlain(detail) => {
+                Some(detail.as_str())
+            }
             _ => None,
         }
     }
@@ -462,8 +497,9 @@ impl BoxRepo {
 
 /// The layout checks of the repository at `git_dir` (a directory of its own
 /// with no `commondir`; `config`, `config.worktree`, `info` and
-/// `info/attributes` each of its kind and no symlink), then the bytes of
-/// its configuration files ([`read_config`]).
+/// `info/attributes` each of its kind and no symlink; no other symlink or
+/// special file under it ([`plain_entries`]); no `objects/info/alternates`),
+/// then the bytes of its configuration files ([`read_config`]).
 fn read_layout(git_dir: &Path) -> Result<Checked, Refusal> {
     match std::fs::symlink_metadata(git_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -498,10 +534,58 @@ fn read_layout(git_dir: &Path) -> Result<Checked, Refusal> {
             }
         }
     }
+    plain_entries(git_dir)?;
+    match std::fs::symlink_metadata(git_dir.join("objects/info/alternates")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(Refusal::Alternates),
+    }
     files
         .into_iter()
         .map(|(rel, path)| read_config(&path, rel).map(|bytes| (rel, bytes)))
         .collect()
+}
+
+/// Checks that every entry under `git_dir` is a directory, a regular file or
+/// a socket (git's file-system monitor leaves one, which no open reaches and
+/// the daemon's settings leave unused), without following a symlink, leaving
+/// out `hooks` at its top: the daemon names its own hooks path, so git does
+/// not read that one. A symlink at
+/// `objects`, `refs`, `logs`, `packed-refs`, `index` or anywhere below
+/// them would have git read and write a repository outside the workspace as
+/// the daemon, and a FIFO would block git's open of it. At most
+/// [`MAX_GIT_ENTRIES`] entries are looked at.
+///
+/// A directory swapped for a symlink between its listing and its own read
+/// is listed through the symlink; the bound keeps that walk finite, and the
+/// entry is refused on the next check.
+fn plain_entries(git_dir: &Path) -> Result<(), Refusal> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let unreadable = |path: &Path, e: std::io::Error| {
+        Refusal::Config(".git", format!("{}: {e}", path.display()))
+    };
+    let mut dirs = vec![git_dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| unreadable(&dir, e))? {
+            let entry = entry.map_err(|e| unreadable(&dir, e))?;
+            seen += 1;
+            if seen > MAX_GIT_ENTRIES {
+                return Err(Refusal::ManyEntries);
+            }
+            if dir == git_dir && entry.file_name() == "hooks" {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if !kind.is_file() && !kind.is_socket() {
+                let rel = path.strip_prefix(git_dir).unwrap_or(&path);
+                return Err(Refusal::NotPlain(format!("{rel:?}")));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The environment for `git init` in a workspace with no repository yet:
@@ -980,11 +1064,6 @@ pub(crate) mod test_fixture {
                 "a.txt filter=x diff=y merge=z\n",
             )
             .unwrap();
-            std::fs::write(
-                root.join(".git/objects/info/alternates"),
-                format!("{}\n", other.join(".git/objects").display()),
-            )
-            .unwrap();
             let config = root.join(".git/config");
             let set = |key: &str, value: &str| {
                 let mut cmd = plain_git(&root);
@@ -1028,6 +1107,18 @@ pub(crate) mod test_fixture {
                 client,
                 markers,
             }
+        }
+
+        /// Has the repository borrow objects from `other`
+        /// (`objects/info/alternates`), so plain receive-pack runs the
+        /// alternate refs command. Only for a control: [`super::BoxRepo`]
+        /// refuses such a repository.
+        pub(crate) fn add_alternates(&self) {
+            std::fs::write(
+                self.root.join(".git/objects/info/alternates"),
+                format!("{}\n", self.dir.path().join("other/.git/objects").display()),
+            )
+            .unwrap();
         }
 
         /// The markers left so far, sorted.
@@ -1725,6 +1816,163 @@ mod tests {
         assert_eq!(BoxRepo::open(dir.path()).unwrap_err(), Refusal::LongNames);
     }
 
+    /// A repository whose data leads out of the workspace (a symlink at
+    /// `objects`, `refs`, `packed-refs`, a loose ref or a log), holds a
+    /// special file (a FIFO among its refs) or borrows objects from another
+    /// repository (`objects/info/alternates`) is refused. A symlinked
+    /// `hooks`, which the daemon's hooks path leaves unread, is not. The
+    /// control: plain git follows the symlinks, so a push into a workspace
+    /// whose `objects` and `refs` lead to another repository lands there.
+    #[test]
+    fn a_repository_whose_data_reaches_outside_is_refused() {
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let git = |cwd: &Path, args: &[&str]| {
+            let mut cmd = plain_git(cwd);
+            cmd.args(args);
+            run(cmd)
+        };
+        let outside = tempfile::tempdir().unwrap();
+        git(outside.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(outside.path().join("s.txt"), "outside\n").unwrap();
+        git(outside.path(), &["add", "-A"]);
+        git(outside.path(), &["commit", "-q", "-m", "outside"]);
+        git(outside.path(), &["pack-refs", "--all"]);
+        let outside_git = outside.path().join(".git");
+        let fresh = || {
+            let dir = tempfile::tempdir().unwrap();
+            git(dir.path(), &["init", "-q", "-b", "main"]);
+            git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+            std::fs::create_dir_all(dir.path().join(".git/objects/info")).unwrap();
+            dir
+        };
+        let link = |dir: &Path, rel: &str, target: &Path| {
+            let path = dir.join(".git").join(rel);
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).unwrap();
+            } else if std::fs::symlink_metadata(&path).is_ok() {
+                std::fs::remove_file(&path).unwrap();
+            }
+            std::os::unix::fs::symlink(target, &path).unwrap();
+        };
+
+        // The control: the push follows the symlinks into `outside`.
+        let linked = fresh();
+        link(linked.path(), "objects", &outside_git.join("objects"));
+        link(linked.path(), "refs", &outside_git.join("refs"));
+        let client = fresh();
+        let mut push = plain_git(client.path());
+        push.args(["push", "-q"])
+            .arg(linked.path())
+            .arg("HEAD:refs/heads/pushed");
+        run(push);
+        assert_eq!(
+            git(outside.path(), &["rev-parse", "pushed"]),
+            git(client.path(), &["rev-parse", "HEAD"]),
+            "the push landed in the repository outside"
+        );
+        assert!(
+            matches!(BoxRepo::open(linked.path()), Err(Refusal::NotPlain(_))),
+            "objects and refs leading outside were not refused"
+        );
+
+        for (rel, target) in [
+            ("objects", outside_git.join("objects")),
+            ("refs", outside_git.join("refs")),
+            ("packed-refs", outside_git.join("packed-refs")),
+            ("refs/heads/main", outside_git.join("HEAD")),
+            ("logs/HEAD", outside_git.join("logs/HEAD")),
+            ("index", outside_git.join("index")),
+        ] {
+            let dir = fresh();
+            link(dir.path(), rel, &target);
+            let refused = BoxRepo::open(dir.path());
+            assert!(
+                matches!(&refused, Err(Refusal::NotPlain(at)) if at.contains(rel)),
+                "a symlink at {rel}: {refused:?}"
+            );
+        }
+
+        let fifo = fresh();
+        nix::unistd::mkfifo(
+            &fifo.path().join(".git/refs/heads/fifo"),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let refused = BoxRepo::open(fifo.path());
+        assert!(
+            matches!(&refused, Err(Refusal::NotPlain(_))),
+            "a FIFO among the refs: {refused:?}"
+        );
+
+        let borrowing = fresh();
+        std::fs::write(
+            borrowing.path().join(".git/objects/info/alternates"),
+            format!("{}\n", outside_git.join("objects").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            BoxRepo::open(borrowing.path()).unwrap_err(),
+            Refusal::Alternates
+        );
+
+        // A symlinked hooks directory, and a symlink in it, are not read.
+        let hooks = fresh();
+        let _ = std::fs::remove_dir_all(hooks.path().join(".git/hooks"));
+        std::fs::create_dir(hooks.path().join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(
+            outside_git.join("HEAD"),
+            hooks.path().join(".git/hooks/post-checkout"),
+        )
+        .unwrap();
+        BoxRepo::open(hooks.path()).unwrap();
+        link(hooks.path(), "hooks", outside.path());
+        BoxRepo::open(hooks.path()).unwrap();
+        // Nor is the socket git's file-system monitor leaves.
+        let _monitor =
+            std::os::unix::net::UnixListener::bind(hooks.path().join(".git/fsmonitor--daemon.ipc"))
+                .unwrap();
+        BoxRepo::open(hooks.path()).unwrap();
+    }
+
+    /// An entry under `.git` that becomes a symlink, or an alternates file
+    /// that appears, after [`BoxRepo::open`] is refused by
+    /// [`BoxRepo::recheck`]; the repository put back passes again.
+    #[test]
+    fn a_link_or_alternates_after_open_is_refused() {
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut init = plain_git(dir.path());
+        init.args(["init", "-q"]);
+        run(init);
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("objects/info")).unwrap();
+        let repo = BoxRepo::open(dir.path()).unwrap();
+        assert_eq!(repo.recheck(), Ok(()));
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = git_dir.join("refs/elsewhere");
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        let refused = repo.recheck();
+        assert!(
+            matches!(&refused, Err(Refusal::NotPlain(_))),
+            "a symlink under refs: {refused:?}"
+        );
+        std::fs::remove_file(&link).unwrap();
+        assert_eq!(repo.recheck(), Ok(()), "put back");
+
+        let alternates = git_dir.join("objects/info/alternates");
+        std::fs::write(&alternates, format!("{}\n", elsewhere.path().display())).unwrap();
+        assert_eq!(repo.recheck(), Err(Refusal::Alternates));
+        std::fs::remove_file(&alternates).unwrap();
+        assert_eq!(repo.recheck(), Ok(()), "put back");
+    }
+
     /// A repository that changes after [`BoxRepo::open`] derived its
     /// overrides is refused by [`BoxRepo::recheck`]: a filter added to its
     /// configuration (which the overrides do not name), the same in
@@ -1844,6 +2092,9 @@ mod tests {
             Refusal::HostGit("git --version: No such file or directory".to_owned()),
             Refusal::Changed,
             Refusal::ConfigHooks("config.worktree"),
+            Refusal::NotPlain("\"objects\"".to_owned()),
+            Refusal::Alternates,
+            Refusal::ManyEntries,
         ];
         for refusal in &refusals {
             let text = format!("{refusal}; {}", refusal.remedy());

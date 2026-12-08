@@ -331,19 +331,43 @@ pub(super) const POST_RECEIVE: &str = r#"#!/bin/sh
                 # driver the settings do not cover, and the hook stops. Git
                 # opens them again after this check, so it narrows the window
                 # and cannot close it.
-                hash_of() { (cd / && git hash-object --no-filters --stdin) < "$1"; }
+                # The box can put a FIFO in place of a file between the -f
+                # test and the open, and an open of a FIFO waits for a writer:
+                # the read runs in the background and is killed after 10
+                # seconds, which counts as changed.
+                hash_of() (
+                    git -C / hash-object --no-filters --stdin < "$1" &
+                    r=$!
+                    (sleep 10; kill -9 "$r") >/dev/null 2>&1 &
+                    w=$!
+                    wait "$r" 2>/dev/null
+                    s=$?
+                    kill "$w" 2>/dev/null
+                    exit "$s"
+                )
                 same() {
                     if [ -e "$HOOKS/checked-$1" ]; then
                         [ -f "$GIT_DIR_ABS/$1" ] && [ ! -L "$GIT_DIR_ABS/$1" ] &&
-                            [ "$(hash_of "$GIT_DIR_ABS/$1")" = "$(hash_of "$HOOKS/checked-$1")" ]
+                            now=$(hash_of "$GIT_DIR_ABS/$1") &&
+                            was=$(hash_of "$HOOKS/checked-$1") && [ "$now" = "$was" ]
                     else
                         [ ! -e "$GIT_DIR_ABS/$1" ] && [ ! -L "$GIT_DIR_ABS/$1" ]
                     fi
                 }
+                # Nothing under the git directory but hooks (unread: the
+                # hooks path is this directory) may be a symlink, a FIFO or a
+                # device, and no alternates file may appear: git would follow
+                # either to another repository's objects and refs.
+                plain() {
+                    odd=$(cd "$GIT_DIR_ABS" &&
+                        find . -path ./hooks -prune -o ! -type d ! -type f ! -type s -print) &&
+                        [ -z "$odd" ] &&
+                        [ ! -e "$GIT_DIR_ABS/objects/info/alternates" ]
+                }
                 unchanged() {
                     same config && same config.worktree &&
                         [ ! -e "$GIT_DIR_ABS/commondir" ] && [ ! -L "$GIT_DIR_ABS/commondir" ] &&
-                        [ -d "$WORK_TREE/.git" ] && [ ! -L "$WORK_TREE/.git" ]
+                        [ -d "$WORK_TREE/.git" ] && [ ! -L "$WORK_TREE/.git" ] && plain
                 }
                 stop() {
                     echo "remote repository configuration changed during the push, so the session's files were not updated. The refs moved: in the session, run git status, and if it lists changes no one made there, run git reset --hard (it discards uncommitted changes)" >&2
@@ -611,7 +635,8 @@ mod tests {
     /// covered setting (hooks, filters, the file-system monitor, the
     /// alternate refs command, housekeeping): the ref lands, the hook checks
     /// the pushed tip out, and no program the repository names runs. A plain
-    /// receive-pack into the same repository runs its hooks (the control).
+    /// receive-pack into the same repository, with alternates added, runs
+    /// its hooks and the alternate refs command (the control).
     #[test]
     fn a_push_runs_no_program_the_workspace_repository_names() {
         if !git_available() {
@@ -638,16 +663,18 @@ mod tests {
         );
         assert_eq!(fixture.ran(), Vec::<String>::new());
 
-        // Control: plain receive-pack in the same repository runs every
-        // program only receive-pack reaches: the alternate refs command, the
-        // hooks of a push to another branch and the housekeeping after it,
-        // proc-receive for refs/for/ (the push then fails), and
-        // push-to-checkout for the branch checked out.
+        // Control: plain receive-pack in the same repository, borrowing
+        // objects from another (which the daemon refuses at the check),
+        // runs every program only receive-pack reaches: the alternate refs
+        // command, the hooks of a push to another branch and the
+        // housekeeping after it, proc-receive for refs/for/ (the push then
+        // fails), and push-to-checkout for the branch checked out.
         let push = |refspec: &str| {
             let mut cmd = plain_git(&fixture.client);
             cmd.args(["push", "-q"]).arg(&fixture.root).arg(refspec);
             cmd
         };
+        fixture.add_alternates();
         run(push("main:other"));
         let _ = push("main:refs/for/main").output();
         std::fs::write(fixture.client.join("a.txt"), "v4\n").unwrap();
@@ -730,6 +757,141 @@ mod tests {
                 assert!(ran.iter().any(|m| m == "filter-smudge"), "{ran:?}");
             }
         }
+    }
+
+    /// A symlink under the git directory, or an alternates file, that
+    /// appears after the daemon checked the repository (so during the push)
+    /// stops the hook before any git command: the ref lands and the work
+    /// tree stays. No program runs either way (receive-pack's alternate refs
+    /// command is the daemon's). The control is the same hook without the
+    /// check of the entries: its checkout runs.
+    #[test]
+    fn a_link_or_alternates_added_during_a_push_stops_the_checkout() {
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let check = " && plain\n";
+        assert!(POST_RECEIVE.contains(check));
+        let control = POST_RECEIVE.replacen(check, "\n", 1);
+        for added in ["link", "alternates"] {
+            for (hook, guarded) in [(POST_RECEIVE, true), (control.as_str(), false)] {
+                let fixture = Hostile::new();
+                let wrapper = receive_pack(fixture.dir.path(), &fixture.root, hook);
+                if added == "link" {
+                    std::os::unix::fs::symlink(
+                        fixture.dir.path().join("other"),
+                        fixture.root.join(".git/info/elsewhere"),
+                    )
+                    .unwrap();
+                } else {
+                    fixture.add_alternates();
+                }
+
+                std::fs::write(fixture.client.join("a.txt"), "v3\n").unwrap();
+                let mut commit = plain_git(&fixture.client);
+                commit.args(["commit", "-q", "-am", "three"]);
+                run(commit);
+                let mut push = plain_git(&fixture.client);
+                push.args(["push", "-q", "--receive-pack"])
+                    .arg(&wrapper)
+                    .arg(&fixture.root)
+                    .arg("main");
+                run(push);
+                let rev = |cwd: &Path, rev: &str| {
+                    let mut cmd = plain_git(cwd);
+                    cmd.args(["rev-parse", rev]);
+                    run(cmd)
+                };
+                assert_eq!(
+                    rev(&fixture.root, "main"),
+                    rev(&fixture.client, "HEAD"),
+                    "the push landed ({added}, guarded: {guarded})"
+                );
+                let a = std::fs::read_to_string(fixture.root.join("a.txt")).unwrap();
+                if guarded {
+                    assert_eq!(a, "v1\n", "the work tree stayed ({added})");
+                } else {
+                    assert_eq!(a, "v3\n", "the control checked out ({added})");
+                }
+                assert_eq!(
+                    fixture.ran(),
+                    Vec::<String>::new(),
+                    "{added}, guarded: {guarded}"
+                );
+            }
+        }
+    }
+
+    /// The hook's read of a configuration file the box swapped for a FIFO
+    /// ends: an open of a FIFO waits for a writer, which the box never
+    /// opens, so the read is killed after its bound and reads as changed.
+    /// A regular file reads as `git hash-object` says. The control is a
+    /// plain redirect, which is still waiting after the bound.
+    #[test]
+    fn the_hook_does_not_wait_on_a_fifo() {
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let start = POST_RECEIVE
+            .find("hash_of()")
+            .expect("the hook defines hash_of");
+        let end = start + POST_RECEIVE[start..].find("same()").expect("then same");
+        let hash_of = &POST_RECEIVE[start..end];
+        let control = r#"hash_of() { (cd / && git hash-object --no-filters --stdin) < "$1"; }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("config");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let file = dir.path().join("checked-config");
+        std::fs::write(&file, "[core]\n").unwrap();
+        // Each in a process group of its own, so the control's blocked
+        // reader can be killed with it.
+        let start_hash = |defs: &str, path: &Path| {
+            use std::os::unix::process::CommandExt as _;
+            std::process::Command::new("/bin/sh")
+                .process_group(0)
+                .arg("-c")
+                .arg(format!("{defs}\nhash_of \"$1\""))
+                .arg("sh")
+                .arg(path)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let ended_within = |child: &mut std::process::Child, secs: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                if std::time::Instant::now() > deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        };
+
+        let out = start_hash(hash_of, &file).wait_with_output().unwrap();
+        let mut expect = plain_git(dir.path());
+        expect.args(["hash-object", "--no-filters"]).arg(&file);
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), run(expect));
+
+        let mut read = start_hash(hash_of, &fifo);
+        let status = ended_within(&mut read, 30).expect("the read of a FIFO ended");
+        assert!(!status.success(), "a FIFO read as {status:?}");
+
+        let mut plain = start_hash(control, &fifo);
+        let ended = ended_within(&mut plain, 15);
+        // SAFETY: the control's own group, led by a child not yet reaped.
+        unsafe { libc::killpg(plain.id() as libc::pid_t, libc::SIGKILL) };
+        let _ = plain.wait();
+        assert_eq!(ended, None, "the control's plain redirect did not wait");
     }
 
     /// A push to the checked-out branch while the index stages a different
