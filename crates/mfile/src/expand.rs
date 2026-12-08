@@ -7592,6 +7592,90 @@ mod tests {
         assert_eq!(e.spec["network"].as_table().unwrap().len(), 2);
     }
 
+<<<<<<< HEAD
+=======
+    /// [`expand_uses`] with the facts `facts`.
+    fn expand_uses_with(file: &str, name: &str, facts: ServiceFacts) -> Expansion {
+        let entries = crate::entry::read_entries(file.as_bytes()).unwrap();
+        let entry = entries.iter().find(|e| e.name == name).unwrap();
+        let doc: toml::Table = toml::from_str(file).unwrap();
+        let defaults = doc
+            .get("defaults")
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default();
+        let mut layers = Layers::default().with_file_defaults(
+            &defaults,
+            entry.box_type.as_deref(),
+            &std::collections::BTreeSet::new(),
+        );
+        layers.service_facts = facts;
+        expand(entry, &layers).unwrap()
+    }
+
+    #[test]
+    fn uses_derives_no_github_grant_without_a_sign_in_or_a_proxy() {
+        let file = "[defaults.network]\nuses = [\"github\", \"claude-code-oauth-token\"]\n\
+                    [sessions.dev]\nnetwork = { mode = \"own_ip\" }\n";
+        for facts in [
+            ServiceFacts {
+                github_grant: false,
+                ..ServiceFacts::default()
+            },
+            ServiceFacts {
+                proxy_serves: false,
+                ..ServiceFacts::default()
+            },
+        ] {
+            let e = expand_uses_with(file, "dev", facts);
+            let secrets = e.spec.get("secrets").and_then(toml::Value::as_table);
+            assert!(
+                secrets.is_none_or(|s| !s.contains_key("GH_TOKEN")),
+                "{facts:?}: {secrets:?}"
+            );
+            assert!(
+                e.derived_grants.iter().all(|g| g.variable != "GH_TOKEN"),
+                "{facts:?}"
+            );
+            // The list stays, so the client still adds the service's hosts.
+            assert_eq!(
+                e.spec["network"]["uses"],
+                toml::Value::Array(vec!["github".into(), "claude-code-oauth-token".into()])
+            );
+        }
+        // Without a sign-in, a stored secret still derives its grant.
+        let e = expand_uses_with(
+            file,
+            "dev",
+            ServiceFacts {
+                github_grant: false,
+                ..ServiceFacts::default()
+            },
+        );
+        assert!(e.spec["secrets"].get("CLAUDE_CODE_OAUTH_TOKEN").is_some());
+        // With both, `[defaults.network]` gives every entry the grant.
+        let e = expand_uses_with(file, "dev", ServiceFacts::default());
+        assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
+    }
+
+    #[test]
+    fn declared_github_grant_stays_without_a_sign_in() {
+        let e = expand_uses_with(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\n",
+            "dev",
+            ServiceFacts {
+                github_grant: false,
+                ..ServiceFacts::default()
+            },
+        );
+        // A declared grant is the project's own, so the creation's sign-in
+        // check refuses it as before.
+        assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
+    }
+
+>>>>>>> 29b9688 (fix(mfile): name the Claude token service claude-code-oauth-token in the uses tests)
     #[test]
     fn declared_grant_beats_derived_grant() {
         let e = expand_uses(

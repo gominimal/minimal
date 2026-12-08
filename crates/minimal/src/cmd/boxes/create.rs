@@ -10067,6 +10067,71 @@ mod tests {
         assert!(err.to_string().contains("`min auth login`"), "{err}");
     }
 
+<<<<<<< HEAD
+=======
+    /// BEP-104: the GitHub service of a box's own `uses` gives no grant where
+    /// no sign-in is held, so the box starts without the token. The keychain
+    /// is read only when the box uses that service and a proxy serves it. A
+    /// task never takes the grant (#3679).
+    #[test]
+    fn github_service_without_a_sign_in_gives_no_grant() {
+        struct Unreadable;
+        impl bep::signin::Keychain for Unreadable {
+            fn metadata(&self) -> Result<Option<bep::signin::Metadata>, bep::signin::SignInError> {
+                panic!("the keychain was read")
+            }
+            fn material(&self) -> Result<Option<bep::signin::Material>, bep::signin::SignInError> {
+                panic!("the keychain was read")
+            }
+            fn write(
+                &self,
+                _: &bep::signin::Metadata,
+                _: &bep::signin::Material,
+            ) -> Result<(), bep::signin::SignInError> {
+                panic!("the keychain was written")
+            }
+        }
+        let github = vec!["github".to_string()];
+        let none = bep::signin::MemoryKeychain::default();
+        let facts = mfile::expand::ServiceFacts::default();
+        assert!(!with_github_sign_in(facts, &github, &none).github_grant);
+        // A service that is not the sign-in, or no proxy, reads no keychain.
+        let other = vec![
+            "claude-code-oauth-token".to_string(),
+            "claude-code".to_string(),
+        ];
+        assert!(with_github_sign_in(facts, &other, &Unreadable).github_grant);
+        let no_proxy = mfile::expand::ServiceFacts {
+            proxy_serves: false,
+            ..facts
+        };
+        assert!(with_github_sign_in(no_proxy, &github, &Unreadable).github_grant);
+        // A box the host cannot register with the proxy reads no keychain
+        // and takes no grant, even where a proxy answers on the host.
+        let unregistered = mfile::expand::ServiceFacts {
+            github_grant: false,
+            ..facts
+        };
+        assert!(!with_github_sign_in(unregistered, &github, &Unreadable).github_grant);
+        assert!(!task_service_facts().github_grant);
+    }
+
+    /// BEP-104: only a box that the host registers with the proxy can hold
+    /// the GitHub grant. A native host gives its boxes no box id, and a
+    /// network with no address stance has nothing for the proxy to admit, so
+    /// the grant is left out there instead of refusing the creation.
+    #[test]
+    fn only_a_box_the_proxy_registers_takes_the_github_grant() {
+        use boxes::NetworkMode::{HostNet, NoNet, OwnIp};
+        use paths::HostKind::{Minimald, Minvmd};
+        assert!(proxy_registers_box(Minvmd, OwnIp));
+        assert!(proxy_registers_box(Minvmd, HostNet));
+        assert!(!proxy_registers_box(Minvmd, NoNet));
+        assert!(!proxy_registers_box(Minimald, OwnIp));
+        assert!(!proxy_registers_box(Minimald, HostNet));
+    }
+
+>>>>>>> 29b9688 (fix(mfile): name the Claude token service claude-code-oauth-token in the uses tests)
     // BEP-104: a rule is compared as `min secret list` compares it, so a
     // header in another case and an explicit default port are the service's.
     #[test]
