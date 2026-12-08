@@ -7788,6 +7788,42 @@ fn argv_entrypoint_env(
     env
 }
 
+/// A run's first process exits 125 when its program does not start. A hook
+/// launch of the same box starts the shell and keeps the sandbox's status,
+/// as does a box that runs until it is stopped.
+#[test]
+fn a_runs_unstarted_program_exits_125() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let run = BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "ci",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(vec!["/bin/e2e-no-such-program".to_string()]),
+        },
+        SpecFlags::default(),
+    );
+    let launch = |spec: &BoxSpec, for_hooks: bool| {
+        let launch = LaunchSpec {
+            spec: Some(Arc::new(spec.clone())),
+            for_hooks,
+        };
+        let entrypoint = launch.entrypoint().unwrap();
+        launch.unstarted_program_code(&entrypoint)
+    };
+    assert_eq!(launch(&run, false), Some(125));
+    assert_eq!(launch(&run, true), None, "a hook launch starts the shell");
+    let mut stays = run.clone();
+    stays.lifetime = mfile::spec::Lifetime::UntilStopped;
+    assert_eq!(launch(&stays, false), None);
+    assert_eq!(
+        LaunchSpec::default().unstarted_program_code(&LaunchEntrypoint::Shell),
+        None
+    );
+}
+
 /// What a box's argv entrypoint on pipes gets: the grant's sealed value, the
 /// proxy variables, the trust store's variables and the git helper pairs, as
 /// the box's login shell gets them. A run variable of a name the connection

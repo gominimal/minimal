@@ -163,6 +163,10 @@ pub(crate) struct LaunchSpec {
     pub(crate) for_hooks: bool,
 }
 
+/// The status a run's first process exits with when its program does not
+/// start ([`LaunchSpec::unstarted_program_code`]).
+pub(crate) const UNSTARTED_RUN_CODE: i32 = 125;
+
 /// Whether a launch in `mode` places the box in a classifier leaf. Only a
 /// host-address box is placed: a none box has no traffic to decide, and an
 /// own-IP box runs in a network namespace of its own, with its verdict on
@@ -398,6 +402,20 @@ impl LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// The status the box's first process exits with when its program does
+    /// not start, for a box whose argv entrypoint is a run that the box
+    /// ends with: 125, the status a task whose command never started exits
+    /// with. `None` keeps the sandbox's own status for every other launch.
+    pub(crate) fn unstarted_program_code(&self, entrypoint: &LaunchEntrypoint) -> Option<i32> {
+        let runs = matches!(entrypoint, LaunchEntrypoint::Argv { .. })
+            && self
+                .spec
+                .as_deref()
+                .and_then(crate::box_actor::entry_run_as_entrypoint)
+                .is_some();
+        runs.then_some(UNSTARTED_RUN_CODE)
+    }
+
     /// Whether `entrypoint` runs on three pipes, not on the box's terminal:
     /// an argv entrypoint of a box whose spec does not set
     /// `io.pty_enabled`. Such a box speaks the pipeline contract, so a task
@@ -1396,6 +1414,7 @@ impl BoxLauncher for SandboxLauncher {
         // reserves nothing.
         let entrypoint = self.entrypoint()?;
         let on_pipes = self.spec.runs_on_pipes(&entrypoint);
+        let unstarted_code = self.spec.unstarted_program_code(&entrypoint);
         let ctx = self.ctx;
         // Move the session policy out of `self` up front so it can be applied
         // after the switch attach below (the rest of `self` is consumed first).
@@ -1917,6 +1936,9 @@ impl BoxLauncher for SandboxLauncher {
                 container.set_session_leader_without_terminal();
             } else {
                 container.set_session_leader();
+            }
+            if let Some(code) = unstarted_code {
+                container.set_unstarted_program_code(code);
             }
             // A launch minted only for hooks holds its shell at the gate: the
             // hooks need the box, not the shell, and the shell's startup —
