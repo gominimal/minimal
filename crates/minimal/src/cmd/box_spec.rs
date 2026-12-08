@@ -1312,6 +1312,30 @@ fn expand_entry(
         task_rooted,
         &bep::signin::HostKeychain,
     );
+    // BEP-108: a rule that decides the sign-in for the project decides a
+    // loadout's GitHub grant in the render too. An undecided sign-in renders
+    // as approved, because a start at a terminal asks for it.
+    let service_facts = match &session_egress {
+        Some(egress) => {
+            let mut approve = |_: &crate::credential_approval::Question| -> anyhow::Result<_> {
+                Ok(crate::credential_approval::Answer {
+                    approve: true,
+                    remember: false,
+                })
+            };
+            super::box_verbs::loadout_github_grant(
+                service_facts,
+                global,
+                &root,
+                Some(&entry.name),
+                &egress.uses,
+                &selected,
+                Some(&mut approve),
+            )?
+            .0
+        }
+        None => service_facts,
+    };
     let selected = crate::SelectedLoadouts {
         service_facts,
         ..selected
