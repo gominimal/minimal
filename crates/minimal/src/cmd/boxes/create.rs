@@ -3505,6 +3505,83 @@ fn network_key_invalid(
     }
 }
 
+/// Refuses egress rules on a `none` box (NET-065), before the daemon and in
+/// the daemon's own words. The refusal names each place the egress came
+/// from: each egress flag given, and `file_layer` in minimal.toml when the
+/// file declares egress, since the box keeps that egress without the flags.
+/// `own_ip_available` says whether the remedy can offer `--network own_ip`.
+/// `min task run`, `min box run` and a session start share it.
+///
+/// # Errors
+///
+/// The refusal, when `mode` is `none` and `has_egress` is true.
+pub(crate) fn refuse_egress_on_none(
+    mode: boxes::NetworkMode,
+    has_egress: bool,
+    flags: &crate::EgressArgs,
+    file_layer: Option<&str>,
+    own_ip_available: bool,
+) -> Result<(), anyhow::Error> {
+    if mode != boxes::NetworkMode::NoNet || !has_egress {
+        return Ok(());
+    }
+    let file_layer = file_layer.map(|layer| format!("{layer} in {}", mfile::MFILE_NAME));
+    let given = given_egress_flags(flags);
+    let sources = given
+        .iter()
+        .map(|flag| (*flag).to_owned())
+        .chain(file_layer.clone())
+        .collect::<Vec<_>>();
+    let mut remedy = if own_ip_available {
+        "Run it with --network host_ip or --network own_ip".to_owned()
+    } else {
+        "Run it with --network host_ip".to_owned()
+    };
+    if file_layer.is_none() {
+        remedy.push_str(&format!(", or without {}", and_list(&given)));
+    }
+    // BCLI-034: a usage error, exit 2.
+    Err(crate::NetworkFlagRefusal {
+        message: format!(
+            "{refusal}. The box's egress rules come from {sources}. {remedy}.",
+            refusal = boxes::PolicyError::EgressRequiresNetwork { mode },
+            sources = and_list(&sources),
+        ),
+    }
+    .into())
+}
+
+/// The egress flags `flags` holds, by name.
+fn given_egress_flags(flags: &crate::EgressArgs) -> Vec<&'static str> {
+    [
+        (!flags.allow_subnets.is_empty(), "--allow-subnets"),
+        (!flags.allow_dns_hosts.is_empty(), "--allow-dns-hosts"),
+        (!flags.allow_service.is_empty(), "--allow-service"),
+        (!flags.allow_protocols.is_empty(), "--allow-protocols"),
+        (!flags.deny_subnets.is_empty(), "--deny-subnets"),
+        (flags.deny_all_egress, "--deny-all-egress"),
+    ]
+    .into_iter()
+    .filter_map(|(given, flag)| given.then_some(flag))
+    .collect()
+}
+
+/// `items` as one list in a sentence: `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[impl AsRef<str>]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.as_ref().to_owned(),
+        [rest @ .., last] => format!(
+            "{} and {}",
+            rest.iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>()
+                .join(", "),
+            last.as_ref()
+        ),
+    }
+}
+
 /// A session start's effective egress: the project's egress with the
 /// egress flags applied, as [`effective_egress`] says. A `none` box with
 /// egress is refused here, before the create request, and the refusal names
@@ -3524,7 +3601,7 @@ pub(crate) fn session_effective_egress(
     let mut egress = effective_egress(project.policy, flags, args.deny_all_egress);
     resolve_services(&project.uses, network, args.deny_all_egress, &mut egress);
     // A session's own_ip box is available on every host kind.
-    crate::task::refuse_egress_on_none(
+    refuse_egress_on_none(
         network,
         egress.policy.is_some(),
         args,

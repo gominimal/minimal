@@ -25772,7 +25772,7 @@ fn refusals_exit_with_the_table_code() {
         deny_all_egress: true,
         ..EgressArgs::default()
     };
-    let err = task::refuse_egress_on_none(boxes::NetworkMode::NoNet, true, &flags, None, true)
+    let err = refuse_egress_on_none(boxes::NetworkMode::NoNet, true, &flags, None, true)
         .expect_err("--network none refuses egress");
     assert!(
         err.downcast_ref::<NetworkFlagRefusal>().is_some(),
