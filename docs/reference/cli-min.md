@@ -181,6 +181,15 @@ stacks the focused session's Info, networking Policy, and a read-only live
 Preview of its terminal screen (no attach, no PTY resize). Requires a
 terminal.
 
+A provider whose daemon is not the same build as `min` shows as refused in
+its own row, beside its daemon's version. With the cursor on that row, the
+right pane shows both versions and the `min host stop` command for its host.
+A provider whose daemon gives no version also shows as refused, and the
+right pane names `min host show` for its host. `min dash` asks nothing else
+of a refused provider, and the other providers work as usual.
+`MINIMAL_ALLOW_VERSION_SKEW=1 min dash` opens a provider of another build
+anyway.
+
 Keys: `↑`/`↓` (or `k`/`j`) move, `/` fuzzy-filters by name, ID, and
 project path, `enter` attaches to the focused session (suspend TUI → ssh →
 resume on `ctrl-]` then `d` detach) or collapses a provider group, `d` destroys
@@ -1291,6 +1300,11 @@ remain until `min box rm` removes them. `--force` force-stops each box, and
 stops the daemon without waiting for it to shut down cleanly. On a VM host,
 `--force` stops the VM from this machine, and data not yet written to disk
 inside the VM can be lost.
+
+A daemon of an older release on a native host cannot list its boxes, so
+`min host stop` sends it the daemon stop alone. Without `--force`, that
+daemon refuses to stop while boxes run on it. With `--force`, it stops and
+its boxes end.
 
 ### `auth login` (alias: `min login`)
 
