@@ -7762,8 +7762,12 @@ state_key = "e2e-p"
 bash = "cat /state/e2e-p-mark 2>/dev/null || echo NONE; echo SEEN > /state/e2e-p-mark"
 
 [tasks.e2e-p-patch]
-patches.file."~/.e2e-p-patch" = "read-only"
-bash = "cat ~/.e2e-p-patch"
+patches.file."~/.e2e-p-patch" = "read-write"
+bash = "test -f ~/.e2e-p-patch && echo PATCHED"
+
+[tasks.e2e-p-patch-out]
+patch.file."/etc/hostname" = "read-only"
+bash = "cat /etc/hostname"
 
 [tasks.e2e-p-export]
 bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
@@ -7906,12 +7910,17 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
     || tp_fail "the second run of a task under [defaults.task] state_key did not see the first run's file"
   echo "task run parity: state_key in [tasks.x] and [defaults.task] OK"
 
-  # A `~/` patch maps a file of the invoking user's home into the box.
-  # shellcheck disable=SC2031 # the real home, as the client reads it
-  printf 'PATCHED\n' > "$HOME/.e2e-p-patch"
+  # A task's `~/` patch names the box's own home, not the invoking user's:
+  # a read-write file patch is created there for the task's command.
   tp_expect 0 "PATCHED" e2e-p-patch
-  # shellcheck disable=SC2031 # as above
-  rm -f "$HOME/.e2e-p-patch"
+  # A patch entry that is not under `~/` refuses the run with exit 3.
+  tp_run "$TP_DIR" e2e-p-patch-out
+  # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
+  { [ "$tp_rc" = 3 ] \
+    && grep -qF "refused task 'e2e-p-patch-out'" "$WORK/tp.err" \
+    && grep -qF 'its `patch.file` entry `/etc/hostname` is not under `~/`' "$WORK/tp.err"; } \
+    || tp_fail "a task patch outside ~/ was not refused with exit 3 and the refusal text"
+  echo "task run parity e2e-p-patch-out: a patch outside ~/ refused OK"
 
   rm -rf "$TP_DIR/out"
   tp_expect 0 "" e2e-p-export
