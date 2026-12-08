@@ -1435,7 +1435,9 @@ impl ControlClient {
     }
 
     /// Registers the box `box_id` with its declared egress and its address
-    /// stance.
+    /// stance. `owner` is the listener of the proxy that the box's VM host
+    /// starts: only that host's `live_boxes` list drops the box's kept
+    /// registration after a restart (#4077).
     ///
     /// # Errors
     ///
@@ -1446,12 +1448,14 @@ impl ControlClient {
         box_id: &str,
         egress: &[String],
         stance: Stance,
+        owner: Option<&str>,
     ) -> Result<(), MintError> {
         self.ask(
             &Request::RegisterBox {
                 box_id: box_id.to_owned(),
                 egress: egress.to_vec(),
                 stance,
+                owner: owner.map(str::to_owned),
             },
             "the box",
         )?;
@@ -1562,6 +1566,8 @@ pub struct GrantBox {
     pub egress: Vec<String>,
     /// The box's address stance.
     pub stance: Stance,
+    /// The owner the box registers under ([`ControlClient::register_box`]).
+    pub owner: Option<String>,
 }
 
 /// Mints and seals a sign-in reference for each of `grant_box`'s grants
@@ -1660,7 +1666,12 @@ pub fn mint_and_register(
         });
     }
 
-    if let Err(error) = control.register_box(&box_id, &grant_box.egress, grant_box.stance) {
+    if let Err(error) = control.register_box(
+        &box_id,
+        &grant_box.egress,
+        grant_box.stance,
+        grant_box.owner.as_deref(),
+    ) {
         // BEP-003: a reply that fails, a read timeout for one, can follow a
         // box the proxy stored. That connection can still carry the late
         // reply, so the forget goes over a new one.
@@ -2401,6 +2412,7 @@ pub(crate) mod tests {
             grants: vec!["GH_TOKEN".into()],
             egress: vec!["github.com".into(), "api.github.com".into()],
             stance: Stance::OwnIp,
+            owner: None,
         }
     }
 
@@ -2418,6 +2430,32 @@ pub(crate) mod tests {
             .unwrap();
         runtime.spawn(control.run());
         (runtime, clients)
+    }
+
+    // #4077: a box registers under the owner the client names, the listener
+    // of its own VM host's proxy, and the proxy keeps that owner with the
+    // box, whichever host started the proxy.
+    #[test]
+    fn register_box_keeps_the_owner_the_client_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bep/control.sock");
+        let (_runtime, _clients) = serve_control(&path);
+        let mut client = ControlClient::connect(&path).unwrap();
+        client
+            .register_box(
+                BOX_HEX,
+                &["github.com".into()],
+                Stance::HostIp,
+                Some("/state/vm-b/gvproxy-bep.sock"),
+            )
+            .unwrap();
+        let kept = std::fs::read_to_string(bep::control::box_registrations_path(&path)).unwrap();
+        assert_eq!(kept.lines().count(), 1, "{kept}");
+        assert!(kept.contains(&format!(r#""box_id":"{BOX_HEX}""#)), "{kept}");
+        assert!(
+            kept.contains(r#""owner":"/state/vm-b/gvproxy-bep.sock""#),
+            "{kept}"
+        );
     }
 
     /// The client keys the proxy at `path` keeps across its restarts.

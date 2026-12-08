@@ -7,8 +7,17 @@
 //! registration decides the next request. A box id that is not registered
 //! has no declared egress, so the proxy refuses every request from it
 //! `outside_declared_egress`, and attributes it to no live box.
+//!
+//! The control socket keeps each registration in a file, so a restart does
+//! not take a running box's declared egress away (#4077). The registrations
+//! the file held at the start are restored as held, not registered: they
+//! decide no request until the box's creator names the box in its
+//! `live_boxes` list ([`Boxes::confirm`]). A box that ended while the proxy
+//! was down is not in its creator's list, so its registration is dropped and
+//! never admits a request. A box another creator owns stays held for that
+//! creator's list.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +49,9 @@ pub struct BoxEgress {
 #[derive(Debug, Default)]
 pub struct Boxes {
     boxes: RwLock<HashMap<String, BoxEgress>>,
+    /// The registrations restored at the start that no `live_boxes` list
+    /// has confirmed yet. They decide no request.
+    restored: RwLock<HashMap<String, BoxEgress>>,
 }
 
 /// The box registry as the control socket and the redeemer share it.
@@ -61,22 +73,107 @@ impl Boxes {
             ?stance,
             "registered a box's declared egress"
         );
+        self.restored
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(box_id);
         self.boxes
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(box_id.to_owned(), BoxEgress { egress, stance });
     }
 
-    /// Forgets `box_id`. Returns whether it was registered.
+    /// Forgets `box_id`, registered or restored. Returns whether it was
+    /// either.
     pub fn forget(&self, box_id: &str) -> bool {
+        let held = self
+            .restored
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(box_id)
+            .is_some();
         let removed = self
             .boxes
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(box_id)
-            .is_some();
+            .is_some()
+            || held;
         tracing::debug!(box_id, removed, "forgot a box");
         removed
+    }
+
+    /// Holds `box_id`'s registration from before this start. It decides no
+    /// request until [`Boxes::confirm`] names the box. A box registered
+    /// since the start keeps its registration.
+    pub fn restore(&self, box_id: &str, egress: Vec<Authority<String>>, stance: Stance) {
+        if self
+            .boxes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(box_id)
+        {
+            return;
+        }
+        self.restored
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(box_id.to_owned(), BoxEgress { egress, stance });
+    }
+
+    /// Registers each restored box that `live` names. Of the other restored
+    /// boxes, drops each one that `ended` says ended while the proxy was
+    /// down, and holds the rest: they belong to another box creator, whose
+    /// own list decides them. Returns how many it registered and how many it
+    /// dropped.
+    pub fn confirm(&self, live: &BTreeSet<String>, ended: impl Fn(&str) -> bool) -> (usize, usize) {
+        let mut restored = self
+            .restored
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut boxes = self.boxes.write().unwrap_or_else(PoisonError::into_inner);
+        let (mut kept, mut dropped) = (0, 0);
+        restored.retain(|box_id, registration| {
+            if live.contains(box_id) {
+                boxes
+                    .entry(box_id.clone())
+                    .or_insert_with(|| registration.clone());
+                kept += 1;
+                false
+            } else if ended(box_id) {
+                tracing::info!(
+                    box_id,
+                    "dropped the registration of a box that ended while the proxy was down"
+                );
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        });
+        (kept, dropped)
+    }
+
+    /// Every registration, registered or restored, by box id in order: what
+    /// the control socket keeps in its file.
+    #[must_use]
+    pub fn kept(&self) -> Vec<(String, BoxEgress)> {
+        let mut all: HashMap<String, BoxEgress> = self
+            .restored
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // A registration replaces a restored one of the same box.
+        all.extend(
+            self.boxes
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|(id, b)| (id.clone(), b.clone())),
+        );
+        let mut all: Vec<(String, BoxEgress)> = all.into_iter().collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
     }
 
     /// The registration of `box_id`, if any.
@@ -153,6 +250,7 @@ mod tests {
                 box_id: BOX.into(),
                 egress: vec!["api.github.com".into(), "GitHub.com:8443".into()],
                 stance: Stance::OwnIp,
+                owner: None,
             }),
             &keys,
             &boxes,
@@ -174,6 +272,7 @@ mod tests {
                 box_id: BOX.into(),
                 egress: vec!["codeload.github.com".into()],
                 stance: Stance::HostIp,
+                owner: None,
             }),
             &keys,
             &boxes,
@@ -192,6 +291,7 @@ mod tests {
                 box_id: BOX.into(),
                 egress: vec!["github.com:notaport".into()],
                 stance: Stance::OwnIp,
+                owner: None,
             }),
             &keys,
             &boxes,
@@ -208,6 +308,7 @@ mod tests {
                 box_id: "0190F0E0-A1B2-C3D4-E5F6-0718293A4B5D".into(),
                 egress: vec!["github.com".into()],
                 stance: Stance::OwnIp,
+                owner: None,
             }),
             &keys,
             &boxes,
@@ -227,6 +328,7 @@ mod tests {
                     box_id: bad.into(),
                     egress: vec!["github.com".into()],
                     stance: Stance::OwnIp,
+                    owner: None,
                 }),
                 &keys,
                 &boxes,
@@ -234,6 +336,39 @@ mod tests {
             assert!(!reply.ok, "{bad:?} was registered");
             assert!(boxes.get(bad).is_none());
         }
+    }
+
+    // #4077: a registration restored at the start decides no request until
+    // the live box list names its box. The list registers the boxes it names
+    // and drops the rest, and a new registration or a forget of a held box
+    // takes effect at once.
+    #[test]
+    fn a_restored_box_is_registered_when_the_live_box_list_names_it() {
+        const ENDED: &str = "0190f0e0a1b2c3d4e5f60718293a4b5e";
+        const FORGOTTEN: &str = "0190f0e0a1b2c3d4e5f60718293a4b5f";
+        let boxes = Boxes::new();
+        let github = vec![authority("github.com", 443)];
+        for id in [BOX, OTHER, ENDED, FORGOTTEN] {
+            boxes.restore(id, github.clone(), Stance::HostIp);
+        }
+        assert!(boxes.get(BOX).is_none());
+        assert_eq!(boxes.attribution(BOX), Attribution::NoLiveBox);
+        assert!(boxes.cohort().is_empty());
+        assert_eq!(boxes.kept().len(), 4);
+
+        boxes.register(OTHER, vec![authority("api.github.com", 443)], Stance::OwnIp);
+        assert!(boxes.forget(FORGOTTEN));
+
+        let live: BTreeSet<String> = [BOX, OTHER, FORGOTTEN].map(str::to_owned).into();
+        assert_eq!(boxes.confirm(&live, |_| true), (1, 1));
+        assert_eq!(boxes.egress(BOX), github);
+        assert_eq!(boxes.cohort(), vec![BOX.to_owned()]);
+        // The registration since the start stays as it was registered.
+        assert_eq!(boxes.egress(OTHER), vec![authority("api.github.com", 443)]);
+        assert!(boxes.get(ENDED).is_none());
+        assert!(boxes.get(FORGOTTEN).is_none());
+        let kept: Vec<String> = boxes.kept().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(kept, [BOX, OTHER]);
     }
 
     #[test]
