@@ -1098,10 +1098,28 @@ mod tests {
         true
     }
 
+    /// A directory for a test that binds it into a namespace of its own, under
+    /// the base the crate's sandbox tests use: one that is not `nodev` or
+    /// `noexec`. hakoniwa remounts the bind inside the user namespace without
+    /// the source mount's locked `nodev`, which the kernel refuses with EPERM,
+    /// so a `/tmp` mounted `nodev` cannot hold it. `None` skips `test`, with
+    /// the reason printed.
+    fn bindable_tempdir(test: &str) -> Option<tempfile::TempDir> {
+        let Some(base) = crate::tests::sandbox_base_dir() else {
+            eprintln!("skipping {test}: no directory on this host is free of nodev and noexec");
+            return None;
+        };
+        Some(tempfile::tempdir_in(base).unwrap())
+    }
+
     /// A home holding `x/` (token IN), beside an `outside/` (token OUT) the
     /// box must never reach.
     fn home_and_outside() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let root = tempfile::tempdir().unwrap();
+        home_and_outside_in(tempfile::tempdir().unwrap())
+    }
+
+    /// [`home_and_outside`] in `root`.
+    fn home_and_outside_in(root: tempfile::TempDir) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let home = root.path().join("home");
         let outside = root.path().join("outside");
         std::fs::create_dir_all(home.join("x")).unwrap();
@@ -1182,7 +1200,12 @@ mod tests {
         ) {
             return;
         }
-        let (root, home, _outside) = home_and_outside();
+        let Some(dir) = bindable_tempdir(
+            "a_swap_between_the_resolve_and_the_bind_cannot_change_what_is_mounted",
+        ) else {
+            return;
+        };
+        let (root, home, _outside) = home_and_outside_in(dir);
         let locked = crate::locked_ms_flags(&home);
         let mut container = hakoniwa::Container::new();
         container.rootfs("/").unwrap();
@@ -1241,7 +1264,11 @@ mod tests {
         if skip_without_userns("bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did") {
             return;
         }
-        let root = tempfile::tempdir().unwrap();
+        let Some(root) =
+            bindable_tempdir("bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did")
+        else {
+            return;
+        };
         let t = root.path();
         std::fs::create_dir_all(t.join("home/a/b")).unwrap();
         std::fs::write(t.join("home/a/b/only-home"), "H").unwrap();
