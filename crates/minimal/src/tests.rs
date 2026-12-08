@@ -470,6 +470,9 @@ fn every_create_session_asserts_the_daemon_build() {
             // Not a create the dashboard sends: the unit tests' own-address
             // config, which only a fake create closure receives.
             "dash/rpc.rs::own_ip_config = asserts nothing",
+            // A unit test's request, never sent: it reads the run's argv
+            // from the stored spec.
+            "task.rs::run_spec_exec_keeps_each_word_as_written = asserts nothing",
             // A unit test's request, never sent: it checks the task box's
             // network and egress.
             "task.rs::task_box_network_flags_reach_the_create_request = asserts nothing",
