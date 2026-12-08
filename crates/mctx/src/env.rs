@@ -2656,6 +2656,39 @@ mod tests {
         }
     }
 
+    /// A list-form `exec` keeps each element as one argv word, its control
+    /// characters and spaces included, in the author's text and in a value.
+    #[test]
+    fn a_run_command_keeps_control_characters_and_spaces_in_a_list_exec() {
+        let schema: args::ArgsSpec =
+            toml::from_str("word = \"string\"\nphrase = \"string\"").unwrap();
+        let task = mfile::Task {
+            action: mfile::TaskAction::Exec(mfile::StrOrList::Multiple(strings(&[
+                "printf",
+                "[%s]\n",
+                "%{word}",
+                "%{phrase}",
+                "\n\ttab\r\u{1b}[0m\n\n",
+                "  two  words  ",
+            ]))),
+            args: schema,
+            ..Default::default()
+        };
+        let words = strings(&["--word", "a\r\nb", "--phrase", " b c\n"]);
+        let command = task_run_command(&task, "min task run", "t", &words).unwrap();
+        assert_eq!(
+            command.argv,
+            strings(&[
+                "/bin/printf",
+                "[%s]\n",
+                "a\r\nb",
+                " b c\n",
+                "\n\ttab\r\u{1b}[0m\n\n",
+                "  two  words  ",
+            ])
+        );
+    }
+
     /// A reserved character in an `exec` string is refused, as the sandbox
     /// lane refused it.
     #[test]

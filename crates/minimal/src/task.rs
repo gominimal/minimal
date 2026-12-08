@@ -3121,6 +3121,48 @@ mod tests {
         );
     }
 
+    // The stored spec's `execution.exec` is the task's argv word for word:
+    // a newline in the author's text, control characters and spaces in a
+    // value, each element one word.
+    #[test]
+    fn run_spec_exec_keeps_each_word_as_written() {
+        let (_dir, project) = project_with(
+            "[tasks.p]\nargs.word = \"string\"\nargs.phrase = \"string\"\n\
+             exec = [\"printf\", \"[%s]\\n\", \"%{word}\", \"%{phrase}\"]\n",
+        );
+        let declared = declared_task(&project, "p").expect("the entry is a task");
+        let args = ["--word", "a\tb\r\n", "--phrase", " b  c "].map(str::to_string);
+        let net = box_network(&project, "p", None, &crate::EgressArgs::default())
+            .expect("the task's network resolves");
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(project.clone()).unwrap(),
+            net.mode,
+            net.policy,
+        );
+        crate::stamp_session_spec_with(
+            &mut request,
+            &project,
+            Some("p"),
+            None,
+            None,
+            &crate::SelectedLoadouts::default(),
+            Some(&crate::EntrypointRun {
+                command: run_command("min task run", "p", &declared, &args)
+                    .expect("the task resolves"),
+                declared,
+                verb: "min task run",
+            }),
+        )
+        .expect("the spec encodes");
+        let spec = request.spec.expect("a spec");
+        assert_eq!(
+            spec["execution"]["exec"],
+            serde_json_lenient::json!(["/bin/printf", "[%s]\n", "a\tb\r\n", " b  c "]),
+            "{spec}"
+        );
+    }
+
     // BCLI-090: a `[boxes.default]` task entry with no action is refused as
     // a task, exit 3, and never as the implicit session's terminal, exit 2.
     #[test]
