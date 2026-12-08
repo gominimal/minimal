@@ -231,8 +231,9 @@ you made on 0.8 are lost when you go back.
    the path of your copy. Run the command, and go on only when it exits with
    no error. When it stops partway, for example on a full disk, the state
    directory can hold a partial copy. Do not run the installer then. Free some
-   space, move the partial state directory aside, and run the command again.
-   Then run the install command from step 2 again.
+   space, move the partial state directory aside, and run only the `cp -Rp`
+   part of the command again. Its `mv` part already moved the 0.8 state
+   aside. Then run the install command from step 2 again.
 
 ## Get your 0.8 boxes back after a 0.7 install
 
