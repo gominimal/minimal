@@ -285,6 +285,13 @@ pub struct Config {
     /// fixes it per server.
     #[serde(skip)]
     pub user_namespace_gate: UsernsGate,
+    /// The home directory the daemon looks in for the node-local Box Egress
+    /// Proxy's published identity, `.minimal/bep/identity.json`, or `None`
+    /// when it has none. Never persisted or handed in: the daemon binary
+    /// takes its own home at start, and a test daemon takes a directory of
+    /// its own, so a proxy on the test host does not change what it sees.
+    #[serde(skip)]
+    pub home: Option<PathBuf>,
 }
 
 /// This daemon's own binary path, for the user-namespace remedy that names
@@ -614,6 +621,7 @@ impl ServerState {
                 // task path resolve the same effective egress the daemon
                 // was started with (NET-074/NET-077).
                 config.deny_all_opt_out,
+                config.home.as_deref(),
             )
             .await?,
             config,
@@ -3199,6 +3207,9 @@ pub(crate) fn test_config(dir: &std::path::Path) -> Config {
         // A unit-test daemon never starts a sandbox, and the host it runs on
         // may itself be restricted: the gate stays off unless a test fixes it.
         user_namespace_gate: UsernsGate::Off,
+        // The test's own directory, not the host's home, so a proxy on the
+        // test host does not change what the daemon sees.
+        home: Some(dir.to_path_buf()),
     }
 }
 
