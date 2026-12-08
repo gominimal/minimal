@@ -108,7 +108,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal resume_detached_finds_stopped_pty_and_running_boxes
 
-- **BCLI-009** IF `min box attach`, `min session attach` or `min box resume` targets a stopped or exited box whose spec does not set `pty_enabled` THEN THE SYSTEM SHALL report BOX-030's refusal. It SHALL exit 2 and choose the hint by `lifetime`. The hint names `min box restart <box>` for a box whose spec sets `lifetime = "until_stopped"`, and `min box run` with the entry the box's record names for a box that runs to completion. A box whose record names no entry gets no hint. It SHALL check in the order BOX-025 states. So a non-PTY resume whose name a running box holds reports this refusal, and not BCLI-007's name hint.
+- **BCLI-009** IF `min box attach`, `min session attach` or `min box resume` targets a stopped or exited box whose spec does not set `pty_enabled` THEN THE SYSTEM SHALL report BOX-030's refusal. It SHALL exit 2 and choose the hint by `lifetime`. The hint names `min box restart <box>` for a box whose spec sets `lifetime = "until_stopped"`, and `min box run` with the entry the box's record names for a box that runs to completion, with `--name <new-name>` when the box's name was written, since the new box would otherwise ask for the name the box still holds (BCLI-069). A box whose record names no entry gets no hint. It SHALL check in the order BOX-025 states. So a non-PTY resume whose name a running box holds reports this refusal, and not BCLI-007's name hint.
   <!-- the refusal itself is BOX-030's. The hint follows `lifetime`, not type: design principle 8 (L338). Re-establishing an enrolled box's identity belongs to the identity plane and composes with this (see Design reasoning) -->
   tier:     T0
   verify:   cargo nextest run -p minimal resume_non_pty_box_exit2_hint_by_lifetime
@@ -118,7 +118,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- event-driven; the architecture's `min box restart` (L471), and design principle 8 (L338): `restart` follows `lifetime = "until_stopped"`, not type. BOX defines no restart operation for it (Rollout) -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_restart_until_stopped_restarts_same_id_and_name
-  - IF `min box restart` targets a box whose spec does not set `lifetime = "until_stopped"` THEN THE SYSTEM SHALL fail with exit 2 and the hint BCLI-009 chooses by `lifetime` for a box that runs to completion: `min box run` with the entry the box's record names, or no hint when the record names none.
+  - IF `min box restart` targets a box whose spec does not set `lifetime = "until_stopped"` THEN THE SYSTEM SHALL fail with exit 2 and the hint BCLI-009 chooses by `lifetime` for a box that runs to completion: `min box run` with the entry the box's record names, and `--name <new-name>` for a box whose name was written, or no hint when the record names none.
     tier:   T0
     verify: cargo nextest run -p minimal box_restart_not_until_stopped_exit2_hint_by_lifetime
 

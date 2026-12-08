@@ -79,8 +79,10 @@ glob or other expansion happens. Blank lines run nothing.
 The commands run one after another, in the order of the lines. The first one
 that exits with a non-zero code ends the task, and the commands after it do
 not run. `min task run` then exits with that command's code. Unlike `exec`,
-`cmdcmd` does not resolve a program name to `/bin/<command>`. Name each
-program by its path, in `cmdcmd` and in the lines it prints.
+`cmdcmd` does not put `/bin/` before a program name. A name without a `/`
+runs from `/usr/bin` when the working directory has no file of that name.
+Name each program by its path, in `cmdcmd` and in the lines it prints, so
+which one runs is not in doubt.
 
 ```toml
 [tasks.check-all]

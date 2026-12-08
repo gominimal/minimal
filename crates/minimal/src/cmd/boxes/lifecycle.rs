@@ -1046,15 +1046,22 @@ pub(crate) async fn restart_box_on_hosts_with(
         .await
         .context("RestartBox RPC failed")?;
     // Only the lifetime refusal names the entry, so only it reads the record.
-    let entry = match &answer {
+    let (entry, origin) = match &answer {
         minimald_rpc::Errorable::Ok(minimald_rpc::RestartBoxResponse::Refused(refusal))
             if refusal.kind == minimald_rpc::RestartRefusalKind::Lifetime =>
         {
             box_entry(&mut client, resolved.box_id).await
         }
-        _ => None,
+        _ => (None, boxes::NameOrigin::default()),
     };
-    finish_restart(out, resolved.box_id, target, entry.as_deref(), answer)?;
+    finish_restart(
+        out,
+        resolved.box_id,
+        target,
+        entry.as_deref(),
+        origin,
+        answer,
+    )?;
     Ok(resolved)
 }
 
@@ -1063,10 +1070,18 @@ pub(crate) type RestartBoxAnswer = minimald_rpc::Errorable<minimald_rpc::Restart
 
 /// The hint that a box which runs to completion comes back with a new run
 /// of its entry (BCLI-009, BCLI-074), for the entry its record names.
-/// `None` for a box whose record names no entry: no command can be named
-/// as written, so the refusal says nothing more.
-pub(crate) fn run_again_hint(entry: Option<&str>) -> Option<String> {
-    entry.map(|entry| format!("Run it again with min box run {entry}."))
+/// A box whose name was written keeps that name while it stays, and a new
+/// box from the same entry would ask for it (BCLI-069), so the hint gives
+/// the new run a name of its own. `None` for a box whose record names no
+/// entry: no command can be named as written, so the refusal says nothing
+/// more.
+pub(crate) fn run_again_hint(entry: Option<&str>, origin: boxes::NameOrigin) -> Option<String> {
+    entry.map(|entry| match origin {
+        boxes::NameOrigin::Derived => format!("Run it again with min box run {entry}."),
+        boxes::NameOrigin::Written => {
+            format!("Run it again with min box run {entry} --name <new-name>.")
+        }
+    })
 }
 
 /// The refusal `min box restart` prints when the daemon answers
@@ -1077,12 +1092,13 @@ pub(crate) fn run_again_hint(entry: Option<&str>) -> Option<String> {
 pub(crate) fn restart_lifetime_refusal(
     target: &str,
     entry: Option<&str>,
+    origin: boxes::NameOrigin,
 ) -> minimald_rpc::RestartRefusal {
     let mut message = format!(
         "The spec of {target} does not set lifetime = \"until_stopped\", \
          so min box restart cannot restart it."
     );
-    if let Some(hint) = run_again_hint(entry) {
+    if let Some(hint) = run_again_hint(entry, origin) {
         message.push(' ');
         message.push_str(&hint);
     }
@@ -1093,15 +1109,19 @@ pub(crate) fn restart_lifetime_refusal(
     }
 }
 
-/// The entry the record of the box `id` names, for a refusal's hint. A
-/// host that does not answer, or a record with no entry, gives `None`.
-async fn box_entry(client: &mut client::Client, id: boxes::SessionId) -> Option<String> {
+/// The entry the record of the box `id` names, and where its name came
+/// from, for a refusal's hint. A host that does not answer, or a record
+/// with no entry, gives no entry.
+async fn box_entry(
+    client: &mut client::Client,
+    id: boxes::SessionId,
+) -> (Option<String>, boxes::NameOrigin) {
     match client
         .oneshot_rpc::<minimald_rpc::ShowBox>(minimald_rpc::ShowBoxRequest { id })
         .await
     {
-        Ok(minimald_rpc::Errorable::Ok(shown)) => shown.record.entry,
-        _ => None,
+        Ok(minimald_rpc::Errorable::Ok(shown)) => (shown.record.entry, shown.record.name_origin),
+        _ => (None, boxes::NameOrigin::default()),
     }
 }
 
@@ -1115,6 +1135,7 @@ fn finish_restart(
     id: boxes::SessionId,
     target: &str,
     entry: Option<&str>,
+    origin: boxes::NameOrigin,
     answer: RestartBoxAnswer,
 ) -> Result<(), anyhow::Error> {
     use minimald_rpc::{Errorable, RestartBoxResponse};
@@ -1135,7 +1156,7 @@ fn finish_restart(
             );
             match refusal.kind {
                 minimald_rpc::RestartRefusalKind::Lifetime => {
-                    Err(restart_lifetime_refusal(target, entry).into())
+                    Err(restart_lifetime_refusal(target, entry, origin).into())
                 }
                 _ => Err(refusal.into()),
             }

@@ -1785,6 +1785,7 @@ mod tests {
                     address: "web".to_owned(),
                     until_stopped: true,
                     entry: None,
+                    name_origin: boxes::NameOrigin::Derived,
                 },
                 2,
             ),

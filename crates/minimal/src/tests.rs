@@ -12311,20 +12311,29 @@ async fn box_restart_until_stopped_restarts_same_id_and_name() {
 }
 
 /// BCLI-074, BCLI-009: the restart refusal's hint names the entry the
-/// box's record names. A record with no entry gets no hint, since no
-/// command can be named as written.
+/// box's record names. A box whose name was written keeps that name, and
+/// a new box from the entry would ask for it (BCLI-069), so the hint gives
+/// the new run a name of its own. A record with no entry gets no hint,
+/// since no command can be named as written.
 #[test]
 fn restart_lifetime_refusal_names_the_entry_or_no_command() {
+    use boxes::NameOrigin::{Derived, Written};
+    let lead = "The spec of job does not set lifetime = \"until_stopped\", so min box restart \
+                cannot restart it.";
     assert_eq!(
-        cmd::restart_lifetime_refusal("job", Some("nightly")).to_string(),
-        "The spec of job does not set lifetime = \"until_stopped\", so min box restart \
-         cannot restart it. Run it again with min box run nightly."
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Derived).to_string(),
+        format!("{lead} Run it again with min box run nightly.")
     );
     assert_eq!(
-        cmd::restart_lifetime_refusal("job", None).to_string(),
-        "The spec of job does not set lifetime = \"until_stopped\", so min box restart \
-         cannot restart it."
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Written).to_string(),
+        format!("{lead} Run it again with min box run nightly --name <new-name>.")
     );
+    for origin in [Derived, Written] {
+        assert_eq!(
+            cmd::restart_lifetime_refusal("job", None, origin).to_string(),
+            lead
+        );
+    }
 }
 
 /// BCLI-074: `min box restart` of a box that runs to completion fails with
@@ -12358,7 +12367,7 @@ async fn box_restart_not_until_stopped_exit2_hint_by_lifetime() {
             refusal.to_string(),
             "The spec of job does not set lifetime = \"until_stopped\", \
              so min box restart cannot restart it. \
-             Run it again with min box run default.",
+             Run it again with min box run default --name <new-name>.",
             "{state}"
         );
         assert_eq!(refusal.kind, minimald_rpc::RestartRefusalKind::Lifetime);
@@ -17997,7 +18006,7 @@ async fn resume_detached_finds_stopped_pty_and_running_boxes() {
     assert_eq!(code, 2, "{message}");
     assert_eq!(
         message,
-        "job has no terminal, so it cannot resume.\nRun it again with min box run job."
+        "job has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
     );
     assert_eq!(address_state(&alpha.host, "web").await, "stopped");
     assert_eq!(address_state(&alpha.host, "live").await, "running");
@@ -18342,7 +18351,7 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
         assert_eq!(code, 2, "{verb:?}: {message}");
         assert_eq!(
             message,
-            "job has no terminal, so it cannot resume.\nRun it again with min box run job."
+            "job has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
         );
         let (message, code) = refused_by(verb, &hosts, Some("loose"), None).await;
         assert_eq!(code, 2, "{verb:?}: {message}");
@@ -18359,7 +18368,9 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
     assert_eq!(code, 2, "{message}");
     assert_eq!(
         message,
-        format!("{id} has no terminal, so it cannot resume.\nRun it again with min box run job.")
+        format!(
+            "{id} has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
+        )
     );
     assert_eq!(address_state(&alpha.host, "agent").await, "stopped");
     assert_eq!(shown_record(&alpha.host, job).await.state, "stopped");
@@ -25348,7 +25359,10 @@ async fn start_attach_resume_end_to_end() {
     alpha.stop("job").await;
     for (address, next) in [
         ("agent", "Restart it with min box restart agent."),
-        ("job", "Run it again with min box run job."),
+        (
+            "job",
+            "Run it again with min box run job --name <new-name>.",
+        ),
     ] {
         for verb in [AttachVerb::BoxAttach, AttachVerb::BoxResume] {
             let (message, code) = refused_by(verb, &hosts(), Some(address), None).await;

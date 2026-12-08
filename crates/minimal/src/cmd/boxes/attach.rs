@@ -714,6 +714,9 @@ pub enum BoxAttachRefusal {
         /// The entry the box's record names, for the `min box run` hint.
         /// `None` for a record with no entry: the hint is left out.
         entry: Option<String>,
+        /// Where the box's name came from: a written name gives the new
+        /// run a name of its own in the hint.
+        name_origin: boxes::NameOrigin,
     },
     /// `min box resume` named a box that is not stopped or exited. Exit 2.
     NotResumable {
@@ -863,11 +866,12 @@ impl std::fmt::Display for BoxAttachRefusal {
                 address,
                 until_stopped,
                 entry,
+                name_origin,
             } => {
                 write!(f, "{address} has no terminal, so it cannot resume.")?;
                 if *until_stopped {
                     write!(f, "\nRestart it with min box restart {address}.")
-                } else if let Some(hint) = super::run_again_hint(entry.as_deref()) {
+                } else if let Some(hint) = super::run_again_hint(entry.as_deref(), *name_origin) {
                     write!(f, "\n{hint}")
                 } else {
                     Ok(())
@@ -2257,6 +2261,7 @@ pub(crate) async fn attach_target(
             address: address.to_owned(),
             until_stopped: record.lifetime.as_deref() == Some("until_stopped"),
             entry: record.entry.clone(),
+            name_origin: record.name_origin,
         };
         return Err(refuse(refusal, Some(box_id)));
     }
