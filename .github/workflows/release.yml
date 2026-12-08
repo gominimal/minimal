@@ -882,28 +882,28 @@ jobs:
                   output: virtio-kernel
                   dest: ${{ runner.temp }}/vmlinuz-amd64
                   arch: x86_64
-                  channel: unstable
+                  channel: stable
             - name: Materialize guest kernel (raw Image, arm64)
               uses: ./.github/actions/materialize
               with:
                   output: virtio-kernel
                   dest: ${{ runner.temp }}/vmlinuz-arm64
                   arch: aarch64
-                  channel: unstable
+                  channel: stable
             - name: Materialize guest rootfs (ext4 image, amd64)
               uses: ./.github/actions/materialize
               with:
                   output: minvmd-rootfs
                   dest: ${{ runner.temp }}/rootfs-amd64.img
                   arch: x86_64
-                  channel: unstable
+                  channel: stable
             - name: Materialize guest rootfs (ext4 image, arm64)
               uses: ./.github/actions/materialize
               with:
                   output: minvmd-rootfs
                   dest: ${{ runner.temp }}/rootfs-arm64.img
                   arch: aarch64
-                  channel: unstable
+                  channel: stable
             - name: Fetch pinned gvproxy (linux-amd64)
               run: ./scripts/fetch-gvproxy.sh "$RUNNER_TEMP/gvproxy-linux-amd64" gvproxy-linux-amd64
             - name: Fetch pinned gvproxy (linux-arm64)

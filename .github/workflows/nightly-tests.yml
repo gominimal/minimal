@@ -125,14 +125,14 @@ jobs:
           output: virtio-kernel
           dest: ${{ runner.temp }}/vmlinuz
           arch: x86_64
-          channel: unstable
+          channel: stable
       - name: Materialize guest rootfs (ext4 image)
         uses: ./.github/actions/materialize
         with:
           output: minvmd-rootfs
           dest: ${{ runner.temp }}/rootfs.img
           arch: x86_64
-          channel: unstable
+          channel: stable
       - name: Fetch pinned gvproxy switch binary
         # minvmd spawns this as the per-host-VM switch that provides the guest's
         # egress (NAT + DNS). Without it minvmd boots the VM switchless
