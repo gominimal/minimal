@@ -7717,9 +7717,10 @@ fi
 # Task run parity: each action form and setting of a declared task, run
 # with `min task run`, gives the exit code, stdout and stderr written here.
 # The task's command is its box's first process: stdout is the command's
-# bytes with nothing added, the hostname is the box's, and a refusal comes
-# before any box exists. proof_task_run covers Ctrl-C (130) and
-# `min box stop`. Short mktemp templates, as in proof_task_run.
+# bytes with nothing added, and the hostname is the box's. An argument or
+# command refusal comes before any box exists. A patch refusal comes after
+# the box is created, when its launch is refused. proof_task_run covers
+# Ctrl-C (130) and `min box stop`. Short mktemp templates, as in proof_task_run.
 proof_task_run_parity() {
 if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   echo "::group::task run parity (min task run: results of each action form)"
@@ -7798,7 +7799,7 @@ bash = "echo ERR_ONLY >&2"
 bash = "printf a; printf b >&2"
 
 [tasks.e2e-p-host]
-bash = "echo HOST=$(hostname); echo USER=$USER"
+bash = "echo HOST=$(cat /proc/sys/kernel/hostname); echo USER=$USER"
 
 [tasks.e2e-p-env]
 bash = "echo SESSION_NAME=${MINIMAL_SESSION_NAME:-unset}"
@@ -7807,7 +7808,8 @@ bash = "echo SESSION_NAME=${MINIMAL_SESSION_NAME:-unset}"
 bash = "min run e2e-p-echo"
 
 [tasks.e2e-p-pkgs]
-bash = "echo PKGS=%{task_packages}"
+packages = ["base", "coreutils"]
+bash = "echo PKGS=%{std.string.join \" \" task_packages}"
 EOF
   } > "$TP_DIR/minimal.toml"
   printf '#!/bin/sh\necho SCRIPT_OK\n' > "$TP_DIR/e2e-p.sh"
@@ -7945,7 +7947,8 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   grep -q 'b' "$WORK/tp.err" || tp_fail "the task's stderr byte 'b' is missing"
   echo "task run parity e2e-p-bytes: stdout byte-exact OK"
 
-  # The hostname is the box's, and USER is set.
+  # The hostname is the box's, and USER is set. The task reads the
+  # hostname from the kernel: a task box has no `hostname` program.
   tp_run "$TP_DIR" e2e-p-host
   { [ "$tp_rc" = 0 ] && [ -n "$tp_box" ] \
     && grep -qx "HOST=$tp_box" "$WORK/tp.out" && grep -qE '^USER=.+' "$WORK/tp.out"; } \
@@ -7958,10 +7961,9 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
     || tp_fail "the task's command does not see its box's MINIMAL_SESSION_NAME"
   echo "task run parity e2e-p-env: box variables OK"
 
-  tp_run "$TP_DIR" e2e-p-pkgs
-  { [ "$tp_rc" = 0 ] && grep -q '^PKGS=' "$WORK/tp.out"; } \
-    || tp_fail "the %{task_packages} task did not print its packages"
-  echo "task run parity e2e-p-pkgs: %{task_packages} OK"
+  # `task_packages` is an array, which a string can only interpolate
+  # joined: a bare `%{task_packages}` does not evaluate.
+  tp_expect 0 "PKGS=base coreutils" e2e-p-pkgs
 
   # A missing program fails the sandbox's exec, which exits 125.
   tp_run "$TP_DIR" e2e-p-missing
