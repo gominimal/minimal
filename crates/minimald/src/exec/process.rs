@@ -1218,6 +1218,13 @@ impl TaskEntrypointBox {
                     why = crate::box_actor::ENTRYPOINT_BEHIND_HOOK_SHELL,
                 ))));
             }
+            // A refused resume is not a launch failure: its text names the
+            // box's state (exited, stopped), which the user needs as is.
+            Err(crate::box_actor::AttachError::ResumeRefused(error, _)) => {
+                return Ok(TaskProcess::Refused(RefusedProcess::new(
+                    &error.to_string(),
+                )));
+            }
             Err(error) => {
                 span.in_scope(|| {
                     tracing::warn!(%error, "task box: the entrypoint did not launch");
