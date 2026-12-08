@@ -518,9 +518,9 @@ Resolution order:
 2. One or more `--loadout NAME`: exactly the named loadouts are applied.
 3. Neither flag: the `[loadouts].default_loadouts` list from the
    [client config](#client-config) is applied.
-4. Neither flag and an empty `default_loadouts`: the
-   [built-in `default` loadout](#built-in-default-loadout) is applied,
-   unless a user `default.toml` shadows it.
+4. Neither flag and an empty `default_loadouts`: `min` applies the
+   [`default` loadout](#default-loadout) when one exists, in either
+   layout. Otherwise it applies none.
 
 Loadouts are resolved and composed **before** the CLI contacts the daemon:
 a missing or malformed loadout file fails the activation loudly on the
@@ -533,22 +533,36 @@ composed result is what the session runs with. Editing a loadout file
 does not change sessions that already exist. Remove the session with
 `min box rm --force <box>` and start a new one to pick up the edit.
 
-## Built-in default loadout {#built-in-default-loadout}
+## Default loadout {#default-loadout}
 
 When a session is activated with no loadout flags and an empty
-`default_loadouts`, a built-in `default` loadout applies so a fresh box
-comes up oriented rather than in a bare shell. It contributes **no
-packages** — only a shaped `PS1` and a once-only banner (the minimal
-mark, the [orientation lines](#orientation-banner) naming the session
-and its loadouts, plus a pointer to `min add`), shipped through the
-[MOTD recipe](#vars-in-the-attach-shell). The banner is TTY-gated, prints
-exactly once per session, and renders without color.
+`default_loadouts`, the loadout named `default` applies:
+`<config>/minimal/loadouts/default.toml` or
+`<config>/minimal/loadouts/default/loadout.toml`. It is an ordinary
+loadout file. Edit it or delete it like any other. When you delete it,
+`min` applies none.
 
-It is the lowest-precedence source: `--no-loadouts`, `--loadout`, and a
-non-empty `default_loadouts` all take priority, and a user
-`default.toml` in the loadouts directory shadows it entirely (the file
-is applied in its place). `min loadout list` shows it as a
-`default (built-in)` row unless that user file is present.
+The installer writes `default.toml` when no `default` loadout exists in
+either layout. An upgrade never replaces a `default` loadout that is
+already there, and `--uninstall` leaves the file. The file the installer
+writes names the `github` service:
+
+```toml
+description = "GitHub hosts and sign-in"
+
+[network]
+uses = ["github"]
+```
+
+A box gets GitHub's hosts from it. After you run `min auth login`, new
+session boxes that a Box Egress Proxy serves also get the GitHub token as
+`GH_TOKEN`. Without a sign-in, the box gets the hosts and starts without
+the token. See [`network.uses`](./minimal-dot-toml.md).
+
+`--no-loadouts`, `--loadout`, and a non-empty `default_loadouts` all take
+priority over it. The orientation banner and the `minimal:` prompt come
+with the session shell, not with this loadout, so a box with no loadout
+still shows them.
 
 ## Client config {#client-config}
 
@@ -647,27 +661,21 @@ Two caveats on that per-channel model:
 
 [`min loadout list`](./cli-min.md#loadout-list-alias-ls) (alias:
 `min loadout ls`) lists every loadout in the loadouts directory, in both
-layouts, one row per loadout that loads, plus the built-in `default` row:
+layouts, one row per loadout that loads:
 
 ```
-  NAME                DESCRIPTION                           CONTRIBUTES
-* dev                 helix + zellij with my dotfiles       2 pkg / 4 var / 5 patch
-  extra                                                     1 pkg / 0 var / 0 patch
-  default (built-in)  orientation banner and shaped prompt  0 pkg / 3 var / 0 patch
-
-  default (built-in) applied when no loadouts are configured
+  NAME     DESCRIPTION                      CONTRIBUTES
+  default  GitHub hosts and sign-in         0 pkg / 0 var / 0 patch
+* dev      helix + zellij with my dotfiles  2 pkg / 4 var / 5 patch
+  extra                                     1 pkg / 0 var / 0 patch
 
 * default (from `[loadouts].default_loadouts`)
 ```
 
-The two trailing lines are the legend `min loadout list` prints below the
-table: the first appears only when the built-in `default` is shown, the
-second only when `default_loadouts` is non-empty.
+The trailing line is the legend `min loadout list` prints below the
+table when `default_loadouts` is non-empty.
 
 - Loadouts named in `default_loadouts` are marked with a leading `*`.
-- The [built-in `default` loadout](#built-in-default-loadout) is listed as a
-  `default (built-in)` row unless a user `default` loadout, in either layout,
-  shadows it.
 - A loadout that fails to load stays out of the table. Its error names the
   file and prints on stderr, and the command exits non-zero. A name defined in
   both layouts counts as a failure too.
@@ -920,15 +928,25 @@ composed vars, without any of this.
 ### Orientation banner {#orientation-banner}
 
 Unless a loadout overrides it, the first interactive prompt of an
-attached session prints a two-line orientation banner:
+attached session prints the minimal mark, two orientation lines, and the
+commands that add and find packages:
 
 ```
-minimal · session api-server-4f2a · loadout default (built-in)
-detach: ctrl-] then d · no minimal.toml here — min init to add one
+
+     ████  ████▄
+  ▄▄▄ ▀███▄ ▀███▄
+  ▀███  ▀███  ▀███
+
+  minimal · session api-server-4f2a · loadout default
+  detach: ctrl-] then d · no minimal.toml here — min init to add one
+
+  Add tools to this box:   min add --box <pkg>
+  Search the registry:     min search <query>
+
 ```
 
-The second line drops the `min init` pointer when the session workspace
-carries a `minimal.toml` (either layout, `minimal.toml` or
+The detach line drops the `min init` pointer when the session workspace
+has a `minimal.toml` (either layout, `minimal.toml` or
 `.minimal/minimal.toml`) — the template tests the workspace root
 (`/workbench`) in-shell at the moment it prints, so the clause reflects
 the session's actual filesystem: it stays correct when an activation
@@ -943,7 +961,7 @@ vars every session carries:
 | Var | Value |
 |-----|-------|
 | `MINIMAL_SESSION_NAME` | The session's name |
-| `MINIMAL_LOADOUTS` | Display list of the active loadouts: comma-joined names, `default (built-in)` for the zero-config fallback, `none` with `--no-loadouts` |
+| `MINIMAL_LOADOUTS` | Display list of the active loadouts: comma-joined names, or `none` when no loadout applies |
 
 Both are seeded daemon-side in the launcher baseline; the loadout list
 travels from the client as a first-class field on the composition
@@ -952,7 +970,6 @@ cannot collide with either.
 
 Because the trigger lives in the baseline layer, a loadout that sets its
 own `PROMPT_COMMAND` replaces the banner cleanly — and can interpolate
-the same `$MINIMAL_*` vars in its own MOTD, as the built-in `default`
-loadout does for its orientation lines. It carries no obligation beyond
+the same `$MINIMAL_*` vars in its own MOTD. It carries no obligation beyond
 the banner — the [attached terminal's](#attached-terminal) `TERM` is kept
 current by a daemon-installed shell hook that no composition can reach.

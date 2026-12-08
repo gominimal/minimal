@@ -562,9 +562,9 @@ pub struct ServiceFacts {
     /// The box can hold the GitHub sign-in as a grant: the user holds a
     /// GitHub sign-in, the box is of a kind that takes a brokered grant, and
     /// the host can register the box with the proxy.
-    /// With this false, or with no proxy, a service of the box's own
-    /// `network.uses` that gives the GitHub sign-in derives no grant and
-    /// still adds its hosts (BEP-104).
+    /// With this false, or with no proxy, a service that gives the GitHub
+    /// sign-in, in the box's own `network.uses` or a loadout's, derives no
+    /// grant and still adds its hosts (BEP-104).
     pub github_grant: bool,
 }
 
@@ -1627,9 +1627,17 @@ fn take_loadout_services(
                 },
             );
             let left_out = fits.as_ref().err().map(ToString::to_string);
+            // BEP-104: a box that cannot hold the GitHub sign-in takes the
+            // service's hosts and no grant, as for the box's own `uses`.
+            let github_sign_in = matches!(
+                entry_service.secret,
+                ServiceSecret::Module { module: "github" }
+            );
+            let holds_grant = !github_sign_in || (facts.proxy_serves && facts.github_grant);
             let mut grant_variable_taken = None;
             if fits.is_ok()
                 && !already
+                && holds_grant
                 && let Some((variable, grant)) = service_grant(entry_service)
                 && let Some(secrets) = expansion
                     .spec
@@ -8013,6 +8021,33 @@ mod tests {
         let hosts = loadout("h", "[network]\nuses = [\"claude-code\"]\n");
         let e = expand_with_loadouts(dns, vec![hosts], facts).unwrap();
         assert!(e.loadout_services[0].left_out.is_none());
+    }
+
+    /// BEP-104: without a GitHub sign-in, a loadout's `github` service is
+    /// taken with its hosts and no grant, so the box starts without the
+    /// token. With the sign-in, it derives the grant.
+    #[test]
+    fn loadout_github_service_takes_hosts_without_a_sign_in() {
+        let github = || loadout("default", "[network]\nuses = [\"github\"]\n");
+        let no_sign_in = ServiceFacts {
+            github_grant: false,
+            ..ServiceFacts::default()
+        };
+        let e = expand_with_loadouts(OPEN_BOX, vec![github()], no_sign_in).unwrap();
+        assert_eq!(e.loadout_services.len(), 1);
+        assert!(e.loadout_services[0].left_out.is_none(), "{e:?}");
+        assert_eq!(e.loadout_services[0].grant, None);
+        assert!(
+            e.spec
+                .get("secrets")
+                .is_none_or(|s| s.get("GH_TOKEN").is_none()),
+            "{:?}",
+            e.spec
+        );
+
+        let e = expand_with_loadouts(OPEN_BOX, vec![github()], ServiceFacts::default()).unwrap();
+        assert_eq!(e.loadout_services[0].grant.as_deref(), Some("GH_TOKEN"));
+        assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
     }
 
     #[test]

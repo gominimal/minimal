@@ -1,0 +1,11 @@
+# The default loadout. min applies it to a box you start with no --loadout
+# flag while [loadouts].default_loadouts in config.toml is empty. Edit it or
+# delete it. The installer writes this file only when no default loadout
+# exists, so an upgrade keeps your changes.
+description = "GitHub hosts and sign-in"
+
+# Gives the box GitHub's hosts. After you run `min auth login` on your
+# computer, new session boxes that a Box Egress Proxy serves also get your
+# GitHub token as GH_TOKEN.
+[network]
+uses = ["github"]

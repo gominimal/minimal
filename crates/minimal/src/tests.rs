@@ -21726,13 +21726,10 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     .await
     .expect("the entry renders");
     assert!(
-        yaml.starts_with("entry: default\nleft_out: []\nloadouts:\n  - default\nprincipals:\n"),
+        yaml.starts_with("entry: default\nleft_out: []\nloadouts: []\nprincipals:\n"),
         "{yaml}"
     );
     assert!(yaml.contains("\nschema: min/v1/spec\nsources:\n"), "{yaml}");
-    // The built-in `default` loadout folds its `env_vars` into the spec
-    // before `network` (BCLI-021).
-    assert!(yaml.contains("\nspec:\n  env_vars:\n"), "{yaml}");
     assert!(yaml.contains("\n  network:\n    mode: host_ip\n"), "{yaml}");
     assert!(yaml.ends_with("\ntype: session\n"), "{yaml}");
     assert!(
@@ -22573,11 +22570,12 @@ async fn box_spec_entry_loadouts_resolve_as_start() {
     );
 
     // With no flag, the default selection of the client config applies,
-    // as it does for `min box start`.
+    // as it does for `min box start`. No `default` loadout is on disk, so
+    // none applies.
     let toml = box_spec_text(&global, &["min", "box", "spec", "default"])
         .await
         .expect("the entry renders");
-    assert!(toml.contains("\n# Loadouts: default.\n"), "{toml}");
+    assert!(toml.contains("\n# Loadouts: none.\n"), "{toml}");
 
     // A missing loadout fails as the start fails, and nothing renders.
     let cfg = crate::config::read_client_config(&global).unwrap();
@@ -22704,21 +22702,28 @@ async fn box_spec_entry_folds_selected_loadouts_as_start() {
     assert!(doc["spec"]["env_vars"].get("PAGER").is_none(), "{json}");
 }
 
-// BCLI-021, BCLI-075: with no loadout on disk and no `default_loadouts`,
-// `min box spec <entry>` folds in the built-in `default` loadout, as the
-// start does, and names it. `--no-loadouts` leaves it out.
+// BCLI-021, BCLI-075: with no `default_loadouts`, `min box spec <entry>`
+// folds in the `default` loadout file, as the start does, and names it.
+// `--no-loadouts` leaves it out.
 #[tokio::test]
-async fn box_spec_entry_shows_builtin_default_loadout() {
+async fn box_spec_entry_shows_default_loadout() {
     let (_project, global) = spec_project("[sessions.default]\npackages = [\"git\"]\n");
+    let loadouts = global.config_dir.clone().unwrap().join("minimal/loadouts");
+    std::fs::create_dir_all(&loadouts).unwrap();
+    std::fs::write(
+        loadouts.join("default.toml"),
+        "[env_vars]\nPAGER = \"less\"\n",
+    )
+    .unwrap();
 
     let json = box_spec_text(&global, &["min", "box", "spec", "default", "-o", "json"])
         .await
         .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
     assert_eq!(doc["loadouts"], serde_json_lenient::json!(["default"]));
-    assert_eq!(doc["spec"]["env_vars"]["PS1"], "minimal:\\w\\$ ", "{json}");
+    assert_eq!(doc["spec"]["env_vars"]["PAGER"], "less", "{json}");
     assert_eq!(
-        doc["sources"]["env_vars.PS1"],
+        doc["sources"]["env_vars.PAGER"],
         serde_json_lenient::json!(["loadout default"]),
         "{json}"
     );

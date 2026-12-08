@@ -1564,7 +1564,7 @@ async fn write_connection_env_renders_every_form() {
 #[test]
 fn layer_session_env_seeds_baseline_banner() {
     let env = layer_session_env(
-        session_baseline_env("api-server-4f2a", Some("default (built-in)")),
+        session_baseline_env("api-server-4f2a", Some("default")),
         vec![],
         vec![],
         vec![],
@@ -1578,7 +1578,7 @@ fn layer_session_env_seeds_baseline_banner() {
     // first-class orientation field — never from a user var.
     assert_eq!(
         env.get("MINIMAL_LOADOUTS").map(String::as_str),
-        Some("default (built-in)")
+        Some("default")
     );
     let pc = env.get("PROMPT_COMMAND").expect("baseline PROMPT_COMMAND");
     assert!(pc.contains(r#"eval "$MINIMAL_MOTD""#));
@@ -1633,6 +1633,12 @@ fn layer_session_env_seeds_baseline_banner() {
         "blueprint is a session-filesystem fact, not an env var"
     );
     assert!(motd.contains("min init"));
+    // The mark and the package pointers come with the session shell, not
+    // with a loadout (UPOL-081).
+    assert!(motd.contains("████"), "the mark");
+    assert!(motd.contains("min add --box <pkg>"), "the add pointer");
+    assert!(motd.contains("min search <query>"), "the search pointer");
+    assert!(!motd.contains("built-in"), "{motd}");
 }
 
 /// The detach hint in the orientation banner reflects the negotiated
@@ -1667,10 +1673,9 @@ fn baseline_env_omits_loadouts_var_when_display_unknown() {
     assert!(env.contains_key("MINIMAL_SESSION_NAME"));
 }
 
-/// A composed `PROMPT_COMMAND` — a user loadout's, or the built-in
-/// default's — overrides the baseline banner trigger cleanly, while
-/// the baseline identity vars survive for that override to
-/// interpolate.
+/// A loadout's composed `PROMPT_COMMAND` overrides the baseline banner
+/// trigger cleanly, while the baseline identity vars survive for that
+/// override to interpolate.
 #[test]
 fn composed_prompt_command_overrides_baseline_banner() {
     let env = layer_session_env(

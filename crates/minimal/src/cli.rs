@@ -343,7 +343,8 @@ pub enum Command {
     /// start and min box start apply the loadouts you name with --loadout,
     /// else the ones that the default_loadouts key of the [loadouts] table
     /// in config.toml lists. With neither, min applies your loadout named
-    /// default, else the built-in default loadout.
+    /// default, when you have one. The installer writes a default loadout
+    /// when you have none.
     #[command(
         visible_alias = "loadouts",
         after_long_help = "Examples:\n  min loadout list\n  min session start --loadout <name>"
@@ -1834,8 +1835,7 @@ pub enum LoadoutCommand {
     /// Each row shows a loadout's name and description, and how many
     /// packages, variables and patches it adds. A * marks each loadout
     /// that the default_loadouts key of the [loadouts] table in config.toml
-    /// lists. The built-in default loadout is listed too, unless you have a
-    /// loadout named default. When a loadout does not load, min prints its
+    /// lists. When a loadout does not load, min prints its
     /// error on stderr, lists the other loadouts and exits with an error.
     #[command(visible_alias = "ls")]
     List(LoadoutListArgs),

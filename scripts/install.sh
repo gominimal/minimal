@@ -394,8 +394,10 @@ resolve_prefix() {
 }
 
 # The data/state/cache directory the runtime itself writes, which --purge
-# removes alongside the resolve_prefix one. Mirrors crates/paths
-# (minimal_data_dir, minimal_state_dir, minimal_cache_dir): an XDG variable
+# removes alongside the resolve_prefix one, and the config directory it reads
+# loadouts from, which --purge leaves. Mirrors crates/paths
+# (minimal_data_dir, minimal_state_dir, minimal_cache_dir,
+# minimal_config_dir): an XDG variable
 # counts only when it is an absolute path, as the XDG spec says and the runtime
 # does, and the macOS cache is ~/Library/Caches/minimal whatever XDG_CACHE_HOME
 # says, because the runtime takes it from the platform cache directory.
@@ -403,6 +405,7 @@ runtime_dir() {
     case "$1" in
         data)  _rd_xdg="${XDG_DATA_HOME:-}";  _rd_home="$HOME/.local/share" ;;
         state) _rd_xdg="${XDG_STATE_HOME:-}"; _rd_home="$HOME/.local/state" ;;
+        config) _rd_xdg="${XDG_CONFIG_HOME:-}"; _rd_home="$HOME/.config" ;;
         cache)
             if [ "$os" = darwin ]; then
                 printf '%s\n' "$HOME/Library/Caches/minimal"
@@ -2199,6 +2202,53 @@ if [ -x "$bindir/min" ]; then
 else
     row completions skipped "$(tilde "$bindir")/min not present"
 fi
+
+# --- Default loadout -------------------------------------------------------
+
+# The loadout min applies to a box started with no --loadout flag while
+# default_loadouts is empty. Written only when no `default` loadout exists in
+# either layout (default.toml or default/loadout.toml), so an upgrade keeps the
+# user's own. From then on it is the user's file: the install record does not
+# list it, so neither an upgrade nor --uninstall touches it. The text is
+# scripts/default-loadout.toml byte for byte, which install_test.sh checks.
+# A failure here is a warning: the binaries are already installed.
+install_default_loadout() {
+    _dl_dir="$(runtime_dir config)/loadouts"
+    _dl_file="$_dl_dir/default.toml"
+    for _dl_p in "$_dl_file" "$_dl_dir/default"; do
+        if [ -e "$_dl_p" ] || [ -L "$_dl_p" ]; then
+            row "default loadout" kept "$(tilde "$_dl_p")"
+            return 0
+        fi
+    done
+    if ! mkdir -p "$_dl_dir" 2>/dev/null; then
+        row "default loadout" skipped "cannot create $(tilde "$_dl_dir")"
+        return 0
+    fi
+    _dl_tmp="$_dl_dir/.default.toml.$$"
+    if cat >"$_dl_tmp" 2>/dev/null <<'DEFAULT_LOADOUT'
+# The default loadout. min applies it to a box you start with no --loadout
+# flag while [loadouts].default_loadouts in config.toml is empty. Edit it or
+# delete it. The installer writes this file only when no default loadout
+# exists, so an upgrade keeps your changes.
+description = "GitHub hosts and sign-in"
+
+# Gives the box GitHub's hosts. After you run `min auth login` on your
+# computer, new session boxes that a Box Egress Proxy serves also get your
+# GitHub token as GH_TOKEN.
+[network]
+uses = ["github"]
+DEFAULT_LOADOUT
+    then
+        if mv -f "$_dl_tmp" "$_dl_file" 2>/dev/null; then
+            row "default loadout" installed "$(tilde "$_dl_file")"
+            return 0
+        fi
+    fi
+    rm -f "$_dl_tmp" 2>/dev/null || true
+    row "default loadout" skipped "cannot write $(tilde "$_dl_file")"
+}
+install_default_loadout
 
 # --- Install record and PATH advisory --------------------------------------
 

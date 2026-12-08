@@ -108,9 +108,7 @@ impl UserComposer {
 
     /// Set the first-prompt orientation facts to emit on the composed
     /// contribution. The composer cannot derive these itself — the
-    /// display list depends on HOW the loadouts were selected (the
-    /// zero-config built-in fallback vs user files vs `--no-loadouts`),
-    /// which only the caller knows.
+    /// caller selects the loadouts and builds the display list from them.
     #[must_use]
     pub fn with_orientation(mut self, orientation: crate::core::compose::Orientation) -> Self {
         self.orientation = orientation;
@@ -290,12 +288,12 @@ mod tests {
     #[test]
     fn orientation_rides_the_wire_as_a_field_not_a_var() {
         let composer = UserComposer::new().with_orientation(crate::core::compose::Orientation {
-            loadouts_display: "default (built-in)".into(),
+            loadouts_display: "default".into(),
         });
         let (wire, _) = composer
             .compose(UserPolicy::empty(), ComposeOptions::default())
             .unwrap();
-        assert_eq!(wire.orientation.loadouts_display, "default (built-in)");
+        assert_eq!(wire.orientation.loadouts_display, "default");
         assert!(wire.vars.is_empty(), "orientation must not be a var");
 
         let (wire, _) = UserComposer::new()

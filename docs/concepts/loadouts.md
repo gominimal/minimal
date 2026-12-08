@@ -246,9 +246,9 @@ take precedence over them:
 2. One or more `--loadout NAME` applies exactly those, and the config's
    `default_loadouts` are ignored for that start.
 3. Neither flag applies the `default_loadouts` list. When that list is
-   empty, the start applies your `default` loadout, or the built-in one when
-   you have none. The built-in `default` sets a prompt and a banner. It does
-   not add packages.
+   empty, the start applies your `default` loadout when you have one. The
+   installer writes a `default` loadout that names the `github` service when
+   you have none.
 
 So the defaults are your baseline, `--loadout` is an explicit override for a
 one-off session, and `--no-loadouts` is the clean-room escape hatch.
@@ -263,16 +263,13 @@ $ min loadout ls
 
 `ls` is an alias for `min loadout list`. It lists every loadout in
 both layouts, one row per loadout, with the name, description, and a per-kind
-summary of what it contributes. It adds a row for the built-in `default`
-unless you define your own:
+summary of what it contributes:
 
 ```
-  NAME                DESCRIPTION                           CONTRIBUTES
-* dev                 helix + zellij with my dotfiles       2 pkg / 1 var / 2 patch
-  extra                                                     1 pkg / 0 var / 0 patch
-  default (built-in)  orientation banner and shaped prompt  0 pkg / 3 var / 0 patch
-
-  default (built-in) applied when no loadouts are configured
+  NAME     DESCRIPTION                      CONTRIBUTES
+  default  GitHub hosts and sign-in         0 pkg / 0 var / 0 patch
+* dev      helix + zellij with my dotfiles  2 pkg / 1 var / 2 patch
+  extra                                     1 pkg / 0 var / 0 patch
 
 * default (from `[loadouts].default_loadouts`)
 ```

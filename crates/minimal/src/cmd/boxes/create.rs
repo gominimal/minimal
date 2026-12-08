@@ -5837,8 +5837,9 @@ fn proxy_registers_box(kind: paths::HostKind, network: boxes::NetworkMode) -> bo
 }
 
 /// `facts` with [`mfile::expand::ServiceFacts::github_grant`] set for a box
-/// whose own `network.uses` is `uses` (BEP-104). With no sign-in held, a
-/// service there that gives the GitHub sign-in adds its hosts and no grant,
+/// whose own `network.uses` and selected loadouts' `network.uses` together
+/// are `uses` (BEP-104). With no sign-in held, a service there that gives
+/// the GitHub sign-in adds its hosts and no grant,
 /// so the box starts without the token. `keychain` is read only when such a
 /// service is listed and a proxy serves the box, and only the sign-in's
 /// metadata. A keychain that cannot be read leaves the grant in, so the
@@ -5860,6 +5861,29 @@ pub(crate) fn with_github_sign_in(
         facts.github_grant = sign_in_held(keychain).unwrap_or(true);
     }
     facts
+}
+
+/// The services that the selected loadouts name in `network.uses`, in
+/// selection order.
+pub(crate) fn selected_loadout_uses(selected: &SelectedLoadouts) -> Vec<String> {
+    selected
+        .layers()
+        .map(|layers| {
+            layers
+                .iter()
+                .filter_map(|layer| {
+                    layer
+                        .table
+                        .get("network")
+                        .and_then(|network| network.get("uses"))
+                        .and_then(toml::Value::as_array)
+                })
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a selected loadout names a service whose secret is a stored value,
@@ -6065,7 +6089,12 @@ pub(crate) fn check_project_with(
             proxy_serves,
             selected_need_native_store(selected),
         ),
-        &project_egress.uses,
+        &project_egress
+            .uses
+            .iter()
+            .cloned()
+            .chain(selected_loadout_uses(selected))
+            .collect::<Vec<_>>(),
         &bep::signin::HostKeychain,
     );
     let selected = SelectedLoadouts {
@@ -9655,6 +9684,21 @@ mod tests {
         assert!(selected_need_native_store(&stored));
         assert!(!selected_need_native_store(&hosts_only));
         assert!(!selected_need_native_store(&SelectedLoadouts::default()));
+    }
+
+    // BEP-104: the sign-in check reads the services the selected loadouts
+    // name, so a loadout's `github` service is decided as the box's own is.
+    #[test]
+    fn selected_loadout_uses_lists_each_loadouts_services() {
+        let selected = SelectedLoadouts {
+            loadouts: vec![
+                toml::from_str("name = \"gh\"\n[network]\nuses = [\"github\"]\n").unwrap(),
+                toml::from_str("name = \"claude\"\n[network]\nuses = [\"claude-code\"]\n").unwrap(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(selected_loadout_uses(&selected), ["github", "claude-code"]);
+        assert!(selected_loadout_uses(&SelectedLoadouts::default()).is_empty());
     }
 
     // ---- BOX-240, BOX-241, BEP-109: what a selected loadout brings ----

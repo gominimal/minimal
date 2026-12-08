@@ -462,7 +462,7 @@ mod tests {
             lifecycle_hooks: vec![],
             requested_packages: vec![],
             orientation: WireOrientation {
-                loadouts_display: "default (built-in)".into(),
+                loadouts_display: "default".into(),
             },
             entry: None,
         };

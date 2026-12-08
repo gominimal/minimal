@@ -1295,11 +1295,20 @@ fn expand_entry(
         None,
         super::box_verbs::selected_need_native_store(&selected),
     );
-    // BEP-104: the GitHub service of the box's own `uses` gives a grant only
-    // where the creation would, so the render shows what a creation does.
+    // BEP-104: the GitHub service of the box's own `uses` or a loadout's
+    // gives a grant only where the creation would, so the render shows what
+    // a creation does.
+    let uses = session_egress.as_ref().map(|egress| {
+        egress
+            .uses
+            .iter()
+            .cloned()
+            .chain(super::box_verbs::selected_loadout_uses(&selected))
+            .collect::<Vec<_>>()
+    });
     let service_facts = own_uses_facts(
         service_facts,
-        session_egress.as_ref().map(|egress| egress.uses.as_slice()),
+        uses.as_deref(),
         task_rooted,
         &bep::signin::HostKeychain,
     );
@@ -2233,8 +2242,8 @@ fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String
     }
 }
 
-/// `facts` with the GitHub grant of the box's own `uses` decided as the
-/// creation decides it (BEP-104). An entry rooted in `task`, a project type
+/// `facts` with the GitHub grant of `uses`, the box's own and its loadouts',
+/// decided as the creation decides it (BEP-104). An entry rooted in `task`, a project type
 /// that extends it included, is created on the task path, which takes no
 /// GitHub grant (#3679), and so does an entry whose `uses` was not read.
 /// `keychain` is read only for an entry the session path creates.
