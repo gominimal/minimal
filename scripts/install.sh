@@ -187,18 +187,18 @@ shq() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-# The word that runs the installed `min` in advice: bare `min` when $bindir
-# is on PATH, else its path, shell-quoted when it holds a character a shell
-# would read. A bare `min` off PATH fails, or runs another install's `min`.
+# The word that runs the installed `min` in advice: bare `min` when PATH
+# resolves `min` to $bindir/min, else its path, shell-quoted when it holds a
+# character a shell would read. A bare `min` that PATH does not resolve
+# there fails, or runs another install's `min`.
 min_word() {
-    case ":${PATH:-}:" in
-        *":$bindir:"*) printf 'min' ;;
-        *)
-            case "$bindir/min" in
-                *[!A-Za-z0-9_./+@%,:=-]*) shq "$bindir/min" ;;
-                *) printf '%s' "$bindir/min" ;;
-            esac
-            ;;
+    if [ "$(command -v min 2>/dev/null)" = "$bindir/min" ]; then
+        printf 'min'
+        return 0
+    fi
+    case "$bindir/min" in
+        *[!A-Za-z0-9_./+@%,:=-]*) shq "$bindir/min" ;;
+        *) printf '%s' "$bindir/min" ;;
     esac
 }
 
@@ -1244,10 +1244,13 @@ sessions_live_msg='daemon has active sessions'
 # box without consent. A listing that could not reach a host exits 0 but
 # leaves that host's boxes out, so it counts as a failed listing. A failed
 # `min host list` names no host to stop, so min_stop refuses with
-# $hosts_unknown_msg, with or without --force. An older `min`, without
-# `min host stop`, still gets bare `min stop`.
+# $hosts_unknown_msg, with or without --force. A `min host list` that exits 0
+# but notes named VMs it could not read may leave out a host that runs, so
+# min_stop refuses that with $hosts_incomplete_msg, with or without --force.
+# An older `min`, without `min host stop`, still gets bare `min stop`.
 boxes_unknown_msg='daemon did not list its boxes'
 hosts_unknown_msg='min host list failed'
+hosts_incomplete_msg='min host list left out named VMs'
 # What `min box list` prints on stderr for a host it could not reach.
 host_unreached_msg='its boxes are not listed'
 
@@ -1259,9 +1262,13 @@ min_has_host_stop() {
 # The local hosts that are not stopped, one name per line. A row of `min host
 # list` is `HOST PROVIDER STATE`. The header and the notes after the rows do
 # not name a provider, and the box `min` runs in (local-box) is never stopped.
-# Fails when `min host list` fails.
+# Fails when `min host list` fails, and when it notes named VMs it could not
+# read: a host left out of the listing can run.
 live_hosts() {
     _hl="$("$bindir/min" host list 2>/dev/null </dev/null)" || return 1
+    case "$_hl" in
+        *"$hosts_unlisted_msg"*) return 1 ;;
+    esac
     printf '%s\n' "$_hl" | live_host_rows
 }
 
@@ -1283,10 +1290,17 @@ min_stop() {
         "$bindir/min" stop "$@" </dev/null
         return
     fi
-    if ! _hosts="$(live_hosts)"; then
+    if ! _hl_out="$("$bindir/min" host list 2>/dev/null </dev/null)"; then
         echo "$hosts_unknown_msg" >&2
         return 1
     fi
+    case "$_hl_out" in
+        *"$hosts_unlisted_msg"*)
+            echo "$hosts_incomplete_msg" >&2
+            return 1
+            ;;
+    esac
+    _hosts="$(printf '%s\n' "$_hl_out" | live_host_rows)"
     [ -n "$_hosts" ] || return 0
     if [ "${1:-}" != --force ]; then
         # stderr rides with the JSON, so a host the listing did not reach
@@ -1466,8 +1480,8 @@ stop_running_daemon() {
                 confirm_force_stop pre "$_stop_out" || return 1
                 daemon_stop_consent=1
                 ;;
-            *"$hosts_unknown_msg"*)
-                hosts_unknown_refusal
+            *"$hosts_unknown_msg"*|*"$hosts_incomplete_msg"*)
+                hosts_unknown_refusal "$_stop_out"
                 return 1
                 ;;
         esac
@@ -1475,8 +1489,8 @@ stop_running_daemon() {
     fi
     if ! _stop_out="$(min_stop --force 2>&1)"; then
         case "$_stop_out" in
-            *"$hosts_unknown_msg"*)
-                hosts_unknown_refusal
+            *"$hosts_unknown_msg"*|*"$hosts_incomplete_msg"*)
+                hosts_unknown_refusal "$_stop_out"
                 return 1
                 ;;
         esac
@@ -1538,12 +1552,13 @@ daemon_state() {
 # daemon runs. Any other cause (a timeout, a failed handshake) can be a
 # daemon that runs and does not answer.
 daemon_unreachable_unknown() {
-    _du="$(printf '%s\n' "$1" | grep '^Server: (daemon unreachable')" || return 1
-    case "$_du" in
-        *"No such file or directory"*|*"Connection refused"*) return 1 ;;
-    esac
-    return 0
+    printf '%s\n' "$1" | grep -F "$daemon_unreachable_line" \
+        | grep -v -e 'No such file or directory' -e 'Connection refused' >/dev/null
 }
+# How `min version` opens the server line it writes to stderr when the
+# daemon does not answer.
+daemon_unreachable_line='Server: (daemon unreachable'
+
 
 # The command that shows whether a daemon runs, for advice.
 daemon_check_command() {
@@ -1592,13 +1607,19 @@ declined_stop_hint() {
     esac
 }
 
-# Why the pre-swap stop refuses when `min host list` fails: with no host
-# list, this run cannot find the daemon to stop.
+# Why the pre-swap stop refuses when `min host list` fails or leaves out
+# named VMs ($1 is what the refused stop printed): with no complete host
+# list, this run cannot find every daemon to stop.
 hosts_unknown_refused=0
 hosts_unknown_refusal() {
     hosts_unknown_refused=1
     say ""
-    say "warning: 'min host list' failed, so this run cannot find the daemon to stop."
+    case "${1:-}" in
+        *"$hosts_incomplete_msg"*)
+            say "warning: 'min host list' left out named VMs it could not read, so this run cannot find every daemon to stop." ;;
+        *)
+            say "warning: 'min host list' failed, so this run cannot find the daemon to stop." ;;
+    esac
     say "run $(cmdq "$(min_word) host list") to see why."
 }
 

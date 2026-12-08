@@ -3512,6 +3512,50 @@ case_uninstall() {
     want_ok "the advice names the shell-quoted min path (#1143)" \
         grep -qxF "the stop failed. Run \"'$HUFQ/bin/min' stop --force\", then run the uninstall again." "$OUT"
 
+    # A `min host list` that exits 0 but notes named VMs it could not read
+    # may leave out a host that runs. No stop fails here: the stop itself
+    # refuses on the incomplete listing, and the uninstall aborts and keeps
+    # `min`, with or without --force-stop (#1143).
+    for _hl_args in "" --force-stop; do
+        HUIL="$root/huil${_hl_args}"; mkdir -p "$HUIL"
+        run "uil_install${_hl_args}" "$HUIL"
+        write_min_stub "$HUIL/bin/min" host-stop
+        : >"$HUIL/hostlist.unlisted"
+        rm -f "$HUIL/stop.calls"
+        # shellcheck disable=SC2086 # empty or one word on purpose
+        run "uil_incomplete${_hl_args}" "$HUIL" --uninstall $_hl_args
+        check 1 "$rc" "an incomplete host listing aborts the uninstall ${_hl_args:-graceful} (#1143)"
+        want_ok "the incomplete-listing refusal says why ${_hl_args:-graceful} (#1143)" \
+            grep -qxF "warning: 'min host list' left out named VMs it could not read, so this run cannot find every daemon to stop." "$OUT"
+        want_ok "the incomplete-listing refusal names the listing ${_hl_args:-graceful} (#1143)" \
+            grep -qxF "run '$HUIL/bin/min host list' to see why." "$OUT"
+        want_ok "the incomplete-listing abort says it cannot tell ${_hl_args:-graceful} (#1143)" \
+            grep -qxF "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs." "$OUT"
+        want_err "no host is stopped on an incomplete listing ${_hl_args:-graceful} (#1143)" \
+            test -e "$HUIL/stop.calls"
+        want_ok "min is kept on an incomplete listing ${_hl_args:-graceful} (#1143)" \
+            test -f "$HUIL/bin/min"
+    done
+
+    # A `min` earlier on PATH shadows the installed one: the advice names the
+    # installed `min` by its path, not a bare `min` that runs the other one
+    # (#1143). The same run without the shadow names bare `min` (HUFW).
+    HUSH="$root/hush"; mkdir -p "$HUSH" "$root/shadow-bin"
+    printf '#!/bin/sh\necho "another min" >&2\nexit 1\n' >"$root/shadow-bin/min"
+    chmod +x "$root/shadow-bin/min"
+    run ush_install "$HUSH"
+    : >"$HUSH/stopforce.fail"
+    printf 'running\n' >"$HUSH/daemon.running"
+    rm -f "$HUSH/stop.calls"
+    EXTRA_BIN="$root/shadow-bin"
+    BIN_ON_PATH=1
+    run ush_shadowed "$HUSH" --uninstall --force-stop
+    BIN_ON_PATH=
+    EXTRA_BIN=
+    check 1 "$rc" "an uninstall with a shadowed min aborts on a stuck daemon (#1143)"
+    want_ok "the advice names the installed min by path when another shadows it (#1143)" \
+        grep -qxF "the stop failed. Run '$HUSH/bin/min stop --force', then run the uninstall again." "$OUT"
+
     # A dry run whose host listing fails cannot tell whether a daemon runs,
     # and says so instead of claiming a stop or staying silent (#1143).
     HUFD="$root/hufd"; mkdir -p "$HUFD"
@@ -6040,7 +6084,10 @@ case "${1:-}" in
             state_archive_refuses_short_space refuses_0_7_over_0_8_state \
             refuses_0_7_after_uninstall \
             shim_links_removed; do
+            # Each case's wall time, so a CI log shows which case is slow.
+            _c_start="$(date +%s)"
             case_for "$_c"
+            printf '# case %s: %ss\n' "$_c" "$(( $(date +%s) - _c_start ))"
         done
         ;;
     # A case can be named with its function's case_ prefix too.
