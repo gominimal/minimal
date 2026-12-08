@@ -1757,6 +1757,18 @@ fn project_secrets_table(project: &camino::Utf8Path, entry: Option<&str>) -> Str
         )
 }
 
+/// Where the entry `entry` of the project sets `network.bep`, as a refusal
+/// names it. The `min box start` default when the entry does not expand.
+fn project_network_bep_table(project: &camino::Utf8Path, entry: Option<&str>) -> String {
+    session_box_expansion(project, entry, true, &SelectedLoadouts::default())
+        .ok()
+        .flatten()
+        .map_or_else(
+            || boxes::core::bep::BepTables::SESSION.network_bep.to_owned(),
+            |expanded| expanded.network_bep_table,
+        )
+}
+
 /// The table that declares the expanded spec's `secrets`, for the store
 /// refusals. A project Box Type's `defaults` is named as its own table,
 /// `[box_types.<name>.defaults.secrets]`. Every other layer is named as
@@ -3031,6 +3043,8 @@ pub(crate) struct BoxEntryExpansion {
     /// Where the entry's `secrets` are declared, as a refusal names it
     /// ([`secrets_table`]).
     pub(crate) secrets_table: String,
+    /// The layer that set the entry's `network.bep`, as a refusal names it.
+    pub(crate) network_bep_table: String,
     /// The `[network]` of each selected loadout (BOX-239), which the client
     /// joins to the egress after the last layer (BOX-240).
     pub(crate) loadout_network: Vec<mfile::expand::LoadoutNetwork>,
@@ -3433,12 +3447,15 @@ pub(crate) fn box_entry(
         .map(|(box_type, _)| box_type.clone())
         .collect();
     let secrets_table = secrets_table(&full.report, &entry, bytes);
+    let network_bep_table =
+        crate::cmd::box_spec::setting_table(&full.report, &entry, "network.bep", "network.bep");
     Ok(BoxEntryExpansion {
         wire,
         spec: full.spec,
         report: full.report,
         type_chain,
         secrets_table,
+        network_bep_table,
         loadout_network: full.loadout_network,
         loadout_services: full.loadout_services,
         derived_grants: full.derived_grants,
@@ -3781,7 +3798,9 @@ fn put_store_upstreams(policy: &mut boxes::BoxPolicy, accepted: &boxes::core::be
 /// run with exit 3 (`main.rs`). Every host today is un-enrolled.
 /// `box_zone_resolver` is [`host_resolves_box_names`] for this host and
 /// box (BEP-017). `trusted_cas` says whether the box trusts CAs of its
-/// own, which a trust variable the spec sets also shadows.
+/// own, which a trust variable the spec sets also shadows. `tables` are the
+/// tables a refusal names: the ones that set the entry's grants and its
+/// proxy settings.
 #[allow(clippy::too_many_arguments)]
 fn refuse_unhonourable_grants(
     network: boxes::NetworkMode,
@@ -3792,8 +3811,9 @@ fn refuse_unhonourable_grants(
     box_zone_resolver: bool,
     spec_env: &[String],
     trusted_cas: bool,
+    tables: boxes::core::bep::BepTables<'_>,
 ) -> Result<Vec<boxes::core::bep::BepWarning>, anyhow::Error> {
-    use boxes::core::bep::{ActivationSpec, BepTables, HostFacts, check_activation};
+    use boxes::core::bep::{ActivationSpec, HostFacts, check_activation};
     let hosts: Vec<&str> = bep::module::GITHUB
         .hosts
         .iter()
@@ -3804,9 +3824,7 @@ fn refuse_unhonourable_grants(
         egress,
         bep: settings,
         secrets,
-        // `min box start` reads the grants and the proxy settings from
-        // `[defaults.session]`, so its refusals name those tables.
-        tables: BepTables::SESSION,
+        tables,
     };
     // BEP-057: the client configuration's acknowledgement, the same one
     // `min box spec` reads, so the preview and the start agree.
@@ -4308,11 +4326,13 @@ pub(crate) fn proxy_log_path(minimal_dir: Option<&std::path::Path>) -> Option<st
 /// `gatehouse_unenrolled_node` (Gatehouse §6.2). Only on a host that has
 /// one is a grant with no held sign-in refused with
 /// `github_sign_in_required` (BEP-003). Only the sign-in item's metadata
-/// is read, and nothing asks for a sign-in.
+/// is read, and nothing asks for a sign-in. `table` is where the grants
+/// are declared, which the refusal names.
 pub(crate) fn check_github_grants(
     secrets: &boxes::core::bep::SecretGrants,
     proxy_absence: Option<boxes::core::bep::ProxyAbsence>,
     keychain: &dyn bep::signin::Keychain,
+    table: &str,
 ) -> Result<Vec<String>, anyhow::Error> {
     let grants = github_grant_names(secrets);
     if grants.is_empty() {
@@ -4329,13 +4349,7 @@ pub(crate) fn check_github_grants(
         }
         .into());
     }
-    // `min box start` reads the grants from `[defaults.session]`
-    // (`project_bep_and_grants`), so its refusal names that table.
-    boxes::core::bep::require_proxy(
-        secrets,
-        proxy_absence,
-        Some(boxes::core::bep::SESSION_SECRETS_TABLE),
-    )?;
+    boxes::core::bep::require_proxy(secrets, proxy_absence, Some(table))?;
     let signed_in = sign_in_held(keychain)?;
     boxes::core::bep::require_sign_in(secrets, signed_in)?;
     Ok(grants)
@@ -4351,18 +4365,25 @@ pub(crate) fn grant_box_facts(
     box_id: Option<String>,
     network: boxes::NetworkMode,
 ) -> Result<Option<(String, bep::boxes::Stance)>, boxes::core::bep::ActivationRefused> {
-    proxy_box_facts(grants, &[], box_id, network)
+    proxy_box_facts(
+        grants,
+        &[],
+        box_id,
+        network,
+        boxes::core::bep::SESSION_SECRETS_TABLE,
+    )
 }
 
 /// `grant_box_facts` for a box with the GitHub grants `github_grants` and
 /// the store references `stores`. A refusal names every one of them, and
 /// names them as secrets, not as GitHub grants, when any is a store
-/// reference.
+/// reference, and names `table` as where they are declared.
 fn proxy_box_facts(
     github_grants: &[String],
     stores: &[crate::mint::StoreGrant],
     box_id: Option<String>,
     network: boxes::NetworkMode,
+    table: &str,
 ) -> Result<Option<(String, bep::boxes::Stance)>, boxes::core::bep::ActivationRefused> {
     let grants = proxy_grant_names(github_grants, stores);
     if grants.is_empty() {
@@ -4374,8 +4395,7 @@ fn proxy_box_facts(
             grants,
             !stores.is_empty(),
             boxes::core::bep::ProxyAbsence::NotServed,
-            // The grants come from `[defaults.session]`, as above.
-            Some(boxes::core::bep::SESSION_SECRETS_TABLE.to_owned()),
+            Some(table.to_owned()),
         )),
     }
 }
@@ -4578,7 +4598,16 @@ fn mint_grants(
         ControlClient, GrantBox, MintError, ProxyRegistration, StoreOnlyMintError,
         local_client_key_at, mint_and_register, mint_store_members,
     };
-    let Some((box_id, stance)) = proxy_box_facts(&grants, stores, box_id, network)? else {
+    // `activate_box` runs this check with the entry's own table before it
+    // mints, so the default table names the grants of a dashboard create.
+    let Some((box_id, stance)) = proxy_box_facts(
+        &grants,
+        stores,
+        box_id,
+        network,
+        boxes::core::bep::SESSION_SECRETS_TABLE,
+    )?
+    else {
         return Ok(MintedGrants {
             minted: Vec::new(),
             root_certificate: None,
@@ -6375,6 +6404,10 @@ pub(crate) fn check_project_with(
         && (!crate::config::client_trusted_cas(global)?.is_empty()
             || session_box_expansion(project, entry, true, &SelectedLoadouts::default())?
                 .is_some_and(|expanded| !crate::trusted_cas::spec_pems(&expanded.spec).is_empty()));
+    // The tables the entry's grants and proxy settings are declared in,
+    // which every refusal below names.
+    let secrets_table = project_secrets_table(project, entry);
+    let network_bep_table = project_network_bep_table(project, entry);
     refuse_unhonourable_grants(
         network,
         policy.egress.as_ref(),
@@ -6384,6 +6417,10 @@ pub(crate) fn check_project_with(
         box_zone_resolver,
         &project_env,
         trusted_cas,
+        boxes::core::bep::BepTables {
+            secrets: &secrets_table,
+            network_bep: &network_bep_table,
+        },
     )?;
     // BEP-034/035/036: each store reference needs a rule that admits
     // it, inside the box's egress, before anything is created.
@@ -6399,7 +6436,7 @@ pub(crate) fn check_project_with(
         policy.egress.as_ref(),
         can_ask,
         store,
-        &project_secrets_table(project, entry),
+        &secrets_table,
     )?;
     let store_grants = store_grants(&project_secrets, &accepted_store_rules)?;
     // BEP-062: a `dns` or `both` box resolves each accepted rule's
@@ -6408,8 +6445,12 @@ pub(crate) fn check_project_with(
     // Gatehouse §6.2, BEP-003: a GitHub grant needs a node-local
     // proxy, and then a held sign-in. Only the item's metadata is
     // read, and nothing asks for a sign-in.
-    let github_grants =
-        check_github_grants(&project_secrets, proxy.absence(global), &*proxy.keychain)?;
+    let github_grants = check_github_grants(
+        &project_secrets,
+        proxy.absence(global),
+        &*proxy.keychain,
+        &secrets_table,
+    )?;
     // BEP-105, BEP-108: the credentials the box would hold are approved for
     // this project, after every check that the user holds each one, so
     // nobody is asked to approve a credential that is then refused.
@@ -6430,7 +6471,7 @@ pub(crate) fn check_project_with(
         &project_secrets,
         loadout_expansion.as_ref(),
         uses_layer.as_deref(),
-        &project_secrets_table(project, entry),
+        &secrets_table,
     );
     approve_credentials(
         global,
@@ -7046,6 +7087,7 @@ pub(crate) async fn activate_box(
         &store_grants,
         registered_id.map(|box_id| box_id.to_string()),
         request.config.network,
+        &project_secrets_table(&utf8_path, options.entry.as_deref()),
     ) {
         withdraw_box_row(
             control_sock.clone(),
@@ -8479,8 +8521,13 @@ mod tests {
         let keychain = bep::signin::MemoryKeychain::default();
         for name in ["X=1; touch /tmp/owned #", "gh_token", "1TOKEN"] {
             let secrets = boxes::core::bep::SecretGrants::from([(name.to_string(), grant.clone())]);
-            let error = check_github_grants(&secrets, Some(ProxyAbsence::NotServed), &keychain)
-                .expect_err("a name that is not a variable name is refused");
+            let error = check_github_grants(
+                &secrets,
+                Some(ProxyAbsence::NotServed),
+                &keychain,
+                boxes::core::bep::SESSION_SECRETS_TABLE,
+            )
+            .expect_err("a name that is not a variable name is refused");
             assert_eq!(
                 error.downcast_ref::<GrantNotDelivered>(),
                 Some(&GrantNotDelivered::InvalidName {
@@ -8491,9 +8538,14 @@ mod tests {
         }
         let secrets = boxes::core::bep::SecretGrants::from([("X=1; cmd #".to_string(), grant)]);
         assert_eq!(
-            check_github_grants(&secrets, Some(ProxyAbsence::NotServed), &keychain)
-                .unwrap_err()
-                .to_string(),
+            check_github_grants(
+                &secrets,
+                Some(ProxyAbsence::NotServed),
+                &keychain,
+                boxes::core::bep::SESSION_SECRETS_TABLE
+            )
+            .unwrap_err()
+            .to_string(),
             "Cannot create the box: the secret \"X=1; cmd #\" in [defaults.session.secrets] \
              in minimal.toml is not a valid environment variable name. A name uses only \
              capital letters, digits and underscores, and does not start with a digit. \
@@ -9039,6 +9091,7 @@ mod tests {
             &[],
             Some(id.to_string()),
             boxes::NetworkMode::HostNet,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
         )
         .expect("a host_ip grant box with an id is served");
         assert_eq!(
@@ -9066,6 +9119,7 @@ mod tests {
             &[],
             None,
             boxes::NetworkMode::HostNet,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
         )
         .expect_err("no box id, so no proxy serves the box");
         assert!(
@@ -9156,6 +9210,7 @@ mod tests {
                 false,
                 &spec_env,
                 false,
+                boxes::core::bep::BepTables::SESSION,
             )
             .expect_err("refused for the egress");
             let refused = err
@@ -9211,6 +9266,7 @@ mod tests {
                 false,
                 &spec_env,
                 false,
+                boxes::core::bep::BepTables::SESSION,
             )
             .expect("accepted")
             .iter()
@@ -9252,6 +9308,7 @@ mod tests {
             false,
             &spec_env,
             false,
+            boxes::core::bep::BepTables::SESSION,
         )
         .expect("accepted");
     }
@@ -10054,6 +10111,81 @@ mod tests {
         assert!(!cover(&["10.0.0.0/8"], "not a subnet"));
     }
 
+    /// The checks of the entry `dev` of a project whose `minimal.toml` is
+    /// `toml`, on a host where no proxy serves boxes.
+    fn check_dev_with_no_proxy(toml: &str) -> anyhow::Error {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(config.path().join("minimal")).unwrap();
+        let root =
+            camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(project.path()).unwrap())
+                .unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(config.path().to_path_buf()),
+            no_input: true,
+            ..Default::default()
+        };
+        check_project_with(
+            &global,
+            &mut crate::cli::ActivateArgs::unflagged(),
+            &root,
+            Some("dev"),
+            None,
+            (Vec::new(), None),
+            ProjectPrompts::Terminal,
+            &EveryItemStore,
+            &SelectedLoadouts::default(),
+            None,
+            &ProxyHost {
+                identity: None,
+                control: None,
+                ..ProxyHost::this_host()
+            },
+        )
+        .expect_err("refused")
+    }
+
+    // A refusal names the table of the entry that declares the grant or
+    // the proxy setting, not `[defaults.session]`.
+    #[test]
+    fn grant_refusals_name_the_entrys_own_tables() {
+        let err = check_dev_with_no_proxy(
+            "[sessions.dev]\nnetwork = { mode = \"host_ip\", bep = { steering = \"proxy_env\" } }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\n",
+        );
+        let refused = err
+            .downcast_ref::<boxes::core::bep::ActivationRefused>()
+            .expect("a grant refusal");
+        assert_eq!(
+            refused.refusals[0].code(),
+            Some(boxes::core::bep::GATEHOUSE_UNENROLLED_NODE)
+        );
+        assert_eq!(refused.exit_code(), 5);
+        assert!(
+            err.to_string().ends_with(
+                "To create the box without the grant, remove GH_TOKEN from \
+                 [sessions.dev.secrets] in minimal.toml."
+            ),
+            "{err}"
+        );
+
+        let err = check_dev_with_no_proxy(
+            "[sessions.dev]\nnetwork = { mode = \"host_ip\", \
+             bep = { steering = \"off\", proxy_env = true } }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\n",
+        );
+        assert!(
+            err.to_string().contains(
+                "This box sets steering = \"off\" and proxy_env = true in \
+                 [sessions.dev.network.bep] in minimal.toml."
+            ),
+            "{err}"
+        );
+    }
+
     // ---- BEP-109: a selected loadout's service, through the checks ----
 
     /// A loadout named `tool` that names `uses` in its `[network]`.
@@ -10830,6 +10962,7 @@ mod tests {
             false,
             &[],
             false,
+            boxes::core::bep::BepTables::SESSION,
         )
         .expect_err("refused");
         let refused = err
@@ -10950,6 +11083,7 @@ mod tests {
                     resolver,
                     &spec_env,
                     false,
+                    boxes::core::bep::BepTables::SESSION,
                 );
                 // `min box spec` reads the same fact for this host.
                 let rules = boxes::core::bep::StoreRules::new();
@@ -11029,6 +11163,7 @@ mod tests {
                         resolver,
                         &spec_env,
                         false,
+                        boxes::core::bep::BepTables::SESSION,
                     );
                     let rules = boxes::core::bep::StoreRules::new();
                     let mut out = Vec::new();
@@ -11148,6 +11283,7 @@ mod tests {
             resolver,
             &spec_env,
             false,
+            boxes::core::bep::BepTables::SESSION,
         )
         .and_then(|_| {
             check_store_grants(
@@ -11414,9 +11550,15 @@ mod tests {
         )
         .expect("the rule accepts both references");
         let stores = store_grants(&secrets, &accepted).expect("each rule has a form");
-        let refused = proxy_box_facts(&[], &stores, None, boxes::NetworkMode::OwnIp)
-            .expect_err("no box id, so no proxy serves the box")
-            .to_string();
+        let refused = proxy_box_facts(
+            &[],
+            &stores,
+            None,
+            boxes::NetworkMode::OwnIp,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .expect_err("no box id, so no proxy serves the box")
+        .to_string();
         assert!(
             refused.starts_with(
                 "Cannot create the box: it declares the secret OPENAI_KEY, ZZ_KEY, and "
@@ -11424,9 +11566,15 @@ mod tests {
             "{refused}"
         );
         assert!(!refused.contains("GitHub"), "{refused}");
-        let refused = proxy_box_facts(&["GH_TOKEN".into()], &[], None, boxes::NetworkMode::OwnIp)
-            .expect_err("no box id, so no proxy serves the box")
-            .to_string();
+        let refused = proxy_box_facts(
+            &["GH_TOKEN".into()],
+            &[],
+            None,
+            boxes::NetworkMode::OwnIp,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .expect_err("no box id, so no proxy serves the box")
+        .to_string();
         assert!(
             refused
                 .starts_with("Cannot create the box: it declares the GitHub grant GH_TOKEN, and "),

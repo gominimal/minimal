@@ -8194,8 +8194,13 @@ mod mint_tests {
                 last_error: Some(reason.to_owned()),
             })
         );
-        let err =
-            crate::cmd::check_github_grants(&github_secrets(), absence, &signed_in()).unwrap_err();
+        let err = crate::cmd::check_github_grants(
+            &github_secrets(),
+            absence,
+            &signed_in(),
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .unwrap_err();
         let refused = refusal(&err);
         assert_eq!(refused.exit_code(), 5);
         assert_eq!(
@@ -8356,8 +8361,13 @@ mod mint_tests {
                 path: Some(binary.clone())
             })
         );
-        let err =
-            crate::cmd::check_github_grants(&github_secrets(), absence, &signed_in()).unwrap_err();
+        let err = crate::cmd::check_github_grants(
+            &github_secrets(),
+            absence,
+            &signed_in(),
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .unwrap_err();
         let refused = refusal(&err);
         assert_eq!(
             refused.refusals[0].code(),
@@ -8388,6 +8398,7 @@ mod mint_tests {
                 None,
             ),
             &signed_in(),
+            boxes::core::bep::SESSION_SECRETS_TABLE,
         )
         .unwrap_err();
         assert_eq!(
@@ -8412,8 +8423,13 @@ mod mint_tests {
                 path: "bin/bep".into()
             })
         );
-        let err =
-            crate::cmd::check_github_grants(&github_secrets(), absence, &signed_in()).unwrap_err();
+        let err = crate::cmd::check_github_grants(
+            &github_secrets(),
+            absence,
+            &signed_in(),
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .unwrap_err();
         let refused = refusal(&err);
         assert_eq!(refused.exit_code(), 5);
         assert_eq!(
@@ -8442,8 +8458,13 @@ mod mint_tests {
                 last_error: None
             })
         );
-        let err =
-            crate::cmd::check_github_grants(&github_secrets(), absence, &signed_in()).unwrap_err();
+        let err = crate::cmd::check_github_grants(
+            &github_secrets(),
+            absence,
+            &signed_in(),
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .unwrap_err();
         let refused = refusal(&err);
         assert_eq!(refused.exit_code(), 5);
         assert_eq!(
@@ -8473,8 +8494,13 @@ mod mint_tests {
                 last_error: None
             })
         );
-        let err =
-            crate::cmd::check_github_grants(&github_secrets(), absence, &signed_in()).unwrap_err();
+        let err = crate::cmd::check_github_grants(
+            &github_secrets(),
+            absence,
+            &signed_in(),
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .unwrap_err();
         let refused = refusal(&err);
         assert_eq!(refused.exit_code(), 5);
         assert_eq!(
@@ -8494,6 +8520,7 @@ mod mint_tests {
             &github_secrets(),
             Some(ProxyAbsence::NotInstalled { path: None }),
             &MemoryKeychain::default(),
+            boxes::core::bep::SESSION_SECRETS_TABLE,
         )
         .unwrap_err();
         assert_eq!(
@@ -8510,9 +8537,13 @@ mod mint_tests {
             crate::cmd::proxy_absence(Some(&identity), Some(&control), Ok(binary), Some(log)),
             None
         );
-        let err =
-            crate::cmd::check_github_grants(&github_secrets(), None, &MemoryKeychain::default())
-                .unwrap_err();
+        let err = crate::cmd::check_github_grants(
+            &github_secrets(),
+            None,
+            &MemoryKeychain::default(),
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .unwrap_err();
         let refused = refusal(&err);
         assert_eq!(
             refused.refusals[0].code(),
@@ -8522,14 +8553,21 @@ mod mint_tests {
         // With a proxy and a sign-in, the grants pass. A box with no GitHub
         // grant is never refused.
         assert_eq!(
-            crate::cmd::check_github_grants(&github_secrets(), None, &signed_in()).unwrap(),
+            crate::cmd::check_github_grants(
+                &github_secrets(),
+                None,
+                &signed_in(),
+                boxes::core::bep::SESSION_SECRETS_TABLE
+            )
+            .unwrap(),
             ["GH_TOKEN"]
         );
         assert!(
             crate::cmd::check_github_grants(
                 &Default::default(),
                 Some(ProxyAbsence::NotServed),
-                &MemoryKeychain::default()
+                &MemoryKeychain::default(),
+                boxes::core::bep::SESSION_SECRETS_TABLE,
             )
             .unwrap()
             .is_empty()
