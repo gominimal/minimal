@@ -7738,6 +7738,173 @@ fn sealed_value_reaches_the_shell_launch_environment() {
     );
 }
 
+/// The environment an argv entrypoint starts with, built in the order
+/// `launch_host` and `SandboxLauncher::launch` build it: the proxy variables,
+/// then the sealed values, join the connection layer; the git helper pairs
+/// follow them; the layers stack; the trust variables go under all of them;
+/// and the run's own variables are set on the command last. A real launch
+/// needs packages the unit-test host cannot build, so the order is followed
+/// here step by step over the same functions.
+fn argv_entrypoint_env(
+    record: &boxes::Record,
+    mut attach_env: AttachEnv,
+    composition_vars: Vec<(String, String)>,
+    home: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    place_launch_proxy_env(
+        &mut attach_env,
+        record,
+        paths::HostKind::Minvmd,
+        &launch_proxy_env(record, switch::DEFAULT_SUBNET, paths::HostKind::Minvmd),
+    );
+    place_launch_deliveries(&mut attach_env, record.id, &launch_deliveries(record));
+    let mut connection = attach_env.connection;
+    let first = composition_vars
+        .iter()
+        .chain(&connection)
+        .rev()
+        .find(|(key, _)| key == "GIT_CONFIG_COUNT")
+        .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
+    let sealed = connection
+        .iter()
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>();
+    let git_env = crate::box_actor::bep_git_helper::launch_git_config_env(home, first, sealed);
+    connection.extend(git_env);
+    let mut env = layer_session_env(
+        session_baseline_env("box-1", None),
+        attach_env.inherited,
+        composition_vars,
+        connection,
+    )
+    .into_iter()
+    .collect::<std::collections::BTreeMap<_, _>>();
+    layer_trust_env(&mut env, !record.infrastructure_cas.is_empty(), true);
+    for (key, value) in attach_env.entrypoint {
+        env.insert(key, value);
+    }
+    env
+}
+
+/// What a box's argv entrypoint on pipes gets: the grant's sealed value, the
+/// proxy variables, the trust store's variables and the git helper pairs, as
+/// the box's login shell gets them. A run variable is set on the command
+/// after them, so a run variable named `HTTPS_PROXY` replaces the box's
+/// proxy address. A name the run drops leaves only the run's own value: a
+/// graph stack's `build_env_vars` value of that name reaches the argv
+/// through the composition.
+#[test]
+fn an_argv_entrypoint_gets_the_box_connection_environment() {
+    use crate::box_actor::entrypoint_env;
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+    use std::sync::Arc;
+
+    const SEALED: &str = "v1.sealed-to-this-host";
+    let mut spec = BoxSpec::for_session(None, SpecFlags::default());
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "env".to_string(),
+    ]);
+    spec.pty_enabled = false;
+    spec.lifetime = mfile::spec::Lifetime::UntilComplete;
+    let launch = LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    };
+    let entrypoint = launch.entrypoint().unwrap();
+    assert!(launch.runs_on_pipes(&entrypoint), "{entrypoint:?}");
+    let LaunchEntrypoint::Argv { program, args } = entrypoint else {
+        panic!("an argv entrypoint: {entrypoint:?}");
+    };
+
+    let mut record = super::proxy_env_tests::record(
+        boxes::NetworkMode::OwnIp,
+        Some(super::proxy_env_tests::steering(
+            boxes::core::bep::Steering::ProxyEnv,
+        )),
+    );
+    let delivery = boxes::SealedDelivery {
+        variable: "GH_TOKEN".to_string(),
+        sealed: SEALED.to_string(),
+    };
+    record.sealed_deliveries = vec![delivery.clone()];
+    record.infrastructure_cas = vec!["anchor".to_string()];
+    let home = tempfile::tempdir().unwrap();
+    crate::box_actor::bep_git_helper::install(home.path(), &[delivery]).unwrap();
+
+    let id = boxes::SessionId::mint();
+    entrypoint_env::stage(
+        id,
+        vec![
+            ("RUN_VAR".to_string(), "from-the-run".to_string()),
+            (
+                "HTTPS_PROXY".to_string(),
+                "http://from-the-run:1".to_string(),
+            ),
+            ("STACK_VAR".to_string(), "from-the-run".to_string()),
+        ],
+        None,
+        std::collections::BTreeSet::from(["STACK_VAR".to_string()]),
+    );
+    let (run_vars, dropped) = entrypoint_env::take(&id).expect("the run staged its variables");
+    assert!(dropped.contains("STACK_VAR"));
+    let env = argv_entrypoint_env(
+        &record,
+        AttachEnv {
+            inherited: vec![("LANG".to_string(), "C.UTF-8".to_string())],
+            connection: vec![],
+            entrypoint: run_vars,
+        },
+        vec![("STACK_VAR".to_string(), "from-the-stack".to_string())],
+        home.path(),
+    );
+
+    let output = std::process::Command::new(&program)
+        .args(&args)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .expect("the argv runs");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let seen = |name: &str| {
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .map(str::to_string)
+    };
+
+    assert_eq!(seen("GH_TOKEN").as_deref(), Some(SEALED), "{stdout}");
+    assert_eq!(seen("SSL_CERT_FILE").as_deref(), Some(BOX_CA_BUNDLE));
+    assert_eq!(seen("NODE_EXTRA_CA_CERTS").as_deref(), Some(BOX_CAS));
+    assert_eq!(
+        seen("HTTP_PROXY").as_deref(),
+        Some("http://100.64.255.252:8118")
+    );
+    assert_eq!(seen("NODE_USE_ENV_PROXY").as_deref(), Some("1"));
+    let hosts = crate::box_actor::bep_git_helper::grant_hosts();
+    assert_eq!(
+        seen("GIT_CONFIG_COUNT"),
+        Some((hosts.len() * 2).to_string()),
+        "{stdout}"
+    );
+    assert!(seen("GIT_CONFIG_KEY_0").is_some(), "{stdout}");
+    assert!(seen("GIT_CONFIG_VALUE_0").is_some(), "{stdout}");
+    assert_eq!(seen("LANG").as_deref(), Some("C.UTF-8"));
+    assert_eq!(seen("RUN_VAR").as_deref(), Some("from-the-run"));
+
+    // The run's variables are set after the box's, so the run's value wins.
+    assert_eq!(
+        seen("HTTPS_PROXY").as_deref(),
+        Some("http://from-the-run:1"),
+        "{stdout}"
+    );
+    // The run drops only its own value of a name. The stack's value comes
+    // through the composition.
+    assert_eq!(seen("STACK_VAR").as_deref(), Some("from-the-stack"));
+}
+
 // BEP-011: a box with added CAs and its own bundle gets the three
 // trust variables, at its own bundle and its CA file. A box whose packages ship no
 // bundle gets NODE_EXTRA_CA_CERTS alone, so a tool that reads the bundle

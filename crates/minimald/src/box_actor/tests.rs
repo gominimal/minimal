@@ -17736,6 +17736,167 @@ async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "fast-err\n");
 }
 
+/// Runs `min task run check` against task box `id` with no stdin, and
+/// returns what the run gave back.
+async fn run_task_box(client: &mut TestClient, id: SessionId) -> crate::test_harness::ExecOutcome {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        client.exec(
+            &[(crate::MINIMAL_SESSION_ID_ENV, &id.to_string())],
+            false,
+            &task_box_run_request(),
+            b"",
+        ),
+    )
+    .await
+    .expect("the run ends when the entrypoint ends")
+    .expect("the daemon takes the run")
+}
+
+// T43: an entrypoint that a signal ends has no exit code of its own. The
+// sandbox reports such an end as 125, the box keeps `exited` with 125, and
+// the run returns 125.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_entrypoint_a_signal_ends_returns_125() {
+    use boxes::core::record::{ExitEnding, RecordState};
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["/bin/sh", "-c", "kill -9 $$"]).await;
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(outcome.exit_status, Some(125), "{outcome:?}");
+    let manager = server.state.sessions_manager().await;
+    let record = record_once_exited(&manager, id).await;
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Exited(ExitEnding::Exit { exit_code: 125 })
+    );
+}
+
+// T43, BOX-013: a stop of a task box while a run relays its entrypoint ends
+// the box as `stopped` with the signal, and the run returns 128 + signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_task_run_records_stopped_with_its_signal() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let log = crate::test_harness::captured_log();
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["/bin/sh", "-c", "sleep 600"]).await;
+
+    let run = crate::traced::spawn(async move { run_task_box(&mut client, id).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !log
+            .contents()
+            .contains("task box: the run relays the box's entrypoint")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the run relays the box's entrypoint");
+
+    let mut stopper = server.connect().await;
+    stop_box(&mut stopper, id).await;
+    let outcome = run.await.expect("the run does not panic");
+
+    let manager = server.state.sessions_manager().await;
+    let record = manager
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("a stopped box keeps its record");
+    let signal = libc::SIGKILL;
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Stopped(StopEnding::Signalled { signal })
+    );
+    assert_eq!(record.signal, Some(signal));
+    assert_eq!(
+        outcome.exit_status,
+        Some(128 + u32::try_from(signal).unwrap()),
+        "{outcome:?}"
+    );
+}
+
+// T43, BOX-155: a run hands back the entrypoint's stdout and stderr as two
+// streams, byte for byte: no newline is added to a last partial line, and
+// bytes that are not UTF-8 pass unchanged. The box's output log keeps the
+// same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(
+        &mut client,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf 'out-1'; printf 'err-1' >&2; printf '\000\377\001'; printf 'err-2' >&2",
+        ],
+    )
+    .await;
+    let manager = server.state.sessions_manager().await;
+    let paths = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves")
+        .paths()
+        .await
+        .unwrap();
+    let log_path = boxes::store::BoxDir::for_tree(&paths.working)
+        .expect("the box's tree is in the store")
+        .log_path();
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(outcome.exit_status, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stdout, b"out-1\x00\xff\x01");
+    assert_eq!(outcome.stderr, b"err-1err-2");
+
+    record_once_exited(&manager, id).await;
+    let logged = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let logged = std::fs::read(log_path.as_utf8_path()).unwrap_or_default();
+            if logged.windows(5).any(|w| w == b"err-2") {
+                return logged;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the log holds the entrypoint's output");
+    assert_eq!(
+        logged.len(),
+        b"out-1\x00\xff\x01err-1err-2".len(),
+        "{logged:?}"
+    );
+    assert!(
+        logged.windows(8).any(|w| w == b"out-1\x00\xff\x01"),
+        "{logged:?}"
+    );
+    assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
+}
+
+// T43: a task box whose entrypoint cannot launch fails the run with exit 1
+// and the spawn-failure line on stderr, which carries the launcher's own
+// error after the actor's `session spawn:` prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_entrypoint_cannot_launch_says_the_spawn_failed() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["/nonexistent/task-program"]).await;
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(outcome.exit_status, Some(1), "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stderr),
+        "failed to spawn process: session spawn: No such file or directory (os error 2)\n"
+    );
+}
+
 // T43: a second task run on a task box whose entrypoint a first run
 // relays is refused with exit 2 and a refusal on stderr. It takes none of
 // the entrypoint's output, so the first run keeps all of it and the exit
