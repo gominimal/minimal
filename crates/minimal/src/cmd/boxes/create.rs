@@ -2465,6 +2465,173 @@ fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> a
     .into())
 }
 
+/// The lifetime that ends a box when its command ends.
+const UNTIL_COMPLETE: &str = "until_complete";
+
+/// Whether a layer table writes a lifetime other than `until_complete`,
+/// flat as `lifetime` or under `box`.
+fn writes_other_lifetime(table: &toml::Table) -> bool {
+    let nested = table
+        .get("box")
+        .and_then(toml::Value::as_table)
+        .and_then(|section| section.get("lifetime"));
+    [table.get("lifetime"), nested]
+        .into_iter()
+        .flatten()
+        .any(|value| value.as_str() != Some(UNTIL_COMPLETE))
+}
+
+/// Refuses the run of the task entry `name` of the project at `project`
+/// whose expanded `lifetime` is not `until_complete` (BCLI-010). The
+/// expansion reads `[defaults]`, `[defaults.<type>]` and the defaults of
+/// the entry's type chain, so any of them can give a task box its
+/// lifetime, and the box host ends a box with its command only under
+/// `until_complete`. The refusal names the entry, the lifetime and the
+/// table that sets it. It offers to set `until_complete` in the entry's
+/// own table, which every other layer of `minimal.toml` ranks under. It
+/// offers to remove the key from that table only when no other layer
+/// writes a lifetime other than `until_complete`. `verb` is the command
+/// that refuses. The run calls this before it creates anything.
+///
+/// # Errors
+///
+/// [`crate::task::RunLifetimeRefused`], exit 3, and an invalid
+/// `minimal.toml` (exit 3).
+pub(crate) fn refuse_run_lifetime(
+    project: &camino::Utf8Path,
+    name: &str,
+    verb: &'static str,
+) -> anyhow::Result<()> {
+    let Some(bytes) = project_file_bytes(project)? else {
+        return Ok(());
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let Some(entry) = entries.into_iter().find(|found| found.name == name) else {
+        return Ok(());
+    };
+    let expanded = box_entry(
+        project,
+        &bytes,
+        entry.clone(),
+        true,
+        &SelectedLoadouts::default(),
+        None,
+    )?;
+    let spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: name,
+            settings: mfile::spec::EntrySettings::Expanded {
+                spec: &expanded.spec,
+                report: &expanded.report,
+                type_chain: &expanded.type_chain,
+            },
+            run: Some(Vec::new()),
+        },
+        mfile::spec::SpecFlags::default(),
+    );
+    if spec.lifetime == mfile::spec::Lifetime::UntilComplete {
+        return Ok(());
+    }
+    // The form of the setting that gave the spec its lifetime: of the two
+    // that write another lifetime, the one a later layer set, as the
+    // stored spec ranks them.
+    let rank = |origin: &mfile::expand::Origin| {
+        let at = origin
+            .box_type
+            .as_deref()
+            .and_then(|t| expanded.type_chain.iter().position(|c| c == t))
+            .unwrap_or(0);
+        (origin.layer, at)
+    };
+    let origin_of = |key: &str| {
+        expanded
+            .report
+            .values
+            .get(key)
+            .and_then(mfile::expand::ValueOrigin::first)
+            .cloned()
+    };
+    let flat = expanded
+        .spec
+        .get("lifetime")
+        .and_then(toml::Value::as_str)
+        .map(|word| ("lifetime", word, origin_of("lifetime")));
+    let nested = expanded
+        .spec
+        .get("box")
+        .and_then(toml::Value::as_table)
+        .and_then(|section| section.get("lifetime"))
+        .and_then(toml::Value::as_str)
+        .map(|word| ("box.lifetime", word, origin_of("box")));
+    let Some((key, lifetime, origin)) = [flat, nested]
+        .into_iter()
+        .flatten()
+        .filter(|(_, word, _)| *word != UNTIL_COMPLETE)
+        .max_by_key(|(_, _, origin)| origin.as_ref().map(rank))
+    else {
+        return Ok(());
+    };
+    let entry_table = format!("[{}.{}]", entry.table.key(), entry.name);
+    let box_type = entry.box_type.as_deref().unwrap_or(boxes::TASK_BOX_TYPE);
+    let layer = match origin.as_ref().map(|o| (o.layer, o.box_type.as_deref())) {
+        Some((mfile::expand::Layer::Defaults, _)) => "[defaults]".to_owned(),
+        Some((mfile::expand::Layer::DefaultsType, _)) => format!("[defaults.{box_type}]"),
+        Some((mfile::expand::Layer::TypeDefaults, Some(t))) => {
+            format!("[box_types.{t}.defaults]")
+        }
+        _ => entry_table.clone(),
+    };
+    // The layers of the file that write a lifetime, read as
+    // `refuse_unapplied_task_network` reads them. A built-in type's
+    // defaults set no lifetime.
+    let file: toml::Table = toml::from_slice(&bytes).map_err(|e| ProjectFileInvalid {
+        error: mfile::Error::Format(e),
+    })?;
+    let defaults = file
+        .get("defaults")
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    let project_types: std::collections::BTreeSet<String> = file
+        .get("box_types")
+        .and_then(toml::Value::as_table)
+        .map(|types| types.keys().cloned().collect())
+        .unwrap_or_default();
+    let layers = mfile::expand::Layers::default().with_file_defaults(
+        &defaults,
+        entry.box_type.as_deref(),
+        &project_types,
+    );
+    let (type_defaults, _) = entry_type_layers(&file, &entry);
+    let mut written: Vec<(String, &toml::Table)> = vec![
+        (entry_table.clone(), &entry.body),
+        (format!("[defaults.{box_type}]"), &layers.defaults_type),
+        ("[defaults]".to_owned(), &layers.defaults),
+    ];
+    written.extend(
+        type_defaults
+            .iter()
+            .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
+            .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
+    );
+    let removable = written
+        .iter()
+        .filter(|(table, _)| *table != layer)
+        .all(|(_, table)| !writes_other_lifetime(table));
+    Err(crate::task::RunLifetimeRefused {
+        task: name.to_owned(),
+        verb,
+        lifetime: lifetime.to_owned(),
+        key,
+        layer,
+        entry_table,
+        removable,
+    }
+    .into())
+}
+
 /// The `[network]` keys a task box takes from `minimal.toml`: the mode, the
 /// egress in its nested or its flat spelling, `vpn_network_names`, which
 /// [`put_run_spec`] keeps on the stored spec, and `uses`, which the create

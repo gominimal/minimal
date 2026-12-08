@@ -427,6 +427,68 @@ impl std::fmt::Display for TaskCommandRefused {
 
 impl std::error::Error for TaskCommandRefused {}
 
+/// The refusal of a run whose task's expanded `lifetime` is not
+/// `until_complete` (BCLI-010): the box host ends a box with its command
+/// only under that lifetime. The run refuses it before it creates
+/// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLifetimeRefused {
+    /// The task entry's name.
+    pub(crate) task: String,
+    /// The command that refused, such as `min task run`.
+    pub(crate) verb: &'static str,
+    /// The lifetime the expansion gives the entry, as written.
+    pub(crate) lifetime: String,
+    /// The key that sets it in [`Self::layer`]: `lifetime` or
+    /// `box.lifetime`.
+    pub(crate) key: &'static str,
+    /// The table of `minimal.toml` that sets it, such as `[defaults]`.
+    pub(crate) layer: String,
+    /// The entry's own table, such as `[tasks.build]`.
+    pub(crate) entry_table: String,
+    /// Whether removing [`Self::key`] from [`Self::layer`] leaves the
+    /// entry with no other lifetime than `until_complete`.
+    pub(crate) removable: bool,
+}
+
+impl RunLifetimeRefused {
+    /// The invalid-configuration code of the architecture's exit-code table.
+    pub const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for RunLifetimeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            task,
+            verb,
+            lifetime,
+            key,
+            layer,
+            entry_table,
+            removable,
+        } = self;
+        write!(
+            f,
+            "Task {task} has lifetime \"{lifetime}\", which {layer} in minimal.toml sets. \
+             {verb} runs a task only with lifetime \"until_complete\", which ends the box \
+             when the task's command ends. "
+        )?;
+        if layer == entry_table {
+            write!(f, "Set {key} = \"until_complete\" in {entry_table}.")
+        } else if *removable {
+            write!(
+                f,
+                "Set lifetime = \"until_complete\" in {entry_table}, or remove {key} from \
+                 {layer}."
+            )
+        } else {
+            write!(f, "Set lifetime = \"until_complete\" in {entry_table}.")
+        }
+    }
+}
+
+impl std::error::Error for RunLifetimeRefused {}
+
 /// The command the box of a run of `task` starts as its first process: the
 /// declared task's argv for the typed `args`, and the variables its
 /// arguments set. `verb` names the command in a refusal.
@@ -1418,6 +1480,11 @@ pub(crate) async fn run_entry_with(
     // It is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose
     // type's built-in root is `task` (BCLI-090).
     let declared = declared_task(&utf8_path, &args.entry)?;
+    // BCLI-010: the run ends with the task's command only under the
+    // `until_complete` lifetime, so another lifetime from any layer of
+    // the entry's expansion is refused here, before the variables are
+    // gated and before any box exists.
+    crate::refuse_run_lifetime(&utf8_path, &args.entry, args.verb.command())?;
     // Read before the create because the env resolution below is gated on
     // it: a malformed policy, or a variable the policy refuses, must fail
     // with no box built.

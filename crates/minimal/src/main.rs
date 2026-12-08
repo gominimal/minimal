@@ -284,7 +284,8 @@ fn answer_failure(
 /// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a run's task
 /// sets a variable its box keeps (`minimal::task::RunSetsConnectionVar`)
 /// or gives no command its box can start
-/// (`minimal::task::TaskCommandRefused`), a client
+/// (`minimal::task::TaskCommandRefused`) or has a lifetime other than
+/// `until_complete` (`minimal::task::RunLifetimeRefused`), a client
 /// `config.toml`'s `trusted_cas` invalid
 /// (`minimal::config::TrustedCasConfigInvalid`), or a GitHub
 /// grant undeliverable (`minimal::GrantNotDelivered`), 7 when the VM host could not
@@ -339,6 +340,12 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
         .is_some()
     {
         return minimal::task::TaskCommandRefused::EXIT_CODE;
+    }
+    // BCLI-010: a run whose task's lifetime is not `until_complete`.
+    if e.downcast_ref::<minimal::task::RunLifetimeRefused>()
+        .is_some()
+    {
+        return minimal::task::RunLifetimeRefused::EXIT_CODE;
     }
     // BOX-243: a run whose task sets a variable its box keeps for its
     // proxy or git credential helper.

@@ -28829,6 +28829,195 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
     );
 }
 
+/// The refusal text of a run of `entry` by `verb` in a project whose
+/// `minimal.toml` is `body`, or `None` when the lifetime passes.
+fn run_lifetime_refusal(body: &str, entry: &str, verb: &'static str) -> Option<String> {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(mfile::MFILE_NAME), body).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let error = crate::refuse_run_lifetime(root, entry, verb).err()?;
+    assert!(
+        error.downcast_ref::<task::RunLifetimeRefused>().is_some(),
+        "{error:#}"
+    );
+    Some(error.to_string())
+}
+
+// BCLI-010: a run refuses a task whose expanded lifetime is not
+// `until_complete`, naming the entry, the lifetime and the table of
+// minimal.toml that sets it. The remedy sets `until_complete` in the
+// entry's own table, and offers to remove the key from that table only
+// when no other layer writes another lifetime. Each remedy clears the
+// refusal.
+#[test]
+fn task_run_refuses_a_lifetime_other_than_until_complete() {
+    assert_eq!(task::RunLifetimeRefused::EXIT_CODE, 3);
+    let tail = "min task run runs a task only with lifetime \"until_complete\", which ends \
+                the box when the task's command ends.";
+    let task = "[tasks.build]\nexec = \"true\"\n";
+
+    let defaults = format!("[defaults]\nlifetime = \"until_stopped\"\n\n{task}");
+    assert_eq!(
+        run_lifetime_refusal(&defaults, "build", "min task run").as_deref(),
+        Some(
+            format!(
+                "Task build has lifetime \"until_stopped\", which [defaults] in minimal.toml \
+                 sets. {tail} Set lifetime = \"until_complete\" in [tasks.build], or remove \
+                 lifetime from [defaults]."
+            )
+            .as_str()
+        )
+    );
+    let set = format!("{defaults}lifetime = \"until_complete\"\n");
+    assert_eq!(run_lifetime_refusal(&set, "build", "min task run"), None);
+    assert_eq!(run_lifetime_refusal(task, "build", "min task run"), None);
+
+    let defaults_type =
+        format!("[defaults.task]\nbox = {{ lifetime = \"until_stopped\" }}\n\n{task}");
+    assert_eq!(
+        run_lifetime_refusal(&defaults_type, "build", "min task run").as_deref(),
+        Some(
+            format!(
+                "Task build has lifetime \"until_stopped\", which [defaults.task] in \
+                 minimal.toml sets. {tail} Set lifetime = \"until_complete\" in [tasks.build], \
+                 or remove box.lifetime from [defaults.task]."
+            )
+            .as_str()
+        )
+    );
+    let set = format!("{defaults_type}lifetime = \"until_complete\"\n");
+    assert_eq!(run_lifetime_refusal(&set, "build", "min task run"), None);
+
+    let own = format!("{task}lifetime = \"until_stopped\"\n");
+    assert_eq!(
+        run_lifetime_refusal(&own, "build", "min task run").as_deref(),
+        Some(
+            format!(
+                "Task build has lifetime \"until_stopped\", which [tasks.build] in \
+                 minimal.toml sets. {tail} Set lifetime = \"until_complete\" in [tasks.build]."
+            )
+            .as_str()
+        )
+    );
+
+    // A second layer that writes another lifetime: removing the key from
+    // the named layer would not clear the refusal, so only the entry's
+    // own table is offered.
+    let both = format!(
+        "[defaults]\nlifetime = \"until_stopped\"\n\n\
+         [defaults.task]\nlifetime = \"until_stopped\"\n\n{task}"
+    );
+    assert_eq!(
+        run_lifetime_refusal(&both, "build", "min task run").as_deref(),
+        Some(
+            format!(
+                "Task build has lifetime \"until_stopped\", which [defaults.task] in \
+                 minimal.toml sets. {tail} Set lifetime = \"until_complete\" in [tasks.build]."
+            )
+            .as_str()
+        )
+    );
+
+    // A project Box Type's defaults, through `min box run`.
+    let typed = "[box_types.ci]\nextends = \"task\"\n\n\
+                 [box_types.ci.defaults]\nlifetime = \"until_stopped\"\n\n\
+                 [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n";
+    assert_eq!(
+        run_lifetime_refusal(typed, "check", "min box run").as_deref(),
+        Some(
+            "Task check has lifetime \"until_stopped\", which [box_types.ci.defaults] in \
+             minimal.toml sets. min box run runs a task only with lifetime \
+             \"until_complete\", which ends the box when the task's command ends. Set \
+             lifetime = \"until_complete\" in [boxes.check], or remove lifetime from \
+             [box_types.ci.defaults]."
+        )
+    );
+    let removed = typed.replace("lifetime = \"until_stopped\"\n", "");
+    assert_eq!(run_lifetime_refusal(&removed, "check", "min box run"), None);
+
+    // The run refuses the lifetime before it gates the task's variables and
+    // before it creates the box.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(manifest.join("src/task.rs")).unwrap();
+    let body = function_body(&text, "run_entry_with").expect("task.rs defines run_entry_with");
+    let lifetime = body
+        .find("refuse_run_lifetime(")
+        .expect("the run checks the lifetime");
+    let gate = body
+        .find("gate_task_env(")
+        .expect("the run gates variables");
+    let create = body.find("activate_box(").expect("the run creates the box");
+    assert!(lifetime < gate && gate < create, "{body}");
+}
+
+// BCLI-010: a task with no lifetime in any layer, and one that sets
+// `until_complete` itself, run.
+#[test]
+fn task_run_takes_an_unset_or_until_complete_lifetime() {
+    let plain = "[defaults]\npackages = []\n\n[tasks.build]\nexec = \"true\"\n";
+    assert_eq!(run_lifetime_refusal(plain, "build", "min task run"), None);
+    let explicit = "[tasks.build]\nexec = \"true\"\nlifetime = \"until_complete\"\n";
+    assert_eq!(
+        run_lifetime_refusal(explicit, "build", "min task run"),
+        None
+    );
+    let nested = "[defaults]\nbox = { lifetime = \"until_complete\" }\n\n\
+                  [tasks.build]\nexec = \"true\"\n";
+    assert_eq!(run_lifetime_refusal(nested, "build", "min task run"), None);
+}
+
+// BCLI-010: `min task run` of a task whose `[defaults]` sets another
+// lifetime ends with the refusal, and no box exists after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_run_with_another_lifetime_creates_no_box() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[defaults]\nlifetime = \"until_stopped\"\n\n[tasks.build]\nexec = \"true\"\n",
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let proxy = tempfile::tempdir().unwrap();
+    let sock = state.path().join("providers/local-minimald0/ssh.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let server = minimald::test_harness::TestServer::new().await;
+    server.listen_on_uds(&sock).await;
+    let global = GlobalArgs {
+        repo_dir: Some(project.path().to_path_buf()),
+        minimal_dir: Some(state.path().to_path_buf()),
+        config_dir: Some(config.path().to_path_buf()),
+        no_input: true,
+        ..Default::default()
+    };
+    let run = task::RunEntry::from(TaskRunArgs {
+        task: "build".into(),
+        name: None,
+        network: None,
+        egress: EgressArgs::default(),
+        other: crate::BoxOverrideArgs::default(),
+        detach: true,
+        args: vec![],
+    });
+    let proxy = ProxyHost::at(
+        Some(proxy.path().join("identity")),
+        Some(proxy.path().join("control.sock")),
+    );
+    let err = task::run_entry_with(&global, run, proxy)
+        .await
+        .expect_err("another lifetime is refused");
+    assert!(
+        err.downcast_ref::<task::RunLifetimeRefused>().is_some(),
+        "{err:#}"
+    );
+    let listed = server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    assert!(listed.sessions.is_empty(), "the refused run created no box");
+}
+
 /// A task `ci` with a brokered secret, so its box has a credentialed
 /// upstream, and `env_vars` setting `name`.
 fn credentialed_task_setting(name: &str) -> String {
