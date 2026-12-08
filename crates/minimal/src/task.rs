@@ -428,7 +428,9 @@ impl std::error::Error for TaskCommandRefused {}
 /// The refusal of a run whose task's expanded `lifetime` is not
 /// `until_complete` (BCLI-010): the box host ends a box with its command
 /// only under that lifetime. The run refuses it before it creates
-/// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`].
+/// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`]. The
+/// first line names `min box start`, which starts such a box. The second
+/// names the change to `minimal.toml` that lets the run take it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunLifetimeRefused {
     /// The task entry's name.
@@ -450,8 +452,8 @@ pub struct RunLifetimeRefused {
 }
 
 impl RunLifetimeRefused {
-    /// The invalid-configuration code of the architecture's exit-code table.
-    pub const EXIT_CODE: u8 = 3;
+    /// The usage-refusal code of the architecture's exit-code table.
+    pub const EXIT_CODE: u8 = 2;
 }
 
 impl std::fmt::Display for RunLifetimeRefused {
@@ -468,6 +470,7 @@ impl std::fmt::Display for RunLifetimeRefused {
         write!(
             f,
             "Task {task} has lifetime \"{lifetime}\", which {layer} in minimal.toml sets. \
+             Start it with min box start {task}.\n\
              {verb} runs a task only with lifetime \"until_complete\", which ends the box \
              when the task's command ends. "
         )?;
@@ -3306,10 +3309,11 @@ mod tests {
         let refused = error
             .downcast_ref::<RunLifetimeRefused>()
             .expect("a lifetime refusal");
-        assert_eq!(RunLifetimeRefused::EXIT_CODE, 3);
+        assert_eq!(RunLifetimeRefused::EXIT_CODE, 2);
         assert_eq!(
             refused.to_string(),
             "Task p has lifetime \"until_stopped\", which [tasks.p] in minimal.toml sets. \
+             Start it with min box start p.\n\
              min task run runs a task only with lifetime \"until_complete\", which ends the \
              box when the task's command ends. Set lifetime = \"until_complete\" in [tasks.p]."
         );

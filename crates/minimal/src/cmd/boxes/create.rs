@@ -2495,7 +2495,7 @@ fn writes_other_lifetime(table: &toml::Table) -> bool {
 ///
 /// # Errors
 ///
-/// [`crate::task::RunLifetimeRefused`], exit 3, and an invalid
+/// [`crate::task::RunLifetimeRefused`], exit 2, and an invalid
 /// `minimal.toml` (exit 3).
 pub(crate) fn refuse_run_lifetime(
     project: &camino::Utf8Path,
@@ -5721,7 +5721,7 @@ pub(crate) fn put_run_spec(
 ///
 /// # Errors
 ///
-/// [`crate::task::RunLifetimeRefused`], exit 3.
+/// [`crate::task::RunLifetimeRefused`], exit 2.
 fn refuse_built_run_lifetime(
     dir: &camino::Utf8Path,
     entry: &str,

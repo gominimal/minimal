@@ -421,7 +421,8 @@ run when a more specific table sets `mode = "none"`, or when the run uses
 [`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
 the task expands from, `[defaults]` included, and the task's own table wins.
 A `lifetime` other than `until_complete` in any of those layers refuses the
-task's run with exit code 3, before any box exists. To run it, set
+task's run with exit code 2, before any box exists. `min box start <task>`
+starts such a task. To run it with `min task run`, set
 `lifetime = "until_complete"` in the task's own table, or remove `lifetime`
 from each layer that sets another value.
 `min box start` refuses an entry of another built-in type, or of a type

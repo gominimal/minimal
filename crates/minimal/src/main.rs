@@ -277,15 +277,15 @@ fn answer_failure(
 /// asked for (`minimald_rpc::HeldNameRefusal`) or a removal without
 /// `--force` finds the box running (`minimal::BoxRunningRefusal`) or a run
 /// names an entry with a terminal (`minimal::task::RunNeedsTerminal`) or
-/// puts one of its network flags among the task's arguments
-/// (`minimal::task::RunFlagMisplaced`), 3
+/// a task with a lifetime other than `until_complete`
+/// (`minimal::task::RunLifetimeRefused`) or puts one of its network flags
+/// among the task's arguments (`minimal::task::RunFlagMisplaced`), 3
 /// when the activation refused the box spec
 /// (`boxes::core::bep::ActivationRefused`) or found the project's
 /// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a run's task
 /// sets a variable its box keeps (`minimal::task::RunSetsConnectionVar`)
 /// or gives no command its box can start
-/// (`minimal::task::TaskCommandRefused`) or has a lifetime other than
-/// `until_complete` (`minimal::task::RunLifetimeRefused`), a client
+/// (`minimal::task::TaskCommandRefused`), a client
 /// `config.toml`'s `trusted_cas` invalid
 /// (`minimal::config::TrustedCasConfigInvalid`), or a GitHub
 /// grant undeliverable (`minimal::GrantNotDelivered`), 7 when the VM host could not

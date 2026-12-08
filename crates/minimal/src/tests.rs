@@ -29074,7 +29074,7 @@ fn run_lifetime_refusal(body: &str, entry: &str, verb: &'static str) -> Option<S
 // refusal.
 #[test]
 fn task_run_refuses_a_lifetime_other_than_until_complete() {
-    assert_eq!(task::RunLifetimeRefused::EXIT_CODE, 3);
+    assert_eq!(task::RunLifetimeRefused::EXIT_CODE, 2);
     let tail = "min task run runs a task only with lifetime \"until_complete\", which ends \
                 the box when the task's command ends.";
     let task = "[tasks.build]\nexec = \"true\"\n";
@@ -29085,7 +29085,7 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         Some(
             format!(
                 "Task build has lifetime \"until_stopped\", which [defaults] in minimal.toml \
-                 sets. {tail} Set lifetime = \"until_complete\" in [tasks.build], or remove \
+                 sets. Start it with min box start build.\n{tail} Set lifetime = \"until_complete\" in [tasks.build], or remove \
                  lifetime from [defaults]."
             )
             .as_str()
@@ -29102,8 +29102,8 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         Some(
             format!(
                 "Task build has lifetime \"until_stopped\", which [defaults.task] in \
-                 minimal.toml sets. {tail} Set lifetime = \"until_complete\" in [tasks.build], \
-                 or remove box.lifetime from [defaults.task]."
+                 minimal.toml sets. Start it with min box start build.\n{tail} Set lifetime = \
+                 \"until_complete\" in [tasks.build], or remove box.lifetime from [defaults.task]."
             )
             .as_str()
         )
@@ -29117,7 +29117,7 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         Some(
             format!(
                 "Task build has lifetime \"until_stopped\", which [tasks.build] in \
-                 minimal.toml sets. {tail} Set lifetime = \"until_complete\" in [tasks.build]."
+                 minimal.toml sets. Start it with min box start build.\n{tail} Set lifetime = \"until_complete\" in [tasks.build]."
             )
             .as_str()
         )
@@ -29135,7 +29135,8 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         Some(
             format!(
                 "Task build has lifetime \"until_stopped\", which [defaults.task] in \
-                 minimal.toml sets. {tail} Set lifetime = \"until_complete\" in [tasks.build]."
+                 minimal.toml sets. Start it with min box start build.\n{tail} Set lifetime = \
+                 \"until_complete\" in [tasks.build]."
             )
             .as_str()
         )
@@ -29149,7 +29150,8 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         run_lifetime_refusal(typed, "check", "min box run").as_deref(),
         Some(
             "Task check has lifetime \"until_stopped\", which [box_types.ci.defaults] in \
-             minimal.toml sets. min box run runs a task only with lifetime \
+             minimal.toml sets. Start it with min box start check.\n\
+             min box run runs a task only with lifetime \
              \"until_complete\", which ends the box when the task's command ends. Set \
              lifetime = \"until_complete\" in [boxes.check], or remove lifetime from \
              [box_types.ci.defaults]."
