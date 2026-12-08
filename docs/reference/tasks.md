@@ -350,12 +350,7 @@ with `policy denied`. An ignored entry is left out, with a warning. An entry tha
 refuses the run and prints the `[patches] allow` snippet that would approve it, since `mip` does not
 prompt.
 
-`min task run <task>` on the host reads the task from the host's `minimal.toml` when it creates
-the task's box, and the task's command is that box's first process. Its patches follow the box
-patch path: your `[patches]` policy judges them, and the allowed ones are copied into the box's
-home at creation. Its output reaches you byte for byte.
-
-A task the daemon runs inside a box (`min task run` / `min run` inside a box) may
+A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
 patch in only paths under `~/`, which expands to the session's home. The daemon reads the task from
 the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
 policy, so it does not mount host paths for a task. A task that declares any other entry, such as an

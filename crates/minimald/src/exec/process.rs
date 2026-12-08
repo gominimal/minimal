@@ -1125,6 +1125,8 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
 /// The refusal of a task run whose box could not launch its entrypoint.
 /// A package that did not build is named with the build's own reason, and
 /// a state key that gives no state directory with the state directory's.
+/// A patch entry of the task that is not under `~/` is refused in the
+/// words the daemon's own task run used ([`declared_task`]).
 /// Any other failure says only that the box could not start the command;
 /// the launcher's detail goes to the log.
 pub(crate) fn entrypoint_launch_refusal(
@@ -1136,6 +1138,9 @@ pub(crate) fn entrypoint_launch_refusal(
         crate::box_actor::AttachError::SpawnFailed(err) => Some(err),
         _ => None,
     };
+    if let Some(refused) = spawn.and_then(crate::box_runtime::TaskPatchRefused::of) {
+        return format!("error: {refused}");
+    }
     if let Some(state) = spawn.and_then(crate::box_runtime::StateDirRefused::of) {
         return format!("Task {task} did not start in box {box_name}, because {state}.");
     }
@@ -1151,6 +1156,20 @@ pub(crate) fn entrypoint_launch_refusal(
             "Task {task} did not start in box {box_name}, because the box could not start its \
              command."
         ),
+    }
+}
+
+/// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3
+/// for a patch entry that is not under `~/`, a refusal for the project's
+/// configuration, as the daemon's own task run exited; else 1.
+pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i32 {
+    match error {
+        crate::box_actor::AttachError::SpawnFailed(err)
+            if crate::box_runtime::TaskPatchRefused::of(err).is_some() =>
+        {
+            i32::from(crate::env::EXIT_CONFIG)
+        }
+        _ => 1,
     }
 }
 
@@ -1236,7 +1255,7 @@ impl TaskEntrypointBox {
                 });
                 return Ok(TaskProcess::Refused(RefusedProcess::with_code(
                     &entrypoint_launch_refusal(&exec.task, &box_name, &error),
-                    1,
+                    entrypoint_launch_exit(&error),
                 )));
             }
         };

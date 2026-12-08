@@ -1268,6 +1268,82 @@ struct DeclaredMapping<'a> {
     read_only: bool,
 }
 
+/// Expanded path → the declaration(s) of `patch` behind it, with `~/`
+/// expanded against `home`. A declaration that does not expand is left out.
+fn patch_declarations<'a>(
+    patch: &'a EnvPatches,
+    home: Option<&Path>,
+) -> BTreeMap<String, Vec<DeclaredMapping<'a>>> {
+    patch
+        .dir
+        .iter()
+        .map(|(declared, setting)| (declared, false, setting))
+        .chain(
+            patch
+                .file
+                .iter()
+                .map(|(declared, setting)| (declared, true, setting)),
+        )
+        .filter_map(|(declared, is_file, setting)| {
+            Some((
+                EnvPatches::expand_home(declared, home).ok()?,
+                DeclaredMapping {
+                    declared,
+                    is_file,
+                    read_only: matches!(setting, mfile::PatchSetting::ReadOnly),
+                },
+            ))
+        })
+        .fold(BTreeMap::new(), |mut declarations, (expanded, mapping)| {
+            declarations.entry(expanded).or_default().push(mapping);
+            declarations
+        })
+}
+
+/// The mappings of task `task`'s own `patch` table for a box in the session
+/// layout, as [`Env::build`] mounts them for a task it runs there: `~/`
+/// expands against the box's `home`, and a mapping inside `home` or
+/// `working` lands at the matching path under `/home` or `/workbench`. A
+/// patch path with a `..` component or through a symbolic link in the home
+/// is refused, as there.
+///
+/// # Errors
+///
+/// A path that does not expand, or one that is refused, named as declared.
+pub fn session_patch_mappings(
+    task: &str,
+    patch: &EnvPatches,
+    home: &Path,
+    working: &Path,
+) -> Result<Vec<common::FsMapping>, Error> {
+    let none = BTreeMap::new();
+    let fs_mappings = patch.to_fs_mappings(Some(home)).map_err(|e| {
+        Error::Other(anyhow::anyhow!(
+            "{e} (declared by {})",
+            declared_by(&none, &e.declared, task)
+        ))
+    })?;
+    let declarations = patch_declarations(patch, Some(home));
+    refuse_unsafe_patches(home, &fs_mappings, &declarations, &none, task)?;
+    Ok(fs_mappings
+        .into_iter()
+        .map(|m| session_mapping(m, home, working))
+        .collect())
+}
+
+/// Attributes a sandbox build failure `e` to the entry of task `task`'s own
+/// `patch` table behind it, as [`Env::build`] does: a missing read-only
+/// source names the entry as declared. `None` when no entry is behind it.
+pub fn session_patch_error(
+    e: &sandbox::Error,
+    task: &str,
+    patch: &EnvPatches,
+    home: &Path,
+) -> Option<Error> {
+    let declarations = patch_declarations(patch, Some(home));
+    attribute_fs_mapping_error(e, &declarations, &BTreeMap::new(), task)
+}
+
 /// Attributes a sandbox fs-mapping failure to the declaration behind the
 /// expanded path it names, so "create mapped file /.claude.json: EROFS" on
 /// its own sends nobody anywhere useful (#1204). A read-only mapping is never
@@ -1433,30 +1509,7 @@ impl<'a> Env<'a> {
         // [`attribute_fs_mapping_error`] to pick among. Built from the
         // merged patch set so the task's own `patch` table is covered
         // alongside package-declared mappings.
-        let declarations: BTreeMap<String, Vec<DeclaredMapping<'_>>> = patch
-            .dir
-            .iter()
-            .map(|(declared, setting)| (declared, false, setting))
-            .chain(
-                patch
-                    .file
-                    .iter()
-                    .map(|(declared, setting)| (declared, true, setting)),
-            )
-            .filter_map(|(declared, is_file, setting)| {
-                Some((
-                    EnvPatches::expand_home(declared, home.as_deref()).ok()?,
-                    DeclaredMapping {
-                        declared,
-                        is_file,
-                        read_only: matches!(setting, mfile::PatchSetting::ReadOnly),
-                    },
-                ))
-            })
-            .fold(BTreeMap::new(), |mut declarations, (expanded, mapping)| {
-                declarations.entry(expanded).or_default().push(mapping);
-                declarations
-            });
+        let declarations = patch_declarations(&patch, home.as_deref());
 
         // A box owns its home, so code it runs can turn any path there into a
         // symbolic link. The sandbox follows such a link for the bind source
@@ -1940,6 +1993,43 @@ mod tests {
             err.contains("refused the patch `~/l810/out810p-1` from task `parent`")
                 && err.contains("`~/l810`")
                 && err.contains("symbolic link"),
+            "got: {err}"
+        );
+    }
+
+    // A task box's first process gets its task's own `~/` patch at the
+    // matching path under `/home`, from the box's home, in its declared
+    // mode; a read-write one is created when it is missing. A patch through
+    // a symbolic link in the home is refused, naming the task.
+    #[test]
+    fn session_patch_mappings_land_under_the_box_home() {
+        let home = linked_home();
+        let h = home.path();
+        let working = tempdir().unwrap();
+        let patches = EnvPatches {
+            file: [("~/.e2e-p-patch".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            session_patch_mappings("e2e-p-patch", &patches, h, working.path()).unwrap(),
+            vec![common::FsMapping {
+                host_path: format!("{}/.e2e-p-patch", h.display()),
+                sandbox_path: Some("/home/.e2e-p-patch".to_string()),
+                read_only: false,
+                is_file: true,
+                create_if_missing: true,
+            }]
+        );
+
+        let linked = EnvPatches {
+            dir: [("~/l810/x".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+            ..Default::default()
+        };
+        let err = session_patch_mappings("peek", &linked, h, working.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refused the patch `~/l810/x` from task `peek`"),
             "got: {err}"
         );
     }

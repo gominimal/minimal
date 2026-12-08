@@ -17947,6 +17947,27 @@ fn a_task_launch_refusal_names_the_package_that_did_not_build() {
     }
 }
 
+// A launch that a task's patch entry outside `~/` refuses prints the
+// daemon's own task-run refusal and exits 3; any other launch failure
+// exits 1.
+#[test]
+fn a_task_launch_refused_for_a_patch_entry_exits_3() {
+    let refusal = "refused task 'peek': its `patch.file` entry `/etc/hosts` is not under `~/`";
+    let refused = crate::box_actor::AttachError::SpawnFailed(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        crate::box_runtime::TaskPatchRefused(refusal.to_string()),
+    ));
+    assert_eq!(
+        crate::exec::entrypoint_launch_refusal("peek", "peek-1", &refused),
+        format!("error: {refusal}")
+    );
+    assert_eq!(crate::exec::entrypoint_launch_exit(&refused), 3);
+    assert_eq!(
+        crate::exec::entrypoint_launch_exit(&crate::box_actor::AttachError::NoPty),
+        1
+    );
+}
+
 // A launch that a state key refuses names the state key and the state
 // directory's reason.
 #[test]

@@ -263,7 +263,9 @@ pub struct EnvArgs {
     state_base_dir: DaemonAbsPath,
 
     packages: Vec<String>,
-    patches: Option<EnvPatches>,
+    /// The `patch` table of the task the box runs as its first process,
+    /// with the task's name, mounted over the box's home and tree.
+    patches: Option<(String, EnvPatches)>,
     env_vars: Option<BTreeMap<String, EnvVarValue>>,
     ot: Option<OpTracker>,
     network: sandbox::NetPlan,
@@ -358,11 +360,14 @@ impl EnvArgs {
         self
     }
 
-    /// Adds caller-supplied filesystem patches (pinhole mounts) on top of the
-    /// ones contributed by packages.
+    /// Mounts the own `patch` table of task `task`, the box's first
+    /// process, in the session layout: `~/` is the box's home, as when the
+    /// daemon ran the task in its own sandbox (`mctx::session_patch_mappings`).
+    /// The caller refuses an entry that is not under `~/` first
+    /// (`crate::task_patches::refuse_patches_outside_home`).
     #[must_use]
-    pub fn with_patches(mut self, patches: EnvPatches) -> Self {
-        self.patches = Some(patches);
+    pub fn with_patches(mut self, task: impl Into<String>, patches: EnvPatches) -> Self {
+        self.patches = Some((task.into(), patches));
         self
     }
 
@@ -675,10 +680,22 @@ impl Env {
             && crate::trust_store::layers_ship_ca_bundle(rootfs_dirs.iter().map(|ce| ce.path()));
         crate::box_runtime::layer_trust_env(&mut pkg_env_vars, any_ca, ships_bundle);
 
+        let home = args.home.as_utf8_path().as_std_path();
+        let fs_mappings = match &args.patches {
+            Some((task, patch)) => mctx::session_patch_mappings(
+                task,
+                patch,
+                home,
+                args.cwd.as_utf8_path().as_std_path(),
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?,
+            None => Vec::new(),
+        };
         let config = Config::new(args.name.clone())
-            .with_session_dirs(
-                args.home.as_utf8_path().as_std_path().to_path_buf(),
+            .with_session_dirs_mapped(
+                home.to_path_buf(),
                 args.cwd.as_utf8_path().as_std_path().to_path_buf(),
+                fs_mappings,
             )
             //.with_wd(args.cwd.as_utf8_path(), false, patch.into())
             .with_rootfs(
@@ -724,7 +741,20 @@ impl Env {
         let mut sandbox = config
             .build(base_dir, BridgeChannel { tx })
             .await
-            .map_err(sandbox_err_to_io)?;
+            .map_err(|e| {
+                // A task's patch entry behind the failure is named as declared.
+                match args.patches.as_ref().and_then(|(task, patch)| {
+                    mctx::session_patch_error(
+                        &e,
+                        task,
+                        patch,
+                        args.home.as_utf8_path().as_std_path(),
+                    )
+                }) {
+                    Some(error) => std::io::Error::other(error.to_string()),
+                    None => sandbox_err_to_io(e),
+                }
+            })?;
 
         for want_dir in &state_dirs {
             std::fs::create_dir_all(args.state_base_dir.as_utf8_path().join(want_dir))

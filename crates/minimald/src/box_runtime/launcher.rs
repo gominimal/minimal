@@ -334,6 +334,69 @@ impl LaunchSpec {
     }
 }
 
+/// The refusal of a task box's launch whose task declares a patch entry
+/// that is not under `~/` (inbox#602). It prints as
+/// [`crate::task_patches::refuse_patches_outside_home`] words it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskPatchRefused(pub(crate) String);
+
+impl TaskPatchRefused {
+    /// The `TaskPatchRefused` that `err` carries, if any.
+    pub(crate) fn of(err: &io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+}
+
+impl std::fmt::Display for TaskPatchRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TaskPatchRefused {}
+
+impl LaunchSpec {
+    /// The task's own `patch` table that a launch of a task box mounts for
+    /// its first process, with the task's name: the table of the task the
+    /// spec's entry names, as the box's `minimal.toml` declares it, in
+    /// either spelling (`patch` or `patches`). `None` for a launch that
+    /// starts the shell, a box that is not a task box, and a task with no
+    /// patch entry.
+    ///
+    /// The box's copy of the file is one anything in the box can edit, and
+    /// no policy judged the task's patches, so an entry that is not under
+    /// `~/`, the box's home, is refused (inbox#602).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` carrying a [`TaskPatchRefused`] for such an entry.
+    pub(crate) fn task_patch(
+        &self,
+        ctx: &mctx::Context,
+        entrypoint: &LaunchEntrypoint,
+    ) -> io::Result<Option<(String, mfile::EnvPatches)>> {
+        if !matches!(entrypoint, LaunchEntrypoint::Argv { .. }) {
+            return Ok(None);
+        }
+        let Some(spec) = self.spec.as_deref() else {
+            return Ok(None);
+        };
+        if spec.root() != boxes::TASK_BOX_TYPE {
+            return Ok(None);
+        }
+        let Some(task) = ctx.minimal_file().task(&spec.entry) else {
+            return Ok(None);
+        };
+        if task.patch.dir.is_empty() && task.patch.file.is_empty() {
+            return Ok(None);
+        }
+        crate::task_patches::refuse_patches_outside_home(&spec.entry, &task.patch).map_err(
+            |refusal| io::Error::new(io::ErrorKind::InvalidInput, TaskPatchRefused(refusal)),
+        )?;
+        Ok(Some((spec.entry.clone(), task.patch)))
+    }
+}
+
 impl LaunchSpec {
     /// Whether `entrypoint` runs on three pipes, not on the box's terminal:
     /// an argv entrypoint of a box whose spec does not set
@@ -1412,6 +1475,9 @@ impl BoxLauncher for SandboxLauncher {
         // Resolved before anything is reserved, so a key the state base
         // refuses leaves nothing to release.
         let state_base = self.spec.state_base(&ctx, paths.cache)?;
+        // Read before anything is reserved too: a refused patch entry
+        // leaves nothing to release.
+        let task_patch = self.spec.task_patch(&ctx, &entrypoint)?;
 
         // NET-079: the classifier leaf this host-address box's egress verdict
         // is decided on, decided *before anything is reserved* and before its
@@ -1820,6 +1886,11 @@ impl BoxLauncher for SandboxLauncher {
                     .without_package_attr_wiring()
                     .with_network(plan.clone())
                     .with_username(username);
+            // The task's own `patch` table, for the task the box runs as
+            // its first process.
+            if let Some((task, patch)) = task_patch {
+                env_args = env_args.with_patches(task, patch);
+            }
             // NET-079: the leaf created before this build, so the sandbox
             // binds the tree into the box, joins the box's own first process
             // to the leaf in its pre-exec closure, and names the leaf it
