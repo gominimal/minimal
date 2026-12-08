@@ -3218,7 +3218,10 @@ async fn host_hook() -> Hook {
 /// would short-circuit its list silently and the script would run on over
 /// a host it half-configured. `set -u` stops it at the first variable it
 /// reads unset. Every variable the scripts read is one the script itself
-/// set.
+/// set. The `min finalize-install` script runs each item's block in a
+/// subshell of its own under `set -e`, so there the first failure stops
+/// that item's block and the blocks after it still run
+/// (`cmd::finalize_install::Plan::script`).
 pub(crate) fn script_header(what: &str, shown_by: &str) -> String {
     format!(
         "#!/bin/sh\n\
@@ -3283,7 +3286,7 @@ pub(crate) fn macos_command(port: u16, install: Option<&AnswererInstall>) -> Str
     format!(
         "{}\n{}",
         script_header(what, FINALIZE_SHOWN_BY),
-        macos_names_steps(port, install)
+        with_root_dirs_function(&macos_names_steps(port, install))
     )
 }
 
@@ -3509,34 +3512,118 @@ fn verified_copy_steps(install: &AnswererInstall, dir: &str, dest: &str, macos: 
          Minimal's DNS service was not installed\" >&2 ; exit 1 ;; esac\n\
          {codesign}\
          mv -f \"$t\" \"{dest}\"\n",
-        root_dir = root_dir_steps(dir, group),
+        root_dir = root_dir_steps(dir, group, DNS_SERVICE),
         copy_failed = refuse("the DNS service program could not be copied"),
     )
 }
 
-/// The first check of the privileged copy ([`verified_copy_steps`],
-/// [`bundle_copy_steps`]): make `dir` root-owned at 0755 when it is not
-/// there, then walk it and every ancestor up to `/`, refusing at the first
-/// that is not a root-owned directory closed to group and other writes. The
-/// sticky bit is not checked: it only narrows who may rename or remove an
-/// entry, and macOS sets it on `/Library/PrivilegedHelperTools` on some
-/// hosts.
-fn root_dir_steps(dir: &str, group: &str) -> String {
+/// How many symbolic links [`root_dir_steps`] follows on one path before it
+/// refuses: the walk ends on a loop, and on a chain no host needs.
+const ROOT_DIR_MAX_LINKS: u32 = 40;
+
+/// The shell function every root-owned destination check calls:
+/// `minimal_root_dirs <dir> <what>` walks `<dir>` and every ancestor up to
+/// `/`, refusing at the first component that fails, and the refusal says
+/// that `<what>` was not installed. A directory passes when it is
+/// root-owned and closed to group and other writes. A symbolic link passes
+/// when root owns it (its parent, walked next, is what keeps others from
+/// replacing it) and its target passes the same walk: the target itself and
+/// every ancestor of it up to `/`, a link among them under the same rule.
+/// So `/usr/local` as a root-owned link to a root-owned `/var/usrlocal`
+/// (Fedora atomic, #4115) passes, and a link others own, or one that leads
+/// through a directory others can write, refuses. The targets wait on the
+/// function's own argument list, and the walk refuses past
+/// [`ROOT_DIR_MAX_LINKS`] links, which ends a loop. A relative target is
+/// joined to the link's directory and walked as written, `..` included:
+/// each prefix the walk checks is resolved by the kernel the way the
+/// destination's path is. `readlink` without `-f` prints the target on
+/// Linux and macOS alike; the `x` echoed after it keeps a target's trailing
+/// newlines, and the substitution exits 1 when `readlink` fails, with no
+/// `&&` list for `set -e` to skip. The sticky bit is not checked: it only
+/// narrows who may rename or remove an entry, and macOS sets it on
+/// `/Library/PrivilegedHelperTools` on some hosts.
+///
+/// A script defines it once, at its top level, ahead of every step
+/// ([`with_root_dirs_function`]): each step's subshell inherits it.
+pub(crate) fn root_dirs_function() -> String {
+    let refuse = |what: &str| {
+        format!("{{ echo \"minimal: {what}; $rd_what was not installed\" >&2 ; exit 1 ; }}")
+    };
     format!(
-        "[ -d \"{dir}\" ] || install -d -m 0755 -o root -g {group} \"{dir}\" \
-         || {{ echo \"minimal: {dir} could not be created root-owned; Minimal's DNS service \
-         was not installed\" >&2 ; exit 1 ; }}\n\
-         p=\"{dir}\"\n\
-         while : ; do\n\
-         \x20 find \"$p\" -maxdepth 0 -type d -user root -not -perm -g+w -not -perm -o+w \
-         | grep -q . || {{ echo \"minimal: $p, on the path to {dir}, is not a root-owned \
-         directory closed to group and other writes; Minimal's DNS service was not \
-         installed\" >&2 ; exit 1 ; }}\n\
-         \x20 if [ \"$p\" = / ] ; then break ; fi\n\
-         \x20 p=$(dirname \"$p\")\n\
-         done\n"
+        "# minimal_root_dirs <dir> <what>: refuse, naming <what> as not installed,\n\
+         # unless <dir> and every directory on its path are root's and closed to\n\
+         # group and other writes. A symbolic link on the path counts when root owns\n\
+         # it and what it leads to passes the same check.\n\
+         minimal_root_dirs() {{\n\
+         \x20 rd_dir=$1 ; rd_what=$2 ; n=0\n\
+         \x20 set -- \"$rd_dir\"\n\
+         \x20 while [ $# -gt 0 ] ; do\n\
+         \x20   p=$1 ; shift\n\
+         \x20   while : ; do\n\
+         \x20     case \"$p\" in */) p=${{p%\"${{p##*[!/]}}\"}} ; p=${{p:-/}} ;; esac\n\
+         \x20     if [ -L \"$p\" ] ; then\n\
+         \x20       find \"$p\" -maxdepth 0 -type l -user root | grep -q . || {link_owner}\n\
+         \x20       n=$((n + 1))\n\
+         \x20       [ \"$n\" -le {ROOT_DIR_MAX_LINKS} ] || {too_many}\n\
+         \x20       t=$(readlink \"$p\" || exit 1 ; echo x) || {unreadable}\n\
+         \x20       t=${{t%x}} ; t=${{t%?}}\n\
+         \x20       case \"$t\" in /*) ;; *) t=\"$(dirname \"$p\")/$t\" ;; esac\n\
+         \x20       set -- \"$t\" \"$@\"\n\
+         \x20     else\n\
+         \x20       find \"$p\" -maxdepth 0 -type d -user root -not -perm -g+w -not -perm -o+w \
+         | grep -q . || {not_dir}\n\
+         \x20     fi\n\
+         \x20     if [ \"$p\" = / ] ; then break ; fi\n\
+         \x20     p=$(dirname \"$p\")\n\
+         \x20   done\n\
+         \x20 done\n\
+         }}\n",
+        link_owner =
+            refuse("$p, on the path to $rd_dir, is a symbolic link that root does not own"),
+        too_many = refuse(&format!(
+            "$p, on the path to $rd_dir, is past the {ROOT_DIR_MAX_LINKS} symbolic links the \
+             check follows: the links loop, or the chain is too long"
+        )),
+        unreadable =
+            refuse("$p, on the path to $rd_dir, is a symbolic link that could not be read"),
+        not_dir = refuse(
+            "$p, on the path to $rd_dir, is not a root-owned directory closed to group and \
+             other writes"
+        ),
     )
 }
+
+/// The line that calls [`root_dirs_function`], and the marker a script
+/// looks for to know it needs the definition.
+const ROOT_DIRS_CALL: &str = "minimal_root_dirs \"";
+
+/// `steps` with [`root_dirs_function`] defined ahead of them when any step
+/// calls it, and `steps` alone otherwise.
+pub(crate) fn with_root_dirs_function(steps: &str) -> String {
+    if steps.contains(ROOT_DIRS_CALL) {
+        format!("{}\n{steps}", root_dirs_function())
+    } else {
+        steps.to_string()
+    }
+}
+
+/// The first check of a step that writes into a root-owned directory (the
+/// privileged copy's, [`verified_copy_steps`] and [`bundle_copy_steps`], and
+/// the egress classifier's steps): make `dir` root-owned at 0755 when it is
+/// not there, then check it and every ancestor with
+/// [`root_dirs_function`], whose refusal says `what` was not installed. The
+/// step creates and writes nothing in `dir` before both pass.
+pub(crate) fn root_dir_steps(dir: &str, group: &str, what: &str) -> String {
+    format!(
+        "[ -d \"{dir}\" ] || install -d -m 0755 -o root -g {group} \"{dir}\" \
+         || {{ echo \"minimal: {dir} could not be created root-owned; {what} was not \
+         installed\" >&2 ; exit 1 ; }}\n\
+         {ROOT_DIRS_CALL}{dir}\" \"{what}\"\n"
+    )
+}
+
+/// What a refusal of the DNS service's steps says was not installed.
+const DNS_SERVICE: &str = "Minimal's DNS service";
 
 /// The privileged step's verified copy of the answerer's app bundle: the
 /// macOS form of [`verified_copy_steps`] for a source that sits in a bundle,
@@ -3607,7 +3694,7 @@ fn bundle_copy_steps(install: &AnswererInstall, dir: &str, bundle: &str) -> Stri
     let mut script = format!(
         "{root_dir}\
          t=$(mktemp -d \"{dir}/.{ANSWERER_BUNDLE_NAME}.XXXXXX\")\n",
-        root_dir = root_dir_steps(dir, "wheel"),
+        root_dir = root_dir_steps(dir, "wheel", DNS_SERVICE),
     );
     for made in &dirs {
         script.push_str(&format!(
@@ -3934,7 +4021,7 @@ pub(crate) fn linux_command(port: u16, install: Option<&AnswererInstall>) -> Str
     format!(
         "{}\n{}",
         script_header(what, FINALIZE_SHOWN_BY),
-        linux_names_steps(port, install)
+        with_root_dirs_function(&linux_names_steps(port, install))
     )
 }
 
@@ -7369,8 +7456,10 @@ pub(crate) mod tests {
     ];
 
     /// The absolute paths a confined script may name outside its root.
-    /// The script only reads or runs them; it changes neither.
-    const HOST_PATHS_ALLOWED: &[&str] = &["/bin/sh", "/dev/null"];
+    /// The script only reads or runs them; it changes neither. `/` and the
+    /// `/*` pattern are the directory check's ([`root_dirs_function`]),
+    /// which only reads.
+    const HOST_PATHS_ALLOWED: &[&str] = &["/bin/sh", "/dev/null", "/", "/*"];
 
     /// Every absolute path `script` names where the shell acts on it. It
     /// skips comment lines and heredoc bodies: a heredoc body is input to
@@ -7445,6 +7534,18 @@ pub(crate) mod tests {
     /// `root`, so a test that renders a script for the host fails here.
     /// It never reaches `rm`. Every tool in [`HOST_TOOLS`] that `stubs`
     /// lacks gets a stand-in that exits 1.
+    /// A `find` stand-in for the directory check under `tree`: inside it,
+    /// the real `find` with `-user root` read as this user; outside it, every
+    /// path passes, as a stock host's ancestors do.
+    pub(crate) fn root_dirs_find_stub(tree: &str) -> String {
+        format!(
+            "#!/bin/sh\n\
+             p=$1; shift\n\
+             case \"$p\" in '{tree}'|'{tree}'/*) ;; *) printf '%s\\n' \"$p\"; exit 0 ;; esac\n\
+             exec /usr/bin/find \"$p\" $(printf '%s ' \"$@\" | sed \"s/-user root/-user $(id -un)/\")\n"
+        )
+    }
+
     pub(crate) fn run_confined(
         root: &std::path::Path,
         stubs: &std::path::Path,
@@ -7462,6 +7563,15 @@ pub(crate) mod tests {
             "the script names host paths outside {root_str}, so the test does not run it: \
              {outside:?}\n{script}"
         );
+        // The directory check asks `find` whether root owns each directory
+        // on a path. Under the root, the stand-in answers for this user, so
+        // a test's temp tree reads as root's while its modes still count;
+        // above the root, it answers as root's.
+        let find = stubs.join("find");
+        if !find.exists() {
+            std::fs::write(&find, root_dirs_find_stub(root_str)).unwrap();
+            std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         for tool in HOST_TOOLS {
             let path = stubs.join(tool);
             if !path.exists() {
@@ -9001,7 +9111,7 @@ exit 0
         for install in [&bare, &bundled] {
             let command = macos_names_steps(15353, Some(install));
             let check_at = command
-                .find("is not a root-owned directory closed to group and other writes")
+                .find(ROOT_DIRS_CALL)
                 .expect("the directory check is named");
             for changes in [
                 "mkdir -p /etc/resolver".to_string(),
@@ -9015,7 +9125,7 @@ exit 0
         }
         let command = linux_names_steps(15353, Some(&bare));
         let check_at = command
-            .find("is not a root-owned directory closed to group and other writes")
+            .find(ROOT_DIRS_CALL)
             .expect("the directory check is named");
         for changes in [
             format!("ip link add {ZONE_LINK}"),
@@ -9115,6 +9225,7 @@ exit 0
         // quoted-delimiter body too: its shell line runs under launchd, not
         // here.
         let steps_only = command
+            .replace(&root_dirs_function(), "")
             .replace(&program, "")
             .replace(RANGE_UNIT_PLIST, "")
             .replace(&answerer_log_cap_plist(&install), "");
@@ -9130,9 +9241,20 @@ exit 0
              they carry: {range_steps}"
         );
         // The answerer's steps substitute only the verified copy's own
-        // names: the path component it walks, its temp file and its hash.
+        // names: the path component it walks, the links it follows on the
+        // way and its count of them, its temp file and its hash.
         let copy_names = answerer_steps
             .replace("$(dirname ", "")
+            .replace("${p%\"${p##*[!/]}\"}", "")
+            .replace("${p:-/}", "")
+            .replace("$(readlink ", "")
+            .replace("${t%x}", "")
+            .replace("${t%?}", "")
+            .replace("$((n + 1))", "")
+            .replace("$n", "")
+            .replace("$#", "")
+            .replace("$1", "")
+            .replace("$@", "")
             .replace("$p", "")
             .replace("$(mktemp ", "")
             .replace("$(shasum ", "")
@@ -11783,7 +11905,8 @@ resolvectl domain minzone0 '~min.internal'
     /// A temp tree the privileged copy fragment runs in, unprivileged:
     /// `install` is stubbed to a plain `cp` (ownership needs root), and
     /// `find` delegates to the real one inside the tree with `-user root`
-    /// mapped to `COPY_ROOT` (this user unless a test says otherwise), and
+    /// mapped to `COPY_ROOT` (this user unless a test says otherwise), or
+    /// for a symbolic link to `COPY_LINK_ROOT` when a test sets it, and
     /// answers as root's for the ancestors above the tree.
     struct CopyHarness {
         _root: tempfile::TempDir,
@@ -11830,6 +11953,7 @@ resolvectl domain minzone0 '~min.internal'
                 "p=$1; shift\n\
                  case \"$p\" in \"$COPY_TREE\"|\"$COPY_TREE\"/*) ;; *) printf '%s\\n' \"$p\"; exit 0 ;; esac\n\
                  owner=${COPY_ROOT:-$(id -un)}\n\
+                 case \" $* \" in *\" -type l \"*) owner=${COPY_LINK_ROOT:-$owner} ;; esac\n\
                  exec /usr/bin/find \"$p\" $(printf '%s ' \"$@\" | sed \"s/-user root/-user $owner/\")",
             );
             let source = base.join(ANSWERER_PROGRAM_NAME);
@@ -11854,6 +11978,12 @@ resolvectl domain minzone0 '~min.internal'
         /// after its `set -eu` — with `COPY_ROOT` as the owner the `find`
         /// stub calls root.
         fn run(&self, copy_root: Option<&str>) -> std::process::Output {
+            self.run_as(copy_root, None)
+        }
+
+        /// [`CopyHarness::run`] with `COPY_LINK_ROOT`, when given, as the
+        /// owner the `find` stub calls root of a symbolic link.
+        fn run_as(&self, copy_root: Option<&str>, link_root: Option<&str>) -> std::process::Output {
             let macos = cfg!(target_os = "macos");
             let install = AnswererInstall {
                 source: self.source.display().to_string(),
@@ -11866,7 +11996,7 @@ resolvectl domain minzone0 '~min.internal'
                 &self.dest.display().to_string(),
                 macos,
             );
-            let script = format!("set -eu\n{fragment}");
+            let script = format!("set -eu\n{}", with_root_dirs_function(&fragment));
             let mut command = std::process::Command::new("/bin/sh");
             command
                 .args(["-c", &script])
@@ -11879,9 +12009,13 @@ resolvectl domain minzone0 '~min.internal'
                     ),
                 )
                 .env("COPY_TREE", &self.tree)
-                .env_remove("COPY_ROOT");
+                .env_remove("COPY_ROOT")
+                .env_remove("COPY_LINK_ROOT");
             if let Some(owner) = copy_root {
                 command.env("COPY_ROOT", owner);
+            }
+            if let Some(owner) = link_root {
+                command.env("COPY_LINK_ROOT", owner);
             }
             command.output().expect("sh runs")
         }
@@ -12019,6 +12153,170 @@ resolvectl domain minzone0 '~min.internal'
         harness.assert_refused_at(&output, &harness.dest_dir);
     }
 
+    impl CopyHarness {
+        /// Moves the destination behind a symbolic link the way Fedora
+        /// atomic lays out `/usr/local` (#4115): `tree/usr/local` is a link
+        /// to `target` (`../var/usrlocal` there), and the destination is
+        /// `tree/usr/local/minimal`, a directory in `tree/var/usrlocal`.
+        /// Every directory is 0755. Returns `tree/usr/local`.
+        fn behind_a_link(&mut self, target: &str) -> std::path::PathBuf {
+            use std::os::unix::fs::PermissionsExt as _;
+            let real = self.tree.join("var/usrlocal/minimal");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::create_dir_all(self.tree.join("usr")).unwrap();
+            for dir in ["usr", "var", "var/usrlocal", "var/usrlocal/minimal"] {
+                std::fs::set_permissions(
+                    self.tree.join(dir),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            let link = self.tree.join("usr/local");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            self.dest_dir = link.join("minimal");
+            self.dest = self.dest_dir.join("minzoned");
+            link
+        }
+    }
+
+    /// #4115: a root-owned link to a root-owned directory closed to group
+    /// and other writes passes, whether its target is relative (Fedora
+    /// atomic's `/usr/local -> ../var/usrlocal`) or absolute, and the copy
+    /// installs through it.
+    #[test]
+    fn privileged_copy_accepts_a_root_owned_link_to_a_closed_directory() {
+        for relative in [true, false] {
+            let mut harness = CopyHarness::new();
+            let target = if relative {
+                "../var/usrlocal".to_string()
+            } else {
+                harness.tree.join("var/usrlocal").display().to_string()
+            };
+            harness.behind_a_link(&target);
+            let output = harness.run(None);
+            assert!(
+                output.status.success(),
+                "a link to a closed directory passes ({target}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read(harness.tree.join("var/usrlocal/minimal/minzoned")).unwrap(),
+                harness.checked,
+                "the copy lands in the link's target"
+            );
+        }
+    }
+
+    /// A link counts only as much as what it leads to: a target that group
+    /// or others can write refuses, named as the walk reaches it, and so
+    /// does a target whose ancestor others can write. Nothing is copied.
+    #[test]
+    fn privileged_copy_refuses_a_link_to_a_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for mode in [0o775, 0o757, 0o777, 0o1777] {
+            let mut harness = CopyHarness::new();
+            harness.behind_a_link("../var/usrlocal");
+            let target = harness.tree.join("var/usrlocal");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let output = harness.run(None);
+            harness.assert_refused_at(&output, &harness.tree.join("usr/../var/usrlocal"));
+        }
+        let mut harness = CopyHarness::new();
+        let absolute = harness.tree.join("var/usrlocal");
+        harness.behind_a_link(&absolute.display().to_string());
+        std::fs::set_permissions(&absolute, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let output = harness.run(None);
+        harness.assert_refused_at(&output, &absolute);
+
+        let mut harness = CopyHarness::new();
+        harness.behind_a_link("../var/usrlocal");
+        std::fs::set_permissions(
+            harness.tree.join("var"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let output = harness.run(None);
+        harness.assert_refused_at(&output, &harness.tree.join("usr/../var"));
+    }
+
+    /// A link on the way to the target gets the same rule as the first
+    /// one: `tree/usr/local` leads to a link in a directory others can
+    /// write, which refuses although the directory both links resolve to
+    /// is closed.
+    #[test]
+    fn privileged_copy_refuses_a_link_chain_through_a_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut harness = CopyHarness::new();
+        harness.behind_a_link("../pub/usrlocal");
+        let public = harness.tree.join("pub");
+        std::fs::create_dir(&public).unwrap();
+        std::os::unix::fs::symlink("../var/usrlocal", public.join("usrlocal")).unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let output = harness.run(None);
+        harness.assert_refused_at(&output, &harness.tree.join("usr/../pub"));
+    }
+
+    /// A link root does not own refuses, named as the link, even when what
+    /// it leads to passes: its owner could point it elsewhere. The real
+    /// `find` says so of this user's link once the stub calls only root
+    /// the owner of a link. A suite run as root owns the link, so the test
+    /// asserts only off root.
+    #[test]
+    fn privileged_copy_refuses_a_link_root_does_not_own() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let mut harness = CopyHarness::new();
+        let link = harness.behind_a_link("../var/usrlocal");
+        let output = harness.run_as(None, Some("root"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "refused: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "minimal: {}, on the path to {}, is a symbolic link that root does not own; \
+                 Minimal's DNS service was not installed",
+                link.display(),
+                harness.dest_dir.display()
+            )),
+            "the refusal names the link: {stderr}"
+        );
+        assert!(!harness.dest.exists(), "nothing reaches the destination");
+        assert!(harness.leftovers().is_empty(), "{:?}", harness.leftovers());
+    }
+
+    /// The walk follows at most [`ROOT_DIR_MAX_LINKS`] links, which ends a
+    /// loop. It counts every link it walks, and a relative target walks
+    /// the links above it again, so ten nested relative links refuse
+    /// although the kernel resolves them.
+    #[test]
+    fn privileged_copy_refuses_past_the_link_limit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut harness = CopyHarness::new();
+        let mut at = harness.tree.clone();
+        for level in 0..10 {
+            let real = at.join(format!("d{level}"));
+            std::fs::create_dir(&real).unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(format!("d{level}"), at.join(format!("l{level}"))).unwrap();
+            at = at.join(format!("l{level}"));
+        }
+        harness.dest_dir = at;
+        harness.dest = harness.dest_dir.join("minzoned");
+        let output = harness.run(None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "refused: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                ", on the path to {}, is past the {ROOT_DIR_MAX_LINKS} symbolic links the check \
+                 follows: the links loop, or the chain is too long; Minimal's DNS service was \
+                 not installed",
+                harness.dest_dir.display()
+            )),
+            "{stderr}"
+        );
+        assert!(!harness.dest.exists(), "nothing reaches the destination");
+    }
+
     /// NET-122's upgrade path the other way: a root-owned copy OLDER than
     /// this daemon — what a release upgrade leaves behind — re-surfaces
     /// the advisory the way a newer one does, and the command it names
@@ -12145,12 +12443,15 @@ resolvectl domain minzone0 '~min.internal'
                 "the cancel is the copy's last use before it is removed: {block}"
             );
         }
-        // Those three, and the verified copy's four refusals (creating the
-        // destination dir, its ancestor walk, the copy, the hash pin), which
-        // run before anything is released and so have nothing to re-bind.
+        // Those three, and the verified copy's seven refusals (creating the
+        // destination dir; in its ancestor walk, a directory, a link root
+        // does not own, too many links and a link that cannot be read, with
+        // the `readlink` substitution's own exit; the copy; the hash pin),
+        // which run before anything is released and so have nothing to
+        // re-bind.
         assert_eq!(
             linux.matches("exit 1").count(),
-            7,
+            11,
             "and fails the command: {linux}"
         );
         assert!(
@@ -12845,7 +13146,10 @@ resolvectl domain minzone0 '~min.internal'
             );
             let mut command = std::process::Command::new("/bin/sh");
             command
-                .args(["-c", &format!("set -eu\n{fragment}")])
+                .args([
+                    "-c",
+                    &format!("set -eu\n{}", with_root_dirs_function(&fragment)),
+                ])
                 .env(
                     "PATH",
                     format!(

@@ -2143,6 +2143,10 @@ async fn serve_destroy_session(
 async fn serve_shutdown(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     Shutdown
         .handle_channel(c, async |req: ShutdownRequest| {
+            #[cfg(any(test, feature = "test-support"))]
+            if !req.force && s.boxes_busy().await {
+                return Ok(ShutdownResponse::SessionsLive);
+            }
             let mngr = s.sessions_manager().await;
             Ok(match mngr.shutdown(req.force).await {
                 Ok(()) => {
@@ -3937,6 +3941,13 @@ pub async fn handle_ssh_rpc(
     id: ChannelId,
     session: &mut Session,
 ) -> Result<(), ConnectionError> {
+    // A harness server can refuse an RPC as a daemon that does not serve it
+    // does, for the tests of a client that talks to an older release.
+    #[cfg(any(test, feature = "test-support"))]
+    if s.rpc_unserved(name).await {
+        session.channel_failure(id)?;
+        return Ok(());
+    }
     // Take the channel from connection state if its a known RPC.
     // `ssh_username` is read out under the same lock so `serve_*`
     // handlers that need the authenticated user (CreateSession) don't
