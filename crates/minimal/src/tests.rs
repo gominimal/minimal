@@ -14868,6 +14868,15 @@ async fn box_exec_racing_a_forced_removal_never_hangs() {
                 run.error.is_none() || refused,
                 "round {round}: an unexpected ending\n{run}"
             );
+            // A start that fails once the removal has begun is answered as
+            // removed, never with the daemon's internal error. The harness
+            // cannot spawn a command, so a run that loses no race still
+            // ends with the spawn's own status, and only this line can be
+            // pinned.
+            assert!(
+                !run.stderr.contains("session actor is gone"),
+                "round {round}: the box's removal reached the client as an internal error\n{run}"
+            );
             assert_ne!(run.exit, BoxExecTimedOut::EXIT_CODE, "round {round}\n{run}");
         }
     }
