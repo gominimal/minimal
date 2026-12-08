@@ -312,7 +312,9 @@ the README ends in `/stable/gh`. The installer writes that name to
 `install.toml` as `origin`, and sends it nowhere itself. `min` sends it only
 in this check, and the switches below stop it. An install from a command
 with no name after the channel, such as `/stable`, records none and sends
-none.
+none. The install command sets the name from its path. The installer reads
+it from `MINIMAL_INSTALL_ORIGIN`, so a value that you set there yourself is
+recorded and sent as you wrote it.
 
 The endpoint also sees the country and network (ASN) of the request, as any
 web request shows, and does not store the address. The service source is
