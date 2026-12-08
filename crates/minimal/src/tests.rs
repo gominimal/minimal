@@ -29152,7 +29152,7 @@ async fn task_run_refuses_a_task_whose_command_does_not_evaluate() {
     assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
     assert_eq!(
         refused.to_string(),
-        "Task gen cannot run: task arguments `a_b` and `a-b` both bind the environment \
+        "Task gen cannot run: task arguments `a-b` and `a_b` both bind the environment \
          variable `MIN_ARG_A_B`; rename one of them."
     );
     assert!(!created, "the refused run created no box");

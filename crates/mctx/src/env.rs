@@ -774,9 +774,11 @@ pub fn interpolate_task_strings(
 pub fn task_arg_env(
     parsed_args: Option<&args::ArgsSet>,
 ) -> Result<BTreeMap<String, String>, Error> {
-    let args = parsed_args
+    let mut args = parsed_args
         .map(|args| args.iter().collect::<Vec<_>>())
         .unwrap_or_default();
+    // By name, so a refusal names two clashing arguments in one order.
+    args.sort_by(|a, b| a.0.cmp(b.0));
     check_arg_env_names(&args).map_err(Error::Other)?;
     let mut env = BTreeMap::new();
     for (name, arg) in args {
