@@ -371,10 +371,11 @@ jobs:
                   repositories: webapp
 
             - name: Trigger docs rebuild
-              # client_payload[sha] is a COMMIT sha (the webapp pins its docs
-              # sync to it as MINIMAL_DOCS_SHA), resolved above; a version
-              # string would not do. client_payload[channel] says which
-              # channel's docs that commit is for.
+              # The webapp rebuilds the preview and stable docs from their
+              # channel pointers; only a docs-hotfix dispatch, which sets
+              # client_payload[pin], pins a channel to a sha. It still refuses a
+              # reference-docs-promoted dispatch without client_payload[sha], so
+              # the commit resolved above is sent; a version string would not do.
               env:
                   GH_TOKEN: ${{ steps.docs-token.outputs.token }}
                   DRY_RUN: ${{ inputs.dry_run }}
