@@ -28962,6 +28962,21 @@ fn task_run_create_requests_are_pinned() {
     }
 }
 
+/// A harness daemon on `sock` that refuses `CreateSession`, for a test of a
+/// run that must be refused before it creates anything: a run that reaches
+/// the create fails with that refusal instead of the one the test expects,
+/// even where the run would remove the box again.
+async fn no_create_daemon(sock: &std::path::Path) -> minimald::test_harness::TestServer {
+    use minimald_rpc::OneshotSshRpc as _;
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let server = minimald::test_harness::TestServer::new().await;
+    server
+        .set_unserved_rpcs(vec![minimald_rpc::CreateSession::NAME])
+        .await;
+    server.listen_on_uds(sock).await;
+    server
+}
+
 // #3650, BOX-081: `min task run ci` of a task with a brokered secret, on a
 // host that runs boxes in a VM and has no proxy, fails with exit 5, and no
 // box exists after it. On a native host, which has no box DNS resolver,
@@ -28974,10 +28989,9 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let proxy = tempfile::tempdir().unwrap();
-    let sock = state.path().join("providers/local-minimald0/ssh.sock");
-    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
-    let server = minimald::test_harness::TestServer::new().await;
-    server.listen_on_uds(&sock).await;
+    // One daemon for each case, on the socket that case selects.
+    let vm_server = no_create_daemon(&state.path().join("providers/local-minvmd0/ssh.sock")).await;
+    let server = no_create_daemon(&state.path().join("providers/local-minimald0/ssh.sock")).await;
     let global = |provider: Option<crate::Provider>| GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
         minimal_dir: Some(state.path().to_path_buf()),
@@ -29022,6 +29036,15 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
         "{err:#}"
     );
     assert!(err.to_string().contains("GH_TOKEN"), "{err:#}");
+    let listed = vm_server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    assert!(
+        listed.sessions.is_empty(),
+        "the refused VM run created no box"
+    );
 
     let native = global(None);
     assert_eq!(cmd::daemon_host_kind(&native), paths::HostKind::Minimald);
@@ -29283,10 +29306,7 @@ async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
     )
     .unwrap();
     let proxy = tempfile::tempdir().unwrap();
-    let sock = state.path().join("providers/local-minimald0/ssh.sock");
-    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
-    let server = minimald::test_harness::TestServer::new().await;
-    server.listen_on_uds(&sock).await;
+    let server = no_create_daemon(&state.path().join("providers/local-minvmd0/ssh.sock")).await;
     let global = GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
         minimal_dir: Some(state.path().to_path_buf()),
@@ -29520,10 +29540,7 @@ async fn refused_task_run(toml: &str, task: &str, args: &[&str]) -> (anyhow::Err
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let proxy = tempfile::tempdir().unwrap();
-    let sock = state.path().join("providers/local-minimald0/ssh.sock");
-    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
-    let server = minimald::test_harness::TestServer::new().await;
-    server.listen_on_uds(&sock).await;
+    let server = no_create_daemon(&state.path().join("providers/local-minvmd0/ssh.sock")).await;
     let global = GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
         minimal_dir: Some(state.path().to_path_buf()),
