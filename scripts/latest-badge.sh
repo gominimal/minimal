@@ -5,8 +5,9 @@
 #
 # stable and preview carry different minor lines, so a patch on the older
 # line must not take the badge from the newer one. The release takes the
-# badge when no Latest release exists yet, or when its version is at least
-# the current Latest's. Only a 404 means no Latest release; any other read
+# badge when no final release holds it, or when its version is at least the
+# current Latest's. A nightly release-<sha> can hold the badge, and it counts
+# as no final release. Only a 404 means no Latest release; any other read
 # failure stops the publish.
 #
 # Usage: scripts/latest-badge.sh --version X.Y.Z --repo OWNER/REPO
@@ -42,6 +43,11 @@ err="$(mktemp)"
 trap 'rm -f "$err"' EXIT
 # gh can warn on stderr when the call succeeds, so only stdout is the tag.
 if latest="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>"$err")"; then
+    if [[ ! "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "::notice::$latest is not a final release and gives up the Latest badge" >&2
+        echo true
+        exit 0
+    fi
     newest="$(printf '%s\n%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n 1)"
     if [ "$newest" != "$VERSION" ]; then
         echo "::notice::$latest is newer than v$VERSION and keeps the Latest badge" >&2

@@ -38,7 +38,7 @@ bad() { fail=$((fail + 1)); printf 'FAIL - %s\n' "$*"; }
 badge() {
     local want_rc="$1" want_out="$2" desc="$3" version="$4" latest="$5"
     local out rc=0
-    if [[ "$latest" == v* ]]; then
+    if [[ "$latest" != *"HTTP "* ]]; then
         out="$(GH_STUB_TAG="$latest" "$script" --version "$version" --repo o/r 2>/dev/null)" || rc=$?
     else
         out="$(GH_STUB_ERROR="$latest" "$script" --version "$version" --repo o/r 2>/dev/null)" || rc=$?
@@ -57,6 +57,8 @@ badge 0 true "a two-digit minor sorts above a one-digit one" 0.10.0 v0.9.3
 badge 0 false "a one-digit minor stays below a two-digit one" 0.9.4 v0.10.0
 badge 0 true "publishing the Latest version again keeps the badge" 0.8.0 v0.8.0
 badge 0 true "no Latest release yet takes the badge" 0.8.0 "gh: Not Found (HTTP 404)"
+badge 0 true "a nightly holding the badge gives it up" 0.8.0 release-abcdef12
+badge 0 true "a nightly holding the badge gives it up to an older patch" 0.7.5 release-abcdef12
 badge 1 "" "a read error stops the publish" 0.8.0 "gh: Server Error (HTTP 502)"
 
 out="$(GH_STUB_ERROR="gh: Server Error (HTTP 502)" "$script" --version 0.8.0 --repo o/r 2>&1)" || true
