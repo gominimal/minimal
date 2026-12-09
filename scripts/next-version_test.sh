@@ -245,8 +245,8 @@ fi
 
 # --- a tag on an unmerged branch: not the range base, but counted by the lint --
 #
-# Tags are repo-global: a version tagged on ANY branch is a version that was
-# published, so package.version must exceed it even though it is not
+# Tags are repo-global: a version tagged on ANY branch was published, so a
+# package.version on that tag's line must exceed it even though it is not
 # reachable from the rev under test.
 
 git -C "$repo" checkout -q -b stray v0.5.4
@@ -255,8 +255,10 @@ git -C "$repo" checkout -q -
 expect_out "0.6.0" "an unmerged branch's tag is not the range base: the derivation still spans since v0.5.4" -- nv
 expect_notes "notes ignore the unmerged branch's commits" "since v0.5.4." "- **op**: an rc fix ("
 refute_notes "the stray branch's commit is not in the notes" "cut a stray rc"
-expect 1 "package.version 0.6.0 is not strictly greater than the newest tag v0.7.0-rc1" \
-    "check: a tag anywhere in the repo counts (tags are one namespace)" -- check 0.6.0
+expect 1 "package.version 0.7.0-rc1 is not strictly greater than the newest tag v0.7.0-rc1 on line 0.7" \
+    "check: a tag on an unmerged branch counts on its line" -- check 0.7.0-rc1
+expect 0 "package.version 0.6.0 satisfies" \
+    "check: a tag on a newer line does not block the line the rev is on" -- check 0.6.0
 expect 0 "package.version 0.7.0 satisfies" "check: declaring above the stray tag passes" -- check 0.7.0
 git -C "$repo" tag -d v0.7.0-rc1 >/dev/null
 git -C "$repo" branch -q -D stray
@@ -315,6 +317,12 @@ git -C "$repo" checkout -q release/0.8.x
 commit "chore: cut rc1" v0.8.0-rc1
 expect 0 "is greater than the newest tag v0.8.0-rc1 on line 0.8" \
     "lines: the next rc passes once rc1 is tagged" -- check 0.8.0-rc2
+git -C "$repo" tag v0.9.0-rc1 "$trunk"
+expect 0 "package.version 0.8.0 satisfies" \
+    "lines: a line with only rc tags ships its final after a newer line is tagged" -- check 0.8.0
+expect 0 "package.version 0.8.0-rc2 satisfies" \
+    "lines: a line with only rc tags cuts its next rc after a newer line is tagged" -- check 0.8.0-rc2
+git -C "$repo" tag -d v0.9.0-rc1 >/dev/null
 commit "fix: an rc fix" v0.8.0
 expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
     "lines: an rc below the tagged final fails" -- check 0.8.0-rc2
@@ -339,7 +347,7 @@ expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
 expect 1 "require a minor bump to at least 0.8.0" \
     "lines: main dropping back to the old line fails before the merge-back" -- check 0.7.9
 git -C "$repo" merge -q --no-ff -m "chore: merge release/0.8.x" release/0.8.x
-expect 1 "contains no 0.7 release (the newest it contains is v0.8.0)" \
+expect 1 "is not on the 0.7 release line (the newest tag it contains is v0.8.0)" \
     "lines: main dropping back to the old line fails after the merge-back" -- check 0.7.9
 expect 0 "package.version 0.9.0 satisfies" "lines: main on the next minor passes after the merge-back" -- check 0.9.0
 

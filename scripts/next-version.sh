@@ -36,9 +36,9 @@
 #      A line with no tag yet compares against the newest tag overall. A tag
 #      equal to package.version is always on its line, so an existing tag is
 #      always refused;
-#   2. when any tag is on a line above package.version's, the newest released
-#      tag reachable from the rev must be on package.version's line, so only a
-#      branch that carries that line can declare an older-line version;
+#   2. when any tag is on a line above package.version's, the newest tag
+#      reachable from the rev (pre-release tags included) must be on
+#      package.version's line;
 #   3. at least the version the commits since the last release require,
 #      comparing cores, so a declared `0.6.0-rc1` satisfies a required `0.6.0`.
 #      Declaring MORE than required (a deliberate minor over a fix-only range)
@@ -369,9 +369,10 @@ case "$MODE" in
         if [ "$(semver_cmp "$package_version" "${cmp_tag#v}")" != gt ]; then
             die "package.version $package_version is not strictly greater than $against — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
         fi
+        reach_tag="$(semver_tags --merged "$REV" | sed -n '1p' || true)"
         if [ "$(semver_cmp "$(line_of "${newest_tag#v}").0" "$line.0")" = gt ] \
-            && [ "$(line_of "$base_version")" != "$line" ]; then
-            die "package.version $package_version is not strictly greater than the newest tag $newest_tag, and $REV contains no $line release (the newest it contains is $base_tag) — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
+            && [ "$(line_of "${reach_tag#v}")" != "$line" ]; then
+            die "package.version $package_version is not strictly greater than the newest tag $newest_tag, and $REV is not on the $line release line (the newest tag it contains is $reach_tag) — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
         fi
         declared_core="${package_version%%-*}"
         declared_core="${declared_core%%+*}"
