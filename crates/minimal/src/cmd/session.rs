@@ -64,6 +64,7 @@ pub(crate) fn pick_session_start_entry(
                 Err(StartEntryRefusal::NotSession {
                     entry: entry.name.clone(),
                     box_type: entry.box_type.clone(),
+                    hint: None,
                 }
                 .into())
             };
@@ -107,6 +108,7 @@ fn pick_session_candidate(
             Some(entry) => Err(StartEntryRefusal::NotSession {
                 entry: entry.name.clone(),
                 box_type: entry.box_type.clone(),
+                hint: None,
             }),
             None => Err(StartEntryRefusal::Unknown {
                 verb: StartVerb::Session,
@@ -294,6 +296,7 @@ pub(crate) async fn cmd_typed_box_list(
     };
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
+    let output = args.output();
     // BCLI-030: `--parent` resolves as it does for `min box list`.
     let parent = resolve_list_parent(hosts.clone(), args.parent.as_deref(), verb)
         .await?
@@ -306,7 +309,7 @@ pub(crate) async fn cmd_typed_box_list(
         verb,
         project_root: scope,
         parent,
-        output: args.output,
+        output,
     };
     typed_box_list_on_hosts(hosts, request, &mut out, &mut err).await
 }

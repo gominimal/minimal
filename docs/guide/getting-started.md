@@ -66,7 +66,7 @@ locked_commit = "9d36aa3d0fec09658fe3bbc676beeae49a89c53d"
 [stack]
 use = "rust"
 
-[defaults.task]
+[defaults]
 state_key = "dev"
 
 [defaults.session] # min session attach
@@ -77,8 +77,10 @@ uses = ["github"]
 ```
 
 `[upstream]` pins the [Minimal Registry](./glossary.md#minimal-registry) to
-one commit. `[defaults.session]` lists the tools in every session box. `min`
-adds `git` when the project has a `.git` directory or file.
+one commit. `state_key` under `[defaults]` gives every box of the project
+one shared `/state` directory. `[defaults.session]` lists the tools in every
+session box. `min` adds `git` when the project has a `.git` directory or
+file.
 `[defaults.network]` applies to every box. Its `uses` key names the `github`
 [service](./glossary.md#service), which gives the box GitHub access through
 your sign-in. `min init` writes `[defaults.network]` only when the `origin`

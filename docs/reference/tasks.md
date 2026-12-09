@@ -58,12 +58,12 @@ bash = "echo \"hello\" > hello.txt"
 ```
 
 A third action, `echo`, prints a fixed string, such as a pointer or a
-reminder. For an `echo` task that `minimal.toml` declares, `min task run`
-prints the string straight from the declaration, without a sandbox or
-packages. `min run` inside a `mip run` sandbox does the same. `min run`
-inside a session and `mip run` run the task as `/bin/echo`, in a sandbox
-with the task's packages, as any other task does. An `echo` task that a
-stack provides always runs as `/bin/echo` in a sandbox.
+reminder. `min task run`, `min run` inside a session and `mip run` run it as
+`/bin/echo`. The command runs with the task's packages, as any other task
+does. Under `min task run` it is the first process of the task's box. Only
+`min run` inside a `mip run` sandbox prints the string without a sandbox or
+packages. It does this only for a task that `minimal.toml` declares, not for
+a task that a stack provides.
 
 ```toml
 [tasks.docs]
@@ -72,6 +72,10 @@ echo = "Docs live at https://docs.minimal.dev"
 
 Each task sets exactly one action. If a task sets two, such as `exec` and
 `bash`, the file fails to load with an error that names the task and both keys.
+
+Earlier releases also took a `cmdcmd` action. A task that sets `cmdcmd` fails
+to load with exit code 3, and the error says to set the task's command in
+`exec` or `bash`.
 
 When [args](#args) are set on the task, arguments can be substituted into the invocation using
 Nickel's string interpolation [syntax](https://nickel-lang.org/user-manual/syntax/#strings):
@@ -168,7 +172,7 @@ description = "Run the dev server with hot reload"
 ```
 
 
-### `state_key` - Persist state between invocations
+### `state_key` - Persist state between invocations {#state_key}
 
 _Optional_
 
@@ -181,6 +185,24 @@ state_key = "dev" # Cache build artifacts under 'dev'
 
 A state key is one directory name, such as `dev`. A key of `.` or `..`, or
 a key that holds a `/`, fails the load with exit code 3.
+
+A task with no `state_key` of its own takes the key of
+[`[defaults.task]`](./minimal-dot-toml.md#defaults), and otherwise the
+project's key under [`[defaults]`](./minimal-dot-toml.md#defaults).
+`min init` writes `state_key = "dev"` under `[defaults]`, so every box of a
+new project names `dev`. Set `state_key = ""` on a task to give it a `/state`
+of its own.
+
+Under `min task run`, the key backs `/state` for the task's box, and the
+state outlives the box. A box with no key gets its own `/state`, which
+`min task rm` removes with the box. An older box host that `min` reaches
+under a version-skew override does not back `/state` with the key.
+
+Every box of the project that names the same key shares that one `/state`,
+sessions included, while the boxes run concurrently. The state
+directories of the box's packages are in it too. Each of those boxes can read
+and write it, and no box is its only writer. So one box can change what
+another box reads from `/state`.
 
 `min task run`, and `min run` inside a session, run the task in the session
 layout. The working directory is the project tree at `/workbench`, and `$HOME`
@@ -352,14 +374,20 @@ prompt.
 A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
 patch in only paths under `~/`, which expands to the session's home. The daemon reads the task from
 the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
-policy, so it does not mount host paths for a task. A task that declares any other entry, such as an
-absolute path, is refused before anything is read or mounted, with exit 3 and a message naming the
-task and the entry. A [loadout](./loadouts.md) copies host files in at activation, where your
-`[patches]` policy judges them: the session gets a copy taken then, not a live mount, so it does
-not stand in for a socket, a read-write host directory or a file that changes later. A task a
-task's sandbox runs in turn with the in-sandbox `min run <task>` helper may declare no patches at
-all on the daemon, since `~/` there is not the session's home. Its refusal suggests
-`min task run <task>` only when every entry is under `~/`.
+policy, so it does not mount host paths for a task. The daemon refuses a task that declares any
+other entry, such as an absolute path, with exit 3. Its message names the task and the entry. The
+daemon mounts none of that task's patches. For `min task run <task>` on the host, the box exists
+first. The daemon refuses when the box starts the task's command, and the box stays, stopped:
+`min box rm <box>` removes it.
+A [loadout](./loadouts.md) copies host files in at activation, where your `[patches]` policy judges
+them: the session gets a copy taken then, not a live mount, so it does not stand in for a socket, a
+read-write host directory or a file that changes later.
+
+Inside a session, the in-sandbox `min run <task>` helper can run a task from a nested task
+sandbox. Such a task cannot declare patches, because `~/` there names another home than the
+session's. Its refusal suggests `min task run <task>` only when every entry is under `~/`. A
+`min run <task>` from the command of a task that `min task run` started follows the `~/` rule
+above.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
 under `/home` or `/workbench`. It mounts the mapping on top of the read-write session mounts, so a
@@ -458,6 +486,19 @@ Where the task runs sets its network mode:
 exec = ["cargo", "test", "--offline"]
 network.mode = "none"
 ```
+
+A task box gets the credentials of the services in its `network.uses`, as
+any box does. This includes the `uses = ["github"]` that `min init` writes
+under `[defaults.network]`. At a terminal, `min task run` asks about such a
+credential once for the project. A task's box ends with its run, so min
+keeps a yes as a rule in your `user_policy.toml`. "Yes, and remember" does
+the same for a session. Later runs of the project then ask nothing, with or
+without a terminal. A run with no terminal, or with `--no-input`, cannot
+ask. Until a rule decides the credential, such a run starts the box without
+a credential that only `network.uses` or a loadout gives, and prints a note.
+The box keeps the service's hosts. The note names the lines that approve the
+credential for the project. A credential that the task declares in `secrets`
+refuses such a run with exit 2.
 
 `host_ip` (the default) shares the host's network namespace. The task
 reaches everything the host reaches. This includes the host-side hostname

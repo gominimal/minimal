@@ -179,20 +179,78 @@ pub const UNVERSIONED_DAEMON: &str = "an older build that does not report its ve
 /// reply reports a build it did not expect, and the daemon when it refuses a
 /// create whose [`CreateSessionRequest::must_match_version`] does not name it.
 /// One definition means the operator reads the same sentence whichever side
-/// caught the skew.
+/// caught the skew. Neither end knows the host's name here, so the steps name
+/// `min host list` and a `<host>` placeholder.
 #[must_use]
 pub fn version_skew_message(cli: &str, daemon: &str) -> Option<String> {
     (cli != daemon).then(|| {
         format!(
-            "This CLI is minimal {cli}, but the running minimald is {daemon}. \
-             The two speak the same RPCs only when built together, so continuing \
-             would fail partway through and tear down whatever it had created. \
-             Restart the daemon on the new build: run `min host stop <host>` \
-             (`min host list` names the host), then re-run this command (the \
-             daemon is started again automatically). \
-             Set {SKEW_OVERRIDE_VAR}=1 to proceed anyway."
+            "{} {} Then run this command again. \
+             Set {SKEW_OVERRIDE_VAR}=1 to continue anyway.",
+            version_skew_lead(cli, daemon, None),
+            version_skew_stop_steps(None),
         )
     })
+}
+
+/// How [`older_client_skew_message`] names the client's build, which the
+/// request does not carry.
+pub const OLDER_CLIENT: &str = "an older build";
+
+/// The daemon's refusal of a request only a `min` of an older build sends,
+/// such as a task run from before T43 ([`exec::ExecParseError::OlderClient`]).
+/// The daemon is `daemon`. The skew override does not apply: the daemon no
+/// longer serves the request, so the text leaves the override out. The
+/// stop steps are left out too: a restart can start the same daemon, and
+/// only a `min` of the daemon's build can send the request this daemon
+/// serves. No `min` command updates `min` itself, so the text names none.
+#[must_use]
+pub fn older_client_skew_message(daemon: &str) -> String {
+    format!(
+        "{} This minimald no longer serves the request this min sent. \
+         Only a min of build {daemon} can run this command.",
+        version_skew_lead(OLDER_CLIENT, daemon, None),
+    )
+}
+
+/// The sentences every version-skew refusal opens with: the two builds, and
+/// why a pair of them is refused. `host` is the host's name as
+/// `min host list` prints it, when the caller knows it.
+#[must_use]
+pub fn version_skew_lead(cli: &str, daemon: &str, host: Option<&str>) -> String {
+    let daemon_is = match host {
+        Some(host) => format!("the minimald on {host} is {daemon}"),
+        None => format!("the running minimald is {daemon}"),
+    };
+    format!(
+        "This min is {cli}, and {daemon_is}. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove \
+         what it created."
+    )
+}
+
+/// The steps that put the daemon on `host` on the new build, for a
+/// version-skew refusal. `None` names `min host list` and a `<host>`
+/// placeholder. `min host stop` stops each running box before the daemon
+/// (BCLI-049), so the steps say that the stop ends the boxes. The daemon
+/// can stay up: a box did not stop, or a daemon of an older release, which
+/// cannot list its boxes, refused while boxes run on it. `--force` is the
+/// step for both.
+#[must_use]
+pub fn version_skew_stop_steps(host: Option<&str>) -> String {
+    match host {
+        Some(host) => format!(
+            "Run `min host stop {host}` to stop each running box on {host} and then its daemon. \
+             If the daemon does not stop, run `min host stop {host} --force`, which force-stops \
+             each box and then the daemon."
+        ),
+        None => "Run `min host list` to find the host. \
+                 Run `min host stop <host>` to stop each running box on that host and then its daemon. \
+                 If the daemon does not stop, run `min host stop <host> --force`, which \
+                 force-stops each box and then the daemon."
+            .to_string(),
+    }
 }
 
 /// How a user-namespace refusal opens (NET-143): the daemon formats a
@@ -665,9 +723,13 @@ pub struct BoxConfig {
     /// names none. A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_trusted_cas: Vec<String>,
-    /// The client verb that asked for the box. The daemon stamps the
-    /// record's Box Type from it. A client that predates the field sends
-    /// none, and the box is a session.
+    /// The client verb that asked for the box. The daemon admits a spec
+    /// only when its attributes fit the verb: a session start has a
+    /// terminal and runs no command, a task run has no terminal and runs a
+    /// command until it completes. The daemon stamps the record's Box Type
+    /// from the verb only for a create whose spec names no type, or that
+    /// carries no spec. A client that predates the field sends none, and
+    /// the box is a session.
     #[serde(default)]
     pub creating_verb: CreatingVerb,
     /// The root of the project the box comes from: the directory that
@@ -728,7 +790,8 @@ impl BoxConfig {
 }
 
 /// The client verb that asked for a box ([`BoxConfig::creating_verb`]).
-/// A closed set: a value outside it does not deserialize.
+/// A closed set: a value outside it does not deserialize, so a new verb
+/// would break an older daemon's decode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CreatingVerb {
@@ -1051,6 +1114,16 @@ pub struct CloseBuildGrantRequest {
 pub struct DropBuildTableRequest {
     /// The box.
     pub session_id: SessionId,
+}
+
+/// The guest says a box that runs to completion ended
+/// ([`BoxControlRequest::RevokeEndedRun`]): its run returned, or its start
+/// failed. The box keeps its record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeEndedRunRequest {
+    /// The id the host minted for the box.
+    #[serde(with = "boxes::box_id_hex")]
+    pub box_id: BoxId,
 }
 
 /// The box whose build row [`BoxControlRequest::RegisterBuildRow`] asks for.
@@ -1986,6 +2059,11 @@ pub enum BoxControlRequest {
     /// The in-VM daemon's signal that a box is gone: its table ends. Answered
     /// with [`BoxControlReply::BuildTable`].
     DropBuildTable(DropBuildTableRequest),
+    /// The in-VM daemon's report that a box that runs to completion ended
+    /// (BEP-043): the host revokes the box's credentialed lane at the Box
+    /// Egress Proxy, as a destroy does, and keeps its row. Answered with
+    /// [`BoxControlReply::RunRevoked`].
+    RevokeEndedRun(RevokeEndedRunRequest),
     /// `min`'s request for the build row of a host-address box that has none
     /// (NET-169). The VM host daemon registers it from the rules it holds for
     /// the box, and from nothing the request carries. Served on the host's
@@ -2435,6 +2513,13 @@ pub enum BoxControlReply {
     BuildTable {
         /// The marker: always `true`.
         build_table: bool,
+    },
+    /// The answer to [`BoxControlRequest::RevokeEndedRun`]: whether the host
+    /// sent a revocation. `false` for a box it holds no credentialed lane
+    /// for. `run_revoked` is the marker.
+    RunRevoked {
+        /// Whether a revocation was sent.
+        run_revoked: bool,
     },
     /// The row-standing read's answer: whether the host holds a row at the
     /// switch address asked about. `row_standing` is required — the marker
@@ -3460,6 +3545,63 @@ impl OneshotSshRpc for RestartBox {
     const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "RestartBox");
     type Request<'a> = RestartBoxRequest;
     type Response = Errorable<RestartBoxResponse>;
+}
+
+/// An RPC to resume a stopped or exited box with no client attached
+/// (BOX-030, BCLI-007): `min box resume --detach`.
+///
+/// The daemon runs the checks an attach's resume runs, in the same order,
+/// and a check that fails answers [`ResumeDetachedResponse::Refused`] and
+/// changes nothing. A box that passes starts again from the spec stored at
+/// its creation, under the same id and name, as a restart starts it. A box
+/// that runs already answers [`ResumeDetachedResponse::AlreadyRunning`]
+/// and is left as it is. A start that fails leaves the box in the state it
+/// resumed from and answers the start's error.
+pub struct ResumeDetached;
+
+/// The request for a [`ResumeDetached`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeDetachedRequest {
+    /// The box to resume.
+    pub id: SessionId,
+}
+
+/// The response for a [`ResumeDetached`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ResumeDetachedResponse {
+    /// The box was stopped or exited, and runs again from its stored spec.
+    Resumed,
+    /// The box was running, and nothing changed.
+    AlreadyRunning,
+    /// A check refused the resume, and the box is as it was.
+    Refused(ResumeRefusal),
+}
+
+/// Why a [`ResumeDetached`] was refused (BOX-025, BOX-030). The box's
+/// state is unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeRefusal {
+    /// The exit code a client ends with on this refusal: 2 for the terminal
+    /// and the name checks, 3 for a stored spec this daemon cannot start,
+    /// and 1 for an `on_activate` hook that failed on the resume.
+    pub exit_code: u8,
+    /// The refusal for the user: what was refused, why, and the next step.
+    pub message: String,
+}
+
+impl std::fmt::Display for ResumeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ResumeRefusal {}
+
+impl OneshotSshRpc for ResumeDetached {
+    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ResumeDetached");
+    type Request<'a> = ResumeDetachedRequest;
+    type Response = Errorable<ResumeDetachedResponse>;
 }
 
 /// An RPC to list the box records this host keeps, in any state
@@ -4972,6 +5114,39 @@ mod restart_box_tests {
         assert_eq!(
             RestartBox::NAME,
             constcat::concat!(RPC_SUBSYSTEM_PREFIX, "RestartBox")
+        );
+    }
+
+    /// BCLI-007: a detached resume's answers and its refusal read back as
+    /// sent, and an error reply reads back as an error.
+    #[test]
+    fn resume_detached_reply_round_trips() {
+        let responses = [
+            ResumeDetachedResponse::Resumed,
+            ResumeDetachedResponse::AlreadyRunning,
+            ResumeDetachedResponse::Refused(ResumeRefusal {
+                exit_code: 2,
+                message: "refused".to_string(),
+            }),
+        ];
+        for response in responses {
+            let wire: Errorable<ResumeDetachedResponse> = Errorable::Ok(response.clone());
+            let bytes = serde_json_lenient::to_vec(&wire).unwrap();
+            let back: Errorable<ResumeDetachedResponse> =
+                serde_json_lenient::from_slice(&bytes).unwrap();
+            assert_eq!(back, Errorable::Ok(response));
+        }
+        let error: Errorable<ResumeDetachedResponse> =
+            serde_json_lenient::from_str(r#"{"error":"it failed"}"#).unwrap();
+        assert_eq!(
+            error,
+            Errorable::Err {
+                error: "it failed".to_string()
+            }
+        );
+        assert_eq!(
+            ResumeDetached::NAME,
+            constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ResumeDetached")
         );
     }
 }

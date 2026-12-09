@@ -31,6 +31,10 @@ pub enum ServiceSecret {
     Module {
         /// The module's identifier.
         module: &'static str,
+        /// The token mode of the grant the service derives, whatever the
+        /// box's type. A `mode` on a declared grant of the same variable
+        /// wins, since a declared grant replaces the derived one.
+        mode: &'static str,
     },
     /// No secret: the entry gives hosts only.
     None,
@@ -135,7 +139,10 @@ pub const SERVICE_LIBRARY: &[Service] = &[
         // host of the entry, and the proxy never sends the GitHub token to
         // it (gominimal/minimal#3972, Karl's ruling of 2026-12-03).
         hosts: &["release-assets.githubusercontent.com"],
-        secret: ServiceSecret::Module { module: "github" },
+        secret: ServiceSecret::Module {
+            module: "github",
+            mode: "user",
+        },
         alternates: &[],
     },
     Service {
@@ -219,7 +226,10 @@ mod tests {
         }
         assert_eq!(
             service("github").map(|s| s.secret),
-            Some(ServiceSecret::Module { module: "github" })
+            Some(ServiceSecret::Module {
+                module: "github",
+                mode: "user"
+            })
         );
         assert!(service("openai").is_none());
     }

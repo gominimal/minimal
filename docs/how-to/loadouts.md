@@ -105,8 +105,9 @@ replace the list:
 - `--no-loadouts` applies none.
 
 When the list is empty and no flag is set, `min` applies your loadout named
-`default`. When you have none, it applies a built-in `default` that sets a
-prompt and a banner and adds no package.
+`default`. When you have no loadout at all, `min` first writes a `default`
+loadout with common Linux tools and the `github` service. To stop that, set
+`write_default = false` under `[loadouts]` in `config.toml`.
 
 ## Approve variables and file patches
 
@@ -217,8 +218,7 @@ min loadout ls
 
 The command prints one row for each loadout. The `NAME` and `DESCRIPTION`
 columns identify it. The `CONTRIBUTES` column counts its packages, variables
-and file patches, such as `2 pkg / 1 var / 2 patch`. The table also has a
-row for the built-in `default` loadout unless you define your own `default`.
+and file patches, such as `2 pkg / 1 var / 2 patch`.
 
 A leading `*` marks a loadout that `default_loadouts` names. A loadout that
 fails to load stays out of the table. Its error goes to stderr, and the

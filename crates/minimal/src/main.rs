@@ -277,11 +277,15 @@ fn answer_failure(
 /// asked for (`minimald_rpc::HeldNameRefusal`) or a removal without
 /// `--force` finds the box running (`minimal::BoxRunningRefusal`) or a run
 /// names an entry with a terminal (`minimal::task::RunNeedsTerminal`) or
-/// puts one of its network flags among the task's arguments
-/// (`minimal::task::RunFlagMisplaced`), 3
+/// a task with a lifetime other than `until_complete`
+/// (`minimal::task::RunLifetimeRefused`) or puts one of its network flags
+/// among the task's arguments (`minimal::task::RunFlagMisplaced`), 3
 /// when the activation refused the box spec
 /// (`boxes::core::bep::ActivationRefused`) or found the project's
-/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a client
+/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a run's task
+/// sets a variable its box keeps (`minimal::task::RunSetsConnectionVar`)
+/// or gives no command its box can start
+/// (`minimal::task::TaskCommandRefused`), a client
 /// `config.toml`'s `trusted_cas` invalid
 /// (`minimal::config::TrustedCasConfigInvalid`), or a GitHub
 /// grant undeliverable (`minimal::GrantNotDelivered`), 7 when the VM host could not
@@ -292,7 +296,8 @@ fn answer_failure(
 /// more than one host, 4 when the address names no box, 7 when a host did
 /// not answer the lookup), the code a `min box exec` refusal carries
 /// (`minimal::BoxExecRefusal`: 2 for `-t` without a terminal or a box that
-/// is not running or stopped before the command started, 5 when its spec
+/// is not running or stopped before the command started, 4 for a box
+/// removed before the command started, 5 when its spec
 /// turns exec off or its network rules could not be applied to the
 /// command), the code an `--exec
 /// <id>` refusal of `min box stop`, `logs` or `wait` carries
@@ -301,7 +306,8 @@ fn answer_failure(
 /// refusal carries (`minimal::StartEntryRefusal`: 4 when the start does not
 /// find the entry, 2 when it cannot pick or start it), 2 when a start needs a terminal
 /// it does not have (`minimal::StartNeedsTerminal`) or asks for a held name
-/// (`minimal::StartNameHeld`), 2 when an attach cannot get its row back
+/// (`minimal::StartNameHeld`), 2 when an entry's attributes do not fit the
+/// start or the run (`minimal::EntryVerbRefusal`), 2 when an attach cannot get its row back
 /// because another box holds the name (`minimal::RowNotBack`), 124 when an exec ran past its own timeout
 /// (`minimal::BoxExecTimedOut`) or a box ran past its own timeout or a
 /// `min box wait --timeout` ran out (`minimal::BoxTimedOut`), and 1, the unspecified error,
@@ -326,6 +332,29 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
         .is_some()
     {
         return minimal::task::RunNeedsTerminal::EXIT_CODE;
+    }
+    // BCLI-010: a run's arguments that its task's `args` schema refuses.
+    if e.downcast_ref::<minimal::task::TaskArgsRefused>().is_some() {
+        return minimal::task::TaskArgsRefused::EXIT_CODE;
+    }
+    // BCLI-010: a run whose task gives no command its box can start.
+    if e.downcast_ref::<minimal::task::TaskCommandRefused>()
+        .is_some()
+    {
+        return minimal::task::TaskCommandRefused::EXIT_CODE;
+    }
+    // BCLI-010: a run whose task's lifetime is not `until_complete`.
+    if e.downcast_ref::<minimal::task::RunLifetimeRefused>()
+        .is_some()
+    {
+        return minimal::task::RunLifetimeRefused::EXIT_CODE;
+    }
+    // BOX-243: a run whose task sets a variable its box keeps for its
+    // proxy or git credential helper.
+    if e.downcast_ref::<minimal::task::RunSetsConnectionVar>()
+        .is_some()
+    {
+        return minimal::task::RunSetsConnectionVar::EXIT_CODE;
     }
     // `min task run` or `min box run` with a network flag among the task's
     // arguments: a usage error.
@@ -372,9 +401,19 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if let Some(refusal) = e.downcast_ref::<minimald_rpc::RestartRefusal>() {
         return refusal.exit_code.max(1);
     }
+    // BCLI-007: `min box resume --detach` refused, such as for a box with
+    // no terminal (exit 2). The refusal carries its own code, never 0.
+    if let Some(refusal) = e.downcast_ref::<minimald_rpc::ResumeRefusal>() {
+        return refusal.exit_code.max(1);
+    }
     // BCLI-005: `min box prune` off a terminal without `--yes`.
     if e.downcast_ref::<minimal::PruneNeedsYes>().is_some() {
         return minimal::PruneNeedsYes::EXIT_CODE;
+    }
+    // BOX-160: a start or a run of an entry whose attributes do not fit
+    // the verb.
+    if e.downcast_ref::<minimal::EntryVerbRefusal>().is_some() {
+        return minimal::EntryVerbRefusal::EXIT_CODE;
     }
     // BCLI-029: a start off a terminal of an entry with a terminal.
     if e.downcast_ref::<minimal::StartNeedsTerminal>().is_some() {
@@ -433,6 +472,9 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     }
     if e.downcast_ref::<minimal::BoxTypeNotFound>().is_some() {
         return minimal::BoxTypeNotFound::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::BoxTypeUnsupported>().is_some() {
+        return minimal::BoxTypeUnsupported::EXIT_CODE;
     }
     // BEP-007: a GitHub grant the box cannot receive in its environment.
     if e.downcast_ref::<minimal::GrantNotDelivered>().is_some() {
@@ -779,7 +821,7 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         // `min/v1/error` object (BCLI-001).
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::List(args),
-        })) => args.output == Some(minimal::BoxListOutputFormat::Json),
+        })) => args.output() == Some(minimal::BoxListOutputFormat::Json),
         // BCLI-016: a `min box events -o jsonl` failure is one
         // `min/v1/error` object too.
         Some(minimal::Command::Box(minimal::BoxArgs {
@@ -1136,7 +1178,7 @@ mod tests {
 
         // A refusal with no defined error stays `unspecified`.
         let failure = answer(BepRefusal::SteeringOffWithProxyEnv {
-            table: "[defaults.session.network.bep]".into(),
+            table: Some("[defaults.session.network.bep]".into()),
         });
         assert_eq!(failure.code(), "unspecified");
         assert!(failure.hint().is_empty());
@@ -1266,10 +1308,12 @@ mod tests {
             assert_eq!(machine_output_mode(&cli), machine);
         }
 
-        // `min box list -o json` is a machine mode, its table form is not.
-        for (output, machine) in [
-            (Some(minimal::BoxListOutputFormat::Json), true),
-            (None, false),
+        // `min box list -o json` and `--json` are a machine mode, its table
+        // form is not.
+        for (json, output, machine) in [
+            (false, Some(minimal::BoxListOutputFormat::Json), true),
+            (true, None, true),
+            (false, None, false),
         ] {
             let cli = minimal::Cli {
                 global_args: minimal::GlobalArgs::default(),
@@ -1278,6 +1322,7 @@ mod tests {
                         all: false,
                         box_type: None,
                         parent: None,
+                        json,
                         output,
                     }),
                 })),
@@ -1508,6 +1553,7 @@ mod tests {
                 StartEntryRefusal::NotSession {
                     entry: entry(),
                     box_type: Some("task".to_owned()),
+                    hint: None,
                 },
                 4,
             ),
@@ -1519,14 +1565,6 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (
-                StartEntryRefusal::UnsupportedType {
-                    entry: entry(),
-                    box_type: "agent".to_owned(),
-                    root: "agent",
-                },
-                2,
-            ),
         ] {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
@@ -1598,6 +1636,7 @@ mod tests {
                 minimal::BoxExecRefusal::NotRunning {
                     target: target.clone(),
                     state: "stopped".to_string(),
+                    resumable: true,
                 },
                 2,
             ),
@@ -1616,8 +1655,15 @@ mod tests {
             (
                 minimal::BoxExecRefusal::StoppedBeforeStart {
                     target: target.clone(),
+                    resumable: false,
                 },
                 2,
+            ),
+            (
+                minimal::BoxExecRefusal::RemovedBeforeStart {
+                    target: target.clone(),
+                },
+                4,
             ),
             (
                 minimal::BoxExecRefusal::NetworkRulesNotApplied {
@@ -1779,6 +1825,9 @@ mod tests {
                 minimal::BoxAttachRefusal::NoTerminalToResume {
                     address: "web".to_owned(),
                     until_stopped: true,
+                    entry: None,
+                    name_origin: boxes::NameOrigin::Derived,
+                    elsewhere: None,
                 },
                 2,
             ),
@@ -1804,6 +1853,7 @@ mod tests {
                     name: "web".to_owned(),
                     holder: id,
                     box_id: id,
+                    detach: false,
                 },
                 2,
             ),
@@ -1816,6 +1866,14 @@ mod tests {
             (minimal::BoxAttachRefusal::NoSessionCandidate, 4),
         ] {
             let err = anyhow::Error::new(refusal);
+            assert_eq!(failure_exit_code(&err), code, "{err:#}");
+        }
+        // A refusal of `min box resume --detach` carries its own code.
+        for code in [2, 3] {
+            let err = anyhow::Error::new(minimald_rpc::ResumeRefusal {
+                exit_code: code,
+                message: "refused".to_owned(),
+            });
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
         }
     }

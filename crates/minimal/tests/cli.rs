@@ -4614,20 +4614,19 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
 
     // The task runs as its box's entrypoint (T43), on three pipes. This
     // harness has no packages, so the entrypoint cannot start: the daemon
-    // refuses it at the spawn, and the run exits with that refusal's
-    // non-zero status. What this test pins is the bridge: the run reached
-    // it, the daemon's end came back over it, and the process ended with
-    // its stdin held open. Stdout is the task's alone: every line the
-    // client prints goes to stderr, so a task that never ran leaves stdout
-    // empty. That the entrypoint's stdout and stderr come back as two
-    // streams is pinned against the daemon's exec channel (minimald's
+    // refuses it at the spawn, and the run exits 125. What this test pins is
+    // the bridge: the run reached it, the daemon's end came back over it,
+    // and the process ended with its stdin held open. Stdout is the task's
+    // alone: every line the client prints goes to stderr, so a task that
+    // never ran leaves stdout empty. That the entrypoint's stdout and stderr
+    // come back as two streams is pinned against the daemon's exec channel
+    // (minimald's
     // `until_complete_ends_on_entrypoint_return_without_client_task_run_returns_its_code`)
-    // and end to end by the session e2e (`scripts/session-e2e.sh`). The
-    // entrypoint is the in-box `min task run`, which does not pass its stdin
-    // to the task yet.
-    assert!(
-        !status.success(),
-        "a task whose entrypoint never started must not succeed: {status:?}"
+    // and end to end by the session e2e (`scripts/session-e2e.sh`).
+    assert_eq!(
+        status.code(),
+        Some(125),
+        "a task whose entrypoint never started exits 125: {status:?}"
     );
     assert!(
         stdout.is_empty(),
@@ -4649,19 +4648,19 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
         stderr.contains(&format!("Running task e2e-echo in box {box_name}")),
         "task run must reach its box's entrypoint as {box_name}: stderr={stderr}"
     );
-    // The entrypoint never started, so the client removes the box and
-    // keeps nothing.
+    // The entrypoint never started, so the box is kept, stopped with
+    // neither code nor signal, and the last line names it and the command
+    // that removes it.
     assert!(
-        !stderr.contains("Kept box"),
-        "a box whose entrypoint never started must not be kept: stderr={stderr}"
+        stderr.contains(&format!(
+            "Kept box {box_name}. Remove it with min box rm {box_name}."
+        )),
+        "a box whose entrypoint never started is kept: stderr={stderr}"
     );
     let mut client = daemon.server.connect().await;
     let resp = client.call::<minimald_rpc::ListSessions>(&()).await;
-    assert!(
-        resp.sessions.is_empty(),
-        "a box whose entrypoint never started must be removed: {} left",
-        resp.sessions.len()
-    );
+    assert_eq!(resp.sessions.len(), 1, "the box whose start failed stays");
+    assert_eq!(resp.sessions[0].status, boxes::BoxState::Stopped);
 }
 
 // --- fail closed on an unreachable VM host (#1790) ---

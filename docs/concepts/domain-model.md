@@ -233,6 +233,7 @@ the rest of the move to 0.8.
 | `min task run --path <dir>` | `min -C <dir> task run <task>` |
 | `min stop` | `min host stop <host>`. `min host list` prints the host names |
 | `min ls --raw` | `min ls -o json`, which writes the boxes as one JSON array |
+| `min session list --raw` | `min session list --all -o json`, which writes the session boxes of every project as one JSON array |
 
 `min` reads the provider name `local-minimald` as `local`. After such a
 command ends, `min` prints a hint that names `local`. Release 0.9 removes

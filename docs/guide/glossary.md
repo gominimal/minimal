@@ -67,8 +67,8 @@ a running box, under the same isolation and network rules as the box.
 
 ### State key
 
-The name, set with `state_key`, under which tasks share one `/state` directory
-between runs.
+The name, set with `state_key`, under which the boxes of a project share one
+`/state` directory. The directory outlives each box.
 
 ## Projects and configuration
 

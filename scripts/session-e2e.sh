@@ -106,6 +106,9 @@
 #                                    TCP 53 is dropped (NET-141)
 #   task_run                         `min task run` loop, and `min box rm`
 #                                    refusing a running box without --force
+#   task_run_parity                  each task action form and setting gives
+#                                    the exit code and output written in the
+#                                    proof; refusals come before any box
 #   task_network_inherits_session    a task box's network mode: native
 #                                    `min task run --network own_ip` cannot
 #                                    reach a host loopback listener, and a
@@ -124,7 +127,7 @@
 #                                    (N176, gominimal/minimal#3990)
 #   project_task_box_type            a [boxes] entry of a project Box Type
 #                                    that extends task runs by min task run
-#                                    and min box start, and its box takes
+#                                    and min box run, and its box takes
 #                                    the type's defaults.network (BCLI-090,
 #                                    gominimal/minimal#3996)
 #   hooks                            lifecycle hooks, loadouts, patches, shells
@@ -852,10 +855,14 @@ if [ -z "$E2E_VM" ] && [ "$(uname -s)" = Linux ] && [ -z "${MINVMD_GVPROXY_BIN:-
 fi
 
 # Hermetic user config: the CLI resolves loadouts and config.toml under
-# XDG_CONFIG_HOME, and the sandbox proof below asserts the zero-config
-# orientation banner (built-in `default` loadout). An operator's own
-# `default_loadouts`/`default.toml` must not leak into the canonical proof.
+# XDG_CONFIG_HOME, and the sandbox proof below asserts the orientation banner
+# of a box with no loadout. An operator's own `default_loadouts`/`default.toml`
+# must not leak into the canonical proof. `write_default = false` keeps `min`
+# from writing its default loadout into the empty loadouts directory, so the
+# boxes below carry no loadout packages. Later writes append to this file.
 export XDG_CONFIG_HOME="$WORK/config"
+mkdir -p "$XDG_CONFIG_HOME/minimal"
+printf '[loadouts]\nwrite_default = false\n' >"$XDG_CONFIG_HOME/minimal/config.toml"
 
 # BEP-105: a box that holds a [secrets] credential needs an approval for its
 # project, and a project file cannot supply one. The sessions below start
@@ -2408,8 +2415,43 @@ if [ "$rc" -ne 2 ] || ! grep -Fq "$stop_sid is stopped. Only a running box can r
   echo "--- stderr ---"; cat "$WORK/box-exec-stopped.err" 2>/dev/null || true
   fail
 fi
+if ! grep -Fq "Run \`min box resume --detach $stop_sid\` to start it." "$WORK/box-exec-stopped.err"; then
+  echo "::error::the 'min box exec' refusal for the stopped box $stop_sid does not name 'min box resume --detach $stop_sid'"
+  echo "--- stderr ---"; cat "$WORK/box-exec-stopped.err" 2>/dev/null || true
+  fail
+fi
+echo "stopped box: exit 2, and the refusal names the state and min box resume --detach"
+# BCLI-007: `min box resume --detach` starts the stopped box with no
+# terminal, and an exec then runs in it. A second resume finds the box
+# running and leaves it as it is.
+mnl box resume --detach "$stop_sid" </dev/null >"$WORK/box-resume-detach.out" 2>&1 || {
+  echo "::error::'min box resume --detach $stop_sid' failed"
+  cat "$WORK/box-resume-detach.out" 2>/dev/null || true
+  fail
+}
+if ! grep -Fqx "Resumed $stop_sid." "$WORK/box-resume-detach.out"; then
+  echo "::error::'min box resume --detach $stop_sid' did not print 'Resumed $stop_sid.'"
+  cat "$WORK/box-resume-detach.out" 2>/dev/null || true
+  fail
+fi
+mnl box exec "$stop_sid" -- true </dev/null >"$WORK/box-exec-resumed.out" 2>&1 || {
+  echo "::error::'min box exec' into the box $stop_sid failed after 'min box resume --detach'"
+  cat "$WORK/box-exec-resumed.out" 2>/dev/null || true
+  fail
+}
+mnl box resume --detach "$stop_sid" </dev/null >"$WORK/box-resume-detach-again.out" 2>&1 || {
+  echo "::error::a second 'min box resume --detach $stop_sid' of the running box failed"
+  cat "$WORK/box-resume-detach-again.out" 2>/dev/null || true
+  fail
+}
+if ! grep -Fqx "$stop_sid is running already." "$WORK/box-resume-detach-again.out"; then
+  echo "::error::a second 'min box resume --detach $stop_sid' did not print '$stop_sid is running already.'"
+  cat "$WORK/box-resume-detach-again.out" 2>/dev/null || true
+  fail
+fi
+echo "min box resume --detach: the stopped box runs again, exec runs in it, and a second resume is a no-op"
 # --force: without a terminal, min box rm refuses a box whose files it
-# cannot check, and the daemon cannot read the files of a stopped box.
+# cannot check. The box runs again here, so --force stops it first.
 mnl box rm --force "$stop_sid" </dev/null >"$WORK/box-exec-rm.out" 2>&1 || {
   echo "::error::'min box rm --force $stop_sid' failed"
   cat "$WORK/box-exec-rm.out" 2>/dev/null || true
@@ -2420,7 +2462,7 @@ if printf '%s\n' "$listed" | grep -Fqx "$stop_sid"; then
   echo "::error::box $stop_sid is still listed after 'min box rm'"
   fail
 fi
-echo "stopped box: exit 2, and the refusal names the state"
+echo "resumed box: removed"
 
 # 6. A detached session box that nothing attached to or exec'd in. The
 # detached start files the box but does not run its shell, so the stop
@@ -7676,6 +7718,307 @@ allow = ["E2E_INHERIT_MARKER"]'
 fi
 }
 
+# Task run parity: each action form and setting of a declared task, run
+# with `min task run`, gives the exit code, stdout and stderr written here.
+# The task's command is its box's first process: stdout is the command's
+# bytes with nothing added, and the hostname is the box's. An argument or
+# command refusal comes before any box exists. A patch refusal comes after
+# the box is created, when its launch is refused. proof_task_run covers
+# Ctrl-C (130) and `min box stop`. Short mktemp templates, as in proof_task_run.
+proof_task_run_parity() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::task run parity (min task run: results of each action form)"
+  TP_DIR="$(hook_mktemp /tmp/mnlp.XXXXXX)"
+  TP_DEF_DIR="$(hook_mktemp /tmp/mnlq.XXXXXX)"
+  TP_REF_DIR="$(hook_mktemp /tmp/mnlr.XXXXXX)"
+  TP_CMD_DIR="$(hook_mktemp /tmp/mnlc.XXXXXX)"
+  {
+    hook_seed_preamble
+    cat <<'EOF'
+
+[tasks.e2e-p-exec]
+args.word = "string"
+args.phrase = "string"
+exec = ["printf", "[%s]\n", "%{word}", "%{phrase}"]
+
+[tasks.e2e-p-bash]
+args.word = "string"
+bash = "echo BASH:%{word}"
+
+[tasks.e2e-p-echo]
+echo = "ECHO_OK"
+
+[tasks.e2e-p-script]
+exec = "./e2e-p.sh"
+
+[tasks.e2e-p-abs]
+exec = ["/bin/echo", "ABS_OK"]
+
+[tasks.e2e-p-vars]
+bash = "echo LIT=$E2E_P_LIT INH=$E2E_P_INH"
+env_vars.E2E_P_LIT = "a literal"
+env_vars.E2E_P_INH = { inherit = true }
+
+[tasks.e2e-p-cwd]
+inherit_cwd = true
+bash = "echo PWD=$PWD"
+
+[tasks.e2e-p-state]
+state_key = "e2e-p"
+bash = "cat /state/e2e-p-mark 2>/dev/null || echo NONE; echo SEEN > /state/e2e-p-mark"
+
+[tasks.e2e-p-patch]
+patches.file."~/.e2e-p-patch" = "read-write"
+bash = "test -f ~/.e2e-p-patch && echo PATCHED"
+
+[tasks.e2e-p-patch-out]
+patch.file."/etc/hostname" = "read-only"
+bash = "cat /etc/hostname"
+
+[tasks.e2e-p-export]
+bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
+
+[[tasks.e2e-p-export.file_exports]]
+path = "out/e2e-p.txt"
+
+[tasks.e2e-p-timeout]
+timeout = 1
+bash = "sleep 30"
+
+[tasks.e2e-p-exit7]
+bash = "exit 7"
+
+[tasks.e2e-p-kill]
+bash = "ulimit -t 1; while :; do :; done"
+
+[tasks.e2e-p-missing]
+exec = "/bin/e2e-p-no-such-program"
+
+[tasks.e2e-p-stdin]
+bash = "cat"
+
+[tasks.e2e-p-stderr]
+bash = "echo ERR_ONLY >&2"
+
+[tasks.e2e-p-bytes]
+bash = "printf a; printf b >&2"
+
+[tasks.e2e-p-host]
+bash = "echo HOST=$(cat /proc/sys/kernel/hostname); echo USER=$USER"
+
+[tasks.e2e-p-env]
+bash = "echo SESSION_NAME=${MINIMAL_SESSION_NAME:-unset}"
+
+[tasks.e2e-p-nested]
+bash = "min run e2e-p-echo"
+
+[tasks.e2e-p-pkgs]
+packages = ["base", "coreutils"]
+bash = "echo PKGS=%{std.string.join \" \" task_packages}"
+EOF
+  } > "$TP_DIR/minimal.toml"
+  printf '#!/bin/sh\necho SCRIPT_OK\n' > "$TP_DIR/e2e-p.sh"
+  chmod +x "$TP_DIR/e2e-p.sh"
+  mkdir -p "$TP_DIR/.git" "$TP_DIR/sub/inner"
+  : > "$TP_DIR/sub/inner/marker"
+  {
+    hook_seed_preamble
+    printf '\n[defaults.task]\nstate_key = "e2e-p-default"\n'
+    printf '\n[tasks.e2e-p-dstate]\nbash = "cat /state/e2e-p-mark 2>/dev/null || echo NONE; echo SEEN > /state/e2e-p-mark"\n'
+  } > "$TP_DEF_DIR/minimal.toml"
+  mkdir "$TP_DEF_DIR/.git"
+  # A `cmdcmd` task refuses the load of its whole file, so it has a project
+  # of its own and the empty exec in TP_REF_DIR reaches its own check.
+  {
+    hook_seed_preamble
+    printf '\n[tasks.e2e-p-cmdcmd]\ncmdcmd = ["/bin/echo", "/bin/true"]\n'
+  } > "$TP_CMD_DIR/minimal.toml"
+  mkdir "$TP_CMD_DIR/.git"
+  {
+    hook_seed_preamble
+    printf '\n[tasks.e2e-p-empty]\nexec = ""\n'
+  } > "$TP_REF_DIR/minimal.toml"
+  mkdir "$TP_REF_DIR/.git"
+
+  # tp_run <dir> <task> [args...]: runs the task from <dir> with stdin from
+  # $TP_STDIN (default /dev/null), leaves stdout and stderr in
+  # $WORK/tp.out and $WORK/tp.err, the exit code in tp_rc and the kept
+  # box's name in tp_box, and removes that box.
+  tp_run() {
+    local tr_dir="$1" tr_box
+    shift
+    (cd "$tr_dir" && mnl task run "$@" <"${TP_STDIN:-/dev/null}" >"$WORK/tp.out" 2>"$WORK/tp.err")
+    tp_rc=$?
+    tr_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/tp.err" | head -n1)"
+    tp_box="${tr_box#Kept box }"
+    if [ -n "$tp_box" ]; then
+      mnl box rm --force "$tp_box" </dev/null >/dev/null 2>&1 || true
+    fi
+  }
+  # tp_fail <what>: fails the proof with the last run's output.
+  tp_fail() {
+    echo "::error::$1"
+    echo "--- exit code: $tp_rc ---"
+    echo "--- task stdout ---"; cat "$WORK/tp.out" 2>/dev/null || true
+    echo "--- task stderr ---"; cat "$WORK/tp.err" 2>/dev/null || true
+    fail
+  }
+  # tp_expect <rc> <stdout> <task> [args...]: the run exits <rc>, and its
+  # stdout is exactly <stdout> and one newline, or nothing when <stdout> is
+  # empty.
+  tp_expect() {
+    local te_rc="$1" te_out="$2"
+    shift 2
+    tp_run "$TP_DIR" "$@"
+    if [ -n "$te_out" ]; then
+      printf '%s\n' "$te_out" > "$WORK/tp.want"
+    else
+      : > "$WORK/tp.want"
+    fi
+    [ "$tp_rc" = "$te_rc" ] || tp_fail "'min task run $*' exited $tp_rc (expected $te_rc)"
+    cmp -s "$WORK/tp.want" "$WORK/tp.out" \
+      || tp_fail "'min task run $*' printed other stdout than '$te_out'"
+    echo "task run parity $1: exit $te_rc, stdout as expected OK"
+  }
+
+  tp_expect 0 $'[a]\n[b c]' e2e-p-exec --word a --phrase "b c"
+  tp_expect 0 "BASH:hi" e2e-p-bash --word hi
+  tp_expect 0 "ECHO_OK" e2e-p-echo
+  tp_expect 0 "SCRIPT_OK" e2e-p-script
+  tp_expect 0 "ABS_OK" e2e-p-abs
+  # A task with no args schema ignores the words after its name.
+  tp_expect 0 "ABS_OK" e2e-p-abs extra words
+  tp_expect 124 "" e2e-p-timeout
+  tp_expect 7 "" e2e-p-exit7
+  # The command is pid 1 of the box's pid namespace, which ignores a
+  # signal sent from inside the namespace, so the kernel's CPU-limit
+  # SIGKILL ends it. The sandbox reports a signalled command as 128 + n.
+  tp_expect 137 "" e2e-p-kill
+  tp_expect 0 "ECHO_OK" e2e-p-nested
+
+  # The policy gates every variable the project names, the literal as
+  # well as the inherited one.
+  mkdir -p "$XDG_CONFIG_HOME/minimal"
+  e2e_policy '[vars]
+allow = ["E2E_P_LIT", "E2E_P_INH"]'
+  export E2E_P_INH=from-the-host
+  tp_expect 0 "LIT=a literal INH=from-the-host" e2e-p-vars
+  unset E2E_P_INH
+  e2e_policy
+
+  tp_run "$TP_DIR/sub/inner" e2e-p-cwd
+  { [ "$tp_rc" = 0 ] && [ "$(cat "$WORK/tp.out")" = "PWD=/workbench/sub/inner" ]; } \
+    || tp_fail "the inherit_cwd task did not start in /workbench/sub/inner"
+  echo "task run parity e2e-p-cwd: inherit_cwd OK"
+
+  # A state key backs /state with one directory for every run of the key,
+  # so the second run reads the file the first one wrote.
+  tp_expect 0 "NONE" e2e-p-state
+  tp_expect 0 "SEEN" e2e-p-state
+  tp_run "$TP_DEF_DIR" e2e-p-dstate
+  { [ "$tp_rc" = 0 ] && [ "$(cat "$WORK/tp.out")" = NONE ]; } \
+    || tp_fail "the first run of a task under [defaults.task] state_key did not see an empty /state"
+  tp_run "$TP_DEF_DIR" e2e-p-dstate
+  { [ "$tp_rc" = 0 ] && [ "$(cat "$WORK/tp.out")" = SEEN ]; } \
+    || tp_fail "the second run of a task under [defaults.task] state_key did not see the first run's file"
+  echo "task run parity: state_key in [tasks.x] and [defaults.task] OK"
+
+  # A task's `~/` patch names the box's own home, not the invoking user's:
+  # a read-write file patch is created there for the task's command.
+  tp_expect 0 "PATCHED" e2e-p-patch
+  # A patch entry that is not under `~/` refuses the run with exit 3.
+  tp_run "$TP_DIR" e2e-p-patch-out
+  # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
+  { [ "$tp_rc" = 3 ] \
+    && grep -qF "refused task 'e2e-p-patch-out'" "$WORK/tp.err" \
+    && grep -qF 'its `patch.file` entry `/etc/hostname` is not under `~/`' "$WORK/tp.err"; } \
+    || tp_fail "a task patch outside ~/ was not refused with exit 3 and the refusal text"
+  echo "task run parity e2e-p-patch-out: a patch outside ~/ refused OK"
+
+  rm -rf "$TP_DIR/out"
+  tp_expect 0 "" e2e-p-export
+  [ "$(cat "$TP_DIR/out/e2e-p.txt" 2>/dev/null)" = EXPORTED ] \
+    || tp_fail "the file_exports path out/e2e-p.txt did not come back to the project"
+  echo "task run parity e2e-p-export: file_exports OK"
+
+  printf 'piped-line\n' > "$WORK/tp.in"
+  TP_STDIN="$WORK/tp.in"
+  tp_expect 0 "piped-line" e2e-p-stdin
+  TP_STDIN=""
+
+  tp_expect 0 "" e2e-p-stderr
+  grep -qx 'ERR_ONLY' "$WORK/tp.err" || tp_fail "the stderr-only task's line is not on stderr"
+
+  # Byte-exact: no newline is added to a final partial line, and stdout
+  # and stderr stay apart.
+  tp_run "$TP_DIR" e2e-p-bytes
+  printf 'a' > "$WORK/tp.want"
+  { [ "$tp_rc" = 0 ] && cmp -s "$WORK/tp.want" "$WORK/tp.out"; } \
+    || tp_fail "the task's stdout is not the byte 'a' with no newline"
+  grep -q 'b' "$WORK/tp.err" || tp_fail "the task's stderr byte 'b' is missing"
+  echo "task run parity e2e-p-bytes: stdout byte-exact OK"
+
+  # The hostname is the box's, and USER is set. The task reads the
+  # hostname from the kernel: a task box has no `hostname` program.
+  tp_run "$TP_DIR" e2e-p-host
+  { [ "$tp_rc" = 0 ] && [ -n "$tp_box" ] \
+    && grep -qx "HOST=$tp_box" "$WORK/tp.out" && grep -qE '^USER=.+' "$WORK/tp.out"; } \
+    || tp_fail "the task's hostname is not its box's name '$tp_box', or USER is empty"
+  echo "task run parity e2e-p-host: box hostname and USER OK"
+
+  # The box's own variables reach the task's command.
+  tp_run "$TP_DIR" e2e-p-env
+  { [ "$tp_rc" = 0 ] && ! grep -qx 'SESSION_NAME=unset' "$WORK/tp.out"; } \
+    || tp_fail "the task's command does not see its box's MINIMAL_SESSION_NAME"
+  echo "task run parity e2e-p-env: box variables OK"
+
+  # `task_packages` is an array, which a string can only interpolate
+  # joined: a bare `%{task_packages}` does not evaluate.
+  tp_expect 0 "PKGS=base coreutils" e2e-p-pkgs
+
+  # A missing program fails the sandbox's exec, which exits 127.
+  tp_run "$TP_DIR" e2e-p-missing
+  [ "$tp_rc" = 127 ] || tp_fail "a task whose program is missing did not exit 127"
+  echo "task run parity e2e-p-missing: exit 127 OK"
+
+  # A bad argument exits 2 before any box exists, and the usage line names
+  # the verb typed.
+  tp_run "$TP_DIR" e2e-p-exec --bad x
+  { [ "$tp_rc" = 2 ] && [ -z "$tp_box" ] \
+    && grep -qF 'min task run e2e-p-exec' "$WORK/tp.err" \
+    && grep -qF 'error: failed parsing arguments for task' "$WORK/tp.err"; } \
+    || tp_fail "'min task run e2e-p-exec --bad x' did not exit 2 with a usage line for 'min task run e2e-p-exec'"
+  (cd "$TP_DIR" && mnl box run e2e-p-exec --bad x </dev/null >"$WORK/tp.out" 2>"$WORK/tp.err")
+  tp_rc=$?
+  { [ "$tp_rc" = 2 ] && grep -qF 'min box run e2e-p-exec' "$WORK/tp.err"; } \
+    || tp_fail "'min box run e2e-p-exec --bad x' did not exit 2 with a usage line for 'min box run e2e-p-exec'"
+  echo "task run parity: argument refusal names the verb typed OK"
+
+  # cmdcmd and an empty exec are refused with exit 3 before any box exists.
+  tp_ls_before="$(mnl ls 2>/dev/null | grep -c 'e2e-p-' || true)"
+  tp_run "$TP_CMD_DIR" e2e-p-cmdcmd
+  # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
+  { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+    && grep -qF '`[tasks.e2e-p-cmdcmd]` in minimal.toml sets `cmdcmd`, which is not a box setting.' "$WORK/tp.err" \
+    && grep -qF 'The `cmdcmd` action was removed. Set the task'"'"'s command in `exec` or `bash` of the same table.' "$WORK/tp.err"; } \
+    || tp_fail "a cmdcmd task was not refused with exit 3 and the cmdcmd text"
+  tp_run "$TP_REF_DIR" e2e-p-empty
+  # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
+  { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+    && grep -qF 'Task e2e-p-empty has an empty `exec`' "$WORK/tp.err" \
+    && grep -qF 'Set `exec` or `bash` for e2e-p-empty in minimal.toml.' "$WORK/tp.err"; } \
+    || tp_fail "a task with an empty exec was not refused with exit 3 and the empty-exec text"
+  [ "$(mnl ls 2>/dev/null | grep -c 'e2e-p-' || true)" = "$tp_ls_before" ] \
+    || tp_fail "a refused task run left a box in 'min ls'"
+  echo "task run parity: cmdcmd and empty exec refused before create OK"
+
+  rm -rf "$TP_DIR" "$TP_DEF_DIR" "$TP_REF_DIR" "$TP_CMD_DIR"
+  rm -f "$WORK"/tp.*
+  echo "task run parity proof OK"
+  echo "::endgroup::"
+fi
+}
+
 # A task box's network mode. The legs that ran a task inside a running
 # session (an own-IP one and a none one) are gone until
 # gominimal/minimal#3216 brings back a box verb for them. An own-IP box
@@ -8103,7 +8446,7 @@ fi
 # BOX-233, gominimal/minimal#3996). The seed declares `ci`, a type that
 # extends `task` and whose `defaults.network` sets mode none, and the entry
 # `e2e-pt-check` of that type, declared as `[boxes.e2e-pt-check]`. Both
-# `min task run` and `min box start` run the entry: the daemon finds the
+# `min task run` and `min box run --detach` run the entry: the daemon finds the
 # task in `[boxes]`, the run prints the task's output and exits 0, and each
 # box's stored spec has the type's network mode. No switch is needed: the
 # box has no network.
@@ -8163,9 +8506,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   pk_mode_check e2e-pk-run
   echo "min task run e2e-pt-check: PT_TASK_OK, network mode none"
 
-  pk_id="$(cd "$PK_SEED_DIR" && mnl box start --name e2e-pk-start e2e-pt-check \
+  pk_id="$(cd "$PK_SEED_DIR" && mnl box run --detach --name e2e-pk-start e2e-pt-check \
     </dev/null 2>"$WORK/pk-start.err")" || {
-    echo "::error::'min box start e2e-pt-check' did not start the [boxes] entry of the type ci, which extends task"
+    echo "::error::'min box run --detach e2e-pt-check' did not run the [boxes] entry of the type ci, which extends task"
     echo "--- stderr ---"; cat "$WORK/pk-start.err" 2>/dev/null || true
     pk_cleanup
     fail
@@ -8178,9 +8521,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     fail
   fi
   pk_mode_check "$pk_id"
-  echo "min box start e2e-pt-check: box $pk_id ended 0, network mode none"
+  echo "min box run --detach e2e-pt-check: box $pk_id ended 0, network mode none"
   pk_cleanup
-  echo "project task Box Type proof OK (min task run and min box start run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
+  echo "project task Box Type proof OK (min task run and min box run run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
   echo "::endgroup::"
 fi
 }
@@ -9061,8 +9404,9 @@ fi
 # two orientation lines, with the ACTUAL session name and loadout list
 # interpolated in-shell from the $MINIMAL_* vars (daemon baseline +
 # client-composed). XDG_CONFIG_HOME is hermetic (see the export above),
-# so the composed loadout is deterministically the built-in `default`.
-if [[ "$attach_out" != *"minimal · session $SESSION_NAME · loadout default (built-in)"* ]]; then
+# holds no `default` loadout and sets `write_default = false`, so the box has
+# no loadout (UPOL-080) and the banner still prints (UPOL-081).
+if [[ "$attach_out" != *"minimal · session $SESSION_NAME · loadout none"* ]]; then
   echo "::error::attach output lacks the orientation banner line (session name + loadout list)"
   echo "--- attach output ---"; printf '%s\n' "$attach_out"
   fail
@@ -14878,6 +15222,116 @@ proof_bep_second_box_needs_no_sign_in() {
   done
   rm -rf "$GRANT_SEED_DIR"; GRANT_SEED_DIR=""
   echo "GitHub grant proof OK (two grant boxes started headless, with no sign-in prompt)"
+  echo "::endgroup::"
+}
+
+# A task run with a brokered GitHub secret: with a sign-in held and the Box
+# Egress Proxy running, `min task run` of a task that declares a GitHub
+# grant runs headless with no sign-in prompt. The task's command sees
+# GH_TOKEN as a sealed value and NODE_EXTRA_CA_CERTS set to the box's added
+# CAs, no plaintext token appears in its output, and `git ls-remote` of a
+# github.com repository succeeds through the proxy. A task box applies no
+# network.bep, so its steering is dns and it gets no proxy variables. A run
+# on a VM host refuses own_ip, so both runs use host_ip. A VM host that
+# decides per box refuses a host_ip allow list, so the runs declare none,
+# and a host_ip box with no egress section admits every name. The
+# repository is E2E_BEP_PRIVATE_REPO when set, else a public one. A twin task with no grant sees no GH_TOKEN, and
+# with E2E_BEP_PRIVATE_REPO set its `git ls-remote` of that repository
+# fails. Only a private repository proves that git used the credential: a
+# public one answers with no credential, so without E2E_BEP_PRIVATE_REPO
+# the credential check, bep_task_run_git_uses_the_credential, is NOT RUN.
+# The same gates as the second-box proof above record a lane without the
+# proxy as NOT RUN.
+proof_bep_task_run_with_a_brokered_secret() {
+  echo "::group::GitHub grant task: a task run gets a sealed GH_TOKEN and reaches github.com through the proxy"
+  local tb_case=bep_task_run_with_a_brokered_secret
+  local tb_repo="${E2E_BEP_PRIVATE_REPO:-gominimal/minimal}" tb_rc tb_value tb_box tb_task
+  if ! [[ "$tb_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    echo "::error::E2E_BEP_PRIVATE_REPO is '$tb_repo', not <owner>/<name>"
+    fail
+  fi
+  bep_live_gate "$tb_case" || { echo "::endgroup::"; return 0; }
+
+  GRANT_SEED_DIR="$(hook_mktemp /tmp/mnltask.XXXXXX)"
+  {
+    hook_seed_preamble
+    for tb_task in e2e-bep-task e2e-bep-task-nogrant; do
+      printf '\n[tasks.%s]\npackages = ["base", "coreutils", "git", "ca-certificates"]\n' "$tb_task"
+      printf "bash = 'env; GIT_TERMINAL_PROMPT=0 timeout 120 git ls-remote https://github.com/%s HEAD > /dev/null && echo LS_REMOTE_OK || echo LS_REMOTE_FAILED'\n" "$tb_repo"
+    done
+    printf '\n[tasks.e2e-bep-task.secrets.GH_TOKEN]\nsource = "broker"\nscopes = ["github:user-token"]\n'
+  } > "$GRANT_SEED_DIR/minimal.toml"
+  mkdir "$GRANT_SEED_DIR/.git"
+
+  # Headless, as in the second-box proof: a sign-in prompt has no terminal
+  # to ask on, so a run that needed one fails here.
+  (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
+    --network host_ip --credentialed-upstream \
+    e2e-bep-task </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
+  tb_rc=$?
+  tb_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
+  tb_box="${tb_box#Kept box }"
+  [ -n "$tb_box" ] && mnl box rm --force "$tb_box" </dev/null >/dev/null 2>&1
+  # The output holds the sealed value, so a failure prints stderr and the
+  # proof's own findings only.
+  if [ "$tb_rc" -ne 0 ]; then
+    echo "::error::'min task run e2e-bep-task' with a GitHub grant exited $tb_rc (expected 0)"
+    echo "--- stderr ---"; cat "$WORK/$tb_case.err" 2>/dev/null || true
+    fail
+  fi
+  if grep -q 'min auth login' "$WORK/$tb_case.err"; then
+    echo "::error::'min task run e2e-bep-task' asked for a sign-in while one is held"
+    cat "$WORK/$tb_case.err"
+    fail
+  fi
+  tb_value="$(sed -n 's/^GH_TOKEN=//p' "$WORK/$tb_case.out" | tr -d '\r' | head -n1)"
+  if ! [[ "$tb_value" =~ ^[A-Za-z0-9_-]+\.\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
+    echo "::error::the task's GH_TOKEN is not a sealed value: it is empty or not in the compact JWE form header..iv.ciphertext.tag"
+    fail
+  fi
+  if grep -qE '(gh[opusr]_|github_pat_)[A-Za-z0-9_]{20,}' "$WORK/$tb_case.out" "$WORK/$tb_case.err"; then
+    echo "::error::the output of 'min task run e2e-bep-task' holds a plaintext GitHub token"
+    fail
+  fi
+  if ! grep -qE '^NODE_EXTRA_CA_CERTS=.+' "$WORK/$tb_case.out"; then
+    echo "::error::the task's command has no NODE_EXTRA_CA_CERTS, so it does not trust the Box Egress Proxy's CA"
+    fail
+  fi
+  if ! grep -qx 'LS_REMOTE_OK' "$WORK/$tb_case.out"; then
+    echo "::error::'git ls-remote https://github.com/$tb_repo' failed in the task's box"
+    echo "--- stderr ---"; cat "$WORK/$tb_case.err" 2>/dev/null || true
+    fail
+  fi
+  echo "e2e-bep-task: GH_TOKEN holds a sealed value (${#tb_value} characters), no plaintext token, git ls-remote of $tb_repo OK"
+  if [ -z "${E2E_BEP_PRIVATE_REPO:-}" ]; then
+    not_run bep_task_run_git_uses_the_credential "no private repository named: a public repository answers git ls-remote with no credential. Set E2E_BEP_PRIVATE_REPO to <owner>/<name>, a private repository the signed-in account can read"
+  fi
+
+  (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
+    --network host_ip \
+    e2e-bep-task-nogrant </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
+  tb_rc=$?
+  tb_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
+  tb_box="${tb_box#Kept box }"
+  [ -n "$tb_box" ] && mnl box rm --force "$tb_box" </dev/null >/dev/null 2>&1
+  if [ "$tb_rc" -ne 0 ]; then
+    echo "::error::'min task run e2e-bep-task-nogrant' exited $tb_rc (expected 0)"
+    echo "--- stderr ---"; cat "$WORK/$tb_case.err" 2>/dev/null || true
+    fail
+  fi
+  if grep -q '^GH_TOKEN=' "$WORK/$tb_case.out"; then
+    echo "::error::the task with no grant sees a GH_TOKEN"
+    fail
+  fi
+  if [ -n "${E2E_BEP_PRIVATE_REPO:-}" ] && ! grep -qx 'LS_REMOTE_FAILED' "$WORK/$tb_case.out"; then
+    echo "::error::'git ls-remote https://github.com/$tb_repo' succeeded in a task box with no grant, so the private repository proves no credential"
+    fail
+  fi
+  echo "e2e-bep-task-nogrant: no GH_TOKEN${E2E_BEP_PRIVATE_REPO:+, and git ls-remote of $tb_repo refused}"
+
+  rm -f "$WORK/$tb_case".*
+  rm -rf "$GRANT_SEED_DIR"; GRANT_SEED_DIR=""
+  echo "Brokered-secret task proof OK"
   echo "::endgroup::"
 }
 
@@ -34142,6 +34596,7 @@ case "${1:-}" in
     proof_own_ip
     proof_own_ip_egress_declared_and_enforced
     proof_task_run
+    proof_task_run_parity
     proof_task_network_inherits_session
     proof_project_box_type_network
     proof_project_task_box_type
@@ -34201,6 +34656,7 @@ case "${1:-}" in
     proof_macos_box_opens_by_name_and_proxy
     proof_github_only_allowlist
     proof_bep_second_box_needs_no_sign_in
+    proof_bep_task_run_with_a_brokered_secret
     proof_bep_box_env_holds_sealed_value_only
     proof_bep_git_and_gh_against_private_repo
     proof_bep_git_credential_helper_sends_header
@@ -34267,7 +34723,7 @@ case "${1:-}" in
     # rely on the lane's daemon or the host's packet filter as it found them.
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
-  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_network_inherits_session | hooks \
+  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | task_network_inherits_session | hooks \
     | project_box_type_network | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
@@ -34306,7 +34762,7 @@ case "${1:-}" in
     | host_ip_rules_follow_the_running_box \
     | host_ip_deny_all \
     | daemon_fetch_under_deny_all_host_address_box \
-    | bep_second_box_needs_no_sign_in \
+    | bep_second_box_needs_no_sign_in | bep_task_run_with_a_brokered_secret \
     | bep_box_env_holds_sealed_value_only \
     | bep_git_and_gh_against_private_repo \
     | bep_git_credential_helper_sends_header \
@@ -34350,7 +34806,7 @@ case "${1:-}" in
   *)
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
-    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_network_inherits_session hooks"
+    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity task_network_inherits_session hooks"
     echo "         project_box_type_network project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
@@ -34389,7 +34845,7 @@ case "${1:-}" in
     echo "         host_ip_rules_follow_the_running_box"
     echo "         host_ip_deny_all"
     echo "         daemon_fetch_under_deny_all_host_address_box"
-    echo "         bep_second_box_needs_no_sign_in"
+    echo "         bep_second_box_needs_no_sign_in bep_task_run_with_a_brokered_secret"
     echo "         bep_box_env_holds_sealed_value_only"
     echo "         bep_git_and_gh_against_private_repo bep_git_credential_helper_sends_header"
     echo "         bep_first_slice_end_to_end bep_store_reference_end_to_end"

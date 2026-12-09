@@ -126,7 +126,7 @@ Tasks with the same state key share one `/state` directory. Under
 `min task run`, `XDG_CACHE_HOME` points at `/state/cache`, so a tool that
 caches there finds its files on the next run. A task that sets its own
 `state_key` uses that key in place of the default.
-[`state_key`](../reference/tasks.md#state_key---persist-state-between-invocations)
+[`state_key`](../reference/tasks.md#state_key)
 gives the rules for a key name and the full directory layout.
 
 ## Update the registry pin

@@ -59,6 +59,41 @@ pub(crate) fn entry_loadout_gate(
     entry: &mfile::entry::BoxEntry,
     named: &[String],
 ) -> Result<mfile::expand::LoadoutMode, mfile::Error> {
+    let layers = entry_gate_layers(bytes, entry, named)?;
+    let mode = mfile::expand::loadout_gate(entry, &layers)?;
+    tracing::info!(entry = %entry.name, loadout_mode = ?mode, "the box's loadout mode");
+    Ok(mode)
+}
+
+/// The facts that admit `entry` to `min box start` or `min box run`: its
+/// `pty_enabled`, its run command and its `lifetime`, read from the same
+/// layers as [`entry_loadout_gate`] with no named loadout.
+///
+/// # Errors
+///
+/// The refusals of [`entry_gate_layers`] and of
+/// [`mfile::expand::verb_facts`], each with exit 3.
+pub(crate) fn entry_verb_facts(
+    bytes: Option<&[u8]>,
+    entry: &mfile::entry::BoxEntry,
+) -> Result<mfile::expand::EntryVerbFacts, mfile::Error> {
+    let layers = entry_gate_layers(bytes, entry, &[])?;
+    mfile::expand::verb_facts(entry, &layers)
+}
+
+/// The layers up to and including `entry` in the `minimal.toml` whose
+/// bytes are `bytes`: the file's defaults, the type chain's defaults and
+/// constraints, and `named`.
+///
+/// # Errors
+///
+/// A legacy table this release no longer reads, and an entry whose type
+/// name is not built in and does not resolve, each with exit 3.
+pub(crate) fn entry_gate_layers(
+    bytes: Option<&[u8]>,
+    entry: &mfile::entry::BoxEntry,
+    named: &[String],
+) -> Result<mfile::expand::Layers, mfile::Error> {
     let mut doc = match bytes {
         Some(bytes) => toml::from_slice::<toml::Table>(bytes).map_err(mfile::Error::Format)?,
         None => toml::Table::new(),
@@ -101,9 +136,7 @@ pub(crate) fn entry_loadout_gate(
         ..mfile::expand::Layers::default()
     }
     .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
-    let mode = mfile::expand::loadout_gate(entry, &layers)?;
-    tracing::info!(entry = %entry.name, loadout_mode = ?mode, "the box's loadout mode");
-    Ok(mode)
+    Ok(layers)
 }
 
 /// A type chain's layers: its defaults and its constraints, each by type.
@@ -139,62 +172,101 @@ pub(crate) fn gate_selection(
     }
 }
 
-/// Filename stem and `name` of the built-in `default` loadout.
-const BUILTIN_DEFAULT_NAME: &str = "default";
+/// Filename stem of the `default` loadout, which applies when no flag is
+/// given and `default_loadouts` is empty.
+const DEFAULT_LOADOUT_NAME: &str = "default";
 
-/// The built-in `default` loadout, as inline TOML: a once-only
-/// orientation banner and a shaped prompt, and nothing else — no
-/// packages. It backs a zero-config box so a fresh install comes up
-/// with the minimal mark and a pointer to `min add`, instead of a
-/// bare prompt.
-///
-/// The banner ships through the attach shell's environment via the
-/// documented MOTD recipe (see `docs/reference/loadouts.md`, "Vars in
-/// the attach shell"): `PROMPT_COMMAND` evaluates the `MINIMAL_MOTD`
-/// payload once and then unsets both vars, so it prints exactly once
-/// and never for non-interactive commands; the `[ -t 1 ]` guard keeps
-/// redirected output clean and the plain text renders under `NO_COLOR`.
-///
-/// The MOTD is a STATIC template: after the mark it prints the same
-/// orientation lines the launcher-baseline banner prints — the session
-/// name, the active loadout list, the detach chord, and a `min init`
-/// pointer when the session workspace has no blueprint — by
-/// interpolating `$MINIMAL_SESSION_NAME` (seeded by the daemon's
-/// launcher baseline) and `$MINIMAL_LOADOUTS` (contributed by the
-/// client alongside this loadout) in-shell at print time; both carry a
-/// `${VAR:-fallback}` so a missing var still renders sanely. The
-/// blueprint clause is a SESSION-filesystem fact, so it is tested
-/// in-shell against the workspace root when the banner prints — both
-/// mfile layouts, `minimal.toml` and `.minimal/minimal.toml` — which
-/// stays correct across skipped uploads, an in-session `min init`, and
-/// attaches from unrelated host directories. `/workbench` mirrors
-/// `sandbox::SESSION_DEFAULT_WD`, the attach shell's initial cwd (a
-/// literal here because this client crate doesn't depend on the sandbox
-/// crate; the daemon-side template derives it from the constant).
-const BUILTIN_DEFAULT_TOML: &str = r#"
-name = "default"
-description = "orientation banner and shaped prompt"
+/// The `default` loadout that `min` writes to an empty loadouts directory.
+pub(crate) const SHIPPED_DEFAULT_LOADOUT: &str = include_str!("default-loadout.toml");
 
-[env_vars]
-PROMPT_COMMAND = 'eval "$MINIMAL_MOTD"; unset PROMPT_COMMAND MINIMAL_MOTD'
-PS1 = 'minimal:\w\$ '
-MINIMAL_MOTD = '''
-[ -t 1 ] && { printf '\n     ████  ████▄\n  ▄▄▄ ▀███▄ ▀███▄\n  ▀███  ▀███  ▀███\n\n'; printf '  minimal · session %s · loadout %s\n  detach: %s' "${MINIMAL_SESSION_NAME:-unnamed}" "${MINIMAL_LOADOUTS:-default (built-in)}" "${MINIMAL_DETACH_HINT:-ctrl-] then d}"; [ -f /workbench/minimal.toml ] || [ -f /workbench/.minimal/minimal.toml ] || printf ' · no minimal.toml here — min init to add one'; printf '\n\n  Add tools to this box:   min add --box <pkg>\n  Search the registry:     min search <query>\n\n'; }
-'''
-"#;
-
-/// Parse [`BUILTIN_DEFAULT_TOML`] into a [`Loadout`]. The TOML is a
-/// compile-time constant exercised by a unit test, so a parse failure
-/// is a bug in this file rather than a runtime condition.
+/// Whether `dir` holds a loadout in either layout, a broken one included:
+/// a `<name>.toml` entry, a `<name>/loadout.toml` entry, or a symlink whose
+/// target is missing, which may be either. A directory without
+/// `loadout.toml` is the asset directory of a flat loadout, not a loadout.
+/// A missing `dir` holds none.
 ///
-/// [`Loadout`]: boxes::core::loadout::Loadout
-fn builtin_default_loadout() -> boxes::core::loadout::Loadout {
-    toml::from_str(BUILTIN_DEFAULT_TOML).expect("built-in default loadout TOML must parse")
+/// # Errors
+///
+/// `dir` or one of its entries does not read.
+fn holds_a_loadout(dir: &std::path::Path) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let flat = path.extension().is_some_and(|ext| ext == "toml");
+        let directory = present(&path.join("loadout.toml"))?;
+        let dangling = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
+            && std::fs::metadata(&path).is_err();
+        if flat || directory || dangling {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// The loadouts resolved for a session activation, plus how the
-/// zero-config fallback resolved — the display list interpolated into
-/// the orientation banner tags the built-in `default` distinctly.
+/// Whether `path` exists, a dangling symlink included. A missing path, or a
+/// parent that is not a directory, is absence.
+///
+/// # Errors
+///
+/// Any other error, such as a directory that cannot be searched, so the
+/// caller does not read it as absence.
+fn present(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes [`SHIPPED_DEFAULT_LOADOUT`] as `<loadouts_dir>/default.toml` when
+/// `enabled` is set and the directory holds no loadout in either layout,
+/// a broken one included. The write never replaces a file: when another
+/// process writes `default.toml` first, that file stays. A failure is
+/// logged and leaves the directory as it was, so the start goes on.
+fn write_default_loadout(loadouts_dir: &paths::HostAbsPath, enabled: bool) {
+    use std::io::Write as _;
+    if !enabled {
+        return;
+    }
+    let dir = loadouts_dir.as_utf8_path().as_std_path();
+    match holds_a_loadout(dir) {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(error) => {
+            tracing::debug!(%error, "the loadouts directory does not read, so no default loadout is written");
+            return;
+        }
+    }
+    let path = dir.join(format!("{DEFAULT_LOADOUT_NAME}.toml"));
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| tempfile::NamedTempFile::new_in(dir))
+        .and_then(|mut file| {
+            file.write_all(SHIPPED_DEFAULT_LOADOUT.as_bytes())?;
+            file.persist_noclobber(&path).map_err(|e| e.error)
+        });
+    match written {
+        Ok(_) => tracing::info!(path = %path.display(), "wrote the default loadout"),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => tracing::debug!(
+            %error,
+            path = %path.display(),
+            "could not write the default loadout"
+        ),
+    }
+}
+
+/// The loadouts resolved for a session activation.
 #[derive(Debug)]
 pub(crate) struct ActiveLoadouts {
     /// The loadouts to compose, in application order.
@@ -208,10 +280,6 @@ pub(crate) struct ActiveLoadouts {
     /// `$LOADOUT_ROOT` in its patch sources — resolves against the
     /// directory the files actually came from.
     pub(crate) loadouts_dir: paths::HostAbsPath,
-    /// True when the zero-config fallback used the built-in `default`
-    /// loadout (as opposed to user files, including a shadowing user
-    /// `default` loadout of their own).
-    pub(crate) builtin_default: bool,
     /// One hint for each 0.7 variable key that a loadout file still sets,
     /// which this release read as `env_vars` (BOX-206, #3971). Each names
     /// the file. Nothing printed them.
@@ -225,10 +293,10 @@ pub(crate) struct ActiveLoadouts {
 /// doesn't get a silently-empty session when their config is
 /// broken.
 ///
-/// With no flags and an empty `default_loadouts`, falls back to the
-/// built-in [`builtin_default_loadout`] so a zero-config box is
-/// oriented rather than bare; a user `default` loadout on disk — in
-/// either layout — shadows the built-in.
+/// With no flags and an empty `default_loadouts`, applies the `default`
+/// loadout when one is on disk, in either layout, and nothing otherwise.
+/// Before it looks, it writes the shipped `default` loadout to a loadouts
+/// directory that holds none, unless `[loadouts].write_default` is false.
 pub(crate) fn resolve_active_loadouts(
     selection: LoadoutSelection,
     cfg: &boxes::client::config::Config,
@@ -240,7 +308,6 @@ pub(crate) fn resolve_active_loadouts(
             return Ok(ActiveLoadouts {
                 loadouts: Vec::new(),
                 loadouts_dir,
-                builtin_default: false,
                 legacy_hints: Vec::new(),
             });
         }
@@ -248,26 +315,20 @@ pub(crate) fn resolve_active_loadouts(
         LoadoutSelection::Defaults => {
             let configured = cfg.loadouts.default_loadouts.clone();
             if configured.is_empty() {
-                // Zero-config: no flags and no configured defaults.
-                // Fall back to the built-in `default` loadout unless
-                // the user shadows it with their own — in either
-                // layout, `default.toml` or `default/loadout.toml` —
-                // in which case that file is loaded instead.
-                //
+                write_default_loadout(&loadouts_dir, cfg.loadouts.write_default);
                 // Probed through the resolver rather than a bare
                 // `exists()` so both layouts are found by one rule,
                 // and so a `default` that exists but is broken
                 // (malformed TOML, both layouts at once) is reported
                 // as the error it is instead of being read as absence.
-                if !user_default_exists(&loadouts_dir)? {
+                if !default_loadout_exists(&loadouts_dir)? {
                     return Ok(ActiveLoadouts {
-                        loadouts: vec![builtin_default_loadout()],
+                        loadouts: Vec::new(),
                         loadouts_dir,
-                        builtin_default: true,
                         legacy_hints: Vec::new(),
                     });
                 }
-                (vec![BUILTIN_DEFAULT_NAME.to_string()], "default_loadouts")
+                (vec![DEFAULT_LOADOUT_NAME.to_string()], "default_loadouts")
             } else {
                 (configured, "default_loadouts")
             }
@@ -324,7 +385,6 @@ pub(crate) fn resolve_active_loadouts(
     Ok(ActiveLoadouts {
         loadouts,
         loadouts_dir,
-        builtin_default: false,
         legacy_hints,
     })
 }
@@ -390,19 +450,16 @@ impl std::fmt::Display for LoadoutNotFound {
 
 impl std::error::Error for LoadoutNotFound {}
 
-/// Whether the user has a `default` loadout of their own on disk, in
-/// either layout — the probe behind the zero-config fallback in
-/// [`resolve_active_loadouts`].
+/// Whether a `default` loadout is on disk, in either layout.
 ///
 /// Absence is the normal answer here, so [`LoadError::NotFound`] maps
-/// to `Ok(false)`. Every other error means the file is *there* and
-/// unusable, which the user wants told rather than silently replaced
-/// by the built-in.
+/// to `Ok(false)`. Every other error means the file is there and
+/// unusable, which the user wants told rather than silently skipped.
 ///
 /// [`LoadError::NotFound`]: boxes::client::disk::LoadError::NotFound
-fn user_default_exists(loadouts_dir: &paths::HostAbsPath) -> Result<bool, anyhow::Error> {
-    let name = boxes::core::loadout::LoadoutName::try_new(BUILTIN_DEFAULT_NAME)
-        .expect("the built-in default's name is a valid loadout name");
+fn default_loadout_exists(loadouts_dir: &paths::HostAbsPath) -> Result<bool, anyhow::Error> {
+    let name = boxes::core::loadout::LoadoutName::try_new(DEFAULT_LOADOUT_NAME)
+        .expect("`default` is a valid loadout name");
     match boxes::client::disk::load_loadout(loadouts_dir.as_utf8_path().as_std_path(), &name) {
         Ok(_) => Ok(true),
         Err(boxes::client::disk::LoadError::NotFound { .. }) => Ok(false),
@@ -449,13 +506,9 @@ fn resolve_loadouts_dir_for_activation(
 }
 
 /// Human-readable list of the active loadouts, as interpolated into the
-/// orientation banner via `$MINIMAL_LOADOUTS`: comma-joined names,
-/// `default (built-in)` for the zero-config fallback, `none` when no
-/// loadout applies.
+/// orientation banner via `$MINIMAL_LOADOUTS`: comma-joined names, or
+/// `none` when no loadout applies.
 pub(crate) fn loadout_display_list(active: &ActiveLoadouts) -> String {
-    if active.builtin_default {
-        return format!("{BUILTIN_DEFAULT_NAME} (built-in)");
-    }
     if active.loadouts.is_empty() {
         return "none".to_string();
     }
@@ -768,7 +821,7 @@ impl ActivationInputs {
     }
 }
 
-/// What [`prepare_activation_inputs`] does with lifecycle hooks.
+/// What [`prepare_activation_inputs_with_config`] does with lifecycle hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookPrep {
     /// Stage the loadouts' scripts, check the project's own hooks, and size
@@ -784,12 +837,15 @@ pub(crate) enum HookPrep {
     Disabled,
 }
 
-/// Read the client config and user policy, resolve `selection` into the
-/// active loadouts, and stage/validate/compose everything an activation
-/// needs — the one sequence `min session activate`, `min task run`, and the
-/// dashboard all run. `project` is the activation's project root: the
-/// loadout hook scripts are anchored against it, its own hooks are checked,
-/// and its `[session]` hook timeouts size the finalize budget.
+/// Read the user policy, resolve `selection` into the active loadouts, and
+/// stage/validate/compose everything an activation needs: the one sequence
+/// `min session activate`, `min task run`, and the dashboard all run. `cfg`
+/// is the client config, which the caller reads first: the read can print
+/// store-rule refusals and organization-file errors, and the `min dash` TUI
+/// must print them before it takes over the screen. `project` is the
+/// activation's project root: the loadout hook scripts are anchored against
+/// it, its own hooks are checked, and its `[session]` hook timeouts size the
+/// finalize budget.
 ///
 /// Run before the daemon connection: a missing loadout, a malformed config, or
 /// a mistyped hook script must fail on this machine, not after a session
@@ -799,28 +855,6 @@ pub(crate) enum HookPrep {
 /// already read — and possibly amended — the policy passes it so composition
 /// and the later pending gate run under those rules even when persisting them
 /// failed.
-pub(crate) fn prepare_activation_inputs(
-    global: &GlobalArgs,
-    project: &camino::Utf8Path,
-    selection: LoadoutSelection,
-    hooks: HookPrep,
-    user_policy_override: Option<boxes::core::policy::UserPolicy>,
-) -> Result<ActivationInputs, anyhow::Error> {
-    let cfg = read_client_config(global)?;
-    prepare_activation_inputs_with_config(
-        &cfg,
-        global,
-        project,
-        selection,
-        hooks,
-        user_policy_override,
-    )
-}
-
-/// [`prepare_activation_inputs`] with the client config already read, for a
-/// caller that must read it before it takes over the screen (the `min dash`
-/// TUI): the read can print store-rule refusals and organization-file
-/// errors, and those belong on the terminal the user still owns.
 pub(crate) fn prepare_activation_inputs_with_config(
     cfg: &boxes::client::config::Config,
     global: &GlobalArgs,
@@ -929,9 +963,8 @@ pub fn cmd_loadout_list(args: LoadoutListArgs, global: &GlobalArgs) -> Result<()
     let dir = resolve_loadouts_dir(&args, global);
     let entries = match boxes::client::disk::list_loadouts(&dir) {
         Ok(entries) => entries,
-        // A missing directory is the fresh-install case: there are no
-        // user loadouts yet, but the built-in `default` row below still
-        // orients the user. Note where to add their own and continue.
+        // A missing directory means no loadouts yet. Note where to add
+        // one and continue.
         Err(boxes::client::disk::ListError::NotFound { path }) => {
             eprintln!(
                 "No loadouts directory at {} yet — add your own as `<name>.toml` \
@@ -971,10 +1004,6 @@ pub fn cmd_loadout_list(args: LoadoutListArgs, global: &GlobalArgs) -> Result<()
             );
         });
 
-    // The built-in `default` loadout is always available, so it gets a
-    // row unless the user has shadowed it with a `default` of their own.
-    let show_builtin = !present.contains(BUILTIN_DEFAULT_NAME);
-
     // Partition discovered entries: parsed loadouts become table rows,
     // while parse failures go to stderr and force a non-zero exit so a
     // script running `loadout list` can detect a broken file. Keeping
@@ -992,9 +1021,6 @@ pub fn cmd_loadout_list(args: LoadoutListArgs, global: &GlobalArgs) -> Result<()
                 failures += 1;
             }
         }
-    }
-    if show_builtin {
-        rows.push(LoadoutRow::builtin_default());
     }
 
     let name_w = rows.iter().map(|r| r.name.len()).max().unwrap_or(4).max(4);
@@ -1016,10 +1042,6 @@ pub fn cmd_loadout_list(args: LoadoutListArgs, global: &GlobalArgs) -> Result<()
              counts,
          }| { println!("{marker} {name:<name_w$}  {desc:<desc_w$}  {counts}") },
     );
-    if show_builtin {
-        println!();
-        println!("  default (built-in) applied when no loadouts are configured");
-    }
     if !defaults.is_empty() {
         println!();
         println!("* default (from `[loadouts].default_loadouts`)");
@@ -1072,24 +1094,6 @@ impl LoadoutRow {
             ),
         }
     }
-
-    /// Row for the built-in `default` loadout. Its name column carries
-    /// the `(built-in)` tag so the listing distinguishes it from a
-    /// user file of the same stem.
-    fn builtin_default() -> Self {
-        let l = builtin_default_loadout();
-        Self {
-            marker: " ",
-            name: format!("{BUILTIN_DEFAULT_NAME} (built-in)"),
-            desc: l.description().unwrap_or("").to_string(),
-            counts: format!(
-                "{} pkg / {} var / {} patch",
-                l.packages().len(),
-                l.vars().len(),
-                l.patches().iter().count(),
-            ),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1109,9 +1113,6 @@ mod tests {
         let loadout = entry.loadout.as_ref().expect("loads");
         let row = LoadoutRow::from_entry(entry, loadout, &std::collections::HashSet::new());
         assert_eq!(row.counts, "0 pkg / 2 var / 0 patch");
-
-        let builtin = LoadoutRow::builtin_default();
-        assert_eq!(builtin.counts, "0 pkg / 3 var / 0 patch");
     }
 
     /// `HookPrep::StageOnly` leaves alone a project whose hooks the staging
@@ -1193,7 +1194,6 @@ mod tests {
         let out = resolve_active_loadouts(LoadoutSelection::None, &cfg, &global)
             .expect("None → Ok(empty), no I/O");
         assert!(out.loadouts.is_empty());
-        assert!(!out.builtin_default);
         assert_eq!(loadout_display_list(&out), "none");
     }
 
@@ -1334,7 +1334,6 @@ on_activate = { type = "inline", value = "echo activated" }
             ActiveLoadouts {
                 loadouts: vec![loadout],
                 loadouts_dir: stub_loadouts_dir(),
-                builtin_default: false,
                 legacy_hints: Vec::new(),
             },
             boxes::core::policy::UserPolicy::empty(),
@@ -1374,7 +1373,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         let active = ActiveLoadouts {
             loadouts: vec![loadout],
             loadouts_dir: stub_loadouts_dir(),
-            builtin_default: false,
             legacy_hints: Vec::new(),
         };
         // A tempdir with no minimal.toml: the project side contributes
@@ -1393,78 +1391,121 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         );
     }
 
-    /// The built-in `default` loadout parses (guarding the `expect` in
-    /// [`builtin_default_loadout`]) and has the shape the banner
-    /// feature promises: no packages, no lifecycle hooks, and the three
-    /// MOTD/prompt vars — no task or run-target lines.
-    // BOX-205: the built-in default loadout sets its variables in
-    // `[env_vars]`, so the expansion has nothing to refuse and a fresh
-    // install's box still gets the orientation banner.
-    #[test]
-    fn builtin_default_loadout_sets_env_vars() {
-        let table: toml::Table = toml::from_str(BUILTIN_DEFAULT_TOML).expect("parses");
-        assert!(table.contains_key("env_vars"), "{table:?}");
-        assert!(!table.contains_key("vars") && !table.contains_key("vars_lenient"));
-        let l = builtin_default_loadout();
-        assert_eq!(l.retired_var_keys().count(), 0);
-        let names: Vec<&str> = l.vars().keys().map(AsRef::as_ref).collect();
-        assert_eq!(names, ["MINIMAL_MOTD", "PROMPT_COMMAND", "PS1"]);
-        // The layer the expansion takes carries the banner, and passes.
-        let layer = crate::loadout_layer(&l, None).expect("the layer");
-        mfile::expand::check_loadout_vars(&layer).expect("nothing to refuse");
-        let vars = layer.table["env_vars"].as_table().expect("a table");
-        assert!(vars.contains_key("MINIMAL_MOTD") && vars.contains_key("PROMPT_COMMAND"));
+    /// A client config with `[loadouts].write_default = false`.
+    fn config_without_write() -> boxes::client::config::Config {
+        let mut cfg = boxes::client::config::Config::default();
+        cfg.loadouts.write_default = false;
+        cfg
     }
 
+    /// `GlobalArgs` whose config directory is `dir`.
+    fn global_in(dir: &std::path::Path) -> GlobalArgs {
+        GlobalArgs {
+            config_dir: Some(dir.to_path_buf()),
+            ..GlobalArgs::default()
+        }
+    }
+
+    /// With no loadout on disk, the default selection writes the shipped
+    /// `default` loadout and applies it. It names the `github` service and
+    /// sets no variable: the banner and the prompt come with the session
+    /// shell (UPOL-080).
     #[test]
-    fn builtin_default_loadout_has_banner_shape() {
-        let l = builtin_default_loadout();
-        assert_eq!(l.name().as_ref(), BUILTIN_DEFAULT_NAME);
-        assert!(
-            l.packages().is_empty(),
-            "built-in default contributes no packages"
+    fn default_selection_writes_the_shipped_default_into_an_empty_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = resolve_active_loadouts(
+            LoadoutSelection::Defaults,
+            &boxes::client::config::Config::default(),
+            &global_in(tmp.path()),
+        )
+        .expect("the shipped default loadout resolves");
+        let written = tmp.path().join("minimal/loadouts/default.toml");
+        assert_eq!(
+            std::fs::read_to_string(&written).unwrap(),
+            SHIPPED_DEFAULT_LOADOUT
         );
+        assert_eq!(out.loadouts.len(), 1);
+        let l = &out.loadouts[0];
+        assert!(l.vars().is_empty(), "{:?}", l.vars());
+        assert!(l.packages().iter().any(|p| p == "coreutils"));
         assert!(l.lifecycle_hooks().is_empty());
-        assert!(l.patches().is_empty());
-
-        let vars: Vec<String> = l.all_vars().map(|(n, _)| n.as_str().to_owned()).collect();
-        assert_eq!(vars.len(), 3);
-        assert!(vars.iter().any(|n| n == "PROMPT_COMMAND"));
-        assert!(vars.iter().any(|n| n == "MINIMAL_MOTD"));
-        assert!(vars.iter().any(|n| n == "PS1"));
-
-        // The MOTD carries the orientation lines as a static template:
-        // the dynamic parts are `${MINIMAL_*:-fallback}` interpolations
-        // the shell resolves at print time (the mark and the `min add`
-        // pointers stay verbatim).
-        let motd = l
-            .all_vars()
-            .find(|(n, _)| n.as_str() == "MINIMAL_MOTD")
-            .map(|(_, v)| match v {
-                boxes::core::primitives::VarValue::Specified { value } => value.clone(),
-                other => panic!("MINIMAL_MOTD must be a literal value, got {other:?}"),
-            })
-            .expect("MINIMAL_MOTD present");
-        assert!(motd.contains("████"), "the mark stays");
-        assert!(motd.contains("min add --box"), "the pointers stay");
-        assert!(motd.contains("${MINIMAL_SESSION_NAME:-"));
-        assert!(motd.contains("${MINIMAL_LOADOUTS:-"));
-        // The blueprint clause tests the session workspace itself at
-        // print time — both mfile layouts — never a client-probed var.
-        assert!(motd.contains("[ -f /workbench/minimal.toml ]"));
-        assert!(motd.contains("[ -f /workbench/.minimal/minimal.toml ]"));
-        assert!(
-            !motd.contains("MINIMAL_BLUEPRINT"),
-            "blueprint is a session-filesystem fact, not an env var"
+        let layer = crate::loadout_layer(l, None).expect("the layer");
+        mfile::expand::check_loadout_vars(&layer).expect("nothing to refuse");
+        assert_eq!(
+            layer.table["network"]["uses"],
+            toml::Value::Array(vec!["github".into()])
         );
-        assert!(motd.contains("detach: %s"));
-        assert!(motd.contains("${MINIMAL_DETACH_HINT:-ctrl-] then d}"));
-        assert!(motd.contains("min init"));
+        assert_eq!(loadout_display_list(&out), "default");
+    }
+
+    /// No file is written when `write_default` is false, when the
+    /// directory holds any loadout, a broken link included, or when a
+    /// selection other than the defaults is made. An edited `default.toml`
+    /// is never replaced.
+    #[test]
+    fn default_loadout_is_written_only_into_an_empty_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loadouts = tmp.path().join("minimal/loadouts");
+        let default = loadouts.join("default.toml");
+        let global = global_in(tmp.path());
+
+        let out =
+            resolve_active_loadouts(LoadoutSelection::Defaults, &config_without_write(), &global)
+                .unwrap();
+        assert!(out.loadouts.is_empty());
+        assert!(!default.exists(), "write_default = false");
+
+        let cfg = boxes::client::config::Config::default();
+        resolve_active_loadouts(LoadoutSelection::None, &cfg, &global).unwrap();
+        assert!(!default.exists(), "--no-loadouts");
+
+        std::fs::create_dir_all(&loadouts).unwrap();
+        std::fs::write(loadouts.join("dev.toml"), "description = \"d\"\n").unwrap();
+        let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+        assert!(out.loadouts.is_empty());
+        assert!(!default.exists(), "another loadout exists");
+
+        std::fs::remove_file(loadouts.join("dev.toml")).unwrap();
+        // A loadout whose link is broken is still a loadout, in either
+        // layout. An asset directory without `loadout.toml` is not.
+        std::fs::create_dir_all(loadouts.join("assets")).unwrap();
+        #[cfg(unix)]
+        for link in ["dev.toml", "tool"] {
+            std::os::unix::fs::symlink(tmp.path().join("missing"), loadouts.join(link)).unwrap();
+            let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+            assert!(out.loadouts.is_empty(), "{link}");
+            assert!(!default.exists(), "a broken {link} link");
+            std::fs::remove_file(loadouts.join(link)).unwrap();
+        }
+        // A loadout directory that cannot be searched is not read as absence.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = loadouts.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(locked.join("loadout.toml"), "").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root searches it anyway, so the case only holds for another user.
+            if std::fs::symlink_metadata(locked.join("loadout.toml")).is_err() {
+                let out =
+                    resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+                assert!(out.loadouts.is_empty());
+                assert!(!default.exists(), "a loadout directory min cannot search");
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(&locked).unwrap();
+        }
+        std::fs::write(&default, "description = \"mine\"\n").unwrap();
+        let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+        assert_eq!(out.loadouts[0].description(), Some("mine"));
+        assert_eq!(
+            std::fs::read_to_string(&default).unwrap(),
+            "description = \"mine\"\n"
+        );
     }
 
     /// The display list interpolated into the banner: comma-joined names
-    /// for user loadouts, `none` for an empty set (the built-in and
-    /// shadow cases are asserted in the resolution tests above).
+    /// for loadouts, `none` for an empty set.
     #[test]
     fn loadout_display_list_joins_names() {
         let mk = |name: &str| -> boxes::core::loadout::Loadout {
@@ -1473,7 +1514,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         let active = ActiveLoadouts {
             loadouts: vec![mk("helix"), mk("fish")],
             loadouts_dir: stub_loadouts_dir(),
-            builtin_default: false,
             legacy_hints: Vec::new(),
         };
         assert_eq!(loadout_display_list(&active), "helix, fish");
@@ -1490,7 +1530,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             ActiveLoadouts {
                 loadouts: Vec::new(),
                 loadouts_dir: stub_loadouts_dir(),
-                builtin_default: true,
                 legacy_hints: Vec::new(),
             },
             boxes::core::policy::UserPolicy::empty(),
@@ -1498,21 +1537,20 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             true,
         )
         .expect("empty composition succeeds");
-        assert_eq!(wire.orientation.loadouts_display, "default (built-in)");
+        assert_eq!(wire.orientation.loadouts_display, "none");
         assert!(
             wire.vars.iter().all(|v| v.var.name != "MINIMAL_LOADOUTS"),
             "orientation must not ride the var lane"
         );
     }
 
-    /// Zero-config resolution — no flags, empty `default_loadouts`, no
-    /// user `default.toml` — falls back to the built-in `default`
-    /// loadout instead of returning an empty vec.
+    /// No flags, an empty `default_loadouts`, `write_default = false` and
+    /// no `default` loadout on disk apply no loadout (UPOL-080).
     #[test]
-    fn resolve_active_loadouts_defaults_falls_back_to_builtin() {
+    fn resolve_active_loadouts_defaults_without_a_default_applies_none() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("minimal/loadouts")).unwrap();
-        let cfg = boxes::client::config::Config::default();
+        let cfg = config_without_write();
         let global = GlobalArgs {
             repo_dir: None,
             minimal_dir: None,
@@ -1522,18 +1560,15 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             vm: None,
         };
         let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global)
-            .expect("built-in fallback resolves");
-        assert_eq!(out.loadouts.len(), 1);
-        assert_eq!(out.loadouts[0].name().as_ref(), BUILTIN_DEFAULT_NAME);
-        assert!(out.loadouts[0].packages().is_empty());
-        assert!(out.builtin_default);
-        assert_eq!(loadout_display_list(&out), "default (built-in)");
+            .expect("no default loadout resolves");
+        assert!(out.loadouts.is_empty());
+        assert_eq!(loadout_display_list(&out), "none");
     }
 
-    /// A user `default.toml` on disk shadows the built-in: zero-config
-    /// resolution loads the user's file instead of the built-in.
+    /// A `default.toml` on disk applies when no flag is given and
+    /// `default_loadouts` is empty.
     #[test]
-    fn resolve_active_loadouts_user_default_shadows_builtin() {
+    fn resolve_active_loadouts_reads_the_default_file() {
         let tmp = tempfile::tempdir().unwrap();
         let loadouts = tmp.path().join("minimal/loadouts");
         std::fs::create_dir_all(&loadouts).unwrap();
@@ -1555,9 +1590,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             .expect("user default resolves");
         assert_eq!(out.loadouts.len(), 1);
         assert_eq!(out.loadouts[0].description(), Some("user override"));
-        // A user shadow is NOT the built-in — the banner's loadout list
-        // must not tag it `(built-in)`.
-        assert!(!out.builtin_default);
         assert_eq!(loadout_display_list(&out), "default");
     }
 
@@ -1634,11 +1666,10 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert!(rendered.contains("loadout.toml"), "got: {rendered}");
     }
 
-    /// A user `default/loadout.toml` shadows the built-in just as
-    /// `default.toml` does — the zero-config probe looks in both
-    /// layouts.
+    /// A `default/loadout.toml` applies just as `default.toml` does: the
+    /// probe looks in both layouts.
     #[test]
-    fn resolve_active_loadouts_directory_default_shadows_builtin() {
+    fn resolve_active_loadouts_reads_the_directory_default() {
         let tmp = tempfile::tempdir().unwrap();
         let loadouts = tmp.path().join("minimal/loadouts");
         std::fs::create_dir_all(loadouts.join("default")).unwrap();
@@ -1660,14 +1691,12 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             .expect("user default resolves");
         assert_eq!(out.loadouts.len(), 1);
         assert_eq!(out.loadouts[0].description(), Some("user override"));
-        assert!(!out.builtin_default);
         assert_eq!(loadout_display_list(&out), "default");
     }
 
-    /// The zero-config probe reports a `default` that is present but
-    /// unusable, instead of reading the failure as absence and
-    /// silently substituting the built-in — which would leave the user
-    /// wondering why their file had no effect.
+    /// The probe reports a `default` that is present but unusable,
+    /// instead of reading the failure as absence and applying nothing,
+    /// which would leave the user wondering why their file had no effect.
     #[test]
     fn resolve_active_loadouts_reports_a_broken_user_default() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1695,8 +1724,8 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
     /// the files that are actually in play, not a platform default.
     ///
     /// Asserted across all three exits: the `--no-loadouts`
-    /// short-circuit, the zero-config built-in fallback, and a real
-    /// file read from disk.
+    /// short-circuit, no `default` loadout on disk, and a real file read
+    /// from disk.
     #[test]
     fn resolve_active_loadouts_carries_the_effective_loadouts_dir() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1706,7 +1735,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             camino::Utf8PathBuf::from_path_buf(loadouts.clone()).unwrap(),
         )
         .unwrap();
-        let cfg = boxes::client::config::Config::default();
+        let cfg = config_without_write();
         let global = GlobalArgs {
             repo_dir: None,
             minimal_dir: None,
@@ -1719,9 +1748,9 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         let none = resolve_active_loadouts(LoadoutSelection::None, &cfg, &global).unwrap();
         assert_eq!(none.loadouts_dir, expected, "--no-loadouts");
 
-        let builtin = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
-        assert!(builtin.builtin_default);
-        assert_eq!(builtin.loadouts_dir, expected, "built-in fallback");
+        let empty = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).unwrap();
+        assert!(empty.loadouts.is_empty());
+        assert_eq!(empty.loadouts_dir, expected, "no default loadout");
 
         std::fs::write(loadouts.join("dev.toml"), "description = \"d\"\n").unwrap();
         let named = resolve_active_loadouts(
@@ -1760,16 +1789,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             out.loadouts_dir.as_utf8_path(),
             cwd.join("rel-cfg/minimal/loadouts"),
         );
-    }
-
-    /// The built-in listing row carries the `(built-in)` tag and a
-    /// zero-package contributes cell.
-    #[test]
-    fn builtin_default_row_is_tagged_and_packageless() {
-        let row = LoadoutRow::builtin_default();
-        assert_eq!(row.name, format!("{BUILTIN_DEFAULT_NAME} (built-in)"));
-        assert_eq!(row.marker, " ");
-        assert!(row.counts.starts_with("0 pkg"), "got: {}", row.counts);
     }
 
     /// A malformed loadout file makes `cmd_loadout_list` exit non-zero
@@ -1886,7 +1905,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             let active = ActiveLoadouts {
                 loadouts: vec![loadout],
                 loadouts_dir: stub_loadouts_dir(),
-                builtin_default: false,
                 legacy_hints: Vec::new(),
             };
             let (contribution, _) = compose_user_contribution(

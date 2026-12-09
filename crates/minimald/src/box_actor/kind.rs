@@ -23,6 +23,7 @@ impl BoxMessage {
             Self::Stop { .. } => "Stop",
             Self::StopBox { .. } => "StopBox",
             Self::RestartBox { .. } => "RestartBox",
+            Self::ResumeDetached { .. } => "ResumeDetached",
             Self::Destroy { .. } => "Destroy",
             Self::DestroyIfUnfinalized(_) => "DestroyIfUnfinalized",
             Self::GetRecord { .. } => "GetRecord",

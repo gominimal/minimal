@@ -31,10 +31,16 @@ GitHub access and secrets need macOS, or Linux where `/dev/kvm` opens for your u
 ## Install
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
+curl --proto "=https" --tlsv1.2 -fsSL 'https://go.minimal.dev/stable/gh' | sh
 ```
 
-The installer puts `min` on your PATH in new shells and sets up shell completions. To remove Minimal, see [Uninstall](docs/guide/install.md#uninstall).
+The installer puts `min` on your PATH in new shells and sets up shell completions. This command removes Minimal:
+
+```shell
+curl --proto "=https" --tlsv1.2 -fsSL 'https://go.minimal.dev/stable' | sh -s -- --uninstall
+```
+
+[Uninstall](docs/guide/install.md#uninstall) lists its flags.
 
 ## For coding agents
 
@@ -54,7 +60,7 @@ You need a GitHub account. Run the commands from the root of your repository. Th
 ### Start in four commands
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/gh | sh
 min auth login
 min init
 min session start

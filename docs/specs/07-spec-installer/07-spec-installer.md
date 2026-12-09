@@ -437,7 +437,11 @@ transport drop on an otherwise successful stop are all just *nothing to stop*.
 None of them may fail an install whose binaries are otherwise fine, and none of
 them may raise the question — treating a bare failure as "sessions are live"
 would make every upgrade ask one. They fall through to the force stop, which
-remains unconditional for them.
+remains unconditional for them. A host list that does not settle which
+daemons run is not one of these outcomes: when `min host list` fails, or
+exits 0 but leaves out named VMs it could not read, the installer cannot
+find every daemon to stop, so it refuses before any executable swap or
+removal, exits 1, and names `min host list` as the check to run.
 
 This pre-swap stop is attempted **at most once per run**, and only from the
 path that actually replaces a file: a rerun where every component is already up
@@ -450,8 +454,10 @@ pre-swap stop ends. That daemon runs from the binaries that the installer is
 replacing. An install can also start with no `min` on disk, so no pre-swap stop
 runs. The installer runs `<bin>/min version` with the newly installed `min`. It
 stops the daemon only when the daemon reports a version and that version is not
-the client's. When the versions match, or no daemon answers, it stops nothing
-and prints nothing.
+the client's. It compares the short versions, as the version gate of `min`
+does, so two builds that differ only in the commit that the long version adds
+match. When the versions match, or no daemon answers, it stops nothing and
+prints nothing.
 
 This **post-swap stop** never ends a session without consent. A session can
 open in a respawned daemon while the run continues. The stop is graceful unless
@@ -468,9 +474,12 @@ to end them now. It fills in the host when one host runs. An older `min` gets
 `min stop` and `min stop --force` in this advice. The advice never says to
 rerun the installer, which cannot do this stop, because a rerun replaces
 nothing. The upgrade still succeeds. Any other failure of the graceful stop
-falls through to the forced stop, as the pre-swap stop does. When the forced
-stop of the post-swap stop fails, the installer says the old daemon can still
-be running and names the forced stop command.
+never leads to the forced stop. When the graceful stop or the forced stop
+fails and the daemon still reports a different build, the installer says that the
+stop failed and names the forced stop command. When `min version` fails after
+the stop, the installer says that it cannot tell whether the daemon still runs,
+and names `min version` and the forced stop command. When the daemon no longer
+answers, the stop worked, and the installer prints nothing.
 
 The post-swap stop also runs when the run dies after the pre-swap stop, for
 example on a failed download or checksum of a later component. The installer
@@ -658,8 +667,11 @@ Three rules make the migration safe:
 installer writes `<state>/install.toml` with the install's `channel` (the
 target the run resolved, or `pinned` for a `--version` run),
 `method = "installer"`, `key` (the channel pointer the run installed, the
-`VERSION` of R2) and `bin` (the `min` it installed), atomically, and records
-the file as a generated component so uninstall removes it. The installed
+`VERSION` of R2), `origin` when `MINIMAL_INSTALL_ORIGIN` is set to 1 to 64
+characters of the target charset (where the install command was copied from;
+gominimal/webapp spec 03, `INA-057` and `INA-058`), and `bin` (the `min` it
+installed), atomically, and records the file as a generated component so
+uninstall removes it. The installed
 `min` reads it for its daily update check (gominimal/inbox#589) only when
 `bin` is the running binary: a pointer that no longer equals `key` is what
 the notice reports. A package manager ships the same file read-only at
@@ -1251,13 +1263,35 @@ their effect.
 **R8.4**, The run prints a summary: counts of *removed*, *already-absent*,
 *kept (modified)*, and *kept (not a regular file)*, plus which directories were
 pruned. A run that kept files because they were modified still exits **0** (it did
-what was asked); only an unexpected internal failure is non-zero.
+what was asked); only an unexpected internal failure, or an uninstall that
+R8.5 aborts, is non-zero.
+
+**R8.5**, Uninstall removes `min` only after the daemon it runs has stopped,
+because with `min` gone nothing the user has left can stop that daemon. The
+uninstall exits 1 and removes nothing, `min` and the install record
+included, in each of these cases:
+- the R5.5 stop is refused: the user answers no, no terminal can be opened,
+  or `min host list` fails or leaves out named VMs;
+- a forced stop fails, and a follow-up check finds the daemon still running
+  or cannot tell whether it runs.
+
+It says whether the daemon still runs, or that this run cannot tell, and it
+names one next step for the cause: the stop command with `--force`,
+`--force-stop`, or the check to run (`min host list`, or `min version` with
+an older `min`). A follow-up check that confirms no daemon runs lets the
+uninstall go on. The dry run (R8.3) says that it would stop the daemon only
+when one answers, and that it cannot tell when the check does not settle it.
 
 **Proof artifacts**:
 
 - **Test**: After `--uninstall`, `<state>/installed` is gone and an emptied
   `data`/`state` dir is `rmdir`ed, while a `bin` dir still holding an unrelated
   file is left in place.
+- **Test** (R8.5): a forced stop that fails while the daemon still answers, a
+  check that fails after a failed stop, and a host list that leaves out
+  named VMs each exit 1 and keep `min` and the install record. A forced stop
+  that fails, followed by a check that confirms no daemon runs, lets the
+  uninstall finish.
 - **Test**: `--dry-run` against a populated record removes nothing and leaves the
   record; a subsequent plain `--uninstall` then removes everything.
 - **Test**: With a stray build artifact under the `cache` prefix, plain

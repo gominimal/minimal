@@ -169,6 +169,19 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
         "`min ls --raw` was removed: list the boxes as JSON with `min ls -o json`",
     ),
     (
+        &["session", "list"],
+        Retired::Flag("raw"),
+        "`min session list --raw` was removed: list the session boxes of every project as \
+         JSON with `min session list --all -o json`",
+    ),
+    (
+        // 0.7 had no `min task list`, so its `--raw` was never removed.
+        &["task", "list"],
+        Retired::Flag("raw"),
+        "`min task list` takes no `--raw`: list the boxes as JSON with \
+         `min task list -o json`",
+    ),
+    (
         &["task", "run"],
         Retired::Flag("path"),
         "`min task run --path` was removed: run the task in another project with \
@@ -330,7 +343,9 @@ pub enum Command {
     /// start and min box start apply the loadouts you name with --loadout,
     /// else the ones that the default_loadouts key of the [loadouts] table
     /// in config.toml lists. With neither, min applies your loadout named
-    /// default, else the built-in default loadout.
+    /// default, when you have one. When you have no loadout, min writes a
+    /// default loadout first, unless write_default = false is set in the
+    /// [loadouts] table.
     #[command(
         visible_alias = "loadouts",
         after_long_help = "Examples:\n  min loadout list\n  min session start --loadout <name>"
@@ -876,12 +891,14 @@ pub enum BoxCommand {
     /// stopped or exited box, which starts again. --exec attaches to a
     /// command that min box exec -t started.
     Attach(BoxAttachArgs),
-    /// Start a stopped box again and attach this terminal to it
+    /// Start a stopped box again, and attach this terminal to it unless --detach
     ///
     /// It works on a stopped or exited box that has a terminal. The box
     /// starts from the spec it was created with. min refuses a box that is
     /// not stopped or exited. To attach to a running box, use min box
-    /// attach.
+    /// attach. --detach starts the box and returns without attaching, and
+    /// needs no terminal. With --detach, a box that runs already is left as
+    /// it is.
     Resume(BoxResumeArgs),
     /// Create a box from an entry of minimal.toml
     ///
@@ -1184,9 +1201,24 @@ pub struct BoxListArgs {
     /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
+    /// Write the boxes as one JSON array. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
     /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
+}
+
+impl BoxListArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 // BCLI-030: `min session list` and `min task list` are `min box list` for
@@ -1202,9 +1234,24 @@ pub struct TypedBoxListArgs {
     /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
+    /// Write the boxes as one JSON array. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
     /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
+}
+
+impl TypedBoxListArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 /// The rendering `min box list` writes, beside the table default.
@@ -1293,7 +1340,7 @@ pub struct BoxAttachArgs {
     pub exec: Option<String>,
 }
 
-// BCLI-007, BCLI-009: `min box resume <box>`.
+// BCLI-007, BCLI-009: `min box resume <box> [--detach]`.
 #[derive(Debug, Args)]
 pub struct BoxResumeArgs {
     /// The box: its name, its id or the start of its id
@@ -1301,6 +1348,12 @@ pub struct BoxResumeArgs {
     /// You can also name the box as provider/host/name.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
+    /// Start the box and return without attaching
+    ///
+    /// min needs no terminal, and exits 0 once the box runs. A box that
+    /// runs already is left as it is, and min exits 0.
+    #[arg(long)]
+    pub detach: bool,
 }
 
 // BOX-019 (BCLI-060, BCLI-004): `min box rm <box> [--force]`.
@@ -1379,7 +1432,8 @@ pub struct BoxExecArgs {
 
 /// Why `min box exec` ran no command in the box: `-t` without a terminal
 /// (exit 2), the box is not running or stopped before the command started
-/// (BOX-149, exit 2), its spec turns exec off (BOX-153, exit 5), or the
+/// (BOX-149, exit 2), the box was removed before the command started (exit
+/// 4), its spec turns exec off (BOX-153, exit 5), or the
 /// box's network rules could not be applied to the command (NET-079, exit
 /// 5). `target` is the box as the user named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1396,6 +1450,9 @@ pub enum BoxExecRefusal {
         target: String,
         /// The box's state as its host names it, such as `stopped`.
         state: String,
+        /// The box is stopped or exited and has a terminal, so
+        /// `min box resume --detach` starts it (BCLI-053).
+        resumable: bool,
     },
     /// The box's spec sets `[io] exec_enabled = false`. Exit 5.
     ExecDisabled {
@@ -1410,6 +1467,15 @@ pub enum BoxExecRefusal {
     /// The box stopped after the exec reached it, before the command
     /// started. Exit 2.
     StoppedBeforeStart {
+        /// The box as the user named it.
+        target: String,
+        /// The box is stopped or exited and has a terminal, so
+        /// `min box resume --detach` starts it (BCLI-053).
+        resumable: bool,
+    },
+    /// The box was removed before the command started, as the exec
+    /// raced its removal (#4099). Exit 4.
+    RemovedBeforeStart {
         /// The box as the user named it.
         target: String,
     },
@@ -1432,6 +1498,8 @@ impl BoxExecRefusal {
             Self::NoTerminal { .. } | Self::NotRunning { .. } | Self::StoppedBeforeStart { .. } => {
                 2
             }
+            // The box is gone: not found, as for a box `min box rm` removed.
+            Self::RemovedBeforeStart { .. } => 4,
             Self::ExecDisabled { .. }
             | Self::SpecUnreadable { .. }
             | Self::NetworkRulesNotApplied { .. } => 5,
@@ -1447,6 +1515,7 @@ impl BoxExecRefusal {
             Self::ExecDisabled { .. } => "exec disabled",
             Self::SpecUnreadable { .. } => "spec unreadable",
             Self::StoppedBeforeStart { .. } => "stopped before start",
+            Self::RemovedBeforeStart { .. } => "removed before start",
             Self::NetworkRulesNotApplied { .. } => "network rules not applied",
         }
     }
@@ -1461,11 +1530,19 @@ impl std::fmt::Display for BoxExecRefusal {
                  Stdin is not a terminal. Run `min box exec {target} -- <command>` \
                  without -t, or run it from a terminal."
             ),
-            // BOX-149, BCLI-053: the refusal names the box's state.
-            Self::NotRunning { target, state } => write!(
-                f,
-                "{target} is {state}. Only a running box can run a command."
-            ),
+            // BOX-149, BCLI-053: the refusal names the box's state, and
+            // the command that starts a box that can resume.
+            Self::NotRunning {
+                target,
+                state,
+                resumable,
+            } => {
+                write!(
+                    f,
+                    "{target} is {state}. Only a running box can run a command."
+                )?;
+                write_resume_hint(f, target, *resumable)
+            }
             Self::ExecDisabled { target } => write!(
                 f,
                 "{target} does not allow exec (its spec sets [io] exec_enabled = false)."
@@ -1474,8 +1551,12 @@ impl std::fmt::Display for BoxExecRefusal {
                 f,
                 "{target} does not allow exec: its spec cannot be read, so exec stays off."
             ),
-            Self::StoppedBeforeStart { target } => {
-                write!(f, "{target} stopped before the command started.")
+            Self::StoppedBeforeStart { target, resumable } => {
+                write!(f, "{target} stopped before the command started.")?;
+                write_resume_hint(f, target, *resumable)
+            }
+            Self::RemovedBeforeStart { target } => {
+                write!(f, "{target} was removed before the command started.")
             }
             Self::NetworkRulesNotApplied { target, cause } => write!(
                 f,
@@ -1488,6 +1569,21 @@ impl std::fmt::Display for BoxExecRefusal {
 }
 
 impl std::error::Error for BoxExecRefusal {}
+
+/// The sentence a `min box exec` refusal for a box that can resume ends
+/// with: the command that starts the box `target` (BCLI-053). Nothing when
+/// the box cannot resume.
+fn write_resume_hint(
+    f: &mut std::fmt::Formatter<'_>,
+    target: &str,
+    resumable: bool,
+) -> std::fmt::Result {
+    if resumable {
+        write!(f, " Run `min box resume --detach {target}` to start it.")
+    } else {
+        Ok(())
+    }
+}
 
 /// A refusal of `min box stop`, `min box logs` or `min box wait` with
 /// `--exec <id>` (BCLI-055, BCLI-056, BCLI-057): the text is not an exec
@@ -1589,6 +1685,20 @@ impl BoxExecTimedOut {
                 "The command in {target} ran for longer than its timeout of {secs}s and was stopped."
             ),
             hint: "Run the command again with a longer --timeout.".to_string(),
+        }
+    }
+
+    /// `min box exec` in `target` with `--timeout`, when the box's host did
+    /// not take the command within `secs` seconds (#4099). The command did
+    /// not start, so the text does not say it ran.
+    #[must_use]
+    pub fn unanswered(target: &str, secs: u64) -> Self {
+        Self {
+            message: format!(
+                "min stopped waiting for {target} after the command's timeout of {secs}s, \
+                 because the box's host did not answer."
+            ),
+            hint: format!("Run `min box show {target}` to see the box."),
         }
     }
 
@@ -1753,8 +1863,7 @@ pub enum LoadoutCommand {
     /// Each row shows a loadout's name and description, and how many
     /// packages, variables and patches it adds. A * marks each loadout
     /// that the default_loadouts key of the [loadouts] table in config.toml
-    /// lists. The built-in default loadout is listed too, unless you have a
-    /// loadout named default. When a loadout does not load, min prints its
+    /// lists. When a loadout does not load, min prints its
     /// error on stderr, lists the other loadouts and exits with an error.
     #[command(visible_alias = "ls")]
     List(LoadoutListArgs),
@@ -2911,18 +3020,6 @@ pub struct InitArgs {
     /// It does what min init NAME --type task does.
     #[arg(long, value_name = "NAME")]
     pub task: Option<String>,
-    /// Add an agent entry with this name, which min refuses today
-    ///
-    /// min does not support the agent type yet, so it adds nothing and
-    /// exits 3.
-    #[arg(long, value_name = "NAME")]
-    pub agent: Option<String>,
-    /// Add a service entry with this name, which min refuses today
-    ///
-    /// min does not support the service type yet, so it adds nothing and
-    /// exits 3.
-    #[arg(long, value_name = "NAME")]
-    pub service: Option<String>,
 }
 
 #[derive(Debug, Args)]

@@ -173,7 +173,7 @@ else goes to stderr for that failure. The command still exits non-zero.
 | `github_sign_in_required` | 3 | The box spec needs a GitHub sign-in, and you are not signed in. Run `min auth login` |
 | `gatehouse_unenrolled_node` | 5 | The box spec asks for a grant that this host cannot give, because the host is not enrolled |
 | `audit_self_unsupported_unenrolled` | 1 | `min box audit self` inside a box on a host that is not enrolled. On the host, run `min box audit <box>` |
-| `timeout` | 124 | A box ran past its own timeout, or `min box exec --timeout` ended the command |
+| `timeout` | 124 | A box ran past its own timeout, `min box exec --timeout` ended the command, or `min box exec` stopped waiting for a host that did not take the command within its timeout |
 | `wait_timeout` | 124 | `min box wait --timeout` ran out before the box ended |
 | `policy_unavailable` | 1 | The command found the box but did not read its network policy |
 | `output_failed` | 1 | The command did not write its JSON output to stdout, for example on a full disk |
@@ -224,7 +224,7 @@ per such port after the table:
 ### `session list` (alias: `min session ls`)
 
 ```
-min session list [--all] [--parent <BOX>] [-o json|wide]
+min session list [--all] [--parent <BOX>] [--json | -o json|wide]
 ```
 
 Lists the session boxes of the current project, in any state. It is
@@ -232,10 +232,11 @@ Lists the session boxes of the current project, in any state. It is
 flags, except `--type`. The noun sets the type. A session box is a box of
 the type `session` or of a `[box_types]` type that extends `session`. Such a
 box shows its own type in the `TYPE` column, and `min session attach`,
-`logs`, `stop` and `rm` find it too. `--all` lists the session
+`logs`, `stop` and `rm` find it too. A box of the type `box` is not a session
+box: only `min box` and `min ls` show it. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
-are child boxes of that box. `-o json`, or
-`--output json`, writes the boxes as one JSON array, and `-o wide` adds the
+are child boxes of that box. `-o json`, `--output json` or
+`--json` writes the boxes as one JSON array, and `-o wide` adds the
 `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. `min ls` lists the
 boxes of every type and project.
 
@@ -251,6 +252,15 @@ micro-VM). The left pane lists sessions grouped by provider; the right pane
 stacks the focused session's Info, networking Policy, and a read-only live
 Preview of its terminal screen (no attach, no PTY resize). Requires a
 terminal.
+
+A provider whose daemon is not the same build as `min` shows as refused in
+its own row, beside its daemon's version. With the cursor on that row, the
+right pane shows both versions and the `min host stop` command for its host.
+A provider whose daemon gives no version also shows as refused, and the
+right pane names `min host show` for its host. `min dash` asks nothing else
+of a refused provider, and the other providers work as usual.
+`MINIMAL_ALLOW_VERSION_SKEW=1 min dash` opens a provider of another build
+anyway.
 
 Keys: `↑`/`↓` (or `k`/`j`) move, `/` fuzzy-filters by name, ID, and
 project path, `enter` attaches to the focused session (suspend TUI → ssh →
@@ -305,12 +315,10 @@ other mode. The box keeps the
 result: `min box show <box> --network` prints the network policy in force
 for the box.
 
-`min box start [ENTRY]` takes the same flags. For a task entry, it takes
-every flag in the table except `--ingress` and `--loadout`. A task entry refuses
-`--ingress` and `--loadout` with exit code 2.
+`min box start [ENTRY]` takes the same flags.
 
-`min task run <task>` and `min box run <entry>` take the same flags as a
-task entry's start: `--network`, the egress flags, `--dynamic-ingress`,
+`min task run <task>` and `min box run <entry>` take these flags of the
+table: `--network`, the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
 `--no-loadouts` and `--no-hooks`. Put them before the task's first argument.
 
@@ -318,7 +326,9 @@ Without `ENTRY`, the command starts the session entry named `default`. When
 no session entry has that name, it starts the project's only session entry. A
 project with no session entry and no entry named `default` gets a `default`
 session entry with no settings of its own. A project with no `minimal.toml`
-gets that entry too.
+gets that entry too. Such a project can have exactly one entry that
+[`box start`](#box-start) can start. The command then starts that entry in
+place of the `default` session, and so does a bare `min`.
 
 The command refuses these starts before it creates a box:
 
@@ -328,7 +338,8 @@ The command refuses these starts before it creates a box:
 | `ENTRY` names an entry that is not a session entry | 4 |
 | Without `ENTRY`: several session entries, and none of them is named `default` | 2 |
 | Without `ENTRY`: no session entry, and an entry of another type is named `default` | 2 |
-| An entry in `minimal.toml` has a type that does not resolve to a built-in type, or a `[boxes.<name>]` entry has no `type`. A type does not resolve when it is neither built in nor in `[box_types]`, or when its `extends` chain forms a cycle or names a type that does not exist. A `[box_types]` type that does not resolve also refuses the start of an entry of any other `[box_types]` type. The refusal names the entry or the type and says why. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 3 |
+| The entry sets an action key, such as `exec` or `bash`. Or its `pty_enabled` is not `true`. The refusal names the setting and its table, and names `min box run <entry>` where that fits | 2 |
+| An entry in `minimal.toml` has a type that does not resolve to a built-in type. A type does not resolve when it is neither built in nor in `[box_types]`, or when its `extends` chain forms a cycle or names a type that does not exist. A `[box_types]` type that does not resolve also refuses the start of an entry of any other `[box_types]` type. The refusal names the entry or the type and says why. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 3 |
 | No terminal, and no `--detach` | 2 |
 | `--no-loadouts` and `--loadout` together | 2 |
 | A box on the host already has the name from `--name` or `[box] name`, in any state. Pass another `--name` to create the box | 2 |
@@ -459,7 +470,11 @@ min task run [OPTIONS] <TASK> [ARGS]...
 
 Runs a task that the project's `minimal.toml` declares, in a box of its own.
 A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
-`task` or a `[box_types]` type that extends `task`. The box takes the
+`task` or a `[box_types]` type that extends `task`. A `[boxes.<name>]` entry of
+the type `box` is no task: the command refuses it with exit code 4, and names
+`min box run <name>` when that command fits the entry. The command refuses an
+entry with a terminal, without an action key, or whose `lifetime` is
+`until_stopped` with exit code 2, as on [`box run`](#box-run). The box takes the
 `packages` of the `defaults` of the entry's type and of each type it
 extends. Of their `network` keys, the box applies `mode`, `egress` and
 `uses`. Any other `network` key, such as `quic443`
@@ -480,6 +495,14 @@ name given with `--name`, else the task's `[box] name`. Without either, the
 host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
 that name. The box stays when the task ends: `min box show <NAME>` shows it
 and `min box rm <NAME>` removes it.
+
+When the task's program does not exist, the command exits with exit code
+127. When the program exists but cannot run, such as a file without the
+execute permission, it exits with exit code 126. The box then ends as
+exited, with that code. If the command does not start for another reason,
+`min task run` prints that the task did not start and exits with exit code
+125. The box stays, stopped. The last line names the box and
+`min box rm <NAME>`, which removes it.
 
 A name from `--name` or the task's `[box] name` is a written name. When a box
 on the host has the written name, in any state, the command refuses with exit
@@ -515,7 +538,7 @@ after `--`. To run a task of another project, give `-C <DIR>`.
 ### `task list`, `task logs`, `task stop` and `task rm`
 
 ```
-min task list [--all] [--parent <BOX>] [-o|--output json|wide]
+min task list [--all] [--parent <BOX>] [--json | -o|--output json|wide]
 min task logs [-f|--follow] [--raw] <BOX>
 min task stop [--force | --exec <EXEC_ID>] <BOX>
 min task rm [--force] <BOX>
@@ -525,7 +548,9 @@ These are the [`box list`](#box-list), [`box logs`](#box-logs),
 [`box stop`](#box-stop) and [`box rm`](#box-rm) commands for task boxes only,
 with the same flags. `min task list` does not take `--type`, because the
 noun sets the type. A task box is a box of the type `task` or of a
-`[box_types]` type that extends `task`, and the list shows its own type. A task that ended shows its exit code in the list, such
+`[box_types]` type that extends `task`, and the list shows its own type. A
+box of the type `box` is not a task box, even when `min box run` ran it, so
+`min task list` leaves it out. `min box list` and `min ls` show it. A task that ended shows its exit code in the list, such
 as `exited (exit 3)`, until `min box prune` removes it. `min task logs` does
 not take `--exec`.
 
@@ -535,24 +560,23 @@ not take `--exec`.
 min box start [OPTIONS] [ENTRY]
 ```
 
-Creates a box from an entry of the project's `minimal.toml`. When the entry's
-box has a terminal, the command attaches this terminal to it. Any other box
-starts with no input, and the command prints the box's id and returns.
-Without `ENTRY`, the command starts the entry named `default`, whatever its
-type, else the project's only entry.
+Creates a box from an entry of the project's `minimal.toml` and attaches this
+terminal to it. Without `ENTRY`, the command starts the entry named
+`default`, whatever its type, else the project's only entry. A project with
+no session entry and no entry named `default` counts a `default` session
+entry too, unless exactly one of its entries can start. The command then
+starts that entry.
 
-The command starts an entry whose type is `session` or `task`, or a
-`[box_types]` type that extends one of them. An entry of a `[box_types]` type
-starts as the type it extends, and its box takes that type's `defaults`.
-The box records the entry's own type, which `min box list` shows.
-An entry of any other type is refused with exit code 2 before the command
-creates a box. An entry whose type does
-not resolve, or that has no `type`, is an invalid `minimal.toml`: the command
-refuses it with exit code 3 and says why, before it creates a box. A
-`[box_types]` type that does not resolve also refuses the start of an entry
-of any other `[box_types]` type with exit code 3. A `[boxes.<name>]` entry
-of the `task` type, or of a type that extends `task`, starts as a
-`[tasks.<name>]` entry does.
+The command starts an entry whose `pty_enabled` is `true` and that sets no
+action key, such as `exec` or `bash`, whatever its type. It refuses any other
+entry with exit code 2 before it creates a box. The refusal names the setting
+and the table that set it. Where `min box run <entry>` fits the entry, the
+refusal names that command. An entry of a `[box_types]` type takes that
+type's `defaults`. The box records the entry's own type, which
+`min box list` shows. An entry whose type does not resolve is an invalid
+`minimal.toml`: the command refuses it with exit code 3 and says why, before
+it creates a box. A `[box_types]` type that does not resolve also refuses the
+start of an entry of any other `[box_types]` type with exit code 3.
 
 | Flag | Description |
 |------|-------------|
@@ -560,8 +584,7 @@ of the `task` type, or of a type that extends `task`, starts as a
 | `--detach` | Create the box, print its id and return. This terminal is not attached to the box |
 
 The command takes every override flag of [`session start`](#session-start),
-with the same meaning. A task entry refuses `--ingress` and `--loadout` with
-exit code 2.
+with the same meaning.
 
 When the name comes from `--name` or the entry's `[box] name`, and a box on
 the host has that name in any state, the command refuses with exit code 2 and
@@ -589,7 +612,12 @@ min box run [OPTIONS] <ENTRY> [ARGS]...
 ```
 
 Creates a box from an entry of the project, runs it without a terminal, and
-exits with its exit code. The command's stdin, stdout and stderr are the
+exits with its exit code. The entry sets an action key, such as `exec` or
+`bash`, its `pty_enabled` is `false`, and its `lifetime` is `until_complete`.
+The command refuses any other entry with exit code 2 before it creates a box.
+The refusal names the setting and the table that set it. For an entry that
+`min box start` fits, it names that command. A `[boxes.<name>]` entry without
+`type` runs when it sets an action key. The command's stdin, stdout and stderr are the
 box's. The box takes the name given with `--name`, else the entry's
 `[box] name`. Without either, the host names the box `<project>-<ENTRY>`,
 and adds `-<n>` when a box already holds that name.
@@ -628,12 +656,14 @@ entry's first argument. An argument that has the name of a flag goes after
 ### `box list`
 
 ```
-min box list [--all] [--type <TYPE>] [--parent <BOX>] [-o json|wide]
+min box list [--all] [--type <TYPE>] [--parent <BOX>] [--json | -o json|wide]
 ```
 
 Lists the boxes of the current project, in any state. `--type` and
 `--parent` keep only the boxes that match. When you give both, a box must
-match both.
+match both. A box of the type `box`, from a `[boxes.<name>]` entry that sets
+no `type`, shows only here and in `min ls`. `min session list` and
+`min task list` leave it out.
 
 | Column | Shows |
 |--------|-------|
@@ -672,6 +702,7 @@ daemon does not report a posture.
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
 | `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` (RFC 3339, UTC), or `null` where the host reports none |
 | `--output wide` | `-o` | Add the `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns |
+| `--json` | | The same as `--output json` |
 
 ### `box attach`
 
@@ -697,13 +728,24 @@ exits. `min session attach` is the same command for session boxes only.
 ### `box resume`
 
 ```
-min box resume <BOX>
+min box resume [--detach] <BOX>
 ```
 
 Starts a stopped or exited box that has a terminal again, from the spec it
 was created with, and attaches this terminal to it. The command refuses a box
 that is not stopped or exited. To attach to a running box, use
 `min box attach`.
+
+| Flag | Description |
+|------|-------------|
+| `--detach` | Start the box and return with exit code 0 once it runs, without attaching. It works without a terminal on stdin. When the box runs already, the command leaves it as it is and exits 0 |
+
+A script that runs commands in a box with `min box exec` starts the box
+first, because `min box exec` refuses a box that is not running:
+
+```
+min box resume --detach web && min box exec web -- make test
+```
 
 ### `box restart`
 
@@ -819,10 +861,17 @@ no notice and exits 254, as an attach the daemon ends does. With
 |------|-------|-------------|
 | `--tty` | `-t` | Give the command a terminal and connect this terminal to it. The command's exec id is printed on stderr, so stdout has only the command's output. Refused when stdin is not a terminal |
 | `--detach` | | Start the command and return at once. Only the command's exec id is printed, on stdout. Cannot be combined with `--tty` |
-| `--timeout <DURATION>` | | Stop the command when it runs for longer than this: a number of seconds, or a number followed by `s`, `m` or `h`, such as `30s`, `5m` or `1h`. The command then ends with exit code 124 |
+| `--timeout <DURATION>` | | Stop the command when it runs for longer than this: a number of seconds, or a number followed by `s`, `m` or `h`, such as `30s`, `5m` or `1h`. The command then ends with exit code 124. When the box's host does not take the command within this time, `min` stops waiting and exits 124 |
 
 `min box show <BOX>` lists the box's running commands with their exec ids.
 `min box logs <BOX> --exec <ID>` shows what one of them printed.
+
+The command refuses a box that is not running, and exits with code 2. It does
+not start the box. When the box stopped or exited and has a terminal, the
+refusal names `min box resume --detach <BOX>`, which starts it. When something
+removes the box before the command starts, such as `min box rm --force`,
+`min` prints `<BOX> was removed before the command started.` and exits with
+code 4.
 
 ### `box rm`
 
@@ -955,7 +1004,9 @@ argument as a box address: an id, the start of an id, or a name, as
 use another project, give `--repo-dir <DIR>` (short `-C`).
 
 `min box spec <ENTRY>` shows the spec that `min box start <ENTRY>` sends to
-the host, before any box exists. Minimal renders it from the project's
+the host, before any box exists. For an entry that sets an action key, it
+shows the spec that `min box run <ENTRY>` sends. It refuses an entry that
+command refuses, with the same error. Minimal renders it from the project's
 `minimal.toml` each time and does not save the render. A box keeps the spec
 that its creation stored, and `min box spec <BOX>` shows it. To change the spec of the
 next box, edit the entry, its [`[box_types]`](./minimal-dot-toml.md#box-types)
@@ -971,9 +1022,10 @@ includes their values. A package, a variable or a lifecycle hook from a
 loadout names that loadout as its layer, such as `loadout dev`. Each
 variable of `env_vars` shows once, with the value that the box gets, and
 names the layer that set that value. With no `--loadout` and no
-`default_loadouts`, the `default` loadout applies: your `default` loadout
-file, or the built-in `default` loadout when there is no such file. An entry
-with `loadout_mode = "sealed"` applies no loadout.
+`default_loadouts`, your `default` loadout file applies when you have one.
+When you have no loadout, `min` writes the `default` loadout first. To stop
+it, set `write_default = false` under `[loadouts]` in `config.toml`. An
+entry with `loadout_mode = "sealed"` applies no loadout.
 
 The spec holds each CA certificate of
 [`trusted_cas`](./minimal-dot-toml.md#trusted_cas) as PEM text. Beside the
@@ -998,8 +1050,8 @@ the loadout file for a variable from a loadout. Put a secret value in a
 | `--no-loadouts` | | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
 | `--no-hooks` | | Show the spec with no lifecycle hook, from the loadouts or from `minimal.toml`, as a box started with `--no-hooks` stores it |
 
-A task entry refuses `--ingress` and `--loadout` with exit code 2, as
-`min box start` does.
+An entry that sets an action key refuses `--ingress` and `--loadout` with
+exit code 2, since `min box run` takes neither.
 
 `min box spec <BOX>` shows the spec that the box was created with, as its
 host stores it. It takes `-o` and no override flag. An override flag with a
@@ -1056,8 +1108,10 @@ min type show <NAME> [-o json|yaml|toml]
 ```
 
 `min type list` lists the box types that the project can use. These are the
-built-in types and each type of the project's `[box_types]` in
-`minimal.toml`. Each row shows the type's source, `builtin` or `project`, the
+built-in types `session`, `task` and `box`, and each type of the project's
+`[box_types]` in `minimal.toml`. `box` is the type of a `[boxes.<name>]` entry
+that sets no `type`, and `min type show box` lists no default and no
+constraint. Each row shows the type's source, `builtin` or `project`, the
 type it extends, and the built-in type at the end of its chain.
 
 `min type show <NAME>` shows one type. It shows the type that it extends,
@@ -1268,9 +1322,21 @@ without a prompt, it prints the summary and
 `f=$(mktemp) && min finalize-install --show --script > "$f" && sudo sh "$f"`,
 runs nothing, and exits 1.
 
-The script is plain POSIX `sh` and stops at the first statement that fails.
-Its header says what it configures and that it must run as root. A comment
-introduces each step.
+The script is plain POSIX `sh`. Its header says what it configures and that
+it must run as root. A comment introduces each step. Each step runs on its
+own and stops at its first statement that fails. A step that fails does not
+stop the steps after it. The script then exits with the status of the first
+step that failed. Each step that writes into `/usr/local/lib/minimal` creates
+that directory, root-owned, when it is missing. It then checks the directory
+and every directory on its path before it writes any file there. The step
+refuses when root does not own one of them or when group or others can write
+to it, and then it writes no file there. When `min finalize-install` runs the
+script itself and the script ends with an error, it prints
+`min finalize-install: the install script ended with an error, shown above.`
+and then one line for each item the script carried, `installed` or
+`not installed`. When you run the script yourself with `sudo sh`, no such
+report follows. Run `min finalize-install --show` afterwards to see which
+items are installed.
 
 | Flag | Description |
 |---|---|
@@ -1339,6 +1405,11 @@ remain until `min box rm` removes them. `--force` force-stops each box, and
 stops the daemon without waiting for it to shut down cleanly. On a VM host,
 `--force` stops the VM from this machine, and data not yet written to disk
 inside the VM can be lost.
+
+A daemon of an older release on a native host cannot list its boxes, so
+`min host stop` sends it the daemon stop alone. Without `--force`, that
+daemon refuses to stop while boxes run on it. With `--force`, it stops and
+its boxes end.
 
 ### `auth login` (alias: `min login`)
 
@@ -1841,6 +1912,14 @@ commands: initialize minimal configuration from your source tree, add a
 tool or dependency, and refresh local checkouts of upstream packages and
 the embedded standard library. See the [mip reference](./cli-mip.md) for
 details.
+
+When the repository's `origin` remote is on github.com, `min init` also writes
+`uses = ["github"]` under `[defaults.network]`. Each box then gets GitHub's
+hosts. After you run `min auth login`, new boxes that a Box Egress
+Proxy serves also get the GitHub token, task boxes included. A task run asks
+about the token once for the project and keeps a yes, as
+[tasks](./tasks.md#networking) describes. Older boxes start without the token. When git in one of them needs a GitHub credential, it says
+how a new box gets one. See [`network.uses`](./minimal-dot-toml.md).
 
 `min update` is not a self-update. It re-pins the project's `[upstream]` link
 (and any sideloads) in `minimal.toml` to the current head of each tracking

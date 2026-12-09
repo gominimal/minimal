@@ -135,7 +135,8 @@ pub enum StopEnding {
         signal: i32,
     },
     /// Set at daemon start for a running record with no process left
-    /// (BOX-154): no signal from this daemon ended it.
+    /// (BOX-154), and when the start of the box's first process failed
+    /// (BOX-245): no signal from this daemon ended it.
     AtDaemonStart,
 }
 
