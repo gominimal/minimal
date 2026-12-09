@@ -909,7 +909,7 @@ fn top_level_help_names_every_visible_command() {
             "the top-level help says what a bare min does:\n{help}"
         );
         assert!(
-            help.contains("Examples:\n  min auth login\n  min init\n  min session start\n"),
+            help.contains("Examples:\n  min auth login\n  min\n  min ls\n"),
             "the top-level help ends with examples:\n{help}"
         );
         assert!(
