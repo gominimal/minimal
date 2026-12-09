@@ -3098,9 +3098,16 @@ fn refuse_unapplied_task_network(
     };
     let remedy = if key == "quic443" {
         let stance = value.as_str().unwrap_or("<stance>");
+        // `min task run` refuses an entry of the type `box`, so its box
+        // takes the flag through `min box run` (BOX-160).
+        let run = if entry.root == Some(boxes::UNTYPED_BOX_TYPE) {
+            "min box run"
+        } else {
+            "min task run"
+        };
         format!(
             "Remove network.quic443 from {layer}, and set it with \
-             `min task run --quic443 {stance} {name}`.",
+             `{run} --quic443 {stance} {name}`.",
             name = entry.name,
         )
     } else {

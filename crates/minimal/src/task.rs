@@ -3780,6 +3780,26 @@ mod tests {
              task box. Remove network.quic443 from [defaults], and set it with \
              `min task run --quic443 block lint`."
         );
+
+        // `min task run` refuses an entry of the type `box`, so the flag's
+        // command for one is `min box run`.
+        let (_dir, typeless) =
+            project_with("[boxes.ci]\nbash = 'true'\n\n[boxes.ci.network]\nquic443 = \"block\"\n");
+        let refusal = run_network(
+            &typeless,
+            "ci",
+            RunVerb::Box,
+            None,
+            &crate::EgressArgs::default(),
+            paths::HostKind::Minimald,
+        )
+        .expect_err("quic443 on a box entry with a run command refuses the run");
+        assert_eq!(
+            refusal.to_string(),
+            "[boxes.ci] in minimal.toml sets network.quic443, which is not applied to a \
+             task box. Remove network.quic443 from [boxes.ci], and set it with \
+             `min box run --quic443 block ci`."
+        );
     }
 
     /// arch#166: a list egress flag adds to the file's list, the file's
