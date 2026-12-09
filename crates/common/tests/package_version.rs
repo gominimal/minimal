@@ -5,9 +5,9 @@
 //! (`0.6.0-dev.<N>.g<sha>`) and a release build bakes it in verbatim as
 //! `MINIMAL_RELEASE_VERSION`, so a stale value names a version that already
 //! shipped. `scripts/next-version.sh --check` asserts it is strictly greater
-//! than the newest `v*` tag and at least what the Conventional Commits since
-//! the last release require (`feat:` -> minor, otherwise patch; no major while
-//! 0.x). This test drives that script from the workspace suite — the
+//! than the newest `v*` tag on its own X.Y line and at least what the
+//! Conventional Commits since the last release require (`feat:` -> minor,
+//! otherwise patch; no major while 0.x). This test drives that script from the workspace suite — the
 //! reviewed-code extension point CI schedules over (docs/ci-strategy.md §10),
 //! like `shell_lint.rs` — so drift fails at the PR that introduces it rather
 //! than at the release.

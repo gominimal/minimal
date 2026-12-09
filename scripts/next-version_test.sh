@@ -8,7 +8,8 @@
 # (never a major while ALLOW_MAJOR is off), fix/perf and everything else ->
 # patch, breaking changes detected from `!` AND from body-only footers,
 # pre-release tags skipped over as the range base yet counted by the
-# strictly-greater lint, and --check's two rules. Run directly or via
+# strictly-greater lint, and --check's three rules, including two release
+# lines open at once. Run directly or via
 # `just test-shell`.
 
 set -euo pipefail
@@ -293,6 +294,80 @@ printf '# package.version moved into a comment\n' >"$root/Cargo.toml"
 expect 1 "could not extract package.version" "--check with no package.version fails loudly" -- \
     nv --check --cargo-toml "$root/Cargo.toml"
 expect 1 "unknown argument" "unknown flags are rejected" -- nv --bogus
+
+# --- two release lines open at once --------------------------------------------
+#
+# release/0.7.x keeps getting patches after release/0.8.x ships v0.8.0: each
+# version is checked against the newest tag on its own X.Y line.
+
+repo="$root/lines"
+git init -q "$repo"
+commit "chore: initial" v0.7.0
+trunk="$(git -C "$repo" symbolic-ref --short HEAD)"
+commit "fix: a 0.7 fix" v0.7.4
+git -C "$repo" branch release/0.7.x
+commit "feat: 0.8 work"
+git -C "$repo" branch release/0.8.x
+commit "chore: bump to 0.9.0"
+commit "feat: 0.9 work"
+
+git -C "$repo" checkout -q release/0.8.x
+commit "chore: cut rc1" v0.8.0-rc1
+expect 0 "is greater than the newest tag v0.8.0-rc1 on line 0.8" \
+    "lines: the next rc passes once rc1 is tagged" -- check 0.8.0-rc2
+commit "fix: an rc fix" v0.8.0
+expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
+    "lines: an rc below the tagged final fails" -- check 0.8.0-rc2
+expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
+    "lines: the tagged final fails" -- check 0.8.0
+expect 0 "package.version 0.8.1 satisfies" "lines: the next 0.8 patch passes" -- check 0.8.1
+
+git -C "$repo" checkout -q release/0.7.x
+commit "fix: a 0.7 patch"
+expect 0 "is greater than the newest tag v0.7.4 on line 0.7" \
+    "lines: a 0.7 patch passes after v0.8.0 is tagged" -- check 0.7.5
+expect 1 "not strictly greater than the newest tag v0.7.4 on line 0.7" \
+    "lines: the tagged 0.7 version fails" -- check 0.7.4
+expect 0 "package.version 0.7.5-rc1 satisfies" "lines: a 0.7 rc passes" -- check 0.7.5-rc1
+expect_out "0.7.5" "lines: --next on the old line derives from its own release" -- nv --next
+expect_notes "lines: notes on the old line span since its own release" "1 commit(s) since v0.7.4."
+
+git -C "$repo" checkout -q "$trunk"
+expect 0 "package.version 0.9.0 satisfies" "lines: main on the next minor passes" -- check 0.9.0
+expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
+    "lines: main still on the tagged minor fails" -- check 0.8.0
+expect 1 "require a minor bump to at least 0.8.0" \
+    "lines: main dropping back to the old line fails before the merge-back" -- check 0.7.9
+git -C "$repo" merge -q --no-ff -m "chore: merge release/0.8.x" release/0.8.x
+expect 1 "contains no 0.7 release (the newest it contains is v0.8.0)" \
+    "lines: main dropping back to the old line fails after the merge-back" -- check 0.7.9
+expect 0 "package.version 0.9.0 satisfies" "lines: main on the next minor passes after the merge-back" -- check 0.9.0
+
+git -C "$repo" checkout -q release/0.7.x
+git -C "$repo" tag v0.7.5
+commit "chore: bump to 0.7.6"
+expect 0 "is greater than the newest tag v0.7.5 on line 0.7" \
+    "lines: the bump after a 0.7 promotion passes" -- check 0.7.6
+expect 1 "not strictly greater than the newest tag v0.7.5 on line 0.7" \
+    "lines: the promoted 0.7 version fails" -- check 0.7.5
+
+git -C "$repo" checkout -q -b meta
+commit "chore: a build-metadata tag" v0.7.6+meta
+git -C "$repo" checkout -q release/0.7.x
+expect 1 "not strictly greater than the newest tag v0.7.6" \
+    "lines: a tag that differs only in build metadata counts as equal" -- check 0.7.6
+
+repo="$root/numeric"
+git init -q "$repo"
+commit "chore: initial" v0.1.5
+git -C "$repo" branch release/0.1.x
+commit "feat: 0.10 work" v0.10.0
+git -C "$repo" checkout -q release/0.1.x
+commit "fix: a 0.1 fix"
+expect 0 "is greater than the newest tag v0.1.5 on line 0.1" \
+    "lines: line 0.1 is not line 0.10" -- check 0.1.6
+expect 1 "not strictly greater than the newest tag v0.1.5 on line 0.1" \
+    "lines: line 0.1 compares against its own tag" -- check 0.1.5
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
