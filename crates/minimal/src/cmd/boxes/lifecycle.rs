@@ -1003,7 +1003,8 @@ pub async fn cmd_box_restart(
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = std::io::stdout().lock();
-    let restarted = restart_box_on_hosts(hosts, &mut out, &args.target).await?;
+    let here = command_project_root(global);
+    let restarted = restart_box_on_hosts(hosts, &mut out, &args.target, here.as_ref()).await?;
     // NET-169: a box with no row for its builds gets one here.
     register_missing_build_row(&restarted.host, restarted.box_id).await;
     Ok(())
@@ -1016,8 +1017,9 @@ pub(crate) async fn restart_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
     target: &str,
+    here: Option<&paths::HostAbsPath>,
 ) -> Result<ResolvedBox, anyhow::Error> {
-    restart_box_on_hosts_with(hosts, out, target, async |client, request| {
+    restart_box_on_hosts_with(hosts, out, target, here, async |client, request| {
         client
             .oneshot_rpc::<minimald_rpc::RestartBox>(request)
             .await
@@ -1031,6 +1033,7 @@ pub(crate) async fn restart_box_on_hosts_with(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
     target: &str,
+    here: Option<&paths::HostAbsPath>,
     send: impl AsyncFnOnce(
         &mut client::Client,
         minimald_rpc::RestartBoxRequest,
@@ -1046,23 +1049,28 @@ pub(crate) async fn restart_box_on_hosts_with(
         .await
         .context("RestartBox RPC failed")?;
     // Only the lifetime refusal names the entry, so only it reads the record.
-    let (entry, origin) = match &answer {
+    let listed = match &answer {
         minimald_rpc::Errorable::Ok(minimald_rpc::RestartBoxResponse::Refused(refusal))
             if refusal.kind == minimald_rpc::RestartRefusalKind::Lifetime =>
         {
             box_entry(&mut client, resolved.box_id).await
         }
-        _ => (None, boxes::NameOrigin::default()),
+        _ => None,
     };
-    finish_restart(
-        out,
-        resolved.box_id,
-        target,
-        entry.as_deref(),
-        origin,
-        answer,
-    )?;
+    let hint = RunAgain {
+        entry: listed.as_ref().and_then(|l| l.entry.as_deref()),
+        origin: listed.as_ref().map(|l| l.name_origin).unwrap_or_default(),
+        elsewhere: root_elsewhere(listed.as_ref().and_then(|l| l.project_root.as_ref()), here),
+    };
+    finish_restart(out, resolved.box_id, target, &hint, answer)?;
     Ok(resolved)
+}
+
+/// What a restart refusal's run-again hint is made from.
+struct RunAgain<'a> {
+    entry: Option<&'a str>,
+    origin: boxes::NameOrigin,
+    elsewhere: Option<paths::HostAbsPath>,
 }
 
 /// The daemon's answer to a `RestartBox` request.
@@ -1075,13 +1083,57 @@ pub(crate) type RestartBoxAnswer = minimald_rpc::Errorable<minimald_rpc::Restart
 /// the new run a name of its own. `None` for a box whose record names no
 /// entry: no command can be named as written, so the refusal says nothing
 /// more.
-pub(crate) fn run_again_hint(entry: Option<&str>, origin: boxes::NameOrigin) -> Option<String> {
-    entry.map(|entry| match origin {
-        boxes::NameOrigin::Derived => format!("Run it again with min box run {entry}."),
-        boxes::NameOrigin::Written => {
-            format!("Run it again with min box run {entry} --name <new-name>.")
+///
+/// `elsewhere` is the box's project root when it is not the project of the
+/// command that prints the hint: `-C` then runs the box's own entry, not an
+/// entry of the same name in the current project.
+pub(crate) fn run_again_hint(
+    entry: Option<&str>,
+    origin: boxes::NameOrigin,
+    elsewhere: Option<&paths::HostAbsPath>,
+) -> Option<String> {
+    entry.map(|entry| {
+        let mut command = format!("min box run {entry}");
+        if origin == boxes::NameOrigin::Written {
+            command.push_str(" --name <new-name>");
         }
+        if let Some(root) = elsewhere {
+            command.push_str(" -C ");
+            command.push_str(&shell_word(root.as_str()));
+        }
+        format!("Run it again with {command}.")
     })
+}
+
+/// `word` as a shell reads it back: as it is when it holds only characters
+/// a shell gives no meaning to, else in single quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+@%:=,".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The root of the project the command runs in, for a hint that must name
+/// the box's own project when it is another. `None` when no project is
+/// found from the command's directory.
+pub(crate) fn command_project_root(global: &GlobalArgs) -> Option<paths::HostAbsPath> {
+    crate::attach::cwd_host_path(global)
+        .and_then(|cwd| super::box_list_scope_quiet(cwd.as_ref()))
+        .ok()
+}
+
+/// The project root `root` when it is not `here`, for [`run_again_hint`].
+pub(crate) fn root_elsewhere(
+    root: Option<&paths::HostAbsPath>,
+    here: Option<&paths::HostAbsPath>,
+) -> Option<paths::HostAbsPath> {
+    root.filter(|root| here != Some(*root)).cloned()
 }
 
 /// The refusal `min box restart` prints when the daemon answers
@@ -1093,12 +1145,13 @@ pub(crate) fn restart_lifetime_refusal(
     target: &str,
     entry: Option<&str>,
     origin: boxes::NameOrigin,
+    elsewhere: Option<&paths::HostAbsPath>,
 ) -> minimald_rpc::RestartRefusal {
     let mut message = format!(
         "The spec of {target} does not set lifetime = \"until_stopped\", \
          so min box restart cannot restart it."
     );
-    if let Some(hint) = run_again_hint(entry, origin) {
+    if let Some(hint) = run_again_hint(entry, origin, elsewhere) {
         message.push(' ');
         message.push_str(&hint);
     }
@@ -1117,19 +1170,15 @@ pub(crate) fn restart_lifetime_refusal(
 async fn box_entry(
     client: &mut client::Client,
     id: boxes::SessionId,
-) -> (Option<String>, boxes::NameOrigin) {
+) -> Option<minimald_rpc::BoxListingEntry> {
     match client
         .oneshot_rpc::<minimald_rpc::ListBoxes>(minimald_rpc::ListBoxesRequest::default())
         .await
     {
-        Ok(minimald_rpc::Errorable::Ok(listing)) => listing
-            .boxes
-            .into_iter()
-            .find(|entry| entry.box_id == id)
-            .map_or((None, boxes::NameOrigin::default()), |entry| {
-                (entry.entry, entry.name_origin)
-            }),
-        _ => (None, boxes::NameOrigin::default()),
+        Ok(minimald_rpc::Errorable::Ok(listing)) => {
+            listing.boxes.into_iter().find(|entry| entry.box_id == id)
+        }
+        _ => None,
     }
 }
 
@@ -1142,8 +1191,7 @@ fn finish_restart(
     out: &mut impl std::io::Write,
     id: boxes::SessionId,
     target: &str,
-    entry: Option<&str>,
-    origin: boxes::NameOrigin,
+    hint: &RunAgain<'_>,
     answer: RestartBoxAnswer,
 ) -> Result<(), anyhow::Error> {
     use minimald_rpc::{Errorable, RestartBoxResponse};
@@ -1163,9 +1211,13 @@ fn finish_restart(
                 "{refusal}"
             );
             match refusal.kind {
-                minimald_rpc::RestartRefusalKind::Lifetime => {
-                    Err(restart_lifetime_refusal(target, entry, origin).into())
-                }
+                minimald_rpc::RestartRefusalKind::Lifetime => Err(restart_lifetime_refusal(
+                    target,
+                    hint.entry,
+                    hint.origin,
+                    hint.elsewhere.as_ref(),
+                )
+                .into()),
                 _ => Err(refusal.into()),
             }
         }

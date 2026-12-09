@@ -1786,6 +1786,7 @@ mod tests {
                     until_stopped: true,
                     entry: None,
                     name_origin: boxes::NameOrigin::Derived,
+                    elsewhere: None,
                 },
                 2,
             ),
