@@ -2270,11 +2270,25 @@ pub struct GlobalArgs {
     /// project from the current directory up.
     #[arg(long, short = 'C', global = true, value_name = "DIR")]
     pub repo_dir: Option<PathBuf>,
-    // Hidden from every help: min dirs --help documents it.
-    #[arg(long, global = true, value_name = "DIR", hide = true)]
+    // Left out of every help, as min dirs --help documents it, but not
+    // hidden: clap_complete offers a hidden option only to a typed prefix.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        hide_short_help = true,
+        hide_long_help = true
+    )]
     pub minimal_dir: Option<PathBuf>,
-    // Hidden from every help: min dirs --help documents it.
-    #[arg(long, global = true, value_name = "DIR", hide = true)]
+    // Left out of every help, as min dirs --help documents it, but not
+    // hidden: clap_complete offers a hidden option only to a typed prefix.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        hide_short_help = true,
+        hide_long_help = true
+    )]
     pub config_dir: Option<PathBuf>,
     /// Run boxes with this provider: local, local-minvmd
     #[arg(long, global = true, value_name = "NAME", hide_possible_values = true)]

@@ -931,7 +931,9 @@ fn top_level_help_names_every_visible_command() {
     cli.build();
     let visible: Vec<&clap::Arg> = cli
         .get_arguments()
-        .filter(|arg| !arg.is_hide_set())
+        .filter(|arg| {
+            !arg.is_hide_set() && !arg.is_hide_short_help_set() && !arg.is_hide_long_help_set()
+        })
         .collect();
     assert_eq!(
         lines.len(),
@@ -1040,6 +1042,43 @@ fn global_option_paragraphs_live_with_their_commands() {
         !list.contains("Possible values") && !list.contains("[possible values"),
         "--provider names its values in its help line:\n{list}"
     );
+}
+
+/// The directory overrides stay out of every help but shell completion
+/// still offers them with the other options.
+#[test]
+fn directory_overrides_complete_but_stay_out_of_help() {
+    use clap::Parser as _;
+    let short_help = |argv: &[&str]| {
+        let mut full = vec!["min"];
+        full.extend_from_slice(argv);
+        full.push("-h");
+        Cli::try_parse_from(&full)
+            .map(|_| ())
+            .expect_err("-h ends the parse")
+            .to_string()
+    };
+    let helps = [
+        short_help(&[]),
+        rendered_help(&[]),
+        short_help(&["ls"]),
+        rendered_help(&["ls"]),
+    ];
+    let top = completion_values(&["--"]);
+    let sub = completion_values(&["ls", "--"]);
+    for flag in ["--minimal-dir", "--config-dir"] {
+        for help in &helps {
+            assert!(!help.contains(flag), "the help leaves out {flag}:\n{help}");
+        }
+        assert!(
+            top.iter().any(|v| v == flag),
+            "min -- completes {flag}: {top:?}"
+        );
+        assert!(
+            sub.iter().any(|v| v == flag),
+            "min ls -- completes {flag}: {sub:?}"
+        );
+    }
 }
 
 /// The CLI reference documents no retired command (NET-111): the reference
