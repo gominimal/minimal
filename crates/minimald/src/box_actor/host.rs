@@ -1346,11 +1346,11 @@ impl BoxActor {
             }
             None => (None, spawn.await),
         };
-        // A program's gate comes back shut, and opens only at the end of this
-        // launch's post-spawn steps (#4184). Every way out before then kills
-        // the host first, so the program never leaves the gate unless its
-        // launch succeeded.
-        let (host, task, host_ip_enforcement, program_gate) = spawned.map_err(|e| {
+        // A program's gate stays shut in the host until the end of this
+        // launch's post-spawn steps (#4184). A launch that fails or is
+        // dropped before then leaves the gate with the host, which drops it
+        // only after it has reaped the box.
+        let (host, task, host_ip_enforcement) = spawned.map_err(|e| {
             // A failed spawn reaches no host loop, so nothing else ends the
             // launch mark (NET-070).
             self.hostnames
@@ -1471,10 +1471,10 @@ impl BoxActor {
             );
         }
         // The box's lane is admitted, its cohort joined and its record
-        // written: the program it runs can connect now (#4184).
-        if let Some(gate) = program_gate {
-            gate.release();
-        }
+        // written: the program it runs can connect now (#4184). A host that
+        // is already gone took the gate with it, and there is no program to
+        // start.
+        let _ = host.release_program().await;
         Ok((channel, (host, task)))
     }
 

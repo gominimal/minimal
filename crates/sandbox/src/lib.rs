@@ -483,6 +483,48 @@ pub struct StartGate {
 }
 
 impl StartGate {
+    /// Makes a gate at `path`: a new FIFO, held open as its one writer. A
+    /// process that opens `path` for reading and reads waits until the gate
+    /// is released or dropped. [`Container::hold_start`] makes one in the
+    /// box's `/run`.
+    #[cfg(target_os = "linux")]
+    pub fn create(path: PathBuf) -> Result<Self, Error> {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
+            Error::IO(
+                "naming the start gate",
+                path.clone(),
+                std::io::Error::other(e),
+            )
+        })?;
+        // SAFETY: `mkfifo(3)` with a NUL-terminated path and a mode.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            return Err(Error::IO(
+                "creating the start gate",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
+        // `fifo(7)`), and makes this the writer whose close releases the box.
+        // SAFETY: `open(2)` with a NUL-terminated path.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(Error::IO(
+                "opening the start gate",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(Self {
+            // SAFETY: `fd` is a fresh descriptor nothing else owns.
+            _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            path,
+        })
+    }
+
     /// Lets the gated program exec.
     pub fn release(self) {}
 }
@@ -532,9 +574,6 @@ impl Container {
     /// `mctx::Env` keeps.
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn hold_start(&mut self) -> Result<StartGate, Error> {
-        use std::os::fd::FromRawFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
-
         static NEXT_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = format!(
             "{START_GATE_NAME}-{}",
@@ -548,38 +587,9 @@ impl Container {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::IO("removing a stale start gate", path, e)),
         }
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
-            Error::IO(
-                "naming the start gate",
-                path.clone(),
-                std::io::Error::other(e),
-            )
-        })?;
-        // SAFETY: `mkfifo(3)` with a NUL-terminated path and a mode.
-        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
-            return Err(Error::IO(
-                "creating the start gate",
-                path,
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
-        // `fifo(7)`), and makes this the writer whose close releases the box.
-        // SAFETY: `open(2)` with a NUL-terminated path.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(Error::IO(
-                "opening the start gate",
-                path,
-                std::io::Error::last_os_error(),
-            ));
-        }
+        let gate = StartGate::create(path)?;
         self.start_gate = Some(Path::new("/run").join(&name));
-        Ok(StartGate {
-            // SAFETY: `fd` is a fresh descriptor nothing else owns.
-            _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
-            path,
-        })
+        Ok(gate)
     }
 
     fn command_inner<C, I, IE, ArgS, EnvK, EnvV>(

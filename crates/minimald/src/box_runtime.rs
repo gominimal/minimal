@@ -230,8 +230,10 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// [`Launched::start_gate`] and [`Self::attach`].
     start_gate: Option<sandbox::StartGate>,
 
-    /// A program's gate, still shut ([`Launched::program_gate`]). Taken by
-    /// [`Self::spawn`], which hands it to the box actor to open.
+    /// A program's gate, still shut ([`Launched::program_gate`]), until the
+    /// box actor asks for it to open ([`HostHandle::release_program`]).
+    /// Declared after `process`, so a host that ends first reaps the box
+    /// before the gate drops.
     program_gate: Option<sandbox::StartGate>,
 
     // The session's display name, handed to each binding so the shell-exit
@@ -1381,17 +1383,13 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             HostHandle,
             JoinHandle<Result<HostExit, std::io::Error>>,
             Option<HostIpEnforcement>,
-            Option<sandbox::StartGate>,
         ),
         std::io::Error,
     >
     where
         L: BoxLauncher<Process = P, Guard = G>,
     {
-        let (mut host, handle) = Self::build(launcher, params).await?;
-        // A program's gate goes to the caller, which opens it once the box's
-        // lane is admitted (#4184). The host loop never holds it.
-        let program_gate = host.program_gate.take();
+        let (host, handle) = Self::build(launcher, params).await?;
         // Read out before `mainloop` takes the host: the value is the
         // launch's own, set once by `build` and never updated, and the
         // host's attrs stay what `get_attrs` serves for the session's life.
@@ -1406,7 +1404,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             session = %host.session_name,
         );
         let task = crate::traced::spawn_detached(root, host.run());
-        Ok((handle, task, host_ip_enforcement, program_gate))
+        Ok((handle, task, host_ip_enforcement))
     }
 
     /// Builds the host and its handle from a launcher without spawning the
@@ -1530,15 +1528,29 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         );
 
         let (remote_tx, remote_rx) = mpsc::channel(4);
-        let master = {
+        let io = (|| {
             set_nonblocking(master.as_raw_fd())?;
             let file = unsafe { std::fs::File::from_raw_fd(master.into_raw_fd()) };
             // SAFETY: the `AsyncFd` owns `file` for its whole life, and nothing
             // reaches the `File` through it to close or replace its fd, so the
             // fd stays open and names the same PTY master until it is dropped.
-            unsafe { AsyncFd::register(file) }?
+            let master = unsafe { AsyncFd::register(file) }?;
+            let pipes = pipes.map(HostPipes::new).transpose()?;
+            Ok::<_, std::io::Error>((master, pipes))
+        })();
+        let (master, pipes) = match io {
+            Ok(io) => io,
+            Err(e) => {
+                // A program still at its gate must not leave it: the box is
+                // killed and reaped here, before the gate drops (#4184). The
+                // process's own drop kills nothing for a box with no leaf.
+                let mut process = process;
+                let _ = process.kill();
+                let _ = process.wait();
+                drop(program_gate);
+                return Err(e);
+            }
         };
-        let pipes = pipes.map(HostPipes::new).transpose()?;
 
         let mut host = Host {
             receiver,
@@ -2172,6 +2184,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     }
                     Message::GetAttrs(s) => {
                         let _ = s.send(self.attrs.clone());
+                    }
+                    Message::ReleaseProgram(s) => {
+                        if let Some(gate) = self.program_gate.take() {
+                            gate.release();
+                        }
+                        let _ = s.send(());
                     }
                     Message::GetScreen(s) => {
                         let _ = s.send(self.screen_snapshot());

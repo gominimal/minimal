@@ -2281,6 +2281,109 @@ impl BoxLauncher for SealingMockLauncher {
     }
 }
 
+/// A launcher whose launch hands back a shut program gate at `gate`, as the
+/// real launcher does for a program the spec names (#4184).
+struct GatedMockLauncher {
+    gate: std::path::PathBuf,
+}
+
+impl BoxLauncher for GatedMockLauncher {
+    type Process = MockProcess;
+    type Guard = ();
+
+    fn entrypoint(&self) -> io::Result<LaunchEntrypoint> {
+        Ok(LaunchEntrypoint::Shell)
+    }
+
+    async fn launch(
+        self,
+        _guest: bool,
+        _session_id: boxes::SessionId,
+        _name: String,
+        _username: String,
+        _paths: BoxPaths,
+        sz: WinSize,
+    ) -> io::Result<Launched<MockProcess, ()>> {
+        let pty = Pty::open(sz)?;
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 30");
+        command.stdin(std::process::Stdio::from(pty.dup_slave_fd()?));
+        command.stdout(std::process::Stdio::from(pty.dup_slave_fd()?));
+        let tty_path = pty.slave_path().to_path_buf();
+        let (master, slave) = pty.into_fds();
+        command.stderr(std::process::Stdio::from(slave));
+        let process = command.spawn()?;
+        Ok(Launched {
+            master,
+            process: MockProcess::new(MockBackend { child: process }),
+            guard: (),
+            net_guard: None,
+            tty_path,
+            seal_injection: false,
+            leaf: None,
+            host_ip_enforcement: None,
+            listen_plan: None,
+            start_gate: None,
+            program_gate: Some(sandbox::StartGate::create(self.gate).map_err(io::Error::other)?),
+            pipes: None,
+        })
+    }
+}
+
+/// The host holds a program's gate shut until the box actor asks it to open
+/// it (#4184), and a host that ends without that ask drops it with itself.
+/// The gate's FIFO is there exactly while the gate is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let params = || HostParams {
+        name: "test-session".to_string(),
+        username: "user".to_string(),
+        paths: test_paths(),
+        sz: DEFAULT_SIZE,
+        channel: None,
+        control: None,
+        delta: None,
+        archives_dir: std::env::temp_dir(),
+        holds_host_row: false,
+        ends_with_entrypoint: false,
+        session_id: boxes::SessionId::nil(),
+        composition: Some(bare_composition()),
+        connection_env: ConnectionEnv::new(),
+        #[cfg(target_os = "linux")]
+        name_marker: None,
+    };
+
+    let released = dir.path().join("released");
+    let (handle, task, _) = Host::spawn(
+        GatedMockLauncher {
+            gate: released.clone(),
+        },
+        params(),
+    )
+    .await
+    .expect("host");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(released.exists(), "the host holds the gate after the spawn");
+    handle.release_program().await.expect("the host answers");
+    assert!(!released.exists(), "the release opened the gate");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
+
+    let killed = dir.path().join("killed");
+    let (handle, task, _) = Host::spawn(
+        GatedMockLauncher {
+            gate: killed.clone(),
+        },
+        params(),
+    )
+    .await
+    .expect("host");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
+    assert!(!killed.exists(), "a host that ended took its gate with it");
+}
+
 /// The seal a lifecycle hook is injected with follows the session's own.
 /// `hook_plan` is the one place the daemon decides what a hook runs in, so it
 /// is where the none-box socket-family seal has to arrive: a hook joins the
