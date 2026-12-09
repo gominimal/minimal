@@ -707,16 +707,17 @@ until `min box rm` removes them.
 min box prune [--older-than <AGE>] [--parent <BOX>] [-y|--yes] [--dry-run]
 ```
 
-Removes every stopped or exited box: its record, its events and its files.
-The command never removes a running box. Without a terminal, it needs
-`--yes`.
+Removes every stopped or exited box of every project: its record, its
+events and its files. The command never removes a running box. On a
+terminal, it asks first, and only when a box matches. Without a terminal, it
+needs `--yes`. When you answer no, it removes nothing and says so.
 
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--older-than <AGE>` | | Remove only the boxes that stopped or exited at least this long ago: a whole number of days, hours, minutes or seconds, such as `7d`, `12h`, `30m` or `90s` |
 | `--parent <BOX>` | | Remove only the child boxes of this box |
 | `--yes` | `-y` | Remove the boxes without asking first |
-| `--dry-run` | | List the boxes that prune would remove and the disk each one holds, and remove nothing |
+| `--dry-run` | | List the boxes that prune would remove, grouped by project, with the disk each one holds, and remove nothing |
 
 ### `box logs`
 

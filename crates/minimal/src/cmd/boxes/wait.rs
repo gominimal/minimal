@@ -322,7 +322,7 @@ pub(crate) async fn box_ends(client: &mut client::Client, id: boxes::SessionId) 
     let mut lines = match client.read_box_events(id, false).await {
         Ok(lines) => lines,
         Err(e) => {
-            tracing::warn!(box_id = %id, "box ends: open the events read: {e:#}");
+            tracing::info!(box_id = %id, "box ends: open the events read: {e:#}");
             return None;
         }
     };
@@ -331,11 +331,11 @@ pub(crate) async fn box_ends(client: &mut client::Client, id: boxes::SessionId) 
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => {
-                tracing::warn!(box_id = %id, "box ends: the events read ended early");
+                tracing::info!(box_id = %id, "box ends: the events read ended early");
                 return None;
             }
             Err(e) => {
-                tracing::warn!(box_id = %id, "box ends: read the events: {e:#}");
+                tracing::info!(box_id = %id, "box ends: read the events: {e:#}");
                 return None;
             }
         };
@@ -348,11 +348,11 @@ pub(crate) async fn box_ends(client: &mut client::Client, id: boxes::SessionId) 
             }
             Ok(ReadEventsUpdate::Done) => return Some(ends),
             Ok(other) => {
-                tracing::warn!(box_id = %id, "box ends: the events read stopped: {other:?}");
+                tracing::info!(box_id = %id, "box ends: the events read stopped: {other:?}");
                 return None;
             }
             Err(e) => {
-                tracing::warn!(box_id = %id, "box ends: an events line did not parse: {e}");
+                tracing::info!(box_id = %id, "box ends: an events line did not parse: {e}");
                 return None;
             }
         }

@@ -17222,17 +17222,23 @@ async fn show_and_prune_dry_run_report_disk() {
         false,
         box_prune_request(None, None),
         PruneMode::DryRun,
-        &mut out,
     )
     .await
     .expect("the dry run");
-    finish_prune_dry_run(&tally, &mut out, &mut err).expect("the dry run ends cleanly");
+    finish_prune_dry_run(&tally, true, &mut out, &mut err).expect("the dry run ends cleanly");
     let text = String::from_utf8(out).unwrap();
     let size = format_disk(bytes);
+    let short = web.to_string()[..8].to_owned();
+    let root = shown_record(&local_hosts(&global).unwrap()[0], web)
+        .await
+        .project_root
+        .map_or_else(|| "(no project)".to_owned(), |root| root.to_string());
     assert_eq!(
         text.lines().collect::<Vec<_>>(),
         [
-            format!("Would remove web ({web}): {size}"),
+            "Would remove these boxes, in every project:".to_owned(),
+            format!("  {root}"),
+            format!("    web ({short}): {size}"),
             format!("Total: {size}"),
             "Nothing was removed.".to_owned(),
         ],
@@ -17247,7 +17253,7 @@ async fn show_and_prune_dry_run_report_disk() {
     // With nothing that matches, the dry run says so.
     let mut out = Vec::new();
     let none = PruneTally::default();
-    finish_prune_dry_run(&none, &mut out, &mut Vec::new()).unwrap();
+    finish_prune_dry_run(&none, true, &mut out, &mut Vec::new()).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "No stopped or exited box matched, so prune would remove nothing.\n"
@@ -17261,7 +17267,7 @@ async fn show_and_prune_dry_run_report_disk() {
         failed_hosts: vec![("remote0".to_owned(), anyhow::anyhow!("unreachable"))],
         ..PruneTally::default()
     };
-    let result = finish_prune_dry_run(&failed, &mut out, &mut err);
+    let result = finish_prune_dry_run(&failed, true, &mut out, &mut err);
     assert!(result.is_err(), "a failed host fails the dry run");
     assert_eq!(String::from_utf8(out).unwrap(), "");
     assert_eq!(
@@ -17277,10 +17283,11 @@ async fn show_and_prune_dry_run_report_disk() {
         unmeasured: 1,
         ..PruneTally::default()
     };
-    finish_prune_dry_run(&partial, &mut out, &mut Vec::new()).unwrap();
+    finish_prune_dry_run(&partial, true, &mut out, &mut Vec::new()).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "Total: 1.5 KiB\nThe total leaves out 1 box whose disk is unknown.\nNothing was removed.\n"
+        "Would remove these boxes, in every project:\nTotal: 1.5 KiB\nThe total leaves out 1 box \
+         whose disk is unknown.\nNothing was removed.\n"
     );
     assert_eq!(format_disk(512), "512 B");
     assert_eq!(format_disk(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
@@ -18320,7 +18327,6 @@ async fn task_list_shows_exited_until_pruned() {
         false,
         box_prune_request(None, None),
         PruneMode::Remove,
-        &mut Vec::new(),
     )
     .await
     .expect("the prune");
@@ -22430,15 +22436,14 @@ async fn task_run_logs_wait_list_end_to_end() {
                 "the ended task stays until a prune\n{ran}"
             );
 
-            let mut pruned = Vec::new();
             let prune = prune_hosts(
                 local_hosts(&global).unwrap(),
                 false,
                 box_prune_request(None, None),
                 PruneMode::Remove,
-                &mut pruned,
             )
             .await;
+            let pruned = prune.as_ref().map(prune_lines).unwrap_or_default();
             ran.push(
                 "min box prune",
                 &pruned,
@@ -24884,11 +24889,10 @@ async fn retained_box_management_end_to_end() {
             false,
             box_prune_request(None, None),
             PruneMode::DryRun,
-            &mut out,
         )
         .await
         {
-            Ok(tally) => finish_prune_dry_run(&tally, &mut out, &mut err),
+            Ok(tally) => finish_prune_dry_run(&tally, true, &mut out, &mut err),
             Err(e) => Err(e),
         };
         ran.push(
@@ -24905,7 +24909,9 @@ async fn retained_box_management_end_to_end() {
         assert_eq!(
             String::from_utf8_lossy(&out).lines().collect::<Vec<_>>(),
             [
-                format!("Would remove front ({web}): {size}"),
+                "Would remove these boxes, in every project:".to_owned(),
+                format!("  {}", front_root(&host, web).await),
+                format!("    front ({}): {size}", &web.to_string()[..8]),
                 format!("Total: {size}"),
                 "Nothing was removed.".to_owned(),
             ],
@@ -24926,16 +24932,14 @@ async fn retained_box_management_end_to_end() {
         let drive = async {
             let first = followed.more_than(replayed.len() - 1).await;
             assert_eq!(first, replayed, "the follow replays the kept events\n{ran}");
-            let mut out = Vec::new();
             let pruned = prune_hosts(
                 hosts(),
                 false,
                 box_prune_request(None, None),
                 PruneMode::Remove,
-                &mut out,
             )
             .await;
-            (out, pruned)
+            (pruned.as_ref().map(prune_lines).unwrap_or_default(), pruned)
         };
         let (follow_result, (out, pruned)) =
             tokio::time::timeout(std::time::Duration::from_secs(60), async {
@@ -34658,4 +34662,67 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
         let entry = contribution.entry.expect("the run sends its entry");
         assert_eq!(entry.patches, None, "{key}: no box patch for a task run");
     }
+}
+
+// #4006, N70: `min box prune --dry-run` groups the boxes by project, says
+// it covers every project, and names each box by its name and short id.
+#[test]
+fn prune_dry_run_groups_by_project() {
+    let entry = |id: &str, name: &str, root: Option<&str>, disk: Option<u64>| {
+        let mut record = address_entry(id, name, "exited");
+        record.project_root = root.map(|root| paths::HostAbsPath::try_new(root).unwrap());
+        minimald_rpc::PrunePreviewEntry {
+            record,
+            disk_bytes: disk,
+        }
+    };
+    let matched = [
+        entry(
+            "0199f000-0000-7000-8000-000000000001",
+            "web",
+            Some("/home/dev/web"),
+            Some(2048),
+        ),
+        entry("0199f001-0000-7000-8000-000000000002", "loose", None, None),
+        entry(
+            "0199f002-0000-7000-8000-000000000003",
+            "api",
+            Some("/home/dev/api"),
+            Some(1024),
+        ),
+    ];
+    assert_eq!(
+        crate::cmd::dry_run_lines(&matched, true),
+        [
+            "Would remove these boxes, in every project:",
+            "  /home/dev/api",
+            "    api (0199f002): 1.0 KiB",
+            "  /home/dev/web",
+            "    web (0199f000): 2.0 KiB",
+            "  (no project)",
+            "    loose (0199f001): disk unknown",
+        ]
+    );
+    assert_eq!(
+        crate::cmd::dry_run_lines(&matched[..1], false)[0],
+        "Would remove these boxes:"
+    );
+}
+
+
+/// The project folder the dry-run list prints for box `id` on `host`.
+async fn front_root(host: &LocalHost, id: boxes::SessionId) -> String {
+    shown_record(host, id)
+        .await
+        .project_root
+        .map_or_else(|| "(no project)".to_owned(), |root| root.to_string())
+}
+
+/// The stdout bytes a prune's `tally` prints: one line for each removed box.
+fn prune_lines(tally: &PruneTally) -> Vec<u8> {
+    tally
+        .lines
+        .iter()
+        .flat_map(|line| format!("{line}\n").into_bytes())
+        .collect()
 }

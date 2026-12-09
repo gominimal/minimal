@@ -1462,7 +1462,9 @@ pub(crate) fn exec_found(
 }
 
 /// Every event the box `box_id` kept, read once. `address` names the box
-/// in the errors.
+/// in the errors. A failed read is logged at info, not as a warning: a box
+/// removed while it was attached reads as "no session", and the line after
+/// the shell says the box was removed (N101).
 async fn read_kept_events(
     client: &mut client::Client,
     box_id: boxes::SessionId,
@@ -1477,7 +1479,7 @@ async fn read_kept_events(
         )
     };
     let mut lines = client.read_box_events(box_id, false).await.map_err(|e| {
-        tracing::warn!(verb = "box attach", box_id = %box_id, "open the events read: {e:#}");
+        tracing::info!(verb = "box attach", box_id = %box_id, "open the events read: {e:#}");
         unreadable()
     })?;
     let mut events = Vec::new();
@@ -1485,11 +1487,11 @@ async fn read_kept_events(
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => {
-                tracing::warn!(verb = "box attach", box_id = %box_id, "the events read ended early");
+                tracing::info!(verb = "box attach", box_id = %box_id, "the events read ended early");
                 return Err(unreadable());
             }
             Err(e) => {
-                tracing::warn!(verb = "box attach", box_id = %box_id, "read an events line: {e:#}");
+                tracing::info!(verb = "box attach", box_id = %box_id, "read an events line: {e:#}");
                 return Err(unreadable());
             }
         };
@@ -1497,11 +1499,11 @@ async fn read_kept_events(
             Ok(ReadEventsUpdate::Event { event }) => events.push(event),
             Ok(ReadEventsUpdate::Done | ReadEventsUpdate::Reaped) => return Ok(events),
             Ok(ReadEventsUpdate::Failed { error }) => {
-                tracing::warn!(verb = "box attach", box_id = %box_id, "the events read failed: {error}");
+                tracing::info!(verb = "box attach", box_id = %box_id, "the events read failed: {error}");
                 return Err(unreadable());
             }
             Err(e) => {
-                tracing::warn!(verb = "box attach", box_id = %box_id, line, "decode an events line: {e}");
+                tracing::info!(verb = "box attach", box_id = %box_id, line, "decode an events line: {e}");
                 return Err(unreadable());
             }
         }
