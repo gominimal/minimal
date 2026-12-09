@@ -589,7 +589,8 @@ Lists the boxes of the current project, in any state. `--type` and
 `--parent` keep only the boxes that match. When you give both, a box must
 match both. A box of the type `box`, from a `[boxes.<name>]` entry that sets
 no `type`, shows only here and in `min ls`. `min session list` and
-`min task list` leave it out.
+`min task list` leave it out. Outside a project, the list shows the boxes
+started in the current folder.
 
 The boxes print in groups, one for each project. Each group starts with a
 line that names the project and its root folder, such as
@@ -1071,7 +1072,8 @@ that sets no `type`, and `min type show box` lists no default and no
 constraint. Each row shows the type's source, `built-in` or `project`, the
 type it extends, and the built-in type at the end of its chain. A built-in
 type extends nothing, so its `EXTENDS` cell is empty. `-o json` writes the
-source as `builtin`.
+source as `builtin`. Outside a project, the list holds the built-in types
+only, and a line on standard error says so.
 
 `min type show <NAME>` shows one type. It shows the type that it extends,
 and the chain of types from the built-in type to this type. It lists each

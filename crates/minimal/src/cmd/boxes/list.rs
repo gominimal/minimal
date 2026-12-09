@@ -36,7 +36,7 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
     // BCLI-026: `--parent` names a box as every box verb does, so it
     // resolves over the same hosts before the listing reads them.
     let parent = resolve_list_parent(hosts.clone(), args.parent.as_deref(), "box list").await?;
-    let listed = listed_boxes_on_hosts(hosts, scope, &mut std::io::stderr()).await?;
+    let listed = listed_boxes_on_hosts(hosts, scope.clone(), &mut std::io::stderr()).await?;
     let filter = BoxListFilter {
         box_type: args.box_type.as_deref(),
         parent,
@@ -50,6 +50,11 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
         Some(BoxListOutputFormat::Json) => render_box_rows_json(&mut out, &rows)?,
         _ if rows.is_empty() && filter.is_set() => {
             writeln!(out, "{}", filtered_empty_line(&args, scoped))?;
+        }
+        // gominimal/minimal#4006: outside a project the listing is of the
+        // boxes started in this folder, so it does not say "this project".
+        _ if rows.is_empty() && scope.as_ref().is_some_and(|root| !is_project_root(root)) => {
+            writeln!(out, "{}", empty_folder_list("box", "min box list --all"))?;
         }
         _ => render_box_rows(
             &mut out,
@@ -406,6 +411,26 @@ pub(crate) async fn list_box_records(
 /// The line a scoped listing prints when the current project has no box.
 pub(crate) const EMPTY_PROJECT_LIST: &str = "This project has no boxes. \
      Run `min box list --all` to list the boxes of every project.";
+
+/// The lines a scoped listing prints when the folder it runs in is not in
+/// a project and no `noun` was started there: `box` for `min box list`,
+/// `session box` or `task box` for the type nouns. `all` is the command
+/// that lists every project's.
+pub(crate) fn empty_folder_list(noun: &str, all: &str) -> String {
+    format!(
+        "This folder is not in a project. No {noun} was started in it. \
+         Run `{all}` to list the {noun}es of every project."
+    )
+}
+
+/// Whether `root`, the root a scoped listing sends, holds a project's
+/// `minimal.toml`. Outside a project [`box_list_scope`] sends the folder
+/// itself, which holds none.
+pub(crate) fn is_project_root(root: &paths::HostAbsPath) -> bool {
+    let root = std::path::PathBuf::from(root.to_string());
+    root.join(mfile::MFILE_NAME).is_file()
+        || root.join(".minimal").join(mfile::MFILE_NAME).is_file()
+}
 
 /// The line `min box list --all` prints when no local host has a box.
 pub(crate) const EMPTY_HOST_LIST: &str = "No boxes on this machine.";

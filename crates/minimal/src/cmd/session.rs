@@ -410,6 +410,22 @@ pub(crate) async fn typed_box_list_on_hosts(
                 )
             )?;
         }
+        // gominimal/minimal#4006: outside a project the listing is of the
+        // boxes started in this folder, so it does not say "this project".
+        _ if listed.is_empty()
+            && project_root
+                .as_ref()
+                .is_some_and(|root| !super::is_project_root(root)) =>
+        {
+            writeln!(
+                out,
+                "{}",
+                super::empty_folder_list(
+                    &format!("{box_type} box"),
+                    &format!("min {box_type} list --all")
+                )
+            )?;
+        }
         _ if listed.is_empty() => {
             writeln!(
                 out,

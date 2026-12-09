@@ -754,23 +754,43 @@ pub fn cmd_type_list_in(
     // #4022: the table is stdout for scripts, so the hint goes to stderr,
     // and only beside the table a person reads.
     if args.output.is_none()
-        && let Some(hint) = no_project_types_hint(&rows)
+        && let Some(hint) = no_project_types_hint(&rows, project_file_found(&dir, search_ancestors))
     {
         writeln!(err, "{hint}").context("failed to write to stderr")?;
     }
     Ok(())
 }
 
+/// Whether a `minimal.toml` is found in `dir`, or above it when
+/// `search_ancestors`. A file that does not load counts as found:
+/// [`load_types`] refuses it before this is asked.
+fn project_file_found(dir: &Path, search_ancestors: bool) -> bool {
+    let loaded = if search_ancestors {
+        mfile::File::from_dir_recursive(dir)
+    } else {
+        mfile::File::from_dir(dir)
+    };
+    !matches!(loaded, Err(mfile::Error::NotFound))
+}
+
 /// The line `min type list` prints on stderr, after its table, when the
 /// list holds no type of the project's `[box_types]` (#4022): how to define
-/// one. `None` when the project has a type.
+/// one. Outside a project (`in_project` false), it says that only the
+/// built-in types are listed and how to start a project
+/// (gominimal/minimal#4006). `None` when the project has a type.
 #[must_use]
-pub fn no_project_types_hint(rows: &[TypeRow]) -> Option<&'static str> {
+pub fn no_project_types_hint(rows: &[TypeRow], in_project: bool) -> Option<&'static str> {
+    if !in_project {
+        return Some(
+            "This folder is not in a project, so only the built-in types are listed. \
+             Run `min init` to create a minimal.toml here.",
+        );
+    }
     rows.iter()
         .all(|row| row.source != TypeSource::Project)
         .then_some(
-            "No project box type is defined here. A [box_types.<name>] table in \
-             minimal.toml defines one, with extends naming the type it builds on.",
+            "This project defines no box types. To define one, add a \
+             [box_types.<name>] table to minimal.toml, with extends set to the type it builds on.",
         )
 }
 

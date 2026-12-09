@@ -18192,25 +18192,26 @@ async fn task_list_shows_exited_until_pruned() {
     };
 
     let text = list(None).await;
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = table_lines(&text).collect();
     assert_eq!(lines.len(), 2, "a header and the one task:\n{text}");
-    assert!(lines[0].starts_with("ID"), "{text}");
+    assert!(lines[0].starts_with("NAME"), "{text}");
     assert!(lines[0].contains("STATE"), "{text}");
-    assert!(lines[1].starts_with(&build.to_string()), "{text}");
-    assert!(lines[1].contains("  build  "), "{text}");
+    assert!(lines[1].contains(&build.to_string()), "{text}");
+    assert!(lines[1].starts_with("build  "), "{text}");
     assert!(lines[1].contains("  exited (exit 3)  "), "{text}");
     assert!(lines[1].contains("  task  "), "{text}");
-    assert!(lines[0].ends_with("PROJECT"), "{text}");
+    assert!(lines[0].ends_with("LAST ACTIVITY"), "{text}");
     assert!(
         !text.contains("  web  "),
         "a session is not a task:\n{text}"
     );
 
-    // A listing of another project does not show the task.
+    // A listing of another folder does not show the task. The folder is in
+    // no project, so the line says so (gominimal/minimal#4006).
     assert_eq!(
         list(Some("/another/project")).await,
-        "This project has no task boxes. Run `min task list --all` to list the task boxes \
-         of every project.\n"
+        "This folder is not in a project. No task box was started in it. \
+         Run `min task list --all` to list the task boxes of every project.\n"
     );
 
     // The exited task stays until a prune removes it.
@@ -18236,6 +18237,12 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
     let state = tempfile::tempdir().expect("a temp daemon state dir");
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
     let project = tempfile::tempdir().expect("a temp project dir");
+    // The folder is a project: it holds a minimal.toml.
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[upstream]\nrepo = \"https://github.com/gominimal/pkgs\"\n",
+    )
+    .unwrap();
     let project = project.path().to_str().expect("a UTF-8 project path");
     let mut daemon = server.connect().await;
     minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
@@ -25300,7 +25307,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         )
         .unwrap(),
     );
-    assert_eq!(cmd::types::no_project_types_hint(&typed), None);
+    assert_eq!(cmd::types::no_project_types_hint(&typed, true), None);
 
     // Outside a project, the list holds the built-in types only.
     let empty = tempfile::tempdir().unwrap();
@@ -25321,10 +25328,18 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     // #4022: with no project type, stderr says how to define one.
     let builtin_only = cmd::types::type_rows(&mfile::box_types::BoxTypes::default());
     assert_eq!(
-        cmd::types::no_project_types_hint(&builtin_only),
+        cmd::types::no_project_types_hint(&builtin_only, true),
         Some(
-            "No project box type is defined here. A [box_types.<name>] table in \
-             minimal.toml defines one, with extends naming the type it builds on."
+            "This project defines no box types. To define one, add a \
+             [box_types.<name>] table to minimal.toml, with extends set to the type it builds on."
+        )
+    );
+    // gominimal/minimal#4006: outside a project, the line says so.
+    assert_eq!(
+        cmd::types::no_project_types_hint(&builtin_only, false),
+        Some(
+            "This folder is not in a project, so only the built-in types are listed. \
+             Run `min init` to create a minimal.toml here."
         )
     );
 
@@ -25417,8 +25432,10 @@ fn type_show(
 /// the hint. A project with its own type gets no hint.
 #[test]
 fn type_list_hint_is_stderr_only_and_not_with_an_output_format() {
-    let hint = "No project box type is defined here. A [box_types.<name>] table in \
-                minimal.toml defines one, with extends naming the type it builds on.\n";
+    // gominimal/minimal#4006: the folder is in no project, so the hint
+    // says so and how to start one.
+    let hint = "This folder is not in a project, so only the built-in types are listed. \
+                Run `min init` to create a minimal.toml here.\n";
     let run = |dir: &std::path::Path, output| {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         cmd::types::cmd_type_list_in(
