@@ -916,6 +916,13 @@ fn top_level_help_names_every_visible_command() {
             help.trim_end().ends_with("Docs: https://minimal.dev/docs"),
             "the top-level help ends with the docs link:\n{help}"
         );
+        // clap prints the template as written, without wrapping it.
+        for line in help.lines() {
+            assert!(
+                line.chars().count() <= 60,
+                "the top-level help fits a 60-column terminal: {line:?}"
+            );
+        }
     }
 
     // `-h` and `--help` print the same lines, one per visible option, each

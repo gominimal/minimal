@@ -55,10 +55,10 @@ macro_rules! top_level_help {
             $computer,
             "\n",
             "Options:\n",
-            "  -C, --repo-dir <DIR>    Use this directory as the project\n",
-            "      --provider <NAME>   Run boxes with this provider: local, local-minvmd\n",
-            "      --vm <NAME>         Use this named minvmd VM, not the default one\n",
-            "      --no-input          Fail with the choices instead of asking you to pick\n",
+            "  -C, --repo-dir <DIR>    Use DIR as the project\n",
+            "      --provider <NAME>   One of: local, local-minvmd\n",
+            "      --vm <NAME>         Use this named minvmd VM\n",
+            "      --no-input          Fail instead of asking\n",
             "  -h, --help              Print help\n",
             "  -V, --version           Print version\n",
             "\n",
@@ -2263,7 +2263,7 @@ pub struct MeshJoinArgs {
 #[derive(Debug, Default, Clone, Args)]
 #[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
-    /// Use this directory as the project
+    /// Use DIR as the project
     ///
     /// min takes this directory as the project root and does not look in
     /// the directories above it. Without the flag, min looks for the
@@ -2290,13 +2290,13 @@ pub struct GlobalArgs {
         hide_long_help = true
     )]
     pub config_dir: Option<PathBuf>,
-    /// Run boxes with this provider: local, local-minvmd
+    /// One of: local, local-minvmd
     #[arg(long, global = true, value_name = "NAME", hide_possible_values = true)]
     pub provider: Option<Provider>,
-    /// Use this named minvmd VM, not the default one
+    /// Use this named minvmd VM
     #[arg(long, global = true, value_name = "NAME")]
     pub vm: Option<String>,
-    /// Fail with the choices instead of asking you to pick
+    /// Fail instead of asking
     ///
     /// When a command needs you to pick, it prints the choices and fails
     /// instead of opening a picker. min session attach does this when you
