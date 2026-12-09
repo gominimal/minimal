@@ -5,8 +5,8 @@ tocMaxDepth: 2
 
 # Glossary
 
-This page defines the terms the Minimal 0.8 docs use. Each term has its own
-anchor, so other pages link to a term directly.
+This page defines the terms these docs use. Each term has its own anchor, so
+other pages link to a term directly.
 
 ## Boxes
 
@@ -18,8 +18,9 @@ Spec names.
 
 ### Box Type
 
-A named set of default settings and limits for a box. Session and task are
-Box Types. [`min type list`](../reference/cli-min.md#type-list-alias-ls-and-type-show)
+A named set of default settings and limits for a box. `session`, `task` and
+`box` are Box Types. `box` is the type of a `[boxes.<name>]` entry that sets no
+`type`. [`min type list`](../reference/cli-min.md#type-list-alias-ls-and-type-show)
 prints the Box Types a project can use, and [Box types](../how-to/box-types.md)
 shows how to define one in `minimal.toml`.
 
@@ -67,8 +68,9 @@ a running box, under the same isolation and network rules as the box.
 
 ### State key
 
-The name, set with `state_key`, under which the boxes of a project share one
-`/state` directory. The directory outlives each box.
+The name, set with `state_key`, of a durable `/state` directory that outlives
+each box. Boxes of a project that name the same key share that directory.
+Sessions and tasks both use it.
 
 ## Projects and configuration
 
@@ -92,8 +94,8 @@ when the box's loadout mode allows it. See the
 ### Loadout mode
 
 The setting of a box, `loadout_mode`, that says whether `min` may add
-loadouts. A `sealed` box takes none and an `open` box takes them. Sessions are
-`open` by default and tasks are `sealed` by default.
+loadouts. A `sealed` box takes none and an `open` box takes them. Sessions and
+boxes of the type `box` are `open` by default. Tasks are `sealed` by default.
 
 ### File patch
 

@@ -35,22 +35,31 @@ platform from [Install](./install.md).
   [Box Host](./glossary.md#box-host) has that name, in any state, the command
   refuses and creates nothing.
 - One table, `env_vars`, sets environment variables in `minimal.toml` and in
-  [loadout](./glossary.md#loadout) files. Release 0.8 still reads `vars` and
-  `vars_lenient` in a session, task or defaults table and in a loadout file.
-  It reads them as `env_vars` and prints a hint that names the file and the
-  key. Release 0.9.0 and later refuse them: `min` exits with code 3. Rename
-  `vars` to `env_vars`. Move each `vars_lenient` entry into `env_vars` and keep its
-  value form: a literal stays `NAME = "value"`, and an inherited value stays
-  `NAME = { inherit = true }`, with its default when it has one. Minimal refuses a name in `env_vars` that starts with a
-  digit, or that holds a character other than a letter, a digit or `_`, with
-  exit code 3. Rename such a variable, for example `A-B` to `A_B`, and
+  [loadout](./glossary.md#loadout) files. `min` reads `vars` and
+  `vars_lenient` in a session, task or defaults table and in a loadout file
+  as `env_vars`. It prints a hint that names the file and the key. Rename
+  `vars` to `env_vars`. Move each `vars_lenient` entry into `env_vars` and
+  keep its value form: a literal stays `NAME = "value"`, and an inherited
+  value stays `NAME = { inherit = true }`, with its default when it has one.
+  Minimal refuses a name in `env_vars` that starts with a digit, or that
+  holds a character other than a letter, a digit or `_`, with exit code 3.
+  Rename such a variable, for example `A-B` to `A_B`, and
   update each script and file that reads the old name.
   [Legacy tables](../reference/minimal-dot-toml.md#legacy) lists every older
-  spelling that 0.8 still reads.
-- `state_key` under `[defaults]` stays where it is. It now applies to every
-  box of the project, sessions included, so they all share one `/state`.
+  spelling that `min` reads.
+- `state_key` under `[defaults]` applies to every box of the project,
+  whatever its type. Boxes with the same key share one `/state`
+  directory. A `state_key` in an entry, or in a `[defaults.<type>]` table such
+  as `[defaults.task]`, takes the place of the `[defaults]` key for those
+  boxes.
+- `min` starts a box from a table that sets `profile`. Loading the file
+  prints a warning that names the table. A `profile` under `[defaults]` moves
+  to `[defaults.task]`, and loading the file also prints a hint that says so.
+  `profile` is deprecated. List the packages a box needs in that table's
+  `packages` instead.
 - `min init` writes the session entry as `[sessions.default]`, which holds the
-  session's packages, and writes no `[boxes]` or `[defaults]` table.
+  session's packages. It writes `state_key = "dev"` under `[defaults]`, and
+  no `[boxes]` table.
 - `min box exec` runs a command only in a running box. In 0.7,
   `min session exec` started a stopped box, and `min box exec` does not. A
   script that ran commands in a session starts the box first:
@@ -77,15 +86,16 @@ platform from [Install](./install.md).
     `host_ip_enforcement` keep their names. 0.7 left out the last three when
     the daemon reported no value. 0.8 writes them as `null`.
 - While a package build runs for a box, `min ls --json` also writes a row
-  for the build. That row has `"type": "build"` and `"id": null`. It has no
-  `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` or
-  `last_activity` key.
+  for the build. That row has `"id": null`, and its `name` is the package.
+  It has no `loopback_address`, `egress_posture`, `host_ip_enforcement`,
+  `title` or `last_activity` key.
 - `min ls --raw` and `min session list --raw` are gone. `min ls -o json` and
   `min session list --all -o json` list the boxes with their ids.
 
 Your boxes from 0.7 stay after the upgrade. They stay stopped until you use
 them. `min box list --all` lists them. `min box attach <box>` starts a box
-again and opens a shell in it.
+again and opens a shell in it. `min box resume --detach <box>` starts a
+stopped box that has a terminal, and returns without attaching.
 
 ## What the installer copies
 
@@ -297,7 +307,7 @@ them again. Do not create or remove a box on 0.7 before you do these steps.
    curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/unstable | sh -s -- --version <0.8.x>
    ```
 
-4. Replace the DNS service with the one from this release:
+4. Replace the DNS service with the one that 0.8 installs:
 
    ```shell
    min finalize-install

@@ -4,6 +4,9 @@ description: Install Minimal on Linux with an x86_64 or aarch64 processor, or on
 
 # Install Minimal
 
+After the install, run `min auth login`, then run `min` in a project directory.
+[Get started](./getting-started.md) has the steps.
+
 ## Linux
 
 ### Requirements
@@ -72,7 +75,8 @@ programs, for example when a `min` command started it again during the
 upgrade. When that daemon runs boxes that your first answer did not cover,
 the installer asks again. If you answer no, or no terminal is there to ask
 on, the upgrade finishes and the old daemon keeps running. The installer
-prints the command that stops it.
+prints the command that stops it, and when it could list the boxes, a
+second command that stops it after those boxes end.
 A scripted upgrade can skip the question. Set `MINIMAL_INSTALL_FORCE_STOP=1`,
 or give the installer the flag:
 
@@ -100,11 +104,15 @@ integration. It stops your boxes and keeps them. Their files stay in the
 state directory of Minimal, and a later install of Minimal 0.8 or later finds
 them again.
 
-The uninstall stops the Minimal daemon before it removes anything. When
-sessions are running, it lists them and asks on your terminal before ending
-them. If you answer no, there is no terminal to ask on, or the stop fails, the
-uninstall removes nothing and prints the next step. A failed stop leaves the
-daemon running, or leaves the installer unable to tell whether it runs.
+The uninstall stops the Minimal daemon before it removes anything. When boxes
+are running, it lists them and asks on your terminal before it ends them. With
+`--force-stop`, it ends them without asking. The uninstall removes nothing and
+prints the next step in these cases:
+
+- You answer no.
+- There is no terminal to ask on.
+- The daemon still runs after the stop.
+- The installer cannot tell whether the daemon still runs.
 
 The uninstall accepts these flags:
 
@@ -114,5 +122,5 @@ The uninstall accepts these flags:
   and asks before it deletes them. Without a terminal, it deletes them only
   with `--yes`.
 - `--yes` answers the `--purge` question with yes.
-- `--force-stop` ends running sessions without the question.
+- `--force-stop` ends running boxes without asking.
 - `--dry-run` shows what the command removes, and removes nothing.
