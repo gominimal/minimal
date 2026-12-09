@@ -25,7 +25,7 @@ locked_commit = "d39aaaa581f983d6b3ba5eaaf383485a602f37f0"
 use = "pnpm"
 build_packages = ["railway"]
 
-[defaults.task]
+[defaults]
 state_key = "dev"
 
 [defaults.session]
@@ -209,12 +209,20 @@ uses = ["claude-code", "github"]
 ```
 
 ```toml
-[defaults.task]
+[defaults]
 state_key = "<state key>"  # optional
 ```
 
-When set, `defaults.task.state_key` sets a state key on all tasks that do not
-set `state_key`.
+`state_key` under `[defaults]` names one state key for the whole project.
+Every box of the project takes it: sessions, tasks and the entries of `[boxes]`. `min init`
+writes `state_key = "dev"` there. A box that sets its own
+[`state_key`](./tasks.md#state_key) takes its own key, and so does a box
+whose `[defaults.<type>]` sets one, such as `[defaults.task]` for tasks.
+
+All the boxes that name the same key share one `/state` directory. Each of
+them reads and writes it while the others run, so one box can change what
+another box reads from `/state`. A box that sets `state_key = ""` gets a
+`/state` of its own.
 
 `[defaults.session]` is described [below](#session).
 
@@ -777,7 +785,6 @@ hint.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-| `state_key` under `[defaults]` | the same key under [`[defaults.task]`](#defaults) |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |

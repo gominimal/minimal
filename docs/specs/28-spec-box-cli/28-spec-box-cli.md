@@ -223,6 +223,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- event-driven; BOX-211 gives the bare project name only to the entry `default`, so the first box of a new project is `<project>`. A `minimal.toml` that already declares another session entry keeps it: nothing rewrites an existing file -->
     tier:   T0
     verify: cargo nextest run -p minimal init_scaffolds_entry_shape
+  - WHEN `min init` runs with no entry THE SYSTEM SHALL write `state_key = "dev"` under `[defaults]` in the scaffold, so that every box of the project shares one `/state` (BOX-051).
+    <!-- event-driven; `[defaults]` writes no other key, and the scaffold writes no `[defaults.<type>]` table. An entry that sets its own `state_key` keeps its own `/state` -->
+    tier:   T0
+    verify: cargo nextest run -p minimal init_scaffolds_entry_shape
 
 - **BCLI-018** WHEN `min init <entry> --type <type>` runs THE SYSTEM SHALL append that one entry.
   tier:     T0

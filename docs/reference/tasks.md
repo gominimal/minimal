@@ -185,15 +185,23 @@ state_key = "dev" # Cache build artifacts under 'dev'
 A state key is one directory name, such as `dev`. A key of `.` or `..`, or
 a key that holds a `/`, fails the load with exit code 3.
 
+A task with no `state_key` of its own takes the key of
+[`[defaults.task]`](./minimal-dot-toml.md#defaults), and otherwise the
+project's key under [`[defaults]`](./minimal-dot-toml.md#defaults).
+`min init` writes `state_key = "dev"` under `[defaults]`, so every box of a
+new project names `dev`. Set `state_key = ""` on a task to give it a `/state`
+of its own.
+
 Under `min task run`, the key backs `/state` for the task's box, and the
 state outlives the box. A box with no key gets its own `/state`, which
 `min task rm` removes with the box. An older box host that `min` reaches
 under a version-skew override does not back `/state` with the key.
 
-Every box of the project that names the same key while it runs shares that
-`/state`, sessions included. The state directories of the box's packages are
-in it too. Each of those boxes can read and write it, and no box is its only
-writer. So one box can change what another box reads from `/state`.
+Every box of the project that names the same key shares that one `/state`,
+sessions included, while the boxes run concurrently. The state
+directories of the box's packages are in it too. Each of those boxes can read
+and write it, and no box is its only writer. So one box can change what
+another box reads from `/state`.
 
 `min task run`, and `min run` inside a session, run the task in the session
 layout. The working directory is the project tree at `/workbench`, and `$HOME`

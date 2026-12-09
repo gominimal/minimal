@@ -405,7 +405,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
 - **BOX-050** WHERE a file carries a top-level `[session]` table THE SYSTEM SHALL read it as `[defaults.session]` for one release and print one hint each time the legacy table is read.
   tier:     T0
   verify:   cargo nextest run -p mfile legacy_session_table_reads_as_defaults_session_with_hint
-  - IF a legacy table from BOX-050, BOX-051 or BOX-052, a legacy `[network] mode` spelling from BOX-079, or a flat `[network]` egress key from BOX-157, is present after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the same hint.
+  - IF a legacy table from BOX-050 or BOX-052, a legacy `[network] mode` spelling from BOX-079, or a flat `[network]` egress key from BOX-157, is present after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the same hint.
     tier:   T0
     verify: cargo nextest run -p mfile legacy_tables_exit3_after_grace_release
 
@@ -442,9 +442,13 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p mfile singular_entry_table_exit3_names_plural
 
-- **BOX-051** WHERE a file carries `state_key` under top-level `[defaults]` THE SYSTEM SHALL read it as `[defaults.task]` for one release and print one hint.
+- **BOX-051** WHERE a file sets `state_key` under top-level `[defaults]` THE SYSTEM SHALL give that key to every entry, of every type, as a value of BOX-064's `[defaults]` layer, without a hint.
+  <!-- `[defaults]` is the project-wide key that `min init` writes, so every box of a new project shares one `/state`. A later layer of BOX-064 that sets `state_key`, such as `[defaults.task]` or the entry, gives the box its own key instead -->
   tier:     T0
-  verify:   cargo nextest run -p mfile legacy_defaults_task_keys_with_hint
+  verify:   cargo nextest run -p mfile defaults_state_key_reaches_every_entry_with_no_hint
+  - WHEN `min` creates a box from a session entry, a task or a `[boxes]` entry of a project whose `[defaults]` sets `state_key`, and no later layer of BOX-064 sets one, THE SYSTEM SHALL store that key on the box's spec as `execution.state_key`.
+    tier:   T0
+    verify: cargo nextest run -p minimal state_key_is_stamped_on_its_spec
 
 - **BOX-052** WHERE a file carries a top-level `[params]` parameter schema THE SYSTEM SHALL read it as `[args]` for one release, print one hint, and leave per-task `args` keys unchanged.
   tier:     T0
@@ -863,7 +867,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p mfile example_expansion_matches_golden_vectors
 
-- **BOX-076** THE SYSTEM SHALL accept every Box Spec section with the keys and value types of the architecture's `box.toml`, plus the keys this spec adds, except that the `[machine]` keys and `[execution] on_oom` are as the resources spec (gominimal/inbox#698; BRES) defines them, `volumes` items are bare names as BVOL-001 defines them, and `[network]` egress keys take the nested `egress.*` shape the networking and egress-proxy specs bind, with the flat spellings BOX-157 canonicalises for one release. The keys this spec adds are listed under this requirement; the legacy locations BOX-050 to BOX-052 read are accepted for one release only.
+- **BOX-076** THE SYSTEM SHALL accept every Box Spec section with the keys and value types of the architecture's `box.toml`, plus the keys this spec adds, except that the `[machine]` keys and `[execution] on_oom` are as the resources spec (gominimal/inbox#698; BRES) defines them, `volumes` items are bare names as BVOL-001 defines them, and `[network]` egress keys take the nested `egress.*` shape the networking and egress-proxy specs bind, with the flat spellings BOX-157 canonicalises for one release. The keys this spec adds are listed under this requirement; the legacy locations BOX-050 and BOX-052 read are accepted for one release only.
   tier:     T0
   verify:   cargo nextest run -p mfile sections_follow_box_toml_with_nested_egress
   - IF a spec carries an unknown key, other than a flat egress key BOX-157 accepts, or a value of the wrong shape THEN THE SYSTEM SHALL fail with exit 3 naming the key.
@@ -894,7 +898,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   | `[args]` (BOX-052) | top level | permanent |
   | `[project]`, one key `name` (BOX-214) | top level | permanent |
   | `args` (BOX-052) | a task entry | permanent |
-  | `state_key` (BOX-051) | `[defaults.task]` | a box attribute (`execution.state_key`) that backs `/state` for any box whose spec carries it, whatever its type. Every concurrent box of the project that names the key, a session included, shares that `/state` read-write, with the state directories of its packages. No box is its only writer, so one box can change what another reads from it. With no key, `/state` belongs to the box and goes with its record. A Box Volume replaces the key when Minimal adds volumes, and the key is then retired |
+  | `state_key` (BOX-051) | `[defaults]`, `[defaults.<type>]` or an entry | a box attribute (`execution.state_key`) that backs `/state` for any box whose spec carries it, whatever its type. Every concurrent box of the project that names the key, a session included, shares that `/state` read-write, with the state directories of its packages. No box is its only writer, so one box can change what another reads from it. With no key, `/state` belongs to the box and goes with its record. A Box Volume replaces the key when Minimal adds volumes, and the key is then retired |
   | `authorities`, `inject` (BOX-071) | a `source = "store"` entry in `[secrets]` | written by expansion from the client's `[secret-store-rules]`, never by the project |
 
 - **BOX-079** THE SYSTEM SHALL accept `[network] mode` values `none`, `host_ip` and `own_ip`, and accept for one release the legacy spellings `no-net`, `host-net` and `own-ip` that NET-037 names for the `--network` flag, printing a hint naming the new value and writing the new value, never the legacy spelling, into the expanded spec and its projection.
@@ -1154,7 +1158,7 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 
 **Stop takes the architecture's grace period.** A stop is SIGTERM, a wait, SIGKILL (BOX-013). The architecture's box record paragraph (gominimal/arch#98, ruled 2026-10-06) makes the wait the daemon's setting, 10 s by default. BOX-013 states that default. A per-entry `stop_grace` key was rejected because it adds schema the architecture lacks. Interim: a graceful stop or a timeout of a box whose entrypoint is its shell sends SIGHUP 500 ms after SIGTERM. An interactive shell ignores SIGTERM and ends on SIGHUP. This step is option (a) of gominimal/arch#201, and it stays until gominimal/minimal#3741 puts an init in front of the session shell.
 
-**Legacy tables map to their real meaning.** Today's single `[session]` table is a project-wide contribution to every session, so it reads as `[defaults.session]`, not as one named entry, which would have silently dropped the project's packages from any second session. A project with only that table then has no session entry, and BOX-165's implicit `default` entry is what it starts. The top-level `[params]` schema is renamed `[args]` and the per-task `args` key is left alone, the smallest change that lets a per-entry `[params]` take the architecture's meaning. A task with `interactive = true` is refused with a hint rather than mapped, because the `task` type constrains `pty_enabled` false. Decided on 2026-10-05 for BOX-051: `profile` is deprecated, read with the hint for one release and then gone; `state_key` keeps today's meaning as a task-only key, carried under `[defaults.task]` for the alias window and retired when Box Volumes land, a volume being its replacement. The alternatives were keeping both keys as permanent additions, which leaves two state mechanisms beside volumes, and removing both now, which breaks today's task state with nothing to move it to.
+**Legacy tables map to their real meaning.** Today's single `[session]` table is a project-wide contribution to every session, so it reads as `[defaults.session]`, not as one named entry, which would have silently dropped the project's packages from any second session. A project with only that table then has no session entry, and BOX-165's implicit `default` entry is what it starts. The top-level `[params]` schema is renamed `[args]` and the per-task `args` key is left alone, the smallest change that lets a per-entry `[params]` take the architecture's meaning. A task with `interactive = true` is refused with a hint rather than mapped, because the `task` type constrains `pty_enabled` false. `profile` is deprecated, read with the hint for one release and then gone. `state_key` under `[defaults]` is not a legacy spelling. It is the project-wide key in the broadest layer of every entry (BOX-051). `min init` writes it, so every box of a project, sessions included, shares one `/state` by default. Minimal retires the key when it adds Box Volumes, since a volume replaces it. This spec rejects reading `[defaults] state_key` as `[defaults.task]` and refusing it after one release. With that reading, a session has no shared `/state`. A task that a person adds later to a project from `min init` has none either, unless it sets a key. This spec also rejects keeping `profile` and `state_key` as permanent additions, which leaves two state mechanisms beside volumes. It rejects removing both now too, which breaks today's task state with nothing to move it to.
 
 **A name is unique per host; a task ending is not a stop.** A name belongs to one box on a host, whatever the state of the box (BOX-004), and nothing wider than a host is unique. A laptop and a remote host can each have a box named `research`, and `provider/host/name` tells them apart (gominimal/arch#187). The daemon's never-stop rule covers idleness and client loss (gominimal/arch#74); a task reaching the end of its entrypoint is completion, recorded as `exited` with reason `exit`.
 
