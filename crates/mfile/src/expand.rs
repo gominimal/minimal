@@ -2131,9 +2131,11 @@ pub struct EntryVerbFacts {
 /// from the layers up to and including the entry and the type chain's
 /// constraints, before any loadout is read.
 ///
-/// `pty_enabled` is the last layer's that sets it, flat or under `[io]`,
-/// else the one value a type of the chain admits, else `false`. The
-/// `lifetime` is the last layer's, else `until_complete`. The entry runs
+/// `pty_enabled` is the value the fold of those layers keeps, flat or
+/// under `[io]`, else the one value a type of the chain admits, else
+/// `false`. The `lifetime` is the value the fold keeps, flat or under
+/// `[box]`, else `until_complete`. A later layer's `[io]` or `[box]` table
+/// replaces an earlier one whole, so a key it lacks is unset. The entry runs
 /// a command when its own table sets an action key
 /// ([`BoxEntry::sets_run_command`]).
 ///
@@ -2146,23 +2148,32 @@ pub fn verb_facts(entry: &BoxEntry, layers: &Layers) -> Result<EntryVerbFacts, E
     let upstream = upstream_layer(layers);
     let ordered = layers_to_entry(entry, layers, &upstream);
     check_terminal(entry, &ordered)?;
-    // The last layer that sets `key`, flat or under its section, with the
-    // key as that layer writes it.
+    // The value of `key` that the fold keeps, flat or under its section,
+    // with the key as the layer that set it writes it. A later layer's
+    // table replaces an earlier one whole, so a key that the later table
+    // lacks is gone. Of the two forms, the one a later layer set wins, the
+    // flat key on a tie, as the stored spec reads them.
+    let folded = fold(&ordered);
     let last = |key: &str| {
-        ordered.iter().rev().find_map(|(origin, table)| {
-            let section = crate::spec::flat_key_section(key).and_then(|name| {
-                table
-                    .get(name)
-                    .and_then(toml::Value::as_table)
-                    .and_then(|section| section.get(key))
-                    .map(|value| (format!("{name}.{key}"), value))
-            });
-            table
-                .get(key)
-                .map(|value| (key.to_owned(), value))
-                .or(section)
-                .map(|(written, value)| (origin, written, value))
-        })
+        let rank = |top: &str| {
+            let origin = folded.report.values.get(top)?.first()?;
+            let at = ordered.iter().position(|(o, _)| o == origin)?;
+            Some((at, origin))
+        };
+        let flat = folded
+            .spec
+            .get(key)
+            .and_then(|value| Some((key.to_owned(), value, rank(key)?)));
+        let nested = crate::spec::flat_key_section(key).and_then(|section| {
+            let value = folded.spec.get(section)?.as_table()?.get(key)?;
+            Some((format!("{section}.{key}"), value, rank(section)?))
+        });
+        match (flat, nested) {
+            (Some((_, _, (f, _))), Some(n)) if n.2.0 > f => Some(n),
+            (Some(f), _) => Some(f),
+            (None, n) => n,
+        }
+        .map(|(written, value, (_, origin))| (origin, written, value))
     };
     let fixed = only_bool(layers, "pty_enabled");
     let (pty_enabled, pty) = match last("pty_enabled") {
@@ -5333,6 +5344,44 @@ mod tests {
         // A root's own constraint refuses first, exit 3.
         let err = facts("[sessions.dev]\npty_enabled = false\n", "dev").expect_err("excluded");
         assert_eq!(err.exit_code(), Some(3), "{err}");
+
+        // A later layer's `[box]` or `[io]` table replaces an earlier one
+        // whole, so a key it lacks is unset, as in the expanded spec.
+        let job = facts(
+            "[defaults]\nbox = { lifetime = \"until_stopped\" }\n\
+             [boxes.job]\nbash = \"true\"\nbox = { name = \"worker\" }\n",
+            "job",
+        )
+        .expect("facts");
+        assert_eq!(job.attributes.lifetime, Lifetime::UntilComplete);
+        assert_eq!(job.lifetime_layer, None);
+        let shell = facts(
+            "[defaults]\nio = { pty_enabled = true }\n\
+             [boxes.shell]\nio = { exec_enabled = true }\n",
+            "shell",
+        )
+        .expect("facts");
+        assert_eq!(shell.attributes.pty_enabled, Some(false));
+        assert_eq!(shell.pty, PtySource::Unset);
+        // A lifetime the fold keeps still counts, from the layer that set it.
+        let kept = facts(
+            "[defaults]\nbox = { lifetime = \"until_stopped\" }\n[boxes.job]\nbash = \"true\"\n",
+            "job",
+        )
+        .expect("facts");
+        assert_eq!(kept.attributes.lifetime, Lifetime::UntilStopped);
+        assert_eq!(
+            kept.lifetime_layer.as_deref(),
+            Some("`[defaults]` in minimal.toml")
+        );
+        // Of the two forms, the one a later layer set wins.
+        let later = facts(
+            "[defaults]\nlifetime = \"until_stopped\"\n\
+             [boxes.job]\nbash = \"true\"\nbox = { lifetime = \"until_complete\" }\n",
+            "job",
+        )
+        .expect("facts");
+        assert_eq!(later.attributes.lifetime, Lifetime::UntilComplete);
     }
 
     // A `pty_enabled` that is not a bool is the expansion's shape error,

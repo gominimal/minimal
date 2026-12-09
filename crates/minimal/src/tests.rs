@@ -33252,6 +33252,34 @@ fn run_refuses_entry_without_run_command_exit2() {
     }
 }
 
+// BOX-160: the entry's own `[box]` and `[io]` tables replace the ones
+// `[defaults]` sets whole, so a key they lack does not decide the verb:
+// the run admits an entry whose `[box]` drops an inherited
+// `until_stopped`, and the start refuses one whose `[io]` drops an
+// inherited `pty_enabled = true`.
+#[test]
+fn verb_check_reads_the_tables_the_expansion_keeps() {
+    let toml = "[defaults]\nbox = { lifetime = \"until_stopped\" }\n\n\
+                [boxes.job]\nbash = \"true\"\nbox = { name = \"worker\" }\n";
+    let (_dir, root, file) = verb_project(toml);
+    crate::refuse_run_entry_verb(&root, Some(&file), "job", "min box run", false)
+        .expect("the entry's [box] drops the inherited lifetime");
+
+    let toml = "[defaults]\nio = { pty_enabled = true }\n\n\
+                [boxes.shell]\nio = { exec_enabled = true }\n";
+    let error = planned_with(StartVerb::Box, toml, "shell").expect_err("no terminal");
+    assert_eq!(
+        verb_refusal(&error),
+        (
+            "Cannot start shell. `[boxes.shell]` in minimal.toml does not set `pty_enabled`. \
+             min box start starts only an entry with `pty_enabled = true`. Set \
+             `pty_enabled = true` in `[boxes.shell]`."
+                .to_owned(),
+            2
+        )
+    );
+}
+
 // BOX-160: a run refuses an entry whose `lifetime` is `until_stopped`,
 // exit 2. Where no type fixes `pty_enabled`, the first line names the
 // edits that let a start take the entry, and following them does: the
