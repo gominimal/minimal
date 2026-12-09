@@ -1512,6 +1512,23 @@ fn refuse_removed_task_keys(bytes: &[u8]) -> Result<(), Error> {
     }
 }
 
+/// The TOML of `bytes` without each `[tasks.<name>]` table that sets
+/// `cmdcmd`, for a graph layer, whose tasks never run. `None` when no task
+/// sets it, or when the bytes are not TOML, so the deserialization reports
+/// them.
+fn without_removed_tasks(bytes: &[u8]) -> Option<String> {
+    let mut doc = toml::from_slice::<toml::Table>(bytes).ok()?;
+    let tasks = doc
+        .get_mut(entry::EntryTable::Tasks.key())
+        .and_then(toml::Value::as_table_mut)?;
+    let before = tasks.len();
+    tasks.retain(|_, task| task.get("cmdcmd").is_none());
+    if tasks.len() == before {
+        return None;
+    }
+    toml::to_string(&doc).ok()
+}
+
 /// An entry table that does not read, an entry whose type does not
 /// resolve, and a broken `[box_types]` add no task here. The start of such
 /// an entry refuses it with the entry reader's error. An entry that does not
@@ -1584,11 +1601,22 @@ impl File {
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
     /// With [`TaskCheck::Refuse`] it refuses a `[tasks.<name>]` table that
     /// sets `cmdcmd`. The package graph never runs a layer's tasks, so a
-    /// layer that still sets it loads.
+    /// layer that still sets it loads without that task.
     fn parse(bytes: &[u8], path: Option<&Path>, tasks: TaskCheck) -> Result<Self, Error> {
-        if tasks == TaskCheck::Refuse {
-            refuse_removed_task_keys(bytes)?;
-        }
+        let kept;
+        let bytes = match tasks {
+            TaskCheck::Refuse => {
+                refuse_removed_task_keys(bytes)?;
+                bytes
+            }
+            TaskCheck::Skip => match without_removed_tasks(bytes) {
+                Some(rest) => {
+                    kept = rest;
+                    kept.as_bytes()
+                }
+                None => bytes,
+            },
+        };
         let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
         hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
         (file.box_tasks, file.box_task_refusals) = read_box_tasks(bytes);
@@ -5609,12 +5637,14 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
-            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n",
+            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n\n[tasks.build]\nexec = \"true\"\n",
         )
         .unwrap();
         let refusal = File::from_dir_quiet(dir.path()).expect_err("the project's own file");
         assert_eq!(refusal.error().exit_code(), Some(3), "{}", refusal.error());
-        File::from_dir_for_graph(dir.path()).expect("a graph layer loads");
+        let layer = File::from_dir_for_graph(dir.path()).expect("a graph layer loads");
+        assert!(layer.task("gen").is_none());
+        assert!(layer.task("build").is_some());
     }
 
     /// A file parsed without a path (the wire/fuzz entry point) is still
