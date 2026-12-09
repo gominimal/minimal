@@ -1051,6 +1051,38 @@ fn global_option_paragraphs_live_with_their_commands() {
     );
 }
 
+/// The --provider line of the top-level help lists, after its colon, the
+/// providers that --provider accepts and does not hide, and no other name.
+#[test]
+fn provider_help_line_lists_every_offered_provider() {
+    use clap::CommandFactory as _;
+
+    let mut cli = Cli::command();
+    let help = cli.render_help().to_string();
+    let arg = cli
+        .get_arguments()
+        .find(|arg| arg.get_long() == Some("provider"))
+        .expect("min takes --provider");
+    let mut offered: Vec<String> = arg
+        .get_possible_values()
+        .into_iter()
+        .filter(|value| !value.is_hide_set())
+        .map(|value| value.get_name().to_owned())
+        .collect();
+    offered.sort_unstable();
+    assert!(!offered.is_empty(), "--provider offers providers");
+    let line = help
+        .lines()
+        .find(|line| line.trim_start().starts_with("--provider "))
+        .unwrap_or_else(|| panic!("the top-level help lists --provider:\n{help}"));
+    let (_, list) = line
+        .rsplit_once(": ")
+        .unwrap_or_else(|| panic!("the --provider line lists the providers after a colon: {line}"));
+    let mut named: Vec<&str> = list.split(", ").collect();
+    named.sort_unstable();
+    assert_eq!(named, offered, "{line}");
+}
+
 /// The directory overrides stay out of every help but shell completion
 /// still offers them with the other options.
 #[test]
