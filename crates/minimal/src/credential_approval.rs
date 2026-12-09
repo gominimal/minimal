@@ -275,6 +275,9 @@ fn main_worktree_root(root: &Path) -> Option<PathBuf> {
     Some(main_top.join(below))
 }
 
+/// A function that puts a question to the person and returns the answer.
+pub type Ask<'a> = &'a mut dyn FnMut(&Question) -> anyhow::Result<Answer>;
+
 /// What the person answers at the question (BEP-108).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
@@ -535,6 +538,50 @@ fn by(source: &Source, tables: &Tables<'_>) -> String {
     }
 }
 
+/// The GitHub sign-in as a credential rule names it: the whole sign-in,
+/// `mode = "user"` with the scope `github:user-token`.
+#[must_use]
+pub fn github_sign_in() -> Credential {
+    Credential::Broker {
+        mode: "user".to_owned(),
+        scopes: vec!["github:user-token".to_owned()],
+    }
+}
+
+/// The decision that `tables` give `credential` for `project`, as
+/// [`approve`] decides it.
+#[must_use]
+pub fn decision_for(credential: &Credential, project: &Project, tables: &Tables<'_>) -> Decision {
+    let place_user = tables.policy_path.display().to_string();
+    let place_org = tables.organization_path.display().to_string();
+    let table_list = [
+        Table {
+            place: &place_user,
+            rules: tables.user,
+        },
+        Table {
+            place: &place_org,
+            rules: tables.organization,
+        },
+    ];
+    decide(&table_list, credential, project)
+}
+
+/// Who gave a decision from `source`, in words: a rule, a default, or the
+/// user policy file when nothing speaks.
+#[must_use]
+pub fn decided_by(source: &Source, tables: &Tables<'_>) -> String {
+    by(source, tables)
+}
+
+/// Whether a rule can name the root of `project`: one exact path, with none
+/// of the characters a rule reads as a pattern (BEP-106).
+#[must_use]
+pub fn rule_can_name(project: &Project) -> bool {
+    let root = project.main_root.as_ref().unwrap_or(&project.root);
+    boxes::credential_rules::resolve_project(&root.display().to_string(), Path::new("/")).is_some()
+}
+
 /// Approve every credential of `secrets` for `project`, or refuse the
 /// creation (BEP-105, BEP-107, BEP-108).
 ///
@@ -589,9 +636,7 @@ pub fn approve(
     }
     let shown_root = project.main_root.as_ref().unwrap_or(&project.root);
     // A rule can name a root only when it is one exact path (BEP-106).
-    let nameable =
-        boxes::credential_rules::resolve_project(&shown_root.display().to_string(), Path::new("/"))
-            .is_some();
+    let nameable = rule_can_name(project);
     let asker_of = |variables: &[String]| -> Asker {
         let mut found = Asker::default();
         for variable in variables {
@@ -1055,6 +1100,31 @@ mod tests {
                 scopes: vec!["github:user-token".into()],
             }
         );
+    }
+
+    /// With no rule, the GitHub sign-in is undecided for a project, and a
+    /// rule for that project decides it, as an approval decides it.
+    #[test]
+    fn decision_for_decides_the_github_sign_in_as_approval_does() {
+        let f = Fixture::new("", "");
+        assert_eq!(
+            decision_for(&github_sign_in(), &project("/work/app"), &f.tables()).action,
+            CredentialAction::Ask
+        );
+        let allow = "[credential-rules]\nrules = [{ project = \"/work/app\", credential = \
+                     { source = \"broker\", mode = \"user\", scopes = [\"github:user-token\"] }, \
+                     action = \"allow\" }]\n";
+        let f = Fixture::new(allow, "");
+        assert_eq!(
+            decision_for(&github_sign_in(), &project("/work/app"), &f.tables()).action,
+            CredentialAction::Allow
+        );
+        assert_eq!(
+            decision_for(&github_sign_in(), &project("/work/other"), &f.tables()).action,
+            CredentialAction::Ask
+        );
+        assert!(rule_can_name(&project("/work/app")));
+        assert!(!rule_can_name(&project("/work/app[old]")));
     }
 
     #[test]

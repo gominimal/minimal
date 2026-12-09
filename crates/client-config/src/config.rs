@@ -198,7 +198,7 @@ pub struct SecretsConfig {
 }
 
 /// The `[loadouts]` section.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LoadoutsConfig {
@@ -214,6 +214,25 @@ pub struct LoadoutsConfig {
     /// through the links.
     #[serde(default)]
     pub follow_symlinks: bool,
+    /// When true, `min` writes the shipped `default` loadout to the
+    /// loadouts directory when that directory holds no loadout. On by
+    /// default.
+    #[serde(default = "write_default_on")]
+    pub write_default: bool,
+}
+
+impl Default for LoadoutsConfig {
+    fn default() -> Self {
+        Self {
+            default_loadouts: Vec::new(),
+            follow_symlinks: false,
+            write_default: true,
+        }
+    }
+}
+
+fn write_default_on() -> bool {
+    true
 }
 
 /// The `[session-keys]` section: the configurable session leader
@@ -679,6 +698,16 @@ mod tests {
         assert_eq!(cfg.loadouts.default_loadouts, vec!["helix", "fish"]);
         // `follow_symlinks` defaults to false when omitted.
         assert!(!cfg.loadouts.follow_symlinks);
+    }
+
+    /// `write_default` is on when omitted, and off when set false.
+    #[test]
+    fn read_config_file_write_default() {
+        let on: Config = toml::from_str("[loadouts]\n").unwrap();
+        assert!(on.loadouts.write_default);
+        assert!(Config::default().loadouts.write_default);
+        let off: Config = toml::from_str("[loadouts]\nwrite_default = false\n").unwrap();
+        assert!(!off.loadouts.write_default);
     }
 
     /// `follow_symlinks` round-trips when explicitly set.
