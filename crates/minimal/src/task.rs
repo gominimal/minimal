@@ -431,9 +431,10 @@ impl std::error::Error for TaskCommandRefused {}
 /// `until_complete` (BCLI-010): the box host ends a box with its command
 /// only under that lifetime. The run refuses it before it creates
 /// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`]. It
-/// names the change to `minimal.toml` that lets the run take it. It names no
-/// `min box start`: a start refuses an entry that sets a run command
-/// (BOX-160).
+/// names the change to `minimal.toml` that lets the run take it. Where no
+/// type of the entry's chain fixes `pty_enabled`, its first line also names
+/// the change that lets a start take the entry: a start admits an entry with
+/// no run command and `pty_enabled = true` (BOX-160).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunLifetimeRefused {
     /// The task entry's name.
@@ -452,6 +453,10 @@ pub struct RunLifetimeRefused {
     /// Whether removing [`Self::key`] from [`Self::layer`] leaves the
     /// entry with no other lifetime than `until_complete`.
     pub(crate) removable: bool,
+    /// The action key of the entry's own table, when removing it and
+    /// setting `pty_enabled = true` there lets `min box start` take the
+    /// entry. `None` when a type of the chain fixes `pty_enabled`.
+    pub(crate) start_hint: Option<&'static str>,
 }
 
 impl RunLifetimeRefused {
@@ -469,11 +474,24 @@ impl std::fmt::Display for RunLifetimeRefused {
             layer,
             entry_table,
             removable,
+            start_hint,
         } = self;
         write!(
             f,
-            "Task {task} has lifetime \"{lifetime}\", which {layer} in minimal.toml sets. \
-             {verb} runs a task only with lifetime \"until_complete\", which ends the box \
+            "Task {task} has lifetime \"{lifetime}\", which {layer} in minimal.toml sets."
+        )?;
+        match start_hint {
+            Some(run_key) => writeln!(
+                f,
+                " To start it as a box that lasts until it is stopped, remove {run_key} from \
+                 {entry_table}, set pty_enabled = true in {entry_table}, and run min box start \
+                 {task}."
+            )?,
+            None => write!(f, " ")?,
+        }
+        write!(
+            f,
+            "{verb} runs a task only with lifetime \"until_complete\", which ends the box \
              when the task's command ends. "
         )?;
         if layer == entry_table {

@@ -33253,10 +33253,57 @@ fn run_refuses_entry_without_run_command_exit2() {
 }
 
 // BOX-160: a run refuses an entry whose `lifetime` is `until_stopped`,
-// exit 2.
+// exit 2. Where no type fixes `pty_enabled`, the first line names the
+// edits that let a start take the entry, and following them does: the
+// start admits the edited entry. The second line keeps the lifetime remedy.
 #[test]
 fn run_refuses_until_stopped_entry_exit2() {
-    let toml = "[boxes.server]\nexec = \"serve\"\nlifetime = \"until_stopped\"\n";
+    for (toml, layer, edited) in [
+        (
+            "[boxes.server]\nexec = \"serve\"\nlifetime = \"until_stopped\"\n",
+            "[boxes.server]",
+            "[boxes.server]\nlifetime = \"until_stopped\"\npty_enabled = true\n",
+        ),
+        (
+            "[defaults]\nlifetime = \"until_stopped\"\npty_enabled = false\n\n\
+             [boxes.server]\nexec = \"serve\"\n",
+            "[defaults]",
+            "[defaults]\nlifetime = \"until_stopped\"\npty_enabled = false\n\n\
+             [boxes.server]\npty_enabled = true\n",
+        ),
+    ] {
+        let (_dir, root, file) = verb_project(toml);
+        let error =
+            crate::refuse_run_entry_verb(&root, Some(&file), "server", "min box run", false)
+                .expect_err("until_stopped");
+        let remedy = if layer == "[boxes.server]" {
+            "Set lifetime = \"until_complete\" in [boxes.server]."
+        } else {
+            "Set lifetime = \"until_complete\" in [boxes.server], or remove lifetime from \
+             [defaults]."
+        };
+        assert_eq!(
+            verb_refusal(&error),
+            (
+                format!(
+                    "Task server has lifetime \"until_stopped\", which {layer} in minimal.toml \
+                     sets. To start it as a box that lasts until it is stopped, remove exec \
+                     from [boxes.server], set pty_enabled = true in [boxes.server], and run \
+                     min box start server.\n\
+                     min box run runs a task only with lifetime \"until_complete\", which ends \
+                     the box when the task's command ends. {remedy}"
+                ),
+                2
+            ),
+            "{toml}"
+        );
+        planned_with(StartVerb::Box, edited, "server").expect("the hint's edits admit a start");
+    }
+
+    // A type that fixes `pty_enabled = false` admits no start, so the
+    // refusal names no start.
+    let toml = "[box_types.svc]\nextends = \"box\"\nconstraints = { pty_enabled = false }\n\n\
+                [boxes.server]\ntype = \"svc\"\nexec = \"serve\"\nlifetime = \"until_stopped\"\n";
     let (_dir, root, file) = verb_project(toml);
     let error = crate::refuse_run_entry_verb(&root, Some(&file), "server", "min box run", false)
         .expect_err("until_stopped");
@@ -33353,8 +33400,10 @@ async fn box_spec_refuses_what_the_entry_verb_refuses() {
         (
             "server",
             "Task server has lifetime \"until_stopped\", which [boxes.server] in minimal.toml \
-             sets. min box run runs a task only with lifetime \"until_complete\", which ends \
-             the box when the task's command ends. Set lifetime = \"until_complete\" in \
+             sets. To start it as a box that lasts until it is stopped, remove exec from \
+             [boxes.server], set pty_enabled = true in [boxes.server], and run min box start \
+             server.\nmin box run runs a task only with lifetime \"until_complete\", which \
+             ends the box when the task's command ends. Set lifetime = \"until_complete\" in \
              [boxes.server].",
         ),
     ] {

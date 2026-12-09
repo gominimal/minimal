@@ -2924,6 +2924,14 @@ pub(crate) fn refuse_run_lifetime(
         let except = (*table_name == layer).then_some(key);
         !writes_other_lifetime(table, except)
     });
+    // A start admits an entry with no run command and `pty_enabled = true`
+    // (BOX-160). The run command is the entry's own action key, and its own
+    // table ranks above every other layer, so the two edits there admit a
+    // start, unless a type of the chain fixes `pty_enabled`.
+    let start_hint = entry.run_command_key().filter(|_| {
+        crate::loadouts::entry_verb_facts(Some(&bytes), &entry)
+            .is_ok_and(|facts| facts.pty_type.is_none())
+    });
     Err(crate::task::RunLifetimeRefused {
         task: name.to_owned(),
         verb,
@@ -2932,6 +2940,7 @@ pub(crate) fn refuse_run_lifetime(
         layer,
         entry_table,
         removable,
+        start_hint,
     }
     .into())
 }
@@ -6072,6 +6081,7 @@ fn until_stopped_run_refusal(
         layer: entry_table.clone(),
         entry_table,
         removable: false,
+        start_hint: None,
     }
     .into()
 }
