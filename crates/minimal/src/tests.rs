@@ -5174,20 +5174,61 @@ fn box_start_without_entry_picks_default_else_sole() {
     )));
 }
 
-// BOX-165: an entry of the type `box` with another name than `default`
-// leaves the implicit session in place, so a start with no entry name
-// starts that session, not the entry. A bare `min` passes the start check
-// for that session.
+// BOX-165: with no session entry and no entry named `default`, the only
+// entry that a start admits takes the place of the implicit `default`
+// session for a start with no entry name: `min box start`, `min session
+// start`, a bare `min` and the `min dash` create form. With two such
+// entries, or with one that only runs a command, the implicit `default`
+// session stays the pick.
 #[test]
-fn start_without_entry_beside_a_box_entry_picks_the_implicit_default() {
-    let toml = "[boxes.dev]\npty_enabled = true\n";
-    for verb in [StartVerb::Box, StartVerb::Session] {
-        assert_eq!(picked(verb, toml).as_deref(), Ok("default"), "{verb:?}");
+fn start_without_entry_picks_the_only_startable_entry() {
+    let planned = |verb: StartVerb, toml: &str| {
+        let entries = start_entries(toml);
+        let plan = plan_start_with(
+            &typed_start(verb, None),
+            &entries,
+            true,
+            Some(toml.as_bytes()),
+        )
+        .expect("the start is planned");
+        let StartPlan::Session { entry, .. } = plan;
+        entry
+    };
+    // The bare `min` pick, which the activation expands.
+    let bare = |toml: &str| {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        crate::refuse_bare_start(root).expect("a bare min starts");
+        crate::session_box_entry(root, None, true)
+            .expect("the entry expands")
+            .expect("the project has a minimal.toml")
+            .name
+    };
+    let cases = [
+        ("[boxes.dev]\npty_enabled = true\n", "dev"),
+        (
+            "[boxes.dev]\npty_enabled = true\n[boxes.web]\npty_enabled = true\n",
+            "default",
+        ),
+        ("[boxes.job]\nbash = \"make\"\n", "default"),
+        (
+            "[boxes.dev]\npty_enabled = true\n[boxes.job]\nbash = \"make\"\n",
+            "dev",
+        ),
+    ];
+    for (toml, want) in cases {
+        for verb in [StartVerb::Box, StartVerb::Session] {
+            assert_eq!(planned(verb, toml), want, "{verb:?} {toml}");
+        }
+        assert_eq!(bare(toml), want, "bare min {toml}");
+        let entries = start_entries(toml);
+        assert_eq!(
+            crate::sole_startable_entry(toml.as_bytes(), &entries).map(|entry| entry.name),
+            (want != "default").then(|| want.to_owned()),
+            "{toml}"
+        );
     }
-    let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
-    let root = camino::Utf8Path::from_path(project.path()).unwrap();
-    crate::refuse_bare_start(root).expect("a bare min starts the implicit session");
 }
 
 // BCLI-072: several entries and none named `default`: exit 2, listing

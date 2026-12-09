@@ -262,13 +262,15 @@ impl std::error::Error for ProjectFileInvalid {}
 
 /// The session entry of the project's `minimal.toml` that egress is read from
 /// (NET-060): the session entry named `default`, else the only session
-/// entry, else the implicit default session entry. A session entry is one
+/// entry, else the [`sole_startable_entry`] of `bytes`, else the implicit
+/// default session entry. A session entry is one
 /// whose type's built-in root is `session`, a project Box Type that extends
 /// `session` included. Every other case refuses the start, before the
 /// create request: [`SessionEntryUndecided`] with exit 2, or the
 /// [`type_unresolved_refusal`] of an entry whose type does not resolve, with
 /// exit 3.
 fn pick_session_entry(
+    bytes: &[u8],
     entries: &[mfile::entry::BoxEntry],
 ) -> Result<mfile::entry::BoxEntry, anyhow::Error> {
     let candidates: Vec<&mfile::entry::BoxEntry> = entries
@@ -286,6 +288,9 @@ fn pick_session_entry(
     // without it.
     if let Some(entry) = entries.iter().find(|entry| type_unresolved(entry)) {
         return Err(type_unresolved_refusal(entry));
+    }
+    if let Some(entry) = sole_startable_entry(bytes, entries) {
+        return Ok(entry);
     }
     match candidates.as_slice() {
         [only] => Ok((*only).clone()),
@@ -499,6 +504,29 @@ pub(crate) fn start_candidates(
         candidates.push(implicit);
     }
     Ok(candidates)
+}
+
+/// The entry a start with no entry name takes in place of the implicit
+/// `default` session entry (BOX-165): when the project's `entries` include
+/// no session entry and no entry named `default`, the only one whose
+/// attributes in `bytes` a start admits (BOX-160). `None` when there are
+/// none or several, or when an entry's type does not resolve, so the start
+/// keeps the implicit `default` or refuses as it would without this pick.
+pub(crate) fn sole_startable_entry(
+    bytes: &[u8],
+    entries: &[mfile::entry::BoxEntry],
+) -> Option<mfile::entry::BoxEntry> {
+    mfile::entry::implicit_default_entry(entries, mfile::box_types::builtin)?;
+    if entries.iter().any(type_unresolved) {
+        return None;
+    }
+    let mut startable = entries
+        .iter()
+        .filter(|entry| fitting_verb(bytes, entry) == Some(mfile::spec::CreateVerb::Start));
+    match (startable.next(), startable.next()) {
+        (Some(only), None) => Some(only.clone()),
+        _ => None,
+    }
 }
 
 /// Whether `entry` is a session entry: its type's built-in root is
@@ -965,7 +993,7 @@ pub(crate) fn refuse_bare_start(project: &camino::Utf8Path) -> anyhow::Result<()
     };
     let entries =
         mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let entry = pick_session_entry(&entries)?;
+    let entry = pick_session_entry(&bytes, &entries)?;
     refuse_entry_verb(Some(&bytes), &entry, mfile::spec::CreateVerb::Start, "min")
 }
 
@@ -1350,9 +1378,16 @@ pub(crate) fn plan_start_with(
     has_terminal: bool,
     bytes: Option<&[u8]>,
 ) -> Result<StartPlan, anyhow::Error> {
-    let picked = match start.verb {
-        StartVerb::Box => pick_box_start_entry(entries, start.entry.as_deref()),
-        StartVerb::Session => {
+    // BOX-165: with no entry named, the only entry a start admits takes
+    // the place of the implicit `default` session, for both verbs.
+    let sole = match (&start.entry, bytes) {
+        (None, Some(bytes)) => sole_startable_entry(bytes, entries),
+        _ => None,
+    };
+    let picked = match (sole, start.verb) {
+        (Some(entry), _) => Ok(entry),
+        (None, StartVerb::Box) => pick_box_start_entry(entries, start.entry.as_deref()),
+        (None, StartVerb::Session) => {
             crate::cmd::session::pick_session_start_entry(entries, start.entry.as_deref())
         }
     };
@@ -2547,7 +2582,7 @@ pub(crate) fn session_loadout_mode_and_diagnostics(
                 Some(entry) => entry.clone(),
                 // An undecided pick refuses the start here, as
                 // `session_box_entry` does, before any loadout is read.
-                None => pick_session_entry(&entries)?,
+                None => pick_session_entry(bytes, &entries)?,
             }
         }
         None => bare_entry(
@@ -2672,7 +2707,7 @@ fn project_egress_from(
     let typed = entry.and_then(|name| entries.iter().find(|entry| entry.name == name));
     let picked = match typed {
         Some(entry) => Ok(entry.clone()),
-        None => pick_session_entry(&entries),
+        None => pick_session_entry(bytes, &entries),
     };
     let entry = match picked {
         Ok(entry) => entry,
@@ -3592,7 +3627,7 @@ pub(crate) fn session_box_expansion_with_rules(
         Some(entry) => entry.clone(),
         // An undecided pick refuses the start. It never falls back to the
         // project's `[session]` table.
-        None => pick_session_entry(&entries)?,
+        None => pick_session_entry(&bytes, &entries)?,
     };
     box_entry(project, &bytes, picked, hooks_enabled, selected, global).map(Some)
 }

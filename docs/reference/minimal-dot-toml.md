@@ -448,9 +448,12 @@ and `min session start` does too. Only `min box` and `min ls` show a box of
 the type `box`. An entry named `default` takes the name of the session that
 a project without session entries gets. So a `[boxes.default]` entry of the
 type `box` leaves the project without that session. An entry of the type
-`box` with another name leaves that session in place. A bare `min`, and
-`min session start` or `min box start` without an entry name, start the
-session `default`, not the entry. `min box start <name>` starts the entry.
+`box` with another name leaves that session in place. When a project has no
+session entry and only one entry that `min box start` can start, a bare
+`min`, and `min session start` or `min box start` without an entry name,
+start that entry. `min dash` picks it in its create form too. With two such
+entries, those commands start the session `default`.
+`min box start <name>` starts any entry by name.
 
 The type `box` gives a GitHub grant no `mode`. So a `[secrets]` grant with
 a `github:` scope on an entry of the type `box` sets `mode` itself. Without

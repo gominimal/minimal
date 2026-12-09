@@ -256,7 +256,9 @@ Without `ENTRY`, the command starts the session entry named `default`. When
 no session entry has that name, it starts the project's only session entry. A
 project with no session entry and no entry named `default` gets a `default`
 session entry with no settings of its own. A project with no `minimal.toml`
-gets that entry too.
+gets that entry too. Such a project can have exactly one entry that
+[`box start`](#box-start) can start. The command then starts that entry in
+place of the `default` session, and so does a bare `min`.
 
 The command refuses these starts before it creates a box:
 
@@ -479,14 +481,17 @@ min box start [OPTIONS] [ENTRY]
 
 Creates a box from an entry of the project's `minimal.toml` and attaches this
 terminal to it. Without `ENTRY`, the command starts the entry named
-`default`, whatever its type, else the project's only entry.
+`default`, whatever its type, else the project's only entry. A project with
+no session entry and no entry named `default` counts a `default` session
+entry too, unless exactly one of its entries can start. The command then
+starts that entry.
 
 The command starts an entry whose `pty_enabled` is `true` and that leaves out
 the action keys, such as `exec` or `bash`, whatever its type. The command
 refuses any other entry with exit code 2 before it creates a box. The refusal names
 the setting and the table that set it, and names `min box run <entry>` where
 that command fits the entry. A `[boxes.<name>]` entry without `type` has the
-type `box`, which sets nothing, so its own settings decide.
+type `box`, which sets only `loadout_mode = "open"`, so its own settings decide.
 An entry of a `[box_types]` type takes that type's `defaults`. The box
 records the entry's own type, which `min box list` shows.
 The command refuses an entry of the type `agent`, `service`, `build` or

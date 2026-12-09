@@ -427,6 +427,11 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHERE a project declares an entry named `default` whose type's built-in root is not `session` THE SYSTEM SHALL expand no implicit entry.
     tier:   T0
     verify: cargo nextest run -p mfile non_session_default_entry_blocks_implicit_default
+  - WHEN a start runs without an entry name, WHERE the project has neither a session entry nor an entry named `default`, and has exactly one entry that a start admits (BOX-160), THE SYSTEM SHALL start that entry in place of the implicit `default` entry.
+    tier:   T0
+    verify: cargo nextest run -p minimal start_without_entry_picks_the_only_startable_entry
+    verify: cargo nextest run -p minimal create_form_preselects_the_only_startable_entry
+    <!-- a session entry is one whose type, or whose type's built-in root, is `session`. A start admits an entry by its attributes after BOX-064's layers up to and including the entry. The rule covers a bare `min`, `min session start`, `min box start` and the `min dash` create form. A project whose one shell is an untyped `[boxes.dev]` means that entry when a person types `min`. Two such entries leave the choice open, so the implicit `default` stays the pick, as it does for an entry that only runs a command. The implicit entry is still expanded and still answers to the name `default` -->
 
 - **BOX-229** THE SYSTEM SHALL carry with the expanded spec that the client sends and the daemon stores, as the v0 key `entry` and outside the canonical `box.toml` bytes that BOX-145 pins, the name of the entry the spec comes from: `default` for the implicit default session (BOX-165), the declared name for a session entry, and the task's name for a task.
   tier:     T0

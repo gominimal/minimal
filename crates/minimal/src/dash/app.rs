@@ -239,6 +239,9 @@ pub type EntryChoices = Result<(Vec<String>, usize), String>;
 /// The session entries of the project at `dir`, as `min session start`
 /// counts them (the implicit `default` included), and the index of the one
 /// a start with no entry picks. When that pick is undecided, the first.
+/// The [`crate::sole_startable_entry`], which a start with no entry picks
+/// in place of the implicit `default` (BOX-165), comes first and is the
+/// pick.
 ///
 /// # Errors
 ///
@@ -252,13 +255,24 @@ fn session_entry_choices(dir: &camino::Utf8Path) -> EntryChoices {
     }
     let entries = crate::project_entries(dir).map_err(|error| error_with_diagnostics(&error))?;
     let candidates = crate::start_candidates(&entries).map_err(|error| format!("{error:#}"))?;
-    let names: Vec<String> = candidates
+    let sole = crate::project_file_bytes(dir)
+        .ok()
+        .flatten()
+        .and_then(|bytes| crate::sole_startable_entry(&bytes, &entries));
+    let names: Vec<String> = sole
         .iter()
-        .filter(|entry| crate::is_session_entry(entry))
+        .chain(
+            candidates
+                .iter()
+                .filter(|entry| crate::is_session_entry(entry)),
+        )
         .map(|entry| entry.name.clone())
         .collect();
     if names.is_empty() {
         return Err(format!("the minimal.toml of {dir} declares no session"));
+    }
+    if sole.is_some() {
+        return Ok((names, 0));
     }
     let picked = crate::pick_session_start_entry(&entries, None)
         .ok()
@@ -2775,6 +2789,34 @@ mod tests {
             Some(Action::Create(form)) => form,
             other => panic!("the create form closed: {other:?}"),
         }
+    }
+
+    /// BOX-165: the create form preselects the only entry a start admits
+    /// when the project declares no session entry and no `default`, as a
+    /// bare `min` and `min session start` pick it. The implicit `default`
+    /// session follows it. With two such entries, the implicit `default` is
+    /// the only choice.
+    #[test]
+    fn create_form_preselects_the_only_startable_entry() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().display().to_string();
+        let file = project.path().join(mfile::MFILE_NAME);
+        std::fs::write(&file, "[boxes.dev]\npty_enabled = true\n").unwrap();
+        let form = read_form(&path);
+        assert_eq!(
+            form.entries,
+            Ok(vec!["dev".to_string(), "default".to_string()])
+        );
+        assert_eq!(form.entry(), Some("dev"));
+
+        std::fs::write(
+            &file,
+            "[boxes.dev]\npty_enabled = true\n[boxes.web]\npty_enabled = true\n",
+        )
+        .unwrap();
+        let form = read_form(&path);
+        assert_eq!(form.entries, Ok(vec!["default".to_string()]));
+        assert_eq!(form.entry(), Some("default"));
     }
 
     /// The create form offers the project's session entries, with the

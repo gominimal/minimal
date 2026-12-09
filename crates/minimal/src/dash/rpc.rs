@@ -1213,12 +1213,21 @@ fn put_picked_entry_with(
     let box_name = request.config.name.clone();
     // The pick `min session start` makes: a typed entry the project does
     // not declare as a session is refused, and no entry picks one.
+    // The only entry a start admits takes the place of the implicit
+    // `default` session, as for a start with no entry name (BOX-165).
     let entries = crate::project_entries(&dir)?;
-    let picked_entry = crate::pick_session_start_entry(&entries, picked.name.as_deref())?;
+    let bytes = crate::project_file_bytes(&dir)?;
+    let sole = bytes
+        .as_deref()
+        .and_then(|bytes| crate::sole_startable_entry(bytes, &entries));
+    let picked_entry = match sole {
+        Some(entry) if picked.name.as_deref().is_none_or(|name| name == entry.name) => entry,
+        _ => crate::pick_session_start_entry(&entries, picked.name.as_deref())?,
+    };
     // BOX-160: the entry's attributes must fit a start, as for `min session
     // start`. The refusal names the dashboard, where the person started it.
     crate::refuse_entry_verb(
-        crate::project_file_bytes(&dir)?.as_deref(),
+        bytes.as_deref(),
         &picked_entry,
         mfile::spec::CreateVerb::Start,
         "The dashboard",
