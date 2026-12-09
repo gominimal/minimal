@@ -134,8 +134,8 @@ pub(crate) fn bare_status_header(cwd_display: &str) -> String {
     format!("No terminal: not attaching. State for {cwd_display}:")
 }
 
-/// Render the bare-`min` non-TTY state report: header, the cwd's session and
-/// blueprint state, and the exact next commands. Pure, so the unit tests can
+/// Render the bare-`min` non-TTY state report: header, the cwd's sessions
+/// and whether it has a `minimal.toml`, and the exact next commands. Pure, so the unit tests can
 /// assert the lines verbatim.
 pub(crate) fn render_bare_status(
     cwd_display: &str,
@@ -171,8 +171,8 @@ pub(crate) fn render_bare_status(
         line
     };
 
-    let blueprint = if has_mfile {
-        format!("{} present", mfile::MFILE_NAME)
+    let project_file = if has_mfile {
+        "present".to_string()
     } else {
         "none (min init to create one)".to_string()
     };
@@ -181,7 +181,7 @@ pub(crate) fn render_bare_status(
     out.push_str(&bare_status_header(cwd_display));
     out.push('\n');
     out.push_str(&format!("  sessions: {sessions}\n"));
-    out.push_str(&format!("  blueprint: {blueprint}\n"));
+    out.push_str(&format!("  {}: {project_file}\n", mfile::MFILE_NAME));
     out.push_str("Next:\n");
     match cwd_matches.first() {
         Some(_) => out.push_str("  min task run <task>\n"),

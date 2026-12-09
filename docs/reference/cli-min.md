@@ -1792,6 +1792,15 @@ tool or dependency, and refresh local checkouts of upstream packages and
 the embedded standard library. See the [mip reference](./cli-mip.md) for
 details.
 
+`min init` shows the file it would write and asks before it writes it. Without
+a terminal, or with `--no-input`, nothing can answer, so it refuses at once
+with exit code 2 and names `--yes`, which writes the file without asking.
+When the project has a `minimal.toml` already, it refuses, and names
+`min init <name> --session`, which adds an entry to the file, and
+`min init --force`, which replaces it. It ends with the next step on stderr.
+`min init <name> --task` writes a placeholder `echo` as the task's command,
+says so, and names `min task run <name>`.
+
 When the repository's `origin` remote is on github.com, `min init` also writes
 `uses = ["github"]` under `[defaults.network]`. Each box then gets GitHub's
 hosts. After you run `min auth login`, new boxes that a Box Egress

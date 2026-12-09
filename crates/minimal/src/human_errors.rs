@@ -50,6 +50,9 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
     if let Some(refused) = e.downcast_ref::<crate::BoxAddressRefusal>() {
         return refused.problem();
     }
+    if let Some(exists) = e.downcast_ref::<crate::InitFileExists>() {
+        return Some(exists.problem());
+    }
     None
 }
 

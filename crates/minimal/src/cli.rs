@@ -2099,6 +2099,8 @@ pub enum TaskCommand {
     ///
     /// min shows the output from the moment the box started. -f keeps showing new output
     /// until the box is removed or you interrupt the command.
+    // Its completion offers task boxes only (#4006).
+    #[command(mut_arg("target", |arg| arg.add(completion::task_box_completer())))]
     Logs(BoxLogsArgs),
     // BCLI-030: `min box stop`, filtered to task boxes.
     /// Stop a running task box and keep it

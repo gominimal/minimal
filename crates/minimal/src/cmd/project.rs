@@ -78,7 +78,7 @@ pub(crate) fn offer_mfile_scaffold(
     // whose stdout is reserved for the bare session id that scripted callers
     // read (`id=$(min activate)`). A result line on stdout here would land
     // ahead of that id and corrupt the capture.
-    if let Some(line) = run_init_flow(config, false, false)?.result_line() {
+    if let Some(line) = run_init_flow(config, false, false, true)?.result_line() {
         eprintln!("{line}");
     }
     Ok(())
@@ -573,13 +573,39 @@ pub(crate) fn run_init_flow(
     config: mctx::Config,
     skip_confirm: bool,
     force: bool,
+    can_ask: bool,
 ) -> Result<InitOutcome, anyhow::Error> {
     use op::ProjectOp as _;
     let mut env = mctx::ProjectSetup::for_init(config).map_err(|e| anyhow::anyhow!("{e}"))?;
     let plan = op::InitProject
         .run(&mut env)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    refuse_init_question_off_terminal(&plan.toml_path, skip_confirm, force, can_ask)?;
     write_init_plan(plan, skip_confirm, force)
+}
+
+/// The step `min init` names after it wrote `minimal.toml`.
+pub const INIT_NEXT_STEP: &str = "Next: min session start starts a box from it.";
+
+/// Rule 6 of the output guide: `min init` asks before it writes, and
+/// without a terminal, or with `--no-input`, nothing can answer. Then the
+/// question is an immediate error that names `--yes`, with exit 2, and the
+/// command does not wait (#4006). A file that exists without `--force` is
+/// left to its own refusal, which `--yes` would not answer.
+pub(crate) fn refuse_init_question_off_terminal(
+    path: &std::path::Path,
+    skip_confirm: bool,
+    force: bool,
+    can_ask: bool,
+) -> Result<(), InitRefusal> {
+    if skip_confirm || can_ask || (path.exists() && !force) {
+        return Ok(());
+    }
+    Err(InitRefusal::usage(format!(
+        "min init asks before it writes {}, and nothing can answer here. Run min init --yes \
+         to write it without asking.",
+        path.display()
+    )))
 }
 
 /// The write half of [`run_init_flow`]: convert the initializer's plan to
@@ -599,10 +625,10 @@ pub(crate) fn write_init_plan(
     // which likewise refuses non-interactively and names the flag to proceed.
     let exists = plan.toml_path.exists();
     if exists && !force {
-        bail!(
-            "refusing to overwrite existing {} without confirmation; pass --force",
-            plan.toml_path.display()
-        );
+        return Err(InitFileExists {
+            path: plan.toml_path.clone(),
+        }
+        .into());
     }
 
     if !skip_confirm {
@@ -632,10 +658,10 @@ pub(crate) fn write_init_plan(
         existed = content.is_some();
         if existed && !force {
             refused = true;
-            bail!(
-                "refusing to overwrite existing {} without confirmation; pass --force",
-                plan.toml_path.display()
-            );
+            return Err(InitFileExists {
+                path: plan.toml_path.clone(),
+            }
+            .into());
         }
         Ok(Some(plan.content.clone()))
     });
@@ -650,6 +676,41 @@ pub(crate) fn write_init_plan(
         InitOutcome::Created(plan.toml_path)
     })
 }
+
+/// `min init` with no entry found a `minimal.toml` already, and no
+/// `--force`. Its `Display` is the text the refusal always had; a person
+/// reads [`InitFileExists::problem`], which names the two ways on (#4006).
+#[derive(Debug)]
+pub struct InitFileExists {
+    /// The file that exists.
+    pub path: std::path::PathBuf,
+}
+
+impl InitFileExists {
+    /// The person's text: what exists, then adding an entry to it or
+    /// replacing it.
+    #[must_use]
+    pub fn problem(&self) -> crate::human_output::Problem {
+        crate::human_output::Problem::new(format!(
+            "{} exists already, so min init did not write it",
+            crate::human_errors::printable(&self.path.display().to_string())
+        ))
+        .then("min init <name> --session", "add a session entry to it")
+        .then("min init --force", "replace it")
+    }
+}
+
+impl std::fmt::Display for InitFileExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to overwrite existing {} without confirmation; pass --force",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for InitFileExists {}
 
 /// The message `min init` prints when it gets more than one way to name the
 /// entry's type. The task fixes this text.
@@ -945,6 +1006,11 @@ pub(crate) fn append_entry_text(
         })?;
     let mut table = Table::new();
     table.insert("type", value(box_type));
+    // A task needs a command. The entry gets one that says what to do, so
+    // it runs as written and the person knows to replace it (#4006).
+    if root == boxes::TASK_BOX_TYPE {
+        table.insert(TASK_PLACEHOLDER_KEY, value(task_placeholder(entry)));
+    }
     // The type `box` sets no terminal, and `min box start` admits only an
     // entry with one, so the entry states it.
     if box_type == boxes::UNTYPED_BOX_TYPE {
@@ -1047,13 +1113,53 @@ fn located_init_mfile(dir: &std::path::Path, search_ancestors: bool) -> Option<s
 /// [`find_init_mfile`], under the file's edit lock, and return the path
 /// written. A refusal comes back as an [`InitRefusal`] inside the error,
 /// and leaves the file unchanged.
+#[cfg(test)]
 pub(crate) fn append_entry_in(
     dir: &std::path::Path,
     search_ancestors: bool,
     entry: &str,
     box_type: &str,
 ) -> Result<std::path::PathBuf, anyhow::Error> {
+    append_entry_with_root(dir, search_ancestors, entry, box_type).map(|(path, _)| path)
+}
+
+/// The action key of the command `min init` writes for a task entry.
+pub(crate) const TASK_PLACEHOLDER_KEY: &str = "echo";
+
+/// The placeholder command `min init` writes for the task `entry`: an
+/// `echo` that says what to replace.
+pub(crate) fn task_placeholder(entry: &str) -> String {
+    format!("Replace this with the command of the task {entry} in minimal.toml")
+}
+
+/// The lines `min init` prints on stderr after it appended `entry`, whose
+/// type has the built-in root `root`: the placeholder note for a task, then
+/// the next step.
+pub(crate) fn appended_entry_lines(entry: &str, root: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if root == boxes::TASK_BOX_TYPE {
+        lines.push(format!(
+            "Its command is a placeholder that prints a reminder. Set exec, bash or echo in \
+             [boxes.{entry}] to the task's command."
+        ));
+    }
+    lines.push(match root {
+        "session" => format!("Next: min session start {entry} starts a box from it."),
+        "task" => format!("Next: min task run {entry} runs it."),
+        _ => format!("Next: min box start {entry} starts a box from it."),
+    });
+    lines
+}
+
+/// [`append_entry_in`], with the built-in root of the entry's type.
+pub(crate) fn append_entry_with_root(
+    dir: &std::path::Path,
+    search_ancestors: bool,
+    entry: &str,
+    box_type: &str,
+) -> Result<(std::path::PathBuf, String), anyhow::Error> {
     let path = find_init_mfile(dir, search_ancestors)?;
+    let mut appended_root = String::new();
     mfile::File::edit_exclusively::<anyhow::Error>(&path, |content| {
         let Some(content) = content else {
             return Err(InitRefusal {
@@ -1062,9 +1168,13 @@ pub(crate) fn append_entry_in(
             }
             .into());
         };
+        let doc: Option<toml_edit::DocumentMut> = content.parse().ok();
+        if let Some(doc) = &doc {
+            appended_root = resolve_builtin_root(doc, entry, box_type).unwrap_or_default();
+        }
         Ok(Some(append_entry_text(content, entry, box_type)?))
     })?;
-    Ok(path)
+    Ok((path, appended_root))
 }
 
 /// `min init`: scaffold a `minimal.toml` in the entry shape, or append one
@@ -1080,8 +1190,9 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
     let (entry, box_type) = match request {
         InitRequest::Scaffold => {
             let config = build_config(global)?;
+            let can_ask = !global.no_input && crate::can_prompt_interactively();
             let outcome =
-                run_init_flow(config, args.yes, args.force).map_err(mctx::Error::Other)?;
+                run_init_flow(config, args.yes, args.force, can_ask).map_err(mctx::Error::Other)?;
             tracing::info!(
                 verb = "init",
                 shape = "entry",
@@ -1097,6 +1208,8 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
             // stay on stderr.
             if let Some(line) = outcome.result_line() {
                 println!("{line}");
+                // It ends with the next step (#4006).
+                eprintln!("{INIT_NEXT_STEP}");
             }
             return Ok(());
         }
@@ -1113,10 +1226,13 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
             true,
         ),
     };
-    match append_entry_in(&dir, search_ancestors, &entry, &box_type) {
-        Ok(path) => {
+    match append_entry_with_root(&dir, search_ancestors, &entry, &box_type) {
+        Ok((path, root)) => {
             tracing::info!(verb = "init", entry, box_type, outcome = "appended");
             println!("Added the {box_type} entry {entry} to {}", path.display());
+            for line in appended_entry_lines(&entry, &root) {
+                eprintln!("{line}");
+            }
             Ok(())
         }
         Err(e) => {

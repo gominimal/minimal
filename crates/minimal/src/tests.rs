@@ -1969,14 +1969,14 @@ fn bare_status_renders_a_cwd_session_verbatim() {
         render_bare_status("~/w", &entries, &cwd, true),
         "No terminal: not attaching. State for ~/w:\n\
              \x20 sessions: 1 (web, running)\n\
-             \x20 blueprint: minimal.toml present\n\
+             \x20 minimal.toml: present\n\
              Next:\n\
              \x20 min task run <task>\n\
              \x20 min ls --json\n"
     );
 }
 
-/// No sessions anywhere and no blueprint: the report says so and the
+/// No sessions anywhere and no minimal.toml: the report says so and the
 /// `Next:` lines become the create-and-attach pair — every line verbatim.
 #[test]
 fn bare_status_renders_the_empty_state_verbatim() {
@@ -1985,7 +1985,7 @@ fn bare_status_renders_the_empty_state_verbatim() {
         render_bare_status("/w", &[], &cwd, false),
         "No terminal: not attaching. State for /w:\n\
              \x20 sessions: none\n\
-             \x20 blueprint: none (min init to create one)\n\
+             \x20 minimal.toml: none (min init to create one)\n\
              Next:\n\
              \x20 min session start\n\
              \x20 min ls --json\n"
@@ -34664,6 +34664,23 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
     }
 }
 
+// #4006: `min task logs` completes task boxes only: a box of the type
+// `task`, or of a type whose built-in root is `task`.
+#[test]
+fn task_logs_completion_offers_task_boxes_only() {
+    let mut job = address_entry("0199f000-0000-7000-8000-000000000002", "job", "exited");
+    job.box_type = Some("task".to_owned());
+    let mut lint = address_entry("0199f000-0000-7000-8000-000000000003", "lint", "exited");
+    lint.box_type = Some("check".to_owned());
+    lint.type_root = Some("task".to_owned());
+    let web = address_entry("0199f000-0000-7000-8000-000000000001", "web", "running");
+    let values: Vec<String> = crate::completion::task_candidates_from(&[web, job, lint], "")
+        .into_iter()
+        .map(|c| c.value)
+        .collect();
+    assert_eq!(values, ["job", "lint"]);
+}
+
 // #4006, N70: `min box prune --dry-run` groups the boxes by project, says
 // it covers every project, and names each box by its name and short id.
 #[test]
@@ -34709,6 +34726,61 @@ fn prune_dry_run_groups_by_project() {
     );
 }
 
+// #4006, rule 6: `min init` without a terminal, or with `--no-input`, does
+// not ask. It refuses at once with exit 2 and names `--yes`. `--yes`, a
+// terminal, and a file that exists without `--force` (its own refusal) go
+// on.
+#[test]
+fn init_off_a_terminal_refuses_and_names_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("minimal.toml");
+    let refusal = cmd::refuse_init_question_off_terminal(&path, false, false, false)
+        .expect_err("nothing can answer");
+    assert_eq!(refusal.code, 2);
+    assert!(refusal.message.contains("min init --yes"), "{refusal}");
+    assert!(cmd::refuse_init_question_off_terminal(&path, true, false, false).is_ok());
+    assert!(cmd::refuse_init_question_off_terminal(&path, false, false, true).is_ok());
+    std::fs::write(&path, "").unwrap();
+    assert!(cmd::refuse_init_question_off_terminal(&path, false, false, false).is_ok());
+    assert!(cmd::refuse_init_question_off_terminal(&path, false, true, false).is_err());
+    // The file that exists gets the two ways on.
+    let exists = cmd::InitFileExists { path: path.clone() };
+    let text = exists.problem().render(crate::human_output::Style::plain());
+    assert!(
+        text.contains("→ min init <name> --session  add a session entry to it"),
+        "{text}"
+    );
+    assert!(text.contains("→ min init --force"), "{text}");
+    assert_eq!(
+        exists.to_string(),
+        format!(
+            "refusing to overwrite existing {} without confirmation; pass --force",
+            path.display()
+        )
+    );
+}
+
+// #4006: `min init <entry>` ends with the next step, and a task gets a
+// placeholder command that says so.
+#[test]
+fn init_appended_entry_names_the_next_step_and_the_placeholder() {
+    assert_eq!(
+        cmd::appended_entry_lines("dev", "session"),
+        ["Next: min session start dev starts a box from it."]
+    );
+    let task = cmd::appended_entry_lines("build", "task");
+    assert_eq!(task.len(), 2);
+    assert!(task[0].contains("placeholder") && task[0].contains("[boxes.build]"));
+    assert_eq!(task[1], "Next: min task run build runs it.");
+    let text = cmd::append_entry_text("", "build", "task").expect("appended");
+    assert!(
+        text.contains(&format!("echo = \"{}\"", cmd::task_placeholder("build"))),
+        "{text}"
+    );
+    // The placeholder loads as a task.
+    let file = mfile::File::from_toml_bytes(text.as_bytes()).expect("the file loads");
+    assert!(file.task("build").is_some(), "{text}");
+}
 
 /// The project folder the dry-run list prints for box `id` on `host`.
 async fn front_root(host: &LocalHost, id: boxes::SessionId) -> String {

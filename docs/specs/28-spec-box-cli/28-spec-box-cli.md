@@ -617,7 +617,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p mfile boxes_task_entries_read_as_tasks
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
     verify: cargo nextest run -p minimal task_type_entry_default_without_action_is_refused_as_a_task
-    <!-- unwanted; `min init <entry> --type task` appends a `[boxes.<entry>]` entry with no action for the person to fill in, so the entry cannot fail the file's load -->
+    <!-- unwanted; an entry with no action, such as one written by hand, cannot fail the file's load. `min init <entry> --type task` appends a placeholder `echo` action for the person to replace (#4006) -->
 
 - **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to the boxes whose type is that type or a type whose built-in root is that type (BOX-059), `min session attach` included (BCLI-032).
   tier:     T0
