@@ -370,7 +370,9 @@ An entry starts or runs by its settings:
 
 The command refuses an entry that does not fit it with exit code 2, before
 any box exists. The error names the setting and the table that set it.
-Where the other command fits the entry, the error names that command.
+Where the other command fits the entry, the error names that command. A
+`pty_enabled` that the entry's built-in type excludes fails with exit code 3
+instead, as [`pty_enabled`](#pty_enabled) says.
 
 A `[boxes.<name>]` entry without `type` has the built-in type `box`. That
 type has no constraints, and its one default is `loadout_mode = "open"`, so
@@ -454,6 +456,13 @@ lists the keys a session applies. `packages`, `patches`, `env_vars`, and
 `lifecycle_hooks` mean the same in an entry as in
 [`[defaults.session]`](#session). [`trusted_cas`](#trusted_cas) is described
 below.
+
+A key that Minimal does not support yet fails with exit code 3 when a table
+that the entry takes its settings from sets it. Those tables are `[defaults]`, `[defaults.<type>]`, the `defaults` of a
+type, a selected loadout and the entry itself. The error names the key and
+the table, and `min box spec <name>` refuses the entry with the same error.
+An `upstream` key fails the same way in any table but the top-level
+`[upstream]`.
 
 #### `pty_enabled` - Whether the box has a terminal {#pty_enabled}
 
