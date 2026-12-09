@@ -457,10 +457,13 @@ lists the keys a session applies. `packages`, `patches`, `env_vars`, and
 [`[defaults.session]`](#session). [`trusted_cas`](#trusted_cas) is described
 below.
 
-A key that Minimal does not support yet fails with exit code 3 when a table
-that the entry takes its settings from sets it. Those tables are `[defaults]`, `[defaults.<type>]`, the `defaults` of a
-type, a selected loadout and the entry itself. The error names the key and
-the table, and `min box spec <name>` refuses the entry with the same error.
+Minimal reserves some box setting names that it does not implement. A
+reserved key fails with exit code 3 when a table that the entry takes its
+settings from sets it. Those tables are `[defaults]`, `[defaults.<type>]`,
+the `defaults` of a type, a selected loadout and the entry itself. The
+error names the key and the table, and says that this release does not
+support the key. `min box spec <name>` refuses the entry with the same
+error.
 An `upstream` key fails the same way in any table but the top-level
 `[upstream]`.
 
