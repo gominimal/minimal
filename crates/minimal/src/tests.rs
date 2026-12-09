@@ -9650,6 +9650,7 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
         hosts(),
         &mut Vec::new(),
         "beta",
+        None,
         async |_client, _request| Err(anyhow::anyhow!("the restart is never sent")),
     )
     .await;
@@ -12435,6 +12436,7 @@ async fn box_restart_until_stopped_restarts_same_id_and_name() {
             vec![alpha.host.clone()],
             &mut out,
             &address,
+            None,
             async |_client, request| {
                 asked.push(request.id);
                 Ok(Errorable::Ok(RestartBoxResponse::Restarted { was_running }))
@@ -12454,6 +12456,46 @@ async fn box_restart_until_stopped_restarts_same_id_and_name() {
             listed_ids_and_names(&alpha.host).await,
             before,
             "{address}: the boxes keep their ids and names"
+        );
+    }
+}
+
+/// BCLI-074, BCLI-009: the restart refusal's hint names the entry the
+/// box's record names. A box whose name was written keeps that name, and
+/// a new box from the entry would ask for it (BCLI-069), so the hint gives
+/// the new run a name of its own. A record with no entry gets no hint,
+/// since no command can be named as written.
+#[test]
+fn restart_lifetime_refusal_names_the_entry_or_no_command() {
+    use boxes::NameOrigin::{Derived, Written};
+    let lead = "The spec of job does not set lifetime = \"until_stopped\", so min box restart \
+                cannot restart it.";
+    assert_eq!(
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Derived, None).to_string(),
+        format!("{lead} Run it again with min box run nightly.")
+    );
+    assert_eq!(
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Written, None).to_string(),
+        format!("{lead} Run it again with min box run nightly --name <new-name>.")
+    );
+    // A box of another project: `-C` runs its own entry, and a root with a
+    // character a shell reads is quoted.
+    let other = paths::HostAbsPath::try_new("/work/api").unwrap();
+    assert_eq!(
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Derived, Some(&other)).to_string(),
+        format!("{lead} Run it again with min box run nightly -C /work/api.")
+    );
+    let spaced = paths::HostAbsPath::try_new("/work/my api's").unwrap();
+    assert_eq!(
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Written, Some(&spaced)).to_string(),
+        format!(
+            "{lead} Run it again with min box run nightly --name <new-name> -C '/work/my api'\\''s'."
+        )
+    );
+    for origin in [Derived, Written] {
+        assert_eq!(
+            cmd::restart_lifetime_refusal("job", None, origin, Some(&other)).to_string(),
+            lead
         );
     }
 }
@@ -12478,9 +12520,14 @@ async fn box_restart_not_until_stopped_exit2_hint_by_lifetime() {
             alpha.stop("job").await;
         }
         let mut out = Vec::new();
-        let err = cmd::restart_box_on_hosts(vec![alpha.host.clone()], &mut out, "job")
-            .await
-            .expect_err("a box that runs to completion does not restart");
+        let err = cmd::restart_box_on_hosts(
+            vec![alpha.host.clone()],
+            &mut out,
+            "job",
+            Some(&alpha.scope()),
+        )
+        .await
+        .expect_err("a box that runs to completion does not restart");
         let refusal = err
             .downcast_ref::<minimald_rpc::RestartRefusal>()
             .unwrap_or_else(|| panic!("a restart refusal: {err:#}"));
@@ -12489,7 +12536,7 @@ async fn box_restart_not_until_stopped_exit2_hint_by_lifetime() {
             refusal.to_string(),
             "The spec of job does not set lifetime = \"until_stopped\", \
              so min box restart cannot restart it. \
-             Run it again with min box run <entry>.",
+             Run it again with min box run default --name <new-name>.",
             "{state}"
         );
         assert_eq!(refusal.kind, minimald_rpc::RestartRefusalKind::Lifetime);
@@ -14011,7 +14058,7 @@ async fn attach_ended_by_restart_names_restart_exit254_through_the_host() {
         );
         let restart = async {
             attached_rx.await.expect("the attach ran");
-            let err = cmd::restart_box_on_hosts(hosts.clone(), &mut Vec::new(), "web")
+            let err = cmd::restart_box_on_hosts(hosts.clone(), &mut Vec::new(), "web", None)
                 .await
                 .expect_err("the harness cannot start the box again");
             assert!(
@@ -18314,6 +18361,14 @@ fn resume_spec(pty: bool, lifetime: Option<&str>) -> serde_json_lenient::Value {
     }
 }
 
+/// [`resume_spec`] for a box made from the entry `entry`, which its record
+/// then names.
+fn resume_spec_for(pty: bool, lifetime: Option<&str>, entry: &str) -> serde_json_lenient::Value {
+    let mut spec = resume_spec(pty, lifetime);
+    spec["entry"] = entry.into();
+    spec
+}
+
 /// The box `verb` attaches to on `hosts`, with the attach that records it
 /// in place of the ssh hand-off. The hand-off is where the host resumes a
 /// stopped or exited box.
@@ -18353,6 +18408,28 @@ async fn refused_by(
     attach_refusal(&err)
 }
 
+/// [`refused_by`] from inside the project whose root is `here`, as the
+/// command's own project.
+async fn refused_here(
+    verb: AttachVerb,
+    hosts: &[LocalHost],
+    address: Option<&str>,
+    here: &paths::HostAbsPath,
+) -> (String, u8) {
+    let err = attach_on_hosts(
+        verb,
+        hosts.to_vec(),
+        address,
+        None,
+        Some(here),
+        true,
+        no_attach,
+    )
+    .await
+    .expect_err("the attach is refused");
+    attach_refusal(&err)
+}
+
 /// BCLI-007: `min box resume --detach` finds a stopped box with a terminal,
 /// and a running box with or without one, which its host then leaves as it
 /// is. A stopped box with no terminal is refused as `min box resume`
@@ -18366,7 +18443,11 @@ async fn resume_detached_finds_stopped_pty_and_running_boxes() {
     let live = alpha.create("live", Some(true)).await;
     let quiet = alpha.create("quiet", Some(false)).await;
     alpha
-        .create_with("job", resume_spec(false, None), CreatingVerb::Task)
+        .create_with(
+            "job",
+            resume_spec_for(false, None, "job"),
+            CreatingVerb::Task,
+        )
         .await;
     alpha.stop("job").await;
     let hosts = vec![alpha.host.clone()];
@@ -18377,20 +18458,27 @@ async fn resume_detached_finds_stopped_pty_and_running_boxes() {
             hosts.clone(),
             Some(address),
             None,
+            None,
         )
         .await
         .unwrap_or_else(|err| panic!("{address}: {err:#}"));
         assert_eq!(target.box_id, id, "{address}");
         assert_eq!(target.label, address);
     }
-    let err = attach_target(AttachVerb::BoxResumeDetached, hosts, Some("job"), None)
-        .await
-        .expect_err("a stopped box with no terminal does not resume");
+    let err = attach_target(
+        AttachVerb::BoxResumeDetached,
+        hosts,
+        Some("job"),
+        None,
+        Some(&alpha.scope()),
+    )
+    .await
+    .expect_err("a stopped box with no terminal does not resume");
     let (message, code) = attach_refusal(&err);
     assert_eq!(code, 2, "{message}");
     assert_eq!(
         message,
-        "job has no terminal to resume.\nRun it again with min box run <entry>."
+        "job has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
     );
     assert_eq!(address_state(&alpha.host, "web").await, "stopped");
     assert_eq!(address_state(&alpha.host, "live").await, "running");
@@ -18669,6 +18757,7 @@ async fn resume_name_conflict_exit2_names_holder() {
         hosts.to_vec(),
         Some(&id),
         None,
+        None,
     )
     .await
     .expect_err("the detached resume is refused");
@@ -18704,24 +18793,52 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
         )
         .await;
     let job = alpha
-        .create_with("job", resume_spec(false, None), CreatingVerb::Task)
+        .create_with(
+            "job",
+            resume_spec_for(false, None, "job"),
+            CreatingVerb::Task,
+        )
+        .await;
+    // A record that names no entry: no command can be named as written,
+    // so the refusal says only why.
+    alpha
+        .create_with("loose", resume_spec(false, None), CreatingVerb::Task)
         .await;
     alpha.stop("agent").await;
     alpha.stop("job").await;
+    alpha.stop("loose").await;
     let hosts = [alpha.host.clone()];
 
-    for verb in [AttachVerb::BoxAttach, AttachVerb::BoxResume] {
+    for verb in [
+        AttachVerb::BoxAttach,
+        AttachVerb::BoxResume,
+        AttachVerb::BoxResumeDetached,
+    ] {
         let (message, code) = refused_by(verb, &hosts, Some("agent"), None).await;
         assert_eq!(code, 2, "{verb:?}: {message}");
         assert_eq!(
             message,
-            "agent has no terminal to resume.\nRestart it with min box restart agent."
+            "agent has no terminal, so it cannot resume.\nRestart it with min box restart agent."
         );
-        let (message, code) = refused_by(verb, &hosts, Some("job"), None).await;
+        let (message, code) = refused_here(verb, &hosts, Some("job"), &alpha.scope()).await;
         assert_eq!(code, 2, "{verb:?}: {message}");
         assert_eq!(
             message,
-            "job has no terminal to resume.\nRun it again with min box run <entry>."
+            "job has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
+        );
+        let (message, code) = refused_by(verb, &hosts, Some("loose"), None).await;
+        assert_eq!(code, 2, "{verb:?}: {message}");
+        assert_eq!(message, "loose has no terminal, so it cannot resume.");
+        // From outside the box's project, the hint runs the box's own entry
+        // with -C, not an entry of the same name where the command runs.
+        let (message, _) = refused_by(verb, &hosts, Some("job"), None).await;
+        assert_eq!(
+            message,
+            format!(
+                "job has no terminal, so it cannot resume.\nRun it again with min box run job \
+                 --name <new-name> -C {}.",
+                alpha.scope().as_str()
+            )
         );
     }
 
@@ -18731,11 +18848,14 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
     let running = alpha.create("job-b", Some(true)).await;
     rename_stored_record(&state, running, "job");
     let id = job.to_string();
-    let (message, code) = refused_by(AttachVerb::BoxResume, &hosts, Some(&id), None).await;
+    let (message, code) =
+        refused_here(AttachVerb::BoxResume, &hosts, Some(&id), &alpha.scope()).await;
     assert_eq!(code, 2, "{message}");
     assert_eq!(
         message,
-        format!("{id} has no terminal to resume.\nRun it again with min box run <entry>.")
+        format!(
+            "{id} has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
+        )
     );
     assert_eq!(address_state(&alpha.host, "agent").await, "stopped");
     assert_eq!(shown_record(&alpha.host, job).await.state, "stopped");
@@ -18917,10 +19037,7 @@ async fn session_attach_non_pty_reports_box_attach_refusal() {
     );
     assert_eq!(
         stopped,
-        (
-            "worker has no terminal to resume.\nRun it again with min box run <entry>.".to_owned(),
-            2
-        )
+        ("worker has no terminal, so it cannot resume.".to_owned(), 2)
     );
 }
 
@@ -24336,7 +24453,7 @@ async fn retained_box_management_end_to_end() {
     let mut asked = Vec::new();
     let mut out = Vec::new();
     let restarted =
-        cmd::restart_box_on_hosts_with(hosts(), &mut out, "api", async |_client, request| {
+        cmd::restart_box_on_hosts_with(hosts(), &mut out, "api", None, async |_client, request| {
             asked.push(request.id);
             Ok(Errorable::Ok(RestartBoxResponse::Restarted {
                 was_running: true,
@@ -25765,16 +25882,23 @@ async fn start_attach_resume_end_to_end() {
         )
         .await;
     alpha
-        .create_with("job", resume_spec(false, None), CreatingVerb::Task)
+        .create_with(
+            "job",
+            resume_spec_for(false, None, "job"),
+            CreatingVerb::Task,
+        )
         .await;
     alpha.stop("agent").await;
     alpha.stop("job").await;
     for (address, next) in [
         ("agent", "Restart it with min box restart agent."),
-        ("job", "Run it again with min box run <entry>."),
+        (
+            "job",
+            "Run it again with min box run job --name <new-name>.",
+        ),
     ] {
         for verb in [AttachVerb::BoxAttach, AttachVerb::BoxResume] {
-            let (message, code) = refused_by(verb, &hosts(), Some(address), None).await;
+            let (message, code) = refused_here(verb, &hosts(), Some(address), &alpha.scope()).await;
             ran.push(
                 &format!("min {} {address}", verb.name()),
                 b"",
@@ -25784,7 +25908,7 @@ async fn start_attach_resume_end_to_end() {
             assert_eq!(code, 2, "{ran}");
             assert_eq!(
                 message,
-                format!("{address} has no terminal to resume.\n{next}"),
+                format!("{address} has no terminal, so it cannot resume.\n{next}"),
                 "{ran}"
             );
         }
