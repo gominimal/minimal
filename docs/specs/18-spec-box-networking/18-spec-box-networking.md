@@ -5,7 +5,7 @@ owner: norrietaylor
 epic: gominimal/inbox#646
 arch: https://github.com/gominimal/arch/blob/8640f85e193d11b8feb1ae64a0d4db287e67f064/specs/networking/deployment-and-egress-gateway.md
 arch_sha: "8640f85e193d11b8feb1ae64a0d4db287e67f064"
-updated: 2026-11-10
+updated: 2026-12-08
 ---
 
 # NET — Box networking on the local host: preview by name and bounded egress
@@ -222,7 +222,7 @@ box that holds it returns to `running`. These terms follow the decision in
     tier:   T0
     verify: cargo nextest run -p minimald abrupt_client_loss_keeps_task
     <!-- S1b-2c; prose 10; unwanted; client loss splits on the PTY, not on the verb: a lost PTY attach is a detach; in this tree the entrypoint is the session's shell -->
-  - IF the client of a non-PTY exec (`min box exec`, and the `min task run` command it carries) is lost abruptly THEN THE SYSTEM SHALL end the command that exec spawned and keep the box running; a box created for that run then ends under NET-131.
+  - IF the client of a non-PTY exec (`min box exec`) is lost abruptly THEN THE SYSTEM SHALL end the command that exec spawned and keep the box running. The client of a non-detached run is the stdio of the box's entrypoint, and losing it ends only the relay.
     tier:   T0
     verify: cargo nextest run -p minimald lost_exec_client_kills_only_its_own_process
     <!-- S1b-2c; unwanted; a pty-req on the exec channel is refused at the channel, so no exec in this tree runs with a PTY and the rule as scoped is the shipped behaviour; the PTY exec the architecture defines is a re-attachable attach and falls under the sub-requirement above -->
@@ -231,10 +231,10 @@ box that holds it returns to `running`. These terms follow the decision in
     verify: cargo nextest run -p minimald box_has_no_idle_stop
     <!-- S1b-2c; ubiquitous within the WHILE; the idle and stop policy is the client's (Design reasoning); a declared execution timeout is the client's policy, set at creation, and is not built here; "end" is this tree's destroy, and the architecture retains a completed box's record until reaped so a wait can read the exit code after the client is gone -->
 
-- **NET-131** WHILE a box was created for a non-detached run, WHEN the run's command exits THE SYSTEM SHALL end the box, whether or not the client that started the run is still present.
+- **NET-131** WHILE a box was created for a non-detached run, WHEN the box's entrypoint returns THE SYSTEM SHALL end the box, whether or not the client that started the run is still present.
   tier:     T0
   verify:   cargo nextest run -p minimald run_box_ends_when_its_run_ends
-  <!-- S1b-2c; event-driven within the WHILE; `min task run` creates a session for the run, execs the task into it, and today destroys it from the client; the destroy moves to the daemon side of the exec's exit so a lost client strands no session; the abandoned-launch reap covers only un-finalized sessions and does not reach this case -->
+  <!-- S1b-2c; event-driven within the WHILE; the run's command is the box's entrypoint, so the box ends on the box host when it returns and a lost client strands no box; the abandoned-launch reap covers only un-finalized boxes and does not reach this case -->
 
 - **NET-143** WHEN an activation targets a host whose user-namespace verdict refuses the sandbox THE SYSTEM SHALL fail the activation before the session is created, name the cause, exit non-zero, and leave no session behind.
   tier:     T0

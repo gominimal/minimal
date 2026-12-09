@@ -197,7 +197,9 @@ fn generate_mfile(
         content.push('\n');
     }
 
-    content.push_str("[defaults.task]\n");
+    // The project-wide state key: every box of the project shares one
+    // `/state` (BOX-051).
+    content.push_str("[defaults]\n");
     content.push_str("state_key = \"dev\"\n");
     content.push('\n');
     content.push_str("[defaults.session] # min session attach\n");
@@ -549,22 +551,22 @@ mod tests {
         let out = generate_mfile(None, &origin, cwd.path());
         let doc: toml_edit::DocumentMut = out.parse().expect("the generated file parses");
 
-        // The legacy tables that mfile reads with a hint: a top-level
-        // [session], and a state_key or profile key directly under [defaults].
+        // The legacy table that mfile reads with a hint: a top-level
+        // [session]. The project-wide state key is under [defaults], and
+        // [defaults] carries no other plain key.
         assert!(
             doc.get("session").is_none(),
             "no top-level [session]:\n{out}"
         );
         let defaults = doc["defaults"].as_table().expect("[defaults] is a table");
         assert!(
-            defaults.iter().all(|(_, v)| v.is_table()),
-            "no plain key under [defaults]:\n{out}"
+            defaults
+                .iter()
+                .all(|(k, v)| v.is_table() || k == "state_key"),
+            "no other plain key under [defaults]:\n{out}"
         );
-        assert_eq!(
-            doc["defaults"]["task"]["state_key"].as_str(),
-            Some("dev"),
-            "{out}"
-        );
+        assert_eq!(doc["defaults"]["state_key"].as_str(), Some("dev"), "{out}");
+        assert!(doc["defaults"].get("task").is_none(), "{out}");
         let packages: Vec<_> = doc["defaults"]["session"]["packages"]
             .as_array()
             .expect("packages is an array")

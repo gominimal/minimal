@@ -39,7 +39,10 @@ pub use mfile_search_strategy::MFileSearchStrategy;
 mod project_setup;
 pub use project_setup::ProjectSetup;
 
-pub use env::{Env, PatchHome, WdLayout, interpolate_task_strings, task_arg_env};
+pub use env::{
+    Env, PatchHome, RunCommand, RunCommandError, WdLayout, interpolate_task_strings,
+    session_patch_error, session_patch_mappings, task_arg_env, task_run_command,
+};
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 
@@ -1117,6 +1120,62 @@ impl Context {
         .await
     }
 
+    /// The durable `/state` directory of task `name` for state key `key`,
+    /// keyed on the state root when one is set, else on the project's
+    /// directory. `key` must be non-empty. The refusals name the task and
+    /// where its state key is set.
+    pub fn task_state_dir(&self, name: &str, key: &str) -> Result<PathBuf, Error> {
+        self.state_key_dir(key).map_err(|refused| match refused {
+            // The file's load refuses such a key, so this is a key handed
+            // in some other way: name the task and where the key is set.
+            StateKeyDirError::NotOneName(reason) => Error::Other(anyhow!(
+                "Task `{name}` has the state key {key:?}, and {reason}. Set \
+                 `state_key` on the task or in `[defaults.task]` to one directory \
+                 name, such as \"dev\"."
+            )),
+            // The key is one directory name, so the state directory's path
+            // failed to resolve: a symlink on it, or a path that cannot be read.
+            // The reason follows a colon, so each of its three forms ("resolves
+            // to ..., which is outside the state base ...", "cannot resolve the
+            // state base ...", "cannot resolve ... under the state base ...")
+            // reads as a statement of its own.
+            StateKeyDirError::Unusable(reason) => Error::Other(anyhow!(
+                "The state directory for task `{name}` and state key {key:?} cannot be used: \
+                 {reason}. Check that path for a symlink or a permission problem, then \
+                 run the task again."
+            )),
+            StateKeyDirError::NoLocation => Error::Other(anyhow!(
+                "cannot determine state directory for state key {key:?}: \
+                 the location of the minimal file on disk is unknown"
+            )),
+        })
+    }
+
+    /// The durable directory that backs `/state` for state key `key`,
+    /// keyed on the state root when one is set, else on the project's
+    /// directory. `key` must be non-empty.
+    ///
+    /// # Errors
+    ///
+    /// [`StateKeyDirError`], which says why the key gives no directory.
+    pub fn state_key_dir(&self, key: &str) -> Result<PathBuf, StateKeyDirError> {
+        let mfile = self.minimal_file();
+        durable_state_dir(
+            mfile,
+            key,
+            self.daemon.config.state_base_dir(),
+            self.state_root(),
+        )
+        .map_err(|reason| {
+            if mfile::File::validate_state_component(key).is_err() {
+                StateKeyDirError::NotOneName(reason)
+            } else {
+                StateKeyDirError::Unusable(reason)
+            }
+        })?
+        .ok_or(StateKeyDirError::NoLocation)
+    }
+
     /// Like [`make_env`](Self::make_env) but runs the sandbox under the given
     /// [`sandbox::Network`], so callers (e.g. the minimald task-exec path) can
     /// give a task the same network as its session rather than always the
@@ -1147,8 +1206,6 @@ impl Context {
         home: PatchHome,
         wd_layout: WdLayout,
     ) -> Result<env::Env<'a>, Error> {
-        let mfile = self.minimal_file();
-
         let mut temp_dirs = vec![];
         let wd = if let Some(wd) = wd {
             wd
@@ -1156,40 +1213,7 @@ impl Context {
             self.repo_dir()?.to_path_buf()
         };
         let state_base_dir = match state_key {
-            Some(key) if !key.is_empty() => durable_state_dir(
-                mfile,
-                key,
-                self.daemon.config.state_base_dir(),
-                self.state_root(),
-            )
-            .map_err(|reason| {
-                // The file's load refuses such a key, so this is a key handed
-                // in some other way: name the task and where the key is set.
-                if mfile::File::validate_state_component(key).is_err() {
-                    return Error::Other(anyhow!(
-                        "Task `{name}` has the state key {key:?}, and {reason}. Set \
-                         `state_key` on the task or in `[defaults.task]` to one directory \
-                         name, such as \"dev\"."
-                    ));
-                }
-                // The key is one directory name, so the state directory's path
-                // failed to resolve: a symlink on it, or a path that cannot be read.
-                // The reason follows a colon, so each of its three forms ("resolves
-                // to ..., which is outside the state base ...", "cannot resolve the
-                // state base ...", "cannot resolve ... under the state base ...")
-                // reads as a statement of its own.
-                Error::Other(anyhow!(
-                    "The state directory for task `{name}` and state key {key:?} cannot be used: \
-                     {reason}. Check that path for a symlink or a permission problem, then \
-                     run the task again."
-                ))
-            })?
-            .ok_or_else(|| {
-                Error::Other(anyhow!(
-                    "cannot determine state directory for state key {key:?}: \
-                     the location of the minimal file on disk is unknown"
-                ))
-            })?,
+            Some(key) if !key.is_empty() => self.task_state_dir(name, key)?,
             _ => {
                 let tmp = self.daemon.cache.temp_dir().map_err(|e| {
                     Error::Other(
@@ -1717,6 +1741,21 @@ fn detach_array_close(arr: &mut Array) -> String {
     tail[..i].trim_end().to_owned()
 }
 
+/// Why a state key gives no durable `/state` directory
+/// ([`Context::state_key_dir`]). Each variant carries the state
+/// directory's own reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateKeyDirError {
+    /// The key is not one directory name.
+    NotOneName(String),
+    /// The key is one directory name, and its directory's path does not
+    /// resolve under the state base: a symlink on it, or a path that
+    /// cannot be read.
+    Unusable(String),
+    /// The project's `minimal.toml` has no location on disk.
+    NoLocation,
+}
+
 /// The durable state directory for `state_key`: keyed on `state_root` when
 /// one is set, else on the directory `mfile` was read from. `None` when
 /// neither is known. An error when the state key is not a single directory
@@ -1923,6 +1962,26 @@ mod tests {
             "{msg}"
         );
         assert!(!msg.contains("Choose a state key"), "{msg}");
+    }
+
+    /// `task_state_dir` resolves the directory `make_env` backs `/state`
+    /// with, and refuses a bad key with `make_env`'s text.
+    #[tokio::test]
+    async fn task_state_dir_is_the_directory_make_env_uses() {
+        let (state, cache) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut ctx = fakerepo_context(state.path(), cache.path());
+        let base = ctx.daemon.config.state_base_dir();
+        let expected = durable_state_dir(ctx.minimal_file(), "dev", base, ctx.state_root())
+            .unwrap()
+            .expect("fakerepo's minimal file has a directory");
+        assert_eq!(ctx.task_state_dir("build", "dev").unwrap(), expected);
+
+        for key in ["..", "a/b"] {
+            assert_eq!(
+                ctx.task_state_dir("build", key).unwrap_err().to_string(),
+                make_env_refusal(&mut ctx, key).await
+            );
+        }
     }
 
     /// NET-155: a context made for a box carries the box's build boxes,

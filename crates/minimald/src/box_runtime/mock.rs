@@ -12,13 +12,11 @@ pub(crate) struct MockBackend {
 impl MockBackend {
     /// Translates a plain process status into the shape `hakoniwa` reports, so
     /// the host cannot tell a mock reap from a sandboxed one: a signalled
-    /// process has no exit code of its own and carries the container's 125.
-    ///
-    /// The report's `code` is unchanged from what this mock always returned, so
-    /// the reap value every existing test asserts on is untouched.
+    /// process has no exit code of its own and carries the container's 125,
+    /// as its report's `code` and as its reason's.
     fn report(s: std::process::ExitStatus) -> ExitReport {
         use std::os::unix::process::ExitStatusExt;
-        let code = s.code().unwrap_or(-1);
+        let code = s.code().unwrap_or(125);
         let reason = match s.signal() {
             Some(sig) => ExitReason {
                 code: 125,

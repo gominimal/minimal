@@ -25,7 +25,7 @@ locked_commit = "d39aaaa581f983d6b3ba5eaaf383485a602f37f0"
 use = "pnpm"
 build_packages = ["railway"]
 
-[defaults.task]
+[defaults]
 state_key = "dev"
 
 [defaults.session]
@@ -192,8 +192,9 @@ A service that has a secret also gives the box that secret, as a
 a broker grant. For a token you store with `min secret set`, it is a
 reference to the item named for the service in your system's secret store.
 The `github` service, in the box's own `uses` or a loadout's, adds the GitHub
-token only to a session box. You create that box after `min auth login`, and a Box Egress
-Proxy must serve it. A task box does not get the token. Without it, the box still gets GitHub's hosts
+token to a box you create after `min auth login`. A Box Egress Proxy must
+serve the box, as one does on a VM-backed host with `host_ip` egress. A task
+box's command then gets the token. Without it, the box still gets GitHub's hosts
 and starts. When git in it then needs a GitHub credential, git says how a new box
 gets one. A `[secrets]` grant you declare still needs the sign-in.
 A `broker` or `store` entry for that variable in `[secrets]` takes the
@@ -208,12 +209,20 @@ uses = ["claude-code", "github"]
 ```
 
 ```toml
-[defaults.task]
+[defaults]
 state_key = "<state key>"  # optional
 ```
 
-When set, `defaults.task.state_key` sets a state key on all tasks that do not
-set `state_key`.
+`state_key` under `[defaults]` names one state key for the whole project.
+Every box of the project takes it: sessions, tasks and the entries of `[boxes]`. `min init`
+writes `state_key = "dev"` there. A box that sets its own
+[`state_key`](./tasks.md#state_key) takes its own key, and so does a box
+whose `[defaults.<type>]` sets one, such as `[defaults.task]` for tasks.
+
+All the boxes that name the same key share one `/state` directory. Each of
+them reads and writes it while the others run, so one box can change what
+another box reads from `/state`. A box that sets `state_key = ""` gets a
+`/state` of its own.
 
 `[defaults.session]` is described [below](#session).
 
@@ -371,6 +380,7 @@ A session entry applies these keys:
 | `network` | The box's network mode and its egress and ingress rules. See [`[defaults]`](#defaults) |
 | `secrets` | Variables whose sealed values come from the credential broker or your secret store. See [`min secret`](./cli-min.md#secret-set-secret-list-and-secret-rm) |
 | `exec_enabled` | `false` stops `min box exec` from running a command in the box. It can also go under `[io]` |
+| `state_key` | One directory name, such as `dev`. Its durable directory backs the box's `/state` and outlives the box. Boxes of the project that name the same key share one `/state` directory, as [tasks](./tasks.md#state_key) do. Sessions share it too, and so do the state directories of each box's packages. Each of those boxes can write to it. No box is its only writer, so one box can change what another reads from it. A key that is not one directory name stops the box from starting |
 | `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
 
 A session box always has a terminal, and its first process is its login
@@ -415,8 +425,14 @@ reference says. Another `network` key in a layer the task expands from,
 `[defaults]` included, refuses its run with exit code 3, so put a key meant
 only for sessions in `[defaults.session]`. An `ingress` does not refuse the
 run when a more specific table sets `mode = "none"`, or when the run uses
-`--network none`, because that mode clears it. A task takes its `timeout`
-from its own entry table, as [`timeout`](#timeout) says.
+`--network none`, because that mode clears it. A task's box takes its
+[`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
+the task expands from, `[defaults]` included, and the task's own table wins.
+A `lifetime` other than `until_complete` in any of those layers refuses the
+task's run with exit code 2, before any box exists. `min box start <task>`
+starts such a task. To run it with `min task run`, set
+`lifetime = "until_complete"` in the task's own table, or remove `lifetime`
+from each layer that sets another value.
 `min box start` refuses an entry of another built-in type, or of a type
 that extends one, with exit code 2. An entry whose type does not resolve,
 or that has no `type`, is invalid configuration: a start refuses it with
@@ -459,9 +475,8 @@ refuses the entry with the same error.
 #### `timeout` - How long a box runs {#timeout}
 
 `timeout` sets how long a box can run. Set it in `[defaults]`,
-`[defaults.session]` or a session entry for a session. Set it in a task's own `[tasks.<name>]` or `[boxes.<name>]` table
-for a task. In this release, a task does not read `timeout` from
-`[defaults]`, `[defaults.task]` or its type's `defaults` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
+`[defaults.<type>]`, such as `[defaults.session]` or `[defaults.task]`, a
+type's `defaults`, or the entry's own table. The entry's own table wins:
 
 ```toml
 [defaults.session]
@@ -770,7 +785,6 @@ hint.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-| `state_key` under `[defaults]` | the same key under [`[defaults.task]`](#defaults) |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |

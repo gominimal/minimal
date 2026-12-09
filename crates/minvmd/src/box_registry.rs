@@ -3767,6 +3767,9 @@ enum BoxEnd {
     /// A reconcile found a host_ip box the VM no longer lists: the in-VM
     /// daemon destroyed it with no retire from a client (BEP-043).
     HostIpGuestDestroy,
+    /// The in-VM daemon reported that a box that runs to completion ended:
+    /// its run returned, or its start failed. The box keeps its record.
+    RunEnded,
 }
 
 impl BoxEnd {
@@ -3777,6 +3780,7 @@ impl BoxEnd {
             Self::Destroy => "the destroy completed",
             Self::HostIpRetire => "the box was destroyed",
             Self::HostIpGuestDestroy => "the VM destroyed the box",
+            Self::RunEnded => "the box's run ended",
         }
     }
 }
@@ -7607,6 +7611,52 @@ impl BoxRegistry {
             .ports
             .retain(|reported| !(reported.port == port && reported.proto == proto));
         Some(Arc::clone(record))
+    }
+
+    /// Revokes the credentialed lane of the box `box_id` at the Box Egress
+    /// Proxy, as a destroy does, when the in-VM daemon reports that the box
+    /// ran to its end (BEP-043): an own-address box whose row declares a
+    /// credentialed upstream, or a `host_ip` box admitted with one. The row
+    /// and the box's ids stay, for the box's later destroy. Answers whether
+    /// a revocation was sent; an id this host holds no lane for sends none.
+    pub fn revoke_ended_run(&self, box_id: BoxId) -> bool {
+        let Some(path) = self.proxy_control.as_deref() else {
+            return false;
+        };
+        let own_address = self
+            .rows
+            .read()
+            .expect("the row lock is never held across a panic, so it cannot be poisoned")
+            .values()
+            .any(|record| {
+                !record.is_task_row()
+                    && record.box_id() == box_id
+                    && record.declares_credentialed_upstream()
+            });
+        let credentialed = own_address
+            || {
+                let session = boxes::SessionId::from_bytes(box_id);
+                let resident = self
+                    .host_ip_boxes
+                    .read()
+                    .expect("the resident host_ip boxes' lock is never held across a panic");
+                resident
+                    .boxes
+                    .get(&session)
+                    .or_else(|| resident.dormant.get(&session))
+                    .is_some_and(|rules| rules.declares_credentialed_upstream())
+            }
+            || self.host_ip_id_set().credentialed.contains(&box_id);
+        if !credentialed {
+            return false;
+        }
+        spawn_revocation(
+            path.to_path_buf(),
+            Arc::clone(&self.proxy_forgets),
+            box_id,
+            BoxEnd::RunEnded,
+        );
+        true
     }
 
     /// The live row registered under `name` (the read-only row verb's
@@ -17598,6 +17648,49 @@ mod tests {
             ],
             "the destroy of the stopped box revokes its id"
         );
+    }
+
+    // BEP-043: the guest's report that a grant box's run ended revokes the
+    // box's id at the proxy, as a destroy does, and keeps its id. An id the
+    // host holds no credentialed lane for sends nothing.
+    #[test]
+    fn an_ended_run_of_a_grant_box_revokes_its_id() {
+        let registry = BoxRegistry::new(SUBNET);
+        let id = registry
+            .register_host_ip_box_as("ran", [0x5c; 16])
+            .expect("no record holds the id");
+        let plain = registry
+            .register_host_ip_box_as("plain", [0x5d; 16])
+            .expect("no record holds the id");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let server = stub_control(&path, &["{\"ok\":true}\n", "{\"ok\":true}\n"]);
+        let wired = registry.clone().with_proxy_control(Some(path));
+        assert!(wired.admit_host_ip_box_with_lane(boxes::SessionId::from_bytes(id), None, true));
+        assert!(wired.admit_host_ip_box_with_lane(
+            boxes::SessionId::from_bytes(plain),
+            None,
+            false
+        ));
+
+        assert!(!wired.revoke_ended_run(plain), "a box with no lane");
+        assert!(
+            !wired.revoke_ended_run([0x5e; 16]),
+            "an id the host never minted"
+        );
+        assert!(wired.revoke_ended_run(id));
+        assert!(revocation_spawned(id), "the ended run revokes");
+        assert!(!revocation_spawned(plain));
+        let hex = "5c".repeat(16);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                serde_json::json!({"op": "revoke_box", "box_id": hex}),
+                serde_json::json!({"op": "forget_box", "box_id": hex}),
+            ],
+            "the ended run revokes its id"
+        );
+        assert!(wired.holds_host_ip_id(id), "the ended box keeps its id");
     }
 
     // BEP-043: a grant box the guest stopped has its rules set aside by a

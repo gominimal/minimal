@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 
 # BCLI — The box grammar (`min box`, the type nouns, and the migration from the session verbs)
@@ -132,6 +132,35 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- unwanted; the architecture's `min box run` line (L469) and paragraph (L494), on and off a TTY alike -->
     tier:   T0
     verify: cargo nextest run -p minimal run_pty_entry_exit2_hints_box_start
+  - IF a run's arguments do not match the task's `args` schema THEN THE SYSTEM SHALL fail with exit 2 before it creates a box, and create nothing. WHERE the task declares no `args` schema THE SYSTEM SHALL ignore the extra words.
+    tier:   T0
+    verify: cargo nextest run -p minimal task_run_refuses_a_bad_argument_before_create
+    <!-- unwanted; the argument check reads only the host's `minimal.toml`, so it runs before any box exists -->
+  - IF the entry's task sets `cmdcmd`, which the load refuses (BOX-076), or its command is empty or does not evaluate, THEN THE SYSTEM SHALL fail with exit 3, name the task, and create nothing.
+    tier:   T0
+    verify: cargo nextest run -p minimal task_run_refuses_a_task_with_no_command_before_create
+    verify: cargo nextest run -p minimal task_run_refuses_a_task_whose_command_does_not_evaluate
+  - IF the box's entrypoint is not found THEN THE SYSTEM SHALL end the box `exited` with exit code 127, and the command SHALL exit 127. IF the system finds the entrypoint and cannot execute it THEN THE SYSTEM SHALL end the box `exited` with exit code 126. The command SHALL exit 126.
+    <!-- unwanted; the architecture's exit-code table and its box record paragraph: an entrypoint that cannot be executed leaves an `exited` box with its code, not a failed creation. A program that runs and exits 127 or 126 itself keeps its code, so only the code tells the two apart -->
+    tier:   T0
+    verify: cargo nextest run -p sandbox a_program_that_does_not_exist_exits_127
+    verify: cargo nextest run -p sandbox a_program_that_cannot_be_executed_exits_126
+    verify: ./scripts/session-e2e.sh task_run
+  - IF the box's first process does not start for another reason THEN THE SYSTEM SHALL fail with exit 125 and name the task and the box. It SHALL keep the box with its record `stopped`, with neither exit code nor signal. It SHALL name the kept box and `min box rm <box>`.
+    <!-- unwanted; the architecture's box record paragraph: a start that fails for another reason while the daemon is up leaves the record `stopped` with neither code nor signal, and a `run` returns 125. A patch entry outside `~/` stays exit 3, a refusal for the project's configuration -->
+    tier:   T0
+    verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
+    verify: cargo nextest run -p minimald a_task_launch_refusal_names_the_package_that_did_not_build
+    verify: cargo nextest run -p minimald a_task_launch_refused_for_a_patch_entry_exits_3
+  - WHEN the user interrupts an attached run THE SYSTEM SHALL stop the box, keep its record, and exit with 130.
+    tier:   T0
+    verify: cargo nextest run -p minimal an_interrupted_entrypoint_run_says_it_stops_the_box
+    verify: ./scripts/session-e2e.sh task_run
+    <!-- event-driven; whether the box ends with its run is an argument the run verb passes at creation, not a Box Spec key -->
+  - IF the user interrupts an attached run and the stop does not end THEN THE SYSTEM SHALL name `min box stop <box>` for a box that can still run, and exit with 130.
+    tier:   T0
+    verify: cargo nextest run -p minimal an_interrupted_run_whose_stop_fails_names_box_stop
+    <!-- unwanted; the stop does not end when the box host is out of reach, the stop request fails, the bound passes, or the user interrupts again. One line covers every cause, so it says what can be true, not which cause applied -->
 
 - **BCLI-011** THE SYSTEM SHALL provide `min task run` as the task noun's run verb and remove the previous hidden `min run` that only errored.
   tier:     T0
@@ -192,6 +221,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   verify:   cargo nextest run -p minimal init_scaffolds_entry_shape
   - WHEN `min init` runs with no entry THE SYSTEM SHALL name the session entry of the scaffold `default`.
     <!-- event-driven; BOX-211 gives the bare project name only to the entry `default`, so the first box of a new project is `<project>`. A `minimal.toml` that already declares another session entry keeps it: nothing rewrites an existing file -->
+    tier:   T0
+    verify: cargo nextest run -p minimal init_scaffolds_entry_shape
+  - WHEN `min init` runs with no entry THE SYSTEM SHALL write `state_key = "dev"` under `[defaults]` in the scaffold, so that every box of the project shares one `/state` (BOX-051).
+    <!-- event-driven; `[defaults]` writes no other key, and the scaffold writes no `[defaults.<type>]` table. An entry that sets its own `state_key` keeps its own `/state` -->
     tier:   T0
     verify: cargo nextest run -p minimal init_scaffolds_entry_shape
 
@@ -533,7 +566,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   verify:   cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
   verify:   cargo nextest run -p minimal project_type_entry_starts_by_its_root
   verify:   cargo nextest run -p mfile boxes_task_entries_read_as_tasks
-  <!-- event-driven; the architecture's Addressing: `min task run` narrows the search to entries whose type's built-in root is `task`, and `min box` searches every entry regardless of type. `[tasks.<name>]` is sugar for `type = "task"` (BOX-046), so an entry of a type that extends `task` is declared as `[boxes.<name>]`. The box host reads the task from the project's file too, so the file reads such an entry as a task (BOX-063). This ends the interim refusal of gominimal/minimal#3213 (gominimal/minimal#3996) -->
+  <!-- event-driven; the architecture's Addressing: `min task run` narrows the search to entries whose type's built-in root is `task`, and `min box` searches every entry regardless of type. `[tasks.<name>]` is sugar for `type = "task"` (BOX-046), so an entry of a type that extends `task` is declared as `[boxes.<name>]`. The file reads such an entry as a task (BOX-063). The box's command is read from the project's file on the client when the box is created. This ends the interim refusal of gominimal/minimal#3213 (gominimal/minimal#3996) -->
   - WHEN `min task run <entry>`, `min box run <entry>` or `min box start <entry>` runs an entry whose project Box Type's defaults set `network` THE SYSTEM SHALL send the create request with the network that BOX-064's layers resolve, the type's defaults under the entry's own tables and the command line's override flags (BCLI-024), as BOX-233 states, and the stored spec SHALL carry it.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
@@ -544,7 +577,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_an_unapplied_type_network_key
     verify: cargo nextest run -p minimal task_box_network_refuses_a_network_key_a_task_does_not_apply
-    <!-- unwanted; architecture.md line 1443 and gominimal/minimal#3671: a task box applies only those keys today, so another key the entry expands from is refused rather than dropped. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409) -->
+    <!-- unwanted; architecture.md line 1443 and gominimal/minimal#3671: a task box applies only those keys today, so another key the entry expands from is refused rather than dropped. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409). The refusal stays until a task box applies every network key -->
     - IF that key is `ingress`, and a more specific table sets `mode = "none"` or the command runs with `--network none`, THEN THE SYSTEM SHALL not fail for it, since that mode clears the `ingress` of every earlier layer.
       tier:   T0
       verify: cargo nextest run -p minimal box_spec_keeps_earlier_network_egress_until_mode_none
@@ -553,7 +586,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF `min task run`, `min box run` or `min box start` names an entry whose type is a project Box Type with the built-in root `task`, and `[defaults.<type>]` or the defaults of a project Box Type in its type chain set `env_vars` or `patches`, THEN THE SYSTEM SHALL fail with exit 3, name the key, the table and the entry to set it in, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_its_type_env_vars_and_patches
-    <!-- unwanted; a task box takes its variables and patches from its own entry table, which the box host reads when the task runs, so a type's values would be dropped in silence. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
+    <!-- unwanted; a task box takes its variables and patches from its own entry table, so a type's values would be dropped in silence. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
   - IF `min task run` or `min box run` names an entry of a `[box_types]` type, and a `[box_types]` type does not resolve, THEN THE SYSTEM SHALL fail with exit 3 and the first such error, as BCLI-089 states for a start, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
@@ -846,7 +879,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 **A bare `start` picks `default`, else the only entry.** The architecture states this rule (gominimal/arch#124). `min session start` with no entry starts the `default` session entry, else the only session entry (BCLI-071). `min box start` with no entry starts the `default` entry, whatever its type, else the only entry (BCLI-072). Entry names are unique across a project (BOX-046), so at most one entry has the name `default`. More than one candidate is exit 2 listing them. `min box start` picks by name and never by type, as design principle 8 requires, and the preference for sessions lives in the type noun. A project with no session entry has BOX-165's implicit `default`, so bare `min session start` keeps working for every `[session]`-only project. A non-session `default` entry blocks the implicit one, and bare `min session start` then fails with exit 2 naming the fix.
 
-**An entry starts by its type's built-in root.** The architecture narrows a type noun's search to the entries whose type's built-in root is that type. So an entry of a project Box Type that extends `session` is a session entry: `min session start` and `min box start` start it, and its box takes the network, terminal and lifetime of its expanded spec (BCLI-089). Branching on the root, not the type's name, keeps one start path per root. The root's constraints fix whether the box has a terminal, which is how the two paths differ. Before this amendment, `min box start` and `min session start` refused every entry of a project Box Type, so a type's defaults reached `min box spec <entry>` but no box. An entry whose type extends `task` is declared as `[boxes.<name>]`, since `[tasks.<name>]` always has the type `task`. So `min task run`, `min box run` and `min box start` read a `[boxes.<name>]` entry of the `task` root as a task, and the box host, which reads the task from the same file, does too (BCLI-090). The box records its entry's own type (BOX-001), and the type nouns' `list`, `attach`, `logs`, `stop` and `rm` cover the boxes of the types that extend the noun (BCLI-030). The architecture's Type nouns paragraph filters each noun to boxes of that type, and gominimal/arch#217 corrects it.
+**An entry starts by its type's built-in root.** The architecture narrows a type noun's search to the entries whose type's built-in root is that type. So an entry of a project Box Type that extends `session` is a session entry: `min session start` and `min box start` start it, and its box takes the network, terminal and lifetime of its expanded spec (BCLI-089). The CLI's start and run commands create a box through one path. The root decides what the command does once the box is active, and its constraints fix whether the box has a terminal. Before this amendment, `min box start` and `min session start` refused every entry of a project Box Type, so a type's defaults reached `min box spec <entry>` but no box. An entry whose type extends `task` is declared as `[boxes.<name>]`, since `[tasks.<name>]` always has the type `task`. So `min task run`, `min box run` and `min box start` read a `[boxes.<name>]` entry of the `task` root as a task (BCLI-090). The box records its entry's own type (BOX-001), and the type nouns' `list`, `attach`, `logs`, `stop` and `rm` cover the boxes of the types that extend the noun (BCLI-030). The architecture's Type nouns paragraph filters each noun to boxes of that type, and gominimal/arch#217 corrects it.
 
 **`min host stop` stops the boxes first.** BCLI-049 stops each running box as BOX-013 defines, then the daemon. `--force` forces both. So a host shuts down in one step. Each stopped PTY box can resume later, and an `until_stopped` box comes back with `min box restart`. The architecture's `host stop` paragraph says every record resumes later, and gominimal/arch#148 corrects it. Refusing while any box runs makes the caller stop each box by hand first, for no gain in safety. A record left `running` by a daemon that did not get to stop it becomes `stopped` on restart (BOX-154).
 

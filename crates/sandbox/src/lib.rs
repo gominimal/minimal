@@ -457,6 +457,10 @@ pub struct Container {
     /// hakoniwa by path, sorted by where they land (inbox#1152; see the
     /// `session_bind` module).
     session_binds: Vec<session_bind::SessionBind>,
+    /// The status a command from this container exits with when a setup
+    /// step of its pre-exec closure fails, so its program never started.
+    /// Set by [`Container::set_unstarted_program_code`].
+    unstarted_code: i32,
 }
 
 /// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
@@ -511,6 +515,15 @@ impl Container {
     /// program runs.
     pub fn set_session_leader_without_terminal(&mut self) {
         self.new_session = true;
+    }
+
+    /// Makes each command from this container exit with `code`, rather
+    /// than [`UNSTARTED_PROGRAM_CODE`], when a step before the exec of its
+    /// program fails. A failed exec exits 127 or 126 as
+    /// [`exec_failure_code`] says, and a program that starts and exits with
+    /// any code keeps that code.
+    pub fn set_unstarted_program_code(&mut self, code: i32) {
+        self.unstarted_code = code;
     }
 
     /// Holds the program of every command this container spawns at a start
@@ -616,6 +629,7 @@ impl Container {
             self.start_gate.clone(),
             self.new_session,
             self.session_binds.clone(),
+            self.unstarted_code,
         )?;
 
         Ok(command)
@@ -1398,6 +1412,7 @@ fn install_box_credentials(
     start_gate: Option<PathBuf>,
     new_session: bool,
     session_binds: Vec<session_bind::SessionBind>,
+    unstarted_code: i32,
 ) -> Result<(), Error> {
     let program = command.get_program().to_string();
     let args = command.get_args();
@@ -1449,6 +1464,7 @@ fn install_box_credentials(
                 start_gate.as_deref(),
                 new_session,
                 &session_binds,
+                unstarted_code,
             )
         })
     };
@@ -1633,7 +1649,12 @@ fn exec_box_program(
     start_gate: Option<&Path>,
     new_session: bool,
     session_binds: &[session_bind::SessionBind],
+    unstarted_code: i32,
 ) -> ! {
+    let exit = ChildExit {
+        report: closure_report,
+        code: unstarted_code,
+    };
     // The patches in the session's home and workbench first, before anything
     // else the box is given: each source and each mount point is opened once
     // beneath its tree, refusing a path out of it, and the bind goes through
@@ -1643,7 +1664,7 @@ fn exec_box_program(
     // bound so ends the box: it must not run with a patch missing or
     // misplaced.
     if let Err((what, e)) = session_bind::bind_all(session_binds) {
-        exit_child(&what, &e, closure_report);
+        exit_child(&what, &e, &exit);
     }
     // A new session and process group for the program, with no controlling
     // terminal: the box's own processes then share neither with the daemon,
@@ -1654,7 +1675,7 @@ fn exec_box_program(
         exit_child(
             "starting the box's own session",
             &std::io::Error::last_os_error(),
-            closure_report,
+            &exit,
         );
     }
     // Cap the box's PTY count before the credentials drop: PTYs are a
@@ -1709,7 +1730,7 @@ fn exec_box_program(
                 "joining the box's classifier leaf",
                 &e,
                 classifier::join_refusal_hint(&e),
-                closure_report,
+                &exit,
             );
         }
         // SAFETY: `unshare(2)` with the cgroup-namespace flag only;
@@ -1718,7 +1739,7 @@ fn exec_box_program(
             exit_child(
                 "unsharing the cgroup namespace onto the box's leaf",
                 &std::io::Error::last_os_error(),
-                closure_report,
+                &exit,
             );
         }
         let target = std::ffi::CString::new(classifier::CONVENTIONAL_CGROUP2_MOUNTPOINT)
@@ -1798,7 +1819,7 @@ fn exec_box_program(
                     "covering the bound classifier tree with the recorded \
                      fallback tmpfs",
                     &std::io::Error::last_os_error(),
-                    closure_report,
+                    &exit,
                 );
             }
             // One more attempt at the design's cover, over the fallback,
@@ -1861,13 +1882,13 @@ fn exec_box_program(
     // pre-exec moment it is for, with the namespace built and CAP_SETPCAP in
     // it still held.
     if let Err(e) = unsafe { assume_box_credentials() } {
-        exit_child("taking the box credentials", &e, closure_report);
+        exit_child("taking the box credentials", &e, &exit);
     }
     {
         // SAFETY: `install_socket_family_filter` is async-signal-safe, and
         // `socket_family_filter` is `&'static`, so it stays valid for the call.
         if let Err(e) = unsafe { install_socket_family_filter(socket_family_filter) } {
-            exit_child("installing the socket-family filter", &e, closure_report);
+            exit_child("installing the socket-family filter", &e, &exit);
         }
     }
     // Held here until the daemon releases the gate (see
@@ -1890,15 +1911,47 @@ fn exec_box_program(
             "marking inherited descriptors close-on-exec",
             &e,
             cloexec_walk_refusal_hint(&e),
-            closure_report,
+            &exit,
         );
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
     // with the box's credentials and its socket-family seal in place.
-    let e = execv_in_child(program, args);
-    exit_child(&format!("exec {program}"), &e, closure_report)
+    exec_or_exit(program, args, &exit)
 }
+
+/// Execs `program` with `args`, or reports the failed exec and exits with
+/// [`exec_failure_code`]. Once the exec succeeds, the program's own exit
+/// code is the process's.
+#[cfg(target_os = "linux")]
+fn exec_or_exit(program: &str, args: &[String], exit: &ChildExit<'_>) -> ! {
+    let e = execv_in_child(program, args);
+    let exit = ChildExit {
+        report: exit.report,
+        code: exec_failure_code(&e, exit.code),
+    };
+    exit_child(&format!("exec {program}"), &e, &exit)
+}
+
+/// The status a failed exec of the box's program exits with: 127 when the
+/// program is not found ([`PROGRAM_NOT_FOUND_CODE`]), 126 when it is found
+/// but cannot be executed ([`PROGRAM_NOT_EXECUTABLE_CODE`]), and
+/// `otherwise` for any other errno.
+#[cfg(target_os = "linux")]
+pub fn exec_failure_code(err: &std::io::Error, otherwise: i32) -> i32 {
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR) => PROGRAM_NOT_FOUND_CODE,
+        Some(libc::EACCES | libc::ENOEXEC) => PROGRAM_NOT_EXECUTABLE_CODE,
+        _ => otherwise,
+    }
+}
+
+/// The status of a box's first process whose program was not found.
+pub const PROGRAM_NOT_FOUND_CODE: i32 = 127;
+
+/// The status of a box's first process whose program was found but cannot
+/// be executed.
+pub const PROGRAM_NOT_EXECUTABLE_CODE: i32 = 126;
 
 /// The first descriptor a box process is not handed on purpose: 0, 1 and 2
 /// are its standard streams, and every launch and injection hands it nothing
@@ -2392,17 +2445,32 @@ fn wait_at_start_gate(gate: std::os::fd::OwnedFd) {
     }
 }
 
-/// Reports a failure of the forked child on its stderr and exits it with 127,
-/// the shell's "cannot run" status, so a spawn that never reached the program
-/// is distinguishable from the program's own exit codes.  The failure is
+/// Reports a failure of the forked child on its stderr and exits it with
+/// `exit.code`, by default 127, the shell's "cannot run" status, so a spawn
+/// that never reached the program is distinguishable from the program's own
+/// exit codes.  The failure is
 /// reported into the closure's report file first, with its errno: the box's
 /// stderr is the session's own stdio, so without that line a `127` reaches no
 /// daemon log at all.  Called after the fork, so it uses `write(2)` and
 /// `_exit(2)` rather than the Rust stdio and exit machinery.
 #[cfg(target_os = "linux")]
-fn exit_child(what: &str, err: &std::io::Error, report: Option<&Path>) -> ! {
-    exit_child_hinted(what, err, None, report)
+fn exit_child(what: &str, err: &std::io::Error, exit: &ChildExit<'_>) -> ! {
+    exit_child_hinted(what, err, None, exit)
 }
+
+/// Where a failed pre-exec closure reports, and the status a failed setup
+/// step exits with: [`UNSTARTED_PROGRAM_CODE`] unless the container sets
+/// another ([`Container::set_unstarted_program_code`]). A failed exec exits
+/// with [`exec_failure_code`].
+#[cfg(target_os = "linux")]
+struct ChildExit<'a> {
+    report: Option<&'a Path>,
+    code: i32,
+}
+
+/// The status a box's first process exits with when a step before the
+/// exec of its program failed: 127, the shell's "cannot run" status.
+pub const UNSTARTED_PROGRAM_CODE: i32 = 127;
 
 /// [`exit_child`], with what the failure most likely means appended to the
 /// stderr line only: the report file's line keeps the one shape the daemon
@@ -2412,10 +2480,10 @@ fn exit_child_hinted(
     what: &str,
     err: &std::io::Error,
     hint: Option<&str>,
-    report: Option<&Path>,
+    exit: &ChildExit<'_>,
 ) -> ! {
     write_closure_report(
-        report,
+        exit.report,
         &format!(
             "failed {what} errno {}",
             session_bind::errno_of(err).unwrap_or(0)
@@ -2429,7 +2497,7 @@ fn exit_child_hinted(
     // write, and `_exit` does not return.
     unsafe {
         libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
-        libc::_exit(127)
+        libc::_exit(exit.code)
     }
 }
 
@@ -3060,6 +3128,7 @@ impl<C: Channel> Sandbox<C> {
             run_dir: self.base_dir.join("run"),
             new_session: false,
             session_binds,
+            unstarted_code: UNSTARTED_PROGRAM_CODE,
         })
     }
 
@@ -9797,6 +9866,63 @@ int main(int argc, char **argv) {
         // owes the real tree both of the leaves it made in it.
         classifier::remove_box_leaf(&leaf).expect("removing the box's leaf");
         classifier::remove_box_leaf(&sibling).expect("removing the sibling's leaf");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod unstarted_program_tests {
+    //! The status a box's first process exits with when its program does
+    //! not start, against one that starts and exits on its own.
+
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    /// The status of a child that execs `program` with `args` as a box's
+    /// pre-exec closure does, exiting with `code` when the exec fails.
+    fn status_of(program: &'static str, args: &[&str], code: i32) -> Option<i32> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let mut command = std::process::Command::new("/bin/true");
+        command.stderr(std::process::Stdio::null());
+        // SAFETY: the closure execs or `_exit`s; it never returns to the
+        // spawn.
+        unsafe {
+            command
+                .pre_exec(move || exec_or_exit(program, &args, &ChildExit { report: None, code }));
+        }
+        command.status().expect("spawning the child").code()
+    }
+
+    #[test]
+    fn a_program_that_does_not_exist_exits_127() {
+        assert_eq!(
+            status_of("/no/such/program", &[], 125),
+            Some(PROGRAM_NOT_FOUND_CODE)
+        );
+        assert_eq!(status_of("/no/such/dir/program", &[], 125), Some(127));
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_executed_exits_126() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_executable = dir.path().join("script");
+        std::fs::write(&not_executable, "#!/bin/sh\nexit 0\n").unwrap();
+        let path: &'static str =
+            Box::leak(not_executable.to_str().unwrap().to_owned().into_boxed_str());
+        assert_eq!(status_of(path, &[], 125), Some(PROGRAM_NOT_EXECUTABLE_CODE));
+    }
+
+    #[test]
+    fn an_exec_failure_with_another_errno_exits_with_the_unstarted_code() {
+        let e2big = std::io::Error::from_raw_os_error(libc::E2BIG);
+        assert_eq!(exec_failure_code(&e2big, 125), 125);
+        let enoexec = std::io::Error::from_raw_os_error(libc::ENOEXEC);
+        assert_eq!(exec_failure_code(&enoexec, 125), 126);
+    }
+
+    #[test]
+    fn a_program_that_exits_127_keeps_its_code() {
+        assert_eq!(status_of("/bin/sh", &["-c", "exit 127"], 125), Some(127));
+        assert_eq!(status_of("/bin/sh", &["-c", "exit 0"], 125), Some(0));
     }
 }
 

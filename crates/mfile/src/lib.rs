@@ -429,9 +429,15 @@ pub struct Defaults {
     /// Removed feature, emits warning if set.
     #[serde(default)]
     pub profile: Option<String>,
-    /// The default state_key to use for tasks which don't set their own state_key.
+    /// The project-wide `state_key` of `[defaults]`: every box that sets
+    /// no key of its own, in no more specific layer, takes it (BOX-051).
     #[serde(default)]
     pub state_key: Option<String>,
+    /// The `state_key` of `[defaults.task]`, which a task takes over
+    /// [`Defaults::state_key`]. Read from the file by the load, never
+    /// written.
+    #[serde(skip)]
+    pub task_state_key: Option<String>,
 
     /// Any fields which are not understood by this version of minimal.
     #[serde(flatten)]
@@ -1069,13 +1075,12 @@ pub struct File {
     #[serde(skip)]
     box_tasks: BTreeMap<String, Task>,
     /// The `[boxes.<name>]` entries whose type's built-in root is `task`
-    /// and that do not read as a task, each with the reader's error, or
-    /// `None` when the entry sets no action key. The load keeps them out of
+    /// and that do not read as a task, each with why. The load keeps them out of
     /// the tasks and does not fail on them, so the rest of the file still
     /// serves, as `min init <entry> --type task` writes such an entry. A
     /// run of the entry refuses it ([`File::task_entry_refusal`]).
     #[serde(skip)]
-    box_task_refusals: BTreeMap<String, Option<String>>,
+    box_task_refusals: BTreeMap<String, BoxTaskRefusal>,
     /// Output definitions.
     #[serde(default)]
     pub outputs: HashMap<String, Output>,
@@ -1398,7 +1403,8 @@ fn refuse_state_key(entry: String, key: &str) -> Result<(), Error> {
 }
 
 /// Whether a load refuses a task that sets `interactive = true` (BOX-054),
-/// and a `state_key` that is not one directory name.
+/// a `state_key` that is not one directory name, and a task that sets
+/// `cmdcmd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskCheck {
     /// Refuse it: the file is the project's own.
@@ -1467,12 +1473,73 @@ impl Reader<'_> {
 /// `[tasks.<name>]` entry is sugar for `type = "task"` (BOX-046), and the
 /// file's own [`File::tasks`] holds it.
 ///
+/// Why a `[boxes.<name>]` entry whose type's built-in root is `task` is no
+/// task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoxTaskRefusal {
+    /// The entry sets no action key.
+    NoAction,
+    /// The entry sets `cmdcmd`, which the task schema no longer has.
+    RemovedCmdCmd,
+    /// The entry does not read as a task: the reader's error.
+    Unreadable(String),
+}
+
+/// The refusal of the entry `name` of the table `table` that sets `cmdcmd`,
+/// a task action key that the task schema no longer has. Exits 3.
+fn removed_cmdcmd(table: &'static str, name: &str) -> Error {
+    Error::InvalidSpecKey {
+        key: "cmdcmd".to_owned(),
+        layer: format!("`{}` in minimal.toml", error::EntryHeader(table, name)),
+        problem: SpecKeyProblem::Removed {
+            hint: expand::CMDCMD_REMOVED,
+        },
+        in_project_file: true,
+    }
+}
+
+/// Refuses a `[tasks.<name>]` table that sets `cmdcmd`, which the task
+/// schema no longer has, with the hint that names its replacement. Bytes
+/// that are not TOML pass here, so the deserialization reports them.
+fn refuse_removed_task_keys(bytes: &[u8]) -> Result<(), Error> {
+    let Ok(doc) = toml::from_slice::<toml::Table>(bytes) else {
+        return Ok(());
+    };
+    let tasks = doc
+        .get(entry::EntryTable::Tasks.key())
+        .and_then(toml::Value::as_table);
+    match tasks
+        .into_iter()
+        .flatten()
+        .find(|(_, task)| task.get("cmdcmd").is_some())
+    {
+        Some((name, _)) => Err(removed_cmdcmd(entry::EntryTable::Tasks.key(), name)),
+        None => Ok(()),
+    }
+}
+
+/// The TOML of `bytes` without each `[tasks.<name>]` table that sets
+/// `cmdcmd`, for a graph layer, whose tasks never run. `None` when no task
+/// sets it, or when the bytes are not TOML, so the deserialization reports
+/// them.
+fn without_removed_tasks(bytes: &[u8]) -> Option<String> {
+    let mut doc = toml::from_slice::<toml::Table>(bytes).ok()?;
+    let tasks = doc
+        .get_mut(entry::EntryTable::Tasks.key())
+        .and_then(toml::Value::as_table_mut)?;
+    let before = tasks.len();
+    tasks.retain(|_, task| task.get("cmdcmd").is_none());
+    if tasks.len() == before {
+        return None;
+    }
+    toml::to_string(&doc).ok()
+}
+
 /// An entry table that does not read, an entry whose type does not
 /// resolve, and a broken `[box_types]` add no task here. The start of such
 /// an entry refuses it with the entry reader's error. An entry that does not
-/// read as a task comes back in the second map, with the reader's error, or
-/// `None` when it sets no action key.
-fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, Option<String>>) {
+/// read as a task comes back in the second map, with why.
+fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, BoxTaskRefusal>) {
     let mut tasks = BTreeMap::new();
     let mut refusals = BTreeMap::new();
     let Ok(entries) = entry::read_entries(bytes) else {
@@ -1485,8 +1552,12 @@ fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, Opt
         let mut body = entry.body;
         // The type is the entry's, not a task setting.
         body.remove("type");
+        if body.contains_key("cmdcmd") {
+            refusals.insert(entry.name, BoxTaskRefusal::RemovedCmdCmd);
+            continue;
+        }
         if !TaskAction::KEYS.iter().any(|key| body.contains_key(*key)) {
-            refusals.insert(entry.name, None);
+            refusals.insert(entry.name, BoxTaskRefusal::NoAction);
             continue;
         }
         match toml::Value::Table(body).try_into::<Task>() {
@@ -1494,7 +1565,10 @@ fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, Opt
                 tasks.insert(entry.name, task);
             }
             Err(error) => {
-                refusals.insert(entry.name, Some(error.message().to_owned()));
+                refusals.insert(
+                    entry.name,
+                    BoxTaskRefusal::Unreadable(error.message().to_owned()),
+                );
             }
         }
     }
@@ -1521,7 +1595,7 @@ impl File {
     /// Parses a `minimal.toml` from raw bytes — the pure, filesystem-free core
     /// of [`File::from_dir`], exposed for fuzzing (crates/mfile/fuzz) and tests.
     pub fn from_toml_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        Self::parse(bytes, None)
+        Self::parse(bytes, None, TaskCheck::Refuse)
     }
 
     /// Deserializes `minimal.toml` bytes, mapping serde's opaque untagged
@@ -1529,9 +1603,26 @@ impl File {
     /// link table must set and where the bad table is, instead of quoting
     /// serde's internal enum name.
     ///
-    /// It then reads the legacy tables (BOX-050, BOX-051, BOX-052) and
+    /// It then reads the legacy tables (BOX-050, BOX-052) and
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
-    fn parse(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
+    /// With [`TaskCheck::Refuse`] it refuses a `[tasks.<name>]` table that
+    /// sets `cmdcmd`. The package graph never runs a layer's tasks, so a
+    /// layer that still sets it loads without that task.
+    fn parse(bytes: &[u8], path: Option<&Path>, tasks: TaskCheck) -> Result<Self, Error> {
+        let kept;
+        let bytes = match tasks {
+            TaskCheck::Refuse => {
+                refuse_removed_task_keys(bytes)?;
+                bytes
+            }
+            TaskCheck::Skip => match without_removed_tasks(bytes) {
+                Some(rest) => {
+                    kept = rest;
+                    kept.as_bytes()
+                }
+                None => bytes,
+            },
+        };
         let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
         hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
         (file.box_tasks, file.box_task_refusals) = read_box_tasks(bytes);
@@ -1766,13 +1857,16 @@ impl File {
         // A `state_key` names a directory under the project's state base, so
         // it is refused here, by the rule the state directory applies, rather
         // than when a task first runs. An upstream layer's tasks never run, so
-        // its keys are never used and are not checked. A legacy `[defaults]`
-        // key is settled into the same field, and its hint names
-        // `[defaults.task]` too.
-        if tasks == TaskCheck::Refuse
-            && let Some(key) = &self.defaults.state_key
-        {
-            refuse_state_key("[defaults.task]".to_owned(), key)?;
+        // its keys are never used and are not checked.
+        if tasks == TaskCheck::Refuse {
+            for (table, key) in [
+                ("[defaults]", &self.defaults.state_key),
+                ("[defaults.task]", &self.defaults.task_state_key),
+            ] {
+                if let Some(key) = key {
+                    refuse_state_key(table.to_owned(), key)?;
+                }
+            }
         }
         // BOX-049: an entry's `timeout` takes the duration grammar. A bad
         // value is refused here, before a spec is built from the entry.
@@ -1808,12 +1902,12 @@ impl File {
 
     /// Loads the minimal file from `dir` as the package graph reads a
     /// layer: [`Self::from_dir`] without the interactive-task refusal
-    /// (BOX-054) and without the refusal of a `state_key` that is not one
-    /// directory name. The graph reads only a layer's `[upstream]`,
-    /// `[params]` and `[stdlib]`, and never runs its tasks. An upstream
-    /// package repository can still declare `interactive = true` tasks or
-    /// such a key, and the user cannot fix that file. The project's own file
-    /// gets both refusals when it loads through [`Self::from_dir`].
+    /// (BOX-054), the refusal of a `state_key` that is not one directory
+    /// name, and the refusal of a task that sets `cmdcmd`. The graph reads
+    /// only a layer's `[upstream]`, `[params]` and `[stdlib]`, and never runs
+    /// its tasks. An upstream package repository can still declare such
+    /// tasks or keys, and the user cannot fix that file. The project's own
+    /// file gets every refusal when it loads through [`Self::from_dir`].
     ///
     /// Only `mip`'s package graph loads through here, and it owns stderr, so
     /// this prints the file's diagnostics there, each once, and a refused
@@ -1869,7 +1963,7 @@ impl File {
             }
 
             return Self::init_toml(
-                Self::parse(&file_data, Some(&path))?,
+                Self::parse(&file_data, Some(&path), tasks)?,
                 &path,
                 Layout::Root,
                 hash_bytes(&file_data),
@@ -1881,7 +1975,7 @@ impl File {
         let path = dir.join(".minimal").join(MFILE_NAME);
         match reader.read(&path)? {
             Some(file_data) => Self::init_toml(
-                Self::parse(&file_data, Some(&path))?,
+                Self::parse(&file_data, Some(&path), tasks)?,
                 &path,
                 Layout::DotMinimal,
                 hash_bytes(&file_data),
@@ -3172,16 +3266,21 @@ impl File {
     }
 
     /// Why the `[boxes.<name>]` entry `name`, whose type's built-in root is
-    /// `task`, is no task: it sets no action key, or does not read as a
-    /// task. `None` for any other name.
+    /// `task`, is no task: it sets no action key, sets the removed
+    /// `cmdcmd`, or does not read as a task. `None` for any other name.
     #[must_use]
     pub fn task_entry_refusal(&self, name: &str) -> Option<Error> {
-        self.box_task_refusals
-            .get(name)
-            .map(|source| Error::BoxTaskEntry {
-                name: name.to_owned(),
-                source: source.clone(),
-            })
+        let source = match self.box_task_refusals.get(name)? {
+            BoxTaskRefusal::NoAction => None,
+            BoxTaskRefusal::RemovedCmdCmd => {
+                return Some(removed_cmdcmd(entry::EntryTable::Boxes.key(), name));
+            }
+            BoxTaskRefusal::Unreadable(error) => Some(error.clone()),
+        };
+        Some(Error::BoxTaskEntry {
+            name: name.to_owned(),
+            source,
+        })
     }
 
     /// The entry table that declares task `name`: `boxes` for a
@@ -3196,7 +3295,8 @@ impl File {
 
     /// Applies additional settings to hydrate a task, namely:
     ///  - default profile if set (and not set on the task)
-    ///  - default state_key if set (and not set on the task)
+    ///  - default state_key if set (and not set on the task): `[defaults.task]`'s,
+    ///    else `[defaults]`'s
     ///  - additional build_packages & runtime_packages set on the stack
     ///  - repo-wide `[params]` as args, unless the task declares an arg of the same name
     ///
@@ -3215,7 +3315,11 @@ impl File {
         {
             task.profile = Some(default_profile.clone());
         }
-        if let Some(default_state_key) = &self.defaults.state_key
+        if let Some(default_state_key) = self
+            .defaults
+            .task_state_key
+            .as_ref()
+            .or(self.defaults.state_key.as_ref())
             && task.state_key.is_none()
         {
             task.state_key = Some(default_state_key.clone());
@@ -3811,7 +3915,13 @@ mod tests {
             (
                 "[box_types.ci]\nextends = \"task\"\n[boxes.check]\ntype = \"ci\"\n",
                 "`[boxes.check]` in minimal.toml declares a task, and it sets no action. \
-                 Set one of `exec`, `bash`, `cmdcmd` or `echo` in `[boxes.check]`.",
+                 Set one of `exec`, `bash` or `echo` in `[boxes.check]`.",
+            ),
+            (
+                "[boxes.check]\ntype = \"task\"\ncmdcmd = [\"./list-steps\"]\n",
+                "`[boxes.check]` in minimal.toml sets `cmdcmd`, which is not a box setting. \
+                 The `cmdcmd` action was removed. Set the task's command in `exec` or `bash` \
+                 of the same table.",
             ),
             (
                 "[boxes.check]\ntype = \"task\"\nexec = \"true\"\ninteractive = \"yes\"\n",
@@ -5467,29 +5577,36 @@ mod tests {
         load("").expect("an empty key means no key and loads");
     }
 
-    /// A `[defaults.task]` `state_key` is checked as a task's is, and the
-    /// refusal names `[defaults.task]`.
+    /// A `[defaults]` or `[defaults.task]` `state_key` is checked as a
+    /// task's is, and the refusal names the table that sets it.
     #[test]
     fn a_default_state_key_that_is_not_one_name_is_refused_at_load() {
         let dir = tempdir().unwrap();
-        let load = |key: &str| {
-            std::fs::write(
-                dir.path().join(MFILE_NAME),
-                format!("[defaults.task]\nstate_key = {key:?}\n"),
-            )
-            .unwrap();
-            File::from_dir(dir.path())
-        };
-        let err = load("../up").expect_err("a path-shaped default key is refused");
-        assert_eq!(err.exit_code(), Some(3), "{err}");
-        let msg = err.to_string();
-        assert!(
-            msg.starts_with("`[defaults.task]` in minimal.toml"),
-            "{msg}"
-        );
-        assert!(msg.contains("\"../up\""), "{msg}");
-        let file = load("dev").expect("a plain default key loads");
-        assert_eq!(file.defaults.state_key.as_deref(), Some("dev"));
+        for table in ["[defaults]", "[defaults.task]"] {
+            let load = |key: &str| {
+                std::fs::write(
+                    dir.path().join(MFILE_NAME),
+                    format!("{table}\nstate_key = {key:?}\n"),
+                )
+                .unwrap();
+                File::from_dir(dir.path())
+            };
+            let err = load("../up").expect_err("a path-shaped default key is refused");
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            let msg = err.to_string();
+            assert!(
+                msg.starts_with(&format!("`{table}` in minimal.toml")),
+                "{msg}"
+            );
+            assert!(msg.contains("\"../up\""), "{msg}");
+            let file = load("dev").expect("a plain default key loads");
+            let read = if table == "[defaults]" {
+                &file.defaults.state_key
+            } else {
+                &file.defaults.task_state_key
+            };
+            assert_eq!(read.as_deref(), Some("dev"), "{table}");
+        }
     }
 
     /// For `.` and `..` the refusal says what the key names, so the value is
@@ -5531,6 +5648,24 @@ mod tests {
         File::from_dir(dir.path()).expect_err("the project's own file is refused");
         let layer = File::from_dir_for_graph(dir.path()).expect("a graph layer loads");
         assert_eq!(layer.tasks["build"].state_key.as_deref(), Some("a/b"));
+    }
+
+    /// The package graph reads an upstream layer whose task still sets
+    /// `cmdcmd`: the graph never runs the task, and the user cannot fix that
+    /// file. The project's own file is refused with exit 3.
+    #[test]
+    fn an_upstream_layer_with_a_cmdcmd_task_still_loads_for_the_graph() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n\n[tasks.build]\nexec = \"true\"\n",
+        )
+        .unwrap();
+        let refusal = File::from_dir_quiet(dir.path()).expect_err("the project's own file");
+        assert_eq!(refusal.error().exit_code(), Some(3), "{}", refusal.error());
+        let layer = File::from_dir_for_graph(dir.path()).expect("a graph layer loads");
+        assert!(layer.task("gen").is_none());
+        assert!(layer.task("build").is_some());
     }
 
     /// A file parsed without a path (the wire/fuzz entry point) is still
@@ -5733,13 +5868,33 @@ mod tests {
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 
+    /// `cmdcmd` was removed from the task schema. A `[tasks.<name>]` table
+    /// that sets it, alone or beside another action, does not load: exit 3,
+    /// with the hint that names its replacement.
+    #[test]
+    fn task_with_cmdcmd_is_refused_at_load() {
+        for body in [
+            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n",
+            "[tasks.gen]\nexec = \"true\"\ncmdcmd = [\"./list-steps\"]\n",
+        ] {
+            let err = File::from_toml_bytes(body.as_bytes()).expect_err("cmdcmd is refused");
+            assert_eq!(err.exit_code(), Some(3), "{body}: {err}");
+            assert_eq!(
+                err.to_string(),
+                "`[tasks.gen]` in minimal.toml sets `cmdcmd`, which is not a box setting. \
+                 The `cmdcmd` action was removed. Set the task's command in `exec` or `bash` \
+                 of the same table.",
+                "{body}"
+            );
+        }
+    }
+
     #[test]
     fn task_with_one_action_passes_validate() {
         for action in [
             "exec = [\"echo\", \"hi\"]",
             "bash = \"echo hi\"",
             "echo = \"hi\"",
-            "cmdcmd = [\"gen\"]",
         ] {
             let file: File = toml::from_str(&format!("[tasks.one]\n{action}\n")).unwrap();
             file.validate().unwrap_or_else(|e| panic!("{action}: {e}"));
