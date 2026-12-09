@@ -316,12 +316,14 @@ impl std::error::Error for RunSetsConnectionVar {}
 /// Refuses the first variable of `task_env` that the box sets for its
 /// connection, as `vars` says: a proxy variable where `vars.proxy`, and a
 /// git credential helper pair where `vars.git`. Any other variable passes.
+/// A name the policy ignores is still declared, so it is checked as a name
+/// the policy allows is.
 pub(crate) fn refuse_connection_vars(
     task: &str,
     task_env: &minimald_rpc::taskenv::TaskEnv,
     vars: crate::ConnectionVars,
 ) -> Result<(), RunSetsConnectionVar> {
-    let refused = task_env.set.keys().find_map(|name| {
+    let refused = task_env.set.keys().chain(&task_env.drop).find_map(|name| {
         if !boxes::core::bep::is_connection_var(name) {
             return None;
         }

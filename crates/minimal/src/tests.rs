@@ -29491,6 +29491,24 @@ fn a_box_steered_at_the_proxy_refuses_a_task_proxy_variable() {
          Egress Proxy, so the box sets `NO_PROXY` itself. Remove `NO_PROXY` from the \
          `env_vars` of task ci in minimal.toml."
     );
+
+    // A name the policy ignores is still declared, and is refused the same.
+    let ignored = minimald_rpc::taskenv::TaskEnv {
+        set: Default::default(),
+        drop: ["HTTPS_PROXY".to_string()].into(),
+    };
+    let proxy_box = crate::ConnectionVars {
+        git: true,
+        proxy: true,
+    };
+    let refused = task::refuse_connection_vars("ci", &ignored, proxy_box)
+        .expect_err("the ignored proxy variable is refused");
+    assert!(refused.to_string().contains("`HTTPS_PROXY`"), "{refused}");
+    let dns_box = crate::ConnectionVars {
+        git: true,
+        proxy: false,
+    };
+    assert!(task::refuse_connection_vars("ci", &ignored, dns_box).is_ok());
 }
 
 /// The detached `min task run <task> <args>` of a project whose
