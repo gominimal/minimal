@@ -992,7 +992,8 @@ Minimal holds is older than `minimum_version`.
 
 Minimal refuses these older spellings with exit code 3. The error names the
 file and the first older spelling that Minimal finds in it. A hint names the
-change to make.
+change to make. `mip` refuses a `minimal.toml` with an older spelling too,
+and exits with code 1.
 
 | Older spelling | Write instead |
 |---|---|
