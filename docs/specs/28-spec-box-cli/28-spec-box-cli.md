@@ -560,7 +560,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-072** WHEN `min box start` runs with no entry THE SYSTEM SHALL start the `default` entry, whatever its type, else the project's only entry. When it counts entries, it SHALL include the implicit `default` entry BOX-165 expands, except where BOX-165 starts another entry in its place.
   tier:     T0
   verify:   cargo nextest run -p minimal box_start_without_entry_picks_default_else_sole
-  - IF `min box start` runs with no entry and the project declares several entries, none of them `default`, THEN THE SYSTEM SHALL fail with exit 2. It SHALL list the entries, with a hint naming `min box start <entry>`.
+  - IF `min box start` runs with no entry and the project declares several entries, none of them `default`, THEN THE SYSTEM SHALL fail with exit 2. It SHALL list the entries, with a hint naming `min box start <entry>`. Where BOX-165 expands an implicit `default` entry, or starts another entry in its place, the start SHALL take that entry and not fail.
     tier:   T0
     verify: cargo nextest run -p minimal box_start_without_entry_ambiguous_exit2_lists_entries
   - IF `min box start` runs with no entry and picks an entry whose attributes a start does not admit THEN THE SYSTEM SHALL refuse it as BCLI-029 states.
