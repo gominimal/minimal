@@ -46,7 +46,10 @@ fn type_keys_in_words() -> String {
     }
 }
 
-/// The built-in Box Types. Each one is its own built-in root.
+/// The shipped Box Types that have a definition and a `[defaults.<type>]`
+/// table. Each one is its own built-in root. The type `box`
+/// ([`boxes::UNTYPED_BOX_TYPE`]) is built in too, but has neither, so
+/// `[defaults.box]` stays the Box Spec's `[box]` table.
 pub const BUILTIN_BOX_TYPES: [&str; 6] = [
     "session",
     "task",
@@ -59,7 +62,10 @@ pub const BUILTIN_BOX_TYPES: [&str; 6] = [
 /// The built-in type named `name`, as a static string.
 #[must_use]
 pub fn builtin(name: &str) -> Option<&'static str> {
-    BUILTIN_BOX_TYPES.into_iter().find(|b| *b == name)
+    BUILTIN_BOX_TYPES
+        .into_iter()
+        .chain([boxes::UNTYPED_BOX_TYPE])
+        .find(|b| *b == name)
 }
 
 /// The defaults that the built-in type `root` supplies as the first layer
@@ -148,8 +154,6 @@ pub enum BoxTypeError {
         entry: String,
         box_type: String,
     },
-    /// A `[boxes.<name>]` entry sets no `type`.
-    NoType { table: &'static str, entry: String },
     /// An entry's type, or its type's built-in root, is one this release
     /// does not create (BOX-063). Carries the entry, its type and the root.
     Unsupported {
@@ -268,12 +272,6 @@ impl BoxTypeError {
                 f,
                 "`{}` has the type `{box_type}`, \
                  which is not a built-in type and not in `[{BOX_TYPES_TABLE}]`.",
-                EntryHeader(table, entry)
-            ),
-            BoxTypeError::NoType { table, entry } => write!(
-                f,
-                "`{}` sets no `type`. \
-                 Set `type` to `session`, `task` or a type in `[{BOX_TYPES_TABLE}]`.",
                 EntryHeader(table, entry)
             ),
             BoxTypeError::Unsupported {
@@ -467,21 +465,16 @@ impl BoxTypes {
         })
     }
 
-    /// Resolves the type of `entry`.
+    /// Resolves the type of `entry`. An entry with no type has the
+    /// built-in type `box`.
     ///
     /// # Errors
     ///
-    /// [`BoxTypeError::NoType`] for an entry with no type, and
     /// [`BoxTypeError::UnknownType`] for a type that is not built in and
     /// not in `[box_types]`.
     pub fn resolve_entry(&self, entry: &BoxEntry) -> Result<ResolvedType, BoxTypeError> {
         let table = entry.table.key();
-        let Some(box_type) = entry.box_type.as_deref() else {
-            return Err(BoxTypeError::NoType {
-                table,
-                entry: entry.name.clone(),
-            });
-        };
+        let box_type = entry.box_type.as_deref().unwrap_or(boxes::UNTYPED_BOX_TYPE);
         if !self.contains(box_type) {
             return Err(BoxTypeError::UnknownType {
                 table,
@@ -521,12 +514,12 @@ impl EntryRoots {
         }
     }
 
-    /// The built-in root of `entry`'s type.
+    /// The built-in root of `entry`'s type. An entry with no type has the
+    /// built-in root `box`.
     ///
     /// # Errors
     ///
-    /// [`BoxTypeError::NoType`] for an entry with no type. For an entry of
-    /// a type that is not built in: the first error of a `[box_types]`
+    /// For an entry of a type that is not built in: the first error of a `[box_types]`
     /// that does not resolve, else [`BoxTypeError::UnknownType`] for a type
     /// that is not declared.
     pub fn root(&self, entry: &BoxEntry) -> Result<&'static str, BoxTypeError> {
@@ -888,9 +881,13 @@ mod tests {
             assert_eq!(defaults["loadout_mode"].as_str(), Some(mode), "{name}");
             assert_eq!(defaults.len(), 1, "{name}");
         }
-        for other in ["agent", "service", "build", "container-build"] {
+        for other in ["agent", "service", "build", "container-build", "box"] {
             assert!(builtin_defaults(other).is_empty(), "{other}");
         }
+        // BOX-046: `box` is its own root and supplies no defaults.
+        let r = t.resolve("box").expect("resolves");
+        assert_eq!(r.root, "box");
+        assert!(r.defaults.iter().all(|(_, d)| d.is_empty()), "{r:?}");
     }
 
     /// A type graph whose chains all end at a built-in: type `t<i>` extends
@@ -985,6 +982,16 @@ mod tests {
             "`[box_types.task]` has the name of the built-in type `task`. \
              A project type cannot replace a built-in type. \
              Rename `[box_types.task]` and set `extends = \"task\"` in it."
+        );
+        // BOX-046: `box`, the type of an entry with no type, is built in.
+        let err = types("[box_types.box]\nextends = \"session\"\n").expect_err("fails");
+        assert_eq!(err, BoxTypeError::Redefinition("box".to_owned()));
+        assert_eq!(err.exit_code(), 3);
+        assert_eq!(
+            err.to_string(),
+            "`[box_types.box]` has the name of the built-in type `box`. \
+             A project type cannot replace a built-in type. \
+             Rename `[box_types.box]` and set `extends = \"box\"` in it."
         );
 
         let err = types("[box_types.ci]\nextends = \"nothing\"\n").expect_err("fails");

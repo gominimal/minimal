@@ -56,7 +56,7 @@ use crate::trusted_ca::TrustedCaSource;
 pub use crate::box_types::BUILTIN_BOX_TYPES;
 
 /// The built-in roots whose entries this release expands (BOX-063).
-pub const EXPANDABLE_ROOTS: [&str; 2] = ["session", "task"];
+pub const EXPANDABLE_ROOTS: [&str; 3] = ["session", "task", "box"];
 
 /// Whether this release creates a box of the built-in root `root`
 /// (BOX-063). It is the one decision: [`unsupported_entry`], `min init` and
@@ -94,7 +94,7 @@ pub fn unsupported_entry(entry: &BoxEntry) -> Option<BoxTypeError> {
 }
 
 /// Resolves the type of `entry` and checks that this release expands it:
-/// its type, or its type's built-in root, is `session` or `task`, and it
+/// its type, or its type's built-in root, is `session`, `task` or `box`, and it
 /// does not come from `[agents.*]` or `[services.*]` (BOX-063).
 ///
 /// The check is per entry, so a refused entry leaves the file's other
@@ -892,6 +892,7 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     // projection itself (`projection::fill_effective`), in the client and
     // the daemon alike, so the spec bytes keep only what a layer set.
     refuse_store_authorities(entry, &ordered, &expansion.spec)?;
+    refuse_github_grant_without_mode(entry, &ordered, &expansion.spec)?;
     write_store_authorities(&mut expansion.spec, &layers.store_rules);
     expansion.report.implicit = entry.implicit;
     expansion.report.client_config_cas = client_config_cas;
@@ -1173,7 +1174,7 @@ pub struct ServiceContext<'a> {
 /// for a service with no secret form (BEP-103). A stored secret is a store
 /// reference to the item named for the service, in the host's store. A
 /// module's secret is the module's broker grant at the breadth of the
-/// sign-in, `github:user-token`.
+/// sign-in, `github:user-token`, with the token mode the service gives it.
 #[must_use]
 pub fn service_grant(
     service: &boxes::core::services::Service,
@@ -1187,12 +1188,16 @@ pub fn service_grant(
             grant.insert("store".to_owned(), boxes::core::bep::NATIVE_STORE.into());
             grant.insert("id".to_owned(), service.name.into());
         }
-        ServiceSecret::Module { module: "github" } => {
+        ServiceSecret::Module {
+            module: "github",
+            mode,
+        } => {
             grant.insert("source".to_owned(), "broker".into());
             grant.insert(
                 "scopes".to_owned(),
                 toml::Value::Array(vec!["github:user-token".into()]),
             );
+            grant.insert("mode".to_owned(), mode.into());
         }
         ServiceSecret::Module { .. } | ServiceSecret::None => return None,
     }
@@ -1294,7 +1299,8 @@ pub fn service_fits(
 /// derived grant is a requirement as a declared one is. For a stored secret
 /// it is a store reference to the item named for the service, in the host's
 /// store. For a module's secret it is the module's broker grant at the
-/// breadth of the sign-in, `github:user-token`.
+/// breadth of the sign-in, `github:user-token`, with the token mode the
+/// service gives it, whatever the box's type.
 ///
 /// - A `broker` or `store` entry of the same variable is declared, and beats
 ///   the derived grant: none is derived, and the service still adds its hosts.
@@ -1361,7 +1367,10 @@ fn derive_service_grants(expansion: &mut Expansion, facts: ServiceFacts) -> Resu
         };
         let github_sign_in = matches!(
             entry.secret,
-            boxes::core::services::ServiceSecret::Module { module: "github" }
+            boxes::core::services::ServiceSecret::Module {
+                module: "github",
+                ..
+            }
         );
         let declared = expansion
             .spec
@@ -1637,7 +1646,10 @@ fn take_loadout_services(
             // service's hosts and no grant, as for the box's own `uses`.
             let github_sign_in = matches!(
                 entry_service.secret,
-                ServiceSecret::Module { module: "github" }
+                ServiceSecret::Module {
+                    module: "github",
+                    ..
+                }
             );
             let holds_grant = !github_sign_in
                 || (facts.proxy_serves && facts.github_grant && facts.loadout_github_grant);
@@ -1830,6 +1842,46 @@ fn refuse_store_authorities(
                     in_project_file: in_project_file(Some(origin)),
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a `github:*` grant with no `mode` on an entry whose built-in
+/// root is `box` (BOX-071): that root has no token mode to fill it with.
+/// The error names the grant and the last layer, in layer order, that
+/// declares it. A grant that `network.uses` derives takes its `mode` from
+/// the service. Exits 3.
+fn refuse_github_grant_without_mode(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+    spec: &toml::Table,
+) -> Result<(), Error> {
+    if entry.root != Some(boxes::UNTYPED_BOX_TYPE) {
+        return Ok(());
+    }
+    let Some(secrets) = spec.get("secrets").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (name, grant) in secrets {
+        let Some(grant) = grant.as_table() else {
+            continue;
+        };
+        if grant.contains_key("mode") || !crate::projection::is_github_grant(grant) {
+            continue;
+        }
+        let declarer = ordered.iter().rev().find(|(_, layer)| {
+            layer
+                .get("secrets")
+                .and_then(|s| s.get(name.as_str()))
+                .is_some()
+        });
+        if let Some((origin, _)) = declarer {
+            return Err(Error::GitHubGrantWithoutMode {
+                grant: format!("secrets.{name}"),
+                layer: layer_words(entry, Some(origin)),
+                in_project_file: in_project_file(Some(origin)),
+            });
         }
     }
     Ok(())
@@ -2044,6 +2096,114 @@ pub fn loadout_gate(entry: &BoxEntry, layers: &Layers) -> Result<LoadoutMode, Er
     let upstream = upstream_layer(layers);
     let ordered = layers_to_entry(entry, layers, &upstream);
     gate(entry, layers, &ordered)
+}
+
+/// Where an entry's `pty_enabled` comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtySource {
+    /// A layer sets it: the layer as a message names it.
+    Layer(String),
+    /// A type of the chain admits one value only: the type's name.
+    Type(String),
+    /// Nothing sets it, so the entry has no terminal.
+    Unset,
+}
+
+/// The attributes of an entry that a start or a run admits (BOX-160),
+/// with where each comes from, for a refusal to name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryVerbFacts {
+    /// The entry's attributes. `pty_enabled` is always stated: `false`
+    /// when nothing sets it.
+    pub attributes: crate::spec::VerbAttributes,
+    /// Where `pty_enabled` comes from.
+    pub pty: PtySource,
+    /// The most specific type of the chain that admits one `pty_enabled`
+    /// value only. A layer cannot set the other value.
+    pub pty_type: Option<String>,
+    /// The action key of the entry's run command.
+    pub run_key: Option<&'static str>,
+    /// The layer that sets `lifetime`, as a message names it.
+    pub lifetime_layer: Option<String>,
+}
+
+/// The attributes of `entry` that a start or a run admits (BOX-160), read
+/// from the layers up to and including the entry and the type chain's
+/// constraints, before any loadout is read.
+///
+/// `pty_enabled` is the last layer's that sets it, flat or under `[io]`,
+/// else the one value a type of the chain admits, else `false`. The
+/// `lifetime` is the last layer's, else `until_complete`. The entry runs
+/// a command when its own table sets an action key
+/// ([`BoxEntry::sets_run_command`]).
+///
+/// # Errors
+///
+/// [`Error::TerminalExcluded`], exit 3, for a `pty_enabled` that the
+/// entry's built-in root excludes.
+pub fn verb_facts(entry: &BoxEntry, layers: &Layers) -> Result<EntryVerbFacts, Error> {
+    let upstream = upstream_layer(layers);
+    let ordered = layers_to_entry(entry, layers, &upstream);
+    check_terminal(entry, &ordered)?;
+    let last = |key: &str| {
+        ordered.iter().rev().find_map(|(origin, table)| {
+            let section = crate::spec::flat_key_section(key)
+                .and_then(|section| table.get(section))
+                .and_then(toml::Value::as_table)
+                .and_then(|section| section.get(key));
+            table
+                .get(key)
+                .or(section)
+                .map(|value| (layer_words(entry, Some(origin)), value))
+        })
+    };
+    let fixed = only_bool(layers, "pty_enabled");
+    let (pty_enabled, pty) = match last("pty_enabled") {
+        Some((layer, value)) if value.as_bool().is_some() => {
+            (value.as_bool().unwrap_or_default(), PtySource::Layer(layer))
+        }
+        _ => match &fixed {
+            Some((box_type, value)) => (*value, PtySource::Type(box_type.clone())),
+            None => (false, PtySource::Unset),
+        },
+    };
+    let (lifetime, lifetime_layer) = match last("lifetime") {
+        Some((layer, value)) if value.as_str() == Some("until_stopped") => {
+            (crate::spec::Lifetime::UntilStopped, Some(layer))
+        }
+        Some((layer, _)) => (crate::spec::Lifetime::UntilComplete, Some(layer)),
+        None => (crate::spec::Lifetime::UntilComplete, None),
+    };
+    Ok(EntryVerbFacts {
+        attributes: crate::spec::VerbAttributes {
+            pty_enabled: Some(pty_enabled),
+            runs_command: entry.sets_run_command(),
+            lifetime,
+        },
+        pty,
+        pty_type: fixed.map(|(box_type, _)| box_type),
+        run_key: entry.run_command_key(),
+        lifetime_layer,
+    })
+}
+
+/// The most specific type of the chain whose constraints admit one bool
+/// only for the flat setting `key`, with that bool.
+fn only_bool(layers: &Layers, key: &str) -> Option<(String, bool)> {
+    layers.type_constraints.iter().rev().find_map(|(name, c)| {
+        canonical_constraints(c)
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, value)| match value {
+                toml::Value::Boolean(b) => Some(b),
+                toml::Value::Array(items) => match items.as_slice() {
+                    [toml::Value::Boolean(b)] => Some(*b),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .map(|b| (name.clone(), b))
+    })
 }
 
 /// [`loadout_gate`] over `ordered`, the layers up to and including the
@@ -5062,12 +5222,93 @@ mod tests {
             err.to_string(),
             "`[boxes.x]` has the type `nope`, which is not a built-in type and not in `[box_types]`."
         );
-        let err = expand_typed("[boxes.x]\n", "x").expect_err("fails");
-        assert_eq!(err.exit_code(), 3);
+        // An entry with no type has the built-in type `box`, which adds no
+        // defaults and no constraints (BOX-046, BOX-063).
+        let bare = expand_typed("[boxes.x]\nbash = \"true\"\n", "x")
+            .expect("resolves")
+            .expect("expands");
+        assert_eq!(bare.spec["type"].as_str(), Some("box"));
+        assert_eq!(bare.spec.get("pty_enabled"), None);
+        assert_eq!(bare.spec.get("loadout_mode"), None);
+    }
+
+    // BOX-160: the facts a start or a run admits come from the last layer
+    // that sets each one, else a type's one admitted value, else no
+    // terminal; the run command is the entry's own action key.
+    #[test]
+    fn verb_facts_reads_layers_constraint_and_run_key() {
+        use crate::spec::{Lifetime, VerbAttributes};
+        let facts = |file: &str, name: &str| {
+            let doc = table(file);
+            let types = BoxTypes::from_file(&doc).expect("types");
+            let entries = read_entries(file.as_bytes()).expect("entries read");
+            let entry = entries.iter().find(|e| e.name == name).expect("entry");
+            let resolved = expandable_type(entry, &types).expect("resolves");
+            let defaults = doc
+                .get("defaults")
+                .and_then(toml::Value::as_table)
+                .cloned()
+                .unwrap_or_default();
+            let layers = Layers {
+                type_defaults: resolved.defaults,
+                type_constraints: resolved.constraints,
+                defaults,
+                ..Layers::default()
+            };
+            verb_facts(entry, &layers)
+        };
+
+        let shell = facts(
+            "[boxes.shell]\npty_enabled = true\nlifetime = \"until_stopped\"\n",
+            "shell",
+        )
+        .expect("facts");
         assert_eq!(
-            err.to_string(),
-            "`[boxes.x]` sets no `type`. Set `type` to `session`, `task` or a type in `[box_types]`."
+            shell.attributes,
+            VerbAttributes {
+                pty_enabled: Some(true),
+                runs_command: false,
+                lifetime: Lifetime::UntilStopped,
+            }
         );
+        assert_eq!(
+            shell.pty,
+            PtySource::Layer("`[boxes.shell]` in minimal.toml".to_owned())
+        );
+        assert_eq!(
+            shell.lifetime_layer.as_deref(),
+            Some("`[boxes.shell]` in minimal.toml")
+        );
+
+        let job = facts(
+            "[defaults]\nio = { pty_enabled = false }\n[boxes.job]\nbash = \"echo hi\"\n",
+            "job",
+        )
+        .expect("facts");
+        assert_eq!(job.run_key, Some("bash"));
+        assert!(job.attributes.runs_command);
+        assert_eq!(job.attributes.pty_enabled, Some(false));
+        assert_eq!(
+            job.pty,
+            PtySource::Layer("`[defaults]` in minimal.toml".to_owned())
+        );
+        assert_eq!(job.lifetime_layer, None);
+        assert_eq!(job.attributes.lifetime, Lifetime::UntilComplete);
+
+        let dev = facts("[sessions.dev]\n", "dev").expect("facts");
+        assert_eq!(dev.attributes.pty_enabled, Some(true));
+        assert_eq!(dev.pty, PtySource::Type("session".to_owned()));
+        assert_eq!(dev.pty_type.as_deref(), Some("session"));
+
+        let bare = facts("[boxes.bare]\n", "bare").expect("facts");
+        assert_eq!(bare.attributes.pty_enabled, Some(false));
+        assert_eq!(bare.pty, PtySource::Unset);
+        assert_eq!(bare.pty_type, None);
+        assert_eq!(bare.run_key, None);
+
+        // A root's own constraint refuses first, exit 3.
+        let err = facts("[sessions.dev]\npty_enabled = false\n", "dev").expect_err("excluded");
+        assert_eq!(err.exit_code(), Some(3), "{err}");
     }
 
     // BOX-063: an entry of `agent`, `service`, `build` or `container-build`,
@@ -5560,6 +5801,43 @@ mod tests {
         for key in LOADOUT_KEYS {
             assert!(expansion.spec.contains_key(key), "{what}: {key} is missing");
         }
+    }
+
+    // BOX-048, BOX-059: `[defaults.box]` is the spec's `[box]` table for
+    // every entry, not the defaults of the type `box`.
+    #[test]
+    fn defaults_box_is_the_box_table_for_every_entry() {
+        let defaults = table("[box]\nloadout_mode = \"open\"\n");
+        for box_type in ["box", "session"] {
+            let layers =
+                Layers::default().with_file_defaults(&defaults, Some(box_type), &BTreeSet::new());
+            assert_eq!(
+                layers.defaults["box"]["loadout_mode"].as_str(),
+                Some("open"),
+                "{box_type}"
+            );
+            assert!(layers.defaults_type.is_empty(), "{box_type}");
+        }
+    }
+
+    // BOX-046, BOX-170: the type `box` supplies no `loadout_mode`, so an
+    // entry with no type whose layers set none is sealed and takes no
+    // loadout. One that sets `open` takes it.
+    #[test]
+    fn box_entry_without_loadout_mode_is_sealed() {
+        let file = "[boxes.bare]\npty_enabled = true\n\
+                    [boxes.opened]\npty_enabled = true\nloadout_mode = \"open\"\n";
+        let (entry, layers) = typed_layers(file, "bare", |l| l.loadouts = one(whole_loadout()));
+        assert!(matches!(
+            loadout_gate(&entry, &layers),
+            Ok(LoadoutMode::Sealed)
+        ));
+        assert_no_loadout(&expand(&entry, &layers).expect("expands"), "bare");
+        let (entry, layers) = typed_layers(file, "opened", |l| l.loadouts = one(whole_loadout()));
+        assert!(matches!(
+            loadout_gate(&entry, &layers),
+            Ok(LoadoutMode::Open)
+        ));
     }
 
     // BOX-166: a sealed entry takes no loadout at the selected-loadouts
@@ -7603,6 +7881,7 @@ mod tests {
             toml::Value::try_from(toml::toml! {
                 source = "broker"
                 scopes = ["github:user-token"]
+                mode = "user"
             })
             .unwrap()
         );
@@ -7693,6 +7972,55 @@ mod tests {
         // With both, `[defaults.network]` gives every entry the grant.
         let e = expand_uses_with(file, "dev", ServiceFacts::default());
         assert!(e.spec["secrets"].get("GH_TOKEN").is_some());
+    }
+
+    // The github service supplies the derived grant's `mode`, whatever the
+    // entry's type. On an entry of the type `box`, which gives a grant no
+    // mode, the derived grant is stored with `user` and is not refused. On a
+    // `session` entry, it is stored with `user` too, which the projection
+    // would have filled, so the digest is the same with or without it.
+    #[test]
+    fn github_service_gives_the_derived_grant_its_mode() {
+        let e = expand_uses(
+            "[boxes.bare]\npty_enabled = true\n\
+             network = { mode = \"own_ip\", uses = [\"github\"] }\n",
+            "bare",
+        )
+        .unwrap();
+        assert_eq!(e.spec["secrets"]["GH_TOKEN"]["mode"].as_str(), Some("user"));
+        let mut filled = e.spec.clone();
+        crate::projection::fill_effective(&mut filled, boxes::UNTYPED_BOX_TYPE);
+        assert_eq!(filled["secrets"]["GH_TOKEN"]["mode"].as_str(), Some("user"));
+
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n",
+            "dev",
+        )
+        .unwrap();
+        assert_eq!(e.spec["secrets"]["GH_TOKEN"]["mode"].as_str(), Some("user"));
+        let mut with_mode = e.spec.clone();
+        let mut without_mode = e.spec.clone();
+        without_mode["secrets"]["GH_TOKEN"]
+            .as_table_mut()
+            .unwrap()
+            .remove("mode");
+        crate::projection::fill_effective(&mut with_mode, boxes::SESSION_BOX_TYPE);
+        crate::projection::fill_effective(&mut without_mode, boxes::SESSION_BOX_TYPE);
+        assert_eq!(with_mode, without_mode);
+
+        // A declared grant replaces the derived one, so its own `mode` wins.
+        let e = expand_uses(
+            "[boxes.bare]\npty_enabled = true\n\
+             network = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [boxes.bare.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\nmode = \"installation\"\n",
+            "bare",
+        )
+        .unwrap();
+        assert_eq!(
+            e.spec["secrets"]["GH_TOKEN"]["mode"].as_str(),
+            Some("installation")
+        );
     }
 
     #[test]
@@ -8336,5 +8664,54 @@ mod tests {
             e.report.principals(root)["secrets"],
             [Principal::Loadout("tool".into())]
         );
+    }
+
+    // BOX-071: on an entry of the built-in type `box`, a `github:*` grant
+    // that sets no `mode` is refused with exit 3, naming the grant and the
+    // table that declares it. A grant that sets `mode`, a grant with no
+    // GitHub scope, and the same grant on a `session` entry expand.
+    #[test]
+    fn box_root_refuses_github_grant_without_mode() {
+        let grant = "source = \"broker\"\nscopes = [\"github:repo:read\"]\n";
+        for (file, name, layer) in [
+            (
+                format!("[boxes.bare]\npty_enabled = true\n[boxes.bare.secrets.GH]\n{grant}"),
+                "bare",
+                "`[boxes.bare]` in minimal.toml",
+            ),
+            (
+                format!("[defaults.secrets.GH]\n{grant}[boxes.bare]\npty_enabled = true\n"),
+                "bare",
+                "`[defaults]` in minimal.toml",
+            ),
+        ] {
+            let err = expand_in(&file, name, Layers::default()).expect_err(&file);
+            assert!(
+                matches!(err, Error::GitHubGrantWithoutMode { .. }),
+                "{err:?}"
+            );
+            assert_eq!(err.exit_code(), Some(3));
+            assert!(err.is_in_project_file());
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{layer} declares the grant `secrets.GH` with a GitHub scope and no \
+                     `mode`. The entry's built-in type is `box`, which gives a GitHub grant \
+                     no `mode`. Set `mode` on `secrets.GH` in {layer}."
+                ),
+                "{file}"
+            );
+        }
+        for file in [
+            format!(
+                "[boxes.bare]\npty_enabled = true\n[boxes.bare.secrets.GH]\n{grant}mode = \"user\"\n"
+            ),
+            "[boxes.bare]\npty_enabled = true\n[boxes.bare.secrets.API]\nsource = \"broker\"\n\
+             scopes = [\"api:read\"]\n"
+                .to_owned(),
+            format!("[sessions.bare.secrets.GH]\n{grant}"),
+        ] {
+            expand_in(&file, "bare", Layers::default()).unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
     }
 }

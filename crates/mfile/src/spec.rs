@@ -233,6 +233,83 @@ impl Lifetime {
     pub const ACCEPTED: &'static [&'static str] = &["until_complete", "until_stopped"];
 }
 
+/// Whether a box whose type's built-in root is `root` runs a command when
+/// its spec has no `[execution]`: the reading of a spec stored before
+/// `execution.exec` existed. A task box did, though this release cannot
+/// start it ([`Entrypoint::Unstartable`]).
+#[must_use]
+pub fn implied_runs_command(root: &str) -> bool {
+    !matches!(Entrypoint::implied(root), Entrypoint::Shell)
+}
+
+/// The verb that creates a box: a start or a run (BOX-001, BOX-160).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateVerb {
+    /// `min box start` and `min session start`: a box with a terminal that
+    /// runs no command.
+    Start,
+    /// `min box run` and `min task run`: a box with no terminal that runs a
+    /// command until it completes.
+    Run,
+}
+
+/// The attributes of a box that a [`CreateVerb`] admits or refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerbAttributes {
+    /// `pty_enabled`, `None` when it is not stated.
+    pub pty_enabled: Option<bool>,
+    /// Whether the box runs a command.
+    pub runs_command: bool,
+    /// The box's lifetime.
+    pub lifetime: Lifetime,
+}
+
+/// The first attribute that a [`CreateVerb`] does not admit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerbMismatch {
+    /// A start of a box that runs a command.
+    RunCommand,
+    /// A start of a box with `pty_enabled = false`.
+    NoTerminal,
+    /// A run of a box with `pty_enabled = true`.
+    Terminal,
+    /// A run of a box that runs no command.
+    NoRunCommand,
+    /// A run of a box whose lifetime is `until_stopped`.
+    UntilStopped,
+}
+
+impl CreateVerb {
+    /// The other verb.
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Start => Self::Run,
+            Self::Run => Self::Start,
+        }
+    }
+
+    /// The first of `attributes` that this verb does not admit, `None`
+    /// when it admits them all. An unstated `pty_enabled` is not checked.
+    #[must_use]
+    pub fn mismatch(self, attributes: &VerbAttributes) -> Option<VerbMismatch> {
+        let VerbAttributes {
+            pty_enabled,
+            runs_command,
+            lifetime,
+        } = *attributes;
+        match self {
+            Self::Start if runs_command => Some(VerbMismatch::RunCommand),
+            Self::Start if pty_enabled == Some(false) => Some(VerbMismatch::NoTerminal),
+            Self::Start => None,
+            Self::Run if pty_enabled == Some(true) => Some(VerbMismatch::Terminal),
+            Self::Run if !runs_command => Some(VerbMismatch::NoRunCommand),
+            Self::Run if lifetime == Lifetime::UntilStopped => Some(VerbMismatch::UntilStopped),
+            Self::Run => None,
+        }
+    }
+}
+
 /// The lifetime a v0 spec stored without `box.lifetime` reads as.
 fn until_complete() -> Lifetime {
     Lifetime::UntilComplete
@@ -316,7 +393,7 @@ pub enum EntrySettings<'a> {
 pub struct EntrySource<'a> {
     /// The built-in type the entry's type is built on (BOX-059). An
     /// expansion that names a project type puts that type on the spec,
-    /// built on this one ([`BoxSpec::take_entry_type`]).
+    /// built on this one ([`BoxSpec::take_entry_type_in`]).
     pub root: &'a str,
     /// The entry's name.
     pub entry: &'a str,
@@ -390,7 +467,7 @@ impl BoxSpec {
                     Some((expanded, Some(ranking))),
                     flags,
                 );
-                spec.take_entry_type(expanded);
+                spec.take_entry_type_in(expanded, type_chain);
                 spec
             }
         }
@@ -482,18 +559,27 @@ impl BoxSpec {
     }
 
     /// Names on the spec the Box Type of the entry the box comes from,
-    /// the expanded entry's `type`, built on the spec's built-in type
-    /// (BOX-001, BOX-059). A project type sets `box.type` to its own name
-    /// and `type.root` to the built-in. A built-in type, or an expansion
-    /// that names no type, leaves the spec as it is.
-    pub fn take_entry_type(&mut self, expanded: &toml::Table) {
+    /// the expanded entry's `type` (BOX-001, BOX-059). A built-in type
+    /// sets `box.type` and no `type.root`, since it is its own root. A
+    /// project type sets `box.type` to its own name and `type.root` to the
+    /// built-in that `type_chain` names first, the root first as
+    /// [`crate::expand::Layers::type_defaults`] orders it, else to the
+    /// spec's own built-in type. An expansion that names no type leaves
+    /// the spec as it is.
+    pub fn take_entry_type_in(&mut self, expanded: &toml::Table, type_chain: &[String]) {
         let Some(entry_type) = expanded.get("type").and_then(toml::Value::as_str) else {
             return;
         };
-        if crate::box_types::builtin(entry_type).is_some() {
+        if let Some(builtin) = crate::box_types::builtin(entry_type) {
+            self.box_type = builtin.to_owned();
+            self.type_root = None;
             return;
         }
-        let root = self.root().to_owned();
+        let root = type_chain
+            .first()
+            .and_then(|t| crate::box_types::builtin(t))
+            .unwrap_or_else(|| self.root())
+            .to_owned();
         self.box_type = entry_type.to_owned();
         self.type_root = Some(root);
     }
@@ -2960,7 +3046,7 @@ mod tests {
         let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
         let mut expanded = toml::Table::new();
         expanded.insert("type".to_owned(), toml::Value::String("ci".to_owned()));
-        task.take_entry_type(&expanded);
+        task.take_entry_type_in(&expanded, &[]);
         assert_eq!(task.box_type, "ci");
         assert_eq!(task.root(), boxes::TASK_BOX_TYPE);
         let mut stored = toml::Table::try_from(&task).unwrap();
@@ -2978,5 +3064,127 @@ mod tests {
         stored.remove("execution");
         let read: BoxSpec = stored.try_into().unwrap();
         assert_eq!(read.entrypoint, Entrypoint::Shell);
+    }
+
+    /// The expansion of an entry whose `type` is `box_type`.
+    fn typed_expansion(box_type: &str) -> toml::Table {
+        toml::Table::from_iter([("type".to_owned(), toml::Value::String(box_type.to_owned()))])
+    }
+
+    // BOX-001, BOX-046: the spec of an entry with no type names the
+    // built-in type `box` in `box.type`, writes no `[type]`, and reads
+    // back the same. The projection names type and root `box`, built in.
+    #[test]
+    fn typeless_entry_spec_names_box_type_and_root() {
+        let report = crate::expand::ExpansionReport::default();
+        let chain = [boxes::UNTYPED_BOX_TYPE.to_owned()];
+        let spec = entry_spec(
+            "bare",
+            &typed_expansion(boxes::UNTYPED_BOX_TYPE),
+            &report,
+            &chain,
+            SpecFlags::default(),
+        );
+        assert_eq!(spec.box_type, boxes::UNTYPED_BOX_TYPE);
+        assert_eq!(spec.type_root, None);
+        assert_eq!(spec.root(), boxes::UNTYPED_BOX_TYPE);
+        let stored = toml::Table::try_from(&spec).unwrap();
+        assert_eq!(stored["box"]["type"].as_str(), Some("box"), "{stored:?}");
+        assert!(stored.get("type").is_none(), "{stored:?}");
+        let text = toml::to_string(&spec).unwrap();
+        assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
+        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
+            .expect("the spec names its root");
+        assert_eq!(facts.name, "box");
+        assert_eq!(facts.root, "box");
+        assert_eq!(facts.source, crate::projection::TypeSource::Builtin);
+
+        let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
+        let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
+        task.take_entry_type_in(&typed_expansion(boxes::UNTYPED_BOX_TYPE), &chain);
+        assert_eq!(task.box_type, boxes::UNTYPED_BOX_TYPE);
+        assert_eq!(task.type_root, None);
+    }
+
+    // BOX-059: a project type that extends `box` stores `type.root = "box"`
+    // for a started and a run box alike, not the root of the verb's spec.
+    #[test]
+    fn project_type_extending_box_stores_box_root() {
+        let report = crate::expand::ExpansionReport::default();
+        let chain = [boxes::UNTYPED_BOX_TYPE.to_owned(), "shell".to_owned()];
+        let spec = entry_spec(
+            "dev",
+            &typed_expansion("shell"),
+            &report,
+            &chain,
+            SpecFlags::default(),
+        );
+        assert_eq!(spec.box_type, "shell");
+        assert_eq!(spec.type_root.as_deref(), Some(boxes::UNTYPED_BOX_TYPE));
+        let stored = toml::Table::try_from(&spec).unwrap();
+        assert_eq!(stored["type"]["root"].as_str(), Some("box"), "{stored:?}");
+        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
+            .expect("the spec names its root");
+        assert_eq!(facts.root, "box");
+        assert_eq!(facts.source, crate::projection::TypeSource::Project);
+
+        let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
+        let mut task = task_spec("check", &file.tasks["check"], SpecFlags::default()).unwrap();
+        task.take_entry_type_in(&typed_expansion("shell"), &chain);
+        assert_eq!(task.box_type, "shell");
+        assert_eq!(task.root(), boxes::UNTYPED_BOX_TYPE);
+    }
+
+    // BOX-160: a start refuses a run command before a missing terminal; a
+    // run refuses a terminal, then no run command, then `until_stopped`.
+    // An unstated `pty_enabled` passes either verb.
+    #[test]
+    fn create_verb_mismatch_order() {
+        let a = |pty_enabled, runs_command, lifetime| VerbAttributes {
+            pty_enabled,
+            runs_command,
+            lifetime,
+        };
+        let (done, stopped) = (Lifetime::UntilComplete, Lifetime::UntilStopped);
+        for (verb, attributes, expected) in [
+            (
+                CreateVerb::Start,
+                a(Some(false), true, done),
+                Some(VerbMismatch::RunCommand),
+            ),
+            (
+                CreateVerb::Start,
+                a(Some(false), false, done),
+                Some(VerbMismatch::NoTerminal),
+            ),
+            (CreateVerb::Start, a(Some(true), false, stopped), None),
+            (CreateVerb::Start, a(None, false, done), None),
+            (
+                CreateVerb::Run,
+                a(Some(true), false, stopped),
+                Some(VerbMismatch::Terminal),
+            ),
+            (
+                CreateVerb::Run,
+                a(Some(false), false, stopped),
+                Some(VerbMismatch::NoRunCommand),
+            ),
+            (
+                CreateVerb::Run,
+                a(Some(false), true, stopped),
+                Some(VerbMismatch::UntilStopped),
+            ),
+            (CreateVerb::Run, a(Some(false), true, done), None),
+            (CreateVerb::Run, a(None, true, done), None),
+        ] {
+            assert_eq!(
+                verb.mismatch(&attributes),
+                expected,
+                "{verb:?} {attributes:?}"
+            );
+        }
+        assert!(implied_runs_command(boxes::TASK_BOX_TYPE));
+        assert!(!implied_runs_command(boxes::SESSION_BOX_TYPE));
+        assert!(!implied_runs_command(boxes::UNTYPED_BOX_TYPE));
     }
 }

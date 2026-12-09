@@ -1667,6 +1667,10 @@ pub const SESSION_BOX_TYPE: &str = "session";
 /// The Box Type of a box `min task run` creates (BOX-001).
 pub const TASK_BOX_TYPE: &str = "task";
 
+/// The built-in Box Type of a `[boxes.<name>]` entry that sets no type. It
+/// supplies no defaults and no constraints (BOX-046).
+pub const UNTYPED_BOX_TYPE: &str = "box";
+
 /// The Box Type of a box `min` expands from a Package Build Spec (BOX-209).
 pub const BUILD_BOX_TYPE: &str = "build";
 
