@@ -639,7 +639,7 @@ jobs:
         # Tell release-ops a version reached stable or preview, so rotation.yaml `releases`
         # updates itself. Runs last: the release is out by now, so a red job
         # here means rerun this job, not roll back. release-ops ignores a
-        # version it has already logged, so a rerun or a rollback changes nothing.
+        # version it has already logged in that channel, so a rerun changes nothing.
         needs: [promote, publish]
         if: ${{ (inputs.target == 'stable' || inputs.target == 'preview') && !inputs.dry_run }}
         # The minimal-backporter key lives in the `release` environment, which
