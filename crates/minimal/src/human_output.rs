@@ -542,7 +542,14 @@ mod tests {
     fn temp_files_left(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .unwrap()
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            // An entry the listing cannot read fails the test: it could be
+            // a temp file left behind.
+            .map(|e| {
+                e.expect("a readable directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .filter(|n| n.starts_with(&format!(".{DAILY_NOTES_FILE}.")))
             .collect()
     }
