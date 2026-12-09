@@ -13979,11 +13979,7 @@ mod tests {
 
         // No egress keys, and no project file, declare nothing.
         assert_eq!(
-<<<<<<< HEAD
-            project_egress_from(b"[session]\npackages = [\"git\"]\n", None).unwrap(),
-=======
-            project_egress_from(b"[defaults.session]\npackages = [\"git\"]\n", None, None).unwrap(),
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
+            project_egress_from(b"[session]\npackages = [\"git\"]\n", None, None).unwrap(),
             ProjectEgress::default()
         );
         assert_eq!(

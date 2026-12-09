@@ -475,15 +475,8 @@ refuses the entry with the same error.
 #### `timeout` - How long a box runs {#timeout}
 
 `timeout` sets how long a box can run. Set it in `[defaults]`,
-<<<<<<< HEAD
-`[defaults.session]`, the legacy `[session]` table or a session entry for a
-session. Set it in a task's own `[tasks.<name>]` or `[boxes.<name>]` table
-for a task. In this release, a task does not read `timeout` from
-`[defaults]`, `[defaults.task]` or its type's `defaults` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
-=======
 `[defaults.<type>]`, such as `[defaults.session]` or `[defaults.task]`, a
 type's `defaults`, or the entry's own table. The entry's own table wins:
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
 
 ```toml
 [defaults.session]
@@ -792,10 +785,7 @@ hint.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-<<<<<<< HEAD
-| `state_key` and `profile` under `[defaults]` | the same keys under [`[defaults.task]`](#defaults) |
-=======
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
+| `profile` under `[defaults]` | the same key under [`[defaults.task]`](#defaults) |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |

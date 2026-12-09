@@ -70,28 +70,19 @@ min session start                # creates and enters a session in one step
 
 ### From 0.7
 
-Release 0.8 moves two spellings that a 0.7 `minimal.toml` uses:
+Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
 
 - `[session]` becomes `[defaults.session]`, and its
   `[[session.lifecycle_hooks]]` become `[[defaults.session.lifecycle_hooks]]`.
-<<<<<<< HEAD
-- `state_key` and `profile` under `[defaults]` move to `[defaults.task]`. A
-  `state_key` there applies to tasks only.
-- `[params]` becomes `[args]`.
-
-`profile` is deprecated: profiles were removed. Release 0.8 still starts a
-box from a table that sets `profile`, and loading the file prints a warning
-that names the table. List the packages a box needs in `packages` instead.
-=======
+- `profile` under `[defaults]` moves to `[defaults.task]`.
 - `[params]` becomes `[args]`.
 
 `state_key` under `[defaults]` stays where it is. It now applies to every
 box of the project, sessions included, so they all share one `/state`.
 
-Profiles were removed. A start or `min box spec` of an entry fails with exit
-code 3 when a table that the entry takes its settings from sets `profile`.
-List the packages a box needs in `packages` instead.
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
+`profile` is deprecated: profiles were removed. Release 0.8 still starts a
+box from a table that sets `profile`, and loading the file prints a warning
+that names the table. List the packages a box needs in `packages` instead.
 
 Release 0.8 also renames the variable keys, in `minimal.toml` and in each
 loadout file:

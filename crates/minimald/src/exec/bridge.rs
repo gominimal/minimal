@@ -1226,15 +1226,9 @@ pub(super) async fn until_ended(end: &mut watch::Receiver<Option<ExecEnd>>) {
 /// wait at a bound runs out ([`ExecEnd::InputHeldUnstarted`]), ends at once
 /// rather than once a spawn that may never return does. It reports exit 1,
 /// as a spawn that fails does. The start in flight lives in the stream, not
-<<<<<<< HEAD
-/// in the abandoned `next()`, so the caller can finish it later and end
-/// what it yields ([`reap_late_start`]): dropping it instead could orphan a
-/// task's sandboxed child.
-=======
 /// in the abandoned `next()`, so the caller can finish it later and end what
 /// it yields ([`reap_late_start`]): dropping it instead could orphan the
 /// process it started.
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
 pub(super) async fn bridge_until_end<S, P, R, W, E>(
     channel_id: impl Display + Clone,
     mut stream: S,
@@ -1276,10 +1270,6 @@ where
             Some(Ok(p)) => p,
             None => break,
             Some(Err(err)) => {
-<<<<<<< HEAD
-=======
-                last_exit = 1;
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
                 tracing::warn!(
                     %channel_id, error = %err,
                     "exec: failed to spawn next process in sequence; reporting exit 1",

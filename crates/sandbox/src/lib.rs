@@ -1907,16 +1907,7 @@ fn exec_box_program(
     // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
     // descriptors it marks are this child's own copies.
     if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
-        exit_child(
-            "marking inherited descriptors close-on-exec",
-            &e,
-<<<<<<< HEAD
-            closure_report,
-=======
-            cloexec_walk_refusal_hint(&e),
-            &exit,
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
-        );
+        exit_child("marking inherited descriptors close-on-exec", &e, &exit);
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now

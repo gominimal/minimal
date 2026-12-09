@@ -19883,16 +19883,15 @@ echo = "ok"
     )
     .unwrap();
     let legacy_root = camino::Utf8Path::from_path(legacy.path()).expect("a UTF-8 path");
-<<<<<<< HEAD
     let entry = crate::session_box_entry(legacy_root, None, true)
         .expect("the legacy table expands")
         .expect("the implicit default entry");
     assert_eq!(entry.name, "default");
     let (legacy_vars, _) = start_from_entry(&mut daemon, "legacy", legacy.path(), entry).await;
     assert_eq!(legacy_vars, ["EDITOR=vi"]);
-    let legacy_task = crate::task_box_entry(
+    let legacy_task = crate::session_box_expansion_with_rules(
         legacy_root,
-        "check",
+        Some("check"),
         true,
         &crate::SelectedLoadouts::default(),
         None,
@@ -19907,37 +19906,6 @@ echo = "ok"
         Vec::<String>::new(),
         "a legacy [session] table stays off the task"
     );
-=======
-    // Past the grace window the legacy table is refused, and nothing
-    // expands from it.
-    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
-        assert!(crate::session_box_entry(legacy_root, None, true).is_err());
-    } else {
-        let entry = crate::session_box_entry(legacy_root, None, true)
-            .expect("the legacy table expands")
-            .expect("the implicit default entry");
-        assert_eq!(entry.name, "default");
-        let (legacy_vars, _) = start_from_entry(&mut daemon, "legacy", legacy.path(), entry).await;
-        assert_eq!(legacy_vars, ["EDITOR=vi"]);
-        let legacy_task = crate::session_box_expansion_with_rules(
-            legacy_root,
-            Some("check"),
-            true,
-            &crate::SelectedLoadouts::default(),
-            None,
-        )
-        .expect("the legacy project's task entry expands")
-        .expect("the legacy project declares the task")
-        .wire;
-        let (legacy_task_vars, _) =
-            start_from_entry(&mut daemon, "legacy-check", legacy.path(), legacy_task).await;
-        assert_eq!(
-            legacy_task_vars,
-            Vec::<String>::new(),
-            "a legacy [session] table stays off the task"
-        );
-    }
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
 
     // A project with two session entries and no `default` cannot pick one.
     // The start fails with the refusal, and sends no entry.
@@ -24027,8 +23995,14 @@ async fn profile_warns_and_starts_on_0_8() {
     crate::session_box_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
         .expect("the session entry expands")
         .expect("the project has a minimal.toml");
-    crate::task_box_entry(dir, "lint", true, &crate::SelectedLoadouts::default(), None)
-        .expect("the task entry expands");
+    crate::session_box_expansion_with_rules(
+        dir,
+        Some("lint"),
+        true,
+        &crate::SelectedLoadouts::default(),
+        None,
+    )
+    .expect("the task entry expands");
     for entry in ["dev", "lint"] {
         box_spec_text(&global, &["min", "box", "spec", entry])
             .await

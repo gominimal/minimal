@@ -3105,14 +3105,7 @@ pub const CMDCMD_REMOVED: &str = "The `cmdcmd` action was removed. Set the task'
 /// committed `minimal.toml` used (#4038), else [`SpecKeyProblem::Unknown`].
 pub(crate) fn unknown_key(key: &str) -> SpecKeyProblem {
     let hint = match key {
-<<<<<<< HEAD
-=======
         "cmdcmd" => CMDCMD_REMOVED,
-        "profile" => {
-            "Profiles were removed. Remove `profile`, and list the packages \
-             the box needs in `packages` of the same table."
-        }
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
         "install.packages" => {
             "An entry's packages are its `packages` key. Move the list to \
              `packages` in the same table."

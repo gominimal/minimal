@@ -109,142 +109,6 @@ fn task_start_dir_honours_inherit_cwd() {
     assert_eq!(notice.lines().count(), 1, "one line: {notice:?}");
 }
 
-<<<<<<< HEAD
-/// A task run carrying the client's resolution of its `env_vars`.
-fn task_exec_with(env: &[(&str, &str)], drop_env: &[&str], client_resolved: bool) -> TaskExec {
-    TaskExec {
-        task: "t778".to_string(),
-        args: Vec::new(),
-        env: env
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-        drop_env: drop_env.iter().map(|n| n.to_string()).collect(),
-        client_resolved,
-        cwd: String::new(),
-    }
-}
-
-/// A task's declared `env_vars`, as the session's copy of the project has
-/// them.
-fn declared_vars(
-    vars: &[(&str, Option<&str>)],
-) -> std::collections::BTreeMap<String, mfile::EnvVarValue> {
-    vars.iter()
-        .map(|(name, value)| {
-            let value = match value {
-                Some(v) => mfile::EnvVarValue::Value(v.to_string()),
-                None => mfile::EnvVarValue::Inherit,
-            };
-            (name.to_string(), value)
-        })
-        .collect()
-}
-
-/// The client's values replace the task's `inherit` declarations, and the
-/// names it dropped are gone, whether or not it marked the run resolved.
-#[test]
-fn the_client_env_answers_inherit_and_drops_names() {
-    use super::overlay_client_env;
-
-    for client_resolved in [false, true] {
-        let exec = task_exec_with(&[("X778", "from-client")], &["IGNORED"], client_resolved);
-        let mut vars =
-            declared_vars(&[("X778", None), ("IGNORED", None), ("LITERAL", Some("lit"))]);
-        overlay_client_env(&exec, &mut vars).expect("every inherit is answered");
-        assert_eq!(
-            vars,
-            declared_vars(&[("X778", Some("from-client")), ("LITERAL", Some("lit"))]),
-        );
-    }
-}
-
-/// inbox#778: a client that resolved the task itself (`min session run`)
-/// read the project on its own host. An `inherit` only the session's copy
-/// declares never passed the user's `[vars]` policy there, so the run is
-/// refused, naming the task and the variable, and the daemon's own
-/// environment is never read for it.
-#[test]
-fn a_resolved_run_refuses_an_inherit_the_client_did_not_answer() {
-    use super::{UnansweredInherit, overlay_client_env};
-
-    let exec = task_exec_with(&[("X778", "from-client")], &[], true);
-    let mut vars = declared_vars(&[("X778", None), ("ONLY_IN_SESSION", None)]);
-    let err = overlay_client_env(&exec, &mut vars)
-        .expect_err("an unanswered inherit must refuse the run");
-    assert_eq!(
-        err,
-        UnansweredInherit {
-            task: "t778".to_string(),
-            var: "ONLY_IN_SESSION".to_string(),
-        }
-    );
-}
-
-/// The refusal says what was refused and both causes, without asserting
-/// one, and names the commands that work: destroy this session, then
-/// activate the project again under the same name. It never offers a bare
-/// "re-activate", which would leave this session in place (PR #3128).
-#[test]
-fn the_unanswered_inherit_refusal_names_both_causes_and_the_commands() {
-    let refused = super::UnansweredInherit {
-        task: "t778".to_string(),
-        var: "ONLY_IN_SESSION".to_string(),
-    };
-
-    let msg = refused.refusal(Some("dev"), "0b5e", "/home/me/proj");
-    assert!(msg.starts_with("refused to run task 't778': "), "{msg}");
-    assert!(
-        msg.contains("`env_vars.ONLY_IN_SESSION = { inherit = true }`"),
-        "names the declaration: {msg}"
-    );
-    assert!(
-        msg.contains("the minimal.toml of /home/me/proj on the host"),
-        "{msg}"
-    );
-    assert!(
-        msg.contains("changed after the session was activated"),
-        "{msg}"
-    );
-    assert!(msg.contains("a stack provides the task"), "{msg}");
-    assert!(
-        msg.ends_with(
-            "run `min box rm --force dev`, then `min -C /home/me/proj session start --name dev`."
-        ),
-        "names the commands: {msg}"
-    );
-    assert!(!msg.contains("re-activate"), "{msg}");
-    assert!(!msg.contains("where `min` ran"), "{msg}");
-    assert_eq!(msg.lines().count(), 1, "one line: {msg:?}");
-
-    // An unnamed session is destroyed by id, and a path a shell would split
-    // is quoted so both commands paste as they are.
-    let msg = refused.refusal(None, "0b5e", "/home/me/it's mine");
-    assert!(
-        msg.contains("run `min box rm --force 0b5e`, then "),
-        "{msg}"
-    );
-    assert!(
-        msg.ends_with(r#"`min -C '/home/me/it'\''s mine' session start`."#),
-        "{msg}"
-    );
-}
-
-/// A client that did not mark the run resolved, as every caller but
-/// `min session run`, keeps the older behaviour: an inherit it did not
-/// answer stays for the sandbox to resolve.
-#[test]
-fn an_unmarked_run_leaves_an_unanswered_inherit_as_before() {
-    use super::overlay_client_env;
-
-    let exec = task_exec_with(&[], &[], false);
-    let mut vars = declared_vars(&[("ONLY_IN_SESSION", None)]);
-    overlay_client_env(&exec, &mut vars).expect("no refusal without the marker");
-    assert_eq!(vars, declared_vars(&[("ONLY_IN_SESSION", None)]));
-}
-
-=======
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
 /// A session record carrying `mode`, with everything else at its default.
 #[cfg(target_os = "linux")]
 fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
@@ -5388,183 +5252,6 @@ mod end_to_end {
         session_id
     }
 
-<<<<<<< HEAD
-    /// End-to-end happy path for `min run <task>`: an `echo` task is
-    /// serviced straight from the workspace `minimal.toml` — no
-    /// package graph, upstream, or sandbox — and its text (plus a
-    /// trailing newline) round-trips over the channel with exit 0.
-    ///
-    /// Drives the client's real ordering — create, populate the
-    /// workspace, *then* configure the loadout against it — which is the
-    /// sequence `minvmd`'s libkrun e2e test runs over the bridge. Keeping
-    /// it in-process here means a break in that sequence (e.g. execing a
-    /// session whose loadout was never configured, which has no context
-    /// to resolve a task against) surfaces without needing a VM.
-    #[tokio::test]
-    async fn exec_runs_echo_task() {
-        let server = TestServer::new().await;
-        let mut client = server.connect().await;
-        let session_id = active_session_with_echo_task(&server, &mut client, "exec-test").await;
-        let session_str = session_id.to_string();
-
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &ExecRequest::TaskRun {
-                    task: "echo_ok".to_string(),
-                    owns_box: false,
-                    args: vec![],
-                    cwd: String::new(),
-                }
-                .encode(),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-
-        assert_eq!(out.stdout, b"MINIMALD_SESSION_OK\n");
-        assert_eq!(out.exit_status, Some(0));
-        assert!(
-            out.stderr.is_empty(),
-            "echo task should produce no stderr: {:?}",
-            out.stderr,
-        );
-    }
-
-    /// A task run's args reach the task: the daemon parses the argv off
-    /// the wire against the task's declared `args`, so `%{name}` binds
-    /// to the default when none is given, to the value when one is, and
-    /// an undeclared flag fails the run rather than being dropped.
-    #[tokio::test]
-    async fn exec_binds_task_args_and_defaults() {
-        let server = TestServer::new().await;
-        let mut client = server.connect().await;
-        let session_id = active_session_with_echo_task(&server, &mut client, "args-test").await;
-        let session_str = session_id.to_string();
-
-        let run = |args: Vec<String>| {
-            ExecRequest::TaskRun {
-                task: "greet".to_string(),
-                owns_box: false,
-                args,
-                cwd: String::new(),
-            }
-            .encode()
-        };
-
-        // No args: the declared default applies.
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &run(vec![]),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert_eq!(out.stdout, b"hi world\n");
-        assert_eq!(out.exit_status, Some(0));
-
-        // An explicit value overrides the default.
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &run(vec!["--name".into(), "Alice".into()]),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert_eq!(out.stdout, b"hi Alice\n");
-        assert_eq!(out.exit_status, Some(0));
-
-        // An undeclared flag fails the run instead of being ignored.
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &run(vec!["--nope".into(), "x".into()]),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
-        assert_ne!(out.exit_status, Some(0));
-    }
-
-    /// NET-131: a box created for a run ends when the run's command
-    /// exits, whether or not the client that started it is still here.
-    /// The request carries the owns-box flag; the daemon destroys the
-    /// session after the exit status is on the wire — the destroy the
-    /// client used to issue after a normal run, moved here so a client
-    /// killed mid-run strands nothing.
-    ///
-    /// The destroy runs after the channel closes, so this client's exec
-    /// can return before the box is gone: the end is polled for, not
-    /// raced on. The info line the run's end emits is asserted too — it
-    /// is what a diagnostic bundle's daemon-log tail reads the end of a
-    /// run box from.
-    #[tokio::test]
-    async fn run_box_ends_when_its_run_ends() {
-        let server = TestServer::new().await;
-        let mut client = server.connect().await;
-
-        let capture = crate::test_harness::captured_log();
-
-        let session_id = active_session_with_echo_task(&server, &mut client, "run-box-ends").await;
-        let session_str = session_id.to_string();
-
-        let out = client
-            .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
-                false,
-                &ExecRequest::TaskRun {
-                    task: "echo_ok".to_string(),
-                    owns_box: true,
-                    args: vec![],
-                    cwd: String::new(),
-                }
-                .encode(),
-                &[],
-            )
-            .await
-            .expect("a task/run request should be accepted");
-        assert_eq!(out.exit_status, Some(0));
-        assert_eq!(out.stdout, b"MINIMALD_SESSION_OK\n");
-
-        // The box ends after the channel closes; poll until the listing
-        // is empty rather than racing the destroy.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let listed = client.call::<minimald_rpc::ListSessions>(&()).await;
-            if listed.sessions.is_empty() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the run's box must end once its task exits, but {} session(s) are still \
-                 listed: {:?}",
-                listed.sessions.len(),
-                listed.sessions,
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-
-        // The one info line the run's end emits, naming the session, the
-        // exec and the exit code.
-        let logged = capture.contents();
-        assert!(
-            logged.contains("run box ended"),
-            "expected the run-box-end info line, got: {logged}"
-        );
-        assert!(logged.contains(&session_str), "names the session: {logged}");
-        assert!(logged.contains("echo_ok"), "names the exec: {logged}");
-        assert!(logged.contains("exit=0"), "names the exit code: {logged}");
-    }
-
-=======
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
     /// BOX-150: when the client of a plain exec (no PTY, not detached)
     /// disconnects, the daemon ends the exec and the box keeps running.
     /// The client opens the exec and then drops its connection while the
@@ -5621,19 +5308,10 @@ mod end_to_end {
         );
     }
 
-<<<<<<< HEAD
-    /// A task run that does not own its box leaves the session standing:
-    /// the daemon ends only what the run owns, and the unflagged
-    /// spelling — what `min session run` sends, and what every client
-    /// from before the flag sent — keeps the box for whoever holds it.
-    /// After the exec has returned, and the moment a stray destroy would
-    /// have needed, the session is still listed.
-=======
     /// A task run in the form a `min` from before T43 sent, and a task run
     /// of a box that does not run the task as its entrypoint, are refused
     /// with the version-skew text. Nothing runs: the task's output is not
     /// on the channel.
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
     #[tokio::test]
     async fn an_older_clients_task_run_is_refused_with_the_skew_text() {
         let server = TestServer::new().await;
@@ -6628,15 +6306,6 @@ fn client_stderr_lines_do_not_name_the_daemon() {
     }
 }
 
-<<<<<<< HEAD
-/// NET-138. An exec or a run refused because the VM host released the
-/// box's row ends its channel with 1, never the interactive attach's
-/// row-ended status, so `min session exec`, `min box exec` and
-/// `min session run`, which pass the channel's status through, never exit
-/// 253 for it. The exec (`BoxExec`) and the run (`TaskExec`) both turn
-/// `ensure_host`'s [`crate::box_actor::AttachError`] into the stream's
-/// error, as this stream carries it, and the bridge ends it with 1.
-=======
 /// NET-138. An exec refused because the VM host released the box's row
 /// ends its channel with 1, never the interactive attach's row-ended
 /// status, so `min box exec`, which passes the channel's status through,
@@ -6645,7 +6314,6 @@ fn client_stderr_lines_do_not_name_the_daemon() {
 /// stream carries it, and the bridge ends it with 1. A run (`TaskExec`)
 /// refuses it as a launch refusal, with 125
 /// (`entrypoint_launch_exit`).
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
 #[tokio::test]
 async fn an_exec_refused_for_a_released_row_ends_with_1() {
     use futures::StreamExt as _;
@@ -6677,55 +6345,3 @@ async fn an_exec_refused_for_a_released_row_ends_with_1() {
         "{err}"
     );
 }
-<<<<<<< HEAD
-
-/// The exec-channel task run refuses a task whose patch entry is not under
-/// `~/` before it builds anything, keeps a `~/` entry as declared, and
-/// leaves a task with no patches alone (inbox#602). An entry added to the
-/// project's file after the context was first built is refused the same way.
-#[test]
-fn an_exec_task_run_refuses_a_patch_outside_home() {
-    let (repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
-        "[tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-         patch.dir.\"/etc\" = \"read-only\"\n\n\
-         [tasks.home]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-         patch.file.\"~/.toolrc\" = \"read-only\"\n\n\
-         [tasks.plain]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
-    );
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
-    assert!(
-        err.to_string()
-            .starts_with("refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
-        "{err}"
-    );
-
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let (task, _) = super::process::declared_task(&mut ctx, graph, "home").unwrap();
-    assert_eq!(
-        task.patch.file.keys().collect::<Vec<_>>(),
-        vec!["~/.toolrc"],
-        "a `~/` entry is kept as declared"
-    );
-
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let (task, _) = super::process::declared_task(&mut ctx, graph, "plain").unwrap();
-    assert!(task.patch.dir.is_empty() && task.patch.file.is_empty());
-
-    // The box edits its copy of the file: `plain` now declares a host path.
-    let manifest = std::fs::read_to_string(repo.path().join("minimal.toml")).unwrap();
-    std::fs::write(
-        repo.path().join("minimal.toml"),
-        format!("{manifest}patch.file.\"/run/x.sock\" = \"read-write\"\n"),
-    )
-    .unwrap();
-    let mut ctx = ctx.cloned_reinit().unwrap();
-    let graph = ctx.graph_from_all_packages().unwrap();
-    let err = super::process::declared_task(&mut ctx, graph, "plain").unwrap_err();
-    assert!(
-        err.to_string().contains("`patch.file` entry `/run/x.sock`"),
-        "{err}"
-    );
-}
-=======
->>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
