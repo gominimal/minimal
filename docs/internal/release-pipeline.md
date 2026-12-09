@@ -300,8 +300,10 @@ and it does not use step 1 or step 2. The weekly patch and an emergency fix both
 this path. A second release candidate, and the final version after the
 candidates, go out from the line in the same way.
 
-Only the newest line gets patches. The version check refuses a version below
-the newest `v*` tag, so a line stops when the next minor is promoted.
+Any line can get patches, including an older line after the next minor is
+promoted. The version check compares `package.version` with the newest `v*`
+tag on its own `X.Y` line, so `0.7.5` on `release/0.7.x` passes after `v0.8.0`
+exists.
 
 Do these steps:
 
@@ -359,13 +361,19 @@ in an emergency. The approval issue shows that you used it.
 
 ## Stage from a release line
 
-Patches and release candidates go out from the newest `release/X.Y.x` line.
+Patches and release candidates go out from a `release/X.Y.x` line.
 [`.github/workflows/stage-release.yml`](../../.github/workflows/stage-release.yml)
 stages one with one dispatch. It replaces steps 1 to 4 above for a line that
-exists:
+exists. With no `line` input it stages the newest line:
 
 ```sh
 gh workflow run stage-release.yml
+```
+
+To stage an older line, name it:
+
+```sh
+gh workflow run stage-release.yml -f line=release/0.7.x
 ```
 
 Set `package.version` on the line by PR first. To stage a candidate, set it to
@@ -374,8 +382,8 @@ is a new build, even when it has the same commits as the last candidate.
 
 The workflow does these things, in this order:
 
-1. It picks the newest `release/X.Y.x` branch. Only the newest line gets
-   patches.
+1. It picks the line named in the `line` input. When `line` is empty, it
+   picks the newest `release/X.Y.x` branch.
 2. It checks that the five required checks from step 1 are green on the tip.
 3. It checks `package.version` on the tip against the computed version.
 4. It runs `release.yml` on the line with `versioned=true` and `dry_run=true`,
@@ -493,7 +501,10 @@ change under any type also requires a minor bump, and appears first in the
 notes. At 0.x it does not bump the major version. Anything else requires a
 patch. The same check runs as the
 workspace `package_version` test and as `just check-version`. It fails a PR
-whose `package.version` is stale or not above the newest `v*` tag.
+whose `package.version` is stale or not above the newest `v*` tag on its own
+`X.Y` line. When a newer line has a tag, a version on an older line passes
+only on a branch that contains a release of that older line, so `main` cannot
+drop back to an older line.
 
 **Build jobs.**
 
