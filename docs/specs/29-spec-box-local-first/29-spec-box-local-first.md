@@ -484,7 +484,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p mfile box_type_missing_extends_cycle_or_redefinition_exit3
     property: For every type graph with a missing extends, a cycle, or a built-in name redefinition, resolution fails naming the type, and for a redefinition both definitions.
     <!-- `box` (BOX-046) is a built-in name, so a `[box_types.box]` is a redefinition. -->
-  - IF the project's `minimal.toml` declares `[box_types.box]` THEN THE SYSTEM SHALL refuse to load the file with exit 3. The refusal SHALL say that `box` is a reserved name, and tell the person to rename the table and to set `type` to the new name in each entry that has `type = "box"`.
+  - IF the project's `minimal.toml` declares `[box_types.box]` THEN THE SYSTEM SHALL refuse to load the file with exit 3. The refusal SHALL say that `box` is a reserved name, and tell the person to rename the table. It SHALL also tell the person to set `type` to the new name in each entry that has `type = "box"`. It SHALL tell the person to set `extends` to the new name in each project type that has `extends = "box"`.
     tier:   T0
     verify: cargo nextest run -p mfile reserved_box_type_name_refused_at_load
     verify: cargo nextest run -p mfile box_type_missing_extends_cycle_or_redefinition_exit3

@@ -679,13 +679,15 @@ it, in these cases:
 - Its chain has a cycle, or names a type that does not exist.
 - It takes a built-in name.
 - A key has the wrong shape.
+- Its constraint widens what the type it extends constrains.
 
 `box` is a reserved Box Type name. It is the type of every `[boxes.<name>]`
 entry that sets no `type`. A project file that declares `[box_types.box]`
 fails to load with exit code 3, whatever command reads it. The error tells
-you to rename the table, and to set `type` to the new name in each entry
-that has `type = "box"`.
-- Its constraint widens what the type it extends constrains.
+you to rename the table. It also tells you to set `type` to the new name in
+each entry that has `type = "box"`, and `extends` to the new name in each
+type that has `extends = "box"`. A type that still extends `box` after the
+rename extends the built-in type `box`, not the renamed table.
 
 A constraint only narrows, and it sets nothing. An entry whose `loadout_mode`
 falls outside its type's constraint fails with exit code 3. The error names

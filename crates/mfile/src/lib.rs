@@ -3958,8 +3958,9 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
-             `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`, and set \
-             `type` to the new name in each entry that has `type = \"box\"`."
+             `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`. Set `type` \
+             to the new name in each entry that has `type = \"box\"`, and `extends` to the new \
+             name in each type that has `extends = \"box\"`."
         );
     }
 

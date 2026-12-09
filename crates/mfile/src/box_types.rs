@@ -245,8 +245,9 @@ impl BoxTypeError {
                 f,
                 "`[{BOX_TYPES_TABLE}.{name}]` uses the reserved name `{name}`. \
                  `{name}` is the type of every `[boxes.<name>]` entry that sets no `type`. \
-                 Rename `[{BOX_TYPES_TABLE}.{name}]`, and set `type` to the new name in each \
-                 entry that has `type = \"{name}\"`."
+                 Rename `[{BOX_TYPES_TABLE}.{name}]`. Set `type` to the new name in each entry \
+                 that has `type = \"{name}\"`, and `extends` to the new name in each type \
+                 that has `extends = \"{name}\"`."
             ),
             BoxTypeError::Redefinition(name) => write!(
                 f,
@@ -792,8 +793,9 @@ fn read_type(name: &str, value: &toml::Value) -> Result<ProjectType, BoxTypeErro
 mod tests {
     /// The refusal of a `[box_types.box]` (BOX-046).
     const RESERVED_BOX_TYPE_REFUSAL: &str = "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
-         `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`, and set \
-         `type` to the new name in each entry that has `type = \"box\"`.";
+         `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`. Set `type` to \
+         the new name in each entry that has `type = \"box\"`, and `extends` to the new name \
+         in each type that has `extends = \"box\"`.";
 
     /// A control character in a type name is printed escaped, so a hostile
     /// name in minimal.toml cannot rewrite the refusal it is printed in.
