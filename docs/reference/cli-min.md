@@ -2198,3 +2198,5 @@ These pages are not in the sidebar of the docs site.
   `minimald` and `minvmd`.
 - [minimald daemon](./cli-minimald.md) shows how to run the host daemon.
 - [minvmd daemon](./cli-minvmd.md) shows how to run the VM daemon.
+- [CLI output style](./cli-output.md) is the style guide for the text that
+  `min` prints for a person: result lines, errors, notes, symbols and colour.
