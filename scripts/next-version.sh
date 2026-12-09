@@ -288,7 +288,7 @@ done < <(git -C "$REPO" log --no-merges --reverse --format=$'%H\x1f%s\x1f%b\x1e'
 
 # --- The next version --------------------------------------------------------
 
-IFS=. read -r major minor patch <<<"$base_version"
+IFS=. read -r major minor patch <<<"${base_version%%+*}"
 case "$level" in
     major) next="$((major + 1)).0.0" ;;
     minor) next="$major.$((minor + 1)).0" ;;

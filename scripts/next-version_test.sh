@@ -414,5 +414,12 @@ expect 1 "package.version 0.8.0-rc2 equals the existing tag v0.8.0-rc2" \
 expect 0 "is greater than the newest tag v0.8.0-rc10 on line 0.8" \
     "lines: the next two-digit rc passes as before" -- check 0.8.0-rc11
 
+repo="$root/basemeta"
+git init -q "$repo"
+commit "chore: initial" v0.5.1+meta
+commit "fix: a fix"
+expect_out "0.5.2" "a reachable final tag with build metadata is a valid range base" -- nv --next
+expect 0 "package.version 0.5.2 satisfies" "check: a range base with build metadata" -- check 0.5.2
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
