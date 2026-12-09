@@ -18180,6 +18180,20 @@ fn a_task_launch_refused_for_a_patch_entry_exits_3() {
     );
 }
 
+// NET-138: a run refused because the VM host released the box's network
+// addresses keeps the text that tells the user to run the command again,
+// and exits 125 as any other launch refusal does.
+#[test]
+fn a_task_launch_refused_for_a_released_row_says_to_run_it_again() {
+    let refused = crate::box_actor::AttachError::BoxHostRowEnded;
+    assert_eq!(
+        crate::exec::entrypoint_launch_refusal("lint", "dev", &refused),
+        "Task lint did not start in box dev, because the VM host released this box's network \
+         addresses. Run the same command again to ask for them back."
+    );
+    assert_eq!(crate::exec::entrypoint_launch_exit(&refused), 125);
+}
+
 // A launch that a state key refuses names the state key and the state
 // directory's reason.
 #[test]

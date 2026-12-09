@@ -6306,15 +6306,16 @@ fn client_stderr_lines_do_not_name_the_daemon() {
     }
 }
 
-/// NET-138. An exec or a run refused because the VM host released the
-/// box's row ends its channel with 1, never the interactive attach's
-/// row-ended status, so `min box exec` and `min task run`, which pass
-/// the channel's status through, never exit 253 for it. The exec
-/// (`BoxExec`) and the run (`TaskExec`) both turn `ensure_host`'s
+/// NET-138. An exec refused because the VM host released the box's row
+/// ends its channel with 1, never the interactive attach's row-ended
+/// status, so `min box exec`, which passes the channel's status through,
+/// never exits 253 for it. The exec (`BoxExec`) turns `ensure_host`'s
 /// [`crate::box_actor::AttachError`] into the stream's error, as this
-/// stream carries it, and the bridge ends it with 1.
+/// stream carries it, and the bridge ends it with 1. A run (`TaskExec`)
+/// refuses it as a launch refusal, with 125
+/// (`entrypoint_launch_exit`).
 #[tokio::test]
-async fn an_exec_or_run_refused_for_a_released_row_ends_with_1() {
+async fn an_exec_refused_for_a_released_row_ends_with_1() {
     use futures::StreamExt as _;
     let refusal = crate::box_actor::AttachError::BoxHostRowEnded;
     let stream = futures::stream::iter(vec![Err::<super::testing::MockProcess, _>(

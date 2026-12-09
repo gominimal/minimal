@@ -348,7 +348,9 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
 /// A package that did not build is named with the build's own reason, and
 /// a state key that gives no state directory with the state directory's.
 /// A patch entry of the task that is not under `~/` is refused in the
-/// words of [`crate::task_patches::refuse_patches_outside_home`].
+/// words of [`crate::task_patches::refuse_patches_outside_home`]. A box
+/// whose network addresses the VM host released keeps that refusal's
+/// text, which tells the user to run the command again (NET-138).
 /// Any other failure says only that the box could not start the command;
 /// the launcher's detail goes to the log.
 pub(crate) fn entrypoint_launch_refusal(
@@ -356,6 +358,9 @@ pub(crate) fn entrypoint_launch_refusal(
     box_name: &str,
     error: &crate::box_actor::AttachError,
 ) -> String {
+    if let crate::box_actor::AttachError::BoxHostRowEnded = error {
+        return format!("Task {task} did not start in box {box_name}, because {error}.");
+    }
     let spawn = match error {
         crate::box_actor::AttachError::SpawnFailed(err) => Some(err),
         _ => None,
@@ -383,8 +388,8 @@ pub(crate) fn entrypoint_launch_refusal(
 
 /// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3
 /// for a patch entry that is not under `~/`, a refusal for the project's
-/// configuration; else [`RUN_START_FAILED_EXIT`]. Either way the box's
-/// actor set the record to `stopped`, and the box stays.
+/// configuration; else [`RUN_START_FAILED_EXIT`]. For a launch that
+/// failed the box's actor set the record to `stopped`, and the box stays.
 pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i32 {
     match error {
         crate::box_actor::AttachError::SpawnFailed(err)
