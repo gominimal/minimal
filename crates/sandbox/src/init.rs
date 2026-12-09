@@ -70,7 +70,8 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
     // sent while the init starts is lost: the first process drops a signal
     // it has no handler for. The child restores the mask before it returns
     // to its exec, which resets the handlers. The init unblocks once it
-    // knows the program, and a signal that waited is passed on then.
+    // knows the program, and a signal that waited is passed on then,
+    // whoever sent it ([`pass_on_pending`]).
     // SAFETY: zeroed signal sets and a zeroed `sigaction` are valid, and
     // `forward` is async-signal-safe.
     let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -117,6 +118,7 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
         libc::close(0);
         libc::close(1);
         libc::close(2);
+        pass_on_pending(program);
         libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
     }
     loop {
@@ -140,6 +142,41 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
             // program runs: end as a program that failed.
             // SAFETY: as above.
             unsafe { libc::_exit(1) };
+        }
+    }
+}
+
+/// Passes on to `program` each forwarded signal that waits, blocked, from
+/// before the init knew the program, whoever sent it, and takes it off the
+/// pending set. A stop sends from outside the box, so [`forward`] would
+/// drop it once unblocked; and a stop that listed the box's processes
+/// before the program existed reached only the init, so passing it on is
+/// the only way the program gets it.
+///
+/// # Safety
+///
+/// Call it with the forwarded signals blocked.
+unsafe fn pass_on_pending(program: libc::pid_t) {
+    // SAFETY: zeroed signal sets are valid, and each call gets valid
+    // pointers.
+    unsafe {
+        let mut pending: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut pending);
+        libc::sigpending(&mut pending);
+        for signal in FORWARDED {
+            if libc::sigismember(&pending, signal) != 1 {
+                continue;
+            }
+            let mut one: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut one);
+            libc::sigaddset(&mut one, signal);
+            let now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if libc::sigtimedwait(&one, std::ptr::null_mut(), &now) == signal {
+                libc::kill(program, signal);
+            }
         }
     }
 }
@@ -321,6 +358,70 @@ mod tests {
             std::fs::read_to_string(&report_path).unwrap(),
             "signal 15\n"
         );
+    }
+
+    /// A stop's SIGTERM that reaches the init before its program exists
+    /// waits, blocked, and [`super::pass_on_pending`] passes it on to the
+    /// program and takes it off the pending set, though its sender is
+    /// outside the box (pid 0), whom [`super::forward`] ignores. The test
+    /// queues that signal with sender pid 0, as a stop from outside the PID
+    /// namespace reads.
+    #[test]
+    fn a_stop_that_waited_for_the_program_reaches_it() {
+        // SAFETY: the child blocks and queues a signal, forks a sleep and
+        // passes the signal on; it is single-threaded.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork");
+        if child == 0 {
+            // SAFETY: as above; every call gets valid pointers.
+            unsafe {
+                let mut term: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut term);
+                libc::sigaddset(&mut term, libc::SIGTERM);
+                libc::sigprocmask(libc::SIG_BLOCK, &term, std::ptr::null_mut());
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                info.si_signo = libc::SIGTERM;
+                info.si_code = libc::SI_QUEUE;
+                libc::syscall(
+                    libc::SYS_rt_sigqueueinfo,
+                    libc::getpid(),
+                    libc::SIGTERM,
+                    &info as *const libc::siginfo_t,
+                );
+                let program = libc::fork();
+                if program == 0 {
+                    libc::sigprocmask(libc::SIG_UNBLOCK, &term, std::ptr::null_mut());
+                    libc::sleep(30);
+                    libc::_exit(0);
+                }
+                super::pass_on_pending(program);
+                let mut status = 0;
+                libc::waitpid(program, &mut status, 0);
+                let mut still: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut still);
+                libc::sigpending(&mut still);
+                let ended_by_term =
+                    libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGTERM;
+                let taken = libc::sigismember(&still, libc::SIGTERM) == 0;
+                libc::_exit(match (ended_by_term, taken) {
+                    (true, true) => 0,
+                    (false, _) => 1,
+                    (true, false) => 2,
+                });
+            }
+        }
+        let started = Instant::now();
+        let mut status = 0;
+        // SAFETY: `child` is this test's own child.
+        let reaped = unsafe { libc::waitpid(child, &mut status, 0) };
+        assert_eq!(reaped, child);
+        assert!(libc::WIFEXITED(status), "{status:#x}");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "1: the program did not end on SIGTERM; 2: the signal stayed pending"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// The program gets back the actions its signals had before the init:
