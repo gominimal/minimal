@@ -7731,6 +7731,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   TP_DIR="$(hook_mktemp /tmp/mnlp.XXXXXX)"
   TP_DEF_DIR="$(hook_mktemp /tmp/mnlq.XXXXXX)"
   TP_REF_DIR="$(hook_mktemp /tmp/mnlr.XXXXXX)"
+  TP_CMD_DIR="$(hook_mktemp /tmp/mnlc.XXXXXX)"
   {
     hook_seed_preamble
     cat <<'EOF'
@@ -7826,9 +7827,15 @@ EOF
     printf '\n[tasks.e2e-p-dstate]\nbash = "cat /state/e2e-p-mark 2>/dev/null || echo NONE; echo SEEN > /state/e2e-p-mark"\n'
   } > "$TP_DEF_DIR/minimal.toml"
   mkdir "$TP_DEF_DIR/.git"
+  # A `cmdcmd` task refuses the load of its whole file, so it has a project
+  # of its own and the empty exec in TP_REF_DIR reaches its own check.
   {
     hook_seed_preamble
     printf '\n[tasks.e2e-p-cmdcmd]\ncmdcmd = ["/bin/echo", "/bin/true"]\n'
+  } > "$TP_CMD_DIR/minimal.toml"
+  mkdir "$TP_CMD_DIR/.git"
+  {
+    hook_seed_preamble
     printf '\n[tasks.e2e-p-empty]\nexec = ""\n'
   } > "$TP_REF_DIR/minimal.toml"
   mkdir "$TP_REF_DIR/.git"
@@ -7989,11 +7996,11 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
 
   # cmdcmd and an empty exec are refused with exit 3 before any box exists.
   tp_ls_before="$(mnl ls 2>/dev/null | grep -c 'e2e-p-' || true)"
-  tp_run "$TP_REF_DIR" e2e-p-cmdcmd
+  tp_run "$TP_CMD_DIR" e2e-p-cmdcmd
   # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
   { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
-    && grep -qF 'Task e2e-p-cmdcmd sets `cmdcmd`' "$WORK/tp.err" \
-    && grep -qF 'Set `exec` or `bash` for e2e-p-cmdcmd in minimal.toml.' "$WORK/tp.err"; } \
+    && grep -qF '`[tasks.e2e-p-cmdcmd]` in minimal.toml sets `cmdcmd`, which is not a box setting.' "$WORK/tp.err" \
+    && grep -qF 'The `cmdcmd` action was removed. Set the task'"'"'s command in `exec` or `bash` of the same table.' "$WORK/tp.err"; } \
     || tp_fail "a cmdcmd task was not refused with exit 3 and the cmdcmd text"
   tp_run "$TP_REF_DIR" e2e-p-empty
   # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
@@ -8005,7 +8012,7 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
     || tp_fail "a refused task run left a box in 'min ls'"
   echo "task run parity: cmdcmd and empty exec refused before create OK"
 
-  rm -rf "$TP_DIR" "$TP_DEF_DIR" "$TP_REF_DIR"
+  rm -rf "$TP_DIR" "$TP_DEF_DIR" "$TP_REF_DIR" "$TP_CMD_DIR"
   rm -f "$WORK"/tp.*
   echo "task run parity proof OK"
   echo "::endgroup::"
@@ -15230,8 +15237,11 @@ proof_bep_second_box_needs_no_sign_in() {
 # and a host_ip box with no egress section admits every name. The
 # repository is E2E_BEP_PRIVATE_REPO when set, else a public one. A twin task with no grant sees no GH_TOKEN, and
 # with E2E_BEP_PRIVATE_REPO set its `git ls-remote` of that repository
-# fails. The same gates as the second-box proof above record a lane without
-# the proxy as NOT RUN.
+# fails. Only a private repository proves that git used the credential: a
+# public one answers with no credential, so without E2E_BEP_PRIVATE_REPO
+# the credential check, bep_task_run_git_uses_the_credential, is NOT RUN.
+# The same gates as the second-box proof above record a lane without the
+# proxy as NOT RUN.
 proof_bep_task_run_with_a_brokered_secret() {
   echo "::group::GitHub grant task: a task run gets a sealed GH_TOKEN and reaches github.com through the proxy"
   local tb_case=bep_task_run_with_a_brokered_secret
@@ -15293,6 +15303,9 @@ proof_bep_task_run_with_a_brokered_secret() {
     fail
   fi
   echo "e2e-bep-task: GH_TOKEN holds a sealed value (${#tb_value} characters), no plaintext token, git ls-remote of $tb_repo OK"
+  if [ -z "${E2E_BEP_PRIVATE_REPO:-}" ]; then
+    not_run bep_task_run_git_uses_the_credential "no private repository named: a public repository answers git ls-remote with no credential. Set E2E_BEP_PRIVATE_REPO to <owner>/<name>, a private repository the signed-in account can read"
+  fi
 
   (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
     --network host_ip \

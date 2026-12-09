@@ -1403,7 +1403,8 @@ fn refuse_state_key(entry: String, key: &str) -> Result<(), Error> {
 }
 
 /// Whether a load refuses a task that sets `interactive = true` (BOX-054),
-/// and a `state_key` that is not one directory name.
+/// a `state_key` that is not one directory name, and a task that sets
+/// `cmdcmd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskCheck {
     /// Refuse it: the file is the project's own.
@@ -1517,6 +1518,23 @@ fn refuse_removed_task_keys(bytes: &[u8]) -> Result<(), Error> {
     }
 }
 
+/// The TOML of `bytes` without each `[tasks.<name>]` table that sets
+/// `cmdcmd`, for a graph layer, whose tasks never run. `None` when no task
+/// sets it, or when the bytes are not TOML, so the deserialization reports
+/// them.
+fn without_removed_tasks(bytes: &[u8]) -> Option<String> {
+    let mut doc = toml::from_slice::<toml::Table>(bytes).ok()?;
+    let tasks = doc
+        .get_mut(entry::EntryTable::Tasks.key())
+        .and_then(toml::Value::as_table_mut)?;
+    let before = tasks.len();
+    tasks.retain(|_, task| task.get("cmdcmd").is_none());
+    if tasks.len() == before {
+        return None;
+    }
+    toml::to_string(&doc).ok()
+}
+
 /// An entry table that does not read, an entry whose type does not
 /// resolve, and a broken `[box_types]` add no task here. The start of such
 /// an entry refuses it with the entry reader's error. An entry that does not
@@ -1577,7 +1595,7 @@ impl File {
     /// Parses a `minimal.toml` from raw bytes — the pure, filesystem-free core
     /// of [`File::from_dir`], exposed for fuzzing (crates/mfile/fuzz) and tests.
     pub fn from_toml_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        Self::parse(bytes, None)
+        Self::parse(bytes, None, TaskCheck::Refuse)
     }
 
     /// Deserializes `minimal.toml` bytes, mapping serde's opaque untagged
@@ -1587,8 +1605,24 @@ impl File {
     ///
     /// It then reads the legacy tables (BOX-050, BOX-052) and
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
-    fn parse(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
-        refuse_removed_task_keys(bytes)?;
+    /// With [`TaskCheck::Refuse`] it refuses a `[tasks.<name>]` table that
+    /// sets `cmdcmd`. The package graph never runs a layer's tasks, so a
+    /// layer that still sets it loads without that task.
+    fn parse(bytes: &[u8], path: Option<&Path>, tasks: TaskCheck) -> Result<Self, Error> {
+        let kept;
+        let bytes = match tasks {
+            TaskCheck::Refuse => {
+                refuse_removed_task_keys(bytes)?;
+                bytes
+            }
+            TaskCheck::Skip => match without_removed_tasks(bytes) {
+                Some(rest) => {
+                    kept = rest;
+                    kept.as_bytes()
+                }
+                None => bytes,
+            },
+        };
         let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
         hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
         (file.box_tasks, file.box_task_refusals) = read_box_tasks(bytes);
@@ -1868,12 +1902,12 @@ impl File {
 
     /// Loads the minimal file from `dir` as the package graph reads a
     /// layer: [`Self::from_dir`] without the interactive-task refusal
-    /// (BOX-054) and without the refusal of a `state_key` that is not one
-    /// directory name. The graph reads only a layer's `[upstream]`,
-    /// `[params]` and `[stdlib]`, and never runs its tasks. An upstream
-    /// package repository can still declare `interactive = true` tasks or
-    /// such a key, and the user cannot fix that file. The project's own file
-    /// gets both refusals when it loads through [`Self::from_dir`].
+    /// (BOX-054), the refusal of a `state_key` that is not one directory
+    /// name, and the refusal of a task that sets `cmdcmd`. The graph reads
+    /// only a layer's `[upstream]`, `[params]` and `[stdlib]`, and never runs
+    /// its tasks. An upstream package repository can still declare such
+    /// tasks or keys, and the user cannot fix that file. The project's own
+    /// file gets every refusal when it loads through [`Self::from_dir`].
     ///
     /// Only `mip`'s package graph loads through here, and it owns stderr, so
     /// this prints the file's diagnostics there, each once, and a refused
@@ -1929,7 +1963,7 @@ impl File {
             }
 
             return Self::init_toml(
-                Self::parse(&file_data, Some(&path))?,
+                Self::parse(&file_data, Some(&path), tasks)?,
                 &path,
                 Layout::Root,
                 hash_bytes(&file_data),
@@ -1941,7 +1975,7 @@ impl File {
         let path = dir.join(".minimal").join(MFILE_NAME);
         match reader.read(&path)? {
             Some(file_data) => Self::init_toml(
-                Self::parse(&file_data, Some(&path))?,
+                Self::parse(&file_data, Some(&path), tasks)?,
                 &path,
                 Layout::DotMinimal,
                 hash_bytes(&file_data),
@@ -5614,6 +5648,24 @@ mod tests {
         File::from_dir(dir.path()).expect_err("the project's own file is refused");
         let layer = File::from_dir_for_graph(dir.path()).expect("a graph layer loads");
         assert_eq!(layer.tasks["build"].state_key.as_deref(), Some("a/b"));
+    }
+
+    /// The package graph reads an upstream layer whose task still sets
+    /// `cmdcmd`: the graph never runs the task, and the user cannot fix that
+    /// file. The project's own file is refused with exit 3.
+    #[test]
+    fn an_upstream_layer_with_a_cmdcmd_task_still_loads_for_the_graph() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n\n[tasks.build]\nexec = \"true\"\n",
+        )
+        .unwrap();
+        let refusal = File::from_dir_quiet(dir.path()).expect_err("the project's own file");
+        assert_eq!(refusal.error().exit_code(), Some(3), "{}", refusal.error());
+        let layer = File::from_dir_for_graph(dir.path()).expect("a graph layer loads");
+        assert!(layer.task("gen").is_none());
+        assert!(layer.task("build").is_some());
     }
 
     /// A file parsed without a path (the wire/fuzz entry point) is still

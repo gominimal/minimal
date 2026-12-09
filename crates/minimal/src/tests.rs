@@ -28969,6 +28969,21 @@ fn task_run_create_requests_are_pinned() {
     }
 }
 
+/// A harness daemon on `sock` that refuses `CreateSession`, for a test of a
+/// run that must be refused before it creates anything: a run that reaches
+/// the create fails with that refusal instead of the one the test expects,
+/// even where the run would remove the box again.
+async fn no_create_daemon(sock: &std::path::Path) -> minimald::test_harness::TestServer {
+    use minimald_rpc::OneshotSshRpc as _;
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let server = minimald::test_harness::TestServer::new().await;
+    server
+        .set_unserved_rpcs(vec![minimald_rpc::CreateSession::NAME])
+        .await;
+    server.listen_on_uds(sock).await;
+    server
+}
+
 // #3650, BOX-081: `min task run ci` of a task with a brokered secret, on a
 // host that runs boxes in a VM and has no proxy, fails with exit 5, and no
 // box exists after it. On a native host, which has no box DNS resolver,
@@ -28981,10 +28996,9 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let proxy = tempfile::tempdir().unwrap();
-    let sock = state.path().join("providers/local-minimald0/ssh.sock");
-    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
-    let server = minimald::test_harness::TestServer::new().await;
-    server.listen_on_uds(&sock).await;
+    // One daemon for each case, on the socket that case selects.
+    let vm_server = no_create_daemon(&state.path().join("providers/local-minvmd0/ssh.sock")).await;
+    let server = no_create_daemon(&state.path().join("providers/local-minimald0/ssh.sock")).await;
     let global = |provider: Option<crate::Provider>| GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
         minimal_dir: Some(state.path().to_path_buf()),
@@ -29029,6 +29043,15 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
         "{err:#}"
     );
     assert!(err.to_string().contains("GH_TOKEN"), "{err:#}");
+    let listed = vm_server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    assert!(
+        listed.sessions.is_empty(),
+        "the refused VM run created no box"
+    );
 
     let native = global(None);
     assert_eq!(cmd::daemon_host_kind(&native), paths::HostKind::Minimald);
@@ -29147,6 +29170,18 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
             )
             .as_str()
         )
+    );
+
+    // The named layer writes both spellings: removing the one the refusal
+    // names leaves the other, so only the entry's own table is offered.
+    let spellings = format!(
+        "[defaults]\nlifetime = \"until_stopped\"\nbox = {{ lifetime = \"until_stopped\" }}\n\n{task}"
+    );
+    let refusal =
+        run_lifetime_refusal(&spellings, "build", "min task run").expect("the run is refused");
+    assert!(
+        refusal.ends_with("Set lifetime = \"until_complete\" in [tasks.build]."),
+        "{refusal}"
     );
 
     // A project Box Type's defaults, through `min box run`.
@@ -29278,10 +29313,7 @@ async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
     )
     .unwrap();
     let proxy = tempfile::tempdir().unwrap();
-    let sock = state.path().join("providers/local-minimald0/ssh.sock");
-    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
-    let server = minimald::test_harness::TestServer::new().await;
-    server.listen_on_uds(&sock).await;
+    let server = no_create_daemon(&state.path().join("providers/local-minvmd0/ssh.sock")).await;
     let global = GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
         minimal_dir: Some(state.path().to_path_buf()),
@@ -29486,6 +29518,24 @@ fn a_box_steered_at_the_proxy_refuses_a_task_proxy_variable() {
          Egress Proxy, so the box sets `NO_PROXY` itself. Remove `NO_PROXY` from the \
          `env_vars` of task ci in minimal.toml."
     );
+
+    // A name the policy ignores is still declared, and is refused the same.
+    let ignored = minimald_rpc::taskenv::TaskEnv {
+        set: Default::default(),
+        drop: ["HTTPS_PROXY".to_string()].into(),
+    };
+    let proxy_box = crate::ConnectionVars {
+        git: true,
+        proxy: true,
+    };
+    let refused = task::refuse_connection_vars("ci", &ignored, proxy_box)
+        .expect_err("the ignored proxy variable is refused");
+    assert!(refused.to_string().contains("`HTTPS_PROXY`"), "{refused}");
+    let dns_box = crate::ConnectionVars {
+        git: true,
+        proxy: false,
+    };
+    assert!(task::refuse_connection_vars("ci", &ignored, dns_box).is_ok());
 }
 
 /// The detached `min task run <task> <args>` of a project whose
@@ -29497,10 +29547,7 @@ async fn refused_task_run(toml: &str, task: &str, args: &[&str]) -> (anyhow::Err
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let proxy = tempfile::tempdir().unwrap();
-    let sock = state.path().join("providers/local-minimald0/ssh.sock");
-    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
-    let server = minimald::test_harness::TestServer::new().await;
-    server.listen_on_uds(&sock).await;
+    let server = no_create_daemon(&state.path().join("providers/local-minvmd0/ssh.sock")).await;
     let global = GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
         minimal_dir: Some(state.path().to_path_buf()),
@@ -29561,17 +29608,22 @@ async fn task_run_refuses_a_bad_argument_before_create() {
 // longer has, is refused by the load, with exit 3, before any box exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_task_with_no_command_before_create() {
-    let (err, created) = refused_task_run("[tasks.gen]\nexec = \"\"\n", "gen", &[]).await;
-    let refused = err
-        .downcast_ref::<task::TaskCommandRefused>()
-        .unwrap_or_else(|| panic!("the command refusal: {err:#}"));
-    assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
-    assert_eq!(
-        refused.to_string(),
-        "Task gen has an empty `exec`, so min task run has no command to start. Set \
-         `exec` or `bash` for gen in minimal.toml."
-    );
-    assert!(!created, "the refused run created no box");
+    // The list form's empty first word is an empty program too.
+    for exec in ["\"\"", "[\"\"]"] {
+        let toml = format!("[tasks.gen]\nexec = {exec}\n");
+        let (err, created) = refused_task_run(&toml, "gen", &[]).await;
+        let refused = err
+            .downcast_ref::<task::TaskCommandRefused>()
+            .unwrap_or_else(|| panic!("{exec}: the command refusal: {err:#}"));
+        assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
+        assert_eq!(
+            refused.to_string(),
+            "Task gen has an empty `exec`, so min task run has no command to start. Set \
+             `exec` or `bash` for gen in minimal.toml.",
+            "{exec}"
+        );
+        assert!(!created, "{exec}: the refused run created no box");
+    }
 
     let (err, created) =
         refused_task_run("[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n", "gen", &[]).await;
