@@ -166,6 +166,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
+<<<<<<< HEAD
 name = "argon2"
 version = "0.6.0-rc.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -178,6 +179,8 @@ dependencies = [
 ]
 
 [[package]]
+=======
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 name = "args"
 version = "0.0.1"
 dependencies = [
@@ -407,6 +410,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+<<<<<<< HEAD
 name = "bcrypt-pbkdf"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,6 +419,45 @@ dependencies = [
  "blowfish",
  "pbkdf2",
  "sha2 0.11.0",
+=======
+name = "bep"
+version = "0.0.1"
+dependencies = [
+ "aes-gcm",
+ "base64 0.23.1",
+ "clap",
+ "client-config",
+ "core-foundation",
+ "getrandom 0.4.3",
+ "libc",
+ "p256",
+ "paths",
+ "proptest",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "secret-service",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tpm2-protocol",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+ "zeroize",
+ "zruntime",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 ]
 
 [[package]]
@@ -493,6 +536,7 @@ dependencies = [
 ]
 
 [[package]]
+<<<<<<< HEAD
 name = "blake2"
 version = "0.11.0-rc.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -506,6 +550,12 @@ name = "blake3"
 version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+=======
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 dependencies = [
  "arrayvec 0.7.8",
  "cc",
@@ -544,16 +594,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blowfish"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62ce3946557b35e71d1bbe07ec385073ce9eda05043f95de134eb578fcf1a298"
-dependencies = [
- "byteorder",
- "cipher 0.5.2",
-]
-
-[[package]]
 name = "boringtun"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -561,7 +601,7 @@ checksum = "15dd6a8a89cbe8997f37ca0cf035e6ea4d64cd2ecea4aed83ffb9f99f7126939"
 dependencies = [
  "aead 0.5.2",
  "base64 0.22.1",
- "blake2 0.10.6",
+ "blake2",
  "chacha20poly1305",
  "hex",
  "hmac 0.12.1",
@@ -986,7 +1026,11 @@ dependencies = [
  "resolv-conf",
  "serde",
  "serde_json_lenient",
+<<<<<<< HEAD
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "tar",
  "tempfile",
  "tokio",
@@ -1264,7 +1308,6 @@ dependencies = [
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
- "serdect",
  "subtle",
  "zeroize",
 ]
@@ -1569,6 +1612,23 @@ dependencies = [
 ]
 
 [[package]]
+<<<<<<< HEAD
+=======
+name = "der-parser"
+version = "10.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
+dependencies = [
+ "asn1-rs",
+ "displaydoc",
+ "nom",
+ "num-bigint",
+ "num-traits",
+ "rusticata-macros",
+]
+
+[[package]]
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1685,6 +1745,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1781,7 +1842,11 @@ dependencies = [
  "ed25519",
  "rand_core 0.10.1",
  "serde",
+<<<<<<< HEAD
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "signature 3.0.0",
  "subtle",
  "zeroize",
@@ -2301,7 +2366,11 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+<<<<<<< HEAD
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -2463,7 +2532,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+<<<<<<< HEAD
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -3256,7 +3329,7 @@ dependencies = [
  "jaq-json",
  "jaq-std",
  "memmap2",
- "num-bigint 0.4.8",
+ "num-bigint",
  "saphyr-parser 0.0.8",
  "toml-span",
  "xmlparser",
@@ -3275,7 +3348,7 @@ dependencies = [
  "indexmap 2.14.0",
  "jaq-core",
  "jaq-std",
- "num-bigint 0.4.8",
+ "num-bigint",
  "num-traits",
  "ryu",
  "self_cell",
@@ -3492,16 +3565,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kem"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
-dependencies = [
- "crypto-common 0.2.2",
- "rand_core 0.10.1",
-]
-
-[[package]]
 name = "kinded"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3558,7 +3621,7 @@ dependencies = [
  "pico-args",
  "regex",
  "regex-syntax",
- "sha3 0.10.9",
+ "sha3",
  "string_cache",
  "term",
  "unicode-xid",
@@ -3933,7 +3996,11 @@ dependencies = [
  "libc",
  "paths",
  "serde",
+<<<<<<< HEAD
  "sessions",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "shlex",
  "tempfile",
  "toml",
@@ -4018,8 +4085,12 @@ dependencies = [
  "russh",
  "serde",
  "serde_json_lenient",
+<<<<<<< HEAD
  "sessions",
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "switch",
  "tempfile",
  "tokio",
@@ -4139,8 +4210,12 @@ dependencies = [
  "serde",
  "serde_json_lenient",
  "serial_test",
+<<<<<<< HEAD
  "sessions",
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "size",
  "stdlib",
  "switch",
@@ -4214,8 +4289,12 @@ dependencies = [
  "serde_json",
  "serde_json_lenient",
  "serial_test",
+<<<<<<< HEAD
  "sessions",
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "switch",
  "sysinfo",
  "tempfile",
@@ -4295,17 +4374,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "ml-kem"
-version = "0.3.2"
+name = "ml-dsa"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e15f3e5b957493873e396a66914e83e616b6afe335cdef7efe5c6e1216aba66"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
 dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
  "hybrid-array",
- "kem",
  "module-lattice",
  "pkcs8",
- "rand_core 0.10.1",
- "sha3 0.11.0",
+ "shake",
+ "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -4349,13 +4430,14 @@ dependencies = [
 
 [[package]]
 name = "module-lattice"
-version = "0.2.3"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c61b87c9683ab7cb1c6871d261ad5479b6b10ceb52c4352aaca3b5d35a8febe"
+checksum = "f431491711ab01fcc92a5b9fbc77985ee25a9c6b27996f300994c83d649b2871"
 dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -4483,7 +4565,11 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha1",
+<<<<<<< HEAD
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "simple-counter",
  "smallvec",
  "strip-ansi-escapes",
@@ -4601,6 +4687,23 @@ dependencies = [
 ]
 
 [[package]]
+<<<<<<< HEAD
+=======
+name = "num"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
+dependencies = [
+ "num-bigint",
+ "num-complex",
+ "num-integer",
+ "num-iter",
+ "num-rational",
+ "num-traits",
+]
+
+[[package]]
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4611,6 +4714,7 @@ dependencies = [
 ]
 
 [[package]]
+<<<<<<< HEAD
 name = "num-bigint"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4620,6 +4724,14 @@ dependencies = [
  "num-traits",
  "rand 0.10.3",
  "rand_core 0.10.1",
+=======
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "num-traits",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 ]
 
 [[package]]
@@ -4649,6 +4761,30 @@ dependencies = [
 ]
 
 [[package]]
+<<<<<<< HEAD
+=======
+name = "num-iter"
+version = "0.1.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-rational"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+dependencies = [
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4783,7 +4919,11 @@ dependencies = [
  "sandbox2",
  "serde",
  "serde_json_lenient",
+<<<<<<< HEAD
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "shlex",
  "size",
  "smallvec",
@@ -4806,9 +4946,9 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "openssl-probe"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
+checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opentelemetry"
@@ -4932,6 +5072,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
+<<<<<<< HEAD
  "sha2 0.11.0",
 ]
 
@@ -4961,6 +5102,9 @@ dependencies = [
  "primefield",
  "primeorder",
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 ]
 
 [[package]]
@@ -4975,8 +5119,13 @@ dependencies = [
  "delegate",
  "futures",
  "log",
+<<<<<<< HEAD
  "rand 0.10.3",
  "sha2 0.11.0",
+=======
+ "rand 0.10.4",
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "thiserror 2.0.21",
  "tokio",
  "windows 0.62.2",
@@ -5040,15 +5189,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "password-hash"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
-dependencies = [
- "phc",
-]
-
-[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5100,6 +5240,7 @@ dependencies = [
 ]
 
 [[package]]
+<<<<<<< HEAD
 name = "pbkdf2"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5107,6 +5248,15 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest 0.11.3",
  "hmac 0.13.0",
+=======
+name = "pem"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+dependencies = [
+ "base64 0.23.1",
+ "serde_core",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 ]
 
 [[package]]
@@ -5176,16 +5326,6 @@ dependencies = [
  "hashbrown 0.15.5",
  "indexmap 2.14.0",
  "serde",
-]
-
-[[package]]
-name = "phc"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
-dependencies = [
- "base64ct",
- "ctutils",
 ]
 
 [[package]]
@@ -5282,6 +5422,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
+<<<<<<< HEAD
 name = "pkcs5"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5299,14 +5440,14 @@ dependencies = [
 ]
 
 [[package]]
+=======
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 name = "pkcs8"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
 dependencies = [
  "der",
- "pkcs5",
- "rand_core 0.10.1",
  "spki",
 ]
 
@@ -5939,10 +6080,32 @@ dependencies = [
  "mockall",
  "ot",
  "reqwest",
+<<<<<<< HEAD
  "sha2 0.11.0",
  "tempfile",
  "tokio",
  "tracing",
+=======
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rcgen"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83cc7c8e8367375810f3aaec74e67c1eeecbd2a32efabeaaa7fd210dc61f0ceb"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "x509-parser",
+ "yasna",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 ]
 
 [[package]]
@@ -6150,50 +6313,41 @@ dependencies = [
 
 [[package]]
 name = "russh"
+<<<<<<< HEAD
 version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bb77a4b259312b2abbc541bca1c13cb4e9b61c560a7fd894068c3b92e0c9dc3"
+=======
+version = "0.66.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05a1adeb032888903134d04e957178e8a961aa1978d9d964133712097e339563"
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 dependencies = [
- "aes",
  "aws-lc-rs",
+<<<<<<< HEAD
  "bitflags 2.13.1",
  "block-padding",
+=======
+ "bitflags 2.13.2",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "byteorder",
  "bytes",
- "cbc",
- "cipher 0.5.2",
- "crypto-bigint",
- "ctr",
  "curve25519-dalek 5.1.0",
  "data-encoding",
  "delegate",
  "der",
  "digest 0.11.3",
- "ecdsa",
  "ed25519-dalek",
- "elliptic-curve",
  "enum_dispatch",
  "flate2",
  "futures",
  "generic-array 1.4.4",
  "getrandom 0.4.3",
- "ghash",
  "hex-literal",
- "hmac 0.13.0",
- "inout 0.2.2",
- "keccak 0.2.0",
  "log",
- "md5",
- "ml-kem",
- "module-lattice",
- "num-bigint 0.5.1",
- "p256",
- "p384",
- "p521",
  "pageant",
- "pbkdf2",
- "pkcs5",
  "pkcs8",
+<<<<<<< HEAD
  "polyval",
  "rand 0.10.3",
  "rand_core 0.10.1",
@@ -6205,6 +6359,13 @@ dependencies = [
  "sha1",
  "sha2 0.11.0",
  "sha3 0.12.0",
+=======
+ "rand 0.10.4",
+ "rand_core 0.10.1",
+ "russh-cryptovec",
+ "russh-util",
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "signature 3.0.0",
  "spki",
  "ssh-encoding",
@@ -6213,15 +6374,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "typenum",
- "universal-hash 0.6.1",
  "zeroize",
 ]
 
 [[package]]
 name = "russh-cryptovec"
-version = "0.62.0"
+version = "0.66.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3aec6cb630dbe85d72ffd7bcd95f07e1bd69f9f270ee8adfa1afe443a6331438"
+checksum = "2268368917138c15d6f4105abe15662d9cf4faf02cafa72c0690ddea7e9f0351"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -6251,14 +6411,14 @@ dependencies = [
 
 [[package]]
 name = "russh-util"
-version = "0.52.0"
+version = "0.66.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "668424a5dde0bcb45b55ba7de8476b93831b4aa2fa6947e145f3b053e22c60b6"
+checksum = "39f57502a1b07a682f5591d8b3d89cccbd88c7d0984cc777d5f12295cad55603"
 dependencies = [
- "chrono",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "web-time",
 ]
 
 [[package]]
@@ -6297,9 +6457,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -6405,16 +6565,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "salsa20"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
-dependencies = [
- "cfg-if",
- "cipher 0.5.2",
-]
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6432,8 +6582,13 @@ dependencies = [
  "hakoniwa",
  "hex",
  "libc",
+<<<<<<< HEAD
  "nix 0.31.3",
  "sha2 0.11.0",
+=======
+ "nix 0.32.0",
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "shlex",
  "tempfile",
  "thiserror 2.0.21",
@@ -6503,6 +6658,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+<<<<<<< HEAD
 name = "scrypt"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6515,6 +6671,8 @@ dependencies = [
 ]
 
 [[package]]
+=======
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 name = "sec1"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6529,6 +6687,28 @@ dependencies = [
 ]
 
 [[package]]
+<<<<<<< HEAD
+=======
+name = "secret-service"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02ce5a46d499a2841b922de2d0f11f190efe0013dbd3b9d0fd0fc2bf5a0c24d8"
+dependencies = [
+ "aes",
+ "cbc",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hkdf",
+ "hybrid-array",
+ "num",
+ "serde",
+ "sha2 0.11.3",
+ "zbus",
+ "zruntime",
+]
+
+[[package]]
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6785,9 +6965,15 @@ dependencies = [
 
 [[package]]
 name = "sha2"
+<<<<<<< HEAD
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+=======
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -6805,20 +6991,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha3"
-version = "0.11.0"
+name = "shake"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
-dependencies = [
- "digest 0.11.3",
- "keccak 0.2.0",
-]
-
-[[package]]
-name = "sha3"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
 dependencies = [
  "digest 0.11.3",
  "keccak 0.2.0",
@@ -6999,19 +7175,21 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "ssh-cipher"
-version = "0.3.0"
+version = "0.4.0-rc.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d801accda99469cde6d73da741422610fdf6508a72d9a69d1b55cb241c720597"
+checksum = "10ea83b52338eaa0a55ee94b6bbb09d37c578f2d81879b4e9a80f759e11d415e"
 dependencies = [
  "aead 0.6.1",
  "aes",
  "aes-gcm",
  "chacha20 0.10.2",
  "cipher 0.5.2",
- "ctutils",
  "des",
  "poly1305 0.9.1",
  "ssh-encoding",
@@ -7020,9 +7198,9 @@ dependencies = [
 
 [[package]]
 name = "ssh-encoding"
-version = "0.3.0"
+version = "0.4.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b54d0ed0498daf3f78d82e00e28c8eec9d75a067c4cfbcc7a0f7d0f4077749e"
+checksum = "eba1ca56f98e11d505435cff13941addebb68aa2a324e74cb17101897bc4db6e"
 dependencies = [
  "base64ct",
  "bytes",
@@ -7034,23 +7212,27 @@ dependencies = [
 
 [[package]]
 name = "ssh-key"
+<<<<<<< HEAD
 version = "0.7.0-rc.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9a32fae177b74a22aa9c5b01bf7e68b33545be32d9e381e248058d2adc15ce3"
+=======
+version = "0.7.0-rc.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab2552014ed24ac5428e40ff546eb8eab78bd5107899295de1811fde40823da"
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 dependencies = [
- "argon2",
- "bcrypt-pbkdf",
  "ctutils",
  "ed25519-dalek",
- "hex",
- "hmac 0.13.0",
- "p256",
- "p384",
- "p521",
+ "ml-dsa",
  "rand_core 0.10.1",
  "sec1",
+<<<<<<< HEAD
  "sha1",
  "sha2 0.11.0",
+=======
+ "sha2 0.11.3",
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
  "signature 3.0.0",
  "ssh-cipher",
  "ssh-encoding",
@@ -8864,6 +9046,70 @@ dependencies = [
 ]
 
 [[package]]
+<<<<<<< HEAD
+=======
+name = "zbus"
+version = "6.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e0ea2f1a9da0558d47969ca08a4bb5397aa0a2d1e700e599c72f2064b2c0abe"
+dependencies = [
+ "async-trait",
+ "bitflags 2.13.2",
+ "endi",
+ "futures-core",
+ "hex",
+ "libc",
+ "ordered-stream",
+ "rustix",
+ "serde",
+ "serde_repr",
+ "socket2",
+ "uds_windows",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winnow",
+ "zbus_macros",
+ "zbus_utils",
+ "zcheapstr",
+ "zruntime",
+]
+
+[[package]]
+name = "zbus_macros"
+version = "6.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6101224e3a5ff01f23f19510837e30aae926060869781b79f7b230203420c26"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "zbus_utils",
+]
+
+[[package]]
+name = "zbus_utils"
+version = "6.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "syn 3.0.10",
+ "winnow",
+]
+
+[[package]]
+name = "zcheapstr"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+>>>>>>> fab9c55 (build(deps): bump the cargo group across 1 directory with 7 updates (#4145))
 name = "zerocopy"
 version = "0.8.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
