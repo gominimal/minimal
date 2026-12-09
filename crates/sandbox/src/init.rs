@@ -33,9 +33,21 @@ const FORWARDED: [libc::c_int; 6] = [
     libc::SIGUSR2,
 ];
 
-extern "C" fn forward(signal: libc::c_int) {
+/// Passes `signal` on to the program, unless a process outside the box's
+/// PID namespace sent it. Such a sender shows as pid 0 here, and the daemon
+/// is one: a stop and a timeout signal every process in the box, the
+/// program among them, so passing theirs on would deliver it twice, and a
+/// program's TERM handler would run twice. A signal sent from inside the
+/// box, such as `kill 1`, reaches the program only through the init.
+extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: the kernel hands an `SA_SIGINFO` handler a valid `info`.
+    let sender = if info.is_null() {
+        0
+    } else {
+        unsafe { (*info).si_pid() }
+    };
     let program = PROGRAM.load(Ordering::SeqCst);
-    if program > 0 {
+    if program > 0 && sender != 0 {
         // SAFETY: `kill` is async-signal-safe.
         unsafe {
             libc::kill(program, signal);
@@ -54,22 +66,48 @@ extern "C" fn forward(signal: libc::c_int) {
 /// Call it in a single-threaded process, such as the box's first process
 /// just before it execs its program.
 pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
-    // SAFETY: the caller is single-threaded.
-    let program = unsafe { libc::fork() };
-    if program <= 0 {
-        return;
-    }
-    PROGRAM.store(program, Ordering::SeqCst);
-    for signal in FORWARDED {
-        // SAFETY: a zeroed `sigaction` is valid, and `forward` is
-        // async-signal-safe.
-        unsafe {
+    // The handlers go in before the fork, with the signals blocked, so none
+    // sent while the init starts is lost: the first process drops a signal
+    // it has no handler for. The child restores the mask before it returns
+    // to its exec, which resets the handlers. The init unblocks once it
+    // knows the program, and a signal that waited is passed on then.
+    // SAFETY: zeroed signal sets and a zeroed `sigaction` are valid, and
+    // `forward` is async-signal-safe.
+    let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        let mut blocked: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut blocked);
+        for signal in FORWARDED {
+            libc::sigaddset(&mut blocked, signal);
+        }
+        libc::sigprocmask(libc::SIG_BLOCK, &blocked, &mut previous);
+        for signal in FORWARDED {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = forward as *const () as usize;
-            action.sa_flags = libc::SA_RESTART;
+            action.sa_flags = libc::SA_RESTART | libc::SA_SIGINFO;
             libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
+    }
+    // SAFETY: the caller is single-threaded.
+    let program = unsafe { libc::fork() };
+    if program <= 0 {
+        // The program, or a failed fork that runs it as the first process:
+        // the mask it had, and the default actions back for what it execs.
+        // SAFETY: restoring the mask saved above.
+        unsafe { libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+        return;
+    }
+    PROGRAM.store(program, Ordering::SeqCst);
+    // The init reads no input and writes no output. Its copies of the
+    // standard streams would keep the program's pipes open after the
+    // program closed them, so a writer to its stdin would never see EPIPE.
+    // SAFETY: closing this process's own descriptors.
+    unsafe {
+        libc::close(0);
+        libc::close(1);
+        libc::close(2);
+        libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
     }
     loop {
         let mut status = 0;
@@ -151,6 +189,29 @@ mod tests {
         signal & 0x7f
     }
 
+    /// A signal whose sender is outside the box's PID namespace, as the
+    /// daemon's stop is, shows a sender of 0, and the init does not pass it
+    /// on: the stop signals the program itself, and a second delivery would
+    /// run its TERM handler twice.
+    #[test]
+    fn a_signal_from_outside_the_box_is_not_passed_on() {
+        let mut program = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a sleep");
+        let pid = i32::try_from(program.id()).unwrap();
+        super::PROGRAM.store(pid, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: a zeroed `siginfo_t` reads as sender pid 0.
+        let mut outside: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        super::forward(libc::SIGTERM, &mut outside, std::ptr::null_mut());
+        std::thread::sleep(Duration::from_millis(200));
+        let still_running = program.try_wait().unwrap().is_none();
+        super::PROGRAM.store(0, std::sync::atomic::Ordering::SeqCst);
+        let _ = program.kill();
+        let _ = program.wait();
+        assert!(still_running, "the signal from outside was not passed on");
+    }
+
     /// The report holds `signal <n>` for each signal number, with no
     /// padding, so the host reads it back as the signal.
     #[test]
@@ -201,8 +262,29 @@ mod tests {
                 libc::_exit(127);
             }
         }
-        // Let the init fork its program and install its handlers.
-        std::thread::sleep(Duration::from_millis(300));
+        // The init has its handlers in place before it forks, so once it
+        // has a child the signal below reaches a handler.
+        let children = format!("/proc/{init}/task/{init}/children");
+        let ready = Instant::now();
+        while std::fs::read_to_string(&children)
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
+            assert!(
+                ready.elapsed() < Duration::from_secs(10),
+                "the init forked its program"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The init holds none of the standard streams, so the program's
+        // pipes close when the program closes them.
+        for fd in 0..3 {
+            assert!(
+                !std::path::Path::new(&format!("/proc/{init}/fd/{fd}")).exists(),
+                "the init closed fd {fd}"
+            );
+        }
         let started = Instant::now();
         // SAFETY: `init` is this test's own child.
         unsafe { libc::kill(init, libc::SIGTERM) };
