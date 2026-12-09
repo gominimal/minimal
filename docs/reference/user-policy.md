@@ -6,8 +6,7 @@ description: "The user_policy.toml reference: the allow, deny and ignore lists f
 # User policy
 
 Your user policy decides which environment variables and file patches may
-enter a box. When [`min session start`](./cli-min.md#session-start) composes
-a box, it gathers the variables and patches that your
+enter a box. When `min` starts a box, it gathers the variables and patches that your
 [loadouts](./loadouts.md) and the project's
 [`minimal.toml`](./minimal-dot-toml.md) contribute. It checks each one
 against `user_policy.toml` before the box starts. This page calls that
@@ -31,8 +30,8 @@ has a different reason. A [lifecycle hook](./loadouts.md#lifecycle_hooks) is
 arbitrary code that the project asks to run inside your box, so the risk is
 execution rather than disclosure. A hook that a project declares runs only
 when a `[hooks] allow` rule or your answer at the prompt approves the
-project. Hooks declared in your own loadouts
-are not gated, because they are your own files.
+project. `min` runs the hooks of your own loadouts without a check, because
+they are your own files.
 
 The file can also hold a [`[credential-rules]`](#credential-rules) table,
 which decides whether a box may hold a credential in a project.
@@ -160,21 +159,21 @@ path and the link path on their own. The most restrictive outcome wins.
 the task it runs, reading the same file (it has no `--config-dir` flag, so the
 default location). The same check applies to a task a `mip run` sandbox runs
 in turn with the in-sandbox `min run <task>` helper. The sandbox mounts each
-entry whole, so an entry is decided as one path: the declared path with `~/`
-expanded, and the path it resolves to through a symlink, must both pass. When
-a `deny` pattern can match inside a directory (`**/*.pem` can match in any
-directory; `~/.ssh/**` only under `~/.ssh`), the part of the directory it can
-reach is also checked for a path the rule names, and the entry is refused if
-one is found, or if that part holds more than 10,000 entries to check. A
-symlink in the directory that leads elsewhere in it is checked under the
-link's name too, since the sandbox sees it there: with `~/.ssh` a link to
-`~/dotfiles/ssh`, `**/.ssh/**` refuses a home with a key in it. A
-directory no `deny` pattern can reach inside is mounted without the check.
-`$NAME` references expand against the environment `mip` runs in. `mip` does
-not prompt: an entry that no rule allows refuses the run, with the
-`[patches] allow` snippet that would approve it. An entry an `ignore` rule matches is
-left out of the sandbox, with a warning naming it. Mappings that packages
-declare are not checked here.
+entry whole, so `mip` decides an entry as one path: the declared path with
+`~/` expanded, and the path it resolves to through a symlink, must both pass.
+When a `deny` pattern can match inside a directory (`**/*.pem` can match in
+any directory, `~/.ssh/**` only under `~/.ssh`), `mip` checks the part of the
+directory it can reach. It refuses the entry when it finds a path the rule
+names, or more than 10,000 entries to check. `mip` also checks a symlink in
+the directory that leads elsewhere in it under the link's name, since the
+sandbox sees it there. With `~/.ssh` a link to `~/dotfiles/ssh`,
+`**/.ssh/**` refuses a home with a key in it. `mip` mounts a directory that
+no `deny` pattern can reach inside without the check. `$NAME` references
+expand against the environment `mip` runs in. `mip` does not prompt. An
+entry that no rule allows refuses the run, and `mip` prints the
+`[patches] allow` snippet that would approve it. `mip` leaves an entry that
+an `ignore` rule matches out of the sandbox, with a warning naming it. This
+check does not cover mappings that packages declare.
 
 ```toml
 [patches]
@@ -215,15 +214,15 @@ allow = ["~/work/**"]
 deny  = ["/tmp/**"]
 ```
 
-## How a contribution is decided
+## How `min` decides a contribution
 
-Every variable, every patch source, and every project that declares lifecycle
-hooks is checked against the matching section in a fixed order:
+`min` checks every variable, every patch source, and every project that
+declares lifecycle hooks against the matching section in a fixed order:
 
 1. `deny`: if it matches, the composition fails. `deny` takes precedence over
    every other rule, including `ignore`. An item that matches both `deny` and
    `ignore` is denied, so an ignore glob cannot hide a rejection.
-2. `ignore`: if it matches, the item is dropped from the box, with no prompt
+2. `ignore`: if it matches, `min` drops the item from the box, with no prompt
    and no failure.
 3. `allow`: depends on the item's origin, described next.
 
@@ -376,7 +375,7 @@ the key. Only the organization configuration keeps `action` in its
   back during it. A `deny` match fails on the client.
 - `min` reads the policy once per activation. An edit does not change boxes
   that already exist. To pick up an edit, remove the box with
-  `min session rm` and start a new one.
+  `min box rm` and start a new one.
 - When two contributors set the same variable name to different values,
   composition fails. The hint is to add that name to your policy's `ignore`
   list, which drops every contributor of it. See

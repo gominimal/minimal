@@ -5,13 +5,13 @@ description: "Schema reference for the minimal.toml configuration file: upstream
 
 # `minimal.toml`
 
-The `minimal.toml` file defines the configuration for Minimal in a codebase.
+`minimal.toml` configures Minimal for a project.
 
-This file must be present at the base of the repository (i.e. `./minimal.toml`), or
-in a `.minimal` directory at the base of the repository.
+The file sits at the root of the repository, as `./minimal.toml`, or in a
+`.minimal` directory at the root.
 
-Unless [`-C`](./cli-mip.md#global-flags) is specified, the [mip CLI](./cli-mip.md) searches the directory tree backwards from
-the current directory till a `minimal.toml` file is found. This behavior allows minimal to be invoked in project directories.
+Without [`-C`](./cli-mip.md#global-flags), [`mip`](./cli-mip.md) looks for `minimal.toml` in the current directory
+and then in each parent directory, so you can run it anywhere in the project.
 
 ## Example
 
@@ -50,8 +50,8 @@ every error in the file.
 
 ### `[upstream]` - Where software comes from {#upstream}
 
-The `[upstream]` section defines the precise source of packages & stacks. This represents the
-preceding link in the [software supply chain](../concepts/supply-chain-and-sandboxing.md).
+`[upstream]` names the repository that the project's packages and stacks come from. It is the
+layer below the project in the [software supply chain](../concepts/supply-chain-and-sandboxing.md).
 
 ```toml
 [upstream]
@@ -73,10 +73,11 @@ does not print a message about it.
 
 #### `[[upstream.sideload]]` - Additional software sideloaded into your supply chain {#sideload}
 
-Sideload entries let you load in additional packages or stacks from a separate repository, but those packages
-are built using the version of packages from your upstream.
+A sideload adds the packages and stacks of another repository. Minimal builds them with the
+package versions of your upstream.
 
-Each sideload entry is loaded in order from the specified repository, and follows the same schema as `[upstream]` (the canonical table name is `sideloads`; `sideload` is an accepted alias):
+Minimal loads the sideload entries in order. Each entry has the same keys as `[upstream]`. The
+table's name is `sideloads`, and Minimal reads `sideload` as the same table:
 
 ```toml
 [[upstream.sideload]]
@@ -85,8 +86,8 @@ branch = "<branch>"
 locked_commit = "<commit hash>" # Updated via `mip update`
 ```
 
-Sideload repositories have the same layout as an upstream: that is having a `minimal.toml` file, and `packages/` / `stacks/`
-directories as needed.
+A sideload repository has the same layout as an upstream: a `minimal.toml` file, and `packages/` and `stacks/`
+directories as it needs them.
 
 ### `[stack]` - How to build code in your repo {#stack}
 
@@ -104,7 +105,7 @@ See [stack specs](./stack-specs.md) for how stacks themselves are defined.
 A file with a `[harness]` section fails to load, and the error tells you to
 rename the section to `[stack]`.
 
-The environment variables and packages configured on a stack are inherited on all tasks in this repository.
+Every task of the project gets the packages and environment variables of the stack.
 
 `build_packages` and `runtime_packages` are optional fields that allow you to declare
 additional package dependencies for build time or run time respectively.
@@ -198,7 +199,7 @@ CARGO_TERM_COLOR = "always"
 # Inherit from the developer's environment if set, else the default.
 DATABASE_URL     = { inherit = true, default = "postgres://localhost/dev" }
 # Inherit with no fallback: a developer who has not set this cannot
-# activate a session on this project.
+# start a session on this project.
 AWS_PROFILE      = { inherit = true }
 
 # Declared to warm the compile cache when a session comes up.
@@ -206,12 +207,12 @@ AWS_PROFILE      = { inherit = true }
 on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&1 || true" }
 ```
 
-- **`packages`**: Packages brought into every session on this project,
-  alongside whatever the developer's loadouts contribute.
-- **`env_vars`**: Environment variables. A string sets a fixed value;
-  `{ inherit = true }` passes the developer's own value through. Here that
-  inheritance is **required**: if the developer's environment does not have
-  the variable set, activation fails rather than proceeding without it.
+- `packages` lists the packages that every session of the project gets,
+  beside those of the developer's loadouts.
+- `env_vars` sets environment variables. A string sets a fixed value.
+  `{ inherit = true }` passes the developer's own value through. Here the
+  variable is required: if the developer's environment does not have
+  the variable set, `min session start` fails and creates no box.
 
   ```console
   $ min session start
@@ -236,19 +237,19 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   shell makes the session's attach shell that shell instead of bash. See
   [`SHELL` in the loadout reference](./loadouts.md#session-shell) for
   the supported shells and the fallback behavior.
-- **`patches`**: `{ source, dest }` rows copying files into the session.
+- `patches` lists `{ source, dest }` rows that copy files into the session.
   `dest` is relative to the session user's home directory; `source` resolves
   on the host, typically inside the repo. The one expansion a loadout has
   and a project does not is `$LOADOUT_ROOT`, which names a loadout's own
-  directory; referencing it here fails the activation.
-- **`lifecycle_hooks`**: Scripts declared for session transition points
+  directory. A project that names it makes `min session start` fail.
+- `lifecycle_hooks` lists scripts for session transition points
   (`on_activate`, `on_destroy`, `on_attach`, `on_detach`), run inside the
   session under POSIX `sh`, or under the interpreter that a leading shebang
   names, such as fish or Python. A project's hooks run only after the
   developer allow-lists the project in their
   [user policy](./user-policy.md). A hook is arbitrary code, so the
   developer must opt in.
-- **`hooks_on_resume`**: Set `hooks_on_resume = true` to run the
+- Set `hooks_on_resume = true` to run the
   `on_activate` hooks again each time a stopped or exited session resumes.
   They run before the `on_attach` hooks of the attach that resumes it. If an
   `on_activate` hook fails, the session does not resume and stays stopped or
@@ -258,7 +259,7 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
 The field shapes and composition semantics (conflicts, policy gating) are the
 same as loadouts; see the [loadout reference](./loadouts.md) for the exact
 rules. Variable *resolution* is the exception: a bare `{ inherit = true }`
-that the host has not set fails activation here, where a loadout drops it
+that the host has not set fails `min session start` here, where a loadout drops it
 with a warning, so the loadout page's rule for that one case does not carry
 over.
 
@@ -270,14 +271,14 @@ disagree about everything else:
 
 | Surface | Host variable unset | `default = "..."` |
 |---|---|---|
-| This file's `env_vars`, such as `[defaults.session.env_vars]` | Activation fails: `could not resolve pending var <NAME>` | Supported; the default is used |
-| A loadout's [`[env_vars]`](./loadouts.md#env_vars) | Dropped, with a warning on the terminal; activation continues | Supported; the default is used |
-| A task's [`env_vars`](./tasks.md#env_vars) | The run fails before the session is built | Rejected when the file is parsed, because a task's `inherit` takes no `default` |
+| This file's `env_vars`, such as `[defaults.session.env_vars]` | `min session start` fails: `could not resolve pending var <NAME>` | Supported; the default is used |
+| A loadout's [`[env_vars]`](./loadouts.md#env_vars) | Dropped, with a warning on the terminal; the box still starts | Supported; the default is used |
+| A task's [`env_vars`](./tasks.md#env_vars) | The run fails before `min` creates the box | The file fails to load, because a task's `inherit` takes no `default` |
 
 Two things narrow the task row. An `echo` task never builds an environment,
 so it never reads an `env_vars` declaration or fails over one. And
-`min run <task>` from inside a session takes each `inherit` value from the
-shell in the session that runs the command. The daemon's environment never
+`min run <task>` from inside a box takes each `inherit` value from the
+shell in the box that runs the command. The daemon's environment never
 gives a value. `min task run` takes it from your shell.
 [Tasks](./tasks.md#env_vars) covers both.
 
@@ -287,8 +288,8 @@ gives a value. `min task run` takes it from your shell.
 
 A `[sessions.<name>]` entry declares a session: a long-lived box with a
 terminal that you attach to. `min session start <name>` and
-`min box start <name>` start it, and bare `min` attaches to the project's
-session box or starts one. A project with no session entry has an implicit
+`min box start <name>` start it. Bare `min` attaches to a session box or
+starts one, as [`min`](./cli-min.md) describes. A project with no session entry has an implicit
 `default` entry. `[defaults]` and [`[defaults.session]`](#session) apply to
 every session entry, and the entry's own keys apply after them.
 
@@ -519,8 +520,8 @@ Each item names one source, as a string:
   macOS it is the certificate that Keychain Access shows under that name, in
   your keychains or in the System keychain. On Linux it is the Secret
   Service item whose `service` is `dev.minimal.certificate` and whose `id`
-  is the name. Its value is the certificate as PEM. `min secret` items are
-  never read here. To store one:
+  is the name. Its value is the certificate as PEM. `min` never reads a
+  `min secret` item here. To store one:
   `secret-tool store --label="Corp Root" service dev.minimal.certificate id "Corp Root" < corp-ca.pem`.
 - `file = "<path>"` is a file of PEM certificates, or one DER certificate. A
   relative path starts at the directory of the file that names it, and `~`
@@ -860,8 +861,8 @@ type's built-in root decides which type noun reaches it:
 
 ### `[outputs.*]` - Artifacts produced by `mip materialize` {#outputs}
 
-Each `[outputs.<name>]` section defines an artifact that can be produced with
-[`mip materialize <name> -o <path>`](./cli-mip.md#materialize).
+Each `[outputs.<name>]` section defines an artifact that
+[`mip materialize <name> -o <path>`](./cli-mip.md#materialize) builds.
 
 ```toml
 [outputs.<name>]
@@ -883,15 +884,15 @@ env_vars = { KEY = "value" }    # oci-image only
 
 #### Fields
 
-- **`type`**: The output kind, either `oci-image` or `raw-file`. Defaults to `oci-image` when omitted.
-- **`packages`**: Packages to include in the materialized output. When omitted or empty, defaults to `["base"]`.
-- **`arch`**: The target architecture of either output type. Common values are `amd64` and `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides it. With neither, Minimal uses the host architecture.
-- **`path`**: _(`raw-file` only)_ Path, relative to the package file tree, of the single file to extract. Required for `raw-file` outputs; supplying it on an `oci-image` output is an error.
-- **`entrypoint`**: _(`oci-image` only)_ OCI image entrypoint. May be a string (`"/app/server"`) or a list (`["/bin/sh", "-c"]`).
-- **`cmd`**: _(`oci-image` only)_ OCI image default command. Same string-or-list shape as `entrypoint`.
-- **`env_vars`**: _(`oci-image` only)_ Environment variables baked into the image as a `KEY = "value"` table.
+- `type` is the output kind, either `oci-image` or `raw-file`. Without it, the output is an `oci-image`.
+- `packages` lists the packages that the output holds. When it is missing or empty, the output holds `["base"]`.
+- `arch` is the target architecture of either output type. Common values are `amd64` and `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides it. With neither, Minimal uses the host architecture.
+- `path` names the one file that a `raw-file` output extracts, relative to the package file tree. A `raw-file` output needs it.
+- `entrypoint` is the entrypoint of an `oci-image` output. It is a string (`"/app/server"`) or a list (`["/bin/sh", "-c"]`).
+- `cmd` is the default command of an `oci-image` output, a string or a list as for `entrypoint`.
+- `env_vars` is a `KEY = "value"` table of environment variables that an `oci-image` output holds.
 
-Setting an `oci-image`-only field (`entrypoint`, `cmd`, `env_vars`) on a `raw-file` output, or setting `path` on an `oci-image` output, is rejected when the `minimal.toml` is parsed.
+`mip` refuses an `oci-image` field (`entrypoint`, `cmd`, `env_vars`) on a `raw-file` output, and `path` on an `oci-image` output, when it reads `minimal.toml`.
 
 #### Examples
 
@@ -927,8 +928,8 @@ Override the architecture at the command line:
 mip materialize app --arch amd64 -o ./app-amd64.tar
 ```
 
-A `raw-file` output extracts a single file from a package. Here the kernel
-`Image` is pulled out of the `virtio-kernel-raw` package:
+A `raw-file` output extracts a single file from a package. This one extracts
+the kernel `Image` from the `virtio-kernel-raw` package:
 
 ```toml
 [outputs.virtio-kernel]
@@ -1002,7 +1003,7 @@ such as `A-B`, fails as the same name in `env_vars` fails. Rename the
 variable to a POSIX-shaped name, such as `A_B`. Then update each script
 and file that reads the old name.
 
-Profiles were removed. A box still starts from a table that sets
+`profile` is deprecated. A box still starts from a table that sets
 `profile`, and loading the file prints a warning that names the table. List
 the packages a box needs in `packages` instead.
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.

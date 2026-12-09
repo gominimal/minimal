@@ -19,16 +19,16 @@ host is one of these:
 
 - macOS. `min` keeps secrets in the macOS Keychain.
 - Linux where `/dev/kvm` opens for your user. `min` keeps secrets in Secret
-  Service, the keyring service of the Linux desktop. When the session has
-  no D-Bus session bus or no Secret Service provider, such as GNOME
-  Keyring, `min` keeps them in its encrypted file store in
+  Service, the keyring service of the Linux desktop. When your login
+  session has no D-Bus session bus or no Secret Service provider, such as
+  GNOME Keyring, `min` keeps them in its encrypted file store in
   `~/.local/share/minimal/secrets`. `min` makes the key of that store the
   first time it stores a secret there, and `min secret set` says when it
   uses the store.
 
 On Linux, `min` refuses to store, list or remove a secret when a Secret
-Service keyring has held your secrets on this machine and the session
-cannot reach it, such as an SSH session to a desktop machine. If the
+Service keyring has held your secrets on this machine and your login
+session cannot reach it, such as an SSH session to a desktop machine. If the
 machine no longer has that keyring, the error gives the `rm` command that
 lets `min` use the encrypted file store.
 
@@ -87,8 +87,8 @@ rules of the key.
 
 ## Approve a credential for a project
 
-A box holds a secret only when its credential is approved for the project.
-This covers each secret that `network.uses` gives the box, your GitHub
+A box holds a secret only when a rule, a default or your answer at the
+prompt approves its credential for the project. This covers each secret that `network.uses` gives the box, your GitHub
 sign-in included, and each `secrets` table. When no rule or default in the
 policy files decides, `min` asks at the terminal before it creates the box,
 once for each credential. The question names the variable, the credential
@@ -119,8 +119,8 @@ through `network.uses` or a selected loadout, a task run that cannot ask
 leaves that credential out instead of refusing. It keeps the service's
 hosts and prints a note. A rule
 that denies the credential, or the answer `No`, refuses with exit code 5.
-`--yes` does not answer the question. A `[credential-rules]` table in
-`minimal.toml` is ignored, because a project cannot approve its own
+`--yes` does not answer the question. `min` ignores a `[credential-rules]`
+table in `minimal.toml`, because a project cannot approve its own
 credentials.
 
 To change a remembered answer, edit or remove its rule in the user policy

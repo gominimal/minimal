@@ -145,10 +145,11 @@ Box Egress Proxy serves boxes and you ran `min auth login` before you created
 the box, the box gets the grant, such as `GH_TOKEN`. The variable holds a
 sealed value, not your token. Without a sign-in, `uses = ["github"]` adds the
 service's hosts and no grant. A grant in a `[secrets]` table then refuses the
-run with exit code 3. Where no Box Egress Proxy serves boxes, as on Linux
-without KVM, `uses = ["github"]` also adds only the hosts. A grant in a
-`[secrets]` table there refuses the run with exit code 5, and `min task run`
-creates no box.
+run with exit code 3. Where no Box Egress Proxy serves boxes,
+`uses = ["github"]` also adds only the hosts. A grant in a `[secrets]` table
+there refuses the run, and `min task run` creates no box. On Linux without
+KVM the refusal says the host has no box DNS resolver and exits with code 3.
+On a VM-backed host with no proxy it exits with code 5.
 [GitHub access](./github-access.md) explains the sign-in.
 
 Do not set `mode` in a task's `network`. `mode` is the
@@ -182,8 +183,9 @@ path = "hello.txt"
 When the task ends, `min task run` copies `/workbench/hello.txt` from the
 box to `hello.txt` in the project directory. A path can name a directory,
 and `min` then copies every file below it. `min` deletes no file in the
-project. An export replaces the file at the same path in the project, so an
-edit that you make to that file on the host while the task runs is lost.
+project. An export replaces the file at the same path in the project, so it
+overwrites any edit that you make to that file on the host while the task
+runs.
 
 - The path is relative to the project directory. An absolute path, a path
   with `..` or a path inside a `.git` directory fails with exit code 3, and

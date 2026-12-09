@@ -133,7 +133,7 @@ git pull min://<box>
 
 `git fetch min://<box>` downloads the commits and merges nothing.
 `git push min://<box>` sends host commits into the box.
-The [reference for `git` over `min://`](../reference/cli-min.md#git-push-min---the-git-remote-helper)
+The [reference for `git` over `min://`](../reference/cli-min.md#the-git-remote-helper-for-min)
 describes all three. You can also run `git push` inside the box, which sends
 the commits to GitHub with your sign-in.
 

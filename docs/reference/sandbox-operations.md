@@ -6,7 +6,7 @@ description: "Commands of the min helper inside a box or a mip run sandbox, for 
 # `min` commands
 
 Inside a sandbox, `/usr/bin/min` is a helper, not the
-[`min` session CLI](./cli-min.md) that you run on the host. The session CLI
+[`min` CLI](./cli-min.md) that you run on the host. The host CLI
 is not available inside a sandbox. The helper comes in these forms:
 
 - **The box helper**, in every box that `minimald` hosts: session boxes and

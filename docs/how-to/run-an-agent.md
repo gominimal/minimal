@@ -23,7 +23,8 @@ The command asks for the Claude token at the terminal and does not show it.
 [Secrets and services](./secrets-and-services.md) explains where `min`
 keeps it.
 
-Then add a session [entry](../guide/glossary.md#entry) to `minimal.toml`:
+Then change the `[sessions.default]` [entry](../guide/glossary.md#entry) in
+`minimal.toml`. `min init` wrote it, and with no `minimal.toml` you add it:
 
 ```toml
 [sessions.default]
@@ -31,7 +32,8 @@ packages = ["base", "git", "gh", "claude"]
 network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
 ```
 
-`packages` lists the tools in the box, with those of `[defaults.session]`.
+`packages` lists the tools in the box. A `[defaults.session]` table, when the
+file has one, adds its packages to the list.
 The `claude` package is Claude Code with the Minimal session plugin.
 
 `uses` lists three services. `github` gives the box GitHub access through
@@ -186,7 +188,7 @@ worktree has a `.git` file that points to a path on the host. `min` leaves
 that file out of the upload, so the box holds the files but no repository.
 The agent cannot commit there, and `git pull` finds no commits.
 
-[The git remote helper](../reference/cli-min.md#git-push-min---the-git-remote-helper)
+[The git remote helper](../reference/cli-min.md#the-git-remote-helper-for-min)
 describes fetch and push over `min://`.
 
 ## Run the agent as a task
@@ -220,8 +222,8 @@ The box stays when the task ends. `min task list` lists task boxes.
 `--detach`, `min task run` prints the box's id and returns at once. Then
 `min task logs <box>` shows the output.
 
-The task asks you to approve the Claude token as a session does. A yes is
-kept as a rule for the project, so the next run asks nothing. With no
+The task asks you to approve the Claude token as a session does. `min`
+keeps a yes as a rule for the project, so the next run asks nothing. With no
 terminal, or with `--no-input`, the task cannot ask. This task gets the
 token from `network.uses`, so its box then starts without the token. The run
 prints a note with the lines that approve it. A token that a task declares

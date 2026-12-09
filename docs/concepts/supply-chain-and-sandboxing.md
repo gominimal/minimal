@@ -107,7 +107,7 @@ stack file, for when you write your own.
 Every box runs in a [sandbox](../guide/glossary.md#sandbox). On Linux the
 sandbox consists of namespaces, mounts and cgroups. The mounts give the box a
 file system of its own. It holds the box's packages and their runtime
-dependencies. A session and a task each hold a copy of the project files, at
+dependencies. Every box holds a copy of the project files, at
 `/workbench`. By default the box holds nothing from above the project root. A
 [loadout](../how-to/loadouts.md) `patches` entry can copy a host file from
 outside the project into the box, after you approve it in your

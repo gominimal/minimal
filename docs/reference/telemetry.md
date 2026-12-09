@@ -18,9 +18,6 @@ One thing is separate from the export and **on** by default: the daily
 [update check](#update-check), which tells you when your channel has a newer
 release and counts installs. It has its own switch, below.
 
-The requirements behind this page are in
-[spec 25](https://github.com/gominimal/minimal/blob/main/docs/specs/25-spec-telemetry/25-spec-telemetry.md).
-
 ## Turning it on
 
 Set `MINIMAL_TELEMETRY=1`. With nothing else set, records go only to the
@@ -44,7 +41,7 @@ min ls
 
 `MINIMAL_TELEMETRY` accepts `1`, `true`, `yes` or `on`, in any case.
 
-**Daemons keep the settings they started with.** `minimald` and `minvmd`
+`minimald` and `minvmd`
 read the telemetry variables once, when they start, from the environment of
 the `min` command that started them. Changing a variable in your shell does
 not change a daemon that is already running. Run `min host stop <host>`, and the next
@@ -53,8 +50,8 @@ not change a daemon that is already running. Run `min host stop <host>`, and the
 ## Pointing at a collector
 
 minimal speaks OTLP over HTTP with protobuf payloads, the protocol a
-collector's HTTP receiver accepts on port 4318 by default. gRPC is not
-supported.
+collector's HTTP receiver accepts on port 4318 by default. minimal does
+not support gRPC.
 
 | Variable | Meaning |
 |---|---|
@@ -177,7 +174,7 @@ process crashes or a signal kills it, what already finished is on disk.
 | Files | `<service>-<pid>-<start>.jsonl`, one per process, continued in `-1.jsonl`, `-2.jsonl` and so on every 4 MiB |
 | Format | One OTLP-JSON export request per line, the shape a collector's file exporter writes |
 | Permissions | The directory is readable by you only (0700), and so are the files (0600). minimal refuses a spool directory that belongs to another user or that group or other can access |
-| Size | When a new file is opened, files older than 7 days are deleted, then the oldest ones until the directory is under about 46 MiB |
+| Size | When a process opens a new file, it deletes files older than 7 days, then the oldest files until the directory is under about 46 MiB |
 
 - `MINIMAL_OTEL_SPOOL=0` turns the spool off and leaves export on.
 - `MINIMAL_OTEL_SPOOL_DIR=<dir>` puts every process's spool in `<dir>`. The
@@ -203,7 +200,7 @@ unit's, is not in the bundle.
 Each process names itself with these resource attributes: `service.name`
 (`minimal-cli`, `minimald` or `minvmd`), `service.version`, a random
 `service.instance.id` chosen at start, `os.type`, `host.arch` and
-`process.pid`. The machine id is never used.
+`process.pid`. No process reads the machine id.
 
 Spans and log records contain what minimal's own logs contain at `info`
 level and above, from every part of minimal. That includes command and
@@ -231,11 +228,10 @@ configure for the software in it, and minimal adds nothing to that.
 
 A box with telemetry on gets one variable, `TRACEPARENT`, so a `min` you run
 inside the box joins the same trace. A box joins a trace only when
-minimal's own export is on. Propagation that does not need minimal's export
-is out of scope here. The box does
+minimal's own export is on. The box does
 not get an endpoint, a header or any other telemetry setting from your
 environment. An interactive attach shell gets nothing. The daemon's span for
-a request from a box names the box and session as the daemon knows them,
+a request from a box names the box as the daemon knows it,
 not as the box says.
 
 The guest's kernel command line holds the telemetry settings listed in
@@ -287,10 +283,10 @@ The line goes to stderr only when stderr is a terminal, and it waits for a
 short command whose output leaves it in view, such as `min ls`, `min dirs`
 or `min init`. A command that takes the terminal (bare `min`,
 `min session attach`, `min task`, `min box`, the dashboard) never
-prints it, so if you only use those, the line is not shown. stdout, the exit
-code and the command's timing are never touched: the request is made by a
-detached `min update-check --background` with a 2 second budget and no
-retry, and the command that spawned it does not wait. An endpoint that is
+prints it, so if you only use those, you never see the line. The check
+never changes stdout, the exit code or the command's timing. A detached
+`min update-check --background` makes the request, with a 2 second budget
+and no retry, and the command that started it does not wait. An endpoint that is
 down, slow, or answers 404 produces nothing.
 
 The request carries these fields, and a `User-Agent: min` header that is the
@@ -302,7 +298,7 @@ same for every install:
 | key | The channel pointer for this build. The installer writes it to `<state>/minimal/install.toml`, and a package writes it to `<prefix>/share/minimal/install.toml`. A build without either file sends the commit hash in `min version`, or the version itself when it does not hold a hash |
 | os, arch | `linux`/`macos`, `x86_64`/`aarch64` |
 | install | `installer`, the package that installed `<prefix>/share/minimal/install.toml`, or `source` for a build that no install record describes |
-| origin | where the install command was copied from, such as `docs` or `gh`. Sent only when `install.toml` records an origin of at most 64 letters, digits, `.`, `_` or `-` |
+| origin | Where the install command was copied from (for example, the docs), such as `docs` or `gh`. It names a page or a file, not a person or a machine. Sent only when `install.toml` records an origin of at most 64 letters, digits, `.`, `_` or `-` |
 | id | a random UUID minted on the first run, stored in `<state>/minimal/update-check.json`; delete the file to rotate it |
 
 **Where the install command was copied from** (for example, the docs) names
@@ -329,7 +325,7 @@ key and install method the request carries. When `install.toml` holds the
 place the install command was copied from, it prints that too.
 `min update-check` with no flag makes the request now and prints the answer.
 
-**Updating.** An install made by the installer updates by running the
+An install made by the installer updates by running the
 installer again for your channel. It replaces the binaries in place and
 keeps your loadouts and settings. It also restarts the Minimal daemon, which
 ends every running box. When boxes are running, it lists them and asks on
@@ -344,7 +340,7 @@ install made with `--version` is pinned and gets no notice; run the
 installer with the version you want. An install from a package manager
 updates through that package manager.
 
-**Turning the check off**, any one of these:
+Any one of these switches turns the check off:
 
 | switch | where |
 |---|---|

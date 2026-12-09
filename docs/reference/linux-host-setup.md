@@ -1,6 +1,6 @@
 ---
 title: Linux host setup
-description: "Preparing a Linux host to run minimald: the unprivileged user namespace the session sandbox needs, and the sysctls and AppArmor profile that grant it on Ubuntu 24.04+."
+description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, and the sysctls and AppArmor profile that grant it on Ubuntu 24.04+."
 ---
 
 # Linux host setup
@@ -11,22 +11,21 @@ much like a container on Kubernetes. You do not need root or sudo to
 create these sandboxes. On some Linux distributions, you must first let
 unprivileged programs create user namespaces.
 
-Most distributions allow this by default. **Ubuntu 24.04
-and later require the small configuration change described
-below.**
+Most distributions allow this by default. Ubuntu 24.04 and later do
+not, and this page gives the fix.
 
 ## The symptom
 
 Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1`, which stops
 an unconfined program from creating a user namespace. The sandbox child dies
-writing its uid map before it runs anything, so *no* session can start:
+writing its uid map before it runs anything, so no box can start:
 
 ```
 box process exited non-zero code=125 exit_code=None
   reason=write("/proc/self/uid_map", ..) => Operation not permitted (os error 1)
 ```
 
-On such a host `min session start` fails before any session exists.
+On such a host `min session start` fails before any box exists.
 The daemon checks the namespace on every create and refuses with the
 cause and its fix, which `min` prints as its error. `mip` prints the
 same cause and the fix for its own binary when a task starts. Make sure
@@ -114,5 +113,5 @@ $ sudo sh -c "echo 'user.max_user_namespaces=15000' > /etc/sysctl.d/60-minimal-u
 On a kernel built without `CONFIG_USER_NS`, use a kernel with user
 namespaces enabled. Debian-derived kernels that carry
 `kernel.unprivileged_userns_clone` need it set to `1` too. The daemon
-does not check that key. The create succeeds, and the session then fails
+does not check that key. The create succeeds, and the box then fails
 at attach with the `uid_map` error above.

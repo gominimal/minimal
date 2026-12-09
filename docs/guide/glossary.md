@@ -70,7 +70,7 @@ a running box, under the same isolation and network rules as the box.
 
 The name, set with `state_key`, of a durable `/state` directory that outlives
 each box. Boxes of a project that name the same key share that directory.
-Sessions and tasks both use it.
+Boxes of every type use it.
 
 ## Projects and configuration
 
