@@ -57,7 +57,7 @@ Not on one of these platforms yet? Tell us what you'd like to see supported in [
 To get started, install Minimal with the following shell command:
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL 'https://go.minimal.dev/stable' | sh
+curl --proto "=https" --tlsv1.2 -fsSL 'https://go.minimal.dev/stable/gh' | sh
 ```
 
 This installs the stable channel of Minimal, adds `min` to your PATH, and sets up shell completions for bash, fish, and zsh.
@@ -90,7 +90,7 @@ From a repository, three commands start a session. They do not need a GitHub PAT
 Run these from the root of a repository that has no `minimal.toml` yet. No PAT, no keychain entry, no account:
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/gh | sh
 min init
 min session start
 ```

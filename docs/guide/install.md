@@ -16,7 +16,7 @@ description: Install Minimal on Linux (x86_64/aarch64) or macOS (Apple Silicon).
 ### Install
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
 ```
 
 ### Check the install
@@ -43,7 +43,7 @@ On macOS, Minimal boots a lightweight Linux microVM via libkrun on Apple's Hyper
 Copy and paste the following into your terminal:
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
 ```
 
 ### Check the install
