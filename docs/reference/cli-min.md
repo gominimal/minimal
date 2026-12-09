@@ -469,7 +469,9 @@ These are the [`box list`](#box-list), [`box logs`](#box-logs),
 [`box stop`](#box-stop) and [`box rm`](#box-rm) commands for task boxes only,
 with the same flags. `min task list` does not take `--type`, because the
 noun sets the type. A task box is a box of the type `task` or of a
-`[box_types]` type that extends `task`, and the list shows its own type. A task that ended shows its exit code in the list, such
+`[box_types]` type that extends `task`, and the list shows its own type. A
+box of the type `box` is not a task box, even when `min box run` ran it, so
+`min task list` leaves it out. `min box list` and `min ls` show it. A task that ended shows its exit code in the list, such
 as `exited (exit 3)`, until `min box prune` removes it. `min task logs` does
 not take `--exec`.
 
@@ -583,7 +585,9 @@ min box list [--all] [--type <TYPE>] [--parent <BOX>] [--json | -o json|wide]
 
 Lists the boxes of the current project, in any state. `--type` and
 `--parent` keep only the boxes that match. When you give both, a box must
-match both.
+match both. A box of the type `box`, from a `[boxes.<name>]` entry that sets
+no `type`, shows only here and in `min ls`. `min session list` and
+`min task list` leave it out.
 
 | Column | Shows |
 |--------|-------|

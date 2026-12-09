@@ -707,10 +707,10 @@ type's built-in root decides which type noun reaches it:
   type whose `defaults`, or whose `[defaults.<type>]`, sets either key fails
   to run with exit code 3, and the error names the key and the table.
 - A type whose root is `box` starts with `min box start <entry>` or runs
-  with `min box run <entry>`. An entry that `min box run` runs follows the
-  rules of an entry whose root is `task`. It takes its `env_vars` and
-  `patches` from its own table only, so the values of `[defaults]` do not
-  reach its box. It applies only the `network` keys that a task box applies,
+  with `min box run <entry>`. An entry of the type `box` that sets an action
+  key, such as `exec` or `bash`, follows every rule of an entry whose root is
+  `task`. It takes its `env_vars` and `patches` from its own table only, so
+  the values of `[defaults]` do not reach its box. It applies only the `network` keys that a task box applies,
   and it does not apply `network.bep`.
 
 `min type list` lists the types the project can use, and `min type show
