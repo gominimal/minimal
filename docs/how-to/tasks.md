@@ -116,11 +116,14 @@ This task may reach `example.com` and the hosts of `claude-code`, which
 are `api.anthropic.com` and `platform.claude.com`. `claude-code` holds no
 secret.
 
-A task with no `mode` runs in `host_ip` mode. Minimal enforces the egress
-rules of a `host_ip` box only on a host that can filter each box. On Linux
-without KVM, `minimald` cannot always filter the traffic of one box. It then
-runs the task without its egress rules, and the task can reach hosts that
-the list does not name.
+A task with no `mode` runs in `host_ip` mode. On a VM-backed host, the VM
+host enforces the egress rules of all running `host_ip` boxes together, so
+the task can also reach a host that another running `host_ip` box allows.
+On Linux without KVM, a `host_ip` box gets no egress rule except deny-all.
+With the host classifier that `min finalize-install` installs, Minimal
+refuses to create a `host_ip` box whose rules list hosts, subnets or
+protocols. Without it, the task runs without its egress rules and can reach
+hosts that the list does not name.
 [What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
 explains the network modes.
 
@@ -152,18 +155,20 @@ KVM the refusal says the host has no box DNS resolver and exits with code 3.
 On a VM-backed host with no proxy it exits with code 5.
 [GitHub access](./github-access.md) explains the sign-in.
 
-Do not set `mode` in a task's `network`. `mode` is the
-[network mode](../guide/glossary.md#network-mode) of the box. A VM-backed
-host is macOS, or Linux where `/dev/kvm` opens for your user. On a
-VM-backed host, `min` refuses a task whose `mode` is `own_ip`. So do not
-copy the `network` line of a session [entry](../guide/glossary.md#entry)
+A task's `network` can set `mode`, the
+[network mode](../guide/glossary.md#network-mode) of the box. Set
+`mode = "none"` for a task that needs no network. A VM-backed host is
+macOS, or Linux where `/dev/kvm` opens for your user. On a VM-backed host,
+`min` refuses a task whose `mode` is `own_ip`. So check the `mode` before
+you copy the `network` line of a session [entry](../guide/glossary.md#entry)
 into a task. Without a `mode` key, the task shares the network of its host.
 
 ## Import and export files
 
-`min task run` uploads the project directory to the box, so a task reads
-any file that is in the project. Put an input file in the project before
-you run the task.
+`min task run` uploads the project directory to the box. The upload
+leaves out every directory named `target` or `node_modules`, at any depth,
+so a task cannot read a file below one. Put an input file in the project,
+outside those directories, before you run the task.
 
 A task table also has a `patches` key, which maps a file or a directory into
 the box. In `min task run` it copies no file from the host. A `~/` path
@@ -223,7 +228,8 @@ min task rm <box>
 
 `min task logs -f <box>` keeps showing new output. `min task rm` removes a
 box that ended, and `--force` also removes a running box. `min box prune`
-removes stopped boxes.
+removes every stopped or exited box on this machine, from every project.
+Without a terminal, pass `--yes` to remove them or `--dry-run` to list them.
 
 The [tasks reference](../reference/tasks.md) gives every key of a task
 table, with task arguments and network modes.

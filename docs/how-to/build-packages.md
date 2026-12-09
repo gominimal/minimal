@@ -37,8 +37,8 @@ task.
 | `pip` | `requirements.txt`, `setup.py` | `pip3 install --target ./build .` |
 | `gradle` | `build.gradle` | `gradle build -x test` |
 | `make` | `Makefile` | `./configure && make` |
-| `meson` | `meson.build` | `meson setup && ninja` |
-| `cmake` | `CMakeLists.txt` | `cmake && make` |
+| `meson` | `meson.build` | `meson setup build --buildtype=release && ninja -C build` |
+| `cmake` | `CMakeLists.txt` | `cmake -B build . && cmake --build build` |
 | `zig` | `build.zig` | `zig build -Doptimize=ReleaseSafe` |
 
 The registry is the source of truth for this list. The

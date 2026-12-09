@@ -93,8 +93,9 @@ If you ran `min` before you signed in, the box started without a GitHub
 token. `min` printed no error and did not ask you to approve your GitHub
 sign-in. `min auth login` does not give the token to a box that already
 exists. Running `min` again in the same directory attaches to that box. To get a box with the token, exit the
-box and choose the item that starts with `Delete`. Then run `min auth login`
-and run `min` again.
+box and remove it with `min box rm`, as
+[Detach, attach and remove the box](#detach-attach-and-remove-the-box) shows.
+Then run `min auth login` and run `min` again.
 
 Run this command at the box's prompt:
 
@@ -122,8 +123,8 @@ Run the check from a regular clone of the repository.
 
 ## Bring your work back
 
-Edits in the box stay there until you move them. Run `git commit` in the
-box. Then open a second terminal on the host and change to the project directory. Run `min ls` to
+Edits in the box stay there until you move them. In a Git project, run
+`git commit` in the box. Then open a second terminal on the host and change to the project directory. Run `min ls` to
 print the name of the box. Run this command with that name in place of
 `<box>`:
 
@@ -138,8 +139,9 @@ describes all three. You can also run `git push` inside the box, which sends
 the commits to GitHub with your sign-in.
 
 [`min box cp`](../reference/cli-min.md#box-cp) copies one file from the box
-to the host, such as a log that you keep out of a commit. Run it on the
-host:
+to the host, such as a log that you keep out of a commit. A box made from a
+directory with no Git repository has no repository to commit to, so copy
+each file back this way. Run it on the host:
 
 ```shell
 min box cp <box>:/workbench/notes.txt .
@@ -156,8 +158,10 @@ Press `ctrl-]` and then `d` to detach. The box keeps running.
 Run `min` in the project directory to attach again. `min session attach`
 does the same.
 
-When you exit the box's shell, `min` offers to keep the box or remove it.
-The item that removes the box starts with `Delete`. When files in the box
+When you exit the box's shell, the box ends and keeps its files. A box with
+`lifetime = "until_stopped"` keeps running after its shell exits. For that
+box, `min` offers to keep the box or remove it. The item that removes the
+box starts with `Delete`. When files in the box
 changed, `min` also offers to save them to an archive before it removes the
 box.
 
@@ -168,7 +172,10 @@ min box rm --force <box>
 ```
 
 `min box rm` removes the box's record, its events and its files. Without
-`--force` it refuses a running box.
+`--force` it refuses a running box, and it checks the box's files first. On a
+terminal it asks before it removes a box whose files changed. Off a terminal,
+or with `--no-input`, it refuses that box with exit code 2. The
+[`box rm` reference](../reference/cli-min.md#box-rm) gives the full rule.
 
 ## Share the setup with your team
 

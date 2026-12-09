@@ -202,10 +202,11 @@ you made on 0.8 are lost when you go back.
 
 1. Skip this step when the installer made the copy. That copy is beside the
    state directory already. For a copy that you made by hand, copy it into a
-   new directory beside the state directory. Set `state` as in step 2 of
-   [Copy your box state by hand](#copy-your-box-state-by-hand). Set `copy` to
-   the path of the copy that you made, which can be on another disk, and check
-   that it exists:
+   new directory beside the state directory. Set `state` and `source` with the
+   `case` and `source=` lines of step 2 of
+   [Copy your box state by hand](#copy-your-box-state-by-hand).
+   Set `copy` to the path of the copy that you made, which can be on another
+   disk, and check that it exists:
 
    ```shell
    copy="$HOME/minimal-state-0.7"   # replace with the path of your copy
@@ -218,22 +219,22 @@ you made on 0.8 are lost when you go back.
    On macOS:
 
    ```shell
-   mkdir "$state.0.7.hand" && cp -Rc "$copy/." "$state.0.7.hand/" && echo ready
+   mkdir "$source.0.7.hand" && cp -Rc "$copy/." "$source.0.7.hand/" && echo ready
    ```
 
    On Linux:
 
    ```shell
-   mkdir "$state.0.7.hand" && cp -a --sparse=always "$copy/." "$state.0.7.hand/" && echo ready
+   mkdir "$source.0.7.hand" && cp -a --sparse=always "$copy/." "$source.0.7.hand/" && echo ready
    ```
 
-   When the command does not print `ready`, `$state.0.7.hand` exists already,
+   When the command does not print `ready`, `$source.0.7.hand` exists already,
    or the copy stopped partway. For a name that exists, choose another name
-   that starts with `$state.0.7.`, and run it again. When the disk is short
+   that starts with `$source.0.7.`, and run it again. When the disk is short
    of space, move other files that you do not need off that disk. The copy
-   that stopped partway left `$state.0.7.hand` behind, and `mkdir` fails on
-   it. Remove that partial directory with `rm -rf "$state.0.7.hand"`, or
-   choose another name that starts with `$state.0.7.`. Then run the command
+   that stopped partway left `$source.0.7.hand` behind, and `mkdir` fails on
+   it. Remove that partial directory with `rm -rf "$source.0.7.hand"`, or
+   choose another name that starts with `$source.0.7.`. Then run the command
    again. Do not delete the 0.8 state or the copy to make space. To stay on
    0.8 instead, stop here.
 
@@ -270,7 +271,7 @@ you made on 0.8 are lost when you go back.
    first, shorter one. It only moves the 0.8 state aside. The last command
    also puts the newest copy in the place of the state. Check which copy that
    command names. When it names another copy than the one you mean, such as
-   an installer copy in place of `$state.0.7.hand`, replace that path with
+   an installer copy in place of `$source.0.7.hand`, replace that path with
    the path of your copy. Run the command, and go on only when it exits with
    no error. When it stops partway, for example on a full disk, the state
    directory can hold a partial copy. Do not run the installer then. Free some

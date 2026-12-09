@@ -360,6 +360,17 @@ describes. When the `ask` comes from a rule, `min` keeps no answer and asks
 again at each creation. Without a terminal, or with `--no-input`, an `ask`
 refuses the creation with exit code 2.
 
+In two cases `min` leaves a credential out instead of refusing. The box
+starts without it and keeps the service's hosts. In the first case, a task
+run cannot ask, and the tables decide `ask` for a credential that only a
+service gives, through `network.uses` or a selected loadout. The run prints
+a note that says why. When no rule speaks and a rule can name the project,
+the note also gives the rule to add. In the second case, only a selected
+loadout's service asks for your GitHub sign-in. A `deny`, the answer `No`,
+or a creation that cannot ask then leaves the sign-in out. A credential
+that the project declares in `secrets` never takes these exceptions, so
+the rules above refuse it.
+
 ### Store rules in `config.toml`
 
 A `[secret-store-rules.<ID>]` rule in your own client `config.toml` cannot

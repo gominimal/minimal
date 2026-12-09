@@ -38,7 +38,8 @@ Everyone who starts a box from the same `minimal.toml` gets the same
 registry packages. The packages in the project's own `packages/` directory
 and the packages that a loadout adds are outside the pin. A change to either
 one can change the packages of a box. The pin moves only when you run
-[`min update`](../reference/cli-min.md#init-add-update). That command sets
+[`min update`](../reference/cli-min.md#init-add-update) or
+[`mip update`](../reference/cli-mip.md#update). Each command sets
 `locked_commit` to the current head of `branch` and leaves the change in your
 working tree for you to review and commit.
 
@@ -179,11 +180,15 @@ egress = { allow_dns_hosts = ["registry.npmjs.org"] }
 ```
 
 Minimal enforces the egress rules of every `own_ip` box. A `host_ip` box
-shares the address of the machine that `minimald` runs on. On Linux with the
-`local` provider, `minimald` cannot always filter the traffic of one
-`host_ip` box. It then runs the box and does not enforce the box's egress
-rules. Use `own_ip` for a box that runs an agent, because Minimal enforces
-its egress rules on every host.
+shares the address of the machine that `minimald` runs on. On a VM-backed
+host, the VM host enforces the egress rules of all running `host_ip` boxes
+together, so a `host_ip` box can also reach a host that another running
+`host_ip` box allows. On Linux with the `local` provider, a `host_ip` box
+gets no egress rule except deny-all. With the host classifier that
+`min finalize-install` installs, Minimal refuses to create a `host_ip` box
+whose rules list hosts, subnets or protocols. Without it, the box runs and
+Minimal does not enforce its egress rules. Use `own_ip` for a box that runs
+an agent, because Minimal enforces its egress rules on every host.
 
 A [service](../guide/glossary.md#service), such as `github`, is a set of
 hosts with a name that an entry can allow.

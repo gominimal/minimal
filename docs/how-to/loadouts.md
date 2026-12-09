@@ -208,8 +208,15 @@ reason.
 A secret that a loadout's service brings is a credential like any other.
 The box holds it only in a project where you approved that credential, as
 [Secrets and services](./secrets-and-services.md#approve-a-credential-for-a-project)
-describes. When `min` cannot ask, the error names the loadout, and
-`--no-loadouts` starts the box without it.
+describes. When `min` cannot ask, a task run starts its box without that
+credential and prints a note. Any other start that cannot ask stops with an
+error that names the loadout, and `--no-loadouts` starts the box without it.
+
+Your GitHub sign-in works differently when only a loadout's `github`
+service asks for it. A rule that denies it, the answer `No`, or a start
+that cannot ask leaves `GH_TOKEN` out. The box still starts and keeps the
+service's hosts. With no terminal, `min` prints a note that starts
+`This box starts without your GitHub token.`
 
 ## List your loadouts
 

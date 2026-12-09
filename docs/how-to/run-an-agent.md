@@ -24,7 +24,10 @@ The command asks for the Claude token at the terminal and does not show it.
 keeps it.
 
 Then change the `[sessions.default]` [entry](../guide/glossary.md#entry) in
-`minimal.toml`. `min init` wrote it, and with no `minimal.toml` you add it:
+`minimal.toml`. `min init` writes it, together with the `[upstream]` pin.
+With no `minimal.toml`, run `min init` first, as
+[Get started](../guide/getting-started.md#share-the-setup-with-your-team)
+shows:
 
 ```toml
 [sessions.default]
@@ -105,6 +108,12 @@ The agent, and every program it runs, can read a patched file. Do not patch
 `~/.ssh`, a token file or any other file that holds a key. A credential
 reaches a box through a [service](./secrets-and-services.md), and its value
 never enters the box.
+
+The copy of the project holds every file in the project directory except
+directories named `target` or `node_modules`. `min` does not read
+`.gitignore`, so a `.env` file or another secret in the project reaches the
+box, and the agent can read it. Move such a file out of the project before
+you start a box.
 
 `min` checks each file patch against your
 [user policy](../reference/user-policy.md) when it creates the box. When the

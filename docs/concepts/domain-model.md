@@ -41,7 +41,7 @@ type of a `[boxes.<name>]` entry that sets no `type`.
 
 | Box Type | What the box does | Command |
 |---|---|---|
-| `session` | Gives you a terminal that you can leave and attach to again. It runs until its shell exits or you stop it. It takes your loadouts by default | [`min session start`](../reference/cli-min.md#session-start) |
+| `session` | Gives you a terminal that you can leave and attach to again. By default it runs until its shell exits or you stop it. With `lifetime = "until_stopped"` it keeps running after its shell exits, until you stop it. It takes your loadouts by default | [`min session start`](../reference/cli-min.md#session-start) |
 | `task` | Runs one command to completion without a terminal and returns its exit code. It takes no loadouts by default | [`min task run`](../reference/cli-min.md#task-run) |
 | `box` | Gives you a terminal when the entry sets `pty_enabled = true`, or runs one command when the entry sets an action key such as `bash`. It takes your loadouts by default | [`min box start`](../reference/cli-min.md#box-start), [`min box run`](../reference/cli-min.md#box-run) |
 
@@ -144,8 +144,10 @@ $ min host stop <host>
 
 `min host list` prints each local Box Host with its provider and state.
 [`min host stop`](../reference/cli-min.md#host-stop) stops each running box
-on that Box Host and then stops `minimald`. The boxes stay, and the next
-`min` command starts the Box Host again.
+on that Box Host and then stops `minimald`. The boxes stay. The next `min`
+command that uses that Box Host starts it again. On a VM host, a command
+without `--vm` uses the default VM's Box Host, and `--vm <name>` uses the
+named VM's Box Host.
 
 ## Providers
 
@@ -180,8 +182,9 @@ A box moves through these states:
 | removed | The record, the events and the files are gone | [`min box rm`](../reference/cli-min.md#box-rm), [`min box prune`](../reference/cli-min.md#box-prune) |
 
 When you detach from a session with `ctrl-]` and then `d`, the box keeps
-running. When you exit the shell of a session, `min` asks whether to keep
-the box or delete it.
+running. When you exit the shell of a session, the box ends in the `exited`
+state. A session with `lifetime = "until_stopped"` keeps running after its
+shell exits, so `min` asks instead whether to keep the box or delete it.
 
 [`min box resume`](../reference/cli-min.md#box-resume) restarts a stopped or
 exited box that has a terminal and attaches this terminal to it.
@@ -191,6 +194,9 @@ completion, so run the task again to get a new box.
 
 `min box rm` removes one box, and `--force` stops it first when it runs.
 `min box prune` removes every stopped or exited box and never a running one.
+Without `--parent`, it prunes every running Box Host on this machine, so it
+removes the stopped and exited boxes of every project, not only the current
+one.
 
 ## Names and ids
 

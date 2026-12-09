@@ -24,7 +24,7 @@ A box is an isolated environment on your computer that a coding agent works in. 
 ## Platforms
 
 - macOS on arm64 (Apple Silicon)
-- Linux on arm64 and x86_64, with kernel 5.10 or later
+- Linux on arm64 and x86_64, with kernel 5.10 or later and unprivileged user namespaces enabled. Ubuntu 24.04 and later restrict them by default. [Linux host setup](docs/reference/linux-host-setup.md) has the fix.
 
 GitHub access and secrets need macOS, or Linux where `/dev/kvm` opens for your user.
 

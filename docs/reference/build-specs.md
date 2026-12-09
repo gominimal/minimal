@@ -155,4 +155,5 @@ it builds for, and `min box show` prints what it can reach. That reach is the bu
 In `min box list -o json`, a build box is an entry whose `type` is `build` and
 whose `id` is `null`. Its `name` is the package, and its `parent` is the id of
 the box it builds for. `min session list` and `min task list` do not show build
-boxes.
+boxes. Only `min` makes a box of type `build`. It refuses an entry in
+`minimal.toml` that sets that type.

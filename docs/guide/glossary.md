@@ -27,7 +27,9 @@ shows how to define one in `minimal.toml`.
 ### Session
 
 The Box Type for interactive work. A session is a box with a terminal that you
-can leave and attach to again. It runs until its shell exits or you stop it.
+can leave and attach to again. By default it runs until its shell exits or you
+stop it. A session with `lifetime = "until_stopped"` keeps running after its
+shell exits, until you stop it.
 [`min session start`](../reference/cli-min.md#session-start) starts one.
 
 ### Task
@@ -171,7 +173,8 @@ The exact registry commit that a project reads its packages from. It is the
 
 A box's network setting, `network.mode`. `none` gives the box no network.
 `host_ip` shares the host's network. `own_ip` gives the box an address of its
-own and denies egress unless the entry allows it.
+own and denies egress unless the entry or an
+[egress flag](../reference/cli-min.md#egress-flags) allows it.
 
 ### Egress
 
@@ -187,7 +190,9 @@ value is not written in `minimal.toml`.
 
 The credential store of your computer, where `min` keeps your GitHub sign-in
 and the secrets you store. It is the macOS Keychain on macOS and Secret
-Service on Linux.
+Service on Linux. A Linux login session with no Secret Service keyring uses
+the [encrypted file store](../reference/cli-min.md#the-encrypted-file-store-on-linux)
+instead.
 
 ### Store reference
 

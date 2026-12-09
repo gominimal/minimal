@@ -629,7 +629,7 @@ inherited `mode = "none"`, set a `mode` in the same place. The start flag
 mode = "none"
 
 [sessions.web.network]
-mode = "host_ip"   # without this mode, the egress below fails with exit code 3
+mode = "own_ip"    # without this mode, the egress below fails with exit code 3
 egress = { allow_dns_hosts = ["registry.npmjs.org"] }
 ```
 
@@ -695,7 +695,9 @@ answer at the terminal approves the sign-in for the project. Without the
 sign-in or the proxy, the box still gets GitHub's hosts and starts. When
 git in the box then needs a GitHub credential, git says how a new box gets
 one. A grant that you declare in [`secrets`](#secrets) still needs the
-sign-in.
+sign-in. A rule that denies the sign-in fails the start, with exit code 5,
+unless only a loadout names `github`. In that case the box starts without
+the token, as the [default loadout](./loadouts.md#default-loadout) describes.
 
 A box with a grant needs a VM-backed host, because only that host has the
 [Box Egress Proxy](../guide/glossary.md#box-egress-proxy). That is the

@@ -498,7 +498,9 @@ a run leaves out a credential that only `network.uses` or a loadout gives. The b
 The run prints a note that names the lines that approve the credential for
 the project. A credential that a `secrets` table of the project file
 declares refuses such a run with exit 2. A rule or an `action_for_unspecified`
-that denies a credential refuses the run with exit 5.
+that denies a credential refuses the run with exit 5. When only a selected
+loadout names the `github` service, a deny of your GitHub sign-in leaves the
+token out instead, and the box starts without it.
 
 `host_ip` (the default) shares the host's network namespace. The task
 reaches everything the host reaches. This includes the host-side hostname

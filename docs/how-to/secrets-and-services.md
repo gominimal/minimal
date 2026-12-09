@@ -119,6 +119,11 @@ through `network.uses` or a selected loadout, a task run that cannot ask
 leaves that credential out instead of refusing. It keeps the service's
 hosts and prints a note. A rule
 that denies the credential, or the answer `No`, refuses with exit code 5.
+Your GitHub sign-in is the exception when only a selected loadout names the
+`github` service. A rule that denies it, the answer `No`, or any box start
+that cannot ask leaves the token out, and the box starts without it. A
+start that cannot ask prints a note that begins
+`This box starts without your GitHub token.`
 `--yes` does not answer the question. `min` ignores a `[credential-rules]`
 table in `minimal.toml`, because a project cannot approve its own
 credentials.
@@ -173,7 +178,9 @@ store = "keychain"
 id = "my-token"
 ```
 
-Third, allow the host in the box's egress:
+Third, allow the host in the box's egress. Add the `network` key to the
+existing `[sessions.default]` table, because TOML allows each table header
+once in a file:
 
 ```toml
 [sessions.default]

@@ -293,7 +293,7 @@ extends `session`. The box of a `[box_types]` type takes that type's
 | `--detach` | Create the box, print its id and return. This terminal is not attached to the box |
 | `--network <none\|host_ip\|own_ip>` | Override of the entry's `network.mode`: the box gets this network mode. Without the flag, the box takes the entry's `network.mode`, else `host_ip`. The hyphenated spellings `no-net`, `host-net` and `own-ip` work too, and each prints a one-line hint that names the current spelling |
 | `--ingress <EXT:INT[/PROTO]>` | Override of the entry's `network.ingress`: each use adds one port mapping, `EXT:INT[/PROTO]` (PROTO = tcp or udp, default tcp). Requires `--network own_ip` |
-| `--allow-subnets <CIDR>` | Destination subnet the box may reach, in CIDR form (e.g. `10.0.0.0/8`). Repeatable. Adds to the `allow_subnets` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy: write allow-all out as `0.0.0.0/0` and `::/0`. Boxes have no IPv6 path, so `::/0` grants nothing. On a host with the opt-out below, an unset flag allows all. An own-address (`--network own_ip`) or host-address (`--network host_ip`) box accepts the rule flags, and only an own-address box enforces them. A host that decides egress per box refuses to create a host-address box that carries them. Any other host runs that box with the rules unenforced. A `--network none` box rejects the whole egress declaration |
+| `--allow-subnets <CIDR>` | Destination subnet the box may reach, in CIDR form (e.g. `10.0.0.0/8`). Repeatable. Adds to the `allow_subnets` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy: write allow-all out as `0.0.0.0/0` and `::/0`. Boxes have no IPv6 path, so `::/0` grants nothing. On a host with the opt-out below, an unset flag allows all. An own-address (`--network own_ip`) or host-address (`--network host_ip`) box accepts the rule flags. Every host enforces them on an own-address box. On a VM-backed host, the VM host enforces the rules of all running host-address boxes together, so a host-address box can also reach what another one allows. On Linux without KVM, a host with the classifier that `min finalize-install` installs refuses to create a host-address box that carries them. A host without it runs that box with the rules unenforced. A `--network none` box rejects the whole egress declaration |
 | `--allow-dns-hosts <HOST>` | Destination DNS hostname the box may resolve and reach (e.g. `github.com`). Repeatable. Adds to the `allow_dns_hosts` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy. On a host with the opt-out below, an unset flag allows all |
 | `--allow-service <NAME>` | Allow outbound traffic to every host of this service of the built-in Service Library, for example `github` or `claude-code`: the same as `--allow-dns-hosts` with each of the service's hosts written out. Repeatable. An unknown name is a usage error that lists the services. It adds no secret, and conflicts with `--deny-all-egress`. `min box spec` shows each host it added |
 | `--allow-protocols <PROTO>` | Outbound transport protocol the box may use: `tcp`, `udp`, or `icmp`. Repeatable. Unset lets every protocol through: the flag filters the reach the two allow lists grant. Replaces the `allow_protocols` that `minimal.toml` declares |
@@ -303,7 +303,6 @@ extends `session`. The box of a `[box_types]` type takes that type's
 | `--dynamic-range <LO-HI>` | Sets the inclusive host port range, such as `8000-8443`, inside which `--dynamic-ingress allow` publishes. A port outside it gets the out-of-range refusal. Requires `--dynamic-ingress`. Setting it declares ingress even with no `--ingress` mapping. The flag refuses a range that starts below 1024, a privileged port |
 | `--credentialed-upstream` | Declare a credentialed upstream for the box, so the box can reach the Box Egress Proxy. Without the flag, the box has one only when `minimal.toml` grants it a secret through the proxy |
 | `--quic443 <auto\|block\|allow>` | Override of the entry's `network.quic443`: whether the box can send UDP to port 443, the traffic of HTTP/3. `block` always blocks it, `allow` always allows it, and `auto` blocks it only when the box has a credentialed upstream |
-| `--vpn-network-names <NAME>` | Add a name to the box's `network.vpn_network_names`, after the names the entry lists. Repeatable. The box keeps the names, and `min box show <box> --network` lists them. `minimald` does not connect the box to a VPN |
 | `--loadout <NAME>` | Apply the named loadout. Repeatable. With any `--loadout`, `min` applies none of the config file's `default_loadouts` |
 | `--no-loadouts` | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
 | `--no-hooks` | Run none of the box's [lifecycle hooks](./loadouts.md#lifecycle_hooks), from the loadouts or from `minimal.toml`. The box keeps hooks off, so the choice also holds when the box is attached or detached, and when it ends |
@@ -324,7 +323,7 @@ for the box.
 `min task run <task>` and `min box run <entry>` take these flags of the
 table: `--network`, the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`. Put them before the
+`--no-loadouts` and `--no-hooks`. Put them before the
 task's first argument.
 
 Without `ENTRY`, the command starts the session entry named `default`. When
@@ -362,7 +361,12 @@ credential that no rule approves for the project, before it creates the
 box. `--yes` does not answer the question.
 [Approve a credential for a project](../how-to/secrets-and-services.md#approve-a-credential-for-a-project)
 explains the question and the rules. `min box start` and `min task run`
-ask and refuse in the same way.
+ask and refuse in the same way, with two exceptions. A GitHub sign-in that
+only a selected loadout asks for never refuses a start. A rule that denies
+it, the answer `No`, or a start that cannot ask leaves it out, and the box
+starts without the token. A task run that cannot ask leaves out a
+credential that only a service gives and that the rules leave at `ask`. The run
+starts without it and prints a note.
 
 #### Egress flags
 
@@ -485,11 +489,10 @@ entry with a terminal, without an action key, or whose `lifetime` is
 `until_stopped` with exit code 2, as on [`box run`](#box-run). The box takes the
 `packages` of the `defaults` of the entry's type and of each type it
 extends. Of their `network` keys, the box applies `mode`, `egress` and
-`uses`, and keeps `vpn_network_names` in its spec. `minimald` does not
-connect a box to a VPN. Any other `network` key, such as `quic443` or
-`ingress`, in the entry, in `[defaults.<type>]`, in `[defaults]` or in
-the `defaults` of one of those types refuses the run with exit code 3, and
-the refusal names the table that sets it. This holds for a `[tasks.<name>]`
+`uses`. The keys `ingress`, `dynamic_ingress`, `quic443` and `bep`, in the
+entry, in `[defaults.<type>]`, in `[defaults]` or in the `defaults` of one
+of those types, refuse the run with exit code 3, and the refusal names the
+table that sets it. This holds for a `[tasks.<name>]`
 entry too. An `ingress` that `--network none`, or a more specific
 `mode = "none"`, clears does not refuse the run. A task takes its
 `env_vars` and `patches` from its own entry table only. When the `defaults`
@@ -540,7 +543,7 @@ which removes stopped boxes.
 
 The command also takes the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`, as
+`--no-loadouts` and `--no-hooks`, as
 [`session start`](#session-start) describes them. Put the flags before the
 task's first argument. A task argument that has the name of a flag goes
 after `--`. To run a task of another project, give `-C <DIR>`.
@@ -669,7 +672,7 @@ which removes stopped boxes.
 
 The command also takes the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`, as
+`--no-loadouts` and `--no-hooks`, as
 [`session start`](#session-start) describes them. Put the flags before the
 entry's first argument. An argument that has the name of a flag goes after
 `--`. To run an entry of another project, give `-C <DIR>`.
@@ -811,8 +814,10 @@ min box prune [--older-than <AGE>] [--parent <BOX>] [-y|--yes] [--dry-run]
 ```
 
 Removes every stopped or exited box: its record, its events and its files.
-The command never removes a running box. Without a terminal, it needs
-`--yes`.
+Without `--parent`, it prunes every running Box Host on this machine, so it
+removes the boxes of every project, not only the current one. The command never removes a
+running box. Without a terminal, or with `--no-input`, it needs `--yes` or
+`--dry-run`.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -1008,12 +1013,9 @@ one, in UTC. The most recent refusal comes first. A repeat of a name adds to its
 count and adds no row. The host keeps up to 32 names for each box, and a
 last row counts the older names it no longer keeps. A stopped box still
 shows the names refused while it ran. A restart of the host daemon clears
-them. The VPN network names that the box keeps come last, after any
-`build boxes` block, under `vpn networks (not connected yet)`. They are the entry's
-`network.vpn_network_names`, then each `--vpn-network-names` value. With
-`-o json`, `--network` writes one JSON document, `min/v1/session-policy`, in
-place of the text. It lists the refused names in `refused_names` and the VPN
-network names in `vpn_network_names`. The command refuses `-o yaml` with
+them. With `-o json`, `--network` writes one JSON document,
+`min/v1/session-policy`, in place of the text. It lists the refused names
+in `refused_names`. The command refuses `-o yaml` with
 `--network`, with exit code 2.
 
 A `build boxes` block follows while a package builds for the box, with one
@@ -1222,18 +1224,20 @@ Each connection gets its own SSH channel. The daemon dials
 the daemon's namespace, and the daemon dials there. In every network mode,
 the port reached is the one that the box's service binds.
 
-The forward needs the box's record, not a running box.
-[`host stop`](#host-stop) keeps the records. For a box with its own network
-namespace, the daemon starts a box that is not running for the dial. A
-`--network host_ip` box needs no running box for the dial. So when nothing
-started the box, the daemon refuses a connection to it until something
-starts the box.
+The forward needs the box's record, not a running box, and it does not
+resume a stopped or exited box. While a box with its own network namespace
+is stopped or exited, each connection to the forward closes at once. For a
+`--network host_ip` box the daemon dials the port in its own namespace
+whatever the box's state, so the connection reaches any process that
+listens on that port. `min box resume --detach <BOX>`
+starts a stopped or exited box that has a terminal, and the next connection
+reaches it.
 
 The forward stays in the foreground. It ends when you press `Ctrl-C`, when
 the box is removed, or when the daemon that runs the box stops. The listener
 and every open relay close with it. `min host stop` ends a forward because
-the daemon stops. It keeps every box record, so a later `min net forward`
-reaches those boxes again.
+the daemon stops. It stops each running box and keeps its record. A later
+`min net forward` reaches a box again once `min box resume` starts it.
 
 ### `finalize-install`
 
@@ -2035,7 +2039,9 @@ With an entry name and `--type`, `min init` adds that entry to the
 `minimal.toml` that exists. The type is `session`, `task`, `box`, or a
 `[box_types]` type that extends one of them. For the type `box`, the entry
 also gets `pty_enabled = true`. `--session <NAME>` and
-`--task <NAME>` do the same for those types. An entry name is 1 to 63
+`--task <NAME>` do the same for those types. A task entry gets only its
+`type`. A run of it fails with exit code 3 until you set `exec`, `bash`
+or `echo` in its `[boxes.<NAME>]` table. An entry name is 1 to 63
 characters of `a-z`, `0-9` and hyphens. It cannot start or end with a
 hyphen, and some names are reserved.
 
