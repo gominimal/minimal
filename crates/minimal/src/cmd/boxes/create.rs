@@ -5968,7 +5968,7 @@ pub(crate) async fn daemon_box_name(
 
 /// The error a refused create ends the command with. A held name ends it
 /// with exit 2, naming the holder to its reader (BOX-007, BOX-163). A
-/// requested name that breaks a naming rule ends it with exit 3. A refusal the daemon gave an
+/// requested name that breaks a naming rule ends it with exit 2. A refusal the daemon gave an
 /// exit code keeps that code and its defined error (#3276). Any other
 /// refusal is the daemon's text as it is.
 pub(crate) fn create_refusal(
@@ -5987,14 +5987,17 @@ pub(crate) fn create_refusal(
         );
         return anyhow::Error::new(refusal);
     }
-    // BOX-007: a daemon that predates the reply's exit code refuses a
-    // `--name` that breaks a naming rule with this text alone. It is the
-    // same refusal, so it ends with the same exit code.
-    let exit_code = exit_code.or_else(|| {
-        (boxes::box_name::NameRuleRefusal::is_text(&error)
-            || error.starts_with("invalid box name: "))
-        .then_some(minimald_rpc::NAME_RULE_EXIT_CODE)
-    });
+    // BOX-007: a `--name` that breaks a naming rule is a usage error, exit
+    // 2, as the architecture's table gives it. The text decides it, so a
+    // daemon that predates the reply's exit code, or one that still sends
+    // the old 3, ends the same way.
+    let name_rule = boxes::box_name::NameRuleRefusal::is_text(&error)
+        || error.starts_with("invalid box name: ");
+    let exit_code = if name_rule {
+        Some(minimald_rpc::NAME_RULE_EXIT_CODE)
+    } else {
+        exit_code
+    };
     match exit_code {
         Some(exit_code) => {
             tracing::info!(

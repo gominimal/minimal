@@ -2736,7 +2736,8 @@ fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) 
 /// [`UnknownRootRefusal`]. A [`VerbAttributeRefusal`], a spec whose
 /// attributes the creating verb does not admit (BOX-001), and an
 /// [`UnsupportedRootRefusal`] (BOX-063) give their exit codes too. So do a [`ProjectNameRefusal`] (BOX-216), a
-/// requested name that breaks a naming rule (BOX-007) and a
+/// requested name that breaks a naming rule (BOX-007), a host-address
+/// declaration this host cannot enforce (NET-079, exit 3) and a
 /// [`TrustedCaRefusal`]. `None` for any other error.
 pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     let inner = error.get_ref()?;
@@ -2752,6 +2753,8 @@ pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
         TrustedCaRefusal::EXIT_CODE
     } else if let Some(refusal) = inner.downcast_ref::<boxes::box_name::NameRuleRefusal>() {
         refusal.exit_code()
+    } else if inner.is::<crate::net::classifier::UnenforceableDeclaration>() {
+        i32::from(crate::net::classifier::UnenforceableDeclaration::EXIT_CODE)
     } else {
         inner.downcast_ref::<UnknownRootRefusal>()?.exit_code()
     };
@@ -5354,7 +5357,7 @@ impl BoxManager {
         );
         let (base, source) = creation_name(&config, spec.as_ref());
         // BOX-007: a requested name is a written name. One that breaks a
-        // naming rule refuses the create with exit 3, before any name is
+        // naming rule refuses the create with exit 2, before any name is
         // assigned and before any record is read. A fresh instance's name
         // is `<base>-<n>`, which nobody wrote: `min task run` sends an
         // interactive task's entry name this way. Only a base that is not

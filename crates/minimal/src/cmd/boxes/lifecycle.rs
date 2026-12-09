@@ -2026,7 +2026,7 @@ mod tests {
         let refusal = err
             .downcast_ref::<BoxRenameRefusal>()
             .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
-        assert_eq!(refusal.exit_code(), 3, "{err:#}");
+        assert_eq!(refusal.exit_code(), 2, "{err:#}");
 
         // Any other daemon error is not the refusal.
         assert_eq!(
@@ -2036,10 +2036,10 @@ mod tests {
     }
 
     // BCLI-058, BOX-007: `min box rename` to a name that breaks a naming
-    // rule ends with exit 3, and the box keeps its name. The daemon refuses
-    // it before it reads any other box.
+    // rule ends with exit 2, a usage error, and the box keeps its name. The
+    // daemon refuses it before it reads any other box.
     #[tokio::test]
-    async fn box_rename_bad_name_exits_3() {
+    async fn box_rename_bad_name_exits_2() {
         let (_server, _dir, _project, mut client) = daemon_with_boxes(&["web"]).await;
         let web = listed_id(&mut client, "web").await;
         for bad in [
@@ -2056,7 +2056,7 @@ mod tests {
             let refusal = err
                 .downcast_ref::<BoxRenameRefusal>()
                 .unwrap_or_else(|| panic!("{bad}: the refusal is typed: {err:#}"));
-            assert_eq!(refusal.exit_code(), 3, "{bad}: {err:#}");
+            assert_eq!(refusal.exit_code(), 2, "{bad}: {err:#}");
             assert_eq!(refusal.exit_code(), BoxRenameRefusal::NAME_RULE_EXIT_CODE);
             let text = refusal.to_string();
             assert!(text.starts_with("Cannot name a box `"), "{text}");

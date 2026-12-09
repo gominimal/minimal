@@ -770,7 +770,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal box_wait_exec_returns_exec_code
 
-- **BCLI-058** WHEN `min box rename <box> <name>` runs THE SYSTEM SHALL rename the box as BOX-010 defines. It SHALL report BOX-010's refusals in BOX-010's order: exit 3 when the new name breaks a rule of BOX-007, tested first, then exit 2 when a box on the host has the new name, in any state, naming that box where the caller holds Gatehouse `BoxRead` on it.
+- **BCLI-058** WHEN `min box rename <box> <name>` runs THE SYSTEM SHALL rename the box as BOX-010 defines. It SHALL report BOX-010's refusals in BOX-010's order: exit 2 when the new name breaks a rule of BOX-007, tested first, then exit 2 when a box on the host has the new name, in any state, naming that box where the caller holds Gatehouse `BoxRead` on it.
   tier:     T0
   verify:   cargo nextest run -p minimal box_rename_renames_as_box_010
   - IF `min box rename` is refused because the new name is taken and the caller does not hold Gatehouse `BoxRead` on the box that has it THEN THE SYSTEM SHALL say in the refusal only that the name is taken, and name no box, no state and no verb that goes back into it.

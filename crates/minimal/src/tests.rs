@@ -2157,10 +2157,10 @@ fn held_name_refusal_exits_2_and_names_the_holder() {
 
 /// BOX-007, BOX-163: a create refused because a box the person may not
 /// read has the name says only that the name is taken, and exits 2. A
-/// `--name` that breaks a naming rule exits 3, from a daemon that sends
-/// the exit code and from one that predates it.
+/// `--name` that breaks a naming rule exits 2 too, a usage error, from a
+/// daemon that sends the old 3, the new 2 or no exit code (Karl, #4006).
 #[test]
-fn held_name_refusal_hides_the_holder_and_a_bad_name_exits_3() {
+fn held_name_refusal_hides_the_holder_and_a_bad_name_exits_2() {
     let hidden = minimald_rpc::HeldNameRefusal {
         name: "api".to_string(),
         holder: None,
@@ -2189,12 +2189,12 @@ fn held_name_refusal_hides_the_holder_and_a_bad_name_exits_3() {
     let rule = boxes::box_name::check_written_name("self")
         .unwrap_err()
         .to_string();
-    for exit_code in [Some(3), None] {
+    for exit_code in [Some(3), Some(2), None] {
         let error = create_refusal(rule.clone(), None, exit_code, None);
         let refusal = error
             .downcast_ref::<DaemonCreateRefusal>()
             .unwrap_or_else(|| panic!("a typed refusal: {error:#}"));
-        assert_eq!(refusal.exit_code, 3);
+        assert_eq!(refusal.exit_code, 2);
         assert_eq!(format!("{error:#}"), rule);
     }
 }
@@ -27019,7 +27019,7 @@ fn refusals_exit_with_the_table_code() {
     let daemon = "invalid box name: must be a single DNS label";
     let err = anyhow::Error::from(BoxRenameRefusal::from_error(daemon).expect("a refusal"));
     let refusal = err.downcast_ref::<BoxRenameRefusal>().expect("typed");
-    assert_eq!(refusal.exit_code(), 3);
+    assert_eq!(refusal.exit_code(), 2);
     assert_eq!(format!("{err:#}"), daemon);
     assert!(BoxRenameRefusal::from_error("some other failure").is_none());
 

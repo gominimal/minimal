@@ -172,10 +172,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p boxes unqualified_name_on_two_hosts_refused_exit2_lists_candidates
 
-- **BOX-007** IF a written box name is not a DNS label of 1 to 63 ASCII letters, digits and `-` with no `-` at either end, is `self` or another label that the local zone reserves (networking design §7.1), or has the form of a box id, THEN THE SYSTEM SHALL refuse the creation with exit 3 and a message that quotes the name and says which of these rules it breaks, and SHALL never convert the name.
+- **BOX-007** IF a written box name is not a DNS label of 1 to 63 ASCII letters, digits and `-` with no `-` at either end, is `self` or another label that the local zone reserves (networking design §7.1), or has the form of a box id, THEN THE SYSTEM SHALL refuse the creation with exit 2 and a message that quotes the name and says which of these rules it breaks, and SHALL never convert the name.
   tier:     T0
   verify:   cargo nextest run -p mfile written_name_not_label_reserved_or_id_form_exit3
-  <!-- A written name from `--name` is refused with exit 3 as one from `[box] name` is (Karl, 2026-11-23). An entry named `self` stays refused by BOX-046's sub-bullet. -->
+  <!-- A written name from `--name` is refused as one from `[box] name` is (Karl, 2026-11-23). Both exit 2, the architecture's code for a usage error (Karl, 2026-12-09, #4006). An entry named `self` stays refused by BOX-046's sub-bullet. -->
   - WHEN a creation reaches `minimald` with a requested name THE SYSTEM SHALL apply this requirement's rules to the name in `minimald`, whatever client sent the creation, and refuse a name that breaks one with exit 3 before it assigns any name (BOX-220).
     tier:   T0
     verify: cargo nextest run -p minimald daemon_refuses_requested_name_breaking_box007_exit3
@@ -187,7 +187,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF the new name is one that another box on the same host has, in any state, THEN THE SYSTEM SHALL refuse the rename with exit 2 and a message that names that box and gives its state only where the caller may read that box (Gatehouse `BoxRead`) and otherwise says only that the name is taken, and SHALL leave the box, its name and its events unchanged.
     tier:   T0
     verify: cargo nextest run -p boxes rename_to_taken_name_refused_exit2_holder_only_with_box_read
-  - IF the new name breaks a rule of BOX-007 THEN THE SYSTEM SHALL refuse the rename with exit 3 and a message that quotes the name and says which rule it breaks, as BOX-007 does for a creation, before it tests the name against the host's other boxes, and SHALL leave the box, its name and its events unchanged.
+  - IF the new name breaks a rule of BOX-007 THEN THE SYSTEM SHALL refuse the rename with exit 2 and a message that quotes the name and says which rule it breaks, as BOX-007 does for a creation, before it tests the name against the host's other boxes, and SHALL leave the box, its name and its events unchanged.
     tier:   T0
     verify: cargo nextest run -p boxes rename_to_name_breaking_box007_refused_exit3
 

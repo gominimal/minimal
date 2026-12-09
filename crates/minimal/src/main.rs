@@ -703,6 +703,17 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             refused.hint.clone(),
         ));
     }
+    // N137 (Karl, #4006): `min host show -o json` of a name no local host
+    // has is `not_found`, the kind its exit code 4 stands for.
+    if e.downcast_ref::<minimal::hosts::LocalHostNotFound>()
+        .is_some()
+    {
+        return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
+            "not_found",
+            format!("{e:#}"),
+            "run `min host list` to see the local hosts".to_string(),
+        ));
+    }
     // BCLI-020: `min type show` of a name that is no type is `not_found`.
     if e.downcast_ref::<minimal::BoxTypeNotFound>().is_some() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
@@ -2145,6 +2156,27 @@ mod tests {
         })
         .context("starting the host");
         assert_eq!(failure_exit_code(&e), 4);
+    }
+
+    /// N137 (Karl, #4006): `min host show -o json` of a name no local host
+    /// has answers the `not_found` object, and still exits 4. The bytes are
+    /// pinned in a fixture of their own: this one change to machine output
+    /// is deliberate.
+    #[test]
+    fn json_output_fixture_host_show_not_found() {
+        let hosts = Vec::new();
+        let e = minimal::hosts::named_host_for_tests(&hosts, "nope").expect_err("no host");
+        let mut object = Vec::new();
+        assert_eq!(
+            answer_failure(&e, true, false, None, &mut object),
+            ExitCode::from(4)
+        );
+        assert!(
+            String::from_utf8_lossy(&object).contains(r#""code":"not_found""#),
+            "{}",
+            String::from_utf8_lossy(&object)
+        );
+        minimal::output::json_fixtures::assert_fixture("host-show-not-found.jsonl", &object);
     }
 
     /// BCLI-078: `min task run` with a `minimal.toml` that does not load
