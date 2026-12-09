@@ -1,12 +1,12 @@
 ---
-description: Upgrade a Minimal 0.7 install to 0.8. This page lists what changes, says what the installer copies, and shows how to copy the box state by hand and how to go back to 0.7.
+description: Upgrade a Minimal 0.7 install to 0.9. This page lists what changes, says what the installer copies, and shows how to copy the box state by hand and how to go back to 0.7.
 ---
 
 # Upgrade from 0.7
 
-In 0.8, every session and task is a [box](./glossary.md#box). Minimal keeps
-your boxes in one directory, the box state. 0.8 changes the format of the box
-state, and 0.7 cannot read what 0.8 writes. To go back to 0.7 with your boxes
+Every session and task is a [box](./glossary.md#box). Minimal keeps your
+boxes in one directory, the box state. 0.7 cannot read the box state that 0.8
+and later write. To go back to 0.7 with your boxes
 after the upgrade, you need a copy of the state from before it. The installer
 makes that copy for you when it upgrades a 0.7 install.
 
@@ -14,11 +14,11 @@ Before you upgrade, run `min --version` and note the 0.7 version. You need
 that version to go back to 0.7. To upgrade, run the install command for your
 platform from [Install](./install.md).
 
-## What changes in 0.8
+## What changes from 0.7
 
 - Every session and task is a box. A box stays after it stops or ends, until
   `min box rm` or `min box prune` removes it.
-- 0.8 removes nine commands. `min session activate` is now
+- Nine 0.7 commands are gone. `min session activate` is now
   `min session start --detach`, and `min session activate --attach` is now
   `min session start`, which attaches this terminal. `min session destroy`, `exec`, `rename`, `policy` and
   `hooks` are now `min box` commands. `min session run` is now
@@ -78,7 +78,7 @@ platform from [Install](./install.md).
     the folder the box started from. A script that reads `project_path` must
     read `project`.
   - `status` is now `state`. 0.7 printed `active` for every session that
-    finished starting. 0.8 prints `running`, `stopped` or `exited` for such
+    finished starting. Minimal prints `running`, `stopped` or `exited` for such
     a box. `pending` and `materializing` keep their names.
   - `attrs` is gone. The terminal title is `title`. `last_activity` is the
     time of the box's last output. Before the box writes any output, it is
@@ -86,7 +86,7 @@ platform from [Install](./install.md).
   - `git`, `shared_port_collisions` and `vm` are gone.
   - `id`, `name`, `loopback_address`, `egress_posture` and
     `host_ip_enforcement` keep their names. 0.7 left out the last three when
-    the daemon reported no value. 0.8 writes them as `null`.
+    the daemon reported no value. Minimal writes them as `null`.
 - While a package build runs for a box, `min ls --json` also writes a row
   for the build. That row has `"id": null`, and its `name` is the package.
   It has no `loopback_address`, `egress_posture`, `host_ip_enforcement`,
@@ -129,7 +129,7 @@ large sparse file. The copy commands below keep it sparse.
 
 1. Stop every [`minimald`](./glossary.md#minimald), the 0.7 daemon, so that
    nothing writes to the state while you copy it. `min stop` is a 0.7
-   command, and 0.8 does not have it. When sessions are active, `min stop`
+   command, and 0.9 does not have it. When sessions are active, `min stop`
    refuses, and `min stop --force` stops the daemon anyway.
 
    Bare `min stop` stops only the default daemon. A VM that you started with
@@ -197,10 +197,11 @@ large sparse file. The copy commands below keep it sparse.
 
 ## Go back to 0.7
 
-A 0.7 daemon cannot read 0.8 state. It can fail to start, or it can start
-without the boxes that 0.8 changed. A 0.8 release that finds box state from a
-newer release stops and changes nothing. Its message says so. The boxes that
-you made on 0.8 are lost when you go back.
+A 0.7 daemon cannot read the state that 0.8 and later write. It can fail to
+start, or it can start without the boxes that the upgrade changed. Minimal 0.8
+and later stop and change nothing when they find box state from a newer
+release. The message says so. The boxes that you made after the upgrade are
+lost when you go back.
 
 1. Skip this step when the installer made the copy. That copy is beside the
    state directory already. For a copy that you made by hand, copy it into a
@@ -237,8 +238,8 @@ you made on 0.8 are lost when you go back.
    that stopped partway left `$source.0.7.hand` behind, and `mkdir` fails on
    it. Remove that partial directory with `rm -rf "$source.0.7.hand"`, or
    choose another name that starts with `$source.0.7.`. Then run the command
-   again. Do not delete the 0.8 state or the copy to make space. To stay on
-   0.8 instead, stop here.
+   again. Do not delete the current state or the copy to make space. To stay
+   on 0.9 instead, stop here.
 
 2. Replace `<0.7.x>` with the version that you noted before the upgrade. The
    installer names its copy after that version, such as `minimal.0.7.3`. When
@@ -250,27 +251,28 @@ you made on 0.8 are lost when you go back.
    curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <0.7.x>
    ```
 
-   When the state directory holds 0.8 state, the installer stops before it
-   downloads or changes anything. It prints how to stop each 0.8 Box Host:
+   When the state directory holds state from 0.8 or later, the installer
+   stops before it downloads or changes anything. It prints how to stop each
+   Box Host:
    `min host list`, then `min host stop <host>` for each Box Host that is
    not stopped. The installer then prints two `mv` commands. The last one moves
-   the 0.8 state aside and puts the newest copy in its place. You run that
+   the current state aside and puts the newest copy in its place. You run that
    command in step 3. When more than one copy is there, the installer says
    how many others there are.
 
    Only an installer from 0.8.0 on makes this check. The `stable` and
    `unstable` URLs are channels, and each channel serves the installer of
-   the release that is on it. When you ran a 0.8 development build, use
+   the release that is on it. When you ran a development build, use
    `unstable` in place of `stable` in the command above.
 
    An install or an uninstall by an installer from 0.8.0 on leaves a file
-   named `state-version` in the state directory. That file says that 0.8
-   wrote the state. So the installer also stops when you uninstalled 0.8
+   named `state-version` in the state directory. That file says that 0.8 or
+   later wrote the state. So the installer also stops when you uninstalled
    first.
 
 3. Run the stop commands that the installer printed, with each host name in
    place of `<host>`. The installer printed two `mv` commands. Do not run the
-   first, shorter one. It only moves the 0.8 state aside. The last command
+   first, shorter one. It only moves the current state aside. The last command
    also puts the newest copy in the place of the state. Check which copy that
    command names. When it names another copy than the one you mean, such as
    an installer copy in place of `$source.0.7.hand`, replace that path with
@@ -278,17 +280,17 @@ you made on 0.8 are lost when you go back.
    no error. When it stops partway, for example on a full disk, the state
    directory can hold a partial copy. Do not run the installer then. Free some
    space, move the partial state directory aside, and run only the `cp -Rp`
-   part of the command again. Its `mv` part already moved the 0.8 state
-   aside. Then run the install command from step 2 again.
+   part of the command again. Its `mv` part already moved the current
+   state aside. Then run the install command from step 2 again.
 
-## Get your 0.8 boxes back after a 0.7 install
+## Get your boxes back after a 0.7 install
 
-Follow these steps when you installed 0.7 after an `--uninstall` of 0.8 on
-macOS and your boxes are gone. After that uninstall, an installer from before
-0.8.0 cannot tell that 0.8 wrote the state, so it installs 0.7 over that
-state. Then 0.7 starts on the 0.8 state, and `min ls` does not show your
-boxes. 0.7 removes the 0.8 boxes from its list of
-boxes, but their files stay in the state directory. An install of 0.8 finds
+Follow these steps when you installed 0.7 after an `--uninstall` of 0.8 or
+later on macOS and your boxes are gone. After that uninstall, an installer
+from before 0.8.0 cannot tell that 0.8 or later wrote the state, so it
+installs 0.7 over that state. Then 0.7 starts on that state, and `min ls`
+does not show your boxes. 0.7 removes those boxes from its list of boxes, but
+their files stay in the state directory. An install of 0.8 or later finds
 them again. Do not create or remove a box on 0.7 before you do these steps.
 
 1. Stop every 0.7 daemon, so that nothing writes to the state while you copy
@@ -299,18 +301,20 @@ them again. Do not create or remove a box on 0.7 before you do these steps.
 
 2. Copy the state directory before you change anything. Follow steps 2 and
    3 of [Copy your box state by hand](#copy-your-box-state-by-hand), with
-   `copy="$HOME/minimal-state-0.8"`.
+   `copy="$HOME/minimal-state-saved"`.
 
-3. Install the 0.8 build that you had, from the channel that you installed
-   it from. For a development build, that channel is `unstable`. A channel
-   serves its newest release, which can be newer than your build. When you
-   know the version of your build, pass it with `--version`:
+3. Install the release that you had, from the channel that you installed it
+   from. For a development build, that channel is `unstable`. A channel
+   serves its newest release, which can be newer than yours. When you know
+   your version, pass it with `--version`:
 
    ```shell
-   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/unstable | sh -s -- --version <0.8.x>
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <version>
    ```
 
-4. Replace the DNS service with the one that 0.8 installs:
+   For a development build, use `unstable` in place of `stable`.
+
+4. Replace the DNS service that 0.7 installed:
 
    ```shell
    min finalize-install
