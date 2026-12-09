@@ -369,5 +369,17 @@ expect 0 "is greater than the newest tag v0.1.5 on line 0.1" \
 expect 1 "not strictly greater than the newest tag v0.1.5 on line 0.1" \
     "lines: line 0.1 compares against its own tag" -- check 0.1.5
 
+# git's version sort puts rc10 above rc2; SemVer compares "rc10" and "rc2" as
+# strings, so rc2 is the newer tag.
+repo="$root/rcsort"
+git init -q "$repo"
+commit "chore: initial" v0.7.0
+commit "chore: cut rc2" v0.8.0-rc2
+commit "chore: cut rc10" v0.8.0-rc10
+expect 1 "not strictly greater than the newest tag v0.8.0-rc2 on line 0.8" \
+    "lines: an existing rc tag fails when a two-digit rc sorts above it" -- check 0.8.0-rc2
+expect 0 "is greater than the newest tag v0.8.0-rc2 on line 0.8" \
+    "lines: the line's newest tag is the SemVer newest" -- check 0.8.0-rc3
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

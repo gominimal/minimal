@@ -351,9 +351,14 @@ case "$MODE" in
         is_semver "$package_version" || die "package.version '$package_version' in $CARGO_TOML is not SemVer"
 
         line="$(line_of "$package_version")"
+        # The SemVer maximum, not git's first: git's version sort ranks
+        # `-rc10` above `-rc2`, SemVer ranks it below.
         line_tag=""
         while IFS= read -r t; do
-            if [ "$(line_of "${t#v}")" = "$line" ]; then line_tag="$t"; break; fi
+            [ "$(line_of "${t#v}")" = "$line" ] || continue
+            if [ -z "$line_tag" ] || [ "$(semver_cmp "${t#v}" "${line_tag#v}")" = gt ]; then
+                line_tag="$t"
+            fi
         done < <(semver_tags)
         if [ -n "$line_tag" ]; then
             against="the newest tag $line_tag on line $line"
