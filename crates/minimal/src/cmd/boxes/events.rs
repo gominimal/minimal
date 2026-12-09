@@ -20,9 +20,10 @@ use minimald_rpc::ReadEventsUpdate;
 /// One box event as `min box events` renders it. Its machine form is the
 /// event's own fields beside the `min/v1/event` stamp: `ts`, `box`,
 /// `parent`, `type` and `data`. `ts` is an RFC 3339 UTC string, as every
-/// machine-mode timestamp is.
+/// machine-mode timestamp is. The label, the child's name under
+/// `--parent`, shows in the text form only.
 #[derive(Debug)]
-pub(crate) struct EventRow(pub boxes::events::BoxEvent);
+pub(crate) struct EventRow(pub boxes::events::BoxEvent, pub Option<String>);
 
 impl EventRow {
     /// The event's time as RFC 3339 UTC with milliseconds, or the raw
@@ -69,23 +70,98 @@ impl serde::Serialize for EventRow {
 impl Rendered for EventRow {
     const TYPE: ObjectType = ObjectType::Event;
 
-    /// `<time> <box> <type>`, then the event's `data` as JSON when it has
-    /// any.
+    /// `<local time>  <type>  <details>` (gominimal/minimal#4006), with the
+    /// child's name after the time under `--parent`. The details are the
+    /// event's `data` as `key value` pairs.
     fn text(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
         let event = &self.0;
-        write!(
-            out,
-            "{}  {}  {}",
-            self.ts(),
-            event.box_id,
-            event.kind.name()
-        )?;
-        if !event.data.is_empty() {
-            let data = serde_json_lenient::to_string(&event.data).map_err(std::io::Error::other)?;
-            write!(out, "  {data}")?;
+        let mut line = event_local_time(event.ts);
+        if let Some(label) = &self.1 {
+            line.push_str("  ");
+            line.push_str(&crate::human_output::escape_controls(label));
         }
-        writeln!(out)
+        let details = event_details(&event.data);
+        line.push_str("  ");
+        if details.is_empty() {
+            line.push_str(&event_kind_words(event.kind));
+        } else {
+            line.push_str(&format!(
+                "{:<EVENT_KIND_WIDTH$}  {details}",
+                event_kind_words(event.kind)
+            ));
+        }
+        writeln!(out, "{line}")
     }
+}
+
+/// The width of the widest event type in words, `file exported`, so the
+/// details of every line start in one column.
+const EVENT_KIND_WIDTH: usize = 13;
+
+/// An event's type in words: its wire name with spaces for underscores,
+/// `exec started` for `exec_started`.
+pub(crate) fn event_kind_words(kind: boxes::events::BoxEventType) -> String {
+    kind.name().replace('_', " ")
+}
+
+/// An event time, milliseconds since the epoch, in this machine's local
+/// time as `min box show` prints times, or the raw milliseconds when they
+/// are out of the range a date can hold.
+pub(crate) fn event_local_time(ts: u64) -> String {
+    i64::try_from(ts)
+        .ok()
+        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+        .map_or_else(|| ts.to_string(), last_activity_cell)
+}
+
+/// An event's `data` as `key value` pairs, comma-separated, each key with
+/// spaces for underscores: `reason exit, exit code 0`. How the box ended
+/// comes first: the reason, the exit code and the signal. A string prints
+/// as it is, with its control characters escaped, a list of strings or
+/// numbers as its items, and anything else as JSON.
+pub(crate) fn event_details(data: &boxes::events::EventData) -> String {
+    use serde_json_lenient::Value;
+    let value_words = |value: &Value| -> String {
+        match value {
+            Value::String(text) => crate::human_output::escape_controls(text),
+            Value::Array(items)
+                if items
+                    .iter()
+                    .all(|item| matches!(item, Value::String(_) | Value::Number(_))) =>
+            {
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(text) => crate::human_output::escape_controls(text),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+            other => crate::human_output::escape_controls(&other.to_string()),
+        }
+    };
+    // How the box ended reads first, in the order a person says it; the
+    // other keys follow in their own order.
+    const FIRST: [&str; 3] = ["reason", "exit_code", "signal"];
+    let mut pairs: Vec<(&String, &Value)> = data.iter().collect();
+    pairs.sort_by_key(|(key, _)| {
+        FIRST
+            .iter()
+            .position(|first| first == key)
+            .unwrap_or(FIRST.len())
+    });
+    pairs
+        .into_iter()
+        .map(|(key, value)| {
+            format!(
+                "{} {}",
+                crate::human_output::escape_controls(&key.replace('_', " ")),
+                value_words(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A file `min box cp` could not open in the box, for a reason with its
@@ -180,7 +256,8 @@ pub(crate) async fn box_events_on_hosts(
             writeln!(
                 err,
                 "Box {} has no child boxes on host {}.",
-                resolved.box_id, resolved.host.host
+                crate::human_output::escape_controls(address),
+                resolved.host.host
             )?;
             return Ok(());
         }
@@ -190,7 +267,8 @@ pub(crate) async fn box_events_on_hosts(
                 err,
                 "Box {} has no child boxes on host {} yet. \
                  The events of each new child box print here. Press Ctrl-C to stop.",
-                resolved.box_id, resolved.host.host
+                crate::human_output::escape_controls(address),
+                resolved.host.host
             )?;
         }
         children
@@ -203,6 +281,8 @@ pub(crate) async fn box_events_on_hosts(
         let lines = open_events_read(&mut client, *id, label, args.follow).await?;
         reads.push((label.clone(), lines));
     }
+    // Under --parent each line names the child it is about.
+    let labelled = args.parent.is_some();
     let written = if args.follow {
         let watch = args.parent.as_ref().map(|_| {
             ChildWatch::new(
@@ -214,7 +294,7 @@ pub(crate) async fn box_events_on_hosts(
         });
         follow_events(reads, watch, mode, out).await
     } else {
-        replay_events(reads, mode, out).await
+        replay_events(reads, mode, labelled, out).await
     };
     let outcome = if written.is_ok() { "ok" } else { "error" };
     tracing::info!(verb = "box events", box_id = %resolved.box_id, boxes = ids.len(), outcome);
@@ -483,16 +563,6 @@ impl<S: ChildSource> ChildWatch<S> {
     }
 }
 
-/// The events of several streams as one: ordered by time, and a tie kept
-/// in the order of the streams, so one box's stream keeps its own order.
-pub(crate) fn merge_events(
-    streams: Vec<Vec<boxes::events::BoxEvent>>,
-) -> Vec<boxes::events::BoxEvent> {
-    let mut merged: Vec<_> = streams.into_iter().flatten().collect();
-    merged.sort_by_key(|event| event.ts);
-    merged
-}
-
 /// The next update of the read of the box `label` names, or `None` once it
 /// ended. A `Failed` update and a stream that ends early are errors, which
 /// name the box by `label`. The detail goes to the log.
@@ -555,22 +625,24 @@ async fn next_event<L: EventLines>(
 }
 
 /// Reads each stream to its end, then writes the events of all of them in
-/// time order.
+/// time order. With `labelled`, each text line names its stream.
 async fn replay_events(
     reads: Vec<(String, client::SubsystemLines)>,
     mode: OutputMode,
+    labelled: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<(), anyhow::Error> {
-    let mut streams = Vec::with_capacity(reads.len());
+    let mut merged = Vec::new();
     for (label, mut lines) in reads {
-        let mut events = Vec::new();
         while let Some(event) = next_event(&label, &mut lines).await? {
-            events.push(event);
+            merged.push((label.clone(), event));
         }
-        streams.push(events);
     }
-    for event in merge_events(streams) {
-        write_object(out, mode, &EventRow(event))?;
+    // A stable sort, so a tie keeps the order of the streams, and one
+    // box's stream keeps its own order.
+    merged.sort_by_key(|(_, event)| event.ts);
+    for (label, event) in merged {
+        write_object(out, mode, &EventRow(event, labelled.then_some(label)))?;
     }
     out.flush()?;
     Ok(())
@@ -582,12 +654,14 @@ async fn replay_events(
 /// the parent joins the follow, and the follow lasts until the parent is
 /// removed as well. The watch runs in its own task, so a slow listing or
 /// open never holds back the output of the streams already in the follow.
+/// With a `watch`, each text line names the child it is about.
 pub(crate) async fn follow_events<S: ChildSource>(
     reads: Vec<(String, S::Lines)>,
     watch: Option<ChildWatch<S>>,
     mode: OutputMode,
     out: &mut dyn std::io::Write,
 ) -> Result<(), anyhow::Error> {
+    let labelled = watch.is_some();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Next>(64);
     // Every task ends when this set drops, on each return below.
     let mut tasks = tokio::task::JoinSet::new();
@@ -601,16 +675,17 @@ pub(crate) async fn follow_events<S: ChildSource>(
     // add a reader, ended too.
     drop(tx);
     while let Some(next) = rx.recv().await {
-        if let Some(event) = next? {
-            write_object(out, mode, &EventRow(event))?;
+        if let Some((label, event)) = next? {
+            write_object(out, mode, &EventRow(event, labelled.then_some(label)))?;
             out.flush()?;
         }
     }
     Ok(())
 }
 
-/// One update of a followed stream, as the output loop takes it.
-type Next = Result<Option<boxes::events::BoxEvent>, anyhow::Error>;
+/// One update of a followed stream, as the output loop takes it, with the
+/// name of the box it is about.
+type Next = Result<Option<(String, boxes::events::BoxEvent)>, anyhow::Error>;
 
 /// Where the reader of a new child says how its first update went.
 type FirstUpdate = tokio::sync::mpsc::UnboundedSender<(boxes::BoxId, Result<(), anyhow::Error>)>;
@@ -634,6 +709,7 @@ async fn read_stream<L: EventLines>(
             let _ = watch.send((id, Ok(())));
         }
         let end = !matches!(next, Ok(Some(_)));
+        let next = next.map(|event| event.map(|event| (label.clone(), event)));
         if tx.send(next).await.is_err() || end {
             return;
         }
@@ -824,4 +900,90 @@ async fn copy_box_file(
         .persist(target)
         .with_context(|| format!("Could not write {}", target.display()))?;
     Ok(copied)
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    /// Three events of one box: its creation, a rename, and its exit.
+    fn events() -> Vec<boxes::events::BoxEvent> {
+        let id = boxes::BoxId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        let event = |ts: u64, kind, data: serde_json_lenient::Value| boxes::events::BoxEvent {
+            box_id: id,
+            parent: None,
+            ts,
+            kind,
+            data: data.as_object().cloned().unwrap_or_default(),
+        };
+        use boxes::events::BoxEventType;
+        vec![
+            event(
+                1_765_317_783_000,
+                BoxEventType::Created,
+                serde_json_lenient::json!({}),
+            ),
+            event(
+                1_765_317_790_250,
+                BoxEventType::Renamed,
+                serde_json_lenient::json!({"from": "web", "new_name": "api"}),
+            ),
+            event(
+                1_765_317_900_500,
+                BoxEventType::Exited,
+                serde_json_lenient::json!({"reason": "exit", "exit_code": 0}),
+            ),
+        ]
+    }
+
+    /// gominimal/minimal#4006: each text line gives the local time, the
+    /// event in words and its details as `key value` pairs, with no box id.
+    /// Under `--parent` the child's name follows the time.
+    #[test]
+    fn box_events_text_is_local_time_and_words() {
+        let mut out = Vec::new();
+        for event in events() {
+            write_object(&mut out, OutputMode::Text, &EventRow(event, None)).unwrap();
+        }
+        let text = String::from_utf8(out).unwrap();
+        let at = |ms: u64| event_local_time(ms);
+        assert_eq!(
+            text,
+            format!(
+                "{}  created\n\
+                 {}  renamed        from web, new name api\n\
+                 {}  exited         reason exit, exit code 0\n",
+                at(1_765_317_783_000),
+                at(1_765_317_790_250),
+                at(1_765_317_900_500),
+            )
+        );
+        let mut out = Vec::new();
+        let first = events().remove(0);
+        write_object(
+            &mut out,
+            OutputMode::Text,
+            &EventRow(first, Some("one".to_owned())),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}  one  created\n", at(1_765_317_783_000))
+        );
+        // A value a box controls prints with its control characters
+        // escaped.
+        let mut data = boxes::events::EventData::new();
+        data.insert("new_name".to_owned(), "a\u{1b}[2Jb".into());
+        assert_eq!(event_details(&data), "new name a\\u{1b}[2Jb");
+    }
+
+    /// gominimal/minimal#4006: `min box events -o jsonl`, byte for byte.
+    #[test]
+    fn json_output_fixture_box_events() {
+        let mut out = Vec::new();
+        for event in events() {
+            write_object(&mut out, OutputMode::Jsonl, &EventRow(event, None)).unwrap();
+        }
+        crate::cmd::output::json_fixtures::assert_fixture("box-events.jsonl", &out);
+    }
 }

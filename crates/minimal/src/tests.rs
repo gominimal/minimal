@@ -16100,12 +16100,16 @@ async fn events_jsonl_replay_schema_fields() {
     .expect("the text replay");
     let text = String::from_utf8_lossy(&out);
     assert_eq!(text.lines().count(), lines.len(), "{text}");
-    assert!(
-        text.lines()
-            .next()
-            .is_some_and(|line| line.contains(&format!("  {id}  created"))),
-        "{text}"
-    );
+    // gominimal/minimal#4006: the time in local time, then the event, and
+    // no id: the command names one box.
+    let first = text.lines().next().expect("a first line");
+    assert!(first.ends_with("  created"), "{text}");
+    assert!(!text.contains(&id.to_string()), "{text}");
+    let (time, _) = first.split_once("  ").expect("a time column");
+    chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S")
+        .unwrap_or_else(|e| panic!("{time:?} is a local time: {e}"));
+    // A detail prints as words, not as JSON.
+    assert!(!text.contains('{'), "{text}");
 }
 
 // BCLI-016: `min box events --follow` replays the events the box kept,
@@ -16273,6 +16277,29 @@ async fn events_parent_merges_children() {
         assert!(types.len() > 1, "the stop is in the stream: {lines:?}");
     }
 
+    // The text form names the child on each line, after the time
+    // (gominimal/minimal#4006).
+    let mut text_args = events_args(None, Some("lead"), false);
+    text_args.output = None;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    box_events_on_hosts(
+        local_hosts(&global).unwrap(),
+        &text_args,
+        &mut out,
+        &mut err,
+    )
+    .await
+    .expect("the merged text replay");
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.lines().count(), lines.len(), "{text}");
+    for line in text.lines() {
+        let (_, rest) = line.split_once("  ").expect("a time column");
+        assert!(
+            rest.starts_with("one  ") || rest.starts_with("two  "),
+            "{text}"
+        );
+    }
+
     // A box with no children names the box and its host on stderr, and
     // writes no event.
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -16286,8 +16313,7 @@ async fn events_parent_merges_children() {
     .expect("no children is not a failure");
     assert!(out.is_empty());
     assert!(
-        String::from_utf8_lossy(&err)
-            .starts_with(&format!("Box {other} has no child boxes on host ")),
+        String::from_utf8_lossy(&err).starts_with("Box other has no child boxes on host "),
         "{}",
         String::from_utf8_lossy(&err)
     );

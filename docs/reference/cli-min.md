@@ -758,9 +758,17 @@ Shows what happened to a box: each event that the daemon recorded for it,
 such as its creation, each start and stop, and each exec and its exit, oldest
 first. A stopped or exited box keeps its events until `min box rm` removes it.
 
+Each line gives the time in local time, the event, and its details:
+
+```text
+2026-12-09 14:03:12  created
+2026-12-09 14:03:13  started
+2026-12-09 14:05:40  exited         reason exit, exit code 0
+```
+
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--parent <BOX>` | | Show the events of every child box of this box together, in time order, each event naming its box |
+| `--parent <BOX>` | | Show the events of every child box of this box together, in time order, each line naming the child box after the time |
 | `--output jsonl` | `-o` | Write each event as one JSON object on its own line |
 | `--follow` | `-f` | Show the events so far, then keep showing new events, until the box is removed or the command is interrupted |
 
