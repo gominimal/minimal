@@ -538,6 +538,9 @@ jobs:
         permissions:
             contents: write # creates the tag and publishes the draft
         steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  persist-credentials: false
             - name: Tag the release commit and publish the draft GitHub Release
               env:
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -597,20 +600,8 @@ jobs:
                     *-*) make_latest=false
                          echo "::notice::$tag is a prerelease — published without the Latest badge" ;;
                   esac
-                  # stable and preview carry different minor lines, so a patch
-                  # on the older line must not take the badge from the newer one.
-                  # Only a 404 means no Latest release yet.
                   if [ "$make_latest" = true ]; then
-                    if latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>&1)"; then
-                      newest="$(printf '%s\n%s\n' "${latest#v}" "$semver" | sort -V | tail -n 1)"
-                      if [ "$newest" != "$semver" ]; then
-                        make_latest=false
-                        echo "::notice::$latest is newer than $tag and keeps the Latest badge"
-                      fi
-                    elif [[ "$latest" != *"HTTP 404"* ]]; then
-                      echo "::error::could not read the Latest release: $latest"
-                      exit 1
-                    fi
+                    make_latest="$(scripts/latest-badge.sh --version "$semver" --repo "$GITHUB_REPOSITORY")"
                   fi
                   # Annotated, so plain `git describe` finds it. A rerun after
                   # a failed publish finds the tag already there and keeps it,

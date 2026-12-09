@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+#
+# latest-badge.sh — say whether a final release being published takes the
+# Latest badge on GitHub.
+#
+# stable and preview carry different minor lines, so a patch on the older
+# line must not take the badge from the newer one. The release takes the
+# badge when no Latest release exists yet, or when its version is at least
+# the current Latest's. Only a 404 means no Latest release; any other read
+# failure stops the publish.
+#
+# Usage: scripts/latest-badge.sh --version X.Y.Z --repo OWNER/REPO
+# Prints `true` or `false` on stdout. Exit 1 when the Latest release cannot
+# be read.
+#
+# Requires: gh authenticated for --repo.
+
+set -euo pipefail
+
+die() {
+    printf 'latest-badge: %s\n' "$1" >&2
+    exit 1
+}
+
+usage() {
+    sed -n '2,/^set -euo/{/^set -euo/!p;}' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+VERSION="" REPO=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version) [ -n "${2:-}" ] || die "--version needs a version"; VERSION="$2"; shift 2 ;;
+        --repo)    [ -n "${2:-}" ] || die "--repo needs OWNER/REPO"; REPO="$2"; shift 2 ;;
+        -h|--help) usage 0 ;;
+        *)         die "unknown argument: $1 (try --help)" ;;
+    esac
+done
+if [ -z "$VERSION" ] || [ -z "$REPO" ]; then die "--version and --repo are required"; fi
+
+if latest="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>&1)"; then
+    newest="$(printf '%s\n%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n 1)"
+    if [ "$newest" != "$VERSION" ]; then
+        echo "::notice::$latest is newer than v$VERSION and keeps the Latest badge" >&2
+        echo false
+        exit 0
+    fi
+elif [[ "$latest" != *"HTTP 404"* ]]; then
+    echo "::error::could not read the Latest release: $latest" >&2
+    exit 1
+fi
+echo true
