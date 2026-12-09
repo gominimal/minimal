@@ -66,8 +66,21 @@ impl Exec for TaskExec {
         // run a task in a box whose entrypoint is not that task.
         stream::once(async move {
             match task_entrypoint_box(&self.task, &session).await {
-                Some(run) => run.start(self, session).await,
-                None => {
+                Ok(Some(run)) => run.start(self, session).await,
+                // A box whose settings cannot be read is not a skew: the
+                // run says only that the task did not start.
+                Err(error) => {
+                    tracing::warn!(
+                        task = %self.task,
+                        %error,
+                        "task run refused: the box's settings cannot be read"
+                    );
+                    Ok(TaskProcess::Refused(RefusedProcess::with_code(
+                        &task_box_unreadable_refusal(&self.task),
+                        RUN_START_FAILED_EXIT,
+                    )))
+                }
+                Ok(None) => {
                     tracing::warn!(
                         task = %self.task,
                         "task run refused: the box does not run this task as its entrypoint"
@@ -259,29 +272,54 @@ pub(super) struct TaskEntrypointBox {
     dir: boxes::store::BoxDir,
 }
 
-/// The task box a run of `task` relays, when its entrypoint is the task: a
-/// box whose stored spec sets `lifetime = "until_complete"`, names an argv
-/// as its entrypoint and this task as its entry. The spec's settings
-/// decide, never its Box Type. `None` for a box whose spec says otherwise,
-/// or a box with no spec that can be read.
+/// The task box a run of `task` relays, when its entrypoint is the task
+/// ([`runs_task_as_entrypoint`]). `Ok(None)` for a box whose spec says
+/// otherwise, and for a box with no stored spec: only a `min` of an older
+/// build asks for such a run.
+///
+/// # Errors
+///
+/// The box's paths, record or stored spec cannot be read, or the spec
+/// cannot be parsed.
 pub(super) async fn task_entrypoint_box(
     task: &str,
     session: &BoxHandle,
-) -> Option<TaskEntrypointBox> {
-    let paths = session.paths().await.ok()?;
-    let dir = boxes::store::BoxDir::for_tree(&paths.working)?;
-    let record = session.record().await.ok()?;
-    let bytes = std::fs::read(
-        paths
-            .home
-            .as_utf8_path()
-            .parent()?
-            .join(boxes::store::SPEC_FILE),
-    )
-    .ok()?;
-    let spec = crate::box_runtime::stored_spec(&bytes).ok()?;
-    let is_task_entrypoint = crate::box_actor::entry_run_as_entrypoint(&spec) == Some(task);
-    is_task_entrypoint.then_some(TaskEntrypointBox { record, dir })
+) -> io::Result<Option<TaskEntrypointBox>> {
+    let paths = session.paths().await?;
+    // A box whose tree is not in a box directory has no stored spec.
+    let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
+        return Ok(None);
+    };
+    let record = session.record().await?;
+    let spec_file = paths
+        .home
+        .as_utf8_path()
+        .parent()
+        .ok_or_else(|| io::Error::other("the box's home has no parent directory"))?
+        .join(boxes::store::SPEC_FILE);
+    let bytes = match std::fs::read(spec_file) {
+        Ok(bytes) => bytes,
+        // A box created with no spec does not run a task as its
+        // entrypoint.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let spec = crate::box_runtime::stored_spec(&bytes)?;
+    Ok(runs_task_as_entrypoint(&spec, task).then_some(TaskEntrypointBox { record, dir }))
+}
+
+/// Whether a box of `spec` runs `task` as its entrypoint, so a run of the
+/// task relays it: the spec sets `lifetime = "until_complete"`, names an
+/// argv as its entrypoint and this task as its entry. The spec's settings
+/// decide, never its Box Type.
+pub(super) fn runs_task_as_entrypoint(spec: &mfile::spec::BoxSpec, task: &str) -> bool {
+    crate::box_actor::entry_run_as_entrypoint(spec) == Some(task)
+}
+
+/// The refusal of a task run whose box's settings cannot be read. The
+/// reason goes to the log.
+pub(crate) fn task_box_unreadable_refusal(task: &str) -> String {
+    format!("Task {task} did not start, because the settings of its box cannot be read.")
 }
 
 /// The refusal of a task run whose box's entrypoint another run relays:

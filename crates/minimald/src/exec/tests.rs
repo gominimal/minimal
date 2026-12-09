@@ -5347,6 +5347,55 @@ mod end_to_end {
         }
     }
 
+    /// A task run whose box's stored spec cannot be read is not a version
+    /// skew: it says that the task did not start and exits 125, and the
+    /// skew text is not on the channel.
+    #[tokio::test]
+    async fn a_task_run_whose_box_spec_cannot_be_read_exits_125() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let session_id = fresh_session(&mut client).await;
+        let handle = server
+            .state
+            .sessions_manager()
+            .await
+            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .await
+            .unwrap()
+            .expect("the box is live");
+        let exec_box = super::super::ExecBox::of(&handle).await.unwrap();
+        let spec = exec_box.dir.join(boxes::store::SPEC_FILE);
+        let session_str = session_id.to_string();
+        for unreadable in ["not json", "a directory"] {
+            if unreadable == "a directory" {
+                std::fs::remove_file(&spec).unwrap();
+                std::fs::create_dir(&spec).unwrap();
+            } else {
+                std::fs::write(&spec, unreadable).unwrap();
+            }
+            let out = client
+                .exec(
+                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    false,
+                    &ExecRequest::TaskRun {
+                        task: "lint".to_string(),
+                        cwd: String::new(),
+                    }
+                    .encode(),
+                    &[],
+                )
+                .await
+                .expect("the refusal is reported over the channel");
+            assert_eq!(out.exit_status, Some(125), "{unreadable}");
+            assert!(out.stdout.is_empty(), "{unreadable}: {:?}", out.stdout);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "Task lint did not start, because the settings of its box cannot be read.\n",
+                "{unreadable}"
+            );
+        }
+    }
+
     /// `min task run <task>` is the canonical spelling of the legacy
     /// `min run <task>` and must be accepted by the exec channel; a
     /// prefix-matched `min task runx` must still be refused. Acceptance
