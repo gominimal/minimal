@@ -1051,9 +1051,9 @@ fn global_option_paragraphs_live_with_their_commands() {
     );
 }
 
-/// The --provider line of the top-level help and of a subcommand help lists,
-/// after its colon, the providers that --provider accepts and does not hide,
-/// and no other name.
+/// The --provider line of the top-level help and the option's own help, which
+/// every subcommand help shows, list after their colon the providers that
+/// --provider accepts and does not hide, and no other name.
 #[test]
 fn provider_help_line_lists_every_offered_provider() {
     use clap::CommandFactory as _;
@@ -1072,11 +1072,13 @@ fn provider_help_line_lists_every_offered_provider() {
         .collect();
     offered.sort_unstable();
     assert!(!offered.is_empty(), "--provider offers providers");
-    for help in [help, rendered_help(&["ls"])] {
-        let line = help
-            .lines()
-            .find(|line| line.trim_start().starts_with("--provider "))
-            .unwrap_or_else(|| panic!("the help lists --provider:\n{help}"));
+    let top_level = help
+        .lines()
+        .find(|line| line.trim_start().starts_with("--provider "))
+        .unwrap_or_else(|| panic!("the help lists --provider:\n{help}"))
+        .to_owned();
+    let short_help = arg.get_help().expect("--provider has help").to_string();
+    for line in [top_level, short_help] {
         let (_, list) = line.rsplit_once(": ").unwrap_or_else(|| {
             panic!("the --provider line lists the providers after a colon: {line}")
         });
