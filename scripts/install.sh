@@ -2905,12 +2905,10 @@ if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "no" ]; then
 else
     if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "yes" ]; then
         say "  ${dim}min reports this install once a day (no release notices for --version), sending the channel$rst"
-        say "  ${dim}(pinned), version, OS, architecture, install method, and, from Minimal 0.8.0 on, where the$rst"
-        say "  ${dim}install command was copied from$rst"
+        say "  ${dim}(pinned), version, OS, architecture, install method, where the install command was copied from$rst"
     elif [ "$version_set" -eq 1 ]; then
         say "  ${dim}min 0.7.4 and later report this install once a day (no release notices for --version), sending the channel$rst"
-        say "  ${dim}(pinned), version, OS, architecture, install method, and, from Minimal 0.8.0 on, where the$rst"
-        say "  ${dim}install command was copied from$rst"
+        say "  ${dim}(pinned), version, OS, architecture, install method, where the install command was copied from$rst"
     else
         say "  ${dim}min checks once a day for a newer $target release, sending its channel, version, OS,$rst"
         say "  ${dim}architecture, install method, where the install command was copied from$rst"
