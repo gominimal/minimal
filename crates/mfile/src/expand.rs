@@ -5258,13 +5258,14 @@ mod tests {
             "`[boxes.x]` has the type `nope`, which is not a built-in type and not in `[box_types]`."
         );
         // An entry with no type has the built-in type `box`, which adds no
-        // defaults and no constraints (BOX-046, BOX-063).
+        // constraints and the one default `loadout_mode = "open"` (BOX-046,
+        // BOX-063, BOX-168).
         let bare = expand_typed("[boxes.x]\nbash = \"true\"\n", "x")
             .expect("resolves")
             .expect("expands");
         assert_eq!(bare.spec["type"].as_str(), Some("box"));
         assert_eq!(bare.spec.get("pty_enabled"), None);
-        assert_eq!(bare.spec.get("loadout_mode"), None);
+        assert_eq!(bare.spec["loadout_mode"].as_str(), Some("open"));
     }
 
     // BOX-160: the facts a start or a run admits come from the last layer
