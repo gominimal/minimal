@@ -462,12 +462,13 @@ Minimal reserves these box setting names and does not implement them:
 `file_imports`, `github_imports` and `github_token_mode`. It also reserves
 `volumes` under `[box]`, `on_oom` and `restart` under `[execution]`,
 `raw_packages` under `[install]`, and `stdin_mimetype`, `stdout_mimetype`
-and `stderr_mimetype` under `[io]`. A reserved key fails with exit code 3 when a table that the entry takes its
-settings from sets it. Those tables are `[defaults]`, `[defaults.<type>]`,
-the `defaults` of a type, a selected loadout and the entry itself. The
-error names the key and the table, and says that this release does not
-support the key. `min box spec <name>` refuses the entry with the same
-error.
+and `stderr_mimetype` under `[io]`. A reserved key fails with exit code 3
+when a table that the entry takes its settings from sets it. Those tables
+are `[defaults]`, `[defaults.<type>]`, the `defaults` of a type, a selected
+loadout and the entry itself. The error names the key and the table, and
+says to remove the key. `min box spec <name>` refuses the entry with the
+same error.
+
 An `upstream` key in any table but the top-level `[upstream]` fails with
 exit code 3 too. That error names the key and the table, and says that the
 key is not a box setting.

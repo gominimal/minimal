@@ -222,8 +222,9 @@ set here take precedence over any inherited from the stack.
 
 `env_vars` is the key that sets a task's variables. Minimal refuses a task's
 older `vars` and `vars_lenient` keys with exit code 3. The error names the
-task's table, and a hint names the change to make. See [Legacy tables](./minimal-dot-toml.md#legacy). A name
-holds only ASCII letters, digits and `_`, and does not start with a digit.
+task's table, and a hint names the change to make. See
+[Legacy tables](./minimal-dot-toml.md#legacy). A name holds only ASCII
+letters, digits and `_`, and does not start with a digit.
 
 A task takes its `env_vars` from its own table:
 
