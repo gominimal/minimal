@@ -127,7 +127,7 @@
 #                                    (N176, gominimal/minimal#3990)
 #   project_task_box_type            a [boxes] entry of a project Box Type
 #                                    that extends task runs by min task run
-#                                    and min box start, and its box takes
+#                                    and min box run, and its box takes
 #                                    the type's defaults.network (BCLI-090,
 #                                    gominimal/minimal#3996)
 #   hooks                            lifecycle hooks, loadouts, patches, shells
@@ -8446,7 +8446,7 @@ fi
 # BOX-233, gominimal/minimal#3996). The seed declares `ci`, a type that
 # extends `task` and whose `defaults.network` sets mode none, and the entry
 # `e2e-pt-check` of that type, declared as `[boxes.e2e-pt-check]`. Both
-# `min task run` and `min box start` run the entry: the daemon finds the
+# `min task run` and `min box run --detach` run the entry: the daemon finds the
 # task in `[boxes]`, the run prints the task's output and exits 0, and each
 # box's stored spec has the type's network mode. No switch is needed: the
 # box has no network.
@@ -8506,9 +8506,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   pk_mode_check e2e-pk-run
   echo "min task run e2e-pt-check: PT_TASK_OK, network mode none"
 
-  pk_id="$(cd "$PK_SEED_DIR" && mnl box start --name e2e-pk-start e2e-pt-check \
+  pk_id="$(cd "$PK_SEED_DIR" && mnl box run --detach --name e2e-pk-start e2e-pt-check \
     </dev/null 2>"$WORK/pk-start.err")" || {
-    echo "::error::'min box start e2e-pt-check' did not start the [boxes] entry of the type ci, which extends task"
+    echo "::error::'min box run --detach e2e-pt-check' did not run the [boxes] entry of the type ci, which extends task"
     echo "--- stderr ---"; cat "$WORK/pk-start.err" 2>/dev/null || true
     pk_cleanup
     fail
@@ -8521,9 +8521,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     fail
   fi
   pk_mode_check "$pk_id"
-  echo "min box start e2e-pt-check: box $pk_id ended 0, network mode none"
+  echo "min box run --detach e2e-pt-check: box $pk_id ended 0, network mode none"
   pk_cleanup
-  echo "project task Box Type proof OK (min task run and min box start run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
+  echo "project task Box Type proof OK (min task run and min box run run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
   echo "::endgroup::"
 fi
 }

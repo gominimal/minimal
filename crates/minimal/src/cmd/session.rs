@@ -64,6 +64,7 @@ pub(crate) fn pick_session_start_entry(
                 Err(StartEntryRefusal::NotSession {
                     entry: entry.name.clone(),
                     box_type: entry.box_type.clone(),
+                    hint: None,
                 }
                 .into())
             };
@@ -107,6 +108,7 @@ fn pick_session_candidate(
             Some(entry) => Err(StartEntryRefusal::NotSession {
                 entry: entry.name.clone(),
                 box_type: entry.box_type.clone(),
+                hint: None,
             }),
             None => Err(StartEntryRefusal::Unknown {
                 verb: StartVerb::Session,

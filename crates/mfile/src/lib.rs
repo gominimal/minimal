@@ -1,6 +1,6 @@
 //! Finding & reading the `minimal.toml` file.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::hash::{Hash, Hasher};
@@ -1081,6 +1081,11 @@ pub struct File {
     /// run of the entry refuses it ([`File::task_entry_refusal`]).
     #[serde(skip)]
     box_task_refusals: BTreeMap<String, BoxTaskRefusal>,
+    /// The `[boxes.<name>]` entries of the type `box` that set an action
+    /// key, among [`File::box_tasks`] and [`File::box_task_refusals`]. Only
+    /// `min box run` runs one ([`File::runs_as_box`]).
+    #[serde(skip)]
+    box_runs: BTreeSet<String>,
     /// Output definitions.
     #[serde(default)]
     pub outputs: HashMap<String, Output>,
@@ -1469,7 +1474,8 @@ impl Reader<'_> {
 
 /// The task entries of a `minimal.toml` declared as `[boxes.<name>]`: each
 /// entry whose type's built-in root is `task` (BOX-059), a project Box Type
-/// that extends `task` included, read as a task (BOX-063). A
+/// that extends `task` included, read as a task (BOX-063), and each entry
+/// whose root is `box` and that sets an action key (BOX-160). A
 /// `[tasks.<name>]` entry is sugar for `type = "task"` (BOX-046), and the
 /// file's own [`File::tasks`] holds it.
 ///
@@ -1535,44 +1541,82 @@ fn without_removed_tasks(bytes: &[u8]) -> Option<String> {
     toml::to_string(&doc).ok()
 }
 
+/// Refuses a project file that declares `[box_types.box]` (BOX-046). `box`
+/// is the reserved name of the type of every `[boxes.<name>]` entry that
+/// sets no `type`, so the table would change what `type = "box"` means. A
+/// file that is not TOML passes here, for the parse to refuse it.
+fn refuse_reserved_box_type(bytes: &[u8]) -> Result<(), Error> {
+    let Ok(doc) = toml::from_slice::<toml::Table>(bytes) else {
+        return Ok(());
+    };
+    let declared = doc
+        .get(box_types::BOX_TYPES_TABLE)
+        .and_then(toml::Value::as_table)
+        .is_some_and(|types| types.contains_key(boxes::UNTYPED_BOX_TYPE));
+    if declared {
+        return Err(Error::BoxType(Box::new(
+            box_types::BoxTypeError::Redefinition(boxes::UNTYPED_BOX_TYPE.to_owned()),
+        )));
+    }
+    Ok(())
+}
+
 /// An entry table that does not read, an entry whose type does not
 /// resolve, and a broken `[box_types]` add no task here. The start of such
 /// an entry refuses it with the entry reader's error. An entry that does not
-/// read as a task comes back in the second map, with why.
-fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, BoxTaskRefusal>) {
-    let mut tasks = BTreeMap::new();
-    let mut refusals = BTreeMap::new();
+/// read as a task comes back in the refusals, with why. A `box`-rooted
+/// entry with no action key is no task and no refusal. The box runs name
+/// the `box`-rooted entries among the tasks and the refusals.
+fn read_box_tasks(bytes: &[u8]) -> BoxTasks {
+    let mut read = BoxTasks::default();
     let Ok(entries) = entry::read_entries(bytes) else {
-        return (tasks, refusals);
+        return read;
     };
     for entry in entries {
-        if entry.table != entry::EntryTable::Boxes || entry.root != Some(boxes::TASK_BOX_TYPE) {
+        if entry.table != entry::EntryTable::Boxes {
             continue;
         }
+        let as_box = match entry.root {
+            Some(boxes::TASK_BOX_TYPE) => false,
+            Some(boxes::UNTYPED_BOX_TYPE) if entry.sets_run_command() => true,
+            _ => continue,
+        };
         let mut body = entry.body;
         // The type is the entry's, not a task setting.
         body.remove("type");
+        if as_box {
+            read.box_runs.insert(entry.name.clone());
+        }
         if body.contains_key("cmdcmd") {
-            refusals.insert(entry.name, BoxTaskRefusal::RemovedCmdCmd);
+            read.refusals
+                .insert(entry.name, BoxTaskRefusal::RemovedCmdCmd);
             continue;
         }
         if !TaskAction::KEYS.iter().any(|key| body.contains_key(*key)) {
-            refusals.insert(entry.name, BoxTaskRefusal::NoAction);
+            read.refusals.insert(entry.name, BoxTaskRefusal::NoAction);
             continue;
         }
         match toml::Value::Table(body).try_into::<Task>() {
             Ok(task) => {
-                tasks.insert(entry.name, task);
+                read.tasks.insert(entry.name, task);
             }
             Err(error) => {
-                refusals.insert(
+                read.refusals.insert(
                     entry.name,
                     BoxTaskRefusal::Unreadable(error.message().to_owned()),
                 );
             }
         }
     }
-    (tasks, refusals)
+    read
+}
+
+/// What [`read_box_tasks`] reads.
+#[derive(Default)]
+struct BoxTasks {
+    tasks: BTreeMap<String, Task>,
+    refusals: BTreeMap<String, BoxTaskRefusal>,
+    box_runs: BTreeSet<String>,
 }
 
 /// What [`File::resolve_beneath`] found for a name under a workspace.
@@ -1613,6 +1657,7 @@ impl File {
         let bytes = match tasks {
             TaskCheck::Refuse => {
                 refuse_removed_task_keys(bytes)?;
+                refuse_reserved_box_type(bytes)?;
                 bytes
             }
             TaskCheck::Skip => match without_removed_tasks(bytes) {
@@ -1625,7 +1670,9 @@ impl File {
         };
         let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
         hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
-        (file.box_tasks, file.box_task_refusals) = read_box_tasks(bytes);
+        let read = read_box_tasks(bytes);
+        (file.box_tasks, file.box_task_refusals, file.box_runs) =
+            (read.tasks, read.refusals, read.box_runs);
         file.diagnostics
             .extend(hints.into_iter().map(|legacy| legacy.to_string()));
         Ok(file)
@@ -3324,7 +3371,7 @@ impl File {
 
     /// Iterates the tasks defined in the minimal file, in name order: the
     /// `[tasks.<name>]` entries and the `[boxes.<name>]` entries whose
-    /// type's built-in root is `task`.
+    /// type's built-in root is `task`, or `box` with an action key.
     pub fn iter_tasks(&self) -> impl Iterator<Item = (&String, &Task)> {
         let mut tasks: Vec<(&String, &Task)> =
             self.tasks.iter().chain(self.box_tasks.iter()).collect();
@@ -3333,8 +3380,9 @@ impl File {
     }
 
     /// Why the `[boxes.<name>]` entry `name`, whose type's built-in root is
-    /// `task`, is no task: it sets no action key, sets the removed
-    /// `cmdcmd`, or does not read as a task. `None` for any other name.
+    /// `task`, or `box` with an action key, is no task: it sets no action
+    /// key, sets the removed `cmdcmd`, or does not read as a task. `None`
+    /// for any other name.
     #[must_use]
     pub fn task_entry_refusal(&self, name: &str) -> Option<Error> {
         let source = match self.box_task_refusals.get(name)? {
@@ -3348,6 +3396,14 @@ impl File {
             name: name.to_owned(),
             source,
         })
+    }
+
+    /// Whether `name` is a `[boxes.<name>]` entry of the type `box` that
+    /// sets an action key. Its box runs through `min box run`, never `min
+    /// task run` (BOX-160).
+    #[must_use]
+    pub fn runs_as_box(&self, name: &str) -> bool {
+        self.box_runs.contains(name)
     }
 
     /// The entry table that declares task `name`: `boxes` for a
@@ -3933,6 +3989,48 @@ mod tests {
     use std::sync::Arc;
     use tempfile::tempdir;
 
+    // BOX-160: a `[boxes.<name>]` entry of the type `box` that sets an
+    // action key reads as a task that runs as a box. One with no action
+    // key is no task and no refusal.
+    #[test]
+    fn boxes_typeless_run_entries_read_as_tasks() {
+        let file = File::from_toml_bytes(
+            b"[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n\
+              [boxes.shell]\npty_enabled = true\n\
+              [boxes.check]\ntype = \"task\"\nexec = \"true\"\n",
+        )
+        .expect("the file reads");
+        let names: Vec<&str> = file.iter_tasks().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["check", "job"]);
+        assert_eq!(
+            file.task("job").expect("a box run entry").action,
+            TaskAction::Bash("echo hi".to_owned())
+        );
+        assert!(file.runs_as_box("job"));
+        assert!(!file.runs_as_box("check"));
+        assert!(!file.runs_as_box("shell"));
+        assert!(file.task("shell").is_none());
+        assert!(file.task_entry_refusal("shell").is_none());
+    }
+
+    // BOX-046: `box` is a reserved type name, so a project file that
+    // declares `[box_types.box]` does not load, with exit 3.
+    #[test]
+    fn reserved_box_type_name_refused_at_load() {
+        let err = File::from_toml_bytes(
+            b"[box_types.box]\nextends = \"session\"\n[boxes.web]\ntype = \"box\"\n",
+        )
+        .expect_err("the reserved name is refused");
+        assert_eq!(err.exit_code(), Some(3), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
+             `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`. Set `type` \
+             to the new name in each entry that has `type = \"box\"`, and `extends` to the new \
+             name in each type that has `extends = \"box\"`."
+        );
+    }
+
     // BOX-063, BCLI-090: a `[boxes.<name>]` entry whose type's built-in
     // root is `task` is a task, a project Box Type that extends `task`
     // included. A session-rooted entry, an unresolved type and a broken
@@ -4137,6 +4235,7 @@ mod tests {
                 session_tables: "",
                 box_tasks: BTreeMap::new(),
                 box_task_refusals: BTreeMap::new(),
+                box_runs: BTreeSet::new(),
             }
         )
     }

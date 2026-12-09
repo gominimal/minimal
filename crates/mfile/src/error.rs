@@ -119,6 +119,16 @@ pub enum Error {
         root: &'static str,
         in_project_file: bool,
     },
+    /// A `github:*` grant sets no `mode` on an entry whose built-in root
+    /// is `box`, which gives a grant no token mode (BOX-071). Carries the
+    /// grant, the layer that declares it as the message names it, and
+    /// whether that layer is a table of the project's `minimal.toml`.
+    /// Exits 3.
+    GitHubGrantWithoutMode {
+        grant: String,
+        layer: String,
+        in_project_file: bool,
+    },
     /// A spec sets the box's name twice, as a flat `name` and as
     /// `box.name`, to two different values (#4067). Carries each layer as
     /// the message names it, each value, and whether the flat key's layer
@@ -367,6 +377,7 @@ impl Error {
             | Error::NamedLoadoutOnSealedBox { .. }
             | Error::ConstraintViolated { .. }
             | Error::TerminalExcluded { .. }
+            | Error::GitHubGrantWithoutMode { .. }
             | Error::NameSetTwice { .. }
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
@@ -413,6 +424,9 @@ impl Error {
                 in_project_file, ..
             }
             | Error::TerminalExcluded {
+                in_project_file, ..
+            }
+            | Error::GitHubGrantWithoutMode {
                 in_project_file, ..
             }
             | Error::NameSetTwice {
@@ -686,6 +700,13 @@ impl fmt::Display for Error {
                      type is `{root}`. {has}. Remove `{key}`, or set it to `{fix}`."
                 )
             }
+            Error::GitHubGrantWithoutMode { grant, layer, .. } => write!(
+                f,
+                "{} declares the grant `{grant}` with a GitHub scope and no `mode`. The \
+                 entry's built-in type is `box`, which gives a GitHub grant no `mode`. Set \
+                 `mode` on `{grant}` in {layer}.",
+                sentence_start(layer)
+            ),
             Error::NameSetTwice {
                 flat_layer,
                 nested_layer,
@@ -909,6 +930,7 @@ impl std::error::Error for Error {
             Error::NamedLoadoutOnSealedBox { .. } => None,
             Error::ConstraintViolated { .. } => None,
             Error::TerminalExcluded { .. } => None,
+            Error::GitHubGrantWithoutMode { .. } => None,
             Error::NameSetTwice { .. } => None,
             // `Display` prints the type error, so a chain printer prints it
             // once.

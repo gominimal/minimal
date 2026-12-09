@@ -3765,13 +3765,18 @@ async fn box_listing_and_show_carry_pty_enabled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn show_and_list_replies_carry_lifetime() {
     let (_state, _cache, mngr) = manager().await;
-    let spec = |lifetime: Option<&str>| match lifetime {
-        Some(lifetime) => serde_json_lenient::json!({
-            "v": 1,
-            "io": {"pty_enabled": false},
-            "box": {"lifetime": lifetime},
-        }),
-        None => serde_json_lenient::json!({"v": 1, "io": {"pty_enabled": false}}),
+    // A run admits no `until_stopped` box, so that one is started, with a
+    // terminal.
+    let spec = |lifetime: Option<&str>| {
+        let pty = lifetime == Some("until_stopped");
+        match lifetime {
+            Some(lifetime) => serde_json_lenient::json!({
+                "v": 1,
+                "io": {"pty_enabled": pty},
+                "box": {"lifetime": lifetime},
+            }),
+            None => serde_json_lenient::json!({"v": 1, "io": {"pty_enabled": pty}}),
+        }
     };
     let mut boxes = Vec::new();
     for (name, lifetime) in [
@@ -3779,13 +3784,14 @@ async fn show_and_list_replies_carry_lifetime() {
         ("job", Some("until_exit")),
         ("plain", None),
     ] {
+        let config = rooted_config(name, "/home/dev/proj");
+        let config = if lifetime == Some("until_stopped") {
+            config
+        } else {
+            as_task(config)
+        };
         let id = mngr
-            .create_box_with_spec(
-                as_task(rooted_config(name, "/home/dev/proj")),
-                Some(spec(lifetime)),
-                None,
-                None,
-            )
+            .create_box_with_spec(config, Some(spec(lifetime)), None, None)
             .await
             .unwrap();
         boxes.push((id, lifetime));
@@ -4055,6 +4061,12 @@ fn task_spec(entry: &str, name: Option<&str>) -> serde_json_lenient::Value {
     );
     spec.box_type = boxes::TASK_BOX_TYPE.to_string();
     spec.pty_enabled = false;
+    spec.entrypoint = mfile::spec::Entrypoint::Exec(vec![
+        "min".to_string(),
+        "task".to_string(),
+        "run".to_string(),
+        entry.to_string(),
+    ]);
     spec.entry = entry.to_string();
     spec.name = name.map(str::to_string);
     serde_json_lenient::to_value(&spec).expect("a spec serializes")
@@ -6689,6 +6701,7 @@ async fn prune_preview_and_reap_report_a_project_types_root() {
         "entry": "net",
         "box": {"type": "netsess"},
         "type": {"root": "session"},
+        "io": {"pty_enabled": true},
         "install": {"packages": []},
         "network": {"mode": "host_ip"},
     });
@@ -7859,18 +7872,17 @@ async fn admission_refuses_spec_breaching_builtin_root_constraint_exit3() {
             }),
             Some(("session", "session", "io.pty_enabled", "false")),
         ),
-        // The session verb files the box as `session` whatever `box.type`
-        // says, so a `task` spec under it is checked against `session` too.
-        (
-            session(),
-            spec_of("rc-task-as-session", "task", &pty(false)),
-            Some(("session", "session", "io.pty_enabled", "false")),
-        ),
         // Inside the root's constraints: created.
         (task(), spec_of("rc-task-ok", "task", &pty(false)), None),
         (
             session(),
-            spec_of("rc-session-ok", "session", &pty(true)),
+            spec_of("rc-session-ok", "session", &|spec| {
+                pty(true)(spec);
+                spec["execution"]
+                    .as_object_mut()
+                    .expect("the spec has [execution]")
+                    .remove("exec");
+            }),
             None,
         ),
     ];
@@ -7986,6 +7998,16 @@ async fn admission_refuses_spec_breaching_builtin_root_constraint_exit3() {
             text.contains("`session`") && !text.contains("BOX-"),
             "{text}"
         );
+        // `box`, the type of an entry with no type, is built in too.
+        if key == "box.type" || value == "nope" {
+            assert!(
+                text.ends_with(
+                    "The built-in types are `session`, `task`, `agent`, `service`, `build`, \
+                     `container-build`, `box`. No box was created."
+                ),
+                "{text}"
+            );
+        }
         assert_eq!(
             mngr.list_boxes(None).await.unwrap().len(),
             before,
@@ -8716,7 +8738,7 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
     let vectors = vectors.as_object().expect("the vectors are an object");
 
     // (name, verb type, the spec as the daemon receives it, client digest,
-    // golden digest)
+    // the digest the daemon computes)
     let mut cases = Vec::new();
     for (name, vector) in vectors {
         let (Some(spec), Some(golden)) = (
@@ -8738,23 +8760,34 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
             Some(boxes::SESSION_BOX_TYPE) => boxes::SESSION_BOX_TYPE,
             _ => boxes::TASK_BOX_TYPE,
         };
-        // The client's path: project the spec as a TOML table. This crate
-        // does not depend on `toml`, so the table's type comes from
-        // `of_spec`.
-        let table = spec.parse().expect("the golden spec is TOML");
+        // The client's path: project the spec as a TOML table.
+        let mut table: toml::Table = spec.parse().expect("the golden spec is TOML");
         let facts = mfile::projection::TypeFacts::of_spec(&table, verb_type)
             .unwrap_or_else(|| panic!("{name}: the client projects the spec"));
-        let client = mfile::projection::project(&table, &facts).digest();
         assert_eq!(
-            client, golden,
+            mfile::projection::project(&table, &facts).digest(),
+            golden,
             "{name}: the client's digest is the vector's"
         );
+        // A create's spec states `io.pty_enabled`, as the typed spec that
+        // `min` sends does: a start's box has a terminal and a run's none.
+        // The projection reads it, so the created box's digest is the
+        // client's digest of that spec.
+        if let Some(io) = table
+            .entry("io")
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+        {
+            io.entry("pty_enabled")
+                .or_insert((verb_type == boxes::SESSION_BOX_TYPE).into());
+        }
+        let client = mfile::projection::project(&table, &facts).digest();
         // The expanded spec has no `v` yet. The typed spec that `min`
         // sends carries it, and the daemon refuses a spec without it. `v`
         // is outside the projection, so the daemon's digest is unchanged.
         let mut wire = serde_json_lenient::to_value(&table).expect("the spec encodes as JSON");
         wire["v"] = serde_json_lenient::json!(mfile::spec::BOX_SPEC_VERSION);
-        cases.push((name.clone(), verb_type, wire, client, golden.to_owned()));
+        cases.push((name.clone(), verb_type, wire, client.clone(), client));
     }
     assert!(cases.len() >= 2, "the golden file holds specs to compare");
 
@@ -8793,7 +8826,7 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
                     .map(String::as_str),
             ),
             (Some(golden.as_str()), Some(golden.as_str())),
-            "{name}: the record stores both digests, equal to the vector's"
+            "{name}: the record stores both digests, equal to the client's"
         );
     }
 
