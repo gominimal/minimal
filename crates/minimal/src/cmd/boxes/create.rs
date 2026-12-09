@@ -1724,6 +1724,7 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
     let plan = plan_start_with(&start, &entries, has_terminal, bytes.as_deref()).inspect_err(|error| {
         tracing::info!(verb = start.verb.command(), %error, "the start was refused before it created a box");
     })?;
+    refuse_written_name(start.name.as_deref())?;
     tracing::info!(
         verb = start.verb.command(),
         entry = %plan.entry(),
@@ -1753,6 +1754,26 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
             }
         }
     }
+}
+
+/// Refuses a `--name` that breaks a naming rule (BOX-007) before the start
+/// asks about a credential or names its loadouts, so a refused start prints
+/// only its error. The refusal is the one the host gives the same name,
+/// with its text and exit code 3, so the `-o json` object does not change.
+fn refuse_written_name(name: Option<&str>) -> Result<(), anyhow::Error> {
+    let Some(Err(refusal)) = name.map(boxes::box_name::check_written_name) else {
+        return Ok(());
+    };
+    tracing::info!(
+        rule = refusal.rule.word(),
+        "the start was refused before it created a box: the name breaks a naming rule"
+    );
+    Err(create_refusal(
+        refusal.to_string(),
+        None,
+        Some(minimald_rpc::NAME_RULE_EXIT_CODE),
+        None,
+    ))
 }
 
 /// The error a start ends with, the same for `min box start` and `min
@@ -9378,6 +9399,28 @@ fn normalize_subnets(entries: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #4006, rule 3: a `--name` that breaks a naming rule is refused before
+    // the start asks or narrates anything, with the host's refusal text and
+    // exit code, so the `-o json` object is the one the host's refusal gave.
+    #[test]
+    fn a_written_name_is_refused_before_the_start_narrates() {
+        refuse_written_name(None).expect("no name, nothing to refuse");
+        refuse_written_name(Some("web")).expect("a valid name");
+        let refused = refuse_written_name(Some("Bad_Name")).expect_err("not a DNS label");
+        let refusal = refused
+            .downcast_ref::<DaemonCreateRefusal>()
+            .expect("the host's refusal type");
+        assert_eq!(refusal.exit_code, minimald_rpc::NAME_RULE_EXIT_CODE);
+        assert_eq!(refusal.code, None);
+        assert_eq!(refusal.hint, "");
+        assert_eq!(
+            refusal.message,
+            boxes::box_name::check_written_name("Bad_Name")
+                .unwrap_err()
+                .to_string()
+        );
+    }
     use boxes::DynamicIngress;
 
     // #4077: a box registers under its VM host's proxy listener, the
