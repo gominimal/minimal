@@ -257,8 +257,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal init_noun_flags_exclusive_exit2_appends_nothing
 
-- **BCLI-019** WHEN `min type list` runs THE SYSTEM SHALL show the built-in types `session`, `task` and `box` and each type the project defines. Each row SHALL name its source, `builtin`, `project` or `org`. It SHALL name each type as BOX-161 names the type that supplies a value.
-  <!-- `org` is reserved now, in the text and the `-o json` source enum, so organization types (gominimal/inbox#579, a BOX non-goal) need no schema change; no type carries it until then -->
+- **BCLI-019** WHEN `min type list` runs THE SYSTEM SHALL show the built-in types `session`, `task` and `box` and each type the project defines. Each row SHALL name its source: a built-in type, the project, or an organization. It SHALL name each type as BOX-161 names the type that supplies a value.
+  <!-- gominimal/minimal#4006: the table writes `built-in`, and `-o json` keeps `builtin`. `org` is reserved now, in the text and the `-o json` source enum, so organization types (gominimal/inbox#579, a BOX non-goal) need no schema change; no type carries it until then -->
   tier:     T0
   verify:   cargo nextest run -p minimal type_list_shows_builtin_and_project_types_with_source
   <!-- Owner ruling, Karl, 2026-12-07: the built-in types this release creates no box of (`agent`, `service`, `build`, `container-build`) are not shown, as his 2026-12-04 rule leaves out what is not implemented. They stay defined, and `min` still makes `build` boxes for package builds. -->

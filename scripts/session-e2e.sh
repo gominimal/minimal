@@ -15961,7 +15961,7 @@ proof_bep_store_reference_end_to_end() {
     echo "::error::'min secret list' printed the stored value"
     sr_fail
   fi
-  if ! printf '%s\n' "$sr_out" | grep -F -A2 -- "$sr_id" | grep -qE -- "^ +authorities: +$sr_host\$"; then
+  if ! printf '%s\n' "$sr_out" | grep -F -A3 -- "$sr_id" | grep -qE -- "^ +sent to: +$sr_host\$"; then
     echo "::error::'min secret list' has no row for $sr_id with the authority $sr_host"
     echo "--- min secret list ---"; printf '%s\n' "$sr_out"
     sr_fail

@@ -1172,12 +1172,12 @@ pub(crate) fn run_list(
         let (authorities, injection) = match rule {
             Some(rule) => (rule.authorities.join(", "), injection(rule)),
             None => (
-                "none (no [secret-store-rules] rule)".to_owned(),
-                "none".to_owned(),
+                "nowhere: no [secret-store-rules] rule names it".to_owned(),
+                "-".to_owned(),
             ),
         };
         let consent = match rule.and_then(|r| r.action) {
-            None => "none",
+            None => "not set",
             Some(StoreAction::Allow) => "allow",
             Some(StoreAction::Ask) => "ask",
             Some(StoreAction::Deny) => "deny",
@@ -1188,19 +1188,32 @@ pub(crate) fn run_list(
             Ok(proxy) if item.proxy_access => format!("yes, {}", proxy.display()),
             Ok(_) => "no".to_owned(),
         };
-        writeln!(out, "{}", item.id)?;
-        writeln!(out, "  store:                 {}", store.name())?;
+        // gominimal/minimal#4006: the rule's words, aligned. `sent to` is
+        // the rule's `authorities`, `sent as` how the proxy adds the value
+        // to a request, `action` the rule's `action`, and `proxy access`
+        // whether the Box Egress Proxy reads the item without a prompt.
+        writeln!(out, "{}", crate::human_output::escape_controls(&item.id))?;
+        let mut rows = vec![("store", store.name().to_owned())];
         // An item in the encrypted file store names that store and how
         // its key is held. An item in the host's own store adds no line.
         if let Some(place) = file_store {
-            writeln!(out, "  kept in:               {place}")?;
+            rows.push(("kept in", place));
         }
-        writeln!(out, "  authorities:           {authorities}")?;
-        writeln!(out, "  injection:             {injection}")?;
-        writeln!(out, "  consent:               {consent}")?;
-        writeln!(out, "  proxy reads it freely: {access}")?;
+        rows.extend([
+            ("sent to", authorities),
+            ("sent as", injection),
+            ("action", consent.to_owned()),
+            ("proxy access", access),
+        ]);
         if let Some(service) = service_mark(&item.id, rule) {
-            writeln!(out, "  service:               {service}")?;
+            rows.push(("service", service));
+        }
+        for (label, value) in rows {
+            writeln!(
+                out,
+                "  {:<SECRET_LABEL_WIDTH$} {value}",
+                format!("{label}:")
+            )?;
         }
     }
     if let (true, Err(e)) = (store.binds_program(), proxy) {
@@ -1209,6 +1222,9 @@ pub(crate) fn run_list(
     }
     Ok(())
 }
+
+/// The width of the widest label of a `list` item, `proxy access:`.
+const SECRET_LABEL_WIDTH: usize = 13;
 
 /// The access column of `list` for a store where every program of the user
 /// reads every item, as in Secret Service.
@@ -1978,11 +1994,11 @@ mod tests {
             assert_eq!(
                 String::from_utf8(out).unwrap(),
                 "claude
-  store:                 keychain
-  authorities:           none (no [secret-store-rules] rule)
-  injection:             none
-  consent:               none
-  proxy reads it freely: yes, as every program you run can
+  store:        keychain
+  sent to:      nowhere: no [secret-store-rules] rule names it
+  sent as:      -
+  action:       not set
+  proxy access: yes, as every program you run can
 "
             );
         }
@@ -2076,12 +2092,12 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "claude
-  store:                 keychain
-  kept in:               the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item
-  authorities:           none (no [secret-store-rules] rule)
-  injection:             none
-  consent:               none
-  proxy reads it freely: yes, as every program you run can
+  store:        keychain
+  kept in:      the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item
+  sent to:      nowhere: no [secret-store-rules] rule names it
+  sent as:      -
+  action:       not set
+  proxy access: yes, as every program you run can
 "
         );
 
@@ -2174,8 +2190,8 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "  service:               anthropic-api-key, and its rule sends the secret only to the service's hosts, in the service's header",
-                "  service:               linear-api-key, and its rule differs from the service: it adds a host, or sends the secret in another form",
+                "  service:      anthropic-api-key, and its rule sends the secret only to the service's hosts, in the service's header",
+                "  service:      linear-api-key, and its rule differs from the service: it adds a host, or sends the secret in another form",
             ],
             "github's secret is a sign-in, so its item gets no row"
         );
@@ -2333,25 +2349,25 @@ mod tests {
         }
         let expected = format!(
             "claude
-  store:                 keychain
-  authorities:           api.anthropic.com
-  injection:             header Authorization, prefix \"Bearer \"
-  consent:               ask
-  proxy reads it freely: yes, {p}
+  store:        keychain
+  sent to:      api.anthropic.com
+  sent as:      header Authorization, prefix \"Bearer \"
+  action:       ask
+  proxy access: yes, {p}
 
 linear
-  store:                 keychain
-  authorities:           none (no [secret-store-rules] rule)
-  injection:             none
-  consent:               none
-  proxy reads it freely: yes, {p}
+  store:        keychain
+  sent to:      nowhere: no [secret-store-rules] rule names it
+  sent as:      -
+  action:       not set
+  proxy access: yes, {p}
 
 sentry
-  store:                 keychain
-  authorities:           none (no [secret-store-rules] rule)
-  injection:             none
-  consent:               none
-  proxy reads it freely: no
+  store:        keychain
+  sent to:      nowhere: no [secret-store-rules] rule names it
+  sent as:      -
+  action:       not set
+  proxy access: no
 ",
             p = proxy.display()
         );
@@ -2372,11 +2388,7 @@ sentry
         for value in ["sk-ant-one", "lin-two", "sen-three"] {
             assert!(!out.contains(value), "{out}");
         }
-        assert_eq!(
-            out.matches("proxy reads it freely: unknown\n").count(),
-            3,
-            "{out}"
-        );
+        assert_eq!(out.matches("proxy access: unknown\n").count(), 3, "{out}");
         let last = out.lines().last().unwrap();
         assert!(
             last.starts_with(

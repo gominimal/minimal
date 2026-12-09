@@ -842,6 +842,11 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         Some(minimal::Command::Host(minimal::HostArgs {
             command: minimal::HostCommand::Show(args),
         })) => args.output.is_some(),
+        // gominimal/minimal#4006: a `min host list -o json` failure is one
+        // `min/v1/error` object.
+        Some(minimal::Command::Host(minimal::HostArgs {
+            command: minimal::HostCommand::List(args),
+        })) => args.output.is_some(),
         // `min ls --json` and `min ls -o json` write `min box list --all -o
         // json`'s array, so a failure is its error object too.
         Some(minimal::Command::Ls(args)) => {

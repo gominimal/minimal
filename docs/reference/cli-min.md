@@ -1068,8 +1068,10 @@ min type show <NAME> [-o json|yaml|toml]
 built-in types `session`, `task` and `box`, and each type of the project's
 `[box_types]` in `minimal.toml`. `box` is the type of a `[boxes.<name>]` entry
 that sets no `type`, and `min type show box` lists no default and no
-constraint. Each row shows the type's source, `builtin` or `project`, the
-type it extends, and the built-in type at the end of its chain.
+constraint. Each row shows the type's source, `built-in` or `project`, the
+type it extends, and the built-in type at the end of its chain. A built-in
+type extends nothing, so its `EXTENDS` cell is empty. `-o json` writes the
+source as `builtin`.
 
 `min type show <NAME>` shows one type. It shows the type that it extends,
 and the chain of types from the built-in type to this type. It lists each
@@ -1336,6 +1338,18 @@ The default is yes. It does not ask on a host that needs nothing. If you
 decline, or there is no terminal, it prints
 ``run `min finalize-install` when you're ready``.
 
+### `host list` (alias: `ls`)
+
+```
+min host list [-o json]
+```
+
+Lists the hosts on this computer, with each host's provider and state. The
+state is `running`, `stopped` or `not responding`. Each named VM that you
+start with `--vm` is a host of its own, such as `dev.local-minvmd0`.
+`-o json` writes one JSON array of `min/v1/host` objects, each with the
+host's `name`, `provider` and `state`.
+
 ### `host show`
 
 ```
@@ -1492,8 +1506,10 @@ current and the new fields and replaces the rule only when you answer yes.
 the command refuses and changes nothing.
 
 `min secret list` prints each stored secret and its store. It shows the
-secret's rule: the authorities, the injection form and the consent `action`.
-It also says whether the proxy reads the secret without a prompt. It never
+secret's rule: `sent to`, the hosts in the rule's `authorities`, `sent as`,
+how the proxy adds the value to a request, and `action`, the rule's
+`action`. `proxy access` says whether the Box Egress Proxy reads the secret
+without a prompt. It never
 prints a value. A secret named for a stored-secret service gets a `service:`
 row. The row says whether the rule sends the value only to the service's
 hosts, in the service's form.

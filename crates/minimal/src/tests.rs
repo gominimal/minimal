@@ -10546,24 +10546,52 @@ async fn host_list_name_and_state() {
         .listen_on_uds(&state.path().join("providers/local-minimald0/ssh.sock"))
         .await;
     stale_socket(&state.path().join("providers/local-minvmd0/ssh.sock"));
+    // gominimal/minimal#4006: the VM host daemon's audit log directory
+    // sits beside its socket, and it is no VM.
+    std::fs::create_dir_all(state.path().join("providers/local-minvmd0/audit")).unwrap();
 
     let mut out = Vec::new();
-    cmd::hosts::cmd_host_list(&host_globals(state.path()), &mut out)
-        .await
-        .expect("host list runs");
+    cmd::hosts::cmd_host_list(
+        &host_globals(state.path()),
+        &crate::HostListArgs { output: None },
+        &mut out,
+    )
+    .await
+    .expect("host list runs");
     let text = String::from_utf8(out).unwrap();
     assert_eq!(
         text,
-        "HOST             PROVIDER       STATE\n\
-         local0           local          running\n\
-         local-minvmd0    local-minvmd   stopped\n"
+        "HOST           PROVIDER      STATE\n\
+         local0         local         running\n\
+         local-minvmd0  local-minvmd  stopped\n"
     );
+
+    // `-o json`: one array of `min/v1/host` objects.
+    let mut out = Vec::new();
+    cmd::hosts::cmd_host_list(
+        &host_globals(state.path()),
+        &crate::HostListArgs {
+            output: Some(crate::HostListOutputFormat::Json),
+        },
+        &mut out,
+    )
+    .await
+    .expect("host list -o json runs");
+    let json: serde_json_lenient::Value = serde_json_lenient::from_slice(&out).unwrap();
+    assert_eq!(json[0]["schema"], "min/v1/host");
+    assert_eq!(json[0]["name"], "local0");
+    assert_eq!(json[1]["state"], "stopped");
+    assert_eq!(json.as_array().map(Vec::len), Some(2), "{json}");
 
     let empty = tempfile::tempdir().unwrap();
     let mut out = Vec::new();
-    cmd::hosts::cmd_host_list(&host_globals(empty.path()), &mut out)
-        .await
-        .expect("host list runs with no host");
+    cmd::hosts::cmd_host_list(
+        &host_globals(empty.path()),
+        &crate::HostListArgs { output: None },
+        &mut out,
+    )
+    .await
+    .expect("host list runs with no host");
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "No local host on this machine yet.\n"
@@ -10602,7 +10630,12 @@ async fn host_list_name_and_state_notes_unread_vms() {
         return;
     }
     let mut out = Vec::new();
-    let listed = cmd::hosts::cmd_host_list(&host_globals(state.path()), &mut out).await;
+    let listed = cmd::hosts::cmd_host_list(
+        &host_globals(state.path()),
+        &crate::HostListArgs { output: None },
+        &mut out,
+    )
+    .await;
     let shown = cmd::hosts::cmd_host_show(
         &host_globals(state.path()),
         &crate::cli::HostShowArgs {
@@ -10615,10 +10648,7 @@ async fn host_list_name_and_state_notes_unread_vms() {
     restore();
     listed.expect("host list runs");
     let text = String::from_utf8(out).unwrap();
-    assert!(
-        text.contains("\nlocal-minvmd0    local-minvmd   "),
-        "{text}"
-    );
+    assert!(text.contains("\nlocal-minvmd0  local-minvmd  "), "{text}");
     assert!(
         text.contains("The named VMs of local-minvmd0 are not listed, because"),
         "{text}"
@@ -11257,15 +11287,17 @@ async fn hosts_and_providers_end_to_end() {
         );
 
         // `min host list`: both hosts run.
-        let list = async |out: &mut Vec<u8>| cmd::hosts::cmd_host_list(&global, out).await;
+        let list = async |out: &mut Vec<u8>| {
+            cmd::hosts::cmd_host_list(&global, &crate::HostListArgs { output: None }, out).await
+        };
         let exit = run_host_command(&mut runs, "min host list", list).await;
         let transcript = box_transcript(&runs);
         assert_eq!(exit, 0, "{transcript}");
         assert_eq!(
             runs[1].stdout,
-            "HOST             PROVIDER       STATE\n\
-             local0           local          running\n\
-             local-minvmd0    local-minvmd   running\n",
+            "HOST           PROVIDER      STATE\n\
+             local0         local         running\n\
+             local-minvmd0  local-minvmd  running\n",
             "{transcript}"
         );
 
@@ -25249,9 +25281,11 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         ["NAME", "SOURCE", "EXTENDS", "BUILT-IN", "TYPE"],
         "{text}"
     );
+    // gominimal/minimal#4006: a built-in type reads `built-in` and extends
+    // nothing, so its EXTENDS cell is empty.
     let mut expected: Vec<Vec<&str>> = mfile::expand::EXPANDABLE_ROOTS
         .iter()
-        .map(|t| vec![*t, "builtin", "-", *t])
+        .map(|t| vec![*t, "built-in", *t])
         .collect();
     expected.push(vec!["base", "project", "session", "session"]);
     expected.push(vec!["rust-dev", "project", "base", "session"]);
@@ -26478,10 +26512,7 @@ async fn spec_type_init_end_to_end() {
         .map(|line| line.split_whitespace().collect())
         .collect();
     for builtin in mfile::expand::EXPANDABLE_ROOTS {
-        assert!(
-            rows.contains(&vec![builtin, "builtin", "-", builtin]),
-            "{ran}"
-        );
+        assert!(rows.contains(&vec![builtin, "built-in", builtin]), "{ran}");
     }
     assert!(
         rows.contains(&vec!["rust-dev", "project", "session", "session"]),

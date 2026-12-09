@@ -1063,7 +1063,7 @@ pub enum HostCommand {
     /// The state is running, stopped or not responding. Each named VM that
     /// you start with --vm is a host of its own, such as dev.local-minvmd0.
     #[command(visible_alias = "ls")]
-    List,
+    List(HostListArgs),
     /// Show a host's provider, state, socket and daemon version
     ///
     /// The socket is the one that min connects to for this host.
@@ -1074,6 +1074,22 @@ pub enum HostCommand {
     /// with the daemon. A host that is not running stays as it is, and min
     /// exits 0.
     Stop(HostStopArgs),
+}
+
+// BCLI-047: `min host list`.
+#[derive(Debug, Args)]
+pub struct HostListArgs {
+    /// The format to write the hosts in (default: a table)
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<HostListOutputFormat>,
+}
+
+/// The rendering `min host list` writes, beside the table default.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum HostListOutputFormat {
+    /// One JSON array of `min/v1/host` objects, each with the host's name,
+    /// provider and state
+    Json,
 }
 
 // BCLI-048: `min host show <host>`.

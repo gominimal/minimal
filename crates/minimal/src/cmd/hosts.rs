@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::output::{self, ObjectType, OutputMode, Rendered};
 use crate::client;
-use crate::{GlobalArgs, HostShowArgs, HostStopArgs, Provider, ProviderListArgs};
+use crate::{GlobalArgs, HostListArgs, HostShowArgs, HostStopArgs, Provider, ProviderListArgs};
 
 /// The hint `--provider local-minimald` prints on stderr after the command
 /// ends (BCLI-046).
@@ -442,6 +442,15 @@ fn named_vms(host_dir: &Path, instance: u32) -> std::io::Result<Vec<LocalHost>> 
         if vm == paths::DEFAULT_VM_NAME || paths::validate_vm_name(&vm).is_err() {
             continue;
         }
+        // The VM host daemon keeps its admission audit log in `audit` in
+        // the same directory. That directory holds no VM: a VM's directory
+        // holds its socket or its lock (gominimal/minimal#4006).
+        if vm == HOST_AUDIT_DIR
+            && !entry.path().join(paths::SSH_SOCK_FILE).exists()
+            && !entry.path().join(paths::MINVMD_LOCK_FILE).exists()
+        {
+            continue;
+        }
         // The ssh host alias, `<vm>.local-minvmd<N>`: the name `min box
         // list` prints for the same host, and one no other host can have.
         let Some(name) = paths::ssh_host_alias(&entry.path()) else {
@@ -458,6 +467,10 @@ fn named_vms(host_dir: &Path, instance: u32) -> std::io::Result<Vec<LocalHost>> 
     }
     Ok(vms)
 }
+
+/// The directory a VM host daemon keeps its admission audit log in, beside
+/// its sockets (`minvmd`'s `audit/box-admissions.log`).
+const HOST_AUDIT_DIR: &str = "audit";
 
 /// One line for each VM host whose named VMs were not read: the host, the
 /// directory that could not be read, and why. `min host list` prints them
@@ -539,14 +552,45 @@ pub struct HostRow {
 impl Rendered for HostRow {
     const TYPE: ObjectType = ObjectType::Host;
     fn text(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        write_host_table(out, std::slice::from_ref(self))
+    }
+}
+
+/// Writes `rows` as the `min host list` table: `HOST`, `PROVIDER` and
+/// `STATE`, each column as wide as its widest cell, so a long host name
+/// never pushes a row out of line (gominimal/minimal#4006).
+///
+/// # Errors
+///
+/// `out` fails.
+pub fn write_host_table(out: &mut dyn Write, rows: &[HostRow]) -> std::io::Result<()> {
+    let name_width = rows
+        .iter()
+        .map(|row| row.name.chars().count())
+        .chain(["HOST".len()])
+        .max()
+        .unwrap_or_default();
+    let provider_width = rows
+        .iter()
+        .map(|row| row.provider.len())
+        .chain(["PROVIDER".len()])
+        .max()
+        .unwrap_or_default();
+    writeln!(
+        out,
+        "{:<name_width$}  {:<provider_width$}  STATE",
+        "HOST", "PROVIDER"
+    )?;
+    for row in rows {
         writeln!(
             out,
-            "{:<16} {:<14} {}",
-            self.name,
-            self.provider,
-            self.state.label()
-        )
+            "{:<name_width$}  {:<provider_width$}  {}",
+            crate::human_output::escape_controls(&row.name),
+            row.provider,
+            row.state.label()
+        )?;
     }
+    Ok(())
 }
 
 /// `min host show <host>`.
@@ -611,10 +655,19 @@ impl Rendered for ProviderRow {
 /// # Errors
 ///
 /// The state directory cannot be read, or `out` fails.
-pub async fn cmd_host_list(global: &GlobalArgs, out: &mut dyn Write) -> anyhow::Result<()> {
+pub async fn cmd_host_list(
+    global: &GlobalArgs,
+    args: &HostListArgs,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
     let hosts = local_hosts(global.minimal_dir.as_deref())?;
+    let json = args.output == Some(crate::HostListOutputFormat::Json);
     if hosts.is_empty() {
-        writeln!(out, "No local host on this machine yet.")?;
+        if json {
+            output::write_objects(out, OutputMode::Json, &Vec::<HostRow>::new())?;
+        } else {
+            writeln!(out, "No local host on this machine yet.")?;
+        }
         return Ok(());
     }
     // Probe every host at once, so N unresponsive hosts cost one
@@ -629,8 +682,11 @@ pub async fn cmd_host_list(global: &GlobalArgs, out: &mut dyn Write) -> anyhow::
             state,
         })
         .collect();
-    writeln!(out, "{:<16} {:<14} STATE", "HOST", "PROVIDER")?;
-    output::write_objects(out, OutputMode::Text, &rows)?;
+    if json {
+        output::write_objects(out, OutputMode::Json, &rows)?;
+        return Ok(());
+    }
+    write_host_table(out, &rows)?;
     for note in unread_vm_notes(&hosts) {
         writeln!(out, "{note}")?;
     }
@@ -1236,5 +1292,43 @@ mod default_provider_tests {
         if let Err(error) = kvm_usable_at(Path::new(KVM_DEVICE)) {
             assert_ne!(error.raw_os_error(), Some(nix::libc::EINVAL), "{error}");
         }
+    }
+
+    fn host_rows() -> Vec<HostRow> {
+        vec![
+            HostRow {
+                name: "local-minvmd0".into(),
+                provider: LocalProvider::LocalMinvmd.name(),
+                state: HostState::Running,
+            },
+            HostRow {
+                name: "a-long-vm-name.local-minvmd0".into(),
+                provider: LocalProvider::LocalMinvmd.name(),
+                state: HostState::Stopped,
+            },
+        ]
+    }
+
+    /// gominimal/minimal#4006: a long host name widens its column, so the
+    /// PROVIDER and STATE columns stay in line on every row.
+    #[test]
+    fn host_list_columns_fit_long_names() {
+        let mut out = Vec::new();
+        write_host_table(&mut out, &host_rows()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "HOST                          PROVIDER      STATE\n\
+             local-minvmd0                 local-minvmd  running\n\
+             a-long-vm-name.local-minvmd0  local-minvmd  stopped\n"
+        );
+    }
+
+    /// gominimal/minimal#4006: `min host list -o json`, byte for byte.
+    #[test]
+    fn json_output_fixture_host_list() {
+        let mut out = Vec::new();
+        output::write_objects(&mut out, OutputMode::Json, &host_rows()).unwrap();
+        crate::cmd::output::json_fixtures::assert_fixture("host-list.json", &out);
     }
 }

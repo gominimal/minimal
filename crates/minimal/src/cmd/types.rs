@@ -102,39 +102,56 @@ pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     rows
 }
 
-/// Write the rows of `min type list` as a table.
+/// Write the rows of `min type list` as a table: `NAME`, `SOURCE`
+/// (`built-in` or `project`), `EXTENDS` and `BUILT-IN TYPE`, each column
+/// as wide as its widest cell. A built-in type extends nothing, so its
+/// `EXTENDS` cell is empty.
 ///
 /// # Errors
 /// The writer's error.
 pub fn write_type_list(out: &mut dyn Write, rows: &[TypeRow]) -> std::io::Result<()> {
-    let width = rows
+    let header = ["NAME", "SOURCE", "EXTENDS", "BUILT-IN TYPE"];
+    let cells: Vec<[String; 4]> = rows
         .iter()
-        .map(|r| printable(&r.name).len())
-        .chain(["NAME".len()])
-        .max()
-        .unwrap_or_default();
-    let parent_width = rows
-        .iter()
-        .map(|r| printable(r.extends.as_deref().unwrap_or("-")).len())
-        .chain(["EXTENDS".len()])
-        .max()
-        .unwrap_or_default();
-    writeln!(
-        out,
-        "{:<width$}  {:<7}  {:<parent_width$}  BUILT-IN TYPE",
-        "NAME", "SOURCE", "EXTENDS"
-    )?;
-    for row in rows {
-        writeln!(
-            out,
-            "{:<width$}  {:<7}  {:<parent_width$}  {}",
-            printable(&row.name),
-            row.source.as_str(),
-            printable(row.extends.as_deref().unwrap_or("-")),
-            row.root,
-        )?;
+        .map(|row| {
+            [
+                printable(&row.name).into_owned(),
+                source_words(row.source).to_owned(),
+                printable(row.extends.as_deref().unwrap_or("")).into_owned(),
+                row.root.clone(),
+            ]
+        })
+        .collect();
+    let mut widths = header.map(|cell| cell.chars().count());
+    for row in &cells {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let line = |cells: [&str; 4]| {
+        let mut text = String::new();
+        for (index, (cell, width)) in cells.iter().zip(widths).enumerate() {
+            text.push_str(cell);
+            if index + 1 < cells.len() {
+                text.push_str(&" ".repeat(width - cell.chars().count() + 2));
+            }
+        }
+        text
+    };
+    writeln!(out, "{}", line(header))?;
+    for row in &cells {
+        writeln!(out, "{}", line([&row[0], &row[1], &row[2], &row[3]]))?;
     }
     Ok(())
+}
+
+/// The source as the table writes it. `-o` keeps [`TypeSource::as_str`].
+fn source_words(source: TypeSource) -> &'static str {
+    match source {
+        TypeSource::Builtin => "built-in",
+        TypeSource::Project => "project",
+        TypeSource::Org => "org",
+    }
 }
 
 impl Rendered for TypeRow {
@@ -807,4 +824,54 @@ pub fn cmd_type_show_in(
     }
     .context("failed to write to stdout")?;
     out.flush().context("failed to write to stdout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// gominimal/minimal#4006: `min type list -o json`, byte for byte, for
+    /// the built-in types and one project type.
+    #[test]
+    fn json_output_fixture_type_list() {
+        let mut rows = type_rows(&BoxTypes::default());
+        rows.push(TypeRow {
+            name: "rust-dev".to_owned(),
+            source: TypeSource::Project,
+            extends: Some("session".to_owned()),
+            root: "session".to_owned(),
+        });
+        let mut out = Vec::new();
+        write_type_rows_as(&mut out, TypeOutputFormat::Json, &rows).unwrap();
+        crate::cmd::output::json_fixtures::assert_fixture("type-list.json", &out);
+    }
+
+    /// gominimal/minimal#4006: the table names a built-in type `built-in`,
+    /// leaves its EXTENDS cell empty, and widens each column to its widest
+    /// cell.
+    #[test]
+    fn type_list_table_is_aligned() {
+        let rows = vec![
+            TypeRow {
+                name: "session".to_owned(),
+                source: TypeSource::Builtin,
+                extends: None,
+                root: "session".to_owned(),
+            },
+            TypeRow {
+                name: "a-long-project-type".to_owned(),
+                source: TypeSource::Project,
+                extends: Some("session".to_owned()),
+                root: "session".to_owned(),
+            },
+        ];
+        let mut out = Vec::new();
+        write_type_list(&mut out, &rows).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "NAME                 SOURCE    EXTENDS  BUILT-IN TYPE\n\
+             session              built-in           session\n\
+             a-long-project-type  project   session  session\n"
+        );
+    }
 }
