@@ -38,15 +38,18 @@ while [ $# -gt 0 ]; do
 done
 if [ -z "$VERSION" ] || [ -z "$REPO" ]; then die "--version and --repo are required"; fi
 
-if latest="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>&1)"; then
+err="$(mktemp)"
+trap 'rm -f "$err"' EXIT
+# gh can warn on stderr when the call succeeds, so only stdout is the tag.
+if latest="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>"$err")"; then
     newest="$(printf '%s\n%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n 1)"
     if [ "$newest" != "$VERSION" ]; then
         echo "::notice::$latest is newer than v$VERSION and keeps the Latest badge" >&2
         echo false
         exit 0
     fi
-elif [[ "$latest" != *"HTTP 404"* ]]; then
-    echo "::error::could not read the Latest release: $latest" >&2
+elif ! grep -q "HTTP 404" "$err"; then
+    echo "::error::could not read the Latest release: $(cat "$err")" >&2
     exit 1
 fi
 echo true

@@ -3,7 +3,8 @@
 # latest-badge_test.sh tests scripts/latest-badge.sh.
 #
 # `gh` is stubbed by prepending a temp dir to PATH: the fake prints the tag in
-# GH_STUB_TAG, or fails with GH_STUB_ERROR. Run directly or via
+# GH_STUB_TAG, or fails with GH_STUB_ERROR. GH_STUB_WARN is written to stderr
+# before a tag. Run directly or via
 # `just test-shell`.
 
 set -euo pipefail
@@ -20,6 +21,9 @@ cat >"$root/bin/gh" <<'EOF'
 if [ -n "${GH_STUB_ERROR:-}" ]; then
     echo "$GH_STUB_ERROR" >&2
     exit 1
+fi
+if [ -n "${GH_STUB_WARN:-}" ]; then
+    echo "$GH_STUB_WARN" >&2
 fi
 echo "${GH_STUB_TAG:?}"
 EOF
@@ -66,6 +70,15 @@ if [[ "$out" == *"v0.8.0 is newer than v0.7.5"* ]]; then
     ok "an older patch says which release keeps the badge"
 else
     bad "an older patch says which release keeps the badge (got '$out')"
+fi
+
+rc=0
+out="$(GH_STUB_TAG=v0.8.0 GH_STUB_WARN="A new release of gh is available: 9.9.9" \
+    "$script" --version 0.8.1 --repo o/r 2>/dev/null)" || rc=$?
+if [ "$rc" -eq 0 ] && [ "$out" = true ]; then
+    ok "a warning from gh does not join the tag"
+else
+    bad "a warning from gh does not join the tag (want rc=0 and 'true'; got rc=$rc and '$out')"
 fi
 
 rc=0
