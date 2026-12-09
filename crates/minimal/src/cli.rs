@@ -81,7 +81,7 @@ pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
 #[command(name = "min", version = version::VERSION, long_version = version::LONG_VERSION)]
 #[command(about = "min runs your coding agent in a box on this computer.")]
 #[command(help_template = TOP_LEVEL_HELP)]
-#[command(subcommand_required = false)]
+#[command(subcommand_required = false, max_term_width = 100)]
 pub struct Cli {
     // Optional: a bare `min` (no subcommand) routes into a session in a
     // terminal, and prints a read-only state report otherwise — see
