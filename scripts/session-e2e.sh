@@ -15237,8 +15237,11 @@ proof_bep_second_box_needs_no_sign_in() {
 # and a host_ip box with no egress section admits every name. The
 # repository is E2E_BEP_PRIVATE_REPO when set, else a public one. A twin task with no grant sees no GH_TOKEN, and
 # with E2E_BEP_PRIVATE_REPO set its `git ls-remote` of that repository
-# fails. The same gates as the second-box proof above record a lane without
-# the proxy as NOT RUN.
+# fails. Only a private repository proves that git used the credential: a
+# public one answers with no credential, so without E2E_BEP_PRIVATE_REPO
+# the credential check, bep_task_run_git_uses_the_credential, is NOT RUN.
+# The same gates as the second-box proof above record a lane without the
+# proxy as NOT RUN.
 proof_bep_task_run_with_a_brokered_secret() {
   echo "::group::GitHub grant task: a task run gets a sealed GH_TOKEN and reaches github.com through the proxy"
   local tb_case=bep_task_run_with_a_brokered_secret
@@ -15300,6 +15303,9 @@ proof_bep_task_run_with_a_brokered_secret() {
     fail
   fi
   echo "e2e-bep-task: GH_TOKEN holds a sealed value (${#tb_value} characters), no plaintext token, git ls-remote of $tb_repo OK"
+  if [ -z "${E2E_BEP_PRIVATE_REPO:-}" ]; then
+    not_run bep_task_run_git_uses_the_credential "no private repository named: a public repository answers git ls-remote with no credential. Set E2E_BEP_PRIVATE_REPO to <owner>/<name>, a private repository the signed-in account can read"
+  fi
 
   (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
     --network host_ip \
