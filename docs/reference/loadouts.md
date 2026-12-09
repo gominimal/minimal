@@ -1,13 +1,13 @@
 ---
 title: Loadouts
-description: "Per-developer loadout reference: the loadout TOML schema, config-directory layout, min CLI flags, client config, and how loadouts compose into sessions."
+description: "Per-developer loadout reference: the loadout TOML schema, config-directory layout, min CLI flags, client config, and how loadouts compose into boxes."
 ---
 
 # Loadouts
 
 A loadout is a per-developer bundle of packages, environment variables, file
 patches, lifecycle hooks, and trusted CA certificates that the [`min` session CLI](./cli-min.md) layers
-into the sessions it activates. The project's
+into the boxes it starts. The project's
 [`minimal.toml`](./minimal-dot-toml.md) describes what every contributor's
 session needs; a loadout carries what *you* want on top (your editor,
 terminal multiplexer, shell config, and dotfiles) so each development
@@ -17,8 +17,8 @@ The `loadout_mode` of a box decides whether it takes loadouts. Sessions are
 `open` by default and apply your loadouts, while tasks are `sealed` by default
 and apply none. An entry of the type `box`, a `[boxes.<name>]` entry with no
 `type`, is `open` by default, as a session is, and `loadout_mode = "sealed"`
-on it applies none. A task entry that sets
-`loadout_mode = "open"` applies your default loadouts, and `--no-loadouts` turns them off for that run. `min`
+on it applies none. A task entry that sets `loadout_mode = "open"` applies
+your default loadouts, and `--no-loadouts` turns them off for that run. `min`
 refuses `--loadout` on a sealed box. A task declares its own
 `packages`, `env_vars` and `patches`, as [Tasks](./tasks.md) describes.
 
@@ -37,8 +37,8 @@ and `$HOME/.config` otherwise. The rule is the same on Linux and macOS. The glob
 `min dirs` prints the resolved loadouts directory.
 
 The two layouts are equivalent in every way but where the bytes sit. Pick the
-second when you want the whole loadout — its definition, the files it
-[ships](#loadout_root), its [hook scripts](#lifecycle_hooks) — to be one
+second when you want the whole loadout (its definition, the files it
+[ships](#loadout_root), its [hook scripts](#lifecycle_hooks)) to be one
 self-contained directory you can put under version control:
 
 ```console
@@ -47,7 +47,7 @@ $ min session start --loadout dev
 ```
 
 Nothing else changes between them, because a loadout's own directory is
-`<config>/minimal/loadouts/<name>/` under both — see
+`<config>/minimal/loadouts/<name>/` under both. See
 [`$LOADOUT_ROOT`](#loadout_root). To migrate an existing loadout, move it
 inside the directory its files already live in:
 
@@ -55,25 +55,25 @@ inside the directory its files already live in:
 $ cd ~/.config/minimal/loadouts && mkdir -p dev && mv dev.toml dev/loadout.toml
 ```
 
-The **filesystem** names the loadout — the filename stem for `<name>.toml`, the
-directory name for `<name>/loadout.toml`:
+The filesystem names the loadout: the filename stem for `<name>.toml`, the
+directory name for `<name>/loadout.toml`.
 
 - Nothing inside the file names it, so renaming the file (or the directory)
   renames the loadout.
 - Names are trimmed and must be usable as a single directory entry: non-empty,
   neither `.` nor `..`, and with no `/`, `\`, or NUL characters. (A dot is only
-  special as the whole name — `dev.v2` is fine.)
+  special as the whole name, so `dev.v2` is fine.)
 - A file that still carries the old `name` field loads anyway, with a
   warning that the field is no longer required. If the declared name
   disagrees with the filename, the warning says so and the filename wins;
   the declared name is discarded.
 - Defining one name in **both** layouts at once is an error, not a
   precedence rule. `min loadout list` names both files and exits non-zero, and
-  so does an activation that selects the name — whichever file lost would
-  otherwise go on looking live while having no effect.
+  so does a start that selects the name. Otherwise the file that lost would
+  look live while having no effect.
 
-The directory is not created automatically; create it and add loadouts in
-either shape to get started.
+When `min` writes the [`default` loadout](#default-loadout), it creates the
+directory if it is missing. Add your own loadouts in either layout.
 
 Two things to know if you do version-control a loadout:
 
@@ -129,8 +129,8 @@ Saved as `<config>/minimal/loadouts/dev.toml`, this is applied with
 
 _Not a field. Comes from the filename_
 
-A loadout is identified by its filename stem — `dev.toml` is the loadout
-`dev` — which is what selection and error messages show.
+A loadout's filename stem identifies it, so `dev.toml` is the loadout
+`dev`. Selection and error messages show that name.
 
 The field itself is obsolete. A file that still declares one loads with a
 warning that it is no longer required, and the filename is used regardless:
@@ -195,8 +195,8 @@ MUXER = { inherit = true }               # inherit from the host env
   variable is dropped from the session (with a warning) rather than failing
   activation, so opportunistically inheriting things like `COLORTERM` is
   safe. `TERM` is not worth inheriting: the daemon sets it from the terminal
-  you attach from and keeps it current, above anything a loadout composes —
-  see [The attached terminal](#attached-terminal).
+  you attach from and keeps it current, above anything a loadout composes.
+  See [The attached terminal](#attached-terminal).
 - `{ inherit = true, default = "..." }` inherits, falling back to `default`
   when the host does not have the variable set.
 
@@ -213,16 +213,15 @@ for the rule on every surface that accepts the form.
 
 #### Retired keys {#retired-var-keys}
 
-A 0.7 loadout sets variables in a `[vars]` table, and names that were not
-POSIX-shaped in a `[[vars_lenient]]` table. Release 0.8 reads `[vars]` as
+An older loadout file sets variables in a `[vars]` table, and names that are
+not POSIX-shaped in a `[[vars_lenient]]` table. `min` reads `[vars]` as
 `[env_vars]`. It reads each `[[vars_lenient]]` entry as `<name> = <value>`
 in `[env_vars]`. Each time it reads one of these keys, the start prints a
 hint that names the loadout file and the change to make.
-`min box spec <entry>` prints the same hint. Release 0.9.0 and later refuse
-both keys with exit code 3 and the same hint. To fix a loadout, rename
+`min box spec <entry>` prints the same hint. To fix a loadout, rename
 `[vars]` to `[env_vars]`.
 
-`[env_vars]` refuses a name that is not POSIX-shaped. So 0.8 refuses a
+`[env_vars]` refuses a name that is not POSIX-shaped. So `min` refuses a
 `[[vars_lenient]]` name such as `A-B` with exit code 3, and the error names
 the variable. Rename the variable to a POSIX-shaped name, such as `A_B`.
 Then update each script and file that reads the old name.
@@ -262,7 +261,7 @@ so list entries only make sense with per-entry dests or glob entries):
   already-resolved variables (declared in `[env_vars]`); referencing an
   undefined name is an error. `$$` is a literal `$`.
 - `$LOADOUT_ROOT` expands to the loadout's own directory, for files you
-  ship beside the loadout itself — see
+  ship beside the loadout itself. See
   [`$LOADOUT_ROOT`](#loadout_root) below.
 - After expansion the path must be absolute; anchor home-relative sources
   with `~/`.
@@ -272,7 +271,7 @@ so list entries only make sense with per-entry dests or glob entries):
   `dir/**/*`: `source = "~/dotfiles"` copies the whole tree. Common
   VCS and dependency directories (`.git`, `.hg`, `.svn`, `CVS`, `.jj`,
   `node_modules`) are excluded by default, and the total size of a
-  plain-directory source is capped at 100 MiB — a larger tree fails the
+  plain-directory source is capped at 100 MiB. A larger tree fails the
   activation rather than being copied silently. Use an explicit glob to
   narrow the copy.
 - `..` components are rejected wherever they appear.
@@ -361,9 +360,9 @@ Details worth knowing:
 
 _Optional_
 
-Each hook groups up to four scripts — `on_activate` when the session is
+Each hook groups up to four scripts: `on_activate` when the session is
 created, `on_destroy` when it is destroyed, `on_attach` when you connect,
-and `on_detach` when you disconnect — and at least one must be present. An
+and `on_detach` when you disconnect. At least one must be present. An
 optional `description` labels the hook. Scripts are either inline or a path
 to a file:
 
@@ -379,8 +378,8 @@ capped at 300; a script that exceeds the cap is rejected when the file is
 parsed.
 
 Scripts run under POSIX `sh` unless they open with a shebang, in which case
-they run under what it names — so a hook can be written in whatever you
-already think in:
+they run under what it names. So you can write a hook in any language
+the session has:
 
 ```toml
 [[lifecycle_hooks]]
@@ -392,16 +391,16 @@ The interpreter must be present *in the session*, and it is handed the
 script on standard input rather than as a file. That covers every shell and
 scripting language in common use; it does not cover one that insists on a
 file argument (`awk -f`). The shebang is parsed the way the kernel parses
-one — the interpreter is the first word, everything after it is a single
-argument (so `#!/usr/bin/env -S python3 -u` works, `-S` and all), and there
+one. The interpreter is the first word, and everything after it is a single
+argument, so `#!/usr/bin/env -S python3 -u` works, `-S` included. There
 is no quoting, so an interpreter path cannot contain spaces. Give an
 absolute path or a bare command for `env` to find: a relative path would
 resolve against the daemon, not the session. Default to POSIX `sh` where you
-can — it is the one interpreter a session is guaranteed to have.
+can. It is the one interpreter every session has.
 
 External script paths must be relative (absolute paths and `..` components
 are rejected at parse time). A loadout's scripts are anchored at the directory
-named after the loadout — so `dev.toml`'s scripts live in `dev/`, and a
+named after the loadout. So `dev.toml`'s scripts live in `dev/`, and a
 `dev/loadout.toml`'s live beside it:
 
 ```
@@ -417,7 +416,7 @@ loadout's scripts and the files it patches in live together.
 
 A script must resolve to a regular file inside that directory. Symlinks are
 rejected rather than followed, at every path component *and at the directory
-itself* — a symlink is the one way a path that passes every other check could
+itself*. A symlink is the one way a path that passes every other check could
 still reach outside the anchor. (This is why a version-controlled loadout
 directory has to be a real checkout rather than a symlink into a dotfiles
 repo.) All of this is checked on your machine before a session is created,
@@ -425,14 +424,14 @@ so a mistyped path fails immediately and names the file.
 
 Hooks from multiple contributors concatenate in declaration order, and run in
 that order for the setup transitions (`on_activate`, `on_attach`) and in
-reverse for the teardown ones (`on_destroy`, `on_detach`) — so a project sets
+reverse for the teardown ones (`on_destroy`, `on_detach`). So a project sets
 up before your loadouts and tears down after them.
 
 They execute inside the running session, sharing its packages, variables,
 files, and network. `on_attach` runs on the terminal you are attached to, so
 its output reaches you and `[ -t 1 ]` is true. The other three have no
-terminal and their output is captured into the daemon log — `on_detach`
-included, because the shell it would have run on is often the very thing
+terminal, and the daemon log captures their output. That includes
+`on_detach`, because the shell it would have run on is often the thing
 that just went away (leaving a session by exiting its shell is a detach).
 
 On top of the session's own variables, each hook is given a few describing
@@ -443,28 +442,27 @@ the run it is part of:
 | `MINIMAL_SESSION_ID` | The session's id. |
 | `MINIMAL_SESSION_NAME` | Its display name. |
 | `MINIMAL_HOOK_EVENT` | The transition: `on_activate`, `on_destroy`, `on_attach`, or `on_detach`. |
-| `MINIMAL_HOOK_SOURCE_KIND` | `loadout` or `project` — for branching. |
+| `MINIMAL_HOOK_SOURCE_KIND` | `loadout` or `project`, for branching. |
 | `MINIMAL_HOOK_SOURCE_NAME` | The loadout's name, or the project's path as you refer to it on your own machine (not the daemon's copy of the tree). |
-| `MINIMAL_HOOK_INDEX` / `MINIMAL_HOOK_COUNT` | Position within this transition's run, 1-based — for logging, e.g. `[2/3]`. |
+| `MINIMAL_HOOK_INDEX` / `MINIMAL_HOOK_COUNT` | Position within this transition's run, 1-based, for logging such as `[2/3]`. |
 
-Each teardown transition runs all of its hooks under a **single shared time
-budget** rather than giving each one its own timeout — `on_detach` and
+Each teardown transition runs all of its hooks under a single shared time
+budget rather than giving each one its own timeout. `on_detach` and
 `on_destroy` get a budget each, not one between them. A session has to stay
 destroyable, and per-script caps alone would let enough hooks add up to hold
 one open. A hook that runs into the end of the budget is cut short and says
-so, and one the budget leaves no room for at all is reported as not run —
-either way the log distinguishes it from a hook that exhausted its own
+so, and one the budget leaves no room for at all is reported as not run.
+Either way the log distinguishes it from a hook that exhausted its own
 `timeout`, and teardown continues.
 
-A failing `on_activate` **fails the activation** — the session does not become
+A failing `on_activate` fails the activation. The session does not become
 attachable, and the error names the hook and what it printed. The other three
 never block their transition: a failing attach, detach, or destroy hook is
 logged and the session carries on. A session must always be attachable and
 always destroyable.
 
-`on_failure` was an earlier spelling that never executed; it has been
-removed. A hook file that still declares it is rejected with an error
-pointing at `on_destroy`.
+`on_failure` is not a transition. A hook that declares it is rejected with
+an error that points at `on_destroy`.
 
 ### `trusted_cas` - CA certificates your boxes trust {#trusted_cas}
 
@@ -532,7 +530,7 @@ applied, the CLI prints `Applying loadouts: <names>` to stderr.
 Activation is also when loadout contents are captured: the files are read
 once, inherited vars are resolved against the host environment, and the
 composed result is what the session runs with. Editing a loadout file
-does not change sessions that already exist. Remove the session with
+does not change boxes that already exist. Remove the box with
 `min box rm --force <box>` and start a new one to pick up the edit.
 
 ## Default loadout {#default-loadout}
@@ -544,7 +542,7 @@ When a session is activated with no loadout flags and an empty
 loadout file. Edit it or delete it like any other.
 
 A start can have no loadout flag and an empty `default_loadouts`. When the
-loadouts directory is then empty, `min` writes `default.toml` there
+loadouts directory then holds no loadout, `min` writes `default.toml` there
 before it resolves the loadouts. `min box spec` does
 the same, so it shows what the start does. `min` never replaces a
 `default` loadout that is already there, and it writes nothing while the
@@ -598,7 +596,7 @@ write_default    = true
 |-----|---------|-------------|
 | `default_loadouts` | `[]` | Loadouts (by filename stem) applied to each new session when no `--loadout`/`--no-loadouts` flag is given |
 | `follow_symlinks` | `false` | Follow symlinks while enumerating loadout patch sources. Turn on when your dotfile tree is a symlink farm (stow, chezmoi) and you want the walk to descend through the links |
-| `write_default` | `true` | Write the [`default` loadout](#default-loadout) to an empty loadouts directory. Set it to `false` to keep the directory empty |
+| `write_default` | `true` | Write the [`default` loadout](#default-loadout) as `default.toml` when the loadouts directory holds no loadout. `min` does this only when you give no loadout flag and `default_loadouts` is empty. It never replaces an existing file. Set it to `false` to stop `min` writing the file |
 
 A missing file is equivalent to the defaults; unknown keys are rejected so
 a typo (`[loadout]` for `[loadouts]`) fails loudly.
@@ -629,9 +627,9 @@ command mode) and its command-mode subcommand keys live under a
 
 `[session-keys]` is client configuration, not a loadout: unlike everything a
 loadout composes, it is never baked into the session on activation. It is
-read fresh on every attach and negotiated per SSH channel, so each client —
-and each machine attaching to a session it didn't create — brings its own
-chord. The section is documented here only because that is where
+read fresh on every attach and negotiated per SSH channel, so each client
+brings its own chord. That includes a machine attaching to a session it
+didn't create. The section is documented here only because that is where
 `config.toml` is described.
 
 ```toml
@@ -646,7 +644,7 @@ forward = "ctrl-]"
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `leader` | `ctrl-]` | The chord that enters command mode, as a logical key name (`"ctrl-]"`, `"ctrl-^"`, `"d"`, …). Rejected loudly at load if termios-special (`ctrl-c`, `ctrl-w`, `ctrl-\`, … — consumed by the line discipline before the app) or wrapping-ambiguous (`ctrl-i` = TAB, `ctrl-m` = CR, …) |
+| `leader` | `ctrl-]` | The chord that enters command mode, as a logical key name (`"ctrl-]"`, `"ctrl-^"`, `"d"`, …). Rejected at load if termios-special (`ctrl-c`, `ctrl-w`, `ctrl-\`, …, which the line discipline consumes before the app) or wrapping-ambiguous (`ctrl-i` = TAB, `ctrl-m` = CR, …) |
 | `bell_on_leader` | `false` | Ring the terminal bell (BEL `0x07`) on entering command mode. The terminal renders it per its own bell config; minimal picks no modality |
 | `subcommands.detach` | `d` | The command-mode key that detaches the channel |
 | `subcommands.forward` | `ctrl-]` | The command-mode key that verbatim-forwards a leader byte down the PTY, to a program in the box that reads it. Defaults to the resolved `leader`, so a double-press forwards |
@@ -658,12 +656,12 @@ single printable ASCII glyph such as `d`. Only `ctrl-` is configurable;
 case-insensitive and `ctrl-` letters normalise to lowercase, since `Ctrl+a`
 and `Ctrl+A` send the same control code. Plain glyphs are case-sensitive.
 
-The leader is negotiated with the daemon per attach channel — sent as env
-vars alongside `MINIMAL_SESSION_ID` — so two clients with different configs on
+The client sends the leader to the daemon per attach channel, as env vars
+alongside `MINIMAL_SESSION_ID`. So two clients with different configs on
 the same session each get their own chord. The daemon re-validates the leader
-as a silent backstop: a chord it rejects is logged and only that field falls
-back to the default — your valid `detach`/`forward` remaps survive — never
-garbling the screen. As with `[loadouts]`, every field
+as a silent backstop. It logs a chord it rejects, and only that field falls
+back to the default. Your valid `detach`/`forward` remaps survive, and the
+screen is not garbled. As with `[loadouts]`, every field
 defaults and unknown keys are rejected, so an old config keeps parsing.
 
 Two caveats on that per-channel model:
@@ -737,24 +735,24 @@ file means an empty policy; a fresh install activates fine without it.
 ## Vars in the attach shell
 
 The interactive shell minted by [`min session attach`](./cli-min.md#session-attach)
-is bash unless a loadout says otherwise — see
+is bash unless a loadout says otherwise. See
 [`SHELL`](#session-shell) below. bash is started as
 `bash --noprofile --rcfile <daemon rc> -i`, so it finds none of its startup
 files on its own: the daemon's rc is the only file it is given. That rc
 installs the [attached terminal](#attached-terminal) hook and then sources
 **your `~/.bashrc`** out of the session home, so a [patched-in](#patches)
-`.bashrc` applies — the same way a patched `.zshrc` or `config.fish` does
+`.bashrc` applies, the same way a patched `.zshrc` or `config.fish` does
 for those shells.
 
-`~/.bashrc`, and nothing else — that is the file bash would read here on
-its own, had `--rcfile` not displaced it. A session shell is an interactive
+The rc sources `~/.bashrc` and nothing else. That is the file bash would
+read here on its own, had `--rcfile` not displaced it. A session shell is an interactive
 **non-login** bash, and the login chain (`~/.bash_profile`,
 `~/.bash_login`, `~/.profile`) belongs to a login shell, which this is not:
 `shopt login_shell` reports off inside it. Those files hold once-per-login
 setup, so running them here would be a thing bash does nowhere else.
 
 If your bash setup lives in `~/.bash_profile`, point the patch at
-`.bashrc` — a patch names its own destination, so the file's name on your
+`.bashrc`. A patch names its own destination, so the file's name on your
 host doesn't have to be the name it lands under:
 
 ```toml
@@ -813,7 +811,7 @@ SHELL = "/usr/bin/fish"
 ```
 
 Only the file name is read, so a value carried over from your host
-(`/opt/homebrew/bin/fish`, a Nix store path) still works — the path
+(`/opt/homebrew/bin/fish`, a Nix store path) still works. The path
 itself names a filesystem the session does not have. Five shells are
 supported, each because the session can install it *and* the daemon ships
 it an [attached terminal](#attached-terminal) hook:
@@ -821,7 +819,7 @@ it an [attached terminal](#attached-terminal) hook:
 | `SHELL` | Package to install |
 |---|---|
 | `bash` | `bash` (always present) |
-| `sh` | `bash` — it ships `sh` as a POSIX-mode symlink, so this needs nothing |
+| `sh` | `bash`, which ships `sh` as a POSIX-mode symlink, so this needs nothing |
 | `zsh` | `zsh` |
 | `fish` | `fish` |
 | `nu` | `nushell` |
@@ -839,9 +837,9 @@ you is part of the declaration. A project sets it the same way through its
 Four things worth knowing:
 
 - **Every shell reads your startup file.** zsh, fish, and nushell find
-  theirs in the session home — which is where [patches](#patches) land —
-  on their own; bash is handed none of its own files, so the daemon's rc
-  sources yours for it ([above](#vars-in-the-attach-shell)). The one
+  theirs on their own in the session home, which is where
+  [patches](#patches) land. bash is handed none of its own files, so the
+  daemon's rc sources yours for it ([above](#vars-in-the-attach-shell)). The one
   exception is `sh`, whose startup file *is* `$ENV` by POSIX rule, and
   `$ENV` is the daemon's.
 - **The shell is chosen once**, at the attach that mints the session
@@ -854,47 +852,47 @@ Four things worth knowing:
   you set in `[env_vars]` always wins, in whatever syntax you wrote it.
 - **The banner does not follow.** The orientation banner rides
   `PROMPT_COMMAND`, which is bash's; a fish or nushell session simply
-  doesn't print it. `TERM` refresh *does* work in all five — that is what
-  the daemon's hooks are for.
+  doesn't print it. `TERM` refresh *does* work in all five, because the
+  daemon installs a hook for each.
 
 ### The attached terminal {#attached-terminal}
 
 A session shell is spawned once and outlives the terminals that attach to
-it, so `TERM` — a fact about *the terminal currently attached* — cannot
-live in its environment alone. The shell may have been minted for a
+it. `TERM` is a fact about *the terminal currently attached*, so it cannot
+live in the shell's environment alone. The shell may have been minted for a
 different terminal, or for no terminal at all: a lifecycle hook or an exec
 brings the sandbox up the same way an attach does.
 
 **Nothing is required of a loadout or a project for this to work.** The
 daemon publishes the current terminal's facts on every attach, and installs
 the hook that re-reads them into every session rootfs, for every shell it
-supports. This is deliberately not carried by a `[env_vars]` entry: an
-environment variable is composed, so a loadout could replace it — and the
-MOTD recipe above unsets `PROMPT_COMMAND` outright — which would leave the
-session's `TERM` depending on whether an author knew to preserve it.
+supports. No `[env_vars]` entry carries it. An environment variable is
+composed, so a loadout could replace it, and the MOTD recipe above
+replaces `PROMPT_COMMAND`. The session's `TERM` would then depend on
+whether an author knew to preserve it.
 
 The published files, rewritten on each attach (edits to them are lost):
 
 | Var | File | Read by |
 |---|---|---|
-| `MINIMAL_ATTACH_ENV` | `~/.local/state/minimal/attach-env.sh` | bash, zsh — POSIX `export TERM='…'` |
-| `MINIMAL_ATTACH_ENV_FISH` | `~/.local/state/minimal/attach-env.fish` | fish — `set -gx TERM '…'` |
-| `MINIMAL_ATTACH_ENV_JSON` | `~/.local/state/minimal/attach-env.json` | nushell — data, not a script |
+| `MINIMAL_ATTACH_ENV` | `~/.local/state/minimal/attach-env.sh` | bash, zsh: POSIX `export TERM='…'` |
+| `MINIMAL_ATTACH_ENV_FISH` | `~/.local/state/minimal/attach-env.fish` | fish: `set -gx TERM '…'` |
+| `MINIMAL_ATTACH_ENV_JSON` | `~/.local/state/minimal/attach-env.json` | nushell: data, not a script |
 
 `ENV` is also set, to a daemon-owned file that sources the POSIX form at
-shell startup — see [Other POSIX shells](#attached-terminal-posix).
+shell startup. See [Other POSIX shells](#attached-terminal-posix).
 
 The variables are there for anything you want to script against. The hooks
 themselves do not read them: each hard-codes the path, so a composition
 that happens to set a variable of that name cannot redirect the refresh.
 
 The hooks live at each shell's own vendor/system integration point, inside
-the rootfs rather than the session home — so a loadout patch cannot collide
+the rootfs rather than the session home. So a loadout patch cannot collide
 with one:
 
 | Shell | Hook location | At the prompt | Before a command |
 |---|---|---|---|
-| bash | the rc the session shell is started with (`--rcfile`) | — | `DEBUG` trap |
+| bash | the rc the session shell is started with (`--rcfile`) | none | `DEBUG` trap |
 | zsh | `/etc/zsh/zshrc` | `precmd` | `preexec` |
 | fish | `/usr/share/fish/vendor_conf.d/` | `fish_prompt` event | `fish_preexec` event |
 | nushell | `/usr/share/nushell/vendor/autoload/` | `pre_prompt` | `pre_execution` |
@@ -902,7 +900,7 @@ with one:
 Two hooks, because they answer different questions. The prompt one keeps a
 shell that is sitting idle current. The pre-execution one matters when you
 re-attach: the prompt on your screen was drawn *before* you detached, and
-it has already fired its prompt hook — so without a hook that runs before
+it has already fired its prompt hook. Without a hook that runs before
 the command, the first thing you type at that restored prompt would still
 see the terminal you had last time, and only the *next* prompt would catch
 up. bash's `DEBUG` trap covers both cases on its own.
@@ -910,9 +908,9 @@ up. bash's `DEBUG` trap covers both cases on its own.
 bash uses a trap rather than `PROMPT_COMMAND` for the same reason the
 mechanism is not a var at all: `PROMPT_COMMAND` is composed, and the MOTD
 recipe unsets it. A trap is shell state, which nothing in a composition can
-reach. Your own `~/.bashrc` can, though — the same rc sources it, right
-after setting the trap — so a `DEBUG` trap you install there replaces this
-one; have your trap call `__minimal_attach_env` to keep the refresh.
+reach. Your own `~/.bashrc` can, because the same rc sources it right
+after it sets the trap. So a `DEBUG` trap you install there replaces this
+one. Have your trap call `__minimal_attach_env` to keep the refresh.
 
 #### Other POSIX shells {#attached-terminal-posix}
 
@@ -922,8 +920,8 @@ defines is `$ENV`: an interactive shell expands it and sources that file at
 **startup**. The daemon points `ENV` at a file of its own
 (`/usr/share/minimal/attach-env-posix.sh`) which sources the published
 POSIX form, so any such shell starts with the terminal that is current at
-that moment — including one started from a parent whose own value was
-stale.
+that moment. That includes a shell started from a parent whose own value
+was stale.
 
 What these shells cannot do is *refresh*. POSIX has no per-prompt or
 per-command hook, and none can be built: `PS1` expansion cannot change the
@@ -937,12 +935,12 @@ ways out, either of which is a one-liner:
 exec sh                   # or just start a new one
 ```
 
-ksh93 is the exception in this family — its `PS1.get` discipline function
-is a genuine per-prompt hook — but the daemon does not install one, so ksh93
+ksh93 is the exception in this family, because its `PS1.get` discipline
+function is a per-prompt hook. The daemon does not install one, so ksh93
 behaves like the rest here.
 
-Anything the daemon itself runs inside the session — an exec, a lifecycle
-hook — gets the current terminal's facts applied directly, above the
+Anything the daemon itself runs inside the session (an exec, a lifecycle
+hook) gets the current terminal's facts applied directly, above the
 composed vars, without any of this.
 
 ### Orientation banner {#orientation-banner}
@@ -967,7 +965,7 @@ commands that add and find packages:
 
 The detach line drops the `min init` pointer when the session workspace
 has a `minimal.toml` (either layout, `minimal.toml` or
-`.minimal/minimal.toml`) — the template tests the workspace root
+`.minimal/minimal.toml`). The template tests the workspace root
 (`/workbench`) in-shell at the moment it prints, so the clause reflects
 the session's actual filesystem: it stays correct when an activation
 skipped the file upload, and disappears after an in-session `min init`
@@ -989,7 +987,7 @@ travels from the client as a first-class field on the composition
 cannot collide with either.
 
 Because the trigger lives in the baseline layer, a loadout that sets its
-own `PROMPT_COMMAND` replaces the banner cleanly — and can interpolate
-the same `$MINIMAL_*` vars in its own MOTD. It carries no obligation beyond
-the banner — the [attached terminal's](#attached-terminal) `TERM` is kept
-current by a daemon-installed shell hook that no composition can reach.
+own `PROMPT_COMMAND` replaces the banner. Its own MOTD can interpolate the
+same `$MINIMAL_*` vars. It carries no obligation beyond the banner. A
+daemon-installed shell hook that no composition can reach keeps the
+[attached terminal's](#attached-terminal) `TERM` current.

@@ -141,7 +141,7 @@ A task takes its `env_vars` from its own entry table, as
 [tasks](./tasks.md) says.
 
 `env_vars` is the key that sets variables, in `minimal.toml` and in a
-loadout file. Release 0.8 reads the 0.7 keys `vars` and `vars_lenient` as
+loadout file. Minimal reads the older keys `vars` and `vars_lenient` as
 `env_vars`, with a hint. See [Legacy tables](#legacy). A name in
 `env_vars` holds only ASCII letters,
 digits and `_`, and does not start with a digit. Any other name fails with
@@ -225,7 +225,7 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
 
   Adding `default = "..."` supplies a fallback and makes the variable
   optional. A loadout spells the bare form the same way but treats it
-  as optional — see
+  as optional. See
   [Where `{ inherit = true }` differs](#inherit-divergence).
 
   Do not pass a token through `env_vars`, because the
@@ -234,7 +234,7 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
 
   One name is read specially: setting `SHELL` to a supported, installed
   shell makes the session's attach shell that shell instead of bash. See
-  [`SHELL` — Which shell an attach starts](./loadouts.md#session-shell) for
+  [`SHELL` in the loadout reference](./loadouts.md#session-shell) for
   the supported shells and the fallback behavior.
 - **`patches`**: `{ source, dest }` rows copying files into the session.
   `dest` is relative to the session user's home directory; `source` resolves
@@ -243,11 +243,11 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   directory; referencing it here fails the activation.
 - **`lifecycle_hooks`**: Scripts declared for session transition points
   (`on_activate`, `on_destroy`, `on_attach`, `on_detach`), run inside the
-  session under POSIX `sh` — or under whatever a leading shebang names, for
-  a hook you would rather write in fish or Python. A project's hooks require
-  the developer to allow-list the project in their
-  [user policy](./user-policy.md) before they will run — a hook is arbitrary
-  code, so the developer must opt in.
+  session under POSIX `sh`, or under the interpreter that a leading shebang
+  names, such as fish or Python. A project's hooks run only after the
+  developer allow-lists the project in their
+  [user policy](./user-policy.md). A hook is arbitrary code, so the
+  developer must opt in.
 - **`hooks_on_resume`**: Set `hooks_on_resume = true` to run the
   `on_activate` hooks again each time a stopped or exited session resumes.
   They run before the `on_attach` hooks of the attach that resumes it. If an
@@ -272,10 +272,10 @@ disagree about everything else:
 |---|---|---|
 | This file's `env_vars`, such as `[defaults.session.env_vars]` | Activation fails: `could not resolve pending var <NAME>` | Supported; the default is used |
 | A loadout's [`[env_vars]`](./loadouts.md#env_vars) | Dropped, with a warning on the terminal; activation continues | Supported; the default is used |
-| A task's [`env_vars`](./tasks.md#env_vars) | The run fails before the session is built | Rejected when the file is parsed — a task's `inherit` takes no `default` |
+| A task's [`env_vars`](./tasks.md#env_vars) | The run fails before the session is built | Rejected when the file is parsed, because a task's `inherit` takes no `default` |
 
 Two things narrow the task row. An `echo` task never builds an environment,
-so it never reads — or fails over — an `env_vars` declaration. And
+so it never reads an `env_vars` declaration or fails over one. And
 `min run <task>` from inside a session takes each `inherit` value from the
 shell in the session that runs the command. The daemon's environment never
 gives a value. `min task run` takes it from your shell.
@@ -372,8 +372,9 @@ The command refuses an entry that does not fit it with exit code 2, before
 any box exists. The error names the setting and the table that set it.
 Where the other command fits the entry, the error names that command.
 
-A `[boxes.<name>]` entry without `type` has no constraints, so its own
-settings decide how it starts:
+A `[boxes.<name>]` entry without `type` has the built-in type `box`. That
+type has no constraints, and its one default is `loadout_mode = "open"`, so
+the entry's own settings decide how it starts:
 
 ```toml
 [boxes.shell]
@@ -385,26 +386,30 @@ bash = "make report"
 ```
 
 `min box start shell` starts the first, and `min box run report` runs the
-second. Such an entry applies your loadouts, as a session does. Set
-`loadout_mode = "sealed"` on the entry to apply none. `min task run` and
-`min session start` refuse such an entry with exit code 4. Only `min box`
-and `min ls` show its box.
+second. An entry of the type `box` applies your loadouts, as a session
+does. Set `loadout_mode = "sealed"` on the entry to apply none.
+`min init <name> --type box` appends a `[boxes.<name>]` entry with
+`type = "box"` and `pty_enabled = true`, so `min box start <name>` starts
+it as written. `min task run` and `min session start` refuse an entry of
+the type `box` with exit code 4. Only `min box` and `min ls` show a box of
+the type `box`.
 
 An entry named `default` takes the name of the session that a project
-without session entries gets. So a `[boxes.default]` entry without `type`
-leaves the project without that session. Such an entry with another name
-leaves that session in place. When a project has no session entry and only
-one entry that `min box start` can start, a bare `min`, and
-`min session start` or `min box start` without an entry name, start that
-entry. `min dash` picks it in its create form too. With two such entries,
-those commands start the session `default`. `min box start <name>` starts
-any entry by name.
+without session entries gets. So a `[boxes.default]` entry of the type
+`box` leaves the project without that session. An entry of the type `box`
+with another name leaves that session in place. When a project has no
+session entry and only one entry that `min box start` can start, a bare
+`min`, and `min session start` or `min box start` without an entry name,
+start that entry. `min dash` picks it in its create form too. With two
+such entries, those commands start the session `default`. `min box start
+<name>` starts any entry by name.
 
-A `[secrets]` grant with a `github:` scope on a `[boxes.<name>]` entry
-without `type` sets `mode` itself. Without it, the command fails with exit
-code 3 and names the grant and its table. The grant that
-`network.uses = ["github"]` derives has `mode = "user"` on every entry, so
-such an entry can use the service as it is.
+The type `box` gives a GitHub grant no `mode`. So a `[secrets]` grant with
+a `github:` scope on an entry of the type `box` sets `mode` itself, such as
+`mode = "user"`. Without it, the command fails with exit code 3 and names
+the grant and its table. The grant that `network.uses = ["github"]` derives
+has `mode = "user"` on every entry, so an entry of the type `box` can use
+the service as it is.
 
 An entry of a `[box_types]` type takes the type's `defaults`, its `network`
 among them. So `min session start` starts an entry whose type extends
@@ -427,8 +432,8 @@ from each layer that sets another value. To start the entry with
 An entry whose type does not resolve is invalid configuration: a start
 refuses it with exit code 3. A `[box_types]` type that does not resolve also
 refuses the start of an entry of any other `[box_types]` type with exit code
-3. An entry of type `session` or `task` still starts when the start names
-it. A start that names no entry and has to count the entries refuses on the
+3. An entry of a built-in type still starts when the start names it. A
+start that names no entry and has to count the entries refuses on the
 broken one.
 A `[boxes.<name>]` entry whose type is `task`, or extends `task`, is a task
 in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
@@ -460,7 +465,10 @@ whose type is `task`, or a type that extends `task`, can set only
 table writes the key flat or under `[io]`. The error names the key, the
 table that set it and the entry's built-in type. `min box spec <name>`
 refuses the entry with the same error. An entry of the type `box` can set
-either value. A start needs `true`, and a run needs `false`.
+either value. An entry of the type `box` that does not set it has
+`pty_enabled = false`. A start needs `true`, and a run needs `false`. A
+`pty_enabled` that is not a boolean fails with exit code 3, and the error
+names the key.
 
 #### `timeout` - How long a box runs {#timeout}
 
@@ -657,7 +665,13 @@ lists the services. The [Box Spec](../guide/glossary.md#box-spec) never holds `u
 `min box spec` shows each host a service added. It names the service and
 the table that lists it in `uses`.
 
-A task entry takes `uses` as a session entry does. The start flag
+A task entry takes `uses` as a session entry does. Its box gets the hosts
+of each service and the secret of each service that holds one. At a
+terminal, `min task run` asks you to approve that secret for the project,
+as `min session start` does. A run that cannot ask, with no terminal or with
+`--no-input`, leaves out a service's secret that no rule allows or denies
+for the project, and prints a note. It keeps the service's hosts. A rule
+that denies the secret fails the run. The start flag
 `--allow-service <NAME>` adds the hosts of one service to a single box,
 as `--allow-dns-hosts` would with each host written out. It adds no secret.
 
@@ -668,16 +682,19 @@ needs it.
 
 For a service that holds a secret, `min` also derives the
 [grant](../guide/glossary.md#grant). The box then uses that secret under the
-service's variable, as if a [`secrets`](#secrets) table declared it. A
+service's variable, as if a [`secrets`](#secrets) table declared it.
+`min box spec` lists that secret and names the service that added it. A
 service such as `claude-code` holds no secret and gives hosts only.
 
 The `github` service, in the box's own `uses` or in a loadout's, adds the
 GitHub token to a box that you create after `min auth login`. A Box Egress
 Proxy must serve the box, as one does on a VM-backed host with `host_ip`
-egress. A task box's command then gets the token too. Without the sign-in or
-the proxy, the box still gets GitHub's hosts and starts. When git in the box
-then needs a GitHub credential, git says how a new box gets one. A grant
-that you declare in [`secrets`](#secrets) still needs the sign-in.
+egress. A task box's command then gets the token too, once a rule or your
+answer at the terminal approves the sign-in for the project. Without the
+sign-in or the proxy, the box still gets GitHub's hosts and starts. When
+git in the box then needs a GitHub credential, git says how a new box gets
+one. A grant that you declare in [`secrets`](#secrets) still needs the
+sign-in.
 
 A box with a grant needs a VM-backed host, because only that host has the
 [Box Egress Proxy](../guide/glossary.md#box-egress-proxy). That is the
@@ -728,12 +745,11 @@ scopes = ["github:user-token"]
 ```
 
 Write `github:user-token`, which grants the whole sign-in. A `github:repo:`
-scope asks to limit the sign-in to fewer repositories. `min` 0.8 cannot
-apply that limit on any host. It refuses every `github:repo:` scope except
-`github:repo:full` with exit code 3, and the error says that the host is not
-enrolled. To accept the whole sign-in for such a grant, set
-`acknowledge_full_breadth_unenrolled = true` under `[secrets]` in your
-`config.toml`. `min` warns about that key in `minimal.toml` and ignores it
+scope asks to limit the sign-in to fewer repositories. `min` refuses every
+`github:repo:` scope except `github:repo:full` with exit code 3, and the
+error says that the host is not enrolled. To accept the whole sign-in for
+such a grant, set `acknowledge_full_breadth_unenrolled = true` under
+`[secrets]` in your `config.toml`. `min` warns about that key in `minimal.toml` and ignores it
 there.
 
 These rules apply to every `secrets` table:
@@ -764,7 +780,7 @@ These rules apply to every `secrets` table:
 
 ### `[box_types.<name>]` - Define your own box types {#box-types}
 
-A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session` and `task`. A project defines its own types in
+A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session`, `task` and `box`. A project defines its own types in
 `[box_types.<name>]`. [Box types](../how-to/box-types.md) walks through one.
 
 ```toml
@@ -963,14 +979,13 @@ Minimal holds is older than `minimum_version`.
 
 ### Legacy tables {#legacy}
 
-Release 0.8 reads these older spellings, each as its new place. Each
-time Minimal reads one, it prints a hint that names the change to make.
-Release 0.9.0 and later refuse each of them with exit code 3 and the same
-hint.
+Minimal reads these older spellings, each as its new place. Each time
+Minimal reads one, it prints a hint that names the change to make.
 
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
+| `profile` under `[defaults]` | no `profile`: list its packages in `packages`, as the paragraph below this table says |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
@@ -987,7 +1002,7 @@ such as `A-B`, fails as the same name in `env_vars` fails. Rename the
 variable to a POSIX-shaped name, such as `A_B`. Then update each script
 and file that reads the old name.
 
-Profiles were removed. A start or `min box spec` of an entry fails with
-exit code 3 when a table that the entry takes its settings from sets
-`profile`. List the packages a box needs in `packages` instead.
+Profiles were removed. A box still starts from a table that sets
+`profile`, and loading the file prints a warning that names the table. List
+the packages a box needs in `packages` instead.
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.

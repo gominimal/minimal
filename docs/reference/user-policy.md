@@ -1,57 +1,59 @@
 ---
 title: User policy
-description: "The user_policy.toml reference: the vars/patches allow-deny-ignore schema, where the file lives, how min gates loadout and project contributions against it, and how interactive prompts write rules back."
+description: "The user_policy.toml reference: the allow, deny and ignore lists for variables, patches and hooks, the credential rules, where the file lives, how min checks loadout and project contributions against it, and how prompts write rules back."
 ---
 
 # User policy
 
-Your **user policy** constrains which environment variables and file patches
-may enter a session. When [`min session start`](./cli-min.md#session-start)
-composes a session, it gathers the variables and patches contributed by your
+Your user policy decides which environment variables and file patches may
+enter a box. When [`min session start`](./cli-min.md#session-start) composes
+a box, it gathers the variables and patches that your
 [loadouts](./loadouts.md) and the project's
-[`minimal.toml`](./minimal-dot-toml.md) and evaluates each against
-`user_policy.toml` before the session finalizes. The policy records these
-decisions once — for example, that variables named `AWS_*` are always rejected,
-or that patches may originate only under `~/.config` — rather than requiring a
-choice on every activation. The allow list does not apply to values specified in your
-loadouts, only the ignore and deny lists do.
+[`minimal.toml`](./minimal-dot-toml.md) contribute. It checks each one
+against `user_policy.toml` before the box starts. This page calls that
+step activation. The policy records a decision once, so you do not choose
+again on every activation. For example, it can reject every variable named
+`AWS_*`, or let patches read only under `~/.config`. The `allow` lists do not
+apply to what your own loadouts contribute. The `deny` and `ignore` lists do.
 
 Only the client enforces the policy, never the daemon (see
 [Domain model](../concepts/domain-model.md#how-a-box-is-put-together)). `min` reads it, and `mip run` reads its
 `[patches]` section for the task it runs. It gates three domains:
 
-- **Variables** — matched by variable **name**.
-- **Patches** — matched by the **source file paths** a patch enumerates on
-  the host (the patch's `dest` is never matched).
-- **Lifecycle hooks** — matched by the **project root path** that declared
+- Variables, matched by variable name.
+- Patches, matched by the source file paths a patch enumerates on the host.
+  The patch's `dest` is never matched.
+- Lifecycle hooks, matched by the root path of the project that declared
   them.
 
-The first two exist to stop a project pulling *your data* into a session. The
-third exists for a different reason: a [lifecycle
-hook](./loadouts.md#lifecycle_hooks) is
-arbitrary code the project asks to run inside your session, so the risk is
-execution rather than disclosure. A project must be allow-listed before any
-hook it declares will run. Hooks declared in your own loadouts are not gated —
-they are your files already.
+The first two stop a project from pulling your data into a box. The third
+has a different reason. A [lifecycle hook](./loadouts.md#lifecycle_hooks) is
+arbitrary code that the project asks to run inside your box, so the risk is
+execution rather than disclosure. A hook that a project declares runs only
+when a `[hooks] allow` rule or your answer at the prompt approves the
+project. Hooks declared in your own loadouts
+are not gated, because they are your own files.
 
 The file can also hold a [`[credential-rules]`](#credential-rules) table,
 which decides whether a box may hold a credential in a project.
 
 A patch is also execution when its `dest` is a file something reads at
-startup. The [session shell](./loadouts.md#session-shell) sources a patched
-`~/.bashrc` (or `~/.zshrc`, `config.fish`) on every attach, so allowing a
-project's patch to such a destination allows that project's code to run in
-your shell: weigh the `dest` as well as the source.
+startup. The [attach shell](./loadouts.md#session-shell) sources a patched
+`~/.bashrc`, `~/.zshrc` or `config.fish` on every attach. If you allow a
+project's patch to such a destination, you allow that project's code to run
+in your shell. Weigh the `dest` as well as the source.
 
-Packages are effectively out of scope. A package cannot supply file
-patches, nor environment variables that carry host data (values inherited from
-your shell), nor lifecycle hooks; because packages cannot transfer host data
-into a session or ask to execute code, the policy's protective purpose does not
-apply to them.
+Packages need little from the policy. A package cannot supply file patches,
+lifecycle hooks, or environment variables that carry host data (values
+inherited from your shell). So a package cannot move host data into a box or
+ask to run code. A variable that a package sets to a fixed value still goes
+through the `[vars]` rules, as [Origin semantics](#origin-semantics)
+describes.
 
 ## Where the policy lives
 
-A single TOML file, beside your client [`config.toml`](./loadouts.md#client-config):
+The policy is one TOML file, beside your client
+[`config.toml`](./loadouts.md#client-config):
 
 ```
 <config>/minimal/user_policy.toml
@@ -62,10 +64,10 @@ A single TOML file, beside your client [`config.toml`](./loadouts.md#client-conf
 [`--config-dir`](./cli-min.md#global-flags) flag overrides the base, and
 `min dirs` prints the resolved config directory.
 
-The file is optional. A missing file is treated as an empty policy — a fresh
-install activates fine without it. Only `NotFound` is silenced: a file that
-exists but can't be read (permissions) or doesn't parse (bad TOML, an invalid
-glob) fails the activation loudly.
+The file is optional. A missing file is an empty policy, so a fresh install
+starts boxes without it. A file that exists but cannot be read (permissions)
+or does not parse (bad TOML, an invalid glob) fails the activation with an
+error.
 
 ## Example
 
@@ -84,9 +86,9 @@ ignore = ["**/.DS_Store"]
 ## Schema
 
 The file has three optional sections, `[vars]`, `[patches]`, and `[hooks]`.
-Each holds three optional keys — `allow`, `deny`, and `ignore` — and each key
-is a list of glob patterns. Every key defaults to empty, so any section or key
-may be omitted; an empty file is a valid empty policy.
+Each holds three optional keys, `allow`, `deny`, and `ignore`, and each key
+is a list of glob patterns. Every key defaults to empty, so you can leave out
+any section or key. An empty file is a valid empty policy.
 The file can also hold a [`[credential-rules]`](#credential-rules) table,
 which has its own keys.
 
@@ -100,15 +102,15 @@ deny = "AWS_*"            # single pattern
 deny = ["~/.ssh/**", "**/*.pem"]   # list of patterns
 ```
 
-### `[vars]` — Environment-variable rules
+### `[vars]` - Environment-variable rules
 
-Patterns match against variable **names** and are standard globs (`*`, `?`,
+Patterns match against variable names and are standard globs (`*`, `?`,
 `[...]`, `**`). They are compiled when the file loads, so a malformed glob
-fails activation immediately with an `invalid glob` error naming the pattern.
+fails activation with an `invalid glob` error naming the pattern.
 
 | Key | Matches names that… |
 |-----|---------------------|
-| `allow` | non-user sources (the project) may set. Loadout-origin vars auto-pass this step — see [Origin semantics](#origin-semantics) |
+| `allow` | non-user sources (the project) may set. Loadout-origin vars auto-pass this step, as [Origin semantics](#origin-semantics) describes |
 | `deny` | no source may set, regardless of origin. An unconditional reject |
 | `ignore` | are silently dropped without prompting, regardless of origin |
 
@@ -119,11 +121,11 @@ deny   = ["AWS_*", "*_TOKEN"]
 ignore = ["_*"]
 ```
 
-### `[patches]` — File-patch rules
+### `[patches]` - File-patch rules
 
-Patterns match against the **source file paths** a patch enumerates on the
+Patterns match against the source file paths a patch enumerates on the
 host, checked per file after the patch's glob is walked. A patch's `dest`
-inside the session is never matched.
+inside the box is never matched.
 
 | Key | Matches source paths that… |
 |-----|----------------------------|
@@ -131,27 +133,28 @@ inside the session is never matched.
 | `deny` | no patch may read from, regardless of origin |
 | `ignore` | are silently dropped without prompting, regardless of origin |
 
-Only the project and your loadouts can contribute patches; packages cannot, so
-in practice this section arbitrates project patches against your loadouts'.
+Only the project and your loadouts can contribute patches. Packages cannot,
+so this section decides project patches and checks your loadouts' patches
+against `deny` and `ignore`.
 
-Patterns are path globs and may use two forms of expansion, resolved against
-the session's already-resolved variables at activation:
+Patterns are path globs. At activation they expand against the box's
+resolved variables:
 
 - A leading `~/` expands to the host home directory.
-- `$NAME` / `${NAME}` references (including `$HOME`) resolve against the
-  session vars; referencing an undefined name fails the activation.
-- `$LOADOUT_ROOT` is **not** available: a policy is yours, not any one
-  loadout's, so there is no loadout for it to name. Referencing it fails the
-  activation. Write the path out, or match with a glob.
+- `$NAME` and `${NAME}` references (including `$HOME`) resolve against the
+  box's variables. A reference to an undefined name fails the activation.
+- `$LOADOUT_ROOT` is not available, because a policy belongs to you and not
+  to any one loadout. A reference to it fails the activation. Write the path
+  out, or match with a glob.
 
-Unlike loadout patch **sources**, a policy pattern need not be absolute — it is
-a matcher, not a walk seed, so a bare `**/*.pem` matches any `.pem` path at any
-depth. Patch patterns are held verbatim and compiled only at expansion time
-(after variable substitution), so a glob that is invalid on its own but valid
-once a `$VAR` is substituted is not rejected up front.
+Unlike a loadout patch source, a policy pattern need not be absolute. It is a
+matcher, not a starting point for a walk, so a bare `**/*.pem` matches any
+`.pem` path at any depth. Patch patterns are stored as written and compiled
+after variable substitution. A glob that is invalid on its own but valid once
+a `$VAR` is substituted is not rejected when the file loads.
 
-Both the resolved target path and, when a patch source traverses a symlink,
-the link path are checked independently; the most restrictive outcome wins.
+When a patch source traverses a symlink, `min` checks the resolved target
+path and the link path on their own. The most restrictive outcome wins.
 
 `mip run` applies this section to the `patch.dir` and `patch.file` entries of
 the task it runs, reading the same file (it has no `--config-dir` flag, so the
@@ -180,12 +183,12 @@ deny   = ["~/.ssh/**", "**/*.pem"]
 ignore = ["**/.DS_Store"]
 ```
 
-### `[hooks]` — Lifecycle-script rules
+### `[hooks]` - Lifecycle-script rules {#hooks--lifecycle-script-rules}
 
-Patterns match the **project root path** that declared the hook — as you refer
-to that project on your own machine, not the daemon's copy of it. The script's
-own contents and any file it names are never matched: this section decides
-*whose* code may run, not which code.
+Patterns match the root path of the project that declared the hook, as you
+refer to that project on your own machine, not the daemon's copy of it. The
+script's contents and any file it names are never matched. This section
+decides whose code may run, not which code.
 
 | Key | Matches project roots whose… |
 |-----|------------------------------|
@@ -193,19 +196,18 @@ own contents and any file it names are never matched: this section decides
 | `deny` | hooks may never run, and whose presence fails the activation |
 | `ignore` | hooks are silently dropped without prompting |
 
-Only the project is arbitrated here. Your loadouts' hooks are your own files
-and run without consulting this section; packages cannot declare hooks at all,
-and any that appear are denied outright.
+This section decides only the project's hooks. Your loadouts' hooks are your
+own files and run without it. Packages cannot declare hooks, and `min` denies
+any package hook that appears.
 
 Patterns expand the same way patch patterns do (`~/`, `$NAME`, `${NAME}`).
-They are globs, so a path containing glob metacharacters must be escaped to
-match itself — the prompt does that for you when you choose a permanent rule,
-which is why a hand-written entry is best kept to a plain path.
+They are globs, so a path that contains glob metacharacters must be escaped
+to match itself. The prompt escapes the path when you choose a permanent
+rule. Keep a hand-written entry to a plain path.
 
-A project matching nothing in this section is **undecided**, not allowed: it
-reaches the prompt, and under `--no-input` it fails the activation with a
-snippet naming the project. Silence is never consent — a hook is arbitrary
-code from someone else.
+A project that matches nothing in this section is undecided, not allowed. It
+reaches the prompt. Under `--no-input` it fails the activation with a snippet
+naming the project, because a hook is arbitrary code from someone else.
 
 ```toml
 [hooks]
@@ -216,41 +218,39 @@ deny  = ["/tmp/**"]
 ## How a contribution is decided
 
 Every variable, every patch source, and every project that declares lifecycle
-hooks is categorized against the relevant section in a fixed precedence:
+hooks is checked against the matching section in a fixed order:
 
-1. **`deny`** — if it matches, the composition fails. Deny takes precedence
-   over every other rule, including `ignore`: an item matched by both `deny`
-   and `ignore` resolves as **denied**, so a would-be rejection cannot be
-   masked by an ignore glob.
-2. **`ignore`** — if it matches, the item is silently dropped from the session
-   (no prompt, no failure).
-3. **allow** — origin-aware, described next.
+1. `deny`: if it matches, the composition fails. `deny` takes precedence over
+   every other rule, including `ignore`. An item that matches both `deny` and
+   `ignore` is denied, so an ignore glob cannot hide a rejection.
+2. `ignore`: if it matches, the item is dropped from the box, with no prompt
+   and no failure.
+3. `allow`: depends on the item's origin, described next.
 
 ### Origin semantics
 
 Every item carries the source that contributed it, and the allow step depends
 on it:
 
-- **User-origin** (items from your own [loadouts](./loadouts.md)) **auto-pass**
-  the allow step — you don't have to allow-list what you declared yourself.
-  They are still subject to `deny` and `ignore`.
-- **Non-user-origin** items must match an `allow` pattern to pass cleanly. If
-  none matches, the item is **undecided** and routes to an interactive prompt
-  (or aborts under `--no-input`, as described below). In practice the non-user
-  contributor is the **project**: it can contribute both gated patches and
-  gated variables. A package can only reach this step with a static-valued
-  variable — its patches and host-inherited variables are dropped before the
-  gate.
+- Items from your own [loadouts](./loadouts.md) pass the allow step without
+  a match. You don't have to allow-list what you declared yourself. `deny`
+  and `ignore` still apply to them.
+- Every other item must match an `allow` pattern to pass. If none matches,
+  the item is undecided and goes to an interactive prompt, or aborts under
+  `--no-input` as described below. In practice the other contributor is the
+  project, which can contribute both patches and variables. A package
+  reaches this step only with a variable set to a fixed value. `min` drops a
+  package's patches and host-inherited variables before the check.
 
-Composing several loadouts does not compose policy — the policy is a single
-file about what you let *other* sources contribute, kept separate from what
-your loadouts themselves contribute.
+Composing several loadouts does not compose policy. The policy is one file
+about what you let other sources contribute, separate from what your
+loadouts contribute.
 
 ## Prompts and writing rules back
 
-When the policy can't decide a non-user-origin item (no `allow`, `deny`, or
-`ignore` match), `min` prompts interactively during activation. Each prompt
-offers six choices:
+When the policy cannot decide an item that did not come from your loadouts
+(no `allow`, `deny`, or `ignore` match), `min` prompts during activation.
+Each prompt offers six choices:
 
 | Choice | Effect |
 |--------|--------|
@@ -261,20 +261,20 @@ offers six choices:
 | Abort activation | Halt, recording nothing |
 | Deny permanent | Halt and append the item to `[…].deny` so future activations reject it before prompting |
 
-The three **permanent** choices edit `user_policy.toml` in place. `min` writes
-the updated file atomically (via a `.tmp` sibling) after backing up the
-previous contents to `user_policy.toml.bak`, then prints `Updated <path>`. If
-the file (or its directory) isn't writable, the permanent choices are hidden
-and only the once/abort actions are offered; a failed save is reported as a
-warning and does not, on its own, fail the activation.
+The three permanent choices edit `user_policy.toml` in place. `min` copies
+the previous contents to `user_policy.toml.bak`, writes the new file through a
+`.tmp` sibling and renames it into place, then prints `Updated <path>`. If the
+file or its directory is not writable, the prompt hides the permanent choices
+and offers only the once and abort choices. A failed save prints a warning
+and does not fail the activation on its own.
 
 ### Non-interactive activation
 
-Under [`--no-input`](./cli-min.md#global-flags), or when stdin/stderr is not a
-TTY (CI, pipes, agents), `min` never prompts. If any item would have required a
-decision, the activation aborts before contacting the daemon and prints a
-ready-to-paste `user_policy.toml` snippet listing what to add. Add the rules
-and re-run. When the policy already decides every item, a non-interactive
+Under [`--no-input`](./cli-min.md#global-flags), or when stdin or stderr is
+not a TTY (CI, pipes, agents), `min` never prompts. If any item needs a
+decision, `min` aborts the activation before the box starts and prints a
+`user_policy.toml` snippet that lists what to add. Add the rules and run the
+command again. When the policy already decides every item, a non-interactive
 activation proceeds normally.
 
 ## Credential rules
@@ -371,18 +371,18 @@ the key. Only the organization configuration keeps `action` in its
 
 ## Interactions and notes
 
-- **Client-only enforcement.** The daemon never sees or runs your policy. `min`
-  resolves and gates contributions before (and, for daemon-surfaced items,
-  during) the activation round-trip; a `deny` match fails on the client.
-- **Captured at activation.** The policy is read once per activation. Editing
-  it does not change sessions that already exist — destroy and re-activate to
-  pick up an edit.
-- **Loadout conflicts.** When two contributors set the same variable name to
-  different values, composition fails; the hint is to add that name to your
-  policy's `ignore` list to drop all contributors of it. See
+- The daemon never sees or runs your policy. `min` checks contributions
+  before the activation request, and checks the items the daemon reports
+  back during it. A `deny` match fails on the client.
+- `min` reads the policy once per activation. An edit does not change boxes
+  that already exist. To pick up an edit, remove the box with
+  `min session rm` and start a new one.
+- When two contributors set the same variable name to different values,
+  composition fails. The hint is to add that name to your policy's `ignore`
+  list, which drops every contributor of it. See
   [Composition, conflicts, and policy](./loadouts.md#composition-conflicts-and-policy).
-- **Diagnostics.** `min` support bundles include a **redacted**
-  `config/user_policy.toml.redacted` copy of the file.
+- `min` support bundles include a redacted copy of the file,
+  `config/user_policy.toml.redacted`.
 - `min` reads all of `user_policy.toml`. `mip run` reads only its
   `[patches]` section. `minimald` and `minvmd` do not read the file, so a
   task the daemon runs may patch in only paths under `~/`, the box's own

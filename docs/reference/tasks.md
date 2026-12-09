@@ -73,8 +73,8 @@ echo = "Docs live at https://docs.minimal.dev"
 Each task sets exactly one action. If a task sets two, such as `exec` and
 `bash`, the file fails to load with an error that names the task and both keys.
 
-Earlier releases also took a `cmdcmd` action. A task that sets `cmdcmd` fails
-to load with exit code 3, and the error says to set the task's command in
+A task that sets `cmdcmd` fails to load. `min task run` then exits with code 3
+before it creates a box, and the error says to set the task's command in
 `exec` or `bash`.
 
 When [args](#args) are set on the task, arguments can be substituted into the invocation using
@@ -88,8 +88,8 @@ bash = "echo \"Hello %{name}!\""
 
 Command strings are always evaluated as Nickel strings, whether or not the task
 defines any args, so `%{` is significant even in a command that references no
-argument. A shell format specifier containing `%{` — most commonly curl's
-`-w "%{http_code}"` — is otherwise read as interpolation of an undefined
+argument. A shell format specifier that holds `%{`, such as curl's
+`-w "%{http_code}"`, is otherwise read as interpolation of an undefined
 variable and fails with `nickel eval failed for string`. To pass a literal `%{`
 through, escape it as `%{"%"}{`:
 
@@ -195,8 +195,7 @@ of its own.
 
 Under `min task run`, the key backs `/state` for the task's box, and the
 state outlives the box. A box with no key gets its own `/state`, which
-`min task rm` removes with the box. An older box host that `min` reaches
-under a version-skew override does not back `/state` with the key.
+`min task rm` removes with the box.
 
 Every box of the project that names the same key shares that one `/state`,
 sessions included, while the boxes run concurrently. The state
@@ -222,10 +221,9 @@ _Optional_
 `env_vars` sets environment variables in the tasks' runtime environment. Variables
 set here take precedence over any inherited from the stack.
 
-`env_vars` is the key that sets a task's variables. Release 0.8 reads a
-task's 0.7 `vars` as its `env_vars`, and prints a hint that names the task's
-table and the change. Release 0.9.0 and later refuse `vars` with exit code 3.
-See [Legacy tables](./minimal-dot-toml.md#legacy). A name
+`env_vars` is the key that sets a task's variables. `min` reads a task's older
+`vars` key as its `env_vars`, and prints a hint that names the task's table
+and the change. See [Legacy tables](./minimal-dot-toml.md#legacy). A name
 holds only ASCII letters, digits and `_`, and does not start with a digit.
 
 A task takes its `env_vars` from its own table:
@@ -274,9 +272,9 @@ the run.
 
 Resolving on the client means reading *your* shell. A project's
 `minimal.toml` naming `env_vars.AWS_SECRET_ACCESS_KEY = { inherit = true }` is
-that project asking for your credential, so every name a task declares —
-inherited or literal — is checked against the `[vars]` section of your
-`user_policy.toml` **before its value is read**:
+that project asking for your credential. So every name a task declares,
+inherited or literal, is checked against the `[vars]` section of your
+`user_policy.toml` before its value is read:
 
 - a name matching **`deny`** fails the run, naming the rule's file.
 - a name matching **`ignore`** is dropped and the task runs without it. The
@@ -487,18 +485,21 @@ exec = ["cargo", "test", "--offline"]
 network.mode = "none"
 ```
 
-A task box gets the credentials of the services in its `network.uses`, as
-any box does. This includes the `uses = ["github"]` that `min init` writes
-under `[defaults.network]`. At a terminal, `min task run` asks about such a
-credential once for the project. A task's box ends with its run, so min
-keeps a yes as a rule in your `user_policy.toml`. "Yes, and remember" does
-the same for a session. Later runs of the project then ask nothing, with or
-without a terminal. A run with no terminal, or with `--no-input`, cannot
-ask. Until a rule decides the credential, such a run starts the box without
-a credential that only `network.uses` or a loadout gives, and prints a note.
-The box keeps the service's hosts. The note names the lines that approve the
-credential for the project. A credential that the task declares in `secrets`
-refuses such a run with exit 2.
+A task box asks for the credentials of the services in its `network.uses`, as
+any box does. This includes `uses = ["github"]`, which `min init` writes
+under `[defaults.network]` when the project's `origin` remote is on
+github.com. At a terminal, `min task run` asks whether to give the box such
+a credential. A task's box ends with its run, so min keeps a yes as a rule
+in your `user_policy.toml`. "Yes, and remember" does the same for a session.
+After a yes, later runs of the project ask nothing, with or without a
+terminal. A plain no is not kept, so the next run asks again. A run with no
+terminal, or with `--no-input`, cannot ask. When the credential rules give
+`ask`, or no rule or `action_for_unspecified` speaks for the credential, such
+a run leaves out a credential that only `network.uses` or a loadout gives. The box starts without it and keeps the service's hosts.
+The run prints a note that names the lines that approve the credential for
+the project. A credential that a `secrets` table of the project file
+declares refuses such a run with exit 2. A rule or an `action_for_unspecified`
+that denies a credential refuses the run with exit 5.
 
 `host_ip` (the default) shares the host's network namespace. The task
 reaches everything the host reaches. This includes the host-side hostname
