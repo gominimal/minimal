@@ -15225,6 +15225,43 @@ proof_bep_second_box_needs_no_sign_in() {
   echo "::endgroup::"
 }
 
+# A task's first connection to the Box Egress Proxy (gominimal/minimal#4184):
+# a task's command is its box's first process and starts at the spawn, before
+# a shell would. The launch holds it until the box is wired onto the switch,
+# so the very first connection it opens to the proxy's address is taken, with
+# no retry and no sleep in the box. Before the fix that connection was
+# refused for about the first second. The case needs the live proxy but no
+# GitHub sign-in (bep_live_gate no_sign_in), and runs host_ip with a
+# credentialed upstream, as the brokered-secret task proof below does.
+proof_task_first_connection_finds_its_lane() {
+  echo "::group::a task's first connection reaches the Box Egress Proxy"
+  local fc_case=task_first_connection_finds_its_lane fc_rc fc_box
+  bep_live_gate "$fc_case" no_sign_in || { echo "::endgroup::"; return 0; }
+  GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlfirst.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[tasks.e2e-first-conn]\npackages = ["base", "coreutils"]\n'
+    printf "bash = 'if exec 3<>/dev/tcp/100.64.255.252/8118; then echo LANE_UP; else echo LANE_REFUSED; fi'\n"
+  } > "$GRANT_SEED_DIR/minimal.toml"
+  mkdir "$GRANT_SEED_DIR/.git"
+  (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
+    --network host_ip --credentialed-upstream \
+    e2e-first-conn </dev/null >"$WORK/$fc_case.out" 2>"$WORK/$fc_case.err")
+  fc_rc=$?
+  if [ "$fc_rc" -ne 0 ] || ! grep -q 'LANE_UP' "$WORK/$fc_case.out"; then
+    echo "::error::the task's first connection to the Box Egress Proxy was refused (rc $fc_rc; expected LANE_UP)"
+    echo "--- stdout ---"; cat "$WORK/$fc_case.out" 2>/dev/null || true
+    echo "--- stderr ---"; cat "$WORK/$fc_case.err" 2>/dev/null || true
+    fail
+  fi
+  fc_box="$(grep -o 'Running task e2e-first-conn in box [^ .]*' "$WORK/$fc_case.err" 2>/dev/null | head -n1)"
+  fc_box="${fc_box#Running task e2e-first-conn in box }"
+  [ -n "$fc_box" ] && mnl box rm --force "$fc_box" </dev/null >/dev/null 2>&1 || true
+  rm -rf "$GRANT_SEED_DIR"; GRANT_SEED_DIR=""
+  echo "task first connection proof OK (the task's first command reached the proxy)"
+  echo "::endgroup::"
+}
+
 # A task run with a brokered GitHub secret: with a sign-in held and the Box
 # Egress Proxy running, `min task run` of a task that declares a GitHub
 # grant runs headless with no sign-in prompt. The task's command sees
@@ -34656,6 +34693,7 @@ case "${1:-}" in
     proof_macos_box_opens_by_name_and_proxy
     proof_github_only_allowlist
     proof_bep_second_box_needs_no_sign_in
+    proof_task_first_connection_finds_its_lane
     proof_bep_task_run_with_a_brokered_secret
     proof_bep_box_env_holds_sealed_value_only
     proof_bep_git_and_gh_against_private_repo
@@ -34763,6 +34801,7 @@ case "${1:-}" in
     | host_ip_deny_all \
     | daemon_fetch_under_deny_all_host_address_box \
     | bep_second_box_needs_no_sign_in | bep_task_run_with_a_brokered_secret \
+    | task_first_connection_finds_its_lane \
     | bep_box_env_holds_sealed_value_only \
     | bep_git_and_gh_against_private_repo \
     | bep_git_credential_helper_sends_header \
@@ -34846,6 +34885,7 @@ case "${1:-}" in
     echo "         host_ip_deny_all"
     echo "         daemon_fetch_under_deny_all_host_address_box"
     echo "         bep_second_box_needs_no_sign_in bep_task_run_with_a_brokered_secret"
+    echo "         task_first_connection_finds_its_lane"
     echo "         bep_box_env_holds_sealed_value_only"
     echo "         bep_git_and_gh_against_private_repo bep_git_credential_helper_sends_header"
     echo "         bep_first_slice_end_to_end bep_store_reference_end_to_end"

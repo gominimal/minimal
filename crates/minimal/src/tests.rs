@@ -33909,33 +33909,60 @@ fn session_start_not_session_hint_names_fitting_box_verb() {
     }
 }
 
-// `min box spec` refuses what the verb its run command selects refuses.
+// #4175, BOX-160: `min box spec` renders an entry's spec whether or not
+// the verb its run command selects would admit it. A start refuses `quiet`
+// (no terminal) and a run refuses `server` (until_stopped), but the spec
+// shows each, since it is how a person sees what such a box would be.
 #[tokio::test]
-async fn box_spec_refuses_what_the_entry_verb_refuses() {
+async fn box_spec_renders_an_entry_its_verb_would_refuse() {
     let file = "[boxes.quiet]\npty_enabled = false\n\n[boxes.server]\nexec = \"serve\"\n\
                 lifetime = \"until_stopped\"\n";
     let (_project, global) = spec_project(file);
-    for (entry, text) in [
-        (
-            "quiet",
-            "Cannot start quiet. `[boxes.quiet]` in minimal.toml sets `pty_enabled` to \
-             `false`. min box start starts only an entry with `pty_enabled = true`. Set \
-             `pty_enabled = true` in `[boxes.quiet]`.",
-        ),
-        (
-            "server",
-            "Task server has lifetime \"until_stopped\", which [boxes.server] in minimal.toml \
-             sets. To start it as a box that lasts until it is stopped, remove exec from \
-             [boxes.server], set pty_enabled = true in [boxes.server], and run min box start \
-             server.\nmin box run runs a task only with lifetime \"until_complete\", which \
-             ends the box when the task's command ends. Set lifetime = \"until_complete\" in \
-             [boxes.server].",
-        ),
-    ] {
+    for (entry, key) in [("quiet", "pty_enabled"), ("server", "lifetime")] {
+        let text = box_spec_text(&global, &["min", "box", "spec", entry])
+            .await
+            .unwrap_or_else(|e| panic!("{entry}: the spec renders: {e:#}"));
+        assert!(text.contains(key), "{entry}: the spec shows {key}\n{text}");
+    }
+}
+
+// #4175, BOX-063: an entry of a type this release creates no box of is
+// refused by `min box spec` with exit 3 and the text `min box start` gives
+// it, never with the start's admission refusal.
+#[tokio::test]
+async fn box_spec_refuses_unshipped_types_as_start_does() {
+    let file = "[boxes.bot]\ntype = \"agent\"\n\n[agents.helper]\n\n[services.db]\n\n\
+                [boxes.svc]\ntype = \"service\"\n\n[boxes.builder]\ntype = \"build\"\n\n\
+                [boxes.cb]\ntype = \"container-build\"\n";
+    let (_project, global) = spec_project(file);
+    for entry in ["bot", "helper", "db", "svc", "builder", "cb"] {
         let error = box_spec_text(&global, &["min", "box", "spec", entry])
             .await
             .expect_err("the spec refuses");
-        assert_eq!(verb_refusal(&error), (text.to_owned(), 2), "{entry}");
+        let invalid = error
+            .downcast_ref::<cmd::SpecFileInvalid>()
+            .unwrap_or_else(|| panic!("{entry}: exit 3, not an admission refusal: {error:#}"));
+        assert!(invalid.error.refuses_one_entry(), "{entry}: {error:#}");
+        assert_eq!(cmd::SpecFileInvalid::EXIT_CODE, 3);
+        let started = planned_with(StartVerb::Box, file, entry).expect_err("a start refuses");
+        let start = started
+            .downcast_ref::<crate::ProjectFileInvalid>()
+            .unwrap_or_else(|| panic!("{entry}: {started:#}"));
+        assert_eq!(
+            invalid.error.to_string(),
+            start.error.to_string(),
+            "{entry}: the start's refusal"
+        );
+        // The file loads: only the entry is refused, so neither command
+        // says that the file does not load.
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot show the spec: {}", invalid.error)
+        );
+        assert_eq!(
+            started.to_string(),
+            format!("Cannot start the box: {}", start.error)
+        );
     }
 }
 
