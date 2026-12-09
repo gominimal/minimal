@@ -16878,8 +16878,9 @@ fn show_and_prune_dry_run_report_disk_unit_boundaries() {
 /// `write_init_plan`, the write half of `run_init_flow`, with the plan the
 /// project initializer returns, and reads the file it writes. That file
 /// loads through mfile with no legacy-table hint and no unknown-field
-/// warning, it has no `[defaults]`, and a session start on it sends the
-/// packages that `[sessions.default]` holds (D3112).
+/// warning, its `[defaults]` holds only `state_key = "dev"`, and a session
+/// start on it sends the packages that `[sessions.default]` holds (D3112)
+/// and the project-wide state key (BOX-051).
 #[test]
 fn init_scaffolds_entry_shape_loads_and_starts_with_its_packages() {
     // The initializer's own output (`op::project::init::generate_mfile`,
@@ -16889,7 +16890,7 @@ fn init_scaffolds_entry_shape_loads_and_starts_with_its_packages() {
         [upstream] # Source of software & tooling\n\
         repo = \"https://github.com/gominimal/pkgs\"\n\
         locked_commit = \"abc123\"\n\n\
-        [defaults.task]\n\
+        [defaults]\n\
         state_key = \"dev\"\n\n\
         [defaults.session] # min session attach\n\
         packages = [\"base\", \"vim\", \"git\"]\n";
@@ -16905,7 +16906,9 @@ fn init_scaffolds_entry_shape_loads_and_starts_with_its_packages() {
     let written = std::fs::read_to_string(&toml_path).unwrap();
     let doc: toml::Table = written.parse().expect("the scaffold parses");
     assert!(doc.get("session").is_none(), "{written}");
-    assert!(doc.get("defaults").is_none(), "no [defaults]:\n{written}");
+    let defaults = doc["defaults"].as_table().expect("[defaults] is a table");
+    assert_eq!(defaults.len(), 1, "{written}");
+    assert_eq!(defaults["state_key"].as_str(), Some("dev"), "{written}");
     assert_eq!(
         doc["sessions"]["default"]["packages"],
         toml::Value::Array(vec!["base".into(), "vim".into(), "git".into()]),
@@ -16942,6 +16945,10 @@ fn init_scaffolds_entry_shape_loads_and_starts_with_its_packages() {
         wire["install"]["packages"],
         serde_json_lenient::json!(["base", "vim", "git"])
     );
+    assert_eq!(
+        wire["execution"]["state_key"],
+        serde_json_lenient::json!("dev")
+    );
 }
 
 /// BCLI-017: the scaffold's session entry is `default`, so the first
@@ -16953,7 +16960,7 @@ fn init_scaffold_first_session_start_takes_project_name() {
         [upstream] # Source of software & tooling\n\
         repo = \"https://github.com/gominimal/pkgs\"\n\
         locked_commit = \"abc123\"\n\n\
-        [defaults.task]\n\
+        [defaults]\n\
         state_key = \"dev\"\n\n\
         [defaults.session] # min session attach\n\
         packages = [\"base\", \"vim\", \"git\"]\n";
