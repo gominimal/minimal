@@ -33238,9 +33238,9 @@ fn names_local_minimald_alias(text: &str) -> bool {
     })
 }
 
-// BCLI-044: the `local-minimald` alias, its replacement `local` and its
-// removal in 0.9 appear in one migration note only, in `docs/reference`
-// and `docs/concepts` together.
+// BCLI-044: the `local-minimald` alias and its replacement `local` appear
+// in one migration note only, in `docs/reference` and `docs/concepts`
+// together.
 #[test]
 fn docs_name_aliases_only_in_one_migration_note() {
     let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
@@ -33279,8 +33279,8 @@ fn docs_name_aliases_only_in_one_migration_note() {
         path.display()
     );
     assert!(
-        note.contains("--provider local") && note.contains("0.9"),
-        "the note names the replacement `local` and the removal in 0.9:\n{note}"
+        note.contains("--provider local"),
+        "the note names the replacement `local`:\n{note}"
     );
     for old in [
         "min session activate",

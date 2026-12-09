@@ -811,7 +811,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- the reference-reading test form NET-036 and NET-111 use; the justfile has no doc-check recipe -->
   tier:     T0
   verify:   cargo nextest run -p minimal cli_reference_documents_box_grammar
-  - THE SYSTEM SHALL name BCLI-046's `local-minimald` alias, with its replacement `local` and its removal in 0.9, only in one migration note in `docs/reference` and `docs/concepts`.
+  - THE SYSTEM SHALL name BCLI-046's `local-minimald` alias, with its replacement `local`, only in one migration note in `docs/reference` and `docs/concepts`.
     tier:   T0
     verify: cargo nextest run -p minimal docs_name_aliases_only_in_one_migration_note
 
@@ -819,8 +819,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- one provider per local deployment style, and hosts carry the instance names (gominimal/arch#45) -->
   tier:     T0
   verify:   cargo nextest run -p minimal local_provider_and_host_names
-  - WHERE a command runs with `--provider local-minimald` THE SYSTEM SHALL read it as `local` and print one stderr hint naming `local` after the command ends, in every release before 0.9. Release 0.9 removes the alias.
-    <!-- optional-feature; the owner ruled on 2026-11-09 that shipped compatibility windows stay and are removed on schedule in 0.9 -->
+  - WHERE a command's provider is `local-minimald`, from `--provider`, `MIN_PROVIDER` or the `provider` key of `config.toml`, THE SYSTEM SHALL read it as `local`, print `local-minimald is now called local.` on stderr after the command ends, and leave `local-minimald` out of the values `--provider` lists.
+    <!-- optional-feature; the alias has no removal release -->
     tier:   T0
     verify: cargo nextest run -p minimal local_minimald_alias_reads_as_local
 
@@ -886,7 +886,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 **A secret is never rendered, in any output mode.** BCLI-063 is T1, with a property over every output mode and every secret-bearing field. The invariant is a universal. One example test leaves every untested mode free to leak.
 
-**The old session verbs are removed, with no alias.** The owner ruled on 2026-11-09 that the old spellings go with no alias and no window, against compatibility shims for unfinished work. So `min session activate|destroy|exec|rename|policy|hooks|run`, `min task run --path` and bare `min stop` are not commands (BCLI-042). Each fails as any unknown command fails, with exit 2. `min session list`, `min session attach` (BCLI-032) and the filtered type-noun verbs (BCLI-030) are the architecture's filtered aliases of the `min box` forms, not old spellings, and stay. The shipped `--provider local-minimald` alias stays until 0.9, which removes it (BCLI-046). T31 (gominimal/minimal#2917) removes the verbs and moves every caller in the same PR (Rollout).
+**The old session verbs are removed, with no alias.** The owner ruled on 2026-11-09 that the old spellings go with no alias and no window, against compatibility shims for unfinished work. So `min session activate|destroy|exec|rename|policy|hooks|run`, `min task run --path` and bare `min stop` are not commands (BCLI-042). Each fails as any unknown command fails, with exit 2. `min session list`, `min session attach` (BCLI-032) and the filtered type-noun verbs (BCLI-030) are the architecture's filtered aliases of the `min box` forms, not old spellings, and stay. The shipped `--provider local-minimald` alias stays (BCLI-046). T31 (gominimal/minimal#2917) removes the verbs and moves every caller in the same PR (Rollout).
 
 **The create-time flags live on in `min session start`.** This spec takes the architecture's command tree verbatim, apart from the daily shortcuts. It adds `min box rename`, `min box attach` (BCLI-068), `min box exec --timeout` (BCLI-053), `--name` on the create verbs (BCLI-069) and `min host stop`. It also adds `min box prune --dry-run` (BCLI-006) and the create-time overrides: a flag for each `[network]` key and `--deny-all-egress` (BCLI-024), `--no-loadouts` (BCLI-075) and `--no-hooks` (BCLI-076). `min box spec <entry>` accepts those overrides too, so the pre-flight render is what the daemon receives (BCLI-021). The architecture has every one of them (gominimal/arch#117, gominimal/arch#124, gominimal/arch#166). So each flag of today's `session activate` has a home on `min session start`, except `--sync` (Non-goals). The architecture's `min box prune` has no `--stopped` (gominimal/arch#112), so BCLI-061 does not accept it.
 

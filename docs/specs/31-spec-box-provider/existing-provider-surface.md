@@ -21,7 +21,7 @@ theirs.
 Two values, not three, and both local. BPA-013's targets are `local-minvmd`,
 `local` and `local-box` — three providers, no instance suffix. The `0..N` the
 shipped state directory carries moves to **hosts**, so `local-minvmd0`'s VMs
-become hosts of `local-minvmd`; BCLI-046 carries that mapping with a one-release
+become hosts of `local-minvmd`; BCLI-046 carries that mapping with an
 alias.
 
 ## 2. A state-directory naming convention
