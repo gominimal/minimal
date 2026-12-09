@@ -230,6 +230,10 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// [`Launched::start_gate`] and [`Self::attach`].
     start_gate: Option<sandbox::StartGate>,
 
+    /// A program's gate, still shut ([`Launched::program_gate`]). Taken by
+    /// [`Self::spawn`], which hands it to the box actor to open.
+    program_gate: Option<sandbox::StartGate>,
+
     // The session's display name, handed to each binding so the shell-exit
     // prompt's save-then-delete lane can name its archive.
     session_name: String,
@@ -1377,13 +1381,17 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             HostHandle,
             JoinHandle<Result<HostExit, std::io::Error>>,
             Option<HostIpEnforcement>,
+            Option<sandbox::StartGate>,
         ),
         std::io::Error,
     >
     where
         L: BoxLauncher<Process = P, Guard = G>,
     {
-        let (host, handle) = Self::build(launcher, params).await?;
+        let (mut host, handle) = Self::build(launcher, params).await?;
+        // A program's gate goes to the caller, which opens it once the box's
+        // lane is admitted (#4184). The host loop never holds it.
+        let program_gate = host.program_gate.take();
         // Read out before `mainloop` takes the host: the value is the
         // launch's own, set once by `build` and never updated, and the
         // host's attrs stay what `get_attrs` serves for the session's life.
@@ -1398,7 +1406,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             session = %host.session_name,
         );
         let task = crate::traced::spawn_detached(root, host.run());
-        Ok((handle, task, host_ip_enforcement))
+        Ok((handle, task, host_ip_enforcement, program_gate))
     }
 
     /// Builds the host and its handle from a launcher without spawning the
@@ -1474,6 +1482,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             host_ip_enforcement,
             listen_plan,
             start_gate,
+            program_gate,
             pipes,
         } = launched?;
 
@@ -1582,6 +1591,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             seal_injection,
             leaf,
             start_gate,
+            program_gate,
             chord_matcher: ChordMatcher::new(SessionKeys::default()),
             chord_flush_deadline: None,
             guard,

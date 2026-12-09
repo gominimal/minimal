@@ -1346,7 +1346,11 @@ impl BoxActor {
             }
             None => (None, spawn.await),
         };
-        let (host, task, host_ip_enforcement) = spawned.map_err(|e| {
+        // A program's gate comes back shut, and opens only at the end of this
+        // launch's post-spawn steps (#4184). Every way out before then kills
+        // the host first, so the program never leaves the gate unless its
+        // launch succeeded.
+        let (host, task, host_ip_enforcement, program_gate) = spawned.map_err(|e| {
             // A failed spawn reaches no host loop, so nothing else ends the
             // launch mark (NET-070).
             self.hostnames
@@ -1465,6 +1469,11 @@ impl BoxActor {
                 "the launch could not record the shared-address ports it bound; \
                  a daemon restart may hand them to another box"
             );
+        }
+        // The box's lane is admitted, its cohort joined and its record
+        // written: the program it runs can connect now (#4184).
+        if let Some(gate) = program_gate {
+            gate.release();
         }
         Ok((channel, (host, task)))
     }

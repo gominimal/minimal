@@ -555,6 +555,11 @@ pub(crate) struct Launched<P, G> {
     /// down explicitly via [`sandbox::NetGuard::teardown`] at session end.
     /// `None` for `HostNet`/`NoNet` and for the plain mock.
     pub(super) net_guard: Option<Box<dyn sandbox::NetGuard>>,
+    /// The gate a program the spec names waits at, still shut (#4184): the
+    /// box actor opens it once the box's Box Egress Proxy lane is admitted,
+    /// after the launch returns, so the program's first connection finds
+    /// the lane in place. `None` for a shell, whose gate the launch opened.
+    pub(super) program_gate: Option<sandbox::StartGate>,
     /// Path of the session PTY's slave side, so hooks can open the
     /// terminal briefly rather than the host retaining a descriptor.
     pub(super) tty_path: std::path::PathBuf,
@@ -2158,7 +2163,7 @@ impl BoxLauncher for SandboxLauncher {
         }
         .await;
 
-        let (env, master, process, tty_path, late_notice_fd, start_gate, namespace_gate, pipes) =
+        let (env, master, process, tty_path, late_notice_fd, start_gate, mut namespace_gate, pipes) =
             match build_and_spawn {
                 Ok(parts) => parts,
                 Err(e) => return Err(e),
@@ -2230,9 +2235,14 @@ impl BoxLauncher for SandboxLauncher {
         if matches!(network_mode, NetworkMode::HostNet) {
             require_host_address_box_namespace(session_id, process.get_mut().id())?;
         }
-        let release_after_attach = releases_after_attach(&entrypoint);
-        let mut namespace_gate = namespace_gate;
-        if !release_after_attach && let Some(gate) = namespace_gate.take() {
+        // A shell's gate opens here. A program's gate stays shut through
+        // the attach and goes back with the launch, for the box actor to
+        // open once the box's Box Egress Proxy lane is admitted (#4184).
+        // `namespace_gate` is bound before `process`, so on every way out
+        // below the box is reaped before the gate drops.
+        if !releases_after_attach(&entrypoint)
+            && let Some(gate) = namespace_gate.take()
+        {
             gate.release();
         }
 
@@ -2244,8 +2254,8 @@ impl BoxLauncher for SandboxLauncher {
         // Proxy cannot place a connection from it. A shell never probes the
         // network in this window (the SSH layer dispatches commands only after
         // `Launched` is returned). A program the spec names, such as a task's
-        // command, is held at the gate until the attach returns (#4184), so its
-        // first connection finds its lane in place.
+        // command, stays at its gate past this attach, until the box actor
+        // admits its proxy lane (#4184).
         let net_guard: Option<Box<dyn sandbox::NetGuard>> = {
             let spawned = sandbox::Spawned::from_child(process.get_mut());
             match planned.attach(spawned).await {
@@ -2257,9 +2267,6 @@ impl BoxLauncher for SandboxLauncher {
                 Err(e) => return Err(io::Error::other(e)),
             }
         };
-        if let Some(gate) = namespace_gate.take() {
-            gate.release();
-        }
 
         // Step 4 (post-attach): gather the listen-publication plan (NET-016,
         // NET-017) — everything the box's listener watcher needs, from what
@@ -2394,6 +2401,7 @@ impl BoxLauncher for SandboxLauncher {
             // cancelled launch's plan never reaches any host at all.
             listen_plan,
             start_gate,
+            program_gate: namespace_gate,
             pipes,
         })
     }
