@@ -1391,9 +1391,9 @@ async fn kept_session_list_and_attach_still_work() {
     assert!(err.is_empty(), "nothing on stderr");
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.lines()
+        table_lines(&text)
             .skip(1)
-            .any(|row| row.starts_with(&web.to_string())),
+            .any(|row| row.contains(&web.to_string())),
         "the session box is listed:\n{text}"
     );
 
@@ -1587,9 +1587,10 @@ async fn box_grammar_and_migration_end_to_end() {
     // (argv after `min`, exit, text stdout must hold)
     let (web, check) = (web.to_string(), check.to_string());
     let steps: &[(&[&str], u8, &str)] = &[
-        (&["box", "list", "--all"], 0, &web),
-        (&["box", "list", "--all"], 0, &check),
-        (&["session", "list", "--all"], 0, &web),
+        // The ids are in the wide view (gominimal/minimal#4006).
+        (&["box", "list", "--all", "-o", "wide"], 0, &web),
+        (&["box", "list", "--all", "-o", "wide"], 0, &check),
+        (&["session", "list", "--all", "-o", "wide"], 0, &web),
         (&["task", "list"], 0, "check"),
         (&["box", "show", "web"], 0, &web),
         (&["box", "events", "web"], 0, ""),
@@ -6666,7 +6667,7 @@ async fn ls_shows_vm_per_box() {
     let wide = String::from_utf8(wide).unwrap();
     assert!(
         wide.lines()
-            .any(|line| line.starts_with(&web.to_string())
+            .any(|line| line.contains(&web.to_string())
                 && line.contains("  alpha.local-minvmd0  ")),
         "the wide row names the box's host:\n{wide}"
     );
@@ -9260,15 +9261,16 @@ async fn colliding_box_id_refuses_creation() {
 /// `row_key`, read by the header's positions up to `next`, the column after
 /// it. A cell can hold spaces, so the row is not split on whitespace.
 fn box_list_cell(text: &str, row_key: &str, column: &str, next: &str) -> String {
+    let is_header = |l: &str| l.trim_start().starts_with("NAME ");
     let header = text
         .lines()
-        .find(|l| l.starts_with("ID "))
+        .find(|l| is_header(l))
         .unwrap_or_else(|| panic!("a header in:\n{text}"));
     let start = header.find(column).expect("the column in the header");
     let end = header.find(next).expect("the next column in the header");
     let row = text
         .lines()
-        .find(|l| l.contains(row_key) && !l.starts_with("ID "))
+        .find(|l| l.contains(row_key) && !is_header(l))
         .unwrap_or_else(|| panic!("a row for {row_key} in:\n{text}"));
     row[start..end].trim().to_string()
 }
@@ -9456,12 +9458,13 @@ fn box_list_egress_matches_session_policy() {
         })
         .collect();
     let mut out = Vec::new();
-    cmd::render_box_list(&mut out, &listed, false, cmd::BoxListView::Default, None)
+    // The wide view shows every box's posture (gominimal/minimal#4006).
+    cmd::render_box_list(&mut out, &listed, false, cmd::BoxListView::Wide, None)
         .expect("rendering the listing");
     let table = String::from_utf8(out).expect("the listing is UTF-8");
 
     for (name, egress, network, enforcement, words) in cases {
-        let cell = box_list_cell(&table, name, "EGRESS", "PROJECT");
+        let cell = box_list_cell(&table, name, "NETWORK", " ID ");
         assert_eq!(cell, words, "{name}:\n{table}");
         let mut policy = Vec::new();
         format_policy(
@@ -10039,7 +10042,7 @@ async fn box_list_lists_boxes_on_stopped_vm() {
     let table = String::from_utf8(table).unwrap();
     let row = table
         .lines()
-        .find(|line| line.starts_with(&beta.to_string()))
+        .find(|line| line.contains(&beta.to_string()))
         .expect("a row for alpha's box");
     assert!(row.contains("  stopped  "), "{row}");
     assert!(row.contains("  alpha.local-minvmd0  "), "{row}");
@@ -10094,7 +10097,7 @@ async fn box_list_lists_exited_box_on_stopped_vm() {
     let table = String::from_utf8(table).unwrap();
     let row = table
         .lines()
-        .find(|line| line.starts_with(&beta.to_string()))
+        .find(|line| line.contains(&beta.to_string()))
         .expect("a row for alpha's exited box");
     assert!(row.contains("  stopped  "), "{row}");
     assert!(row.contains("  alpha.local-minvmd0  "), "{row}");
@@ -11842,7 +11845,7 @@ fn ls_native_routing_cause_on_proxy_row() {
     };
     let expected = format!(
         "HOSTNAME PROXY:  the hostname proxy is not serving: {reason}. Minimal retries on \
-         its own. Run `min ls` again to check."
+         its own. Run `min ls -o wide` again to check."
     );
     for surface in [
         None,
@@ -12386,8 +12389,8 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     .await;
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 0, "{transcript}");
-    let listing = &runs[0].stdout;
-    let mut lines = listing.lines();
+    let listing = runs[0].stdout.clone();
+    let mut lines = table_lines(&listing);
     let header: Vec<&str> = lines
         .next()
         .unwrap_or_default()
@@ -12401,8 +12404,8 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         .unwrap_or_default()
         .split_whitespace()
         .collect();
-    assert_eq!(row.first(), Some(&id.as_str()), "{transcript}");
-    assert_eq!(row.get(2), Some(&"web"), "{transcript}");
+    assert!(row.contains(&id.as_str()), "{transcript}");
+    assert_eq!(row.first(), Some(&"web"), "{transcript}");
     let type_column = header.iter().position(|column| *column == "TYPE");
     assert_eq!(
         type_column.and_then(|column| row.get(column)),
@@ -18231,9 +18234,9 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
     )
     .unwrap();
     let box_list = String::from_utf8(box_list).unwrap();
-    let rows: Vec<&str> = box_list.lines().collect();
+    let rows: Vec<&str> = table_lines(&box_list).collect();
     assert_eq!(rows.len(), 2, "a header and the session box:\n{box_list}");
-    assert!(rows[1].contains("  web  "), "{box_list}");
+    assert!(rows[1].starts_with("web  "), "{box_list}");
     assert!(rows[1].contains("  session  "), "{box_list}");
     assert!(!box_list.contains(EMPTY_PROJECT_LIST), "{box_list}");
 }
@@ -18252,7 +18255,8 @@ async fn typed_list_on_hosts(
         verb: "test list",
         project_root,
         parent: None,
-        output: None,
+        // The ids are in the wide view (gominimal/minimal#4006).
+        output: Some(BoxListOutputFormat::Wide),
     };
     cmd::typed_box_list_on_hosts(hosts, request, out, err).await
 }
@@ -18352,10 +18356,10 @@ async fn type_noun_verbs_alias_box_forms() {
         }));
     }
     let mut box_list = Vec::new();
-    cmd::render_box_list(&mut box_list, &all, false, cmd::BoxListView::Default, None).unwrap();
+    cmd::render_box_list(&mut box_list, &all, false, cmd::BoxListView::Wide, None).unwrap();
     let box_list = String::from_utf8(box_list).unwrap();
     let columns = |text: &str| -> Vec<String> {
-        let header = text.lines().next().expect("a header");
+        let header = table_lines(text).next().expect("a header");
         header.split_whitespace().map(str::to_owned).collect()
     };
     for (box_type, shown, hidden) in [
@@ -18369,9 +18373,9 @@ async fn type_noun_verbs_alias_box_forms() {
         assert!(err.is_empty(), "nothing on stderr");
         let text = String::from_utf8(out).unwrap();
         assert_eq!(columns(&text), columns(&box_list), "{text}\n{box_list}");
-        let rows: Vec<&str> = text.lines().skip(1).collect();
+        let rows: Vec<&str> = table_lines(&text).skip(1).collect();
         assert_eq!(rows.len(), 1, "one {box_type} box:\n{text}");
-        assert!(rows[0].starts_with(&shown.to_string()), "{text}");
+        assert!(rows[0].contains(&shown.to_string()), "{text}");
         assert!(!text.contains(&hidden.to_string()), "{text}");
     }
 
@@ -21296,10 +21300,25 @@ async fn box_show_rendered(
     String::from_utf8(out).expect("UTF-8 text")
 }
 
-/// The `Live execs:` block of a `min box show` text, empty when it has none.
+/// The header and box rows of a `min box list` table, in order, each
+/// without its indent: every line but the project lines that head the
+/// groups (gominimal/minimal#4006). A line that says the list is empty
+/// comes through as it is.
+fn table_lines(listing: &str) -> impl Iterator<Item = &str> {
+    let grouped = listing.lines().any(|line| line.starts_with("  "));
+    listing.lines().filter_map(move |line| {
+        if !grouped {
+            Some(line)
+        } else {
+            line.strip_prefix("  ")
+        }
+    })
+}
+
+/// The `Live execs` block of a `min box show` text, empty when it has none.
 fn live_exec_rows(text: &str) -> Vec<String> {
     text.lines()
-        .skip_while(|line| *line != "Live execs:")
+        .skip_while(|line| *line != "Live execs")
         .map(str::to_owned)
         .collect()
 }
@@ -22229,10 +22248,10 @@ async fn task_run_logs_wait_list_end_to_end() {
                 String::from_utf8(out).unwrap()
             };
             let text = list(ran).await;
-            let lines: Vec<&str> = text.lines().collect();
+            let lines: Vec<&str> = table_lines(&text).collect();
             assert_eq!(lines.len(), 2, "a header and the one task\n{ran}");
-            assert!(lines[1].starts_with(&id.to_string()), "{ran}");
-            assert!(lines[1].contains("  check  "), "{ran}");
+            assert!(lines[1].contains(&id.to_string()), "{ran}");
+            assert!(lines[1].starts_with("check  "), "{ran}");
             let exited = format!("exited (exit {run_code})");
             assert!(lines[1].contains(&format!("  {exited}  ")), "{ran}");
             assert!(lines[1].contains("  task  "), "{ran}");

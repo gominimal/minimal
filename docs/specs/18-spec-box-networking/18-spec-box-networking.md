@@ -182,10 +182,10 @@ box that holds it returns to `running`. These terms follow the decision in
     verify: cargo nextest run -p minvmd released_address_is_not_reused_within_the_answer_ttl
     <!-- design §7.1; event-driven; allocation runs through the answerer's authenticated channel from `.2` upward within the reserved range, and co-resident nodes never self-assign; a client that resolved the released name can still connect for the answer's 15 s positive TTL, so an early reuse would hand that connection to a different box; this hold is one of two on the address: NET-138's withdrawal path holds it too, from the row's withdrawal until the host has unbound every forward the withdrawn box published there, and refuses a registration at it meanwhile, so the allocator hands out an address only after both holds have cleared, whichever clears later -->
 
-- **NET-147** THE SYSTEM SHALL show each published box's host loopback address in `min box list` and in its machine-readable output.
+- **NET-147** THE SYSTEM SHALL show each published box's host loopback address in `min box list -o wide` and in its machine-readable output.
   tier:     T0
   verify:   cargo nextest run -p minimal box_list_shows_project_address_and_egress
-  <!-- S1b-2a/AC1; ubiquitous; moved from `min ls` to `min box list`, which `min ls` delegates to (gominimal/minimal#3937, Karl's ruling 2026-12-02); the address is the one NET-010 assigns, or the `127.0.0.1` fallback of NET-123 where the range is absent, so the listing names where the box's ports actually answer; a host-address box shows its node's address (NET-129) -->
+  <!-- S1b-2a/AC1; ubiquitous; moved from `min ls` to `min box list`, which `min ls` delegates to (gominimal/minimal#3937, Karl's ruling 2026-12-02); the address is the one NET-010 assigns, or the `127.0.0.1` fallback of NET-123 where the range is absent, so the listing names where the box's ports actually answer; a host-address box shows its node's address (NET-129); gominimal/minimal#4006 (RC3 output pass): the address moved to `-o wide`, so the default table fits 80 columns -->
 
 - **NET-144** IF a box's declared ingress port cannot be bound on the host when the box is activated THEN THE SYSTEM SHALL fail the activation before it reports the box active, name the port and what holds it, and create no box.
   tier:     T0
@@ -266,7 +266,7 @@ box that holds it returns to `running`. These terms follow the decision in
   verify:   cargo nextest run -p minimald listener_close_withdraws_publication
   <!-- S1b-2c/AC3; prose 11; event-driven -->
 
-- **NET-018** WHERE host-OS resolution and published addresses are both deployed on the host THE SYSTEM SHALL report native DNS as the live name surface in `min session start` and `min ls`.
+- **NET-018** WHERE host-OS resolution and published addresses are both deployed on the host THE SYSTEM SHALL report native DNS as the live name surface in `min session start` and `min ls -o wide`.
   tier:     T0
   verify:   cargo nextest run -p minimal activate_and_ls_report_native_surface
   <!-- S1b-3; prose 12; optional-feature; WHERE per design §7.1 v0.5 supersession condition; the line and row that report it are NET-142's -->
@@ -283,7 +283,7 @@ box that holds it returns to `running`. These terms follow the decision in
     tier:   T0
     verify: cargo nextest run -p minimal activate_host_line_carries_finish_setup_clause_while_items_missing
     <!-- state-driven; the pointer NET-122 owes an unfinished host, so a session start and `min finalize-install --show` agree on whether anything is left; a finished host has no pointer -->
-  - WHEN `min ls` runs THE SYSTEM SHALL state the same naming surface and the same way to open a box as the activate host line, beside its rows for the hostname-proxy port and the DNS service.
+  - WHEN `min ls -o wide` runs THE SYSTEM SHALL state the same naming surface and the same way to open a box as the activate host line, beside its rows for the hostname-proxy port and the DNS service.
     tier:   T0
     verify: cargo nextest run -p minimal ls_name_surface_matches_activate_host_line
     <!-- event-driven; the listing is per daemon and names no box, so it states the surface for any box name; the two surfaces state one fact, so a reader of either learns the same path; the finish-setup pointer is shared with the host line while any item is missing; a listener failure (NET-020) stays on the hostname-proxy row -->
@@ -293,7 +293,7 @@ box that holds it returns to `running`. These terms follow the decision in
   verify:   cargo nextest run -p minimald proxy_keeps_serving_after_supersession
   <!-- S1b-3; prose 12; optional-feature; interview decision; WHERE per design §7.1 v0.5 -->
 
-- **NET-020** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL print the reason and the remedy in `min session start`, in place of the host line's statement of how to open the box, with the finish-setup pointer after it when one applies, and in `min ls` on its hostname-proxy row.
+- **NET-020** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL print the reason and the remedy in `min session start`, in place of the host line's statement of how to open the box, with the finish-setup pointer after it when one applies, and in `min ls -o wide` on its hostname-proxy row.
   tier:     T0
   verify:   cargo nextest run -p minimal listener_failure_reported_with_remedy
   <!-- S2a/AC1; prose 13; unwanted; the activate surface stays one line (NET-142): the cause stands in for how to open the box whether that path was the proxy or native DNS, since native DNS answers through the same listener, and the finish-setup pointer is decided on its own; in `min ls` the cause takes the row that names the listener, and the naming-surface statement keeps its wording (NET-142), since the surface is unchanged and only its listener is down -->
@@ -308,17 +308,17 @@ box that holds it returns to `running`. These terms follow the decision in
   verify:   cargo nextest run -p minvmd proxy_reclaims_preferred_port_when_free
   <!-- S2a/AC1-2 ("routing comes back by itself when the port it needs frees up"); state+event; the substitute port keeps serving, so a client that read it from `min ls` is not cut off; the preferred port is the configured one (NET-024) or the default -->
 
-- **NET-151** THE SYSTEM SHALL report in `min ls` every port the hostname proxy serves.
+- **NET-151** THE SYSTEM SHALL report in `min ls -o wide` every port the hostname proxy serves.
   tier:     T0
   verify:   cargo nextest run -p minimal ls_reports_every_proxy_port
-  <!-- S2a/AC2, S2b/AC1; ubiquitous; one port normally, two while NET-150 holds both the substitute and the preferred port -->
+  <!-- S2a/AC2, S2b/AC1; ubiquitous; one port normally, two while NET-150 holds both the substitute and the preferred port; gominimal/minimal#4006 (RC3 output pass): the host rows print with `min ls -o wide` only, since host state is not box state -->
 
 - **NET-021** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL retry with backoff until it succeeds.
   tier:     T0
   verify:   cargo nextest run -p minimald listener_retries_with_backoff
   <!-- S2a/AC1; prose 13; unwanted; the VM host daemon retries a held proxy port too: a pinned port that another program holds, or a draw that ran out of tries, starts the VM with its proxy down, and the daemon publishes the port when it frees; meanwhile the VM runs and nothing tells the user to run `min host stop` -->
 
-- **NET-022** WHEN the hostname listener recovers THE SYSTEM SHALL clear the warning from `min ls` without a daemon restart.
+- **NET-022** WHEN the hostname listener recovers THE SYSTEM SHALL clear the warning from `min ls -o wide` without a daemon restart.
   tier:     T0
   verify:   cargo nextest run -p minimal ls_warning_clears_on_recovery
   <!-- S2a/AC2; prose 14; event-driven -->
@@ -517,10 +517,10 @@ box that holds it returns to `running`. These terms follow the decision in
   verify:   cargo nextest run -p minimal policy_shows_effective_egress
   <!-- S8a/AC1; prose 39; ubiquitous -->
 
-- **NET-146** THE SYSTEM SHALL show in `min box list`, for every box, the effective egress posture that `min box show <box> --network` shows for that box.
+- **NET-146** THE SYSTEM SHALL show in `min box list -o wide`, for every box, the effective egress posture that `min box show <box> --network` shows for that box, and in `min box list` every posture a box declared.
   tier:     T0
   verify:   cargo nextest run -p minimald list_sessions_reports_box_address_and_posture
-  <!-- S8a/AC1, S9a; ubiquitous; moved from `min ls` to `min box list`, which `min ls` delegates to (gominimal/minimal#3937, Karl's ruling 2026-12-02); the daemon fills each `ListBoxes` entry from the same facts `ListSessions` reports, and the test checks that they agree with the effective policy; the posture is the named default, deny-all, or declared rules, in the words `min box show <box> --network` uses; the listing never shows an internal enforcement value in their place, and never a blank for a box whose egress is decided; where a host-address box runs with its rules unenforced (NET-079), the listing says so in the same words as `min box show <box> --network` -->
+  <!-- S8a/AC1, S9a; ubiquitous; moved from `min ls` to `min box list`, which `min ls` delegates to (gominimal/minimal#3937, Karl's ruling 2026-12-02); the daemon fills each `ListBoxes` entry from the same facts `ListSessions` reports, and the test checks that they agree with the effective policy; the posture is the named default, deny-all, or declared rules, in the words `min box show <box> --network` uses; the listing never shows an internal enforcement value in their place, and never a blank for a box whose egress is decided; where a host-address box runs with its rules unenforced (NET-079), the listing says so in the same words as `min box show <box> --network`; gominimal/minimal#4006 (RC3 output pass): the default table shows only a posture the box declared, so a listing fits 80 columns, and `-o wide` shows every box's posture -->
 
 - **NET-062** WHILE a box runs with an own address, IF it opens a connection to a destination its egress rules do not allow THEN THE SYSTEM SHALL drop the connection without resetting it.
   tier:     T2

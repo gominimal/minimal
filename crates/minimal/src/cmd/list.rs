@@ -641,6 +641,33 @@ pub async fn ls_on(
         return Ok(());
     }
 
+    // gominimal/minimal#4006: host state (the resource pool, the hostname
+    // proxy and the DNS service) is not box state, so the default table
+    // leaves it out. `-o wide` prints it above the table, as before.
+    if crate::cmd::BoxListView::of(output) == crate::cmd::BoxListView::Default {
+        // The listings carry the ports a box yields (NET-129), which print
+        // after the table.
+        let listings = ls_listings(global).await?;
+        let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
+        crate::cmd::render_box_list(
+            out,
+            &listed,
+            false,
+            crate::cmd::BoxListView::Default,
+            crate::cmd::home().as_deref(),
+        )?;
+        // NET-129: a port a box yields is about the boxes, so it prints in
+        // either view. The note is advisory, so a closed stderr does not
+        // fail the listing.
+        for line in shared_port_collision_lines(&listings) {
+            if let Err(error) = writeln!(err, "{line}") {
+                tracing::debug!("stderr closed: {error}");
+                break;
+            }
+        }
+        return Ok(());
+    }
+
     let listings = ls_listings(global).await?;
 
     // NET-018's verdict — which surface a box name resolves through on
@@ -899,7 +926,7 @@ pub fn shared_port_collision_lines(listings: &[VmListing]) -> Vec<String> {
 pub fn hostname_routing_cause_row(reason: &str) -> String {
     format!(
         "the hostname proxy is not serving: {reason}. Minimal retries on its \
-         own. Run `min ls` again to check."
+         own. Run `min ls -o wide` again to check."
     )
 }
 

@@ -311,8 +311,9 @@ pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap:
 pub enum Command {
     /// List the boxes of every project
     ///
-    /// min ls is the shortcut for min box list --all. It prints a row for
-    /// each box of every project, and the rows of this computer's hosts.
+    /// min ls is the shortcut for min box list --all. It prints the boxes
+    /// of every project, grouped by project. -o wide adds more columns, and
+    /// the hostname proxy and DNS rows of this computer's hosts.
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
     // docs/reference/cli.md): `min ls` — the highest-traffic command in the
@@ -1259,8 +1260,8 @@ impl TypedBoxListArgs {
 pub enum BoxListOutputFormat {
     /// A JSON array with one object for each box, and nothing else
     Json,
-    /// The table with the PARENT, PROVIDER, HOST and LAST ACTIVITY columns
-    /// added
+    /// The table with the ID, ADDRESS, PARENT, PROVIDER, HOST and LAST
+    /// ACTIVITY columns added, and every box's egress posture
     Wide,
 }
 
@@ -2887,9 +2888,9 @@ pub struct LsArgs {
     /// does. The same as `-o json`
     #[arg(long, conflicts_with = "output")]
     pub json: bool,
-    /// `json` writes the boxes as one JSON array; `wide` adds the PARENT,
-    /// PROVIDER, HOST and LAST ACTIVITY columns, as `min box list -o wide`
-    /// does
+    /// `json` writes the boxes as one JSON array; `wide` adds the ID,
+    /// ADDRESS, PARENT, PROVIDER, HOST and LAST ACTIVITY columns, as
+    /// `min box list -o wide` does, and the rows of this computer's hosts
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }

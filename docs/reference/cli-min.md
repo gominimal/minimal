@@ -126,13 +126,15 @@ lists each one with its replacement.
 min ls [--json | -o json|wide]
 ```
 
-The shortcut for `min box list --all`. It prints this machine's host rows,
-then the boxes of every project in the [`box list`](#box-list) table, with
-the same columns. `-o wide` adds the same columns that it adds to
-`min box list`. `--json`, the same as `-o json`, writes the JSON array that
+The shortcut for `min box list --all`. It prints the boxes of every
+project in the [`box list`](#box-list) tables, grouped by project, with the
+same columns. `-o wide` adds the same columns that it adds to
+`min box list`, and prints this machine's host rows above the tables.
+`--json`, the same as `-o json`, writes the JSON array that
 `min box list --all -o json` writes, and no host rows.
 
-The host rows come first. When more than one VM runs, each row names its VM.
+The host rows print with `-o wide` only. When more than one VM runs, each
+row names its VM.
 
 | Row | Shows |
 |-----|-------|
@@ -166,8 +168,8 @@ box: only `min box` and `min ls` show it. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
 are child boxes of that box. `-o json`, `--output json` or
 `--json` writes the boxes as one JSON array, and `-o wide` adds the
-`PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. `min ls` lists the
-boxes of every type and project.
+`ID`, `ADDRESS`, `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns.
+`min ls` lists the boxes of every type and project.
 
 ### `dash`
 
@@ -589,25 +591,39 @@ match both. A box of the type `box`, from a `[boxes.<name>]` entry that sets
 no `type`, shows only here and in `min ls`. `min session list` and
 `min task list` leave it out.
 
+The boxes print in groups, one for each project. Each group starts with a
+line that names the project and its root folder, such as
+`webapp (~/src/webapp)`. Boxes whose record names no project, such as the
+boxes of a stopped VM, are in the group `No project recorded`. The table
+fits in 80 columns:
+
+```text
+webapp (~/src/webapp)
+  NAME    ENTRY    TYPE     STATE            NETWORK
+  web     default  session  running
+  tests   test     task     exited (exit 0)  deny-all
+```
+
 | Column | Shows |
 |--------|-------|
-| `ID` | The box's id |
-| `TYPE` | The box's type, such as `session` or `task` |
 | `NAME` | The box's name |
 | `ENTRY` | The entry of `minimal.toml` the box came from |
+| `TYPE` | The box's type, such as `session` or `task` |
 | `STATE` | The box's state, and how a stopped or exited box ended |
-| `ADDRESS` | The host loopback address where the box's ports answer |
-| `EGRESS` | What the box can reach, in the words `min box show <BOX> --network` uses |
-| `PROJECT` | The project's name and its root folder, such as `webapp (~/src/webapp)` |
+| `NETWORK` | The egress posture the box declared, or nothing when it declared none. The column is left out when no box in the list declared one |
 
-With `-o wide`, the table also shows `PARENT`, the box that created this one,
-`PROVIDER` and `HOST`, where the box runs, and `LAST ACTIVITY`, when the box's
-terminal last wrote output, or else last read input, in local time. These
-columns come before `PROJECT`, which is always last. A value the box does not have shows `-`.
+With `-o wide`, `NETWORK` shows every box's egress posture, and the table
+also shows `ID`, the box's id, `ADDRESS`, the host loopback address where
+the box's ports answer, `PARENT`, the box that created this one, `PROVIDER`
+and `HOST`, where the box runs, and `LAST ACTIVITY`, when the box's terminal
+last wrote output, or else last read input, in local time. A value the box
+does not have shows `-`.
 
-`EGRESS` is the box's egress posture:
+`NETWORK` is the box's egress posture, in the words
+`min box show <BOX> --network` uses. The default table leaves out the two
+postures marked `(default)`:
 
-| `EGRESS` | `egress_posture` in `-o json` | Meaning |
+| `NETWORK` | `egress_posture` in `-o json` | Meaning |
 |---|---|---|
 | `deny-all (default)` | `deny_all_default` | The box does not declare egress, and the default denies every external address |
 | `allow-all (default)` | `allow_all_default` | The box does not declare egress, and the default allows every address: the operator opt-out, or a box without an address of its own |
@@ -616,8 +632,9 @@ columns come before `PROJECT`, which is always last. A value the box does not ha
 | `no network` | `no_network` | A `--network none` box. It has no network, so no egress posture applies |
 
 A host-address box on a host that cannot decide egress per box adds
-`; per-box enforcement none` to the posture. The column shows `-` when the
-daemon does not report a posture.
+`; per-box enforcement none` to the posture. The default table adds it to a
+posture the box declared, and `-o wide` to every posture. With `-o wide`,
+the column shows `-` when the daemon does not report a posture.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -625,7 +642,7 @@ daemon does not report a posture.
 | `--type <TYPE>` | | List only the boxes of this type, such as `session` or `task` |
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
 | `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` (RFC 3339, UTC), or `null` where the host reports none |
-| `--output wide` | `-o` | Add the `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns |
+| `--output wide` | `-o` | Add the `ID`, `ADDRESS`, `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns, and every box's egress posture |
 | `--json` | | The same as `--output json` |
 
 ### `box attach`
