@@ -429,9 +429,15 @@ pub struct Defaults {
     /// Removed feature, emits warning if set.
     #[serde(default)]
     pub profile: Option<String>,
-    /// The default state_key to use for tasks which don't set their own state_key.
+    /// The project-wide `state_key` of `[defaults]`: every box that sets
+    /// no key of its own, in no more specific layer, takes it (BOX-051).
     #[serde(default)]
     pub state_key: Option<String>,
+    /// The `state_key` of `[defaults.task]`, which a task takes over
+    /// [`Defaults::state_key`]. Read from the file by the load, never
+    /// written.
+    #[serde(skip)]
+    pub task_state_key: Option<String>,
 
     /// Any fields which are not understood by this version of minimal.
     #[serde(flatten)]
@@ -1579,7 +1585,7 @@ impl File {
     /// link table must set and where the bad table is, instead of quoting
     /// serde's internal enum name.
     ///
-    /// It then reads the legacy tables (BOX-050, BOX-051, BOX-052) and
+    /// It then reads the legacy tables (BOX-050, BOX-052) and
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
     fn parse(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
         refuse_removed_task_keys(bytes)?;
@@ -1817,13 +1823,16 @@ impl File {
         // A `state_key` names a directory under the project's state base, so
         // it is refused here, by the rule the state directory applies, rather
         // than when a task first runs. An upstream layer's tasks never run, so
-        // its keys are never used and are not checked. A legacy `[defaults]`
-        // key is settled into the same field, and its hint names
-        // `[defaults.task]` too.
-        if tasks == TaskCheck::Refuse
-            && let Some(key) = &self.defaults.state_key
-        {
-            refuse_state_key("[defaults.task]".to_owned(), key)?;
+        // its keys are never used and are not checked.
+        if tasks == TaskCheck::Refuse {
+            for (table, key) in [
+                ("[defaults]", &self.defaults.state_key),
+                ("[defaults.task]", &self.defaults.task_state_key),
+            ] {
+                if let Some(key) = key {
+                    refuse_state_key(table.to_owned(), key)?;
+                }
+            }
         }
         // BOX-049: an entry's `timeout` takes the duration grammar. A bad
         // value is refused here, before a spec is built from the entry.
@@ -3252,7 +3261,8 @@ impl File {
 
     /// Applies additional settings to hydrate a task, namely:
     ///  - default profile if set (and not set on the task)
-    ///  - default state_key if set (and not set on the task)
+    ///  - default state_key if set (and not set on the task): `[defaults.task]`'s,
+    ///    else `[defaults]`'s
     ///  - additional build_packages & runtime_packages set on the stack
     ///  - repo-wide `[params]` as args, unless the task declares an arg of the same name
     ///
@@ -3271,7 +3281,11 @@ impl File {
         {
             task.profile = Some(default_profile.clone());
         }
-        if let Some(default_state_key) = &self.defaults.state_key
+        if let Some(default_state_key) = self
+            .defaults
+            .task_state_key
+            .as_ref()
+            .or(self.defaults.state_key.as_ref())
             && task.state_key.is_none()
         {
             task.state_key = Some(default_state_key.clone());
@@ -5529,29 +5543,36 @@ mod tests {
         load("").expect("an empty key means no key and loads");
     }
 
-    /// A `[defaults.task]` `state_key` is checked as a task's is, and the
-    /// refusal names `[defaults.task]`.
+    /// A `[defaults]` or `[defaults.task]` `state_key` is checked as a
+    /// task's is, and the refusal names the table that sets it.
     #[test]
     fn a_default_state_key_that_is_not_one_name_is_refused_at_load() {
         let dir = tempdir().unwrap();
-        let load = |key: &str| {
-            std::fs::write(
-                dir.path().join(MFILE_NAME),
-                format!("[defaults.task]\nstate_key = {key:?}\n"),
-            )
-            .unwrap();
-            File::from_dir(dir.path())
-        };
-        let err = load("../up").expect_err("a path-shaped default key is refused");
-        assert_eq!(err.exit_code(), Some(3), "{err}");
-        let msg = err.to_string();
-        assert!(
-            msg.starts_with("`[defaults.task]` in minimal.toml"),
-            "{msg}"
-        );
-        assert!(msg.contains("\"../up\""), "{msg}");
-        let file = load("dev").expect("a plain default key loads");
-        assert_eq!(file.defaults.state_key.as_deref(), Some("dev"));
+        for table in ["[defaults]", "[defaults.task]"] {
+            let load = |key: &str| {
+                std::fs::write(
+                    dir.path().join(MFILE_NAME),
+                    format!("{table}\nstate_key = {key:?}\n"),
+                )
+                .unwrap();
+                File::from_dir(dir.path())
+            };
+            let err = load("../up").expect_err("a path-shaped default key is refused");
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            let msg = err.to_string();
+            assert!(
+                msg.starts_with(&format!("`{table}` in minimal.toml")),
+                "{msg}"
+            );
+            assert!(msg.contains("\"../up\""), "{msg}");
+            let file = load("dev").expect("a plain default key loads");
+            let read = if table == "[defaults]" {
+                &file.defaults.state_key
+            } else {
+                &file.defaults.task_state_key
+            };
+            assert_eq!(read.as_deref(), Some("dev"), "{table}");
+        }
     }
 
     /// For `.` and `..` the refusal says what the key names, so the value is

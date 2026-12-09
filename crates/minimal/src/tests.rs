@@ -29659,15 +29659,29 @@ fn a_bash_task_argument_joins_the_run_variables() {
     assert_eq!(dropped.drop, before);
 }
 
-// BOX-051: a task's `state_key`, from its own table or from
-// `[defaults.task]`, is stamped as the spec's `execution.state_key`. An
-// empty key stamps none.
+// BOX-051: a task's `state_key`, from its own table, from
+// `[defaults.task]` or from `[defaults]`, is stamped as the spec's
+// `execution.state_key`. The task's own key wins, and `[defaults.task]`'s
+// wins over `[defaults]`'s. An empty key stamps none.
 #[test]
 fn a_task_state_key_is_stamped_on_its_spec() {
     for (toml, want) in [
         ("[tasks.t]\nexec = \"true\"\nstate_key = \"k\"\n", Some("k")),
         (
             "[defaults.task]\nstate_key = \"d\"\n\n[tasks.t]\nexec = \"true\"\n",
+            Some("d"),
+        ),
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[tasks.t]\nexec = \"true\"\n",
+            Some("p"),
+        ),
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[tasks.t]\nexec = \"true\"\nstate_key = \"k\"\n",
+            Some("k"),
+        ),
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[defaults.task]\nstate_key = \"d\"\n\n\
+             [tasks.t]\nexec = \"true\"\n",
             Some("d"),
         ),
         ("[tasks.t]\nexec = \"true\"\nstate_key = \"\"\n", None),
@@ -33157,6 +33171,20 @@ fn a_session_entrys_state_key_is_stamped_on_its_spec() {
             Some("shared"),
         ),
         ("[sessions.default]\npackages = [\"git\"]\n", None),
+        // BOX-051: `[defaults] state_key` reaches a session and a `[boxes]`
+        // entry, and the entry's own key wins.
+        (
+            "[defaults]\nstate_key = \"dev\"\n\n[sessions.default]\n",
+            Some("dev"),
+        ),
+        (
+            "[defaults]\nstate_key = \"dev\"\n\n[boxes.default]\ntype = \"session\"\n",
+            Some("dev"),
+        ),
+        (
+            "[defaults]\nstate_key = \"dev\"\n\n[sessions.default]\nstate_key = \"shared\"\n",
+            Some("shared"),
+        ),
     ] {
         let project = tempfile::tempdir().expect("a project dir");
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
@@ -33188,12 +33216,13 @@ fn a_session_entrys_state_key_is_stamped_on_its_spec() {
 }
 
 // A task entry's expansion carries the state key its declared task
-// hydrates, whether `[tasks.x]` or `[defaults.task]` sets it.
+// hydrates, whether `[tasks.x]`, `[defaults.task]` or `[defaults]` sets it.
 #[test]
 fn a_task_entrys_expansion_carries_its_declared_state_key() {
     for toml in [
         "[tasks.x]\nexec = [\"true\"]\nstate_key = \"k\"\n",
         "[defaults.task]\nstate_key = \"k\"\n\n[tasks.x]\nexec = [\"true\"]\n",
+        "[defaults]\nstate_key = \"k\"\n\n[tasks.x]\nexec = [\"true\"]\n",
     ] {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
@@ -33234,6 +33263,26 @@ fn a_task_run_spec_takes_the_state_key_of_its_expansion() {
         (
             "[defaults.task]\nstate_key = \"d\"\n\n[tasks.x]\nexec = [\"true\"]\n",
             Some("d"),
+        ),
+        // BOX-051: `[defaults] state_key` reaches a task and a `[boxes]`
+        // task entry. `[defaults.task]`'s key and the entry's own win.
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[tasks.x]\nexec = [\"true\"]\n",
+            Some("p"),
+        ),
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[boxes.x]\ntype = \"task\"\nexec = [\"true\"]\n",
+            Some("p"),
+        ),
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[defaults.task]\nstate_key = \"d\"\n\n\
+             [tasks.x]\nexec = [\"true\"]\n",
+            Some("d"),
+        ),
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[boxes.x]\ntype = \"task\"\nexec = [\"true\"]\n\
+             state_key = \"own\"\n",
+            Some("own"),
         ),
     ] {
         let project = tempfile::tempdir().unwrap();
