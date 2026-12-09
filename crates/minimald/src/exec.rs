@@ -797,10 +797,19 @@ fn logged_command(command: &str) -> Cow<'_, str> {
 
 /// `line`, an exec request already scrubbed as a line, re-encoded with its
 /// argv scrubbed by [`scrub_argv`]; `None` when it is no form that carries an
-/// argv, does not parse, or the argv scrub masks nothing more.
+/// argv, does not parse, or the argv scrub masks nothing more. A task run
+/// in the form only an older `min` sends is refused, and its payload, which
+/// can carry the task's arguments, is left out.
 fn scrubbed_request(line: &str) -> Option<String> {
-    use minimald_rpc::exec::{ExecRequest, ExecSpec};
-    let request = match ExecRequest::parse(line).ok()? {
+    use minimald_rpc::exec::{ExecParseError, ExecRequest, ExecSpec};
+    let parsed = match ExecRequest::parse(line) {
+        Err(ExecParseError::OlderClient) => {
+            let (form, _) = line.split_once(' ')?;
+            return Some(format!("{form} <request of an older min, not recorded>"));
+        }
+        parsed => parsed.ok()?,
+    };
+    let request = match parsed {
         ExecRequest::Argv(words) => ExecRequest::Argv(scrubbed_argv(&words)?),
         ExecRequest::Exec(spec) => ExecRequest::Exec(ExecSpec {
             argv: scrubbed_argv(&spec.argv)?,
@@ -1047,6 +1056,23 @@ mod logged_command_tests {
             logged_command("min://task/run deploy --token abc123"),
             "min://task/run deploy --token <redacted:len=6>"
         );
+    }
+
+    /// A task run in the form only an older `min` sends is refused, and
+    /// its payload, which can carry the task's arguments, is not logged.
+    #[test]
+    fn an_older_clients_task_run_is_logged_without_its_payload() {
+        for command in [
+            r#"min://task/run ["deploy",["-token","value"],""]"#,
+            r#"min://task/run ["deploy",["-token","value"]]"#,
+            "min://task/run --owns-box deploy -token value",
+        ] {
+            assert_eq!(
+                logged_command(command),
+                "min://task/run <request of an older min, not recorded>",
+                "{command}"
+            );
+        }
     }
 
     /// A framed task run loses a secret in its task name and in its cwd.
