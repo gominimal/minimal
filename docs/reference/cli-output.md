@@ -126,5 +126,6 @@ The tests named `json_output_fixture_*` in the `minimal` crate render
 byte, with the files in `crates/minimal/tests/fixtures/json/`. A change to
 human text must leave them passing. To pin another machine output, add a
 test of the same kind with a new file name. Run it once with
-`MIN_BLESS_JSON_FIXTURES=1` to write the file. Rewriting an existing file
-changes a schema, which needs its own review.
+`MIN_BLESS_JSON_FIXTURES=1` to write the file. The variable writes a missing
+file only and never rewrites one that exists. Changing an existing file
+changes a schema: make that change by hand, and have it reviewed on its own.

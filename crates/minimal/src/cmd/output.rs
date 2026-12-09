@@ -328,14 +328,15 @@ pub fn record_box_id(id: &str) {
 /// means a change reached the machine output. To pin another rendering, add
 /// a test that renders it from a fixed input and calls [`assert_fixture`]
 /// with a new file name, then run it once with `MIN_BLESS_JSON_FIXTURES=1`
-/// to write the file. Blessing an existing file is a schema change and
-/// needs its own review.
+/// to write the file. The variable writes a missing file only. A file that
+/// exists is never rewritten by a test run: changing one is a schema change,
+/// made by hand and reviewed on its own.
 #[cfg(test)]
 pub(crate) mod json_fixtures {
     use std::path::PathBuf;
 
-    /// The variable that writes a missing or changed fixture instead of
-    /// failing.
+    /// The variable that writes a missing fixture instead of failing. It
+    /// never rewrites a fixture that exists.
     pub(crate) const BLESS_VAR: &str = "MIN_BLESS_JSON_FIXTURES";
 
     fn path(name: &str) -> PathBuf {
@@ -346,26 +347,53 @@ pub(crate) mod json_fixtures {
 
     /// Assert that `actual` is byte-identical to the fixture `name`.
     pub(crate) fn assert_fixture(name: &str, actual: &[u8]) {
-        let path = path(name);
-        if std::env::var_os(BLESS_VAR).is_some_and(|v| !v.is_empty()) {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, actual).unwrap();
-            return;
+        let bless = std::env::var_os(BLESS_VAR).is_some_and(|v| !v.is_empty());
+        if let Err(e) = check_fixture(&path(name), actual, bless) {
+            panic!("{e}");
         }
-        let expected = std::fs::read(&path).unwrap_or_else(|e| {
-            panic!(
+    }
+
+    /// Compare `actual` with the file at `path`. With `bless`, a missing file
+    /// is written; a file that exists is still compared, never rewritten.
+    pub(crate) fn check_fixture(
+        path: &std::path::Path,
+        actual: &[u8],
+        bless: bool,
+    ) -> Result<(), String> {
+        if bless && !path.exists() {
+            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            return std::fs::write(path, actual).map_err(|e| e.to_string());
+        }
+        let expected = std::fs::read(path).map_err(|e| {
+            format!(
                 "{}: {e}. Run the test with {BLESS_VAR}=1 to write a new fixture.",
                 path.display()
             )
-        });
-        assert!(
-            expected == actual,
-            "the machine output changed; {} no longer matches.\n\
+        })?;
+        if expected == actual {
+            return Ok(());
+        }
+        Err(format!(
+            "the machine output changed; {} no longer matches. {BLESS_VAR} never \
+             rewrites an existing fixture: a change to it is made by hand.\n\
              --- expected\n{}\n--- actual\n{}",
             path.display(),
             String::from_utf8_lossy(&expected),
             String::from_utf8_lossy(actual),
-        );
+        ))
+    }
+
+    #[test]
+    fn json_fixture_bless_writes_only_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.json");
+        check_fixture(&path, b"{}", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        // An existing fixture is compared even with the variable set.
+        assert!(check_fixture(&path, b"{\"x\":1}", true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        check_fixture(&path, b"{}", false).unwrap();
+        assert!(check_fixture(&dir.path().join("absent.json"), b"{}", false).is_err());
     }
 }
 
