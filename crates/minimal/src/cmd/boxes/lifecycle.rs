@@ -83,12 +83,46 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
             out.push(format!("  ... and {} more", rows.len() - ROWS_SHOWN));
         }
     }
+    /// The commits line, then one row per subject the daemon named, and
+    /// how many more it counted. A subject is the box's text, so its
+    /// control characters are escaped too.
+    fn push_commits(count: u64, subjects: &[String], out: &mut Vec<String>) {
+        let s = if count == 1 { "" } else { "s" };
+        if subjects.is_empty() {
+            out.push(format!("{count} commit{s} not pushed to any remote"));
+            return;
+        }
+        out.push(format!("{count} commit{s} not pushed to any remote:"));
+        let shown = subjects.iter().take(ROWS_SHOWN);
+        let named = shown.len() as u64;
+        for subject in shown {
+            out.push(format!("  {}", escape_controls(subject)));
+        }
+        if count > named {
+            out.push(format!("  ... and {} more", count - named));
+        }
+    }
+    fn push_changed(rows: &[String], out: &mut Vec<String>) {
+        let n = rows.len();
+        // Honest wording for the non-VCS fallback: the activation
+        // baseline cannot tell committed work from unsaved work.
+        let (noun, verb) = if n == 1 {
+            ("file", "differs")
+        } else {
+            ("files", "differ")
+        };
+        out.push(format!(
+            "{n} {noun} {verb} from activation (may include committed work):"
+        ));
+        push_capped(rows, out);
+    }
     match resp {
         None | Some(R::Unavailable) => AtRiskState::Unknowable,
         Some(R::Unchecked { path, error }) => AtRiskState::Unreadable(CheckFailure { path, error }),
         Some(R::Vcs {
             uncommitted,
             unpushed_commits,
+            commits,
         }) => {
             if uncommitted.is_empty() && unpushed_commits == 0 {
                 return AtRiskState::Clean;
@@ -101,10 +135,7 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
                 push_capped(&uncommitted, &mut lines);
             }
             if unpushed_commits > 0 {
-                let s = if unpushed_commits == 1 { "" } else { "s" };
-                lines.push(format!(
-                    "{unpushed_commits} commit{s} not pushed to any remote"
-                ));
+                push_commits(unpushed_commits, &commits, &mut lines);
             }
             AtRiskState::Dirty {
                 lines,
@@ -115,21 +146,28 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
             if rows.is_empty() {
                 return AtRiskState::Clean;
             }
-            let n = rows.len();
-            // Honest wording for the non-VCS fallback: the activation
-            // baseline cannot tell committed work from unsaved work.
-            let (noun, verb) = if n == 1 {
-                ("file", "differs")
-            } else {
-                ("files", "differ")
-            };
-            let mut lines = vec![format!(
-                "{n} {noun} {verb} from activation (may include committed work):"
-            )];
-            push_capped(&rows, &mut lines);
+            let mut lines = Vec::new();
+            push_changed(&rows, &mut lines);
             AtRiskState::Dirty {
                 lines,
                 files_at_risk: true,
+            }
+        }
+        // A box that holds commits made in it that no remote has (#4179):
+        // never clean, even when its files match its start.
+        Some(R::ChangedWithCommits {
+            rows,
+            unpushed_commits,
+            commits,
+        }) => {
+            let mut lines = Vec::new();
+            if !rows.is_empty() {
+                push_changed(&rows, &mut lines);
+            }
+            push_commits(unpushed_commits.max(1), &commits, &mut lines);
+            AtRiskState::Dirty {
+                lines,
+                files_at_risk: !rows.is_empty(),
             }
         }
     }

@@ -66,6 +66,19 @@ type Snapshot = BTreeMap<PathBuf, Sig>;
 pub(crate) struct DeltaSource {
     root: PathBuf,
     baseline: Snapshot,
+    /// The commits the workspace's refs and HEAD named when the box started
+    /// (#4179), so a stopped box's report can name the commits made in the
+    /// box that no remote has, without counting work that was already
+    /// unpushed at the start (#3994). Empty when the workspace was not a git
+    /// repository then. `None` when git did not answer at the start, or the
+    /// baseline was saved before the tips were recorded.
+    start_tips: Option<Vec<String>>,
+    /// A digest of the repository's ref files when the box started
+    /// ([`ref_digest`]), read without git. When git cannot run at removal,
+    /// refs that moved since then mean the box may hold commits that no
+    /// remote has, so it is not read as clean. `None` when there was no
+    /// `.git` directory to read, or the baseline predates it.
+    start_refs: Option<blake3::Hash>,
 }
 
 impl DeltaSource {
@@ -81,7 +94,14 @@ impl DeltaSource {
             .ok()?
             .ok()?
             .ok()?;
-        Some(Arc::new(Self { root, baseline }))
+        let start_tips = start_tips(&root).await;
+        let start_refs = ref_digest_of(&root).await;
+        Some(Arc::new(Self {
+            root,
+            baseline,
+            start_tips,
+            start_refs,
+        }))
     }
 
     /// Re-walks the workspace and renders one row per changed file, sorted by
@@ -161,6 +181,13 @@ struct WireBaseline {
     /// re-arming after a restart, would snapshot a tree the session has
     /// already modified and misreport it as clean.
     baseline: Option<Vec<WireSigRow>>,
+    /// [`DeltaSource::start_tips`]. Absent from a baseline saved before the
+    /// tips were recorded, which reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_tips: Option<Vec<String>>,
+    /// [`DeltaSource::start_refs`]; absent reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_refs: Option<blake3::Hash>,
 }
 
 /// One `(path, signature)` baseline row. A list of rows rather than a
@@ -181,6 +208,8 @@ struct WireSigRow {
 pub(crate) fn to_sidecar_bytes(
     delta: Option<&Arc<DeltaSource>>,
 ) -> Result<Vec<u8>, std::io::Error> {
+    let start_tips = delta.and_then(|d| d.start_tips.clone());
+    let start_refs = delta.and_then(|d| d.start_refs);
     let baseline = delta.map(|d| {
         d.baseline
             .iter()
@@ -195,6 +224,8 @@ pub(crate) fn to_sidecar_bytes(
     serde_json_lenient::to_vec(&WireBaseline {
         version: WIRE_BASELINE_VERSION,
         baseline,
+        start_tips,
+        start_refs,
     })
     .map_err(|e| std::io::Error::other(format!("serializing delta baseline: {e}")))
 }
@@ -215,6 +246,8 @@ pub(crate) fn from_sidecar_bytes(
             wire.version
         )));
     }
+    let start_tips = wire.start_tips;
+    let start_refs = wire.start_refs;
     Ok(wire.baseline.map(|rows| {
         let baseline = rows
             .into_iter()
@@ -229,7 +262,12 @@ pub(crate) fn from_sidecar_bytes(
                 )
             })
             .collect();
-        Arc::new(DeltaSource { root, baseline })
+        Arc::new(DeltaSource {
+            root,
+            baseline,
+            start_tips,
+            start_refs,
+        })
     }))
 }
 
@@ -270,14 +308,49 @@ pub(crate) async fn assess(
 /// baseline, the baseline alone decides whether it has changed files, so a
 /// project that was already dirty or unpushed when the box was created does
 /// not read as changed. Git state decides only when there is no baseline.
+///
+/// The baseline leaves `.git` out, so it cannot see a commit. Beside it,
+/// the commits made in the box that no remote has are counted against the
+/// tips the box started with (#4179): a box whose files match its start
+/// but which holds such a commit still has work that a removal deletes.
 pub(crate) async fn assess_baseline_first(
     root: PathBuf,
     delta: Option<Arc<DeltaSource>>,
 ) -> minimald_rpc::SessionDeltaResponse {
     if let Some(delta) = delta {
-        return match delta.changed_rows().await {
-            Ok(rows) => minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows },
-            Err(unread) => unread.into_response(),
+        let rows = match delta.changed_rows().await {
+            Ok(rows) => rows,
+            Err(unread) => return unread.into_response(),
+        };
+        return match new_commits(&root, delta.start_tips.as_deref()).await {
+            Ok(commits) if commits.count > 0 => {
+                minimald_rpc::SessionDeltaResponse::ChangedWithCommits {
+                    rows,
+                    unpushed_commits: commits.count,
+                    commits: commits.subjects,
+                }
+            }
+            Ok(_) | Err(VcsDecline::NoRepository) => {
+                minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows }
+            }
+            // Git does not answer, so the commits cannot be counted. The box
+            // is not reported clean when git answered at the start, or when
+            // the refs moved since then, read without git: either way it
+            // may hold commits that no remote has.
+            Err(VcsDecline::GitFailed(error))
+                if delta.start_tips.is_some() || refs_moved(&root, delta.start_refs).await =>
+            {
+                Unread {
+                    path: root.join(".git"),
+                    error,
+                }
+                .into_response()
+            }
+            // Git answers neither now nor at the start, and the refs are as
+            // the box started with them: the baseline decides, as before.
+            Err(VcsDecline::GitFailed(_)) => {
+                minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows }
+            }
         };
     }
     match vcs_at_risk_or_why(&root).await {
@@ -382,45 +455,177 @@ async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> 
 
 /// [`vcs_at_risk`], with the reason when the VCS mode gives no answer.
 async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
+    git_repository_at(root).await?;
+    let status = run_git(root, &["status", "--porcelain=v1", "-unormal"])
+        .await
+        .map_err(VcsDecline::GitFailed)?;
+    let commits = unpushed_commits(root, &[]).await?;
+    Ok(minimald_rpc::SessionDeltaResponse::Vcs {
+        uncommitted: parse_porcelain(&status),
+        unpushed_commits: commits.count,
+        commits: commits.subjects,
+    })
+}
+
+/// A digest of the ref files of the repository at `root`, read without
+/// git: `.git/HEAD`, `.git/packed-refs` and every file under `.git/refs`,
+/// each with its path. A commit, a new branch or a moved HEAD changes it.
+/// `None` when `root` has no `.git` directory, or reading it failed.
+fn ref_digest(root: &Path) -> Option<blake3::Hash> {
+    let git_dir = root.join(".git");
+    if !git_dir.is_dir() {
+        return None;
+    }
+    let mut files = vec![git_dir.join("HEAD"), git_dir.join("packed-refs")];
+    let refs = git_dir.join("refs");
+    if refs.is_dir() {
+        for entry in WalkDir::new(refs).follow_links(false) {
+            let entry = entry.ok()?;
+            if entry.file_type().is_file() {
+                files.push(entry.into_path());
+            }
+        }
+    }
+    files.sort();
+    let mut hasher = blake3::Hasher::new();
+    for file in files {
+        let Ok(contents) = std::fs::read(&file) else {
+            continue;
+        };
+        let rel = file.strip_prefix(&git_dir).unwrap_or(&file);
+        hasher.update(rel.as_os_str().as_encoded_bytes());
+        hasher.update(&[0]);
+        hasher.update(&(contents.len() as u64).to_le_bytes());
+        hasher.update(&contents);
+    }
+    Some(hasher.finalize())
+}
+
+/// [`ref_digest`] on the blocking pool, bounded by [`WALK_TIMEOUT`].
+async fn ref_digest_of(root: &Path) -> Option<blake3::Hash> {
+    let root = root.to_path_buf();
+    let read = crate::traced::spawn_blocking(move || ref_digest(&root));
+    tokio::time::timeout(WALK_TIMEOUT, read).await.ok()?.ok()?
+}
+
+/// Whether the refs of the repository at `root` moved since the box
+/// started with `start`. Refs that cannot be read now, beside a digest
+/// taken then, count as moved.
+async fn refs_moved(root: &Path, start: Option<blake3::Hash>) -> bool {
+    match start {
+        Some(start) => ref_digest_of(root).await != Some(start),
+        None => false,
+    }
+}
+
+/// The most commit subjects a report names; the count covers the rest.
+const SUBJECTS_SHOWN: usize = 10;
+
+/// Commits that no remote has: how many, and the subjects of the newest
+/// [`SUBJECTS_SHOWN`] of them, newest first.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Commits {
+    count: u64,
+    subjects: Vec<String>,
+}
+
+/// Whether `root` is the top of a git repository git can read: `Ok(())`,
+/// or why not.
+async fn git_repository_at(root: &Path) -> Result<(), VcsDecline> {
     if !root.join(".git").exists() {
         return Err(VcsDecline::NoRepository);
     }
     // A `.git` entry is only a marker. When it is not a real repository, git
     // does not fail: it keeps walking up and answers for the nearest enclosing
-    // repo, which would report an unrelated tree's uncommitted files as this
-    // session's work at risk. So the work tree git found has to be this one.
+    // repo, which would report an unrelated tree's state as this box's. So
+    // the work tree git found has to be this one.
     let top = run_git(root, &["rev-parse", "--show-toplevel"])
         .await
         .map_err(VcsDecline::GitFailed)?;
-    if !is_same_dir(Path::new(top.trim()), root) {
-        return Err(VcsDecline::NoRepository);
+    if is_same_dir(Path::new(top.trim()), root) {
+        Ok(())
+    } else {
+        Err(VcsDecline::NoRepository)
     }
-    let status = run_git(root, &["status", "--porcelain=v1", "-unormal"])
+}
+
+/// The commits `root`'s refs and HEAD name now, for
+/// [`DeltaSource::start_tips`]: empty when `root` is no git repository,
+/// `None` when git does not answer.
+async fn start_tips(root: &Path) -> Option<Vec<String>> {
+    match git_repository_at(root).await {
+        Ok(()) => {}
+        Err(VcsDecline::NoRepository) => return Some(Vec::new()),
+        Err(VcsDecline::GitFailed(_)) => return None,
+    }
+    let refs = run_git(root, &["for-each-ref", "--format=%(objectname)"])
         .await
-        .map_err(VcsDecline::GitFailed)?;
+        .ok()?;
+    let head = run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await
+        .unwrap_or_default();
+    let mut tips: Vec<String> = refs
+        .lines()
+        .chain(head.lines())
+        .map(str::trim)
+        .filter(|tip| !tip.is_empty())
+        .map(str::to_owned)
+        .collect();
+    tips.sort();
+    tips.dedup();
+    Some(tips)
+}
+
+/// The commits on any branch or on HEAD of `root` that no remote has and
+/// that none of `start_tips` reaches: the commits made in the box that a
+/// removal deletes. With no recorded tips, every commit that no remote has
+/// counts, so a box is never read as clean for want of them.
+async fn new_commits(root: &Path, start_tips: Option<&[String]>) -> Result<Commits, VcsDecline> {
+    git_repository_at(root).await?;
+    unpushed_commits(root, start_tips.unwrap_or_default()).await
+}
+
+/// The commits on any branch or on HEAD of `root` that no remote has and
+/// none of `known` reaches. `root` is a git repository.
+async fn unpushed_commits(root: &Path, known: &[String]) -> Result<Commits, VcsDecline> {
     // A commit reachable only from a detached HEAD is unpushed too, so HEAD
     // is counted beside the branches when the repository has one. A
     // repository with no commit yet has no HEAD to name.
     let has_head = run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .await
         .is_ok();
-    let mut rev_list = vec!["rev-list"];
+    // A tip gone since the start (a branch deleted and its objects pruned)
+    // is skipped, not an error.
+    let mut revs = vec!["--ignore-missing"];
     if has_head {
-        rev_list.push("HEAD");
+        revs.push("HEAD");
     }
-    rev_list.extend(["--branches", "--not", "--remotes", "--count"]);
-    let count = run_git(root, &rev_list)
+    revs.extend(["--branches", "--not", "--remotes"]);
+    revs.extend(known.iter().map(String::as_str));
+
+    let mut count_args = vec!["rev-list", "--count"];
+    count_args.extend(&revs);
+    let count = run_git(root, &count_args)
         .await
         .map_err(VcsDecline::GitFailed)?;
-    let unpushed_commits = count.trim().parse::<u64>().map_err(|e| {
+    let count = count.trim().parse::<u64>().map_err(|e| {
         VcsDecline::GitFailed(format!(
             "git rev-list printed a count that is not a number: {e}"
         ))
     })?;
-    Ok(minimald_rpc::SessionDeltaResponse::Vcs {
-        uncommitted: parse_porcelain(&status),
-        unpushed_commits,
-    })
+    if count == 0 {
+        return Ok(Commits::default());
+    }
+    let shown = format!("--max-count={SUBJECTS_SHOWN}");
+    let mut log_args = vec!["log", "--format=%s", shown.as_str()];
+    log_args.extend(&revs);
+    let subjects = run_git(root, &log_args)
+        .await
+        .map_err(VcsDecline::GitFailed)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    Ok(Commits { count, subjects })
 }
 
 /// Compares two directory paths by what they name rather than how they are
@@ -900,7 +1105,8 @@ mod tests {
             vcs_at_risk(root).await,
             Some(R::Vcs {
                 uncommitted: vec![],
-                unpushed_commits: 1
+                unpushed_commits: 1,
+                commits: vec!["initial".to_owned()]
             }),
         );
 
@@ -918,7 +1124,8 @@ mod tests {
             vcs_at_risk(root).await,
             Some(R::Vcs {
                 uncommitted: vec![],
-                unpushed_commits: 0
+                unpushed_commits: 0,
+                commits: vec![]
             }),
         );
 
@@ -929,7 +1136,8 @@ mod tests {
             vcs_at_risk(root).await,
             Some(R::Vcs {
                 uncommitted: vec!["M tracked.txt".to_string(), "A wip.txt".to_string()],
-                unpushed_commits: 0
+                unpushed_commits: 0,
+                commits: vec![]
             }),
         );
 
@@ -1046,6 +1254,203 @@ mod tests {
         ));
     }
 
+    /// Runs git in `root` with a fixed identity and no signing, and says
+    /// whether it succeeded.
+    fn git_in(root: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    /// A repository at a new temporary directory with one commit,
+    /// `initial`, on `main`. `None` when git is not available.
+    fn repo() -> Option<tempfile::TempDir> {
+        let dir = tempfile::tempdir().unwrap();
+        if !git_in(dir.path(), &["init", "-q", "-b", "main"]) {
+            return None;
+        }
+        write(dir.path(), "tracked.txt", "v1");
+        assert!(git_in(dir.path(), &["add", "-A"]));
+        assert!(git_in(dir.path(), &["commit", "-qm", "initial"]));
+        Some(dir)
+    }
+
+    /// The report for a stopped box whose files match its start and which
+    /// holds `subjects` as commits no remote has.
+    fn commits_only(subjects: &[&str]) -> minimald_rpc::SessionDeltaResponse {
+        minimald_rpc::SessionDeltaResponse::ChangedWithCommits {
+            rows: Vec::new(),
+            unpushed_commits: subjects.len() as u64,
+            commits: subjects.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    /// gominimal/minimal#4179: a stopped box whose files match its start
+    /// but which holds a commit made in it that no remote has is not clean,
+    /// whether the commit is on a branch that is not checked out, on a
+    /// detached HEAD, on a branch ahead of its remote, or commits work that
+    /// was already there when the box started. Commits the box started with
+    /// still do not count (#3994).
+    #[tokio::test]
+    async fn a_stopped_box_names_the_commits_it_made_that_no_remote_has() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        // Already unpushed and dirty before the box started.
+        write(&root, "dirty.txt", "dirty before the box started");
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(Arc::clone(&delta))).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "the commit and the dirty file the box started with do not count"
+        );
+
+        // A commit on a branch that is not checked out: the files go back
+        // to what they were.
+        assert!(git_in(&root, &["checkout", "-qb", "side"]));
+        write(&root, "side.txt", "work");
+        assert!(git_in(&root, &["add", "side.txt"]));
+        assert!(git_in(&root, &["commit", "-qm", "side work"]));
+        assert!(git_in(&root, &["checkout", "-q", "main"]));
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(Arc::clone(&delta))).await,
+            commits_only(&["side work"])
+        );
+
+        // A commit of the work that was dirty at the start: no file
+        // changes.
+        assert!(git_in(&root, &["add", "dirty.txt"]));
+        assert!(git_in(&root, &["commit", "-qm", "commit the dirty work"]));
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(Arc::clone(&delta))).await,
+            commits_only(&["commit the dirty work", "side work"])
+        );
+
+        // A commit on a detached HEAD.
+        let Some(detached) = repo() else { return };
+        let root = detached.path().to_path_buf();
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert!(git_in(&root, &["checkout", "-q", "--detach"]));
+        assert!(git_in(
+            &root,
+            &["commit", "-q", "--allow-empty", "-m", "detached work"]
+        ));
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            commits_only(&["detached work"])
+        );
+
+        // A branch ahead of its remote, until it is pushed.
+        let Some(pushed) = repo() else { return };
+        let root = pushed.path().to_path_buf();
+        let remote = tempfile::tempdir().unwrap();
+        assert!(git_in(remote.path(), &["init", "-q", "--bare"]));
+        let remote_path = remote.path().to_str().unwrap();
+        assert!(git_in(&root, &["remote", "add", "origin", remote_path]));
+        assert!(git_in(&root, &["push", "-q", "-u", "origin", "main"]));
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert!(git_in(
+            &root,
+            &["commit", "-q", "--allow-empty", "-m", "ahead"]
+        ));
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(Arc::clone(&delta))).await,
+            commits_only(&["ahead"])
+        );
+        assert!(git_in(&root, &["push", "-q", "origin", "main"]));
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "pushed: nothing is lost"
+        );
+    }
+
+    /// A baseline with no recorded tips (saved before they were recorded)
+    /// counts every commit no remote has, so a box is never read as clean
+    /// for want of them. A recorded tip whose commit is gone is skipped.
+    #[tokio::test]
+    async fn without_start_tips_every_unpushed_commit_counts() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let armed = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        let untipped = Arc::new(DeltaSource {
+            root: root.clone(),
+            baseline: armed.baseline.clone(),
+            start_tips: None,
+            start_refs: armed.start_refs,
+        });
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(untipped)).await,
+            commits_only(&["initial"])
+        );
+        let gone = Arc::new(DeltaSource {
+            root: root.clone(),
+            baseline: armed.baseline.clone(),
+            start_tips: Some(vec!["0".repeat(40)]),
+            start_refs: armed.start_refs,
+        });
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(gone)).await,
+            commits_only(&["initial"]),
+            "a missing tip is skipped, not an error"
+        );
+    }
+
+    /// Where git cannot answer, the refs are read as files: a box whose refs
+    /// are as it started reads by its baseline, as before, and one whose
+    /// refs moved may hold commits no remote has, so it is reported as not
+    /// checked, naming `.git`. A `.git` with refs but no objects stands in
+    /// for a host where git does not answer: git does not read it.
+    #[tokio::test]
+    async fn without_git_moved_refs_are_not_read_as_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        write(&root, ".git/HEAD", "ref: refs/heads/main\n");
+        write(
+            &root,
+            ".git/refs/heads/main",
+            &format!("{}\n", "a".repeat(40)),
+        );
+        write(&root, "tracked.txt", "v1");
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert_eq!(delta.start_tips, None, "git does not answer for this .git");
+        assert!(delta.start_refs.is_some());
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(Arc::clone(&delta))).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "refs as the box started them"
+        );
+
+        write(
+            &root,
+            ".git/refs/heads/side",
+            &format!("{}\n", "b".repeat(40)),
+        );
+        let minimald_rpc::SessionDeltaResponse::Unchecked { path, error } =
+            assess_baseline_first(root.clone(), Some(delta)).await
+        else {
+            panic!("moved refs without git are not clean");
+        };
+        assert_eq!(Path::new(&path), root.join(".git"));
+        assert!(error.starts_with("git "), "{error}");
+    }
+
     /// gominimal/minimal#3991: a walk that cannot read a directory names
     /// that directory and the failure, so the client can say what failed.
     #[tokio::test]
@@ -1119,11 +1524,28 @@ mod tests {
         let source = Arc::new(DeltaSource {
             root: root.to_path_buf(),
             baseline: snapshot(root).unwrap(),
+            start_tips: Some(vec!["0123abcd".to_owned()]),
+            start_refs: Some(blake3::hash(b"refs")),
         });
         let bytes = to_sidecar_bytes(Some(&source)).unwrap();
         let loaded = from_sidecar_bytes(&bytes, root.to_path_buf())
             .unwrap()
             .expect("an armed baseline must reload as armed");
+        assert_eq!(
+            loaded.start_tips, source.start_tips,
+            "the start tips reload"
+        );
+        assert_eq!(
+            loaded.start_refs, source.start_refs,
+            "the start refs reload"
+        );
+        // A baseline saved before the tips were recorded reloads without
+        // them.
+        let older = from_sidecar_bytes(br#"{"version":1,"baseline":[]}"#, root.to_path_buf())
+            .unwrap()
+            .expect("an older baseline reloads");
+        assert_eq!(older.start_tips, None);
+        assert_eq!(older.start_refs, None);
 
         // A same-length edit with the original mtime restored: only the
         // digest can tell, so this proves digests survived the round-trip.

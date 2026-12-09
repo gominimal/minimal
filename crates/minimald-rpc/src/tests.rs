@@ -470,10 +470,35 @@ fn session_delta_response_round_trips() {
     let vcs = SessionDeltaResponse::Vcs {
         uncommitted: vec!["A notes.md".to_string(), "M src/main.rs".to_string()],
         unpushed_commits: 3,
+        commits: vec!["fix the build".to_string()],
     };
     assert_eq!(round_trip(&vcs), vcs);
     let json = serde_json_lenient::to_string(&vcs).unwrap();
     assert!(json.contains(r#""kind":"vcs""#), "got: {json}");
+    // A daemon that predates the subjects sends none: they read as empty.
+    let older: SessionDeltaResponse =
+        serde_json_lenient::from_str(r#"{"kind":"vcs","uncommitted":[],"unpushed_commits":1}"#)
+            .unwrap();
+    assert_eq!(
+        older,
+        SessionDeltaResponse::Vcs {
+            uncommitted: vec![],
+            unpushed_commits: 1,
+            commits: vec![],
+        }
+    );
+
+    let with_commits = SessionDeltaResponse::ChangedWithCommits {
+        rows: vec![],
+        unpushed_commits: 1,
+        commits: vec!["side work".to_string()],
+    };
+    assert_eq!(round_trip(&with_commits), with_commits);
+    let json = serde_json_lenient::to_string(&with_commits).unwrap();
+    assert!(
+        json.contains(r#""kind":"changed_with_commits""#),
+        "got: {json}"
+    );
 
     let fallback = SessionDeltaResponse::ChangedSinceActivation {
         rows: vec!["A scratch.txt".to_string()],
