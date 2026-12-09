@@ -4287,6 +4287,12 @@ mod create_naming_tests {
         );
         spec.box_type = boxes::TASK_BOX_TYPE.to_string();
         spec.pty_enabled = false;
+        spec.entrypoint = mfile::spec::Entrypoint::Exec(vec![
+            "min".to_string(),
+            "task".to_string(),
+            "run".to_string(),
+            entry.to_string(),
+        ]);
         spec.entry = entry.to_string();
         request.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
         request.fresh_instance = fresh_instance;
@@ -4764,6 +4770,12 @@ mod unenrolled_refusal_tests {
         );
         spec.box_type = boxes::TASK_BOX_TYPE.to_string();
         spec.pty_enabled = false;
+        spec.entrypoint = mfile::spec::Entrypoint::Exec(vec![
+            "min".to_string(),
+            "task".to_string(),
+            "run".to_string(),
+            "brokered".to_string(),
+        ]);
         spec.entry = "brokered".to_string();
         let mut spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
         spec.as_object_mut().expect("a spec is an object").insert(
@@ -4835,10 +4847,10 @@ mod admission_refusal_tests {
         assert!(mngr.list_boxes(None).await.unwrap().is_empty());
     }
 
-    // BOX-001: a spec whose type is built on another built-in type than the
-    // creating verb's reaches the client with exit code 3 and its text.
+    // BOX-001: a spec whose attributes the creating verb does not admit
+    // reaches the client with exit code 3 and its text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn verb_root_refusal_reply_carries_exit_code() {
+    async fn verb_attribute_refusal_reply_carries_exit_code() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
         let mut req = create_session_req("ci-as-session", "/uwu");
@@ -4848,6 +4860,7 @@ mod admission_refusal_tests {
             "entry": "check",
             "box": {"type": "ci"},
             "type": {"root": "task"},
+            "io": {"pty_enabled": false},
             "install": {"packages": []},
             "network": {"mode": "host_ip"},
         }));
@@ -4860,9 +4873,8 @@ mod admission_refusal_tests {
             } => {
                 assert_eq!(
                     error,
-                    "The box spec names the type `ci`, which extends the built-in type `task`, \
-                     and this command creates `session` boxes. No box was created. Run \
-                     `min task run check` to run a box of that type."
+                    "The box spec runs a command. A start creates only boxes that run none. \
+                     No box was created. Run `min box run check` to run it."
                 );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);

@@ -430,9 +430,11 @@ impl std::error::Error for TaskCommandRefused {}
 /// The refusal of a run whose task's expanded `lifetime` is not
 /// `until_complete` (BCLI-010): the box host ends a box with its command
 /// only under that lifetime. The run refuses it before it creates
-/// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`]. The
-/// first line names `min box start`, which starts such a box. The second
-/// names the change to `minimal.toml` that lets the run take it.
+/// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`]. It
+/// names the change to `minimal.toml` that lets the run take it. Where no
+/// type of the entry's chain fixes `pty_enabled`, its first line also names
+/// the change that lets a start take the entry: a start admits an entry with
+/// no run command and `pty_enabled = true` (BOX-160).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunLifetimeRefused {
     /// The task entry's name.
@@ -451,6 +453,10 @@ pub struct RunLifetimeRefused {
     /// Whether removing [`Self::key`] from [`Self::layer`] leaves the
     /// entry with no other lifetime than `until_complete`.
     pub(crate) removable: bool,
+    /// The action key of the entry's own table, when removing it and
+    /// setting `pty_enabled = true` there lets `min box start` take the
+    /// entry. `None` when a type of the chain fixes `pty_enabled`.
+    pub(crate) start_hint: Option<&'static str>,
 }
 
 impl RunLifetimeRefused {
@@ -468,12 +474,24 @@ impl std::fmt::Display for RunLifetimeRefused {
             layer,
             entry_table,
             removable,
+            start_hint,
         } = self;
         write!(
             f,
-            "Task {task} has lifetime \"{lifetime}\", which {layer} in minimal.toml sets. \
-             Start it with min box start {task}.\n\
-             {verb} runs a task only with lifetime \"until_complete\", which ends the box \
+            "Task {task} has lifetime \"{lifetime}\", which {layer} in minimal.toml sets."
+        )?;
+        match start_hint {
+            Some(run_key) => writeln!(
+                f,
+                " To start it as a box that lasts until it is stopped, remove {run_key} from \
+                 {entry_table}, set pty_enabled = true in {entry_table}, and run min box start \
+                 {task}."
+            )?,
+            None => write!(f, " ")?,
+        }
+        write!(
+            f,
+            "{verb} runs a task only with lifetime \"until_complete\", which ends the box \
              when the task's command ends. "
         )?;
         if layer == entry_table {
@@ -682,40 +700,6 @@ impl From<BoxRunArgs> for RunEntry {
     }
 }
 
-/// Refuses an entry whose spec sets `pty_enabled` (BCLI-010): a run never
-/// gives its box a terminal. Today the only such entry is the project's
-/// session entry, [`mfile::spec::DEFAULT_SESSION_ENTRY`], when no task
-/// takes its name. A task's spec never has a terminal. `file` is the
-/// project's `minimal.toml`, when there is one. The check reads nothing
-/// else, so it runs before the run creates anything.
-fn refuse_terminal_entry(file: Option<&mfile::File>, entry: &str) -> Result<(), anyhow::Error> {
-    // A `[boxes.<entry>]` task entry that does not read as a task is no
-    // session either: `declared_task` refuses it with exit 3 (BCLI-090).
-    let is_task = file
-        .is_some_and(|file| file.task(entry).is_some() || file.task_entry_refusal(entry).is_some());
-    if is_task || entry != mfile::spec::DEFAULT_SESSION_ENTRY {
-        return Ok(());
-    }
-    let settings = file.and_then(|file| file.session.as_ref()).map_or(
-        mfile::spec::EntrySettings::None,
-        |session| mfile::spec::EntrySettings::Table {
-            extra: &session.extra,
-            packages: &session.packages,
-        },
-    );
-    let spec = mfile::spec::BoxSpec::from_entry(
-        mfile::spec::EntrySource {
-            settings,
-            ..mfile::spec::EntrySource::default()
-        },
-        mfile::spec::SpecFlags::default(),
-    );
-    if spec.pty_enabled {
-        return Err(RunNeedsTerminal::new(entry).into());
-    }
-    Ok(())
-}
-
 /// Detaches a run from the box it started (BCLI-010 `--detach`): prints
 /// only the box's id on `out`, closes the box's stdin and lets the channel
 /// go. The entrypoint runs on without a client, and the box's log keeps
@@ -822,9 +806,13 @@ impl std::error::Error for TaskFileInvalid {}
 /// The declaration comes back rather than being discarded because the
 /// client needs its `env_vars` to resolve them here — see
 /// [`resolve_task_env`].
+///
+/// `as_task` is true for `min task run`: its unknown-task list leaves out
+/// the entries that run only through `min box run`.
 pub(crate) fn declared_task(
     dir: &camino::Utf8Path,
     task: &str,
+    as_task: bool,
 ) -> Result<mfile::Task, anyhow::Error> {
     // Rejected before any lookup: the daemon trims the task name out of the
     // exec command string, so a name with leading/trailing whitespace can
@@ -861,7 +849,7 @@ pub(crate) fn declared_task(
     // BCLI-034: a task name the file does not declare is a thing not found
     // (exit 4). The text is the same as before.
     Err(TaskNotFound {
-        message: unknown_task_message(&file, task),
+        message: unknown_task_message(&file, task, as_task),
     }
     .into())
 }
@@ -1163,8 +1151,14 @@ fn untrimmed_task_message(task: &str) -> String {
 
 /// The unknown-task error body: names the task and lists what IS declared,
 /// in name order, so the fix is one copy-paste away. Split out for unit tests.
-fn unknown_task_message(file: &mfile::File, task: &str) -> String {
-    let names: Vec<&str> = file.iter_tasks().map(|(name, _)| name.as_str()).collect();
+fn unknown_task_message(file: &mfile::File, task: &str, as_task: bool) -> String {
+    // An entry of the type `box` runs only through `min box run`, so the
+    // list for `min task run` leaves it out.
+    let names: Vec<&str> = file
+        .iter_tasks()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !(as_task && file.runs_as_box(name)))
+        .collect();
     if names.is_empty() {
         format!(
             "unknown task '{task}': {} declares no tasks",
@@ -1468,9 +1462,11 @@ pub(crate) async fn run_entry_with(
     // name fails instantly, listing what IS declared, without a session ever
     // existing.
     //
-    // BCLI-010: an entry with a terminal is refused first, with exit 2,
-    // before the run creates anything. A broken file is left to
-    // `declared_task`, which names it.
+    // BCLI-010, BOX-160: an entry whose attributes do not fit a run is
+    // refused first, with exit 2, before the run gates its variables and
+    // creates anything. A lifetime other than `until_complete` from any
+    // layer of the entry's expansion is one of them. A broken file is left
+    // to `declared_task`, which names it.
     match mfile::File::from_dir_recursive(utf8_path.as_std_path()) {
         Ok(file) => {
             // The load prints nothing: its legacy-table hints and
@@ -1483,20 +1479,27 @@ pub(crate) async fn run_entry_with(
             if file.task(&args.entry).is_none() {
                 crate::refuse_unresolved_run_entry(&utf8_path, &args.entry)?;
             }
-            refuse_terminal_entry(Some(&file), &args.entry)?;
+            crate::refuse_run_entry_verb(
+                &utf8_path,
+                Some(&file),
+                &args.entry,
+                args.verb.command(),
+                args.verb == RunVerb::Task,
+            )?;
         }
-        Err(mfile::Error::NotFound) => refuse_terminal_entry(None, &args.entry)?,
+        Err(mfile::Error::NotFound) => crate::refuse_run_entry_verb(
+            &utf8_path,
+            None,
+            &args.entry,
+            args.verb.command(),
+            args.verb == RunVerb::Task,
+        )?,
         Err(_) => {}
     }
     // A declared task is never interactive: the load refuses one (BOX-054).
     // It is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose
     // type's built-in root is `task` (BCLI-090).
-    let declared = declared_task(&utf8_path, &args.entry)?;
-    // BCLI-010: the run ends with the task's command only under the
-    // `until_complete` lifetime, so another lifetime from any layer of
-    // the entry's expansion is refused here, before the variables are
-    // gated and before any box exists.
-    crate::refuse_run_lifetime(&utf8_path, &args.entry, args.verb.command())?;
+    let declared = declared_task(&utf8_path, &args.entry, args.verb == RunVerb::Task)?;
     // Read before the create because the env resolution below is gated on
     // it: a malformed policy, or a variable the policy refuses, must fail
     // with no box built.
@@ -2028,13 +2031,45 @@ mod tests {
         let file =
             mfile::File::from_toml_bytes(b"[tasks.b]\necho = 'x'\n\n[tasks.a]\necho = 'y'\n")
                 .unwrap();
-        let msg = unknown_task_message(&file, "c");
+        let msg = unknown_task_message(&file, "c", true);
         assert!(msg.contains("unknown task 'c'"), "got: {msg}");
         assert!(msg.contains("declared tasks: a, b"), "got: {msg}");
 
         let none = mfile::File::from_toml_bytes(b"").unwrap();
-        let msg = unknown_task_message(&none, "c");
+        let msg = unknown_task_message(&none, "c", true);
         assert!(msg.contains("declares no tasks"), "got: {msg}");
+    }
+
+    /// An entry of the type `box` with an action key runs through `min box
+    /// run`, so that verb's unknown-entry list names it and the `min task
+    /// run` list does not.
+    #[test]
+    fn unknown_task_message_lists_box_entries_for_box_run_only() {
+        let file = mfile::File::from_toml_bytes(
+            b"[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n\
+              [tasks.a]\necho = 'y'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unknown_task_message(&file, "c", false),
+            "unknown task 'c'; declared tasks: a, job"
+        );
+        assert_eq!(
+            unknown_task_message(&file, "c", true),
+            "unknown task 'c'; declared tasks: a"
+        );
+
+        let only_box =
+            mfile::File::from_toml_bytes(b"[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n")
+                .unwrap();
+        assert_eq!(
+            unknown_task_message(&only_box, "c", false),
+            "unknown task 'c'; declared tasks: job"
+        );
+        assert_eq!(
+            unknown_task_message(&only_box, "c", true),
+            "unknown task 'c': minimal.toml declares no tasks"
+        );
     }
 
     /// A task name with leading/trailing whitespace is rejected before any
@@ -2051,8 +2086,12 @@ mod tests {
         // The rejection fires before the minimal.toml discovery: a path
         // that has no config still yields the whitespace error, not the
         // no-config one.
-        let err = declared_task(camino::Utf8Path::new("/nonexistent-task-test"), "build ")
-            .expect_err("an untrimmed name must be rejected");
+        let err = declared_task(
+            camino::Utf8Path::new("/nonexistent-task-test"),
+            "build ",
+            true,
+        )
+        .expect_err("an untrimmed name must be rejected");
         assert!(err.to_string().contains("whitespace"), "got: {err}");
     }
 
@@ -3051,7 +3090,7 @@ mod tests {
              [tasks.coder.network]\nmode = \"own_ip\"\n\n\
              [tasks.coder.network.egress]\nallow_dns_hosts = [\"github.com\"]\n",
         );
-        declared_task(&project, "coder").expect("a task entry may declare its network");
+        declared_task(&project, "coder", true).expect("a task entry may declare its network");
         let net = box_network(&project, "coder", None, &crate::EgressArgs::default())
             .expect("an own_ip task runs on a native host");
         assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
@@ -3147,7 +3186,7 @@ mod tests {
                 net.mode,
                 net.policy,
             );
-            let declared = declared_task(&project, "check").expect("the entry is a task");
+            let declared = declared_task(&project, "check", true).expect("the entry is a task");
             let expanded = crate::session_box_expansion(
                 &project,
                 Some("check"),
@@ -3210,7 +3249,7 @@ mod tests {
         assert_eq!(specs[0], specs[1], "both verbs store the same spec");
 
         let (_dir, project) = project_with("[boxes.build]\ntype = \"task\"\nexec = \"make\"\n");
-        declared_task(&project, "build").expect("a [boxes] task entry is a task");
+        declared_task(&project, "build", true).expect("a [boxes] task entry is a task");
         assert!(
             crate::session_box_expansion(
                 &project,
@@ -3232,7 +3271,7 @@ mod tests {
             "[tasks.p]\nargs.word = \"string\"\nargs.phrase = \"string\"\n\
              exec = [\"printf\", \"[%s]\\n\", \"%{word}\", \"%{phrase}\"]\n",
         );
-        let declared = declared_task(&project, "p").expect("the entry is a task");
+        let declared = declared_task(&project, "p", true).expect("the entry is a task");
         let args = ["--word", "a\tb\r\n", "--phrase", " b  c "].map(str::to_string);
         let net = box_network(&project, "p", None, &crate::EgressArgs::default())
             .expect("the task's network resolves");
@@ -3272,7 +3311,7 @@ mod tests {
     #[test]
     fn a_run_refuses_the_lifetime_of_the_spec_it_sends() {
         let (dir, project) = project_with("[tasks.p]\nexec = \"true\"\n");
-        let declared = declared_task(&project, "p").expect("the entry is a task");
+        let declared = declared_task(&project, "p", true).expect("the entry is a task");
         let stamp = |declared: mfile::Task| {
             let net = box_network(&project, "p", None, &crate::EgressArgs::default())
                 .expect("the task's network resolves");
@@ -3315,7 +3354,6 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "Task p has lifetime \"until_stopped\", which [tasks.p] in minimal.toml sets. \
-             Start it with min box start p.\n\
              min task run runs a task only with lifetime \"until_complete\", which ends the \
              box when the task's command ends. Set lifetime = \"until_complete\" in [tasks.p]."
         );
@@ -3328,8 +3366,9 @@ mod tests {
     fn task_type_entry_default_without_action_is_refused_as_a_task() {
         let (_dir, project) = project_with("[boxes.default]\ntype = \"task\"\n");
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        refuse_terminal_entry(Some(&file), "default").expect("not the implicit session");
-        let error = declared_task(&project, "default").expect_err("no action");
+        crate::refuse_run_entry_verb(&project, Some(&file), "default", "min task run", true)
+            .expect("not the implicit session");
+        let error = declared_task(&project, "default", true).expect_err("no action");
         assert!(
             error.downcast_ref::<TaskFileInvalid>().is_some(),
             "{error:#}"
@@ -3343,7 +3382,9 @@ mod tests {
         // A project with no task named `default` keeps the terminal refusal.
         let (_dir, project) = project_with("[tasks.build]\nexec = \"true\"\n");
         let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
-        let error = refuse_terminal_entry(Some(&file), "default").expect_err("a terminal");
+        let error =
+            crate::refuse_run_entry_verb(&project, Some(&file), "default", "min task run", true)
+                .expect_err("a terminal");
         assert!(
             error.downcast_ref::<RunNeedsTerminal>().is_some(),
             "{error:#}"
@@ -3494,7 +3535,8 @@ mod tests {
         let (_dir, project) = project_with(&format!(
             "{ci}env_vars = {{ FOO = \"1\" }}\n\n[boxes.check.patch.file]\n\"~/fixture\" = \"ro\"\n"
         ));
-        declared_task(&project, "check").expect("the entry's own patch table reads as a task's");
+        declared_task(&project, "check", true)
+            .expect("the entry's own patch table reads as a task's");
         box_network(&project, "check", None, &crate::EgressArgs::default())
             .expect("the entry's own env_vars and patches run");
         let (_dir, project) = project_with(
@@ -3530,7 +3572,7 @@ mod tests {
              `extends` so that the chain ends at a built-in type."
         );
         crate::refuse_unresolved_run_entry(&project, "build").expect("a built-in type resolves");
-        declared_task(&project, "build").expect("the [tasks] entry still runs");
+        declared_task(&project, "build", true).expect("the [tasks] entry still runs");
 
         // BCLI-090: a task entry with no action, as `min init <entry> --type
         // task` writes it, leaves the file loading, and its run refuses it
@@ -3539,7 +3581,7 @@ mod tests {
             "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\n\n\
              [tasks.build]\nexec = \"true\"\n",
         );
-        let error = declared_task(&project, "check").expect_err("no action");
+        let error = declared_task(&project, "check", true).expect_err("no action");
         let invalid = error
             .downcast_ref::<TaskFileInvalid>()
             .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
@@ -3550,7 +3592,7 @@ mod tests {
              minimal.toml declares a task, and it sets no action. Set one of `exec`, \
              `bash` or `echo` in `[boxes.check]`."
         );
-        declared_task(&project, "build").expect("the other task still runs");
+        declared_task(&project, "build", true).expect("the other task still runs");
     }
 
     /// NET-060: the network flag and the egress flags reach the create
@@ -3588,7 +3630,7 @@ mod tests {
         );
         assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
         assert_eq!(request.config.policy.egress.as_ref(), Some(&expected));
-        let declared = declared_task(&project, "build").unwrap();
+        let declared = declared_task(&project, "build", true).unwrap();
         let command = run_command("min task run", "build", &declared, &[]).unwrap();
         let spec = crate::task_box_spec("build", &declared, crate::spec_flags(&request), &command)
             .expect("a non-interactive task has a spec");
@@ -3737,6 +3779,26 @@ mod tests {
             "[defaults] in minimal.toml sets network.quic443, which is not applied to a \
              task box. Remove network.quic443 from [defaults], and set it with \
              `min task run --quic443 block lint`."
+        );
+
+        // `min task run` refuses an entry of the type `box`, so the flag's
+        // command for one is `min box run`.
+        let (_dir, typeless) =
+            project_with("[boxes.ci]\nbash = 'true'\n\n[boxes.ci.network]\nquic443 = \"block\"\n");
+        let refusal = run_network(
+            &typeless,
+            "ci",
+            RunVerb::Box,
+            None,
+            &crate::EgressArgs::default(),
+            paths::HostKind::Minimald,
+        )
+        .expect_err("quic443 on a box entry with a run command refuses the run");
+        assert_eq!(
+            refusal.to_string(),
+            "[boxes.ci] in minimal.toml sets network.quic443, which is not applied to a \
+             task box. Remove network.quic443 from [boxes.ci], and set it with \
+             `min box run --quic443 block ci`."
         );
     }
 
