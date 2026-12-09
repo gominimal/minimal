@@ -1284,55 +1284,158 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
     let mut env = ctx.project_setup()?;
     let report = op::UpdateProject.run(&mut env)?;
 
-    if let Some(c) = &report.upstream {
-        println!(
-            "Upstream {}:{} updated from {} to {}",
-            c.repo,
-            c.branch,
-            c.from.as_deref().unwrap_or("<unpinned>"),
-            c.to,
-        );
-    }
-    for c in &report.sideloads {
-        println!(
-            "Sideload {}:{} updated from {} to {}",
-            c.repo,
-            c.branch,
-            c.from.as_deref().unwrap_or("<unpinned>"),
-            c.to,
-        );
-    }
-    for c in &report.skipped {
-        println!("{}", c.skipped_message("min update"));
-    }
-
-    if report.repinned() {
-        println!(
-            "\nRe-pinned minimal.toml (a diff to commit). The next \
-             'min session start' materializes the new closure, which can \
-             take several minutes on the first activate.\n\
-             This did not update the 'min' binary; reinstall it with the \
-             installer to do that."
-        );
-    } else if report.skipped.is_empty() {
-        println!("Already up to date; no pins moved and minimal.toml is unchanged.");
-    }
+    let warms = should_warm_host_cache(global.use_minvmd());
+    crate::human_output::to_stderr(&update_result(
+        &report,
+        warms,
+        crate::human_output::Style::for_stderr(),
+    ));
 
     // Re-initialize the context to pick up the updated minimal.toml, then
     // download any newly-reachable packages.
     ctx = ctx.cloned_reinit()?;
     let graph = ctx.graph_from_all_packages()?;
     let ensure_pkgs = ctx.scaffolding_packages()?;
-    if should_warm_host_cache(global.use_minvmd()) {
+    // Without the warm cache, the result above says when the packages
+    // download.
+    if warms {
         ctx.download_if_available(&graph, ensure_pkgs).await?;
-    } else {
-        eprintln!(
-            "Note: packages are not downloaded now; they are downloaded the \
-             next time you run `min session start`."
-        );
     }
 
     Ok(())
+}
+
+/// A commit as a line names it: its first seven characters.
+fn short_commit(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+/// What `min update` prints on stderr: a result line for each pin it
+/// moved, then what happens next. The first result line asks for the
+/// commit. When the packages do not download now (`warms` is false), a
+/// line says when they do. A pin that minimal.toml changed under, and a
+/// run that moved nothing, get a line of their own.
+fn update_result(
+    report: &op::UpdateReport,
+    warms: bool,
+    style: crate::human_output::Style,
+) -> String {
+    let moved = |c: &op::RevChange| {
+        format!(
+            "({} → {})",
+            c.from.as_deref().map_or("unpinned", short_commit),
+            short_commit(&c.to)
+        )
+    };
+    let mut pins: Vec<String> = Vec::new();
+    if let Some(c) = &report.upstream {
+        pins.push(format!(
+            "Updated the package registry pin in {} {}.",
+            mfile::MFILE_NAME,
+            moved(c)
+        ));
+    }
+    for c in &report.sideloads {
+        pins.push(format!(
+            "Updated the pin of the sideload {}:{} in {} {}.",
+            c.repo,
+            c.branch,
+            mfile::MFILE_NAME,
+            moved(c)
+        ));
+    }
+    let mut text = String::new();
+    for (at, pin) in pins.iter().enumerate() {
+        let line = if at == 0 {
+            format!("{pin} Commit the change.")
+        } else {
+            pin.clone()
+        };
+        text.push_str(&style.success(&line));
+        text.push('\n');
+    }
+    for c in &report.skipped {
+        text.push_str(&style.warning(&c.skipped_message("min update")));
+        text.push('\n');
+    }
+    if report.repinned() {
+        if !warms {
+            text.push_str(
+                "  New packages download the next time a box starts, which can take a few \
+                 minutes.\n",
+            );
+        }
+        text.push_str("  This doesn't update min itself; run the installer for that.\n");
+    } else if report.skipped.is_empty() {
+        text.push_str(&style.success(&format!(
+            "Already up to date. No pin moved, and {} is unchanged.",
+            mfile::MFILE_NAME
+        )));
+        text.push('\n');
+    }
+    text
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    fn change(repo: &str, from: Option<&str>, to: &str) -> op::RevChange {
+        op::RevChange {
+            repo: repo.to_owned(),
+            branch: "main".to_owned(),
+            from: from.map(str::to_owned),
+            to: to.to_owned(),
+        }
+    }
+
+    // Mike's 0.8.0-rc2 report (#4006): one result line with short commits,
+    // when the packages download, and that min itself is not updated.
+    #[test]
+    fn update_result_is_one_line_with_short_commits() {
+        let report = op::UpdateReport {
+            upstream: Some(change(
+                "https://github.com/gominimal/pkgs",
+                Some("1ab13ae617974827030008d4fb09e1e3e1f8a225"),
+                "b018b202544a1862a547c13c014ca66b2e8c09b1",
+            )),
+            ..op::UpdateReport::default()
+        };
+        let tty = crate::human_output::Style::detect(true, |name| {
+            (name == "NO_COLOR").then(|| "1".into())
+        });
+        assert_eq!(
+            update_result(&report, false, tty),
+            "✓ Updated the package registry pin in minimal.toml (1ab13ae → b018b20). \
+             Commit the change.\n  New packages download the next time a box starts, which \
+             can take a few minutes.\n  This doesn't update min itself; run the installer for \
+             that.\n"
+        );
+        // Piped: the same words, without the mark. With the warm cache the
+        // packages download now, so no line says when.
+        let piped = update_result(&report, true, crate::human_output::Style::plain());
+        assert!(
+            piped.starts_with("Updated the package registry pin"),
+            "{piped}"
+        );
+        assert!(!piped.contains("New packages"), "{piped}");
+        for internal in ["materializes", "closure", "activate", "Re-pinned", "Note:"] {
+            assert!(!piped.contains(internal), "{internal}: {piped}");
+        }
+    }
+
+    #[test]
+    fn update_result_without_a_moved_pin_says_so() {
+        let text = update_result(
+            &op::UpdateReport::default(),
+            false,
+            crate::human_output::Style::plain(),
+        );
+        assert_eq!(
+            text,
+            "Already up to date. No pin moved, and minimal.toml is unchanged.\n"
+        );
+    }
 }
 
 #[cfg(test)]

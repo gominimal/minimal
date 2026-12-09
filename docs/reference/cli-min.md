@@ -1797,11 +1797,10 @@ how a new box gets one. See [`network.uses`](./minimal-dot-toml.md).
 branch — rewriting `locked_commit` and leaving the file modified in your
 working tree — then refreshes the local checkouts to match. The standard
 library is embedded in the `min` binary and is only refreshed or verified
-locally — its commit is not re-pinned. The next `min session start`
-materializes the new closure, which can take several minutes on the first
-start. When no pin has moved it reports that and leaves `minimal.toml`
-unchanged. To update the `min` binary itself, reinstall it with the
-installer.
+locally — its commit is not re-pinned. The new packages download the next
+time a box starts, which can take a few minutes. When no pin has moved it
+reports that and leaves `minimal.toml` unchanged. To update the `min` binary
+itself, reinstall it with the installer.
 
 These three are deliberate exceptions to the `min <noun> <verb>` convention:
 they are passthroughs to the `mip` commands of the same name, and keeping the
