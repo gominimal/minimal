@@ -998,12 +998,13 @@ draft onto that tag. If an annotated tag already exists on the release
 commit, it keeps it, and it fails on a lightweight one. It marks the release
 Latest unless a release with a higher version already has that badge
 ([`scripts/latest-badge.sh`](../../scripts/latest-badge.sh)). A `stable`
-patch on the older line leaves the badge on the `preview` release. A nightly
-`release-<sha>` that has the badge does not count, so any final release takes
-it. It does not start a build. The job fails if the release does not exist. If the
-release is already public, the job changes nothing, but it fails if the
-`vX.Y.Z` tag is missing or is not on the release commit. For a nightly commit
-hash, it prints a notice and does nothing.
+patch on the older line leaves the badge on the `preview` release. When a
+nightly `release-<sha>` has the badge, the job compares the release with the
+highest published final release instead, so an older-line patch still leaves
+the badge where it is. It does not start a build. The job fails if the
+release does not exist. If the release is already public, the job changes
+nothing, but it fails if the `vX.Y.Z` tag is missing or is not on the release
+commit. For a nightly commit hash, it prints a notice and does nothing.
 
 The `publish` job runs one at a time across `stable` and `preview`, so two
 promotions cannot both read the old Latest release and both set the badge.
