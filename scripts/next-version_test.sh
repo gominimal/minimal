@@ -344,10 +344,10 @@ git -C "$repo" checkout -q "$trunk"
 expect 0 "package.version 0.9.0 satisfies" "lines: main on the next minor passes" -- check 0.9.0
 expect 1 "not strictly greater than the newest tag v0.8.0 on line 0.8" \
     "lines: main still on the tagged minor fails" -- check 0.8.0
-expect 1 "require a minor bump to at least 0.8.0" \
+expect 1 "and HEAD is not on the 0.7 release line" \
     "lines: main dropping back to the old line fails before the merge-back" -- check 0.7.9
 git -C "$repo" merge -q --no-ff -m "chore: merge release/0.8.x" release/0.8.x
-expect 1 "is not on the 0.7 release line (the newest tag it contains is v0.8.0)" \
+expect 1 "and HEAD is not on the 0.7 release line" \
     "lines: main dropping back to the old line fails after the merge-back" -- check 0.7.9
 expect 0 "package.version 0.9.0 satisfies" "lines: main on the next minor passes after the merge-back" -- check 0.9.0
 
@@ -376,6 +376,31 @@ expect 0 "is greater than the newest tag v0.1.5 on line 0.1" \
     "lines: line 0.1 is not line 0.10" -- check 0.1.6
 expect 1 "not strictly greater than the newest tag v0.1.5 on line 0.1" \
     "lines: line 0.1 compares against its own tag" -- check 0.1.5
+
+# main with only fixes since its last 0.7 release, while release/0.8.x has
+# v0.8.0 and is not merged back: rule 3 asks only for a patch, so rule 2 must
+# refuse the drop back.
+repo="$root/dropback"
+git init -q "$repo"
+commit "chore: initial" v0.7.0
+trunk="$(git -C "$repo" symbolic-ref --short HEAD)"
+commit "fix: a 0.7 fix" v0.7.4
+git -C "$repo" branch release/0.7.x
+commit "fix: a main fix"
+git -C "$repo" checkout -q -b release/0.8.x
+commit "chore: release 0.8.0" v0.8.0
+git -C "$repo" checkout -q "$trunk"
+commit "fix: another main fix"
+expect 1 "is not on the 0.7 release line" \
+    "lines: main with only fixes cannot drop back to the old line" -- check 0.7.5
+expect 0 "package.version 0.9.0 satisfies" "lines: main with only fixes passes on the next minor" -- check 0.9.0
+git -C "$repo" checkout -q release/0.7.x
+commit "fix: a 0.7 patch" v0.7.5
+expect 0 "package.version 0.7.6 satisfies" "lines: the old line still passes its next patch" -- check 0.7.6
+git -C "$repo" checkout -q "$trunk"
+git -C "$repo" merge -q -s ours -m "chore: merge v0.7.5 back" release/0.7.x
+expect 1 "is not on the 0.7 release line" \
+    "lines: main cannot drop back after an ours merge of an old-line release" -- check 0.7.6
 
 # git's version sort puts rc10 above rc2; SemVer compares "rc10" and "rc2" as
 # strings, so rc2 is the newer tag.

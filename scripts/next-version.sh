@@ -36,9 +36,10 @@
 #      A line with no tag yet compares against the newest tag overall. A tag
 #      equal to package.version is always on its line, so an existing tag is
 #      always refused;
-#   2. when any tag is on a line above package.version's, the newest tag
-#      reachable from the rev (pre-release tags included) must be on
-#      package.version's line;
+#   2. when any tag is on a line above package.version's, the rev must be on
+#      package.version's line: the newest tag it reaches (pre-release tags
+#      included) is on that line, and its history shared with the newest tag
+#      ends at or before that tag;
 #   3. at least the version the commits since the last release require,
 #      comparing cores, so a declared `0.6.0-rc1` satisfies a required `0.6.0`.
 #      Declaring MORE than required (a deliberate minor over a fix-only range)
@@ -370,9 +371,14 @@ case "$MODE" in
             die "package.version $package_version is not strictly greater than $against — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
         fi
         reach_tag="$(semver_tags --merged "$REV" | sed -n '1p' || true)"
+        # A branch that forked from the newer line's history after this line's
+        # tag (main before a merge-back) can reach only this line's tags too.
+        fork="$(git -C "$REPO" merge-base "$REV" "$newest_tag" || true)"
         if [ "$(semver_cmp "$(line_of "${newest_tag#v}").0" "$line.0")" = gt ] \
-            && [ "$(line_of "${reach_tag#v}")" != "$line" ]; then
-            die "package.version $package_version is not strictly greater than the newest tag $newest_tag, and $REV is not on the $line release line (the newest tag it contains is $reach_tag) — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
+            && { [ "$(line_of "${reach_tag#v}")" != "$line" ] \
+                || [ -z "$fork" ] \
+                || ! git -C "$REPO" merge-base --is-ancestor "$fork" "$reach_tag"; }; then
+            die "package.version $package_version is not strictly greater than the newest tag $newest_tag, and $REV is not on the $line release line — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
         fi
         declared_core="${package_version%%-*}"
         declared_core="${declared_core%%+*}"
