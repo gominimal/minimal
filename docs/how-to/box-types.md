@@ -5,9 +5,9 @@ description: Define your own kind of box in minimal.toml with [box_types], and s
 # Box types
 
 A Box Type is a kind of box. It gives every entry of the type its settings, and
-it can hold limits for its entries. Minimal comes with two built-in types,
-`session` and `task`. You define your own in `minimal.toml`, under
-`[box_types.<name>]`.
+it can hold limits for its entries. Minimal's built-in types include `session`,
+`task` and `box`. A `[boxes.<name>]` entry that sets no `type` has the type
+`box`. You define your own in `minimal.toml`, under `[box_types.<name>]`.
 
 ## Define a type
 
@@ -89,9 +89,9 @@ its chain:
 
 An entry of a type whose root is `task` sets its `env_vars` and `patches`
 itself. If the type's `defaults` set either key, `min task run` refuses the
-entry with exit code 3 and names the key and the table. An entry whose root
-is `box` and that sets an action key follows the same rule, because `min box
-run` runs it as a task.
+entry with exit code 3 and names the key and the table. `min box run` applies
+the same rule to an entry whose root is `box` and that sets an action key,
+because it runs that entry as a task.
 
 The [`[box_types.<name>]` reference](../reference/minimal-dot-toml.md#box-types)
 lists every key and rule.

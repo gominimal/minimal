@@ -105,9 +105,10 @@ replace the list:
 - `--no-loadouts` applies none.
 
 When the list is empty and no flag is set, `min` applies your loadout named
-`default`. When you have no loadout at all, `min` first writes a `default`
-loadout with common Linux tools and the `github` service. To stop that, set
-`write_default = false` under `[loadouts]` in `config.toml`.
+`default`. When your loadouts directory holds no loadout at all, `min` first
+writes a `default` loadout there with common Linux tools and the `github`
+service. To stop that, set `write_default = false` under `[loadouts]` in
+`config.toml`. Without a loadout named `default`, `min` applies no loadout.
 
 ## Approve variables and file patches
 

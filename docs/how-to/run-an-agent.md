@@ -66,12 +66,17 @@ min add ripgrep
 ```
 
 This installs the package in the box. It also records the package in the
-box's copy of `minimal.toml`, and leaves the file on the host as it was. To give later boxes
-the tool, run this on the host:
+box's copy of `minimal.toml`, and leaves the file on the host as it was. To
+give new session boxes the tool, run this on the host:
 
 ```shell
-min add --session ripgrep
+min add --box ripgrep
 ```
+
+`min add --box` writes the package to the `packages` list of
+`[defaults.session]` in `minimal.toml`. It does not change a box that
+already exists. To add the package to a running box, run `min add ripgrep`
+inside that box.
 
 [`add`](../reference/sandbox-operations.md#add) lists the flags of the command
 inside the box.
@@ -176,10 +181,10 @@ commit, then pull from the box on the host:
 git pull min://fix-login
 ```
 
-These steps need a project that has its own `.git` directory. When the project is a linked Git worktree has a `.git` file that points to a
-path on the host. `min` leaves that file out of the upload, so the box holds
-the files but no repository. The agent cannot commit there, and
-`git pull` finds no commits.
+These steps need a project that has its own `.git` directory. A linked Git
+worktree has a `.git` file that points to a path on the host. `min` leaves
+that file out of the upload, so the box holds the files but no repository.
+The agent cannot commit there, and `git pull` finds no commits.
 
 [The git remote helper](../reference/cli-min.md#git-push-min---the-git-remote-helper)
 describes fetch and push over `min://`.
@@ -215,9 +220,12 @@ The box stays when the task ends. `min task list` lists task boxes.
 `--detach`, `min task run` prints the box's id and returns at once. Then
 `min task logs <box>` shows the output.
 
-The task asks you to approve the Claude token as a session does. With no
-terminal, or with `--no-input`, it cannot ask, and the run refuses with exit
-code 2.
+The task asks you to approve the Claude token as a session does. A yes is
+kept as a rule for the project, so the next run asks nothing. With no
+terminal, or with `--no-input`, the task cannot ask. This task gets the
+token from `network.uses`, so its box then starts without the token. The run
+prints a note with the lines that approve it. A token that a task declares
+in `secrets` is not left out: the run refuses with exit code 2.
 [Approve a credential for a project](./secrets-and-services.md#approve-a-credential-for-a-project)
 gives the rule to add.
 

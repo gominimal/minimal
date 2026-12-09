@@ -115,16 +115,17 @@ lists the packages in the public registry.
 
 Without a state key, a task run starts from a clean state. A
 [state key](../guide/glossary.md#state-key) keeps the task's `/state`
-directory between runs. Set one key for every task in `[defaults.task]`:
+directory between runs. Set one key for every box of the project in
+`[defaults]`:
 
 ```toml
-[defaults.task]
+[defaults]
 state_key = "dev"
 ```
 
-Tasks with the same state key share one `/state` directory. Under
-`min task run`, `XDG_CACHE_HOME` points at `/state/cache`, so a tool that
-caches there finds its files on the next run. A task that sets its own
+Boxes with the same state key share one `/state` directory, boxes of the
+`session` type included. Under `min task run`, `XDG_CACHE_HOME` points at
+`/state/cache`, so a tool that caches there finds its files on the next run. A task that sets its own
 `state_key` uses that key in place of the default.
 [`state_key`](../reference/tasks.md#state_key)
 gives the rules for a key name and the full directory layout.

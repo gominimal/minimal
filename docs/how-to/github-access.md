@@ -73,6 +73,9 @@ network = { mode = "own_ip", uses = ["github"] }
 - It gives the box a [grant](../guide/glossary.md#grant) for your GitHub
   sign-in, in the variable `GH_TOKEN`.
 
+With no sign-in held, or on a host with no Box Egress Proxy, `min` leaves
+the grant out. The box then starts with the GitHub hosts and no `GH_TOKEN`.
+
 Start a box with `min session start`. The
 [`uses` reference](../reference/minimal-dot-toml.md#uses) gives the merge
 rules of the key.
@@ -128,14 +131,15 @@ them. Start a new box after you sign in again.
 
 ## Troubleshooting
 
-`min` refuses to create a box whose GitHub grant cannot work. With
-`-o json`, the error carries a `code` from the
+`min` refuses to create a box whose GitHub grant, declared in a `secrets`
+table, cannot work. A box that only names `github` in `network.uses` gets
+none of these errors. With `-o json`, the error carries a `code` from the
 [error table](../reference/cli-min.md#errors-in-json-output).
 
 | What you see | Cause | Fix |
 |---|---|---|
-| `no GitHub sign-in is held on this machine`, exit code 3, code `github_sign_in_required` | The entry names `github` and you are not signed in. | Run `min auth login`, then start the box again. |
+| `no GitHub sign-in is held on this machine`, exit code 3, code `github_sign_in_required` | The entry declares the GitHub grant in a `secrets` table, and you are not signed in. | Run `min auth login`, then start the box again. |
 | `This box declares a GitHub grant, but its egress does not allow:` and a list of hosts, exit code 3 | The entry declares the GitHub grant in a `secrets` table and lists its egress hosts by hand, and the list lacks a GitHub host. | Name `github` in `network.uses`, or add the listed hosts to `network.egress.allow_dns_hosts`. |
 | `This box declares the secret GH_TOKEN but has no network`, exit code 3 | The box has `mode = "none"`. A box with no network sends no request that can carry the sign-in. | Set `mode = "own_ip"` in the entry. |
-| `this host has no box DNS resolver`, exit code 3 | The host is Linux on the native `local` provider, which has no Box Egress Proxy. | Use a host where `/dev/kvm` opens for your user. `min finalize-install` offers to add you to the `kvm` group. |
-| `Cannot create the box: it declares the GitHub grant GH_TOKEN`, exit code 5, code `gatehouse_unenrolled_node` | No Box Egress Proxy serves boxes on this host. On Linux without KVM that is always the case. | Use a host where `/dev/kvm` opens for your user. On a VM-backed host, the message names the fix. |
+| `this host has no box DNS resolver`, exit code 3 | The entry declares the GitHub grant in a `secrets` table with the default `dns` steering, and the host is Linux on the native `local` provider, which has no box DNS resolver. | Use a host where `/dev/kvm` opens for your user. `min finalize-install` offers to add you to the `kvm` group. |
+| `Cannot create the box: it declares the GitHub grant GH_TOKEN`, exit code 5, code `gatehouse_unenrolled_node` | The entry declares the GitHub grant in a `secrets` table, and no Box Egress Proxy serves boxes on this host. On Linux without KVM that is always the case. | Use a host where `/dev/kvm` opens for your user. On a VM-backed host, the message names the fix. |

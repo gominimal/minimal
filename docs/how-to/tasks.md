@@ -92,8 +92,8 @@ the policy does not decide a name, `min` asks you at the terminal. Without a
 terminal it stops and prints the rule to add.
 
 Every command the task runs can read an inherited variable. Do not inherit
-an API key or a token. Run work that needs a credential in a session, as the
-next section explains.
+an API key or a token. Give the task the credential through a service in
+`network.uses` or a `[secrets]` entry, as the next section explains.
 
 ## Use a service in a task
 
@@ -124,20 +124,32 @@ the list does not name.
 [What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
 explains the network modes.
 
-A service that holds a secret adds a `[secrets]` entry under the service's
-variable, with or without an `egress` table. For that entry, `min task run`
-asks you to approve the credential for the project before it creates the box,
-as `min session start` does. `min task run` does not deliver the secret to
-the task box, so the variable has no value there. Run work that needs the
-secret in a session.
+A service that holds a secret gives its credential to the task's box, as it
+does to the box that `min session start` creates. A `[secrets]` entry in the task gives one too. At a
+terminal, `min task run` asks you to approve the credential for the project
+before it creates the box, as `min session start` does. A task's box ends
+with its run, so `min` keeps a yes as a rule in your `user_policy.toml`.
+Later runs of the project then ask nothing.
 [Approve a credential for a project](./secrets-and-services.md#approve-a-credential-for-a-project)
 explains the question.
 
-A task cannot use your GitHub sign-in in 0.8. The secret of the `github`
-service is the sign-in. `min task run` refuses a task that holds a grant for
-the sign-in, from `uses = ["github"]` or from a `[secrets]` table. It exits
-with code 5 and creates no box. Run work that needs the sign-in in a
-session, as [GitHub access](./github-access.md) shows.
+A run with no terminal, or with `--no-input`, cannot ask. Until a rule
+decides the credential, such a run starts the box without a credential that
+only `network.uses` or a loadout gives. It prints a note that names the lines
+to add. A credential that the task declares in `secrets` refuses such a run
+with exit code 2.
+
+The secret of the `github` service is your GitHub sign-in. A task holds a
+grant for it from `uses = ["github"]` or from a `[secrets]` table. Where a
+Box Egress Proxy serves boxes and you ran `min auth login` before you created
+the box, the box gets the grant, such as `GH_TOKEN`. The variable holds a
+sealed value, not your token. Without a sign-in, `uses = ["github"]` adds the
+service's hosts and no grant. A grant in a `[secrets]` table then refuses the
+run with exit code 3. Where no Box Egress Proxy serves boxes, as on Linux
+without KVM, `uses = ["github"]` also adds only the hosts. A grant in a
+`[secrets]` table there refuses the run with exit code 5, and `min task run`
+creates no box.
+[GitHub access](./github-access.md) explains the sign-in.
 
 Do not set `mode` in a task's `network`. `mode` is the
 [network mode](../guide/glossary.md#network-mode) of the box. A VM-backed

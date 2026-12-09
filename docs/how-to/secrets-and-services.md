@@ -90,8 +90,9 @@ rules of the key.
 A box holds a secret only when its credential is approved for the project.
 This covers each secret that `network.uses` gives the box, your GitHub
 sign-in included, and each `secrets` table. When no rule or default in the
-policy files decides, `min` asks at the terminal before it creates the box, once for each credential.
-The question names the variable, the credential and the project directory.
+policy files decides, `min` asks at the terminal before it creates the box,
+once for each credential. The question names the variable, the credential
+and the project directory.
 The choices are these:
 
 - `No`
@@ -106,9 +107,17 @@ applies to later boxes in the same project root that hold the same
 credential. In a linked git worktree, the rule names the root of the main
 worktree.
 
+Each run of a task starts a new box that ends with the run. When `min` can
+remember an answer, a task's question offers no `Yes, for this box only`.
+`min` remembers a yes, so the next run of the task does not ask.
+
 When the command has no terminal, or it carries `--no-input`, it cannot
 ask. It then refuses with exit code 2. When a rule can name the project
-directory, the error prints the rule to add to the user policy file. A rule
+directory, the error prints the rule to add to the user policy file.
+When no rule or default decides a credential that only a service gives,
+through `network.uses` or a selected loadout, a task run that cannot ask
+leaves that credential out instead of refusing. It keeps the service's
+hosts and prints a note. A rule
 that denies the credential, or the answer `No`, refuses with exit code 5.
 `--yes` does not answer the question. A `[credential-rules]` table in
 `minimal.toml` is ignored, because a project cannot approve its own
