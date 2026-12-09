@@ -668,7 +668,9 @@ impl StartEntryRefusal {
                     file = mfile::MFILE_NAME,
                 ))
                 .then(
-                    format!("min -C {folder} {verb_words}"),
+                    // A step is a command to paste, so the folder is quoted
+                    // as the shell reads it (#4006 review).
+                    format!("min -C {} {verb_words}", shell_word(entry)),
                     format!("start the project in {folder}"),
                 )
                 .then(
@@ -1249,7 +1251,8 @@ impl StartNameHeld {
     pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
 
     /// The person's text ([`crate::human_errors`]): the box that has the
-    /// name by its name, never by its id, and the two ways on.
+    /// name by its name, never by its id, and the ways on that the
+    /// architecture fixes: the verb back, `min box rm` and `--name`.
     pub(crate) fn problem(&self) -> crate::human_output::Problem {
         let minimald_rpc::HeldNameRefusal {
             name,
@@ -1278,31 +1281,37 @@ impl StartNameHeld {
             None => format!("the box {holder_name}"),
         };
         let back = match self.verb {
-            Some(HolderVerb::Attach) => (
+            Some(HolderVerb::Attach) => Some((
                 format!("min box attach {holder_name}"),
                 "go back into it".to_owned(),
-            ),
-            Some(HolderVerb::Restart) => (
+            )),
+            Some(HolderVerb::Restart) => Some((
                 format!("min box restart {holder_name}"),
                 "restart it".to_owned(),
-            ),
-            None => {
-                let force = if state_word.as_deref() == Some("running") {
-                    "--force "
-                } else {
-                    ""
-                };
-                (
-                    format!("min box rm {force}{holder_name}"),
-                    "remove it and free the name".to_owned(),
-                )
-            }
+            )),
+            None => None,
         };
-        crate::human_output::Problem::new(format!(
+        let force = if state_word.as_deref() == Some("running") {
+            "--force "
+        } else {
+            ""
+        };
+        let remove = (
+            format!("min box rm {force}{holder_name}"),
+            "remove it and free the name",
+        );
+        // The architecture fixes the remedies of this refusal: the verb back
+        // into the box that has the name, `min box rm`, and `--name`.
+        let mut problem = crate::human_output::Problem::new(format!(
             "cannot start {entry}: {holder} has the name {name}"
         ))
-        .then(back.0, back.1)
-        .then(other_name.0, other_name.1)
+        .with_fixed_remedies();
+        if let Some((command, does)) = back {
+            problem = problem.then(command, does);
+        }
+        problem
+            .then(remove.0, remove.1)
+            .then(other_name.0, other_name.1)
     }
 }
 

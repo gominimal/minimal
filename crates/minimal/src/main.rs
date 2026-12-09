@@ -2624,7 +2624,7 @@ mod tests {
     /// keeps the object it had.
     #[test]
     fn json_output_fixture_reworded_errors() {
-        const FIXTURE: &str = "tests/fixtures/json/errors-reworded.jsonl";
+        const FIXTURE: &str = "errors-reworded.jsonl";
         let mut objects = Vec::new();
         for (e, code) in reworded_refusals() {
             assert_eq!(
@@ -2633,18 +2633,9 @@ mod tests {
                 "{e:#}"
             );
         }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
-        if std::env::var_os("MIN_BLESS_JSON_FIXTURES").is_some_and(|v| !v.is_empty()) {
-            std::fs::write(&path, &objects).unwrap();
-            return;
-        }
-        let expected = std::fs::read(&path).unwrap();
-        assert!(
-            expected == objects,
-            "the machine output changed; {FIXTURE} no longer matches.\n--- expected\n{}\n--- actual\n{}",
-            String::from_utf8_lossy(&expected),
-            String::from_utf8_lossy(&objects),
-        );
+        // The library's check: the variable writes a missing fixture only,
+        // and a fixture that exists is always compared.
+        minimal::output::json_fixtures::assert_fixture(FIXTURE, &objects);
         // A typed verb that found a box of another type answers with the
         // object of a box that is not there, as it did.
         let not_found = |e: minimal::BoxAddressRefusal| {
@@ -2762,6 +2753,42 @@ mod tests {
                 "error: min box exec takes the command to run after --, and got ls before it\n\
                  → min box exec web -- ls -la  put -- before the command\n\
                  → min box exec --help         show what it takes\n"
+            )
+        );
+        // #4006 review: a step is a command to paste. A folder with a space
+        // stays one argument, and the `--` goes before the refused command
+        // word, not before the box of the same name.
+        assert_eq!(
+            problem(&[
+                "min",
+                "session",
+                "start",
+                "--path",
+                "/tmp/my project",
+                "web"
+            ])
+            .as_deref(),
+            Some(
+                "error: min session start has no --path option; -C before the command names \
+                 the project folder\n\
+                 → min -C '/tmp/my project' session start web  run it in the project in that \
+                 folder\n"
+            )
+        );
+        assert_eq!(
+            problem(&["min", "box", "exec", "web", "-t", "web"]).as_deref(),
+            Some(
+                "error: min box exec takes the command to run after --, and got web before it\n\
+                 → min box exec web -t -- web  put -- before the command\n\
+                 → min box exec --help         show what it takes\n"
+            )
+        );
+        assert_eq!(
+            problem(&["min", "-C", "box", "box", "exec", "web", "box"]).as_deref(),
+            Some(
+                "error: min box exec takes the command to run after --, and got box before it\n\
+                 → min -C box box exec web -- box  put -- before the command\n\
+                 → min box exec --help             show what it takes\n"
             )
         );
         let conflict = problem(&["min", "box", "exec", "web", "-t", "--detach", "--", "ls"])

@@ -1424,7 +1424,15 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
         crate::human_output::Style::for_stdout(),
         crate::human_output::Style::for_stderr(),
     );
-    print!("{}", text.result);
+    // A write, not `print!`: a reader that went away is an error the run
+    // ends with quietly (141), never a panic.
+    {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.result.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| mctx::Error::Other(anyhow::Error::new(e)))?;
+    }
     crate::human_output::to_stderr(&text.notes);
 
     // Re-initialize the context to pick up the updated minimal.toml, then

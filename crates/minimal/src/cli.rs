@@ -292,6 +292,37 @@ fn retired_tip(err: &clap::Error, args: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Where the command word `arg` that the parser refused sits in `args`, for
+/// a command whose words are `path` and that takes one
+/// box before the command: the first word equal to `arg` after the path,
+/// its options and the box. `min box exec web -t web` refuses the second
+/// `web`, not the box (#4006 review).
+fn refused_command_at(args: &[String], path: &[String], arg: &str) -> Option<usize> {
+    let mut words_seen = 0;
+    let mut box_seen = false;
+    for (at, word) in args.iter().enumerate() {
+        if word.starts_with('-') {
+            continue;
+        }
+        // The command's own words, in order. A word between them is the
+        // value of a global option, such as the folder of `-C`.
+        if words_seen < path.len() {
+            if *word == path[words_seen] {
+                words_seen += 1;
+            }
+            continue;
+        }
+        if !box_seen {
+            box_seen = true;
+            continue;
+        }
+        if word == arg {
+            return Some(at);
+        }
+    }
+    None
+}
+
 /// A usage mistake that the parser refused, as one `error:` line and a
 /// next step, in place of the parser's usage block: a command that is not
 /// there, an option that is not there (`--path` gets `-C`, and a value for
@@ -307,9 +338,11 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
         return None;
     }
     let (path, _) = command_path(args);
+    // A step is a command to paste: each word is quoted as the shell reads
+    // it, so a folder with a space stays one argument (#4006 review).
     let named = |words: &[String]| {
-        std::iter::once("min")
-            .chain(words.iter().map(String::as_str))
+        std::iter::once("min".to_owned())
+            .chain(words.iter().map(|word| crate::cmd::shell_word(word)))
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -365,8 +398,13 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                     }
                     None => {
                         words.remove(at);
-                        "<dir>".to_owned()
+                        String::new()
                     }
+                };
+                let dir = if dir.is_empty() {
+                    "<dir>".to_owned()
+                } else {
+                    crate::cmd::shell_word(&dir)
                 };
                 let rest = named(&words);
                 let rest = rest.strip_prefix("min").unwrap_or(&rest);
@@ -376,7 +414,7 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                          project folder"
                     ))
                     .then(
-                        format!("min -C {}{}", printable(&dir), printable(rest)),
+                        format!("min -C {dir}{rest}"),
                         "run it in the project in that folder",
                     ),
                 );
@@ -385,7 +423,7 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                 // A command that takes the box's command after `--`, such
                 // as `min box exec <box> -- <command>`: the `--` is missing.
                 if takes_last(&path)
-                    && let Some(at) = args.iter().position(|word| *word == arg)
+                    && let Some(at) = refused_command_at(args, &path, &arg)
                 {
                     let mut words = args.to_vec();
                     words.insert(at, "--".to_owned());
@@ -394,7 +432,7 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                             "{command} takes the command to run after --, and got {shown} \
                              before it"
                         ))
-                        .then(printable(&named(&words)), "put -- before the command")
+                        .then(named(&words), "put -- before the command")
                         .then(help.0, help.1),
                     );
                 }
@@ -417,10 +455,7 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                 words.insert(at, "--".to_owned());
                 return Some(
                     Problem::new(format!("{command} has no option {shown}"))
-                        .then(
-                            printable(&named(&words)),
-                            format!("pass {shown} on, after --"),
-                        )
+                        .then(named(&words), format!("pass {shown} on, after --"))
                         .then(help.0, help.1),
                 );
             }

@@ -61,6 +61,9 @@ Bad: an invalid box name prints the credential question and
 
 `error:` says what failed, in one sentence. After it come at most two `→`
 lines. Each one is a command you can paste, and a few words on what it does.
+A refusal whose remedies the architecture fixes may give three `→` lines.
+The held-name refusal is one: it names the command that goes back into the
+box that has the name, `min box rm`, and `--name`.
 
 ```text
 error: no minimal.toml in /home/dev/notes or a folder above it

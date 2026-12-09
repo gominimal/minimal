@@ -226,7 +226,7 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
     admit(&found, release, None)?;
     // BOX-206: each layer's `vars` and `vars_lenient` read as its
     // `env_vars`, a legacy `[session]`'s before it moves.
-    found.extend(fold_var_keys(doc, release, None)?);
+    found.extend(fold_var_keys(doc, release, None)?.hints);
 
     if session && let Some(toml::Value::Table(old)) = doc.remove("session") {
         let defaults = doc
@@ -479,8 +479,10 @@ fn table_at_mut<'a>(doc: &'a mut toml::Table, path: &[String]) -> Option<&'a mut
 /// document as that layer's `env_vars` (BOX-206, gominimal/minimal#3971).
 /// `path` is the file's path, when the caller knows it, for a refusal.
 ///
-/// Returns one [`LegacyTable`] for each key it read. The caller prints
-/// each one, on every read.
+/// Returns one [`LegacyTable`] for each key it read whose hint prints,
+/// and whether it folded any key, so changed the document. A key that sets
+/// a name no release takes is folded and gets no hint. The caller prints
+/// each hint, on every read.
 ///
 /// # Errors
 ///
@@ -491,7 +493,7 @@ pub fn fold_var_keys(
     doc: &mut toml::Table,
     release: &str,
     path: Option<&Path>,
-) -> Result<Vec<LegacyTable>, Error> {
+) -> Result<FoldedVarKeys, Error> {
     let mut found = Vec::new();
     // The hints to print: a key that sets a name no release takes is
     // refused by this run's expansion, so its hint, which says a later
@@ -536,7 +538,20 @@ pub fn fold_var_keys(
             fold_layer(layer, &label, &types)?;
         }
     }
-    Ok(hints)
+    Ok(FoldedVarKeys {
+        folded: !found.is_empty(),
+        hints,
+    })
+}
+
+/// What [`fold_var_keys`] did to a document.
+#[derive(Debug, Default)]
+pub struct FoldedVarKeys {
+    /// The hints to print, one for each key whose names a release takes.
+    pub hints: Vec<LegacyTable>,
+    /// Whether a key was folded, so the document changed. True for a key
+    /// that has no hint too: its valid names still move to `env_vars`.
+    pub folded: bool,
 }
 
 /// Whether the 0.7 variable key `key` of `layer` sets a variable whose
@@ -667,7 +682,9 @@ mod tests {
     fn var_key_hint_is_left_out_when_the_run_refuses_the_name() {
         let hints = |src: &str| {
             let mut doc = doc(src);
-            fold_var_keys(&mut doc, IN_GRACE, None).expect("inside the grace window")
+            fold_var_keys(&mut doc, IN_GRACE, None)
+                .expect("inside the grace window")
+                .hints
         };
         assert!(
             hints("[sessions.dev]\nvars_lenient = [{ name = \"A-B\", value = \"1\" }]\n")

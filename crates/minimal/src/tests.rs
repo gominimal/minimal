@@ -4750,6 +4750,44 @@ fn create_written_name_held_exit2_names_holder_and_next_steps() {
     }
 }
 
+// #4006 review (arch C1): the person's text of the held-name refusal gives
+// the three remedies the architecture fixes: the verb back, `min box rm`,
+// with `--force` for a running box, and `--name`.
+#[test]
+fn held_name_problem_gives_the_three_fixed_remedies() {
+    let refusal = |state: &str| minimald_rpc::HeldNameRefusal {
+        name: "api".to_string(),
+        holder: Some(boxes::SessionId::parse_str("0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b").unwrap()),
+        holder_name: Some("api".to_string()),
+        state: Some(state.to_string()),
+    };
+    let render = |state: &str, verb| {
+        StartNameHeld {
+            command: "min box start",
+            entry: "web".to_string(),
+            refusal: refusal(state),
+            verb,
+        }
+        .problem()
+        .render(crate::human_output::Style::plain())
+    };
+    assert_eq!(
+        render("running", Some(HolderVerb::Attach)),
+        "error: cannot start web: the running box api has the name api\n\
+         → min box attach api               go back into it\n\
+         → min box rm --force api           remove it and free the name\n\
+         → min box start web --name <name>  start it under another name\n"
+    );
+    assert_eq!(
+        render("stopped", Some(HolderVerb::Restart)),
+        "error: cannot start web: the stopped box api has the name api\n\
+         → min box restart api              restart it\n\
+         → min box rm api                   remove it and free the name\n\
+         → min box start web --name <name>  start it under another name\n"
+    );
+    assert_eq!(render("exited", None).matches('→').count(), 2);
+}
+
 // BCLI-069: a caller who may not read the box that has the name learns
 // only that the name is taken, and `--name`.
 #[test]
@@ -34797,4 +34835,26 @@ fn prune_lines(tally: &PruneTally) -> Vec<u8> {
         .iter()
         .flat_map(|line| format!("{line}\n").into_bytes())
         .collect()
+}
+
+// #4006 review: `start <folder>` names `min -C <folder>`, quoted as the
+// shell reads it, so a folder with a space pastes as one argument.
+#[test]
+fn start_of_a_folder_quotes_the_folder_in_its_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("my project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let entry = folder.display().to_string();
+    let text = StartEntryRefusal::Unknown {
+        verb: StartVerb::Box,
+        entry: entry.clone(),
+        entries: vec!["web".to_owned()],
+    }
+    .problem()
+    .expect("a folder gets the person's text")
+    .render(crate::human_output::Style::plain());
+    assert!(
+        text.contains(&format!("→ min -C '{entry}' box start")),
+        "{text}"
+    );
 }

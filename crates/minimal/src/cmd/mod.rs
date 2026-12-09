@@ -38,7 +38,7 @@ pub mod types;
 // The Ctrl-C cleanup (`arm_activation_interrupt`) withdraws the row the
 // activation registered with the VM host daemon; the withdrawal lives with
 // the session commands, as does the host-kind rule its gate keys on.
-pub(crate) use box_verbs::{daemon_host_kind, vm_host_control_sock, withdraw_box_row};
+pub(crate) use box_verbs::{daemon_host_kind, shell_word, vm_host_control_sock, withdraw_box_row};
 // The `min box spec` render, for the in-process daemon tests.
 #[cfg(test)]
 pub(crate) use box_spec::box_spec_to;

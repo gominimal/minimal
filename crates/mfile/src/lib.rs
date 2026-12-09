@@ -1722,11 +1722,25 @@ impl File {
         bytes: &[u8],
         path: Option<&Path>,
     ) -> Result<(Self, Vec<legacy::LegacyTable>), Error> {
+        Self::deserialize_var_keys_at(bytes, path, legacy::this_release())
+    }
+
+    /// [`Self::deserialize_var_keys`] as the release `release` reads the
+    /// keys, so a test can read them inside the grace window.
+    fn deserialize_var_keys_at(
+        bytes: &[u8],
+        path: Option<&Path>,
+        release: &str,
+    ) -> Result<(Self, Vec<legacy::LegacyTable>), Error> {
         let Ok(mut doc) = toml::from_slice::<toml::Table>(bytes) else {
             return Ok((Self::deserialize_bytes(bytes, path)?, Vec::new()));
         };
-        let hints = legacy::fold_var_keys(&mut doc, legacy::this_release(), path)?;
-        if hints.is_empty() {
+        // The folded document is read whenever a key was folded, with or
+        // without a hint to print: a key that also sets a name no release
+        // takes prints no hint, and its valid names still move.
+        let legacy::FoldedVarKeys { hints, folded } =
+            legacy::fold_var_keys(&mut doc, release, path)?;
+        if !folded {
             return Ok((Self::deserialize_bytes(bytes, path)?, hints));
         }
         let file = toml::Value::Table(doc).try_into().map_err(|folded| {
@@ -3962,6 +3976,24 @@ mod tests {
     use crate::tasks::TaskAction;
 
     use super::*;
+
+    // #4006 review: a task whose only 0.7 key sets a name no release takes
+    // beside a valid one prints no hint, and the load still reads the
+    // folded document, so the valid name stays one of its variables.
+    #[test]
+    fn a_var_key_without_a_hint_still_folds_its_valid_names() {
+        // A 0.8 release reads the key; this build's 0.9 refuses it.
+        let (file, hints) = File::deserialize_var_keys_at(
+            b"[tasks.t]\necho = 'x'\nvars_lenient = [{ name = \"A-B\", value = \"1\" }, \
+              { name = \"OK\", value = \"2\" }]\n",
+            None,
+            "0.8.0",
+        )
+        .expect("the file loads inside the grace window");
+        assert!(hints.is_empty(), "{hints:?}");
+        let task = file.tasks.get("t").expect("the task");
+        assert!(task.vars.contains_key("OK"), "{:?}", task.vars);
+    }
     use indoc::indoc;
     use std::sync::Arc;
     use tempfile::tempdir;

@@ -48,6 +48,7 @@ pub(crate) use lifecycle::*;
 pub use lifecycle::{BoxRenameRefusal, BoxRunningRefusal, PruneNeedsYes};
 pub use list::*;
 pub use policy::*;
+pub(crate) use show::shell_word;
 pub use show::*;
 pub(crate) use vm_host::*;
 pub use wait::BoxTimedOut;

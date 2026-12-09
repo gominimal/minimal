@@ -195,6 +195,11 @@ impl Style {
 /// The most next-step lines a [`Problem`] prints (rule 4).
 pub const MAX_NEXT_STEPS: usize = 2;
 
+/// The most next-step lines of a refusal whose remedies the architecture
+/// fixes, such as the held-name refusal: the verb back into the box that
+/// has the name, `min box rm` and `--name` (rule 4).
+pub const MAX_FIXED_STEPS: usize = 3;
+
 /// One next step: a command the person can paste, and what it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextStep {
@@ -209,6 +214,14 @@ pub struct NextStep {
 pub struct Problem {
     message: String,
     next: Vec<NextStep>,
+    /// How many next steps it takes: [`MAX_NEXT_STEPS`], or
+    /// [`MAX_FIXED_STEPS`] for a refusal whose remedies the architecture
+    /// fixes ([`Problem::with_fixed_remedies`]).
+    limit: usize,
+    /// Lines that print as they are after the `error:` line, such as the
+    /// excerpt and caret of a TOML syntax error. Each is escaped on its
+    /// own, so the layout stays.
+    detail: Vec<String>,
 }
 
 impl Problem {
@@ -218,18 +231,38 @@ impl Problem {
         Self {
             message: message.into(),
             next: Vec::new(),
+            limit: MAX_NEXT_STEPS,
+            detail: Vec::new(),
         }
     }
 
-    /// Add a next step. The guide allows two: a third and later one is
-    /// left out, and debug builds stop on it so a test finds the call.
+    /// Lines that print after the `error:` line and before the next steps,
+    /// each on its own line with its control characters escaped.
+    #[must_use]
+    pub fn with_detail(mut self, lines: impl IntoIterator<Item = String>) -> Self {
+        self.detail.extend(lines);
+        self
+    }
+
+    /// A refusal whose remedies the architecture fixes, which may give
+    /// [`MAX_FIXED_STEPS`] next steps instead of [`MAX_NEXT_STEPS`].
+    #[must_use]
+    pub fn with_fixed_remedies(mut self) -> Self {
+        self.limit = MAX_FIXED_STEPS;
+        self
+    }
+
+    /// Add a next step. The guide allows two, or three for a refusal whose
+    /// remedies the architecture fixes: a step past the limit is left out,
+    /// and debug builds stop on it so a test finds the call.
     #[must_use]
     pub fn then(mut self, command: impl Into<String>, does: impl Into<String>) -> Self {
         debug_assert!(
-            self.next.len() < MAX_NEXT_STEPS,
-            "a problem gives at most {MAX_NEXT_STEPS} next steps"
+            self.next.len() < self.limit,
+            "a problem gives at most {} next steps",
+            self.limit
         );
-        if self.next.len() < MAX_NEXT_STEPS {
+        if self.next.len() < self.limit {
             self.next.push(NextStep {
                 command: command.into(),
                 does: does.into(),
@@ -248,6 +281,10 @@ impl Problem {
             style.paint(RED, "error:"),
             escape_controls(&self.message)
         );
+        for line in &self.detail {
+            text.push_str(&escape_controls(line));
+            text.push('\n');
+        }
         let steps: Vec<(String, String)> = self
             .next
             .iter()
@@ -630,6 +667,45 @@ mod tests {
             .then("b", "2")
             .then("c", "3");
         assert_eq!(problem.render(Style::plain()).matches('→').count(), 2);
+    }
+
+    #[test]
+    fn output_problem_detail_keeps_its_lines_and_escapes_each() {
+        let problem = Problem::new("minimal.toml: TOML parse error at line 2, column 5")
+            .with_detail([
+                "  |".to_owned(),
+                "2 | a = \u{1b}[2J".to_owned(),
+                "  |     ^".to_owned(),
+            ]);
+        assert_eq!(
+            problem.render(Style::plain()),
+            "error: minimal.toml: TOML parse error at line 2, column 5\n  |\n2 | a = \\u{1b}[2J\n  |     ^\n"
+        );
+    }
+
+    #[test]
+    fn output_problem_with_fixed_remedies_takes_a_third_step() {
+        let problem = Problem::new("cannot start web: the running box web has the name web")
+            .with_fixed_remedies()
+            .then("min box attach web", "go back into it")
+            .then("min box rm --force web", "remove it and free the name")
+            .then(
+                "min box start web --name <name>",
+                "start it under another name",
+            );
+        assert_eq!(problem.render(Style::plain()).matches('→').count(), 3);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "at most 3 next steps")]
+    fn output_problem_with_fixed_remedies_refuses_a_fourth_step_in_debug() {
+        let _problem = Problem::new("x")
+            .with_fixed_remedies()
+            .then("a", "1")
+            .then("b", "2")
+            .then("c", "3")
+            .then("d", "4");
     }
 
     #[test]

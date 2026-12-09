@@ -58,11 +58,19 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
 
 /// The error of `min add` and `min update`: the build context's error as
 /// its text, as before, except a [`NoProjectFile`], which stays itself so
-/// [`problem_for`] finds it. Its `Display` is the same either way.
+/// [`problem_for`] finds it, and an `io::Error`, which stays itself so a
+/// closed stdout ends the run with 141. Its `Display` is the same either
+/// way.
 #[must_use]
 pub fn from_mctx(e: mctx::Error) -> anyhow::Error {
     match e {
-        mctx::Error::Other(inner) if inner.is::<NoProjectFile>() => inner,
+        // A write to a closed stdout stays an `io::Error`, so the run ends
+        // quietly with 141.
+        mctx::Error::Other(inner)
+            if inner.is::<NoProjectFile>() || inner.is::<std::io::Error>() =>
+        {
+            inner
+        }
         e => anyhow::anyhow!("{e}"),
     }
 }
@@ -109,13 +117,19 @@ pub fn invalid_project_file(error: &mfile::Error) -> Option<Problem> {
     if !error.is_in_project_file() {
         return None;
     }
-    // A cause that names the file first is not given the name twice.
+    // A cause that names the file first is not given the name twice. A
+    // TOML syntax error carries an excerpt and a caret on the lines after
+    // its first: they print as they are, after the `error:` line.
     let cause = error.to_string();
-    Some(if cause.starts_with(mfile::MFILE_NAME) {
-        Problem::new(cause)
+    let mut lines = cause.lines();
+    let first = lines.next().unwrap_or_default().trim_end().to_owned();
+    let detail: Vec<String> = lines.map(str::to_owned).collect();
+    let problem = if first.starts_with(mfile::MFILE_NAME) {
+        Problem::new(first)
     } else {
-        Problem::new(format!("{}: {cause}", mfile::MFILE_NAME))
-    })
+        Problem::new(format!("{}: {first}", mfile::MFILE_NAME))
+    };
+    Some(problem.with_detail(detail))
 }
 
 /// What a lookup in `minimal.toml` did not find: an entry, a session
@@ -190,6 +204,19 @@ mod tests {
     use super::*;
     use crate::human_output::Style;
 
+    // #4006 review: `min update | head -c0` ends quietly. The closed
+    // stdout's error keeps its type through the build context's error.
+    #[test]
+    fn human_errors_from_mctx_keeps_a_broken_pipe() {
+        let e = from_mctx(mctx::Error::Other(anyhow::Error::new(
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        )));
+        assert_eq!(
+            e.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+    }
+
     #[test]
     fn human_errors_no_project_file_names_min_init_and_c() {
         let text = no_project_file(std::path::Path::new("/home/dev/notes")).render(Style::plain());
@@ -199,6 +226,22 @@ mod tests {
              → min init             create a minimal.toml here\n\
              → min -C <dir> <args>  use the project in <dir>\n"
         );
+    }
+
+    // #4006 review: a TOML syntax error keeps its excerpt and caret on
+    // lines of their own, under the `error:` line.
+    #[test]
+    fn human_errors_toml_syntax_error_keeps_its_layout() {
+        let error = mfile::File::from_toml_bytes(b"[tasks.t]\necho = \n")
+            .expect_err("the file does not parse");
+        let text = invalid_project_file(&error)
+            .expect("the project's own file")
+            .render(Style::plain());
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() > 2, "{text}");
+        assert!(lines[0].starts_with("error: minimal.toml"), "{text}");
+        assert!(!text.contains("\\n"), "{text}");
+        assert!(lines.iter().any(|line| line.contains('^')), "{text}");
     }
 
     #[test]
