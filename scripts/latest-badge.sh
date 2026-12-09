@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# latest-badge.sh — say whether a final release being published takes the
+# latest-badge.sh says whether a final release being published takes the
 # Latest badge on GitHub.
 #
 # stable and preview carry different minor lines, so a patch on the older

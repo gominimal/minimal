@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# latest-badge_test.sh — tests for scripts/latest-badge.sh.
+# latest-badge_test.sh tests scripts/latest-badge.sh.
 #
 # `gh` is stubbed by prepending a temp dir to PATH: the fake prints the tag in
 # GH_STUB_TAG, or fails with GH_STUB_ERROR. Run directly or via
