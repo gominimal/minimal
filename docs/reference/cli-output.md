@@ -83,8 +83,12 @@ Bad: activation, blueprint, derived, authorities, injection, `Reason: exit`.
 
 ## 6. Never show a prompt you won't wait for
 
-A command without a terminal does not print a question. It says what it does
-instead.
+On a terminal, a command may ask before it removes something or reads a
+file. Without a terminal, or with `--no-input`, it never asks: a question it
+would have asked is an immediate error that names the flag that answers it,
+such as `--yes` or `--force`, and the command exits 2. This is design
+principle 3, "No hidden prompts", in the
+[architecture](https://github.com/gominimal/arch/blob/main/architecture.md#design-principles).
 
 Bad: `min init` piped prints `Continue? [Y/n]` and goes on without an
 answer.
@@ -102,27 +106,19 @@ no colour:
 | A pipe or a file | `Started web` |
 
 `NO_COLOR` turns off colour and nothing else, as [no-color.org](https://no-color.org/)
-defines it. An empty `NO_COLOR` counts as unset. `min` has no `--color`
-flag. The `error:` label and the `→` of a next step print in every mode,
+defines it. An empty `NO_COLOR` counts as unset. The architecture also gives
+a global `--no-color` flag; `min` does not take it yet
+([#4200](https://github.com/gominimal/minimal/issues/4200)). The `error:` label and the `→` of a next step print in every mode,
 because they are words and structure, not status marks.
 
-## 8. One exit code per kind of problem (proposed)
+## 8. Exit codes follow the architecture
 
-> **Proposed, not adopted.** This rule waits for a decision and for a check
-> against the exit-code table in the architecture. Until then the codes that
-> commands return today stand, and no change makes them follow this table.
-
-| Code | Kind of problem |
-|------|-----------------|
-| 1 | Failed, or declined at a prompt |
-| 2 | Usage |
-| 3 | Invalid `minimal.toml` |
-| 4 | Not found |
-| 5 | Refused by policy |
-| 124 | Timeout |
-| 130 | Interrupted |
-
-A task's own exit codes pass through as they are.
+The [exit-code table](https://github.com/gominimal/arch/blob/main/architecture.md#exit-codes)
+in the architecture says which code each kind of problem returns. A message
+never decides its own code. Where a command returns a code the table does not
+give it, fix the command, not the table. A change to the table is proposed in
+gominimal/arch, as [gominimal/arch#220](https://github.com/gominimal/arch/issues/220)
+does for an interrupted command and a declined confirmation.
 
 ## Notes that print once a day
 
@@ -139,5 +135,6 @@ The tests named `json_output_fixture_*` in the `minimal` crate render
 byte, with the files in `crates/minimal/tests/fixtures/json/`. A change to
 human text must leave them passing. To pin another machine output, add a
 test of the same kind with a new file name. Run it once with
-`MIN_BLESS_JSON_FIXTURES=1` to write the file. Rewriting an existing file
-changes a schema, which needs its own review.
+`MIN_BLESS_JSON_FIXTURES=1` to write the file. The variable writes a missing
+file only and never rewrites one that exists. Changing an existing file
+changes a schema: make that change by hand, and have it reviewed on its own.

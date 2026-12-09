@@ -17,7 +17,9 @@
 //!   The `error:` label and the `→` of a next step stay in every mode: they
 //!   are words and structure, not status marks.
 //!
-//! `min` has no `--color` flag, so the stream and the environment decide.
+//! The architecture also gives a global `--no-color` flag, which `min` does
+//! not take yet (gominimal/minimal#4200). Until it does, the stream and the
+//! environment decide.
 //!
 //! [`DailyNotes`] keeps the days a note printed, per note and per project,
 //! in one file in the state directory. Reading or writing that file never
@@ -335,19 +337,54 @@ pub fn today() -> NaiveDate {
 }
 
 /// Write `notes` through a temp file and a rename, so a reader never sees a
-/// partial file.
+/// partial file. Each write gets a temp file of its own, so two writers never
+/// share one, and a temp file whose rename fails is removed, not left behind.
 fn write_atomically(path: &Path, notes: &NotesShown) -> std::io::Result<()> {
+    use std::io::Write as _;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{DAILY_NOTES_FILE}.{}", std::process::id()));
     let json = serde_json_lenient::to_vec_pretty(notes).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{DAILY_NOTES_FILE}."))
+        .tempfile_in(dir)?;
+    tmp.write_all(&json)?;
+    // On a failed rename, `persist` hands the temp file back, and dropping it
+    // removes it.
+    tmp.persist(path).map(drop).map_err(|e| e.error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_files_left(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with(&format!(".{DAILY_NOTES_FILE}.")))
+            .collect()
+    }
+
+    #[test]
+    fn daily_notes_write_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DAILY_NOTES_FILE);
+        write_atomically(&path, &NotesShown::default()).unwrap();
+        write_atomically(&path, &NotesShown::default()).unwrap();
+        assert!(path.is_file());
+        assert_eq!(temp_files_left(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn daily_notes_failed_rename_removes_its_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file belongs makes the rename fail.
+        let path = dir.path().join(DAILY_NOTES_FILE);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"x").unwrap();
+        assert!(write_atomically(&path, &NotesShown::default()).is_err());
+        assert_eq!(temp_files_left(dir.path()), Vec::<String>::new());
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let pairs: Vec<(String, String)> = pairs
