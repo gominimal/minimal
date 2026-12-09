@@ -32,11 +32,9 @@
 //! ```text
 //! min://shell <command>          run <command> with the session's shell
 //! min://argv ["a","b"]           exec this argv in the session, no shell
-//! min://task/run [--owns-box] <task> [args]
-//!                                daemon-serviced: run a declared task;
-//!                                --owns-box ends the box with the run (NET-131);
-//!                                args is a JSON array of the task's arguments,
-//!                                optionally followed by the invocation
+//! min://task/run <task>         daemon-serviced: relay the run of a task
+//!                                box's command; the framed form
+//!                                ["<task>",[],"<cwd>"] adds the invocation
 //!                                directory relative to the uploaded tree
 //! min://package/build [args]     daemon-serviced: build packages
 //! min://check [args]             daemon-serviced: lint the session's config
@@ -109,36 +107,15 @@ pub enum ExecRequest {
     /// Never empty — [`ExecRequest::parse`] rejects an empty argv rather than
     /// handing the daemon a program-less request.
     Argv(Vec<String>),
-    /// Run a task the session's project declares.
-    ///
-    /// On a task box whose spec names this task as its entry, with no
-    /// `args`, the daemon runs the box's entrypoint, the in-box `min task
-    /// run`, and relays its output and its exit code (T43). The task's
-    /// arguments ride the entrypoint's argv. The entrypoint starts in `cwd`.
-    /// `min task run` sends this form, with `owns_box` unset: the box ends
-    /// when its entrypoint returns and keeps its record.
-    ///
-    /// `owns_box` is the older request, kept for one release: the run's
-    /// claim on the session it was created for (NET-131). When it is set,
-    /// the daemon ends the session once this task's exit status is on the
-    /// wire, whether or not the client that started the run is still
-    /// there. `min task run` sets it for an interactive task, which has no
-    /// spec, and a `min task run` from before T43 sets it on every run.
-    /// `min session run`
-    /// leaves it unset: its box is an attachable session someone else
-    /// keeps. A payload without the marker parses as `owns_box: false`,
-    /// which is also what a client from before the flag sends.
+    /// Relay the run of a task box's command (T43): the box's spec names
+    /// this task as its entry and the task's command as its entrypoint. The
+    /// daemon starts the entrypoint, relays its output and returns its exit
+    /// code. The task's arguments ride the entrypoint's argv. The
+    /// entrypoint starts in `cwd`. The box ends when its entrypoint returns
+    /// and keeps its record.
     TaskRun {
         /// The task name, as the client typed it; the daemon trims it.
         task: String,
-        /// The run owns its box: the daemon ends the session with the run.
-        /// Only a client from before T43 sets it on a task box's run.
-        owns_box: bool,
-        /// The task's declared arguments, as the client typed them after the
-        /// task name. Empty when the client sent none — an older `min`, or a
-        /// task that declares no args — in which case the daemon binds only
-        /// the task's defaults.
-        args: Vec<String>,
         /// Where the client was invoked, relative to the uploaded tree's
         /// root: `sub/inner` for a run started in that subdirectory. A task
         /// that declares `inherit_cwd` starts there. Empty when the client
@@ -255,11 +232,9 @@ const SHELL: &str = "shell";
 const ARGV: &str = "argv";
 /// Tag for [`ExecRequest::TaskRun`].
 const TASK_RUN: &str = "task/run";
-/// Payload marker for [`ExecRequest::TaskRun`] saying the run owns its box
-/// (NET-131): the daemon ends the session once the task's exit status is on
-/// the wire. The trailing space is part of the marker — it is read only when
-/// a task name follows it, so a task actually named `--owns-box` still
-/// round-trips through the unflagged spelling.
+/// The payload marker a `min` from before T43 put in front of a task run's
+/// task name, asking the daemon to end the box with the run (NET-131). Read
+/// only to refuse it ([`ExecParseError::OlderClient`]).
 const TASK_RUN_OWNS_BOX: &str = "--owns-box ";
 /// Tag for [`ExecRequest::PackageBuild`].
 const PACKAGE_BUILD: &str = "package/build";
@@ -303,32 +278,17 @@ impl ExecRequest {
                     .expect("a Vec<String> always serializes to JSON");
                 format!("{EXEC_SCHEME}{ARGV} {json}")
             }
-            Self::TaskRun {
-                task,
-                owns_box,
-                args,
-                cwd,
-            } => {
-                let marker = if *owns_box { TASK_RUN_OWNS_BOX } else { "" };
-                // Args ride only when present: the bare form is the legacy
-                // spelling every pre-args client sends, and it is also what
-                // keeps a task actually named `--owns-box` from colliding
-                // with the owns-box marker. When args are present the task
-                // name and its args are framed together as one JSON array
-                // `[task, args]`, so a task name containing spaces — or one
-                // named exactly `--owns-box` — cannot be split off from its
-                // args by the space delimiter. A non-empty cwd rides as a
-                // third element of that array, `[task, args, cwd]`.
-                if args.is_empty() && cwd.is_empty() {
-                    format!("{EXEC_SCHEME}{TASK_RUN} {marker}{task}")
-                } else if !cwd.is_empty() {
-                    let json = serde_json_lenient::to_string(&(task, args, cwd))
-                        .expect("a task name, its args and its cwd always serialize to JSON");
-                    format!("{EXEC_SCHEME}{TASK_RUN} {marker}{json}")
+            Self::TaskRun { task, cwd } => {
+                // A non-empty cwd rides framed as `[task, [], cwd]`. The
+                // empty array is the slot where a `min` from before T43
+                // sent the task's arguments.
+                if cwd.is_empty() {
+                    format!("{EXEC_SCHEME}{TASK_RUN} {task}")
                 } else {
-                    let json = serde_json_lenient::to_string(&(task, args))
-                        .expect("a task name and its args always serialize to JSON");
-                    format!("{EXEC_SCHEME}{TASK_RUN} {marker}{json}")
+                    let no_args: [String; 0] = [];
+                    let json = serde_json_lenient::to_string(&(task, no_args, cwd))
+                        .expect("a task name and its cwd always serialize to JSON");
+                    format!("{EXEC_SCHEME}{TASK_RUN} {json}")
                 }
             }
             Self::PackageBuild(args) => format!("{EXEC_SCHEME}{PACKAGE_BUILD} {args}"),
@@ -380,43 +340,35 @@ impl ExecRequest {
                 Ok(Self::Argv(words))
             }
             TASK_RUN => {
-                // The owns-box marker rides in front of the task name when
-                // the run owns its box (NET-131); without it the payload is
-                // the task name itself, which is also every payload a client
-                // from before the flag sends.
-                let (owns_box, rest) = payload
-                    .strip_prefix(TASK_RUN_OWNS_BOX)
-                    .map_or((false, payload), |task| (true, task));
-                // A payload starting with `[` is the framed form: one JSON
-                // array `[task, args]` carrying the task name and its args
-                // together, so neither the space delimiter nor the owns-box
-                // marker can split them. Anything else is the legacy bare
-                // form — a task name with no args, sent by every client from
-                // before args. The framed array carries the cwd as an
-                // optional third element; without it the cwd is empty.
-                if rest.starts_with('[') {
-                    let (task, args, cwd) =
-                        match serde_json_lenient::from_str::<(String, Vec<String>, String)>(rest) {
-                            Ok(framed) => framed,
-                            Err(_) => {
-                                let (task, args): (String, Vec<String>) =
-                                    serde_json_lenient::from_str(rest)
-                                        .map_err(|e| ExecParseError::TaskArgs(e.to_string()))?;
-                                (task, args, String::new())
-                            }
-                        };
+                // A `min` from before T43 asked the daemon to run the task
+                // beside the box: it marked the run as owning its box, or
+                // sent the task's arguments on the request.
+                if payload.starts_with(TASK_RUN_OWNS_BOX) {
+                    return Err(ExecParseError::OlderClient);
+                }
+                if payload.starts_with('[') {
+                    let (task, args, cwd) = match serde_json_lenient::from_str::<(
+                        String,
+                        Vec<String>,
+                        String,
+                    )>(payload)
+                    {
+                        Ok(framed) => framed,
+                        Err(_) => {
+                            let (task, args): (String, Vec<String>) =
+                                serde_json_lenient::from_str(payload)
+                                    .map_err(|e| ExecParseError::TaskArgs(e.to_string()))?;
+                            (task, args, String::new())
+                        }
+                    };
+                    if !args.is_empty() {
+                        return Err(ExecParseError::OlderClient);
+                    }
                     validate_task_cwd(&cwd)?;
-                    return Ok(Self::TaskRun {
-                        task,
-                        owns_box,
-                        args,
-                        cwd,
-                    });
+                    return Ok(Self::TaskRun { task, cwd });
                 }
                 Ok(Self::TaskRun {
-                    task: rest.to_string(),
-                    owns_box,
-                    args: vec![],
+                    task: payload.to_string(),
                     cwd: String::new(),
                 })
             }
@@ -478,6 +430,10 @@ pub enum ExecParseError {
     ZeroTimeout,
     /// The text that names an exec is not an exec id.
     ExecId(String),
+    /// A `task/run` request in the form a `min` from before T43 sent: it
+    /// marks the run as owning its box, or carries the task's arguments.
+    /// The daemon answers it with [`crate::older_client_skew_message`].
+    OlderClient,
 }
 
 impl fmt::Display for ExecParseError {
@@ -510,6 +466,10 @@ impl fmt::Display for ExecParseError {
                 "the {EXEC_SCHEME}{EXEC} timeout must be at least 1 second"
             ),
             Self::ExecId(text) => write!(f, "'{text}' is not an exec id"),
+            Self::OlderClient => write!(
+                f,
+                "the {EXEC_SCHEME}{TASK_RUN} request comes from a min of an older build"
+            ),
         }
     }
 }
@@ -528,8 +488,6 @@ mod tests {
             ExecRequest::Argv(vec!["sh".into(), "-c".into(), "echo A B C".into()]),
             ExecRequest::TaskRun {
                 task: "build".to_string(),
-                owns_box: false,
-                args: vec![],
                 cwd: String::new(),
             },
             ExecRequest::PackageBuild("--verbose pkg".to_string()),
@@ -654,48 +612,42 @@ mod tests {
         );
     }
 
-    /// The owns-box flag (NET-131) rides the task-run request: it round-trips
-    /// with the task name, the unflagged spelling stays byte-for-byte the
-    /// legacy form every client from before the flag sends, and a task
-    /// actually named like the marker is not read as the flag.
+    /// The forms a `min` from before T43 sent, a run marked as owning its
+    /// box and a run that carries the task's arguments, are refused as an
+    /// older client. The bare form stays a task name, so a task named like
+    /// the marker, sent with no arguments, is still a task name.
     #[test]
-    fn a_task_run_round_trips_its_owns_box_flag() {
-        let owned = ExecRequest::TaskRun {
-            task: "build".to_string(),
-            owns_box: true,
-            args: vec![],
-            cwd: String::new(),
-        };
-        assert_eq!(owned.encode(), "min://task/run --owns-box build");
+    fn a_task_run_of_an_older_client_is_refused() {
+        for wire in [
+            "min://task/run --owns-box build",
+            "min://task/run --owns-box [\"build\",[\"--count\",\"42\"]]",
+            "min://task/run [\"build\",[\"--count\",\"42\"]]",
+            "min://task/run [\"build\",[\"a\"],\"sub\"]",
+        ] {
+            assert_eq!(
+                ExecRequest::parse(wire),
+                Err(ExecParseError::OlderClient),
+                "{wire}"
+            );
+        }
         assert_eq!(
-            ExecRequest::parse(&owned.encode()),
-            Ok(owned),
-            "the flag and the task name survive the round trip"
+            ExecRequest::parse("min://task/run --owns-box"),
+            Ok(ExecRequest::TaskRun {
+                task: "--owns-box".to_string(),
+                cwd: String::new(),
+            }),
         );
-
-        // The unflagged spelling is the legacy form.
-        let plain = ExecRequest::TaskRun {
-            task: "build".to_string(),
-            owns_box: false,
-            args: vec![],
-            cwd: String::new(),
-        };
-        assert_eq!(plain.encode(), "min://task/run build");
-        assert_eq!(ExecRequest::parse("min://task/run build"), Ok(plain));
-
-        // The marker is read only when a task name follows it, so a task
-        // named like the marker, sent the unflagged way, stays a task name.
-        let marked = ExecRequest::TaskRun {
-            task: "--owns-box".to_string(),
-            owns_box: false,
-            args: vec![],
-            cwd: String::new(),
-        };
         assert_eq!(
-            ExecRequest::parse(&marked.encode()),
-            Ok(marked),
-            "a task named like the marker must not be read as the flag"
+            ExecRequest::parse("min://task/run [\"build\",[]]"),
+            Ok(ExecRequest::TaskRun {
+                task: "build".to_string(),
+                cwd: String::new(),
+            }),
         );
+        assert!(matches!(
+            ExecRequest::parse("min://task/run [\"build\", not-json]"),
+            Err(ExecParseError::TaskArgs(_))
+        ));
     }
 
     /// A newer client's form against an older daemon is refused by name, so the
@@ -707,86 +659,6 @@ mod tests {
         assert!(err.to_string().contains("min://teleport"), "{err}");
         // The message lists what this daemon does serve.
         assert!(err.to_string().contains("min://task/run"), "{err}");
-    }
-
-    /// A task run's declared arguments ride the request as one JSON array
-    /// `[task, args]`, so they survive the wire byte-exact — spaces, quotes
-    /// and newlines included — and a payload with no args parses as the
-    /// empty list.
-    #[test]
-    fn a_task_run_round_trips_its_args() {
-        let req = ExecRequest::TaskRun {
-            task: "build".to_string(),
-            owns_box: false,
-            args: vec!["--count".into(), "42".into(), "it's \"quoted\"".into()],
-            cwd: String::new(),
-        };
-        assert_eq!(
-            ExecRequest::parse(&req.encode()),
-            Ok(req),
-            "the args survive the round trip"
-        );
-
-        // A task name with no args is the legacy form.
-        let plain = ExecRequest::TaskRun {
-            task: "build".to_string(),
-            owns_box: false,
-            args: vec![],
-            cwd: String::new(),
-        };
-        assert_eq!(ExecRequest::parse("min://task/run build"), Ok(plain));
-
-        // A malformed framed payload is refused rather than guessed at.
-        assert!(matches!(
-            ExecRequest::parse("min://task/run [\"build\", not-json]"),
-            Err(ExecParseError::TaskArgs(_))
-        ));
-    }
-
-    /// The framed form keeps a task name with spaces whole, and keeps a task
-    /// actually named `--owns-box` from being read as the owns-box marker
-    /// when args are present.
-    #[test]
-    fn a_task_run_with_args_keeps_awkward_task_names_whole() {
-        // A task name containing spaces survives alongside its args.
-        let spaced = ExecRequest::TaskRun {
-            task: "deploy prod".to_string(),
-            owns_box: false,
-            args: vec!["--force".into()],
-            cwd: String::new(),
-        };
-        assert_eq!(
-            ExecRequest::parse(&spaced.encode()),
-            Ok(spaced),
-            "a task name with spaces must not be split from its args"
-        );
-
-        // A task named exactly like the owns-box marker, sent with args, is
-        // still a task name — the framed form carries it inside the JSON.
-        let marked = ExecRequest::TaskRun {
-            task: "--owns-box".to_string(),
-            owns_box: false,
-            args: vec!["--count".into(), "42".into()],
-            cwd: String::new(),
-        };
-        assert_eq!(
-            ExecRequest::parse(&marked.encode()),
-            Ok(marked),
-            "a task named like the marker must not be read as the flag"
-        );
-
-        // The owns-box flag still rides in front of the framed form.
-        let owned = ExecRequest::TaskRun {
-            task: "build".to_string(),
-            owns_box: true,
-            args: vec!["--count".into(), "42".into()],
-            cwd: String::new(),
-        };
-        assert_eq!(
-            ExecRequest::parse(&owned.encode()),
-            Ok(owned),
-            "the flag and the framed task+args survive the round trip"
-        );
     }
 
     /// A malformed or program-less argv is refused rather than guessed at.
@@ -820,31 +692,28 @@ mod tests {
 
     /// A task run carries the invocation directory relative to the uploaded
     /// tree, so a task declaring `inherit_cwd` can start there. A request
-    /// without one — every older client — parses as the empty cwd, and a
-    /// cwd that would leave the tree is refused rather than run.
+    /// without one parses as the empty cwd, and a cwd that would leave the
+    /// tree is refused rather than run.
     #[test]
     fn a_task_run_round_trips_its_cwd() {
-        for args in [vec![], vec!["--count".to_string(), "42".to_string()]] {
-            let req = ExecRequest::TaskRun {
-                task: "ic".to_string(),
-                owns_box: true,
-                args,
-                cwd: "sub/inner".to_string(),
-            };
-            assert_eq!(
-                ExecRequest::parse(&req.encode()),
-                Ok(req),
-                "the cwd survives the round trip"
-            );
-        }
+        let req = ExecRequest::TaskRun {
+            task: "deploy prod".to_string(),
+            cwd: "sub/inner".to_string(),
+        };
+        assert_eq!(
+            req.encode(),
+            "min://task/run [\"deploy prod\",[],\"sub/inner\"]"
+        );
+        assert_eq!(
+            ExecRequest::parse(&req.encode()),
+            Ok(req),
+            "the cwd survives the round trip"
+        );
 
-        // No cwd: the legacy spellings, bare and framed, parse as empty.
-        for wire in ["min://task/run ic", "min://task/run [\"ic\",[\"a\"]]"] {
-            let Ok(ExecRequest::TaskRun { cwd, .. }) = ExecRequest::parse(wire) else {
-                panic!("{wire} must parse as a task run");
-            };
-            assert_eq!(cwd, "", "{wire}");
-        }
+        let Ok(ExecRequest::TaskRun { cwd, .. }) = ExecRequest::parse("min://task/run ic") else {
+            panic!("the bare form must parse as a task run");
+        };
+        assert_eq!(cwd, "");
 
         // A cwd that escapes the tree is refused.
         for bad in ["/etc", "..", "sub/../..", "sub/.."] {

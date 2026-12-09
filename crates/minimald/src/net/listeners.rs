@@ -443,6 +443,37 @@ pub(crate) async fn drop_build_table(control: &ControlChannel, session_id: boxes
     signal_build_grants(control, &request).await;
 }
 
+/// Tells the VM host daemon that the box `box_id`, which runs to
+/// completion, ended (BEP-043), so the host revokes its credentialed lane
+/// at the Box Egress Proxy as a destroy does. A native host runs no proxy,
+/// so nothing is sent there. A report the host does not answer is logged:
+/// the box's destroy revokes the lane later.
+pub(crate) async fn revoke_ended_run(control: &ControlChannel, box_id: minimald_rpc::BoxId) {
+    let Some(channel) = box_report_channel(control) else {
+        return;
+    };
+    let request =
+        minimald_rpc::BoxControlRequest::RevokeEndedRun(minimald_rpc::RevokeEndedRunRequest {
+            box_id,
+        });
+    let deadline = tokio::time::Instant::now() + REPORT_DEADLINE;
+    match report_exchange(&channel, &request, deadline).await {
+        Ok(minimald_rpc::BoxControlReply::RunRevoked { run_revoked }) => {
+            tracing::info!(%box_id, run_revoked, "reported the ended run to the VM host daemon");
+        }
+        Ok(other) => tracing::warn!(
+            %box_id,
+            reply = ?other,
+            "the VM host daemon did not revoke the ended run's lane; its destroy revokes it"
+        ),
+        Err(error) => tracing::warn!(
+            %box_id,
+            %error,
+            "the ended run was not reported to the VM host daemon; its destroy revokes its lane"
+        ),
+    }
+}
+
 async fn signal_build_grants(control: &ControlChannel, request: &minimald_rpc::BoxControlRequest) {
     let Some(channel) = box_report_channel(control) else {
         return;

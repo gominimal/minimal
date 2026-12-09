@@ -74,9 +74,11 @@ Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
 
 - `[session]` becomes `[defaults.session]`, and its
   `[[session.lifecycle_hooks]]` become `[[defaults.session.lifecycle_hooks]]`.
-- `state_key` and `profile` under `[defaults]` move to `[defaults.task]`. A
-  `state_key` there applies to tasks only.
+- `profile` under `[defaults]` moves to `[defaults.task]`.
 - `[params]` becomes `[args]`.
+
+`state_key` under `[defaults]` stays where it is. It now applies to every
+box of the project, sessions included, so they all share one `/state`.
 
 `profile` is deprecated: profiles were removed. Release 0.8 still starts a
 box from a table that sets `profile`, and loading the file prints a warning
@@ -127,7 +129,7 @@ region = { type = "string", default = "us-east-1" }
 The same file for 0.8:
 
 ```toml
-[defaults.task]
+[defaults]
 state_key = "dev"
 
 [defaults.session]

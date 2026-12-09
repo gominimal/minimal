@@ -35,60 +35,6 @@ pub(super) async fn run_in_session(
     exec_task.run(channel).await;
 }
 
-/// Ends the box a task run owns, from the daemon's side of the exec's exit
-/// (NET-131).
-///
-/// `min task run` sets `owns_box` for a task that has no spec, an
-/// interactive task, which runs over the exec channel. A `min` from before
-/// T43 sets it on every task run. A task that has a spec runs as its box's
-/// entrypoint, and that run owns no box: the box ends when the task
-/// returns and keeps its record (BOX-038).
-///
-/// The destroy used to be the client's, issued after a normal
-/// run; left there, a client killed mid-run would strand its session — the
-/// abandoned-launch reap covers only un-finalized sessions and there is no
-/// idle stop to catch one. The teardown is the `DestroySession` RPC's own
-/// path, so the box ends exactly as a client-issued destroy ends it.
-///
-/// The one info line this emits on success is what a diagnostic bundle's
-/// daemon-log tail reads the end of a run box from: it names the session,
-/// the run and the exit code.
-pub(super) async fn end_run_box(
-    serv: &ServerStateHandle,
-    session_id: SessionId,
-    task: &str,
-    exit_status: u32,
-) {
-    let mngr = serv.sessions_manager().await;
-    // The name for the log line, resolved before the delete for the same
-    // reason `serve_destroy_session` resolves it there: once the record is
-    // gone there is nothing left to resolve it against.
-    let session_name = mngr
-        .get_record(BoxKeyPredicate::Id(session_id))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|record| record.name);
-    match mngr.delete_session(session_id).await {
-        Ok(_) => tracing::info!(
-            session_id = %session_id,
-            session_name = session_name.as_deref().unwrap_or("<anonymous>"),
-            task = %task,
-            exit = exit_status,
-            "run box ended",
-        ),
-        // Most plausibly the interrupt path's own destroy won the race; the
-        // error names what actually blocked the teardown.
-        Err(e) => tracing::warn!(
-            session_id = %session_id,
-            task = %task,
-            exit = exit_status,
-            error = %e,
-            "ending the run's box failed",
-        ),
-    }
-}
-
 /// Streams a `min package build [--verbose] [--rebuild] [pkgs...]` exec over the SSH
 /// channel. Kicks off a session side-op build based on an existing session.
 pub(super) async fn run_build_exec(

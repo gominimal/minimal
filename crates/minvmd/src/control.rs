@@ -1461,6 +1461,14 @@ fn serve_request(
             }
             write_reply(stream, &BoxControlReply::BuildTable { build_table: true })
         }
+        // BEP-043: a box that ran to its end keeps its record but loses its
+        // credentialed lane, as a destroy does. A guest report can only
+        // revoke, and only an id this host holds a lane for: a revocation
+        // never widens what a box reaches.
+        (BoxControlRequest::RevokeEndedRun(request), ControlDoor::GuestReports) => {
+            let run_revoked = boxes.revoke_ended_run(request.box_id.to_bytes());
+            write_reply(stream, &BoxControlReply::RunRevoked { run_revoked })
+        }
         // A read of the host's own table, like the row read: no ticket.
         // The table is this supervisor's, and a supervisor runs one VM and
         // binds this door for that VM's vsock bridge alone, so the answer
@@ -2485,6 +2493,7 @@ fn request_verb(request: &BoxControlRequest) -> &'static str {
         BoxControlRequest::OpenBuildGrant(_) => "open_build_grant",
         BoxControlRequest::CloseBuildGrant(_) => "close_build_grant",
         BoxControlRequest::DropBuildTable(_) => "drop_build_table",
+        BoxControlRequest::RevokeEndedRun(_) => "revoke_ended_run",
         BoxControlRequest::RegisterBuildRow(_) => "register_build_row",
         BoxControlRequest::Withdraw(_) => "withdraw",
         BoxControlRequest::RenameBox(_) => "rename_box",
@@ -5101,6 +5110,7 @@ mod tests {
             other @ (BoxControlReply::BuildGrantOpened(_)
             | BoxControlReply::NoBuildGrant { .. }
             | BoxControlReply::BuildTable { .. }
+            | BoxControlReply::RunRevoked { .. }
             | BoxControlReply::RowStanding { .. }
             | BoxControlReply::HostIpBox { .. }) => {
                 panic!("a box verb is never answered with a row-standing read, got {other:?}")
@@ -6041,6 +6051,7 @@ mod tests {
             other @ (BoxControlReply::BuildGrantOpened(_)
             | BoxControlReply::NoBuildGrant { .. }
             | BoxControlReply::BuildTable { .. }
+            | BoxControlReply::RunRevoked { .. }
             | BoxControlReply::RowStanding { .. }
             | BoxControlReply::HostIpBox { .. }) => {
                 panic!("a box verb is never answered with a row-standing read, got {other:?}")
@@ -6170,6 +6181,7 @@ mod tests {
                 other @ (BoxControlReply::BuildGrantOpened(_)
                 | BoxControlReply::NoBuildGrant { .. }
                 | BoxControlReply::BuildTable { .. }
+                | BoxControlReply::RunRevoked { .. }
                 | BoxControlReply::RowStanding { .. }
                 | BoxControlReply::HostIpBox { .. }) => {
                     panic!("a box verb is never answered with a row-standing read, got {other:?}")
@@ -6250,6 +6262,7 @@ mod tests {
             other @ (BoxControlReply::BuildGrantOpened(_)
             | BoxControlReply::NoBuildGrant { .. }
             | BoxControlReply::BuildTable { .. }
+            | BoxControlReply::RunRevoked { .. }
             | BoxControlReply::RowStanding { .. }
             | BoxControlReply::HostIpBox { .. }) => {
                 panic!("a box verb is never answered with a row-standing read, got {other:?}")

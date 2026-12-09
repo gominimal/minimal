@@ -5,7 +5,7 @@ owner: norrietaylor
 epic: gominimal/inbox#625
 arch: https://github.com/gominimal/arch/blob/5c1201517ba07347344fb9725efb06ee39d5c03e/specs/authn-authz/gatehouse-spec.md
 arch_sha: "5c1201517ba07347344fb9725efb06ee39d5c03e"
-updated: 2026-12-02
+updated: 2026-12-08
 ---
 
 # BEP — Local Box Egress Proxy — sealed GitHub credentials and host-store secrets without Gatehouse
@@ -874,6 +874,12 @@ Review, audit and revocation
     tier:   T0
     verify: ./scripts/session-e2e.sh bep_destroy_with_proxy_down_refuses_by_attachment
     <!-- unwanted; Gatehouse §6.10 v1.24 makes the host-side creator's attachment facts (NET-133) a v1 conformance requirement, so a destroyed box's values arrive from no live box and BEP-020 refuses them whether or not the record was written; a proxy that is down redeems nothing meanwhile; the record adds nothing the withdrawal lacks for a box id that never returns, and a revocation is never a reason to leave a box the operator asked to remove -->
+  - WHEN a box whose spec sets `lifetime = "until_complete"` reaches `exited`, or reaches `stopped` because the start of its first process failed, THE SYSTEM SHALL record a revocation naming the box's id, as a destroy records one, and keep the box's record.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_ended_run_revokes_its_lane_and_an_until_stopped_box_keeps_it
+    verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
+    verify: cargo nextest run -p minvmd an_ended_run_of_a_grant_box_revokes_its_id
+    <!-- event-driven; a task box that ends on its own is not destroyed, and keeps its record for `min task rm` and its logs. Without this, its sealed values stay redeemable by a co-resident box until the box is removed or the values expire. The box host reports the end to the VM host daemon, which revokes the box's lane only when it holds one. A box that runs until it is stopped keeps its lane when its entrypoint returns. A stop revokes nothing, so a restart brings the lane back -->
 
 - **BEP-044** WHEN `min auth logout` is run THE SYSTEM SHALL delete the sign-in item from the host keychain and refuse every sign-in reference to it at its next request.
   tier:     T0
@@ -1289,7 +1295,7 @@ Setting secrets
   - IF the grant that a service of the box's own `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
     tier:   T0
     verify: cargo nextest run -p mfile uses_derives_no_github_grant_without_a_sign_in_or_a_proxy
-    <!-- unwanted; `min init` writes `uses = ["github"]` for a repository on github.com, so every contributor's box names the service, and one who never signed in still gets a box. The box starts with no token and no message before its shell. When git then needs a GitHub credential, BEP-015's hint names `min auth login`. A declared `[secrets]` grant keeps the refusal, as the user wrote it. A loadout's service follows the next requirement. A task box takes no brokered grant until a task run sends the proxy root certificate (gominimal/minimal#3679), so its GitHub service adds only the hosts -->
+    <!-- unwanted; `min init` writes `uses = ["github"]` for a repository on github.com, so every contributor's box names the service, and one who never signed in still gets a box. The box starts with no token and no message before its shell. When git then needs a GitHub credential, BEP-015's hint names `min auth login`. A declared `[secrets]` grant keeps the refusal, as the user wrote it. A loadout's service follows the next requirement. -->
   - IF the grant that a service of a selected loadout's `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
     tier:   T0
     verify: cargo nextest run -p mfile loadout_github_service_takes_hosts_without_a_sign_in
@@ -1349,6 +1355,10 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p minimal undecided_credential_off_terminal_refuses_exit2
     <!-- unwanted; AGENTS.md: a prompt off a terminal is an immediate error. An agent that runs unattended needs a rule, or a default, ahead of the creation -->
+  - IF a `min task run` or `min box run` cannot ask, and every variable that holds a credential whose decision of BEP-107 is `ask` comes from a service that a selected loadout names or a service of the box's own `network.uses`, THEN THE SYSTEM SHALL create the box without the grants of that credential, keep the hosts of the service, and print a note on stderr.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_run_that_cannot_ask_leaves_out_an_undecided_grant_it_did_not_declare
+    <!-- unwanted; a run prints its lines before no box shell, so the note stays on screen. The note names the credential, what gave it, and why it is undecided, and gives the rule that approves it unless a rule asks at every creation or no rule can name the project path. A credential that the entry's own table or the project's `[secrets]` declares keeps the exit-2 refusal above, as the project wrote it. The left-out grant is out of the checks, the mint and the stored spec alike (BOX-244). The exact text is pinned in the test -->
   - THE SYSTEM SHALL check that the user holds the credential of a grant, by BEP-104, before it asks or refuses under BEP-108.
     tier:   T0
     verify: cargo nextest run -p minimal missing_credential_refuses_before_approval_is_asked
@@ -1646,7 +1656,7 @@ give the API hosts that a client of the credential's environment variable
 calls. The presets gave MCP hosts, which a client of that variable never
 calls, so Karl ruled them out of 0.8.
 
-**One name, one approval, and the loadout.** Decided on 2026-12-02 by the architecture of gominimal/arch#209, in the owner rulings that gominimal/inbox#1327 and #1328 cite. Reaching a service took three acts. The user wrote a rule for its secret, a grant, and each of its hostnames. A library entry joins the three under one name (BEP-099 to BEP-104). The library is part of the `min` binary, so a user can rely on an entry as on the binary, and no project file or loadout can choose where a secret goes. A box that names a service gets its hosts, because the box named it. The first form of #1327 gave a loadout a grant and never a host. That worked only where the egress already admitted the hosts, so a loadout now brings the hosts of its service (BEP-109 and spec 29). A holder of a credential is a project, so one approval covers every layer that asks (BEP-105 to BEP-108). A table with no project may only ask or deny. Otherwise a cloned project could inherit an approval. The architecture puts the table in the user policy file, because it is policy, and the ticket puts it in `config.toml`. I followed the architecture, as the Cedar file of spec 32 replaces the policy file. An undecided loadout grant refuses the creation off a terminal, as a project grant does. The ticket says the grant is left out with a notice. I followed the architecture, and the author can change it. `--yes` never answers the approval, because a script would approve every project. The library sits in the `client-config` crate, which `mfile` and `bep` both depend on. Expansion resolves a service name in `mfile`, and `min secret set` copies an entry into a store rule, which `client-config` already holds. The deny set belongs to `bep`, so the checks take it as an argument, as the store rules do.
+**One name, one approval, and the loadout.** Decided on 2026-12-02 by the architecture of gominimal/arch#209, in the owner rulings that gominimal/inbox#1327 and #1328 cite. Reaching a service took three acts. The user wrote a rule for its secret, a grant, and each of its hostnames. A library entry joins the three under one name (BEP-099 to BEP-104). The library is part of the `min` binary, so a user can rely on an entry as on the binary, and no project file or loadout can choose where a secret goes. A box that names a service gets its hosts, because the box named it. The first form of #1327 gave a loadout a grant and never a host. That worked only where the egress already admitted the hosts, so a loadout now brings the hosts of its service (BEP-109 and spec 29). A holder of a credential is a project, so one approval covers every layer that asks (BEP-105 to BEP-108). A table with no project may only ask or deny. Otherwise a cloned project could inherit an approval. The architecture puts the table in the user policy file, because it is policy, and the ticket puts it in `config.toml`. I followed the architecture, as the Cedar file of spec 32 replaces the policy file. An undecided loadout grant refuses the creation off a terminal, as a project grant does. The ticket says the grant is left out with a notice. I followed the architecture, and the author can change it. A run that cannot ask is the exception: it leaves out an undecided grant that only a loadout or a service of `network.uses` gives, with a note on stderr, because the project did not declare that grant and a run prints lines that stay. A grant the project declares still refuses the run. `--yes` never answers the approval, because a script would approve every project. The library sits in the `client-config` crate, which `mfile` and `bep` both depend on. Expansion resolves a service name in `mfile`, and `min secret set` copies an entry into a store rule, which `client-config` already holds. The deny set belongs to `bep`, so the checks take it as an argument, as the store rules do.
 
 **Prior art.** The `docs/spec-credential-lane` branch's policy gate, resolver
 seam, `min session credentials` review surface and the "tasks stop mapping

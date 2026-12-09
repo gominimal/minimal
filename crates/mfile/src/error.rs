@@ -68,8 +68,8 @@ pub enum Error {
         name: String,
         source: Option<String>,
     },
-    /// A task or `[defaults.task]` sets a non-empty `state_key` that is not
-    /// one directory name. Carries the table header, the value, and why
+    /// A task, `[defaults]` or `[defaults.task]` sets a non-empty
+    /// `state_key` that is not one directory name. Carries the table header, the value, and why
     /// [`crate::File::validate_state_component`] refused it. Exits 3.
     InvalidStateKey {
         entry: String,
@@ -602,7 +602,7 @@ impl fmt::Display for Error {
                     None => write!(
                         f,
                         "`{header}` in minimal.toml declares a task, and it sets no \
-                         action. Set one of `exec`, `bash`, `cmdcmd` or `echo` in `{header}`."
+                         action. Set one of `exec`, `bash` or `echo` in `{header}`."
                     ),
                     Some(source) => write!(
                         f,

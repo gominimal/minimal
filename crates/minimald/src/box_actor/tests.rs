@@ -234,7 +234,10 @@ async fn create_session(client: &mut TestClient) -> SessionId {
 fn until_stopped(
     mut req: minimald_rpc::CreateSessionRequest,
 ) -> minimald_rpc::CreateSessionRequest {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     req
@@ -2097,12 +2100,10 @@ async fn ensure_host_launches_an_unattached_host_and_then_reuses_it() {
     );
 }
 
-/// T43: only a launch records a task run's dropped names. A second run
-/// that joins the host the first launched relays the in-box run that
-/// launch started, so its own `[vars] ignore` names leave the recorded
-/// ones as they were. It still takes what it staged.
+/// T43: a second run that joins the host the first launched takes what it
+/// staged, so no staged value waits for a later launch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_joining_task_run_keeps_the_launch_recorded_drops() {
+async fn a_joining_task_run_takes_what_it_staged() {
     use crate::box_actor::entrypoint_env;
     use std::collections::BTreeSet;
 
@@ -2116,13 +2117,16 @@ async fn a_joining_task_run_keeps_the_launch_recorded_drops() {
         .unwrap()
         .expect("session should resolve");
 
-    let launched = BTreeSet::from(["LAUNCH_TOKEN".to_string()]);
-    entrypoint_env::stage(session_id, Vec::new(), None, launched.clone());
+    entrypoint_env::stage(
+        session_id,
+        Vec::new(),
+        None,
+        BTreeSet::from(["LAUNCH_TOKEN".to_string()]),
+    );
     let host = handle
         .ensure_host("tester".to_string())
         .await
         .expect("an Active session should be able to launch a host");
-    assert_eq!(entrypoint_env::drops(&session_id), launched);
 
     entrypoint_env::stage(
         session_id,
@@ -2135,11 +2139,6 @@ async fn a_joining_task_run_keeps_the_launch_recorded_drops() {
         .await
         .expect("a second request should be served by the running host");
     assert!(again.same_host(&host), "the second run launched a host");
-    assert_eq!(
-        entrypoint_env::drops(&session_id),
-        launched,
-        "a joining run replaced the names the launch recorded"
-    );
     assert!(
         entrypoint_env::take(&session_id).is_none(),
         "the joining run left its staged values for a later launch"
@@ -2211,25 +2210,28 @@ async fn a_task_runs_variables_reach_only_its_entrypoint() {
     );
 }
 
-/// T43: destroying a box removes the dropped names a launch recorded for
-/// it, so the daemon keeps no entry per task box once the box is gone.
+/// T43: destroying a box removes what a run staged for it, so the daemon
+/// keeps no entry per task box once the box is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn destroying_a_box_forgets_its_recorded_drops() {
+async fn destroying_a_box_forgets_what_a_run_staged() {
     use crate::box_actor::entrypoint_env;
     use std::collections::BTreeSet;
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let session_id = create_session(&mut client).await;
-    let dropped = BTreeSet::from(["IGNORED_TOKEN".to_string()]);
-    entrypoint_env::record(session_id, dropped.clone());
-    assert_eq!(entrypoint_env::drops(&session_id), dropped);
+    entrypoint_env::stage(
+        session_id,
+        vec![("RUN_VAR".to_string(), "v".to_string())],
+        None,
+        BTreeSet::new(),
+    );
 
     destroy_session(&mut client, session_id).await;
 
     assert!(
-        entrypoint_env::drops(&session_id).is_empty(),
-        "the destroyed box's recorded names outlived it"
+        entrypoint_env::take(&session_id).is_none(),
+        "the destroyed box's staged values outlived it"
     );
     assert!(!record_exists(&mut client, session_id).await);
 }
@@ -2248,7 +2250,10 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.entrypoint =
         mfile::spec::Entrypoint::Exec(vec!["/bin/sleep".to_string(), "600".to_string()]);
@@ -2354,7 +2359,10 @@ async fn launch_refuses_unreadable_stored_spec() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    let spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
     let session_id =
         create_session_with_spec(&mut client, Some("bad-spec"), "/tmp", Some(spec.clone())).await;
@@ -3708,7 +3716,6 @@ async fn box_has_no_idle_stop() {
     for stop_line in [
         "session host killed on request",
         "session process exited; reaped by the host loop",
-        "run box ended",
         "reaped unfinalized session after its connection closed",
     ] {
         assert!(
@@ -16322,7 +16329,10 @@ fn of_container_on_a_pid_the_daemon_did_not_spawn_signals_nothing() {
 /// `task` type, as the `session` root allows only a terminal (BOX-160).
 /// Create it with [`create_task_with_spec`].
 fn resume_spec(pty_enabled: bool) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = pty_enabled;
     if !pty_enabled {
         spec.box_type = boxes::TASK_BOX_TYPE.to_string();
@@ -16846,7 +16856,10 @@ async fn resume_refuses_stored_spec_its_root_excludes_keeps_state() {
     let ending = stop_through_daemon(&server, id).await;
     let record_path = record_dir(&server, id).await.join("record.json");
     let pty_spec_of_type = |box_type: &str| {
-        let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+        let mut spec = mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        );
         spec.pty_enabled = true;
         spec.box_type = box_type.to_string();
         serde_json_lenient::to_value(&spec).expect("a spec serializes")
@@ -17161,6 +17174,84 @@ async fn resume_non_pty_box_refuses_keeps_state() {
     .await;
 }
 
+/// The spec of a task box as a release before 0.7.0 stored it: no
+/// `execution` table.
+fn pre_0_7_task_spec() -> serde_json_lenient::Value {
+    let mut spec = resume_spec(false);
+    spec.as_object_mut()
+        .expect("a spec is an object")
+        .remove("execution");
+    spec
+}
+
+/// A resume of a task box stored before 0.7.0, which names no command, is
+/// refused with exit 3 and the command that removes it, ahead of the
+/// terminal check. The box stays stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_of_a_pre_0_7_task_box_is_refused() {
+    use boxes::core::record::RecordState;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_with_spec(
+        &mut client,
+        Some("legacy-task"),
+        "/uwu",
+        Some(resume_spec(false)),
+    )
+    .await;
+    let ending = stop_through_daemon(&server, id).await;
+    rewrite_spec(&server, id, &pre_0_7_task_spec()).await;
+
+    assert_resume_refused(
+        &server,
+        &mut client,
+        id,
+        RecordState::Stopped(ending),
+        &[
+            "session `legacy-task` cannot resume, and it stays stopped. \
+           It was created by a release before 0.7.0, and its settings name no command \
+           this release can start. Remove it with `min box rm legacy-task`.",
+        ],
+        3,
+    )
+    .await;
+}
+
+/// A launch of a running task box stored before 0.7.0 starts nothing: it
+/// is refused with exit 3 and the command that removes the running box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_of_a_pre_0_7_task_box_is_refused() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_with_spec(
+        &mut client,
+        Some("legacy-run"),
+        "/uwu",
+        Some(pre_0_7_task_spec()),
+    )
+    .await;
+    let handle = server
+        .state
+        .sessions_manager()
+        .await
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+
+    match handle.ensure_host("tester".to_string()).await {
+        Err(crate::box_actor::AttachError::ResumeRefused(error, 3)) => assert_eq!(
+            error.to_string(),
+            "box legacy-run cannot start. It was created by a release before 0.7.0, and its \
+             settings name no command this release can start. Remove it with \
+             `min box rm --force legacy-run`."
+        ),
+        Err(other) => panic!("the launch was refused for another reason: {other}"),
+        Ok(_) => panic!("a box that names no command launched a host"),
+    }
+}
+
 /// BOX-027: a resume runs no lifecycle hook but `on_attach`, on the attach
 /// that resumes the box. The box's `on_activate` ran once, at activation,
 /// and does not run again when the box resumes. The resume itself runs
@@ -17197,7 +17288,10 @@ async fn resume_runs_only_on_attach_hook() {
 
 /// A session spec with a terminal that sets `hooks_on_resume` (BOX-028).
 fn hooks_on_resume_spec() -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = true;
     spec.hooks_on_resume = true;
     serde_json_lenient::to_value(&spec).expect("a spec serializes")
@@ -17454,6 +17548,70 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
     assert_eq!(exited.data["exit_code"], 0);
 }
 
+/// Ends the entrypoint of `session_id`'s box through a headless host, and
+/// waits for the host to end.
+async fn end_entrypoint_headless(server: &TestServer, session_id: SessionId) {
+    let manager = server.state.sessions_manager().await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+        .await
+        .unwrap()
+        .expect("session should resolve");
+    let host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an Active session launches a headless host");
+    host.feed_stdin(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), host.closed())
+        .await
+        .expect("the host ends with its entrypoint");
+}
+
+// BEP-043: the run of an `until_complete` box that ends on its own revokes
+// the box's credentialed lane, as a destroy does, and the box keeps its
+// record. A box that runs until it is stopped keeps its lane when its
+// entrypoint returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_run_revokes_its_lane_and_an_until_stopped_box_keeps_it() {
+    use super::host::run_end_revoke_seam;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let run = create_session(&mut client).await;
+    let stays = create_box_from(
+        &mut client,
+        until_stopped(crate::test_harness::create_session_req("stays", "/uwu")),
+        Default::default(),
+        true,
+    )
+    .await;
+    let manager = server.state.sessions_manager().await;
+
+    end_entrypoint_headless(&server, run).await;
+    record_once_exited(&manager, run).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !run_end_revoke_seam::revoked(run) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ended run revokes its lane");
+
+    end_entrypoint_headless(&server, stays).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let record = manager
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(stays))
+        .await
+        .unwrap()
+        .expect("the box keeps its record");
+    assert_eq!(record.status, boxes::BoxState::Active, "{record:?}");
+    assert!(
+        !run_end_revoke_seam::revoked(stays),
+        "a box that runs until it is stopped keeps its lane"
+    );
+}
+
 // BOX-038: an exec's `EnsureHost` is already queued when the entrypoint of
 // an `until_complete` box returns. The exit wins: the box ends `exited`
 // with its code and an `exited` event, and the exec is refused, so the
@@ -17575,6 +17733,20 @@ async fn until_complete_exit_record_write_retries_after_failure() {
     );
 }
 
+/// The spec of a box from the task entry `check` that runs `argv` as its
+/// first process, as a run stamps it.
+fn task_entry_spec(argv: Vec<String>) -> mfile::spec::BoxSpec {
+    mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            root: boxes::TASK_BOX_TYPE,
+            entry: "check",
+            settings: mfile::spec::EntrySettings::None,
+            run: Some(argv),
+        },
+        mfile::spec::SpecFlags::default(),
+    )
+}
+
 /// Creates and finalizes a task box for task `check` whose entrypoint is
 /// `argv`, as `min task run` creates one (T43), and returns its id.
 async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
@@ -17582,13 +17754,7 @@ async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
     };
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(argv.iter().map(ToString::to_string).collect());
+    let spec = task_entry_spec(argv.iter().map(ToString::to_string).collect());
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     // Marked as `min task run` marks it (NET-131).
@@ -17621,8 +17787,6 @@ async fn create_task_box(client: &mut TestClient, argv: &[&str]) -> SessionId {
 fn task_box_run_request() -> String {
     minimald_rpc::exec::ExecRequest::TaskRun {
         task: "check".to_string(),
-        owns_box: false,
-        args: vec![],
         cwd: String::new(),
     }
     .encode()
@@ -17734,6 +17898,338 @@ async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
     );
     assert_eq!(String::from_utf8_lossy(&outcome.stdout), "fast-out\n");
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "fast-err\n");
+}
+
+/// Runs `min task run check` against task box `id` with no stdin, and
+/// returns what the run gave back.
+async fn run_task_box(client: &mut TestClient, id: SessionId) -> crate::test_harness::ExecOutcome {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        client.exec(
+            &[(crate::MINIMAL_SESSION_ID_ENV, &id.to_string())],
+            false,
+            &task_box_run_request(),
+            b"",
+        ),
+    )
+    .await
+    .expect("the run ends when the entrypoint ends")
+    .expect("the daemon takes the run")
+}
+
+// A box whose entrypoint is the in-box helper `min task run <task>`, as a
+// `min` of an older build stored it, does not run the task as its
+// entrypoint. A box that runs the task's own command does, and so does one
+// whose command runs another task.
+#[test]
+fn a_helper_entrypoint_of_an_older_min_does_not_run_the_task() {
+    let spec = |argv: &[&str]| task_entry_spec(argv.iter().map(ToString::to_string).collect());
+    for argv in [
+        &["min", "task", "run", "check"][..],
+        &["min", "task", "run", "check", "--", "--path", "prod"],
+    ] {
+        assert!(
+            !crate::exec::runs_task_as_entrypoint(&spec(argv), "check"),
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        &["/bin/sh", "-c", "make check"][..],
+        &["min", "task", "run", "lint"],
+        &["min", "task"],
+    ] {
+        assert!(
+            crate::exec::runs_task_as_entrypoint(&spec(argv), "check"),
+            "{argv:?}"
+        );
+    }
+}
+
+// A run of a task box whose entrypoint is an older `min`'s in-box helper is
+// refused with the version-skew text, and the helper never starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_of_an_older_mins_helper_box_is_refused_with_the_skew_text() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["min", "task", "run", "check"]).await;
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(outcome.exit_status, Some(1), "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stderr),
+        format!(
+            "{}\n",
+            minimald_rpc::older_client_skew_message(version::VERSION)
+        )
+    );
+}
+
+// An entrypoint that a signal ends has no exit code of its own. The test
+// backend reports such an end with the code 125, the box keeps `exited`
+// with that code, and the run returns it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_entrypoint_a_signal_ends_returns_125() {
+    use boxes::core::record::{ExitEnding, RecordState};
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["/bin/sh", "-c", "kill -9 $$"]).await;
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(outcome.exit_status, Some(125), "{outcome:?}");
+    let manager = server.state.sessions_manager().await;
+    let record = record_once_exited(&manager, id).await;
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Exited(ExitEnding::Exit { exit_code: 125 })
+    );
+}
+
+// BOX-013: a stop of a task box while a run relays its entrypoint ends
+// the box as `stopped` with the signal, and the run returns 128 + signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_task_run_records_stopped_with_its_signal() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let log = crate::test_harness::captured_log();
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["/bin/sh", "-c", "sleep 600"]).await;
+
+    let run = crate::traced::spawn(async move { run_task_box(&mut client, id).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !log
+            .contents()
+            .contains("task box: the run relays the box's entrypoint")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the run relays the box's entrypoint");
+
+    let mut stopper = server.connect().await;
+    stop_box(&mut stopper, id).await;
+    let outcome = run.await.expect("the run does not panic");
+
+    let manager = server.state.sessions_manager().await;
+    let record = manager
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("a stopped box keeps its record");
+    let signal = libc::SIGKILL;
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Stopped(StopEnding::Signalled { signal })
+    );
+    assert_eq!(record.signal, Some(signal));
+    assert_eq!(
+        outcome.exit_status,
+        Some(128 + u32::try_from(signal).unwrap()),
+        "{outcome:?}"
+    );
+}
+
+// BOX-155: a run hands back the entrypoint's stdout and stderr as two
+// streams, byte for byte: no newline is added to a last partial line, and
+// bytes that are not UTF-8 pass unchanged. The box's output log keeps the
+// same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(
+        &mut client,
+        &[
+            "/bin/sh",
+            "-c",
+            r"printf 'out-1'; printf 'err-1' >&2; printf '\000\377\001'; printf 'err-2' >&2",
+        ],
+    )
+    .await;
+    let manager = server.state.sessions_manager().await;
+    let paths = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves")
+        .paths()
+        .await
+        .unwrap();
+    let log_path = boxes::store::BoxDir::for_tree(&paths.working)
+        .expect("the box's tree is in the store")
+        .log_path();
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(outcome.exit_status, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stdout, b"out-1\x00\xff\x01");
+    assert_eq!(outcome.stderr, b"err-1err-2");
+
+    record_once_exited(&manager, id).await;
+    let logged = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let logged = std::fs::read(log_path.as_utf8_path()).unwrap_or_default();
+            if logged.windows(5).any(|w| w == b"err-2") {
+                return logged;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the log holds the entrypoint's output");
+    assert_eq!(
+        logged.len(),
+        b"out-1\x00\xff\x01err-1err-2".len(),
+        "{logged:?}"
+    );
+    assert!(
+        logged.windows(8).any(|w| w == b"out-1\x00\xff\x01"),
+        "{logged:?}"
+    );
+    assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
+}
+
+// A task box whose entrypoint cannot launch fails the run with exit 125.
+// The refusal names the task and the box; the launcher's own error stays in
+// the log. The box keeps its record, `stopped` with neither code nor
+// signal, and an `exited` event says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["/nonexistent/task-program"]).await;
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(outcome.exit_status, Some(125), "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stderr),
+        "Task check did not start in box check, because the box could not start its command.\n"
+    );
+
+    let manager = server.state.sessions_manager().await;
+    let record = manager
+        .get_record(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("a box whose start failed keeps its record");
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Stopped(StopEnding::AtDaemonStart)
+    );
+    assert_eq!((record.exit_code, record.signal), (None, None));
+    let mut events = manager.box_events(id).await.unwrap();
+    let events = events.read_new().unwrap();
+    let exited = events
+        .iter()
+        .find(|e| e.kind == boxes::events::BoxEventType::Exited)
+        .expect("the failed start records an exited event");
+    assert_eq!(exited.data["reason"], "stopped");
+    assert!(
+        super::host::run_end_revoke_seam::revoked(id),
+        "the failed start revokes the box's lane"
+    );
+}
+
+// The launch-failure refusal names a package that did not build, with the
+// build's own reason, and says nothing internal for any other failure.
+#[test]
+fn a_task_launch_refusal_names_the_package_that_did_not_build() {
+    let built = crate::box_actor::AttachError::SpawnFailed(std::io::Error::other(
+        crate::env::PackageNotBuilt::for_test("`zsh` failed to build: exit code 2"),
+    ));
+    assert_eq!(
+        crate::exec::entrypoint_launch_refusal("lint", "dev", &built),
+        "Task lint did not start in box dev, because package zsh did not build: exit code 2"
+    );
+    for other in [
+        crate::box_actor::AttachError::SpawnFailed(std::io::Error::other(
+            "container build: exec failed: ENOENT",
+        )),
+        crate::box_actor::AttachError::NoPty,
+    ] {
+        assert_eq!(
+            crate::exec::entrypoint_launch_refusal("lint", "dev", &other),
+            "Task lint did not start in box dev, because the box could not start its command."
+        );
+    }
+}
+
+// A launch that a task's patch entry outside `~/` refuses prints the
+// daemon's own task-run refusal and exits 3; any other launch failure
+// exits 125.
+#[test]
+fn a_task_launch_refused_for_a_patch_entry_exits_3() {
+    let refusal = "refused task 'peek': its `patch.file` entry `/etc/hosts` is not under `~/`";
+    let refused = crate::box_actor::AttachError::SpawnFailed(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        crate::box_runtime::TaskPatchRefused(refusal.to_string()),
+    ));
+    assert_eq!(
+        crate::exec::entrypoint_launch_refusal("peek", "peek-1", &refused),
+        format!("error: {refusal}")
+    );
+    assert_eq!(crate::exec::entrypoint_launch_exit(&refused), 3);
+    assert_eq!(
+        crate::exec::entrypoint_launch_exit(&crate::box_actor::AttachError::NoPty),
+        125
+    );
+}
+
+// NET-138: a run refused because the VM host released the box's network
+// addresses keeps the text that tells the user to run the command again,
+// and exits 125 as any other launch refusal does.
+#[test]
+fn a_task_launch_refused_for_a_released_row_says_to_run_it_again() {
+    let refused = crate::box_actor::AttachError::BoxHostRowEnded;
+    assert_eq!(
+        crate::exec::entrypoint_launch_refusal("lint", "dev", &refused),
+        "Task lint did not start in box dev, because the VM host released this box's network \
+         addresses. Run the same command again to ask for them back."
+    );
+    assert_eq!(crate::exec::entrypoint_launch_exit(&refused), 125);
+}
+
+// A launch that a state key refuses names the state key and the state
+// directory's reason.
+#[test]
+fn a_task_launch_refusal_names_a_state_key_that_gives_no_directory() {
+    let refusal = |error| {
+        let refused = crate::box_runtime::StateDirRefused::for_test("dev", error);
+        crate::exec::entrypoint_launch_refusal(
+            "lint",
+            "dev-1",
+            &crate::box_actor::AttachError::SpawnFailed(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refused,
+            )),
+        )
+    };
+    assert_eq!(
+        refusal(mctx::StateKeyDirError::Unusable(
+            "/s/dev resolves to /x, which is outside the state base /s".to_string()
+        )),
+        "Task lint did not start in box dev-1, because the state directory for its state key \
+         \"dev\" cannot be used: /s/dev resolves to /x, which is outside the state base /s. \
+         Check that path for a symlink or a permission problem."
+    );
+    assert_eq!(
+        refusal(mctx::StateKeyDirError::NotOneName(
+            "it names the parent directory".to_string()
+        )),
+        "Task lint did not start in box dev-1, because its state key \"dev\" is not one \
+         directory name: it names the parent directory. Set `state_key` in minimal.toml to one \
+         directory name, such as \"dev\"."
+    );
+    assert_eq!(
+        refusal(mctx::StateKeyDirError::NoLocation),
+        "Task lint did not start in box dev-1, because the project's minimal.toml has no \
+         location on disk, so its state key \"dev\" has no state directory."
+    );
 }
 
 // T43: a second task run on a task box whose entrypoint a first run
@@ -17913,14 +18409,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_refuses_a_run_b
     let marker = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint =
-        mfile::spec::Entrypoint::Exec(vec!["/bin/sleep".to_string(), "600".to_string()]);
+    let spec = task_entry_spec(vec!["/bin/sleep".to_string(), "600".to_string()]);
     let mut req = own_ip_handed_session_req(
         "check",
         std::net::Ipv4Addr::new(100, 64, 128, 24),
@@ -17992,13 +18481,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_runs_a_task_beh
         })
         .expect("the report door stand-in lives");
 
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(vec![
+    let spec = task_entry_spec(vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
         "echo task-ran; exit 7".to_string(),
@@ -18096,14 +18579,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_plain_exec_keep
     let marker = dir.path().join("activated");
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint =
-        mfile::spec::Entrypoint::Exec(vec!["/bin/sleep".to_string(), "600".to_string()]);
+    let spec = task_entry_spec(vec!["/bin/sleep".to_string(), "600".to_string()]);
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
@@ -18401,13 +18877,7 @@ async fn create_task_box_with_timeout(
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
     };
-    let mut spec = mfile::spec::BoxSpec::for_task(
-        "check",
-        &mfile::Task::default(),
-        mfile::spec::SpecFlags::default(),
-    )
-    .expect("a task that is not interactive has a spec");
-    spec.entrypoint = mfile::spec::Entrypoint::Exec(argv.iter().map(ToString::to_string).collect());
+    let mut spec = task_entry_spec(argv.iter().map(ToString::to_string).collect());
     spec.timeout = Some(timeout);
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
     req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
@@ -18441,7 +18911,10 @@ fn timeout_session_spec(
     lifetime: mfile::spec::Lifetime,
     timeout: u64,
 ) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = true;
     spec.lifetime = lifetime;
     spec.timeout = Some(timeout);
@@ -18874,7 +19347,10 @@ async fn timeout_record_write_failure_refuses_resume_and_stop_keeps_timeout() {
 /// `task` type, as the `session` root allows only a terminal (BOX-160).
 /// Create it with [`create_task_with_spec`].
 fn until_stopped_spec(pty_enabled: bool) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.pty_enabled = pty_enabled;
     if !pty_enabled {
@@ -19362,7 +19838,10 @@ async fn restart_refuses_stored_spec_its_root_excludes_keeps_state() {
 /// project type and `type.root` its root. The lifetime is `until_stopped`,
 /// so the box restarts.
 fn project_type_spec(box_type: &str, root: &str, pty_enabled: bool) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.pty_enabled = pty_enabled;
     spec.box_type = box_type.to_string();
@@ -19700,7 +20179,10 @@ async fn restart_runs_only_resume_hooks() {
     assert!(!detached.exists(), "on_detach ran on a restart");
     assert!(!destroyed.exists(), "on_destroy ran on a restart");
 
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.hooks_on_resume = true;
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
@@ -19995,7 +20477,10 @@ async fn restart_argv_box_behind_hook_shell_with_host_row_fails_stopped() {
         },
     )
     .await;
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.hooks_on_resume = true;
     spec.entrypoint =
@@ -20095,28 +20580,4 @@ fn a_daemon_side_task_runs_in_the_box_leaf() {
     let open = super::setup::box_task_leaf(root, "open").expect("the allowed box's leaf");
     assert_eq!(open.dir(), allow_dir);
     assert!(!open.is_deny());
-}
-
-/// NET-079: a task of a box whose launch placed it in a classifier leaf is
-/// refused when the task's context has no leaf, so it never runs outside
-/// the box's egress verdict. A box that was never placed runs its task.
-#[test]
-fn a_daemon_side_task_of_a_placed_box_without_its_leaf_is_refused() {
-    let refusal =
-        crate::exec::task_leaf_refusal(Some(boxes::HostIpEnforcement::PerBox), "sealed", false)
-            .expect_err("a placed box with no leaf has its task refused");
-    assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
-    assert_eq!(
-        refusal.to_string(),
-        "the task for box sealed did not start: box sealed runs under \
-         egress rules, and its shell is not running to apply them to the \
-         task. Run `min session attach sealed` to start its shell, then \
-         run the task again."
-    );
-    crate::exec::task_leaf_refusal(Some(boxes::HostIpEnforcement::PerBox), "sealed", true)
-        .expect("a placed box with its leaf runs its task");
-    for enforcement in [None, Some(boxes::HostIpEnforcement::None)] {
-        crate::exec::task_leaf_refusal(enforcement, "plain", false)
-            .expect("a box that was never placed runs its task without a leaf");
-    }
 }

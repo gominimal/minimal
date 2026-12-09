@@ -1449,6 +1449,7 @@ fn prepare_create(
                 .loadouts,
             ignore: Some(inputs.user_policy.vars().ignore().clone()),
             service_facts: mfile::expand::ServiceFacts::default(),
+            left_out_grants: std::collections::BTreeSet::new(),
         },
         global: Some(global.clone()),
     };

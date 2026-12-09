@@ -26,7 +26,6 @@ use russh::{
 };
 use std::collections::VecDeque;
 use tempfile::TempDir;
-use tokio::net::unix::pipe;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -66,11 +65,9 @@ use run::*;
 /// spawns, run back-to-back.
 ///
 /// Modelling as a `Stream` rather than a two-trait `IntoIter`/`Iter`
-/// split is a deliberate choice: some impls (notably [`TaskExec`]) need
-/// stateful resources to outlive every spawned process — that state has
-/// no honest home in a separate "resolution" step, so we let it live on
-/// the stack frame of the impl's producer (or on the stream's state
-/// directly). Trivial impls like [`TokioExec`] use [`stream::once`].
+/// split is a deliberate choice: an impl that needs stateful resources
+/// to outlive every spawned process keeps them on the stream's state.
+/// Trivial impls like [`TokioExec`] use [`stream::once`].
 ///
 /// Setup errors and per-spawn errors both surface as `Err` items in the
 /// stream; the bridge handles them uniformly.
@@ -86,8 +83,8 @@ pub trait Exec: Send + 'static {
 
     /// Whether a destroy of the box ends this exec's process. True for a
     /// process inside the box, which the destroy's host teardown stops.
-    /// False for a process outside the box — on the daemon's host, or in a
-    /// task's own sandbox — which outlives it.
+    /// False for a process outside the box, on the daemon's host, which
+    /// outlives it.
     const ENDED_BY_BOX_DESTROY: bool = true;
 
     fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>>;
@@ -255,9 +252,17 @@ pub(crate) async fn handle_exec(
             // Accept-then-report, as the bad-flag path does: a bare
             // `channel_failure` would reach the client as an opaque "exec
             // request failed" with none of the detail the error carries.
+            // A request only an older `min` sends gets the version-skew
+            // text: this daemon no longer serves it.
+            let reason = match e {
+                minimald_rpc::exec::ExecParseError::OlderClient => {
+                    minimald_rpc::older_client_skew_message(version::VERSION)
+                }
+                e => e.to_string(),
+            };
             session.channel_success(id)?;
             spawn(async move {
-                reject_unsupported_exec(channel, e.to_string()).await;
+                reject_unsupported_exec(channel, reason).await;
             });
             return Ok(());
         }
@@ -382,12 +387,7 @@ pub(crate) async fn handle_exec(
                 .instrument(span),
             );
         }
-        ExecRequest::TaskRun {
-            task,
-            owns_box,
-            args,
-            cwd,
-        } => {
+        ExecRequest::TaskRun { task, cwd } => {
             let task = task.trim().to_string();
             if task.is_empty() {
                 tracing::warn!(%session_id, "execution request rejected: task/run names no task");
@@ -395,48 +395,31 @@ pub(crate) async fn handle_exec(
                 return Ok(());
             }
             // A task's `env_vars`, resolved by the client against the invoking
-            // shell and carried on the channel environment (#585). Empty from a
-            // client that predates it — in which case the task path resolves
-            // them the old way, daemon-side.
-            // Plus the exec span's TRACEPARENT on opt-in (TEL-023):
-            // a `min` the task runs joins the caller's trace.
+            // shell and carried on the channel environment (#585), plus the
+            // exec span's TRACEPARENT on opt-in (TEL-023): a `min` the task
+            // runs joins the caller's trace.
             let task_env = minimald_rpc::taskenv::with_trace(
                 minimald_rpc::taskenv::from_channel_env(&config.env_vars),
                 trace_env.clone(),
             );
             let drop_env = minimald_rpc::taskenv::drops_from_channel_env(&config.env_vars);
-            // `min session run` resolved them all, and says so (inbox#778).
-            let client_resolved =
-                minimald_rpc::taskenv::resolved_from_channel_env(&config.env_vars);
             let span = span.clone();
             session.channel_success(id)?;
             spawn(tracing::Instrument::instrument(
                 async move {
-                    // `ExecTask::run` consumes the server handle; the box's end
-                    // needs one after the bridge returns.
-                    let end_serv = serv.clone();
                     let exec_task = ExecTask {
                         conn,
                         serv,
                         session: session_handle,
                         channel_id: id,
                         exec: TaskExec {
-                            args,
-                            // The name stays behind for the run-box-end log line.
-                            task: task.clone(),
+                            task,
                             env: task_env,
                             drop_env,
-                            client_resolved,
                             cwd,
                         },
                     };
-                    let exit_status = exec_task.run(channel).await;
-                    // The exit status is on the wire and the channel closed: the
-                    // run is over whether or not its client is still here, so a
-                    // box created for it ends now (NET-131).
-                    if owns_box {
-                        end_run_box(&end_serv, session_id, &task, exit_status).await;
-                    }
+                    exec_task.run(channel).await;
                 },
                 span,
             ));
@@ -843,10 +826,9 @@ fn exec_span(
 /// The whole line is scrubbed first with [`scrub_secrets`], so nothing that
 /// rule masks reaches the log: the task name and the cwd of a task run, a
 /// bare `min://task/run <payload>`, a shell command and a payload that does
-/// not parse among them. The three forms that carry an argv are then
+/// not parse among them. The two forms that carry an argv are then
 /// scrubbed again element by element with [`scrub_argv`]: the words of
-/// `min://argv [...]`, the `argv` of `min://exec {...}`, and the task's args
-/// of `min://task/run`. A value is masked whole however many words it holds,
+/// `min://argv [...]` and the `argv` of `min://exec {...}`. A value is masked whole however many words it holds,
 /// and the value after a sensitive flag is masked as its own element. The
 /// request is logged in the encoding the client sends, and the encoded line
 /// goes through [`scrub_secrets`] once more, so every branch ends in the line
@@ -869,26 +851,24 @@ fn logged_command(command: &str) -> Cow<'_, str> {
 
 /// `line`, an exec request already scrubbed as a line, re-encoded with its
 /// argv scrubbed by [`scrub_argv`]; `None` when it is no form that carries an
-/// argv, does not parse, or the argv scrub masks nothing more.
+/// argv, does not parse, or the argv scrub masks nothing more. A task run
+/// in the form only an older `min` sends is refused, and its payload, which
+/// can carry the task's arguments, is left out.
 fn scrubbed_request(line: &str) -> Option<String> {
-    use minimald_rpc::exec::{ExecRequest, ExecSpec};
-    let request = match ExecRequest::parse(line).ok()? {
+    use minimald_rpc::exec::{ExecParseError, ExecRequest, ExecSpec};
+    let parsed = match ExecRequest::parse(line) {
+        Err(ExecParseError::OlderClient) => {
+            let (form, _) = line.split_once(' ')?;
+            return Some(format!("{form} <request of an older min, not recorded>"));
+        }
+        parsed => parsed.ok()?,
+    };
+    let request = match parsed {
         ExecRequest::Argv(words) => ExecRequest::Argv(scrubbed_argv(&words)?),
         ExecRequest::Exec(spec) => ExecRequest::Exec(ExecSpec {
             argv: scrubbed_argv(&spec.argv)?,
             ..spec
         }),
-        ExecRequest::TaskRun {
-            task,
-            owns_box,
-            args,
-            cwd,
-        } => ExecRequest::TaskRun {
-            task,
-            owns_box,
-            args: scrubbed_argv(&args)?,
-            cwd,
-        },
         _ => return None,
     };
     Some(request.encode())
@@ -1100,25 +1080,6 @@ mod logged_command_tests {
         );
     }
 
-    /// The args of a task run are scrubbed element by element, and the
-    /// request keeps its task name and its `min://task/run` shape.
-    #[test]
-    fn the_args_of_a_task_run_are_masked() {
-        let command = ExecRequest::TaskRun {
-            task: "deploy".to_owned(),
-            owns_box: false,
-            args: ["-token", "value", "-password=two words"]
-                .map(str::to_owned)
-                .to_vec(),
-            cwd: String::new(),
-        }
-        .encode();
-        assert_eq!(
-            logged_command(&command),
-            r#"min://task/run ["deploy",["-token","<redacted:len=5>","-password=<redacted:len=9>"]]"#
-        );
-    }
-
     /// A command with nothing to mask is logged as it came.
     #[test]
     fn an_ordinary_command_is_unchanged() {
@@ -1151,29 +1112,39 @@ mod logged_command_tests {
         );
     }
 
-    /// A framed task run loses a secret in its task name and in its cwd,
-    /// whether or not its args hold one.
+    /// A task run in the form only an older `min` sends is refused, and
+    /// its payload, which can carry the task's arguments, is not logged.
+    #[test]
+    fn an_older_clients_task_run_is_logged_without_its_payload() {
+        for command in [
+            r#"min://task/run ["deploy",["-token","value"],""]"#,
+            r#"min://task/run ["deploy",["-token","value"]]"#,
+            "min://task/run --owns-box deploy -token value",
+        ] {
+            assert_eq!(
+                logged_command(command),
+                "min://task/run <request of an older min, not recorded>",
+                "{command}"
+            );
+        }
+    }
+
+    /// A framed task run loses a secret in its task name and in its cwd.
     #[test]
     fn a_secret_in_a_task_name_or_a_cwd_is_masked() {
-        let task_run = |task: &str, args: &[&str], cwd: &str| {
+        let task_run = |task: &str, cwd: &str| {
             ExecRequest::TaskRun {
                 task: task.to_owned(),
-                owns_box: false,
-                args: args.iter().map(|a| (*a).to_owned()).collect(),
                 cwd: cwd.to_owned(),
             }
             .encode()
         };
         assert_eq!(
-            logged_command(&task_run("deploy --token abc123", &["x"], "")),
-            r#"min://task/run ["deploy --token <redacted:len=6>",["x"]]"#
+            logged_command(&task_run("deploy --token abc123", "sub")),
+            r#"min://task/run ["deploy --token <redacted:len=6>",[],"sub"]"#
         );
         assert_eq!(
-            logged_command(&task_run("deploy --token abc123", &["-token", "v"], "")),
-            r#"min://task/run ["deploy --token <redacted:len=6>",["-token","<redacted:len=1>"]]"#
-        );
-        assert_eq!(
-            logged_command(&task_run("deploy", &[], "sub/password=abc123")),
+            logged_command(&task_run("deploy", "sub/password=abc123")),
             r#"min://task/run ["deploy",[],"sub/password=<redacted:len=6>"]"#
         );
     }
@@ -1247,8 +1218,6 @@ mod logged_command_tests {
                 .encode(),
                 2 => ExecRequest::TaskRun {
                     task: plant(task),
-                    owns_box: false,
-                    args: words,
                     cwd: plant(cwd),
                 }
                 .encode(),
@@ -1360,42 +1329,20 @@ mod mask_exec_command_tests {
             (
                 ExecRequest::TaskRun {
                     task: "deploy".to_owned(),
-                    owns_box: true,
-                    args: argv()[1..].to_vec(),
                     cwd: format!("sub/{SECRET}"),
                 },
                 ExecRequest::TaskRun {
                     task: "deploy".to_owned(),
-                    owns_box: true,
-                    args: masked_argv()[1..].to_vec(),
                     cwd: "<redacted:len=24>".to_owned(),
                 },
             ),
             (
                 ExecRequest::TaskRun {
                     task: "deploy".to_owned(),
-                    owns_box: false,
-                    args: argv()[1..].to_vec(),
                     cwd: String::new(),
                 },
                 ExecRequest::TaskRun {
                     task: "deploy".to_owned(),
-                    owns_box: false,
-                    args: masked_argv()[1..].to_vec(),
-                    cwd: String::new(),
-                },
-            ),
-            (
-                ExecRequest::TaskRun {
-                    task: "deploy".to_owned(),
-                    owns_box: true,
-                    args: vec![],
-                    cwd: String::new(),
-                },
-                ExecRequest::TaskRun {
-                    task: "deploy".to_owned(),
-                    owns_box: true,
-                    args: vec![],
                     cwd: String::new(),
                 },
             ),

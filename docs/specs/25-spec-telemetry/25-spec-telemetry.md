@@ -6,7 +6,7 @@ owner: unassigned
 epic: gominimal/inbox#515
 arch: gominimal/arch (architecture.md AT7, AT20, the Box Spec `[otel]` block; specs/networking/deployment-and-egress-gateway.md §5.1)
 arch_sha: "5c1201517ba07347344fb9725efb06ee39d5c03e"
-updated: 2026-10-06
+updated: 2026-12-08
 ---
 
 # TEL: opt-in OpenTelemetry traces, logs and a local spool
@@ -460,8 +460,8 @@ arm64, and its VM test checks that the start phase is exported at READY.
     (TEL-045). A box handed that marker (`MINIMAL_OTEL=off`) sends the
     `otel%off%` prefix and no `TRACEPARENT`: the daemon's span for the
     request records nothing, and a task the request runs gets the marker.
-- **TEL-026** WHEN `min task run` starts a task THE SYSTEM SHALL add the exec
-  span's `TRACEPARENT` to the task's environment on opt-in, nothing from the
+- **TEL-026** WHEN `min task run` starts a task THE SYSTEM SHALL add the run's
+  span's `TRACEPARENT` to the environment of the box's entrypoint on opt-in, nothing from the
   host telemetry environment when off, and leave the task's own `env_vars`
   overlay intact.
   tier:     T0
