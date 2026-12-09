@@ -453,9 +453,10 @@ pub struct RunLifetimeRefused {
     /// Whether removing [`Self::key`] from [`Self::layer`] leaves the
     /// entry with no other lifetime than `until_complete`.
     pub(crate) removable: bool,
-    /// The action key of the entry's own table, when removing it and
-    /// setting `pty_enabled = true` there lets `min box start` take the
-    /// entry. `None` when a type of the chain fixes `pty_enabled`.
+    /// The action key of the entry's own table, when setting
+    /// `pty_enabled = true` there lets `min box start` take the entry and
+    /// run its command on the terminal. `None` when a type of the chain
+    /// fixes `pty_enabled`.
     pub(crate) start_hint: Option<&'static str>,
 }
 
@@ -483,8 +484,8 @@ impl std::fmt::Display for RunLifetimeRefused {
         match start_hint {
             Some(run_key) => writeln!(
                 f,
-                " To start it as a box that lasts until it is stopped, remove {run_key} from \
-                 {entry_table}, set pty_enabled = true in {entry_table}, and run min box start \
+                " To start it as a box that lasts until it is stopped and runs its {run_key} on \
+                 a terminal, set pty_enabled = true in {entry_table}, and run min box start \
                  {task}."
             )?,
             None => write!(f, " ")?,

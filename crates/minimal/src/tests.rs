@@ -3991,8 +3991,9 @@ fn assert_start_refuses_run_command(error: &anyhow::Error, table: &str, entry: &
     assert_eq!(
         refused.to_string(),
         format!(
-            "Cannot start {entry}. `{table}` in minimal.toml sets `{key}`, a run command. \
-             min box start starts only an entry with no run command. Run min box run \
+            "Cannot start {entry}. `{table}` in minimal.toml sets `{key}`, a run command, \
+             and no terminal. min box start starts an entry with a run command only with \
+             `pty_enabled = true`, and runs the command on the terminal. Run min box run \
              {entry} to run it."
         )
     );
@@ -33757,21 +33758,14 @@ fn verb_refusal(error: &anyhow::Error) -> (String, u8) {
 }
 
 // BOX-160: a bare `min` checks the session entry it picks as a start does,
-// before anything is created.
+// before anything is created. A session entry has a terminal, so a start
+// admits its run command, which runs on the terminal.
 #[test]
-fn bare_min_refuses_a_picked_entry_with_a_run_command() {
+fn bare_min_starts_a_picked_session_entry_with_a_run_command() {
     let (_dir, root, _file) = verb_project("[sessions.default]\nbash = \"make\"\n");
-    let error = crate::refuse_bare_start(&root).expect_err("a run command");
-    assert_eq!(
-        verb_refusal(&error),
-        (
-            "Cannot start default. `[sessions.default]` in minimal.toml sets `bash`, a run \
-             command. min starts only an entry with no run command. Remove `bash` from \
-             `[sessions.default]`."
-                .to_owned(),
-            2
-        )
-    );
+    crate::refuse_bare_start(&root).expect("a session entry's run command runs on its terminal");
+    let (_dir, root, _file) = verb_project("[sessions.default]\nexec = \"bash --noprofile -l\"\n");
+    crate::refuse_bare_start(&root).expect("a session entry's exec runs on its terminal");
 
     let (_dir, root, _file) = verb_project("[sessions.default]\n");
     crate::refuse_bare_start(&root).expect("a bare min starts a plain session entry");
@@ -33789,45 +33783,41 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
     assert_eq!(
         verb_refusal(&error),
         (
-            "Cannot start job. `[boxes.job]` in minimal.toml sets `bash`, a run command. \
-             min box start starts only an entry with no run command. Run min box run job \
+            "Cannot start job. `[boxes.job]` in minimal.toml sets `bash`, a run command, \
+             and no terminal. min box start starts an entry with a run command only with \
+             `pty_enabled = true`, and runs the command on the terminal. Run min box run job \
              to run it."
                 .to_owned(),
             2
         )
     );
 
-    // A run does not admit an entry with a terminal either, so the remedy
-    // is to remove the key.
+    // A run command on a terminal is a start's: the start admits it, and
+    // attaches, and a run still refuses the terminal.
     let toml = "[boxes.both]\nbash = \"echo hi\"\npty_enabled = true\n";
-    let error = planned_with(StartVerb::Box, toml, "both").expect_err("a run command");
-    assert_eq!(
-        verb_refusal(&error),
-        (
-            "Cannot start both. `[boxes.both]` in minimal.toml sets `bash`, a run command. \
-             min box start starts only an entry with no run command. Remove `bash` from \
-             `[boxes.both]`."
-                .to_owned(),
-            2
-        )
-    );
+    let StartPlan::Session { entry, args, .. } =
+        planned_with(StartVerb::Box, toml, "both").expect("a run command on a terminal starts");
+    assert_eq!(entry, "both");
+    assert!(args.attach);
 
     // A run does not admit an `until_stopped` entry, and a start needs a
-    // terminal too, so the remedy names both edits, and following them
-    // lets the start admit the entry.
+    // terminal for the run command, so the remedy names that edit, and
+    // following it lets the start admit the entry.
     let toml = "[boxes.svc]\nbash = \"serve\"\nlifetime = \"until_stopped\"\n";
     let error = planned_with(StartVerb::Box, toml, "svc").expect_err("a run command");
     assert_eq!(
         verb_refusal(&error),
         (
-            "Cannot start svc. `[boxes.svc]` in minimal.toml sets `bash`, a run command. \
-             min box start starts only an entry with no run command. Remove `bash` from \
-             `[boxes.svc]`, and set `pty_enabled = true` in `[boxes.svc]`."
+            "Cannot start svc. `[boxes.svc]` in minimal.toml sets `bash`, a run command, \
+             and no terminal. min box start starts an entry with a run command only with \
+             `pty_enabled = true`, and runs the command on the terminal. Set \
+             `pty_enabled = true` in `[boxes.svc]`."
                 .to_owned(),
             2
         )
     );
-    let edited = "[boxes.svc]\nlifetime = \"until_stopped\"\npty_enabled = true\n";
+    let edited =
+        "[boxes.svc]\nbash = \"serve\"\nlifetime = \"until_stopped\"\npty_enabled = true\n";
     planned_with(StartVerb::Box, edited, "svc").expect("the edited entry starts");
 
     // A type that admits no terminal: no edit of the entry starts it.
@@ -33836,10 +33826,10 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
     assert_eq!(
         verb_refusal(&error),
         (
-            "Cannot start svc. `[boxes.svc]` in minimal.toml sets `bash`, a run command. \
-             min box start starts only an entry with no run command. Its type `task` allows \
-             only `pty_enabled = false`. min box start starts only an entry with \
-             `pty_enabled = true`."
+            "Cannot start svc. `[boxes.svc]` in minimal.toml sets `bash`, a run command, \
+             and no terminal. min box start starts an entry with a run command only with \
+             `pty_enabled = true`, and runs the command on the terminal. Its type `task` \
+             allows only `pty_enabled = false`."
                 .to_owned(),
             2
         )
@@ -33957,7 +33947,7 @@ fn verb_check_reads_the_tables_the_expansion_keeps() {
 
 // BOX-160: a run refuses an entry whose `lifetime` is `until_stopped`,
 // exit 2. Where no type fixes `pty_enabled`, the first line names the
-// edits that let a start take the entry, and following them does: the
+// edit that lets a start take the entry, and following it does: the
 // start admits the edited entry. The second line keeps the lifetime remedy.
 #[test]
 fn run_refuses_until_stopped_entry_exit2() {
@@ -33965,14 +33955,14 @@ fn run_refuses_until_stopped_entry_exit2() {
         (
             "[boxes.server]\nexec = \"serve\"\nlifetime = \"until_stopped\"\n",
             "[boxes.server]",
-            "[boxes.server]\nlifetime = \"until_stopped\"\npty_enabled = true\n",
+            "[boxes.server]\nexec = \"serve\"\nlifetime = \"until_stopped\"\npty_enabled = true\n",
         ),
         (
             "[defaults]\nlifetime = \"until_stopped\"\npty_enabled = false\n\n\
              [boxes.server]\nexec = \"serve\"\n",
             "[defaults]",
             "[defaults]\nlifetime = \"until_stopped\"\npty_enabled = false\n\n\
-             [boxes.server]\npty_enabled = true\n",
+             [boxes.server]\nexec = \"serve\"\npty_enabled = true\n",
         ),
     ] {
         let (_dir, root, file) = verb_project(toml);
@@ -33990,9 +33980,9 @@ fn run_refuses_until_stopped_entry_exit2() {
             (
                 format!(
                     "Task server has lifetime \"until_stopped\", which {layer} in minimal.toml \
-                     sets. To start it as a box that lasts until it is stopped, remove exec \
-                     from [boxes.server], set pty_enabled = true in [boxes.server], and run \
-                     min box start server.\n\
+                     sets. To start it as a box that lasts until it is stopped and runs its \
+                     exec on a terminal, set pty_enabled = true in [boxes.server], and run min \
+                     box start server.\n\
                      min box run runs a task only with lifetime \"until_complete\", which ends \
                      the box when the task's command ends. {remedy}"
                 ),
@@ -34190,8 +34180,9 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
     assert_eq!(
         verb_refusal(&error),
         (
-            "Cannot start job. `[boxes.job]` in minimal.toml sets `bash`, a run command. \
-             min box start starts only an entry with no run command. Run min box run job \
+            "Cannot start job. `[boxes.job]` in minimal.toml sets `bash`, a run command, \
+             and no terminal. min box start starts an entry with a run command only with \
+             `pty_enabled = true`, and runs the command on the terminal. Run min box run job \
              to run it."
                 .to_owned(),
             2

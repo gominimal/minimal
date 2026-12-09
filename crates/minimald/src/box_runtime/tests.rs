@@ -7911,6 +7911,7 @@ fn a_runs_failed_setup_step_exits_125() {
             entry: "ci",
             settings: mfile::spec::EntrySettings::None,
             run: Some(vec!["/bin/e2e-no-such-program".to_string()]),
+            terminal: false,
         },
         SpecFlags::default(),
     );
@@ -7960,6 +7961,7 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
                 "-c".to_string(),
                 "env".to_string(),
             ]),
+            terminal: false,
         },
         SpecFlags::default(),
     );
@@ -8632,6 +8634,7 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
             entry: "lint",
             settings: mfile::spec::EntrySettings::None,
             run: Some(vec!["make".to_string(), "lint".to_string()]),
+            terminal: false,
         },
         SpecFlags::default(),
     ));
@@ -9626,6 +9629,7 @@ async fn create_task_box_for_run(
             entry: "check",
             settings: mfile::spec::EntrySettings::None,
             run: Some(argv.iter().map(ToString::to_string).collect()),
+            terminal: false,
         },
         mfile::spec::SpecFlags::default(),
     );

@@ -370,8 +370,32 @@ impl BoxActor {
         // host's shell starts only now, when this attach releases its start
         // gate, so its startup still runs after the activate hooks (#2118).
         let declares_terminal = attach_env.declares_terminal();
-        let respawn_for_terminal =
-            replaces_host_for_terminal(self.host_origin, declares_terminal, holds_host_row);
+        // BOX-160: a box that runs a command on its terminal never keeps the
+        // hook-launched shell, whatever the attach declares: the kept shell
+        // would start where the box's command belongs. It is replaced as a
+        // task run replaces it (`ensure_host`): a host-side row is rejoined
+        // while the VM host daemon says it stands, and the attach is refused
+        // when it does not, so the box is never left rowless. The command
+        // starts in the launch below, after the activate hooks, which ended
+        // before the box became attachable.
+        let command_behind_hooks = self.host_origin == HostOrigin::Hooks
+            && matches!(&self.inner, BoxInner::Active { host: Some(_), .. })
+            && self.starts_command_on_terminal().await;
+        let rejoins_row =
+            command_behind_hooks && holds_host_row && self.host_row_stands(&record).await;
+        if command_behind_hooks && holds_host_row && !rejoins_row {
+            tracing::warn!(
+                box_id = %self.record.id(),
+                "refused the attach: the VM host daemon did not confirm the box's host-side \
+                 row stands, so replacing the hook-launched shell with the box's command \
+                 would leave the box rowless"
+            );
+            return Err(AttachError::SpawnFailed(std::io::Error::other(
+                CommandBehindHookShell,
+            )));
+        }
+        let respawn_for_terminal = command_behind_hooks
+            || replaces_host_for_terminal(self.host_origin, declares_terminal, holds_host_row);
         // Kept only for its row: the same host would be replaced without one.
         let kept_for_host_row = !respawn_for_terminal
             && replaces_host_for_terminal(self.host_origin, declares_terminal, false);
@@ -381,14 +405,28 @@ impl BoxActor {
                 ..
             } = &mut self.inner
         {
-            tracing::info!(
-                "replacing the hook-launched session shell with one minted for the attaching terminal"
-            );
+            if command_behind_hooks {
+                tracing::info!(
+                    rejoins_row,
+                    "replacing the hook-launched session shell with the box's command"
+                );
+            } else {
+                tracing::info!(
+                    "replacing the hook-launched session shell with one minted for the attaching terminal"
+                );
+            }
             let (handle, mut join) = slot.take().expect("matched on Some");
             // Bound the wait for the hook host to wind down, aborting a wedged
             // loop rather than parking the attach behind it. Same bounded
             // kill-and-stop as shutdown; see [`BoxActor::kill_and_stop_loop`].
             Self::kill_and_stop_loop(&handle, &mut join, false).await;
+            if command_behind_hooks {
+                // As `ensure_host` does after its kill: the slot no longer
+                // holds the binding launch's host, so the launch below is the
+                // one that rejoins the row, and reads it again once up.
+                self.slot_holds_row = false;
+                self.relaunch_row_confirmed = rejoins_row;
+            }
         } else if kept_for_host_row {
             tracing::info!(
                 "kept the hook-launched session shell: replacing it would end the box's \

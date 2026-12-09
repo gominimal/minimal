@@ -17756,6 +17756,7 @@ fn task_entry_spec(argv: Vec<String>) -> mfile::spec::BoxSpec {
             entry: "check",
             settings: mfile::spec::EntrySettings::None,
             run: Some(argv),
+            terminal: false,
         },
         mfile::spec::SpecFlags::default(),
     )
@@ -17957,6 +17958,46 @@ fn a_helper_entrypoint_of_an_older_min_does_not_run_the_task() {
             "{argv:?}"
         );
     }
+}
+
+// BOX-160: a box whose argv runs on its terminal, a start's, is no box a
+// run relays: a task run of its entry does not take it, the exit watch does
+// not log it as a task box, and the box still ends with its entrypoint. The
+// same argv on pipes is a run's box.
+#[test]
+fn a_command_on_a_terminal_is_no_task_entrypoint() {
+    let argv = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "make check".to_owned(),
+    ];
+    let on_pipes = task_entry_spec(argv.clone());
+    assert_eq!(
+        crate::box_actor::entry_run_as_entrypoint(&on_pipes),
+        Some("check")
+    );
+    assert!(crate::exec::runs_task_as_entrypoint(&on_pipes, "check"));
+    let on_terminal = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            entry: "check",
+            run: Some(argv),
+            terminal: true,
+            ..mfile::spec::EntrySource::default()
+        },
+        mfile::spec::SpecFlags::default(),
+    );
+    assert!(on_terminal.pty_enabled);
+    assert_eq!(on_terminal.lifetime, mfile::spec::Lifetime::UntilComplete);
+    assert_eq!(
+        crate::box_actor::entry_run_as_entrypoint(&on_terminal),
+        None
+    );
+    assert!(!crate::exec::runs_task_as_entrypoint(&on_terminal, "check"));
+    assert!(super::host::ends_with_entrypoint(Some(&on_terminal)));
+    assert_eq!(
+        super::EntrypointKind::of_spec(Some(&on_terminal)),
+        super::EntrypointKind::Program
+    );
 }
 
 // A run of a task box whose entrypoint is an older `min`'s in-box helper is
