@@ -17917,6 +17917,54 @@ async fn run_task_box(client: &mut TestClient, id: SessionId) -> crate::test_har
     .expect("the daemon takes the run")
 }
 
+// A box whose entrypoint is the in-box helper `min task run <task>`, as a
+// `min` of an older build stored it, does not run the task as its
+// entrypoint. A box that runs the task's own command does, and so does one
+// whose command runs another task.
+#[test]
+fn a_helper_entrypoint_of_an_older_min_does_not_run_the_task() {
+    let spec = |argv: &[&str]| task_entry_spec(argv.iter().map(ToString::to_string).collect());
+    for argv in [
+        &["min", "task", "run", "check"][..],
+        &["min", "task", "run", "check", "--", "--path", "prod"],
+    ] {
+        assert!(
+            !crate::exec::runs_task_as_entrypoint(&spec(argv), "check"),
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        &["/bin/sh", "-c", "make check"][..],
+        &["min", "task", "run", "lint"],
+        &["min", "task"],
+    ] {
+        assert!(
+            crate::exec::runs_task_as_entrypoint(&spec(argv), "check"),
+            "{argv:?}"
+        );
+    }
+}
+
+// A run of a task box whose entrypoint is an older `min`'s in-box helper is
+// refused with the version-skew text, and the helper never starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_of_an_older_mins_helper_box_is_refused_with_the_skew_text() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(&mut client, &["min", "task", "run", "check"]).await;
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(outcome.exit_status, Some(1), "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stderr),
+        format!(
+            "{}\n",
+            minimald_rpc::older_client_skew_message(version::VERSION)
+        )
+    );
+}
+
 // An entrypoint that a signal ends has no exit code of its own. The test
 // backend reports such an end with the code 125, the box keeps `exited`
 // with that code, and the run returns it.
@@ -18130,6 +18178,20 @@ fn a_task_launch_refused_for_a_patch_entry_exits_3() {
         crate::exec::entrypoint_launch_exit(&crate::box_actor::AttachError::NoPty),
         125
     );
+}
+
+// NET-138: a run refused because the VM host released the box's network
+// addresses keeps the text that tells the user to run the command again,
+// and exits 125 as any other launch refusal does.
+#[test]
+fn a_task_launch_refused_for_a_released_row_says_to_run_it_again() {
+    let refused = crate::box_actor::AttachError::BoxHostRowEnded;
+    assert_eq!(
+        crate::exec::entrypoint_launch_refusal("lint", "dev", &refused),
+        "Task lint did not start in box dev, because the VM host released this box's network \
+         addresses. Run the same command again to ask for them back."
+    );
+    assert_eq!(crate::exec::entrypoint_launch_exit(&refused), 125);
 }
 
 // A launch that a state key refuses names the state key and the state
