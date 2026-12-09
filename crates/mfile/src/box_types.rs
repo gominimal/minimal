@@ -46,7 +46,10 @@ fn type_keys_in_words() -> String {
     }
 }
 
-/// The built-in Box Types. Each one is its own built-in root.
+/// The shipped Box Types that have a definition and a `[defaults.<type>]`
+/// table. Each one is its own built-in root. The type `box`
+/// ([`boxes::UNTYPED_BOX_TYPE`]) is built in too, but has neither, so
+/// `[defaults.box]` stays the Box Spec's `[box]` table.
 pub const BUILTIN_BOX_TYPES: [&str; 6] = [
     "session",
     "task",
@@ -59,18 +62,22 @@ pub const BUILTIN_BOX_TYPES: [&str; 6] = [
 /// The built-in type named `name`, as a static string.
 #[must_use]
 pub fn builtin(name: &str) -> Option<&'static str> {
-    BUILTIN_BOX_TYPES.into_iter().find(|b| *b == name)
+    BUILTIN_BOX_TYPES
+        .into_iter()
+        .chain([boxes::UNTYPED_BOX_TYPE])
+        .find(|b| *b == name)
 }
 
 /// The defaults that the built-in type `root` supplies as the first layer
-/// of a type chain. `session` is `open` to loadouts (BOX-168) and `task`
-/// is `sealed` (BOX-169). gominimal/inbox#678 owns the defaults of the
-/// `agent`, `service`, `build` and `container-build` types. Until then
-/// they supply nothing, and the expansion gate seals those roots.
+/// of a type chain. `session` and `box` are `open` to loadouts (BOX-168)
+/// and `task` is `sealed` (BOX-169). gominimal/inbox#678 owns the
+/// defaults of the `agent`, `service`, `build` and `container-build`
+/// types. Until then they supply nothing, and the expansion gate seals
+/// those roots.
 #[must_use]
 pub fn builtin_defaults(root: &str) -> toml::Table {
     let loadout_mode = match root {
-        "session" => "open",
+        "session" | "box" => "open",
         "task" => "sealed",
         _ => return toml::Table::new(),
     };
@@ -148,8 +155,6 @@ pub enum BoxTypeError {
         entry: String,
         box_type: String,
     },
-    /// A `[boxes.<name>]` entry sets no `type`.
-    NoType { table: &'static str, entry: String },
     /// An entry's type, or its type's built-in root, is one this release
     /// does not create (BOX-063). Carries the entry, its type and the root.
     Unsupported {
@@ -236,6 +241,14 @@ impl BoxTypeError {
                 "`[{BOX_TYPES_TABLE}.{name}]` has no `extends`. \
                  Set `extends` to `session`, `task` or another type in `[{BOX_TYPES_TABLE}]`."
             ),
+            BoxTypeError::Redefinition(name) if name == boxes::UNTYPED_BOX_TYPE => write!(
+                f,
+                "`[{BOX_TYPES_TABLE}.{name}]` uses the reserved name `{name}`. \
+                 `{name}` is the type of every `[boxes.<name>]` entry that sets no `type`. \
+                 Rename `[{BOX_TYPES_TABLE}.{name}]`. Set `type` to the new name in each entry \
+                 that has `type = \"{name}\"`, and `extends` to the new name in each type \
+                 that has `extends = \"{name}\"`."
+            ),
             BoxTypeError::Redefinition(name) => write!(
                 f,
                 "`[{BOX_TYPES_TABLE}.{name}]` has the name of the built-in type `{name}`. \
@@ -268,12 +281,6 @@ impl BoxTypeError {
                 f,
                 "`{}` has the type `{box_type}`, \
                  which is not a built-in type and not in `[{BOX_TYPES_TABLE}]`.",
-                EntryHeader(table, entry)
-            ),
-            BoxTypeError::NoType { table, entry } => write!(
-                f,
-                "`{}` sets no `type`. \
-                 Set `type` to `session`, `task` or a type in `[{BOX_TYPES_TABLE}]`.",
                 EntryHeader(table, entry)
             ),
             BoxTypeError::Unsupported {
@@ -467,21 +474,16 @@ impl BoxTypes {
         })
     }
 
-    /// Resolves the type of `entry`.
+    /// Resolves the type of `entry`. An entry with no type has the
+    /// built-in type `box`.
     ///
     /// # Errors
     ///
-    /// [`BoxTypeError::NoType`] for an entry with no type, and
     /// [`BoxTypeError::UnknownType`] for a type that is not built in and
     /// not in `[box_types]`.
     pub fn resolve_entry(&self, entry: &BoxEntry) -> Result<ResolvedType, BoxTypeError> {
         let table = entry.table.key();
-        let Some(box_type) = entry.box_type.as_deref() else {
-            return Err(BoxTypeError::NoType {
-                table,
-                entry: entry.name.clone(),
-            });
-        };
+        let box_type = entry.box_type.as_deref().unwrap_or(boxes::UNTYPED_BOX_TYPE);
         if !self.contains(box_type) {
             return Err(BoxTypeError::UnknownType {
                 table,
@@ -521,12 +523,12 @@ impl EntryRoots {
         }
     }
 
-    /// The built-in root of `entry`'s type.
+    /// The built-in root of `entry`'s type. An entry with no type has the
+    /// built-in root `box`.
     ///
     /// # Errors
     ///
-    /// [`BoxTypeError::NoType`] for an entry with no type. For an entry of
-    /// a type that is not built in: the first error of a `[box_types]`
+    /// For an entry of a type that is not built in: the first error of a `[box_types]`
     /// that does not resolve, else [`BoxTypeError::UnknownType`] for a type
     /// that is not declared.
     pub fn root(&self, entry: &BoxEntry) -> Result<&'static str, BoxTypeError> {
@@ -789,6 +791,12 @@ fn read_type(name: &str, value: &toml::Value) -> Result<ProjectType, BoxTypeErro
 
 #[cfg(test)]
 mod tests {
+    /// The refusal of a `[box_types.box]` (BOX-046).
+    const RESERVED_BOX_TYPE_REFUSAL: &str = "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
+         `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`. Set `type` to \
+         the new name in each entry that has `type = \"box\"`, and `extends` to the new name \
+         in each type that has `extends = \"box\"`.";
+
     /// A control character in a type name is printed escaped, so a hostile
     /// name in minimal.toml cannot rewrite the refusal it is printed in.
     #[test]
@@ -861,9 +869,9 @@ mod tests {
         assert!(types("").expect("resolves").project().is_empty());
     }
 
-    // BOX-168, BOX-169: the session root supplies `loadout_mode = "open"`
-    // and the task root `loadout_mode = "sealed"`, as the first type
-    // defaults of every chain that ends at them.
+    // BOX-168, BOX-169: the session and box roots supply
+    // `loadout_mode = "open"` and the task root `loadout_mode = "sealed"`,
+    // as the first type defaults of every chain that ends at them.
     #[test]
     fn builtin_roots_default_loadout_mode() {
         let t = types(
@@ -881,6 +889,7 @@ mod tests {
             ("dev", "session", "open"),
             ("task", "task", "sealed"),
             ("ci", "task", "sealed"),
+            ("box", "box", "open"),
         ] {
             let r = t.resolve(name).expect("resolves");
             let (first, defaults) = &r.defaults[0];
@@ -891,6 +900,8 @@ mod tests {
         for other in ["agent", "service", "build", "container-build"] {
             assert!(builtin_defaults(other).is_empty(), "{other}");
         }
+        // BOX-046: `box` is its own root.
+        assert_eq!(t.resolve("box").expect("resolves").root, "box");
     }
 
     /// A type graph whose chains all end at a built-in: type `t<i>` extends
@@ -986,6 +997,12 @@ mod tests {
              A project type cannot replace a built-in type. \
              Rename `[box_types.task]` and set `extends = \"task\"` in it."
         );
+        // BOX-046: `box`, the type of an entry with no type, is a reserved
+        // name.
+        let err = types("[box_types.box]\nextends = \"session\"\n").expect_err("fails");
+        assert_eq!(err, BoxTypeError::Redefinition("box".to_owned()));
+        assert_eq!(err.exit_code(), 3);
+        assert_eq!(err.to_string(), RESERVED_BOX_TYPE_REFUSAL);
 
         let err = types("[box_types.ci]\nextends = \"nothing\"\n").expect_err("fails");
         assert_eq!(

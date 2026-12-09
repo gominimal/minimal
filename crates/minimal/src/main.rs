@@ -306,7 +306,8 @@ fn answer_failure(
 /// refusal carries (`minimal::StartEntryRefusal`: 4 when the start does not
 /// find the entry, 2 when it cannot pick or start it), 2 when a start needs a terminal
 /// it does not have (`minimal::StartNeedsTerminal`) or asks for a held name
-/// (`minimal::StartNameHeld`), 2 when an attach cannot get its row back
+/// (`minimal::StartNameHeld`), 2 when an entry's attributes do not fit the
+/// start or the run (`minimal::EntryVerbRefusal`), 2 when an attach cannot get its row back
 /// because another box holds the name (`minimal::RowNotBack`), 124 when an exec ran past its own timeout
 /// (`minimal::BoxExecTimedOut`) or a box ran past its own timeout or a
 /// `min box wait --timeout` ran out (`minimal::BoxTimedOut`), and 1, the unspecified error,
@@ -408,6 +409,11 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     // BCLI-005: `min box prune` off a terminal without `--yes`.
     if e.downcast_ref::<minimal::PruneNeedsYes>().is_some() {
         return minimal::PruneNeedsYes::EXIT_CODE;
+    }
+    // BOX-160: a start or a run of an entry whose attributes do not fit
+    // the verb.
+    if e.downcast_ref::<minimal::EntryVerbRefusal>().is_some() {
+        return minimal::EntryVerbRefusal::EXIT_CODE;
     }
     // BCLI-029: a start off a terminal of an entry with a terminal.
     if e.downcast_ref::<minimal::StartNeedsTerminal>().is_some() {
@@ -1547,6 +1553,7 @@ mod tests {
                 StartEntryRefusal::NotSession {
                     entry: entry(),
                     box_type: Some("task".to_owned()),
+                    hint: None,
                 },
                 4,
             ),

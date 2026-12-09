@@ -2274,7 +2274,7 @@ mod tests {
     fn service_library_module_entries_name_a_module() {
         let modules = [bep::module::GITHUB];
         for entry in boxes::core::services::SERVICE_LIBRARY {
-            if let ServiceSecret::Module { module } = entry.secret {
+            if let ServiceSecret::Module { module, .. } = entry.secret {
                 assert!(
                     modules.iter().any(|known| known.id == module),
                     "{}: no module {module}",

@@ -58,6 +58,7 @@ pub(crate) async fn cmd_bare(global: &GlobalArgs) -> Result<(), anyhow::Error> {
         // keystroke into a session must not detour into config authoring.
         SmartAttach::CreateForCwd | SmartAttach::NoSessions => {
             drop(client);
+            refuse_bare_start(&command_project_dir(global)?)?;
             let active =
                 activate_box(global, BoxCreate::session(bare_activate_args(), false)).await?;
             enter_active_box(global, active).await

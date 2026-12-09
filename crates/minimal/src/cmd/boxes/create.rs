@@ -262,13 +262,15 @@ impl std::error::Error for ProjectFileInvalid {}
 
 /// The session entry of the project's `minimal.toml` that egress is read from
 /// (NET-060): the session entry named `default`, else the only session
-/// entry, else the implicit default session entry. A session entry is one
+/// entry, else the [`sole_startable_entry`] of `bytes`, else the implicit
+/// default session entry. A session entry is one
 /// whose type's built-in root is `session`, a project Box Type that extends
 /// `session` included. Every other case refuses the start, before the
 /// create request: [`SessionEntryUndecided`] with exit 2, or the
 /// [`type_unresolved_refusal`] of an entry whose type does not resolve, with
 /// exit 3.
 fn pick_session_entry(
+    bytes: &[u8],
     entries: &[mfile::entry::BoxEntry],
 ) -> Result<mfile::entry::BoxEntry, anyhow::Error> {
     let candidates: Vec<&mfile::entry::BoxEntry> = entries
@@ -286,6 +288,9 @@ fn pick_session_entry(
     // without it.
     if let Some(entry) = entries.iter().find(|entry| type_unresolved(entry)) {
         return Err(type_unresolved_refusal(entry));
+    }
+    if let Some(entry) = sole_startable_entry(bytes, entries) {
+        return Ok(entry);
     }
     match candidates.as_slice() {
         [only] => Ok((*only).clone()),
@@ -418,9 +423,9 @@ impl From<SessionStartArgs> for StartEntry {
     }
 }
 
-/// Whether `entry`'s type resolves to no built-in root (BOX-059): it has no
-/// type, its type is neither built in nor declared in `[box_types]`, or its
-/// type chain does not reach a built-in type.
+/// Whether `entry`'s type resolves to no built-in root (BOX-059): its type
+/// is neither built in nor declared in `[box_types]`, or its type chain
+/// does not reach a built-in type.
 pub(crate) fn type_unresolved(entry: &mfile::entry::BoxEntry) -> bool {
     entry.root.is_none()
 }
@@ -431,15 +436,14 @@ pub(crate) fn type_unresolved(entry: &mfile::entry::BoxEntry) -> bool {
 pub(crate) fn type_unresolved_refusal(entry: &mfile::entry::BoxEntry) -> anyhow::Error {
     use mfile::box_types::BoxTypeError;
     let error = entry.type_error.clone().unwrap_or_else(|| {
-        let table = entry.table.key();
-        let name = entry.name.clone();
-        match &entry.box_type {
-            None => BoxTypeError::NoType { table, entry: name },
-            Some(box_type) => BoxTypeError::UnknownType {
-                table,
-                entry: name,
-                box_type: box_type.clone(),
-            },
+        // An entry with no type has the built-in type `box` (BOX-046).
+        BoxTypeError::UnknownType {
+            table: entry.table.key(),
+            entry: entry.name.clone(),
+            box_type: entry
+                .box_type
+                .clone()
+                .unwrap_or_else(|| boxes::UNTYPED_BOX_TYPE.to_owned()),
         }
     });
     ProjectFileInvalid {
@@ -502,6 +506,32 @@ pub(crate) fn start_candidates(
     Ok(candidates)
 }
 
+/// The entry a start with no entry name takes in place of the implicit
+/// `default` session entry (BOX-165): when the project's `entries` include
+/// no session entry and no entry named `default`, the only one whose
+/// attributes in `bytes` a start admits (BOX-160). An entry this release
+/// cannot create, such as an `[agents.*]` entry or one of the type
+/// `service`, is never the pick. `None` when there are none or several, or
+/// when an entry's type does not resolve, so the start keeps the implicit
+/// `default` or refuses as it would without this pick.
+pub(crate) fn sole_startable_entry(
+    bytes: &[u8],
+    entries: &[mfile::entry::BoxEntry],
+) -> Option<mfile::entry::BoxEntry> {
+    mfile::entry::implicit_default_entry(entries, mfile::box_types::builtin)?;
+    if entries.iter().any(type_unresolved) {
+        return None;
+    }
+    let mut startable = entries
+        .iter()
+        .filter(|entry| mfile::expand::unsupported_entry(entry).is_none())
+        .filter(|entry| fitting_verb(bytes, entry) == Some(mfile::spec::CreateVerb::Start));
+    match (startable.next(), startable.next()) {
+        (Some(only), None) => Some(only.clone()),
+        _ => None,
+    }
+}
+
 /// Whether `entry` is a session entry: its type's built-in root is
 /// `session` (BOX-059), so a project Box Type that extends `session` is one.
 pub(crate) fn is_session_entry(entry: &mfile::entry::BoxEntry) -> bool {
@@ -513,7 +543,7 @@ pub(crate) fn is_session_entry(entry: &mfile::entry::BoxEntry) -> bool {
 /// count includes the implicit `default` entry.
 ///
 /// A typed project entry, and with no entry typed a project entry named
-/// `default`, is picked whatever its type. [`plan_start`] refuses a type
+/// `default`, is picked whatever its type. [`plan_start_with`] refuses a type
 /// that the start cannot serve.
 ///
 /// # Errors
@@ -591,13 +621,10 @@ pub enum StartEntryRefusal {
     NotSession {
         entry: String,
         box_type: Option<String>,
+        /// The verb whose attributes the entry fits, when the start read
+        /// the project's `minimal.toml`.
+        hint: Option<mfile::spec::CreateVerb>,
     },
-    /// `--ingress` or `--loadout` for a task entry: its box runs through the
-    /// run path, which takes neither flag. `flag` is the flag as typed.
-    /// This refusal is an interim. Remove it for a flag when `RunEntry` takes that flag
-    /// (<https://github.com/gominimal/minimal/issues/3163> for `--ingress`,
-    /// <https://github.com/gominimal/minimal/issues/3237> for `--loadout`).
-    FlagUnsupported { entry: String, flag: &'static str },
 }
 
 impl StartEntryRefusal {
@@ -610,7 +637,7 @@ impl StartEntryRefusal {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Unknown { .. } | Self::NotSession { .. } => 4,
-            Self::Several { .. } | Self::DefaultBlocked { .. } | Self::FlagUnsupported { .. } => 2,
+            Self::Several { .. } | Self::DefaultBlocked { .. } => 2,
         }
     }
 }
@@ -683,24 +710,27 @@ impl std::fmt::Display for StartEntryRefusal {
                  {file}, or rename the entry \"default\".",
                 kind = entry_kind(box_type.as_deref()),
             ),
-            Self::NotSession { entry, box_type } => {
+            Self::NotSession {
+                entry,
+                box_type,
+                hint,
+            } => {
                 write!(
                     f,
                     "Cannot start {entry} as a session. Its entry in {file} has {kind}.",
                     entry = printable(entry),
                     kind = entry_kind(box_type.as_deref()),
                 )?;
-                if box_type.as_deref() == Some(boxes::TASK_BOX_TYPE) {
-                    write!(f, " Run min box start {} to start it.", printable(entry))?;
+                match hint {
+                    Some(mfile::spec::CreateVerb::Start) => {
+                        write!(f, " Run min box start {} to start it.", printable(entry))
+                    }
+                    Some(mfile::spec::CreateVerb::Run) => {
+                        write!(f, " Run min box run {} to run it.", printable(entry))
+                    }
+                    None => Ok(()),
                 }
-                Ok(())
             }
-            Self::FlagUnsupported { entry, flag } => write!(
-                f,
-                "Cannot start {entry} with {flag}. A box from a task entry does not \
-                 take {flag}. Run min box start {entry} without {flag}.",
-                entry = printable(entry),
-            ),
         }
     }
 }
@@ -738,6 +768,344 @@ impl std::fmt::Display for StartNeedsTerminal {
 }
 
 impl std::error::Error for StartNeedsTerminal {}
+
+/// The refusal of a start or a run of an entry whose attributes do not fit
+/// the verb (BOX-160): a start needs `pty_enabled = true` and no run
+/// command, and a run needs a run command, `pty_enabled = false` and the
+/// `lifetime` `until_complete`. The command refuses it before it creates
+/// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`].
+#[derive(Debug)]
+pub struct EntryVerbRefusal {
+    /// The subject of the sentence that names what the verb admits: the
+    /// command as typed, such as `min box start`, or `The dashboard`.
+    command: &'static str,
+    entry: String,
+    /// The entry's table header, such as `[boxes.dev]`.
+    table: String,
+    facts: mfile::expand::EntryVerbFacts,
+    mismatch: mfile::spec::VerbMismatch,
+    /// Whether the other verb admits the entry.
+    other_fits: bool,
+}
+
+impl EntryVerbRefusal {
+    /// The usage-refusal code of the architecture's exit-code table.
+    pub const EXIT_CODE: u8 = 2;
+}
+
+/// The action keys of a run command, each in backticks, as a list.
+fn run_command_keys() -> String {
+    let keys: Vec<String> = mfile::TaskAction::KEYS
+        .iter()
+        .map(|key| format!("`{key}`"))
+        .collect();
+    match keys.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
+}
+
+impl std::fmt::Display for EntryVerbRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use mfile::expand::PtySource;
+        use mfile::spec::VerbMismatch;
+        let file = mfile::MFILE_NAME;
+        let entry = printable(&self.entry);
+        let table = printable(&self.table);
+        let command = self.command;
+        match self.mismatch {
+            VerbMismatch::RunCommand => {
+                let key = self.facts.run_key.unwrap_or_default();
+                write!(
+                    f,
+                    "Cannot start {entry}. `{table}` in {file} sets `{key}`, a run command. \
+                     {command} starts only an entry with no run command."
+                )?;
+                // A start needs `pty_enabled = true` too, so the remedy names
+                // that edit when the entry lacks it, and none when a type
+                // of the chain fixes it.
+                match (&self.facts.pty_type, self.facts.attributes.pty_enabled) {
+                    _ if self.other_fits => write!(f, " Run min box run {entry} to run it."),
+                    (_, Some(true)) => write!(f, " Remove `{key}` from `{table}`."),
+                    (Some(box_type), _) => write!(
+                        f,
+                        " Its type `{box_type}` allows only `pty_enabled = false`. \
+                         {command} starts only an entry with `pty_enabled = true`.",
+                        box_type = printable(box_type),
+                    ),
+                    (None, _) => write!(
+                        f,
+                        " Remove `{key}` from `{table}`, and set `pty_enabled = true` in \
+                         `{table}`."
+                    ),
+                }
+            }
+            VerbMismatch::NoTerminal => {
+                // A type that admits `false` only: no layer can set `true`.
+                if let Some(box_type) = &self.facts.pty_type {
+                    return write!(
+                        f,
+                        "Cannot start {entry}. Its type `{box_type}` allows only \
+                         `pty_enabled = false`. {command} starts only an entry with \
+                         `pty_enabled = true`.",
+                        box_type = printable(box_type),
+                    );
+                }
+                match &self.facts.pty {
+                    PtySource::Layer(layer) => write!(
+                        f,
+                        "Cannot start {entry}. {layer} sets `pty_enabled` to `false`."
+                    )?,
+                    PtySource::Type(_) | PtySource::Unset => write!(
+                        f,
+                        "Cannot start {entry}. `{table}` in {file} does not set `pty_enabled`."
+                    )?,
+                }
+                write!(
+                    f,
+                    " {command} starts only an entry with `pty_enabled = true`. \
+                     Set `pty_enabled = true` in `{table}`."
+                )
+            }
+            VerbMismatch::Terminal => match (&self.facts.pty_type, &self.facts.pty) {
+                _ if self.other_fits => {
+                    write!(f, "{}", crate::task::RunNeedsTerminal::new(&self.entry))
+                }
+                // A type that admits `true` only: no layer can set `false`.
+                (Some(box_type), _) | (None, PtySource::Type(box_type)) => write!(
+                    f,
+                    "Cannot run {entry}. Its type `{box_type}` allows only \
+                     `pty_enabled = true`. {command} runs only an entry with \
+                     `pty_enabled = false`.",
+                    box_type = printable(box_type),
+                ),
+                (None, PtySource::Layer(layer)) => write!(
+                    f,
+                    "Cannot run {entry}. {layer} sets `pty_enabled` to `true`. {command} runs \
+                     only an entry with `pty_enabled = false`. Set `pty_enabled = false` in \
+                     `{table}`."
+                ),
+                (None, PtySource::Unset) => write!(
+                    f,
+                    "Cannot run {entry}. {command} runs only an entry with \
+                     `pty_enabled = false`. Set `pty_enabled = false` in `{table}`."
+                ),
+            },
+            VerbMismatch::NoRunCommand => write!(
+                f,
+                "Cannot run {entry}. `{table}` in {file} sets no run command. {command} runs \
+                 only an entry that sets one of {keys}. Set one of them in `{table}`.",
+                keys = run_command_keys(),
+            ),
+            VerbMismatch::UntilStopped => {
+                let layer = self
+                    .facts
+                    .lifetime_layer
+                    .clone()
+                    .unwrap_or_else(|| format!("`{table}` in {file}"));
+                write!(
+                    f,
+                    "Cannot run {entry}. {layer} sets `lifetime` to `until_stopped`. {command} \
+                     runs only an entry whose `lifetime` is `until_complete`. Set \
+                     `lifetime = \"until_complete\"` in `{table}`."
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for EntryVerbRefusal {}
+
+/// Refuses `entry` for `verb` when its attributes do not fit it
+/// (BOX-160), before anything is created. `bytes` is the project's
+/// `minimal.toml`. Without them the check reads only the entry's own run
+/// command, because a type's layers cannot be read.
+///
+/// # Errors
+///
+/// [`EntryVerbRefusal`], exit 2, and an invalid `minimal.toml`, exit 3.
+pub(crate) fn refuse_entry_verb(
+    bytes: Option<&[u8]>,
+    entry: &mfile::entry::BoxEntry,
+    verb: mfile::spec::CreateVerb,
+    command: &'static str,
+) -> anyhow::Result<()> {
+    use mfile::spec::CreateVerb;
+    let table = format!("[{}.{}]", entry.table.key(), entry.name);
+    let Some(bytes) = bytes else {
+        if matches!(verb, CreateVerb::Start) && entry.sets_run_command() {
+            return Err(EntryVerbRefusal {
+                command,
+                entry: entry.name.clone(),
+                table,
+                facts: mfile::expand::EntryVerbFacts {
+                    attributes: mfile::spec::VerbAttributes {
+                        pty_enabled: None,
+                        runs_command: true,
+                        lifetime: mfile::spec::Lifetime::UntilComplete,
+                    },
+                    pty: mfile::expand::PtySource::Unset,
+                    pty_type: None,
+                    run_key: entry.run_command_key(),
+                    lifetime_layer: None,
+                },
+                mismatch: mfile::spec::VerbMismatch::RunCommand,
+                other_fits: true,
+            }
+            .into());
+        }
+        return Ok(());
+    };
+    let facts = crate::loadouts::entry_verb_facts(Some(bytes), entry)
+        .map_err(|error| ProjectFileInvalid { error })?;
+    let Some(mismatch) = verb.mismatch(&facts.attributes) else {
+        return Ok(());
+    };
+    let other = match verb {
+        CreateVerb::Start => CreateVerb::Run,
+        CreateVerb::Run => CreateVerb::Start,
+    };
+    let other_fits = other.mismatch(&facts.attributes).is_none();
+    // A run of an entry that a start admits keeps the text of BCLI-010.
+    if matches!(mismatch, mfile::spec::VerbMismatch::Terminal) && other_fits {
+        return Err(crate::task::RunNeedsTerminal::new(&entry.name).into());
+    }
+    Err(EntryVerbRefusal {
+        command,
+        entry: entry.name.clone(),
+        table,
+        facts,
+        mismatch,
+        other_fits,
+    }
+    .into())
+}
+
+/// Refuses the start of a bare `min` in `project` when the session entry it
+/// picks does not fit a start (BOX-160), before anything is created. The
+/// pick is the one the activation makes for no typed entry.
+///
+/// # Errors
+///
+/// As [`refuse_entry_verb`], and the refusals of an entry that cannot be
+/// picked.
+pub(crate) fn refuse_bare_start(project: &camino::Utf8Path) -> anyhow::Result<()> {
+    let Some(bytes) = project_file_bytes(project)? else {
+        return Ok(());
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let entry = pick_session_entry(&bytes, &entries)?;
+    refuse_entry_verb(Some(&bytes), &entry, mfile::spec::CreateVerb::Start, "min")
+}
+
+/// Refuses a run of the entry `name` in the project at `project` whose
+/// attributes do not fit a run (BCLI-010, BOX-160), before anything is
+/// created. `file` is the project's `minimal.toml`, when there is one.
+/// `command` is the run's command as typed, and `as_task` says it is `min
+/// task run`, which runs no entry of the type `box`. With no entry named
+/// `default`, `default` is the implicit session entry. Any other name the
+/// file does not declare is left to the task lookup, as is an entry the
+/// file refuses as a task.
+///
+/// # Errors
+///
+/// [`crate::task::RunNeedsTerminal`] and [`EntryVerbRefusal`], exit 2,
+/// [`crate::task::TaskNotFound`], exit 4, for `min task run` of an entry of
+/// the type `box`, and an invalid `minimal.toml`, exit 3.
+pub(crate) fn refuse_run_entry_verb(
+    project: &camino::Utf8Path,
+    file: Option<&mfile::File>,
+    name: &str,
+    command: &'static str,
+    as_task: bool,
+) -> anyhow::Result<()> {
+    if file.is_some_and(|file| file.task_entry_refusal(name).is_some()) {
+        return Ok(());
+    }
+    let bytes = match file {
+        Some(_) => project_file_bytes(project)?.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let entry = match entries.iter().find(|found| found.name == name) {
+        Some(found) => found.clone(),
+        None if name == mfile::entry::DEFAULT_ENTRY_NAME => {
+            match mfile::entry::implicit_default_entry(&entries, mfile::box_types::builtin) {
+                Some(implicit) => implicit,
+                None => return Ok(()),
+            }
+        }
+        None => return Ok(()),
+    };
+    // An entry of the type `box` is refused as a task whatever it sets, so
+    // no remedy below leads to this refusal.
+    if as_task
+        && (file.is_some_and(|file| file.runs_as_box(name))
+            || entry.box_type.as_deref() == Some(boxes::UNTYPED_BOX_TYPE))
+    {
+        let mut message = format!(
+            "Cannot run {entry} as a task. Its entry in {file} has the type \"{box_type}\".",
+            entry = printable(name),
+            file = mfile::MFILE_NAME,
+            box_type = boxes::UNTYPED_BOX_TYPE,
+        );
+        if matches!(
+            fitting_verb(&bytes, &entry),
+            Some(mfile::spec::CreateVerb::Run)
+        ) {
+            message.push_str(&format!(" Run min box run {} to run it.", printable(name)));
+        }
+        return Err(crate::task::TaskNotFound { message }.into());
+    }
+    refuse_entry_run(project, &bytes, &entry, command)
+}
+
+/// Refuses a run of `entry` of the project at `project`, whose
+/// `minimal.toml` is `bytes`, when its attributes do not fit a run
+/// (BOX-160). One rule, [`mfile::spec::CreateVerb::mismatch`], decides. A
+/// lifetime other than `until_complete` is refused with
+/// [`until_stopped_run_refusal`], the one text for that refusal (BCLI-010).
+///
+/// # Errors
+///
+/// As [`refuse_entry_verb`], and [`crate::task::RunLifetimeRefused`], exit
+/// 2.
+pub(crate) fn refuse_entry_run(
+    project: &camino::Utf8Path,
+    bytes: &[u8],
+    entry: &mfile::entry::BoxEntry,
+    command: &'static str,
+) -> anyhow::Result<()> {
+    let refused = refuse_entry_verb(Some(bytes), entry, mfile::spec::CreateVerb::Run, command);
+    match &refused {
+        Err(error)
+            if error
+                .downcast_ref::<EntryVerbRefusal>()
+                .is_some_and(|refusal| {
+                    refusal.mismatch == mfile::spec::VerbMismatch::UntilStopped
+                }) =>
+        {
+            Err(until_stopped_run_refusal(project, &entry.name, command))
+        }
+        _ => refused,
+    }
+}
+
+/// The verb that admits `entry`, judged by its attributes in `bytes`:
+/// `Start`, else `Run`, else none.
+pub(crate) fn fitting_verb(
+    bytes: &[u8],
+    entry: &mfile::entry::BoxEntry,
+) -> Option<mfile::spec::CreateVerb> {
+    use mfile::spec::CreateVerb;
+    let facts = crate::loadouts::entry_verb_facts(Some(bytes), entry).ok()?;
+    [CreateVerb::Start, CreateVerb::Run]
+        .into_iter()
+        .find(|verb| verb.mismatch(&facts.attributes).is_none())
+}
 
 /// The verb that goes back into a box that has a name, as its stored spec
 /// gives it (BCLI-069, BCLI-081).
@@ -955,18 +1323,6 @@ pub(crate) async fn numbered_holder_verb(
     }
 }
 
-/// The one stderr hint of a start that returns without attaching to a box
-/// that has no terminal (BCLI-029). The box's stdin is already closed.
-/// `box_id` is the id of the box the start created.
-#[must_use]
-pub fn unattached_start_hint(entry: &str, box_id: impl std::fmt::Display) -> String {
-    format!(
-        "{entry} started with no input. Run min box run {entry} to connect this \
-         terminal's input and output to a new box. Run min box logs {box_id} for its \
-         output, and min box wait {box_id} for its exit code."
-    )
-}
-
 /// How a start creates its box.
 #[derive(Debug)]
 pub(crate) enum StartPlan {
@@ -976,12 +1332,6 @@ pub(crate) enum StartPlan {
         args: ActivateArgs,
         options: ActivationOptions,
     },
-    /// An entry whose box has no terminal: a detached run, which closes the
-    /// box's stdin and prints its id.
-    Detached {
-        entry: String,
-        run: crate::task::RunEntry,
-    },
 }
 
 impl StartPlan {
@@ -989,29 +1339,84 @@ impl StartPlan {
     #[must_use]
     pub fn entry(&self) -> &str {
         match self {
-            Self::Session { entry, .. } | Self::Detached { entry, .. } => entry,
+            Self::Session { entry, .. } => entry,
         }
     }
 }
 
 /// Decides how `start` creates its box, from the project's `entries`, before
 /// anything is created. `has_terminal` says whether this command runs on a
-/// terminal that an attach can use.
+/// terminal that an attach can use. It reads no `minimal.toml`, so only the
+/// entry's own run command is checked against the verb; see
+/// [`plan_start_with`].
 ///
 /// # Errors
 ///
-/// [`StartEntryRefusal`] when no entry can be picked or the entry cannot
-/// start, and [`StartNeedsTerminal`] for an entry whose box has a terminal,
-/// off a terminal, without `--detach`.
+/// As [`plan_start_with`].
+#[cfg(test)]
 pub(crate) fn plan_start(
     start: &StartEntry,
     entries: &[mfile::entry::BoxEntry],
     has_terminal: bool,
 ) -> Result<StartPlan, anyhow::Error> {
-    let entry = match start.verb {
-        StartVerb::Box => pick_box_start_entry(entries, start.entry.as_deref())?,
-        StartVerb::Session => {
-            crate::cmd::session::pick_session_start_entry(entries, start.entry.as_deref())?
+    plan_start_with(start, entries, has_terminal, None)
+}
+
+/// Decides how `start` creates its box, from the project's `entries`, before
+/// anything is created. `has_terminal` says whether this command runs on a
+/// terminal that an attach can use. `bytes` is the project's `minimal.toml`,
+/// from which the entry's attributes are read and checked against the start
+/// (BOX-160).
+///
+/// # Errors
+///
+/// [`StartEntryRefusal`] when no entry can be picked, an invalid
+/// `minimal.toml` (exit 3) for an entry whose type does not resolve or is
+/// not supported, [`EntryVerbRefusal`] for an entry whose attributes do not
+/// fit a start, and [`StartNeedsTerminal`] for an entry whose box has a
+/// terminal, off a terminal, without `--detach`.
+pub(crate) fn plan_start_with(
+    start: &StartEntry,
+    entries: &[mfile::entry::BoxEntry],
+    has_terminal: bool,
+    bytes: Option<&[u8]>,
+) -> Result<StartPlan, anyhow::Error> {
+    // BOX-165: with no entry named, the only entry a start admits takes
+    // the place of the implicit `default` session, for both verbs.
+    let sole = match (&start.entry, bytes) {
+        (None, Some(bytes)) => sole_startable_entry(bytes, entries),
+        _ => None,
+    };
+    let picked = match (sole, start.verb) {
+        (Some(entry), _) => Ok(entry),
+        (None, StartVerb::Box) => pick_box_start_entry(entries, start.entry.as_deref()),
+        (None, StartVerb::Session) => {
+            crate::cmd::session::pick_session_start_entry(entries, start.entry.as_deref())
+        }
+    };
+    let entry = match picked {
+        Ok(entry) => entry,
+        Err(error) => {
+            // The hint of NotSession names the verb the entry's attributes fit.
+            if let (
+                Some(bytes),
+                Some(StartEntryRefusal::NotSession {
+                    entry, box_type, ..
+                }),
+            ) = (bytes, error.downcast_ref::<StartEntryRefusal>())
+            {
+                let hint = entries
+                    .iter()
+                    .find(|found| found.name == *entry)
+                    .and_then(|found| fitting_verb(bytes, found));
+                return Err(StartEntryRefusal::NotSession {
+                    entry: entry.clone(),
+                    box_type: box_type.clone(),
+                    hint,
+                }
+                .into());
+            }
+            return Err(error);
         }
     };
     // BOX-063: an entry of a type this release does not expand is refused as
@@ -1022,108 +1427,58 @@ pub(crate) fn plan_start(
         }
         .into());
     }
-    // The entry's built-in root decides the path, never its type's name, so
-    // an entry of a project Box Type starts as its root does (BOX-059). The
-    // root's constraints fix `pty_enabled` (BOX-160): `true` for `session`
-    // and `false` for `task`. So the root says whether the box has a
-    // terminal. Both boxes are created by `activate_box`. The root decides
-    // what the start does once the box is active: attach, or run detached.
-    match entry.root {
-        // A session box has a terminal: its spec runs no command, so it
-        // sets `pty_enabled` (`BoxSpec::from_entry`). The activation builds the spec
-        // from the picked entry's own expansion (`stamp_session_spec_as`),
-        // its type's defaults included (BOX-233).
-        Some(boxes::SESSION_BOX_TYPE) => {
-            if !start.detach && !has_terminal {
-                return Err(StartNeedsTerminal::new(&entry.name).into());
-            }
-            let mut args = ActivateArgs::unflagged();
-            args.name.clone_from(&start.name);
-            args.attach = !start.detach;
-            // BCLI-024, BCLI-073: the override flags reach the activation's
-            // command-line layer. Each flag changes only its own key, so a
-            // flag that is not given leaves the activation's value in place.
-            let overrides = &start.overrides;
-            args.network = overrides.network;
-            args.ingress.clone_from(&overrides.ingress);
-            args.egress.clone_from(&overrides.egress);
-            args.loadout.clone_from(&overrides.loadout);
-            // BCLI-075, BCLI-076: the rest of activate's override flags.
-            let other = &overrides.other;
-            args.dynamic_ingress = other.dynamic_ingress;
-            args.dynamic_range = other.dynamic_range;
-            args.credentialed_upstream = other.credentialed_upstream;
-            args.no_loadouts = other.no_loadouts;
-            args.no_hooks = other.no_hooks;
-            Ok(StartPlan::Session {
-                options: ActivationOptions {
-                    offer_scaffold: false,
-                    entry: Some(entry.name.clone()),
-                    box_name: start.name.clone(),
-                    quic443: other.quic443,
-                    vpn_network_names: other.vpn_network_names.clone(),
-                },
-                entry: entry.name,
-                args,
-            })
-        }
-        // A task box never has a terminal (BOX-054), so the start detaches.
-        // `--name` reaches the run path as the requested name (BCLI-069).
-        // Without it the run sends the entry's `[box] name`, else no name
-        // (BCLI-079, BCLI-080). The run path finds the task in `[tasks]`
-        // and in `[boxes]` alike, by its root (BCLI-090).
-        //
-        // The run path takes `--network` and the egress flags, as `min box
-        // run` does, but neither `--ingress` (#3163) nor `--loadout`
-        // (#3237). The start refuses those two rather than drop them.
-        // Remove the `--loadout` refusal when `RunEntry` takes the flag.
-        Some(boxes::TASK_BOX_TYPE) if !start.overrides.ingress.is_empty() => {
-            Err(StartEntryRefusal::FlagUnsupported {
-                entry: entry.name,
-                flag: "--ingress",
-            }
-            .into())
-        }
-        Some(boxes::TASK_BOX_TYPE) if !start.overrides.loadout.is_empty() => {
-            Err(StartEntryRefusal::FlagUnsupported {
-                entry: entry.name,
-                flag: "--loadout",
-            }
-            .into())
-        }
-        Some(boxes::TASK_BOX_TYPE) => Ok(StartPlan::Detached {
-            run: crate::task::RunEntry {
-                verb: crate::task::RunVerb::Box,
-                entry: entry.name.clone(),
-                detach: true,
-                args: Vec::new(),
-                network: start.overrides.network,
-                egress: start.overrides.egress.clone(),
-                other: start.overrides.other.clone(),
-                box_name: start.name.clone(),
-            },
-            entry: entry.name,
-        }),
-        // A type that resolves to no root is invalid configuration: exit 3
-        // with the reason (BOX-059).
-        None => Err(type_unresolved_refusal(&entry)),
-        // `unsupported_entry` above refuses every other root. Should the
-        // two ever differ, the refusal still names the root (BOX-063).
-        Some(root) => Err(ProjectFileInvalid {
-            error: mfile::Error::BoxType(Box::new(mfile::box_types::BoxTypeError::Unsupported {
-                table: entry.table.key(),
-                box_type: entry.box_type.clone().unwrap_or_else(|| root.to_owned()),
-                entry: entry.name,
-                root,
-            })),
-        }
-        .into()),
+    // BOX-059: a type that resolves to no root is invalid configuration.
+    if type_unresolved(&entry) {
+        return Err(type_unresolved_refusal(&entry));
     }
+    refuse_entry_verb(
+        bytes,
+        &entry,
+        mfile::spec::CreateVerb::Start,
+        start.verb.command(),
+    )?;
+    // The spec gives a box with no run command a terminal and its login
+    // shell (`BoxSpec::from_entry`), which the check above makes the
+    // entry's own.
+    if !start.detach && !has_terminal {
+        return Err(StartNeedsTerminal::new(&entry.name).into());
+    }
+    let mut args = ActivateArgs::unflagged();
+    args.name.clone_from(&start.name);
+    args.attach = !start.detach;
+    // BCLI-024, BCLI-073: the override flags reach the activation's
+    // command-line layer. Each flag changes only its own key, so a flag that
+    // is not given leaves the activation's value in place.
+    let overrides = &start.overrides;
+    args.network = overrides.network;
+    args.ingress.clone_from(&overrides.ingress);
+    args.egress.clone_from(&overrides.egress);
+    args.loadout.clone_from(&overrides.loadout);
+    // BCLI-075, BCLI-076: the rest of activate's override flags.
+    let other = &overrides.other;
+    args.dynamic_ingress = other.dynamic_ingress;
+    args.dynamic_range = other.dynamic_range;
+    args.credentialed_upstream = other.credentialed_upstream;
+    args.no_loadouts = other.no_loadouts;
+    args.no_hooks = other.no_hooks;
+    Ok(StartPlan::Session {
+        options: ActivationOptions {
+            offer_scaffold: false,
+            entry: Some(entry.name.clone()),
+            box_name: start.name.clone(),
+            quic443: other.quic443,
+            vpn_network_names: other.vpn_network_names.clone(),
+        },
+        entry: entry.name,
+        args,
+    })
 }
 
 /// The project directory of a command: `-C`/`--repo-dir`, else the current
 /// working directory.
-fn command_project_dir(global: &GlobalArgs) -> Result<camino::Utf8PathBuf, anyhow::Error> {
+pub(crate) fn command_project_dir(
+    global: &GlobalArgs,
+) -> Result<camino::Utf8PathBuf, anyhow::Error> {
     let effective_path = global
         .repo_dir
         .clone()
@@ -1276,7 +1631,7 @@ pub(crate) fn add_file_diagnostics(into: &mut Vec<String>, lines: &[String]) {
 
 /// The bytes of the project's `minimal.toml` for `project`, or `None` when
 /// the project has none. A refused file prints its hints on stderr.
-fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<Option<Vec<u8>>> {
+pub(crate) fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(project_file_read(project).map_err(print_file_refusal)?.0)
 }
 
@@ -1352,16 +1707,21 @@ pub async fn cmd_box_start(global: &GlobalArgs, args: BoxStartArgs) -> Result<()
 
 /// The one start path of `min box start` and `min session start` (BCLI-029,
 /// BCLI-069, BCLI-070, BCLI-071, BCLI-072): pick the entry, refuse what
-/// cannot start before anything is created, then create the box. A box with
-/// a terminal attaches unless `--detach`. Any other box starts with its
-/// stdin closed, and the start prints one hint.
+/// cannot start before anything is created, then create the box. The box
+/// attaches unless `--detach`.
 pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), anyhow::Error> {
     let project = command_project_dir(global)?;
-    let (entries, diagnostics) =
-        project_entries_and_diagnostics(&project).map_err(print_file_refusal)?;
+    let (bytes, diagnostics) = project_file_read(&project).map_err(print_file_refusal)?;
+    let entries = match &bytes {
+        Some(bytes) => mfile::entry::read_entries(bytes)
+            .map_err(|error| ProjectFileInvalid { error })
+            .map_err(anyhow::Error::from)
+            .map_err(print_file_refusal)?,
+        None => Vec::new(),
+    };
     diagnostics.print();
     let has_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let plan = plan_start(&start, &entries, has_terminal).inspect_err(|error| {
+    let plan = plan_start_with(&start, &entries, has_terminal, bytes.as_deref()).inspect_err(|error| {
         tracing::info!(verb = start.verb.command(), %error, "the start was refused before it created a box");
     })?;
     tracing::info!(
@@ -1391,21 +1751,6 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
                 Ok(()) => Ok(()),
                 Err(error) => Err(start_error(global, error, start.verb, &entry).await),
             }
-        }
-        StartPlan::Detached { entry, run } => {
-            // The run names its own command in a held-name refusal. The
-            // person typed this start's command (BCLI-069).
-            let id = crate::task::run_entry(global, run)
-                .await
-                .map_err(|mut error| {
-                    if let Some(held) = error.downcast_mut::<StartNameHeld>() {
-                        held.command = start.verb.command();
-                    }
-                    error
-                })?;
-            crate::output::record_box_id(&id.to_string());
-            eprintln!("{}", unattached_start_hint(&entry, id));
-            Ok(())
         }
     }
 }
@@ -1976,11 +2321,13 @@ pub(crate) fn service_host_set(service: &boxes::core::services::Service) -> Vec<
             .iter()
             .map(|authority| authority.split(':').next().unwrap_or(authority).to_owned())
             .collect(),
-        ServiceSecret::Module { module } if module == bep::module::GITHUB.id => bep::module::GITHUB
-            .hosts
-            .iter()
-            .map(|authority| authority.host.to_owned())
-            .collect(),
+        ServiceSecret::Module { module, .. } if module == bep::module::GITHUB.id => {
+            bep::module::GITHUB
+                .hosts
+                .iter()
+                .map(|authority| authority.host.to_owned())
+                .collect()
+        }
         ServiceSecret::Module { .. } | ServiceSecret::None => Vec::new(),
     };
     for host in secret_hosts {
@@ -2238,7 +2585,7 @@ pub(crate) fn session_loadout_mode_and_diagnostics(
                 Some(entry) => entry.clone(),
                 // An undecided pick refuses the start here, as
                 // `session_box_entry` does, before any loadout is read.
-                None => pick_session_entry(&entries)?,
+                None => pick_session_entry(bytes, &entries)?,
             }
         }
         None => bare_entry(
@@ -2363,7 +2710,7 @@ fn project_egress_from(
     let typed = entry.and_then(|name| entries.iter().find(|entry| entry.name == name));
     let picked = match typed {
         Some(entry) => Ok(entry.clone()),
-        None => pick_session_entry(&entries),
+        None => pick_session_entry(bytes, &entries),
     };
     let entry = match picked {
         Ok(entry) => entry,
@@ -2376,7 +2723,7 @@ fn project_egress_from(
 }
 
 /// [`entry_egress`], after the refusals of the keys a task box does not
-/// apply, for an entry whose root is `task`. This root read is interim
+/// apply, for an entry that sets a run command. This read is interim
 /// (BCLI-090): it goes with [`refuse_unapplied_task_network`] and
 /// [`refuse_task_type_env`].
 fn entry_egress_refusing_task_keys(
@@ -2384,7 +2731,7 @@ fn entry_egress_refusing_task_keys(
     entry: mfile::entry::BoxEntry,
     network: Option<crate::CliNetworkMode>,
 ) -> anyhow::Result<ProjectEgress> {
-    if entry.root == Some(boxes::TASK_BOX_TYPE) {
+    if entry.sets_run_command() {
         refuse_unapplied_task_network(file, &entry, network)?;
         refuse_task_type_env(file, &entry)?;
     }
@@ -2628,6 +2975,14 @@ pub(crate) fn refuse_run_lifetime(
         let except = (*table_name == layer).then_some(key);
         !writes_other_lifetime(table, except)
     });
+    // A start admits an entry with no run command and `pty_enabled = true`
+    // (BOX-160). The run command is the entry's own action key, and its own
+    // table ranks above every other layer, so the two edits there admit a
+    // start, unless a type of the chain fixes `pty_enabled`.
+    let start_hint = entry.run_command_key().filter(|_| {
+        crate::loadouts::entry_verb_facts(Some(&bytes), &entry)
+            .is_ok_and(|facts| facts.pty_type.is_none())
+    });
     Err(crate::task::RunLifetimeRefused {
         task: name.to_owned(),
         verb,
@@ -2636,6 +2991,7 @@ pub(crate) fn refuse_run_lifetime(
         layer,
         entry_table,
         removable,
+        start_hint,
     }
     .into())
 }
@@ -2648,12 +3004,12 @@ pub(crate) fn refuse_run_lifetime(
 /// with [`refuse_unapplied_task_network`].
 const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
 
-/// Whether a box of `entry` applies the `network.bep` its layers set. A
-/// task-rooted entry does not: [`TASK_NETWORK_KEYS`] leaves `bep` out. A
+/// Whether a box of `entry` applies the `network.bep` its layers set. An
+/// entry that sets a run command does not: [`TASK_NETWORK_KEYS`] leaves `bep` out. A
 /// refusal about the proxy settings then names no table to set them in.
 /// Interim, as that list is.
 pub(crate) fn applies_network_bep(entry: &mfile::entry::BoxEntry) -> bool {
-    entry.root != Some(boxes::TASK_BOX_TYPE)
+    !entry.sets_run_command()
 }
 
 /// A `network` key that a task's own layers declare and that a task box
@@ -2780,9 +3136,16 @@ fn refuse_unapplied_task_network(
     };
     let remedy = if key == "quic443" {
         let stance = value.as_str().unwrap_or("<stance>");
+        // `min task run` refuses an entry of the type `box`, so its box
+        // takes the flag through `min box run` (BOX-160).
+        let run = if entry.root == Some(boxes::UNTYPED_BOX_TYPE) {
+            "min box run"
+        } else {
+            "min task run"
+        };
         format!(
             "Remove network.quic443 from {layer}, and set it with \
-             `min task run --quic443 {stance} {name}`.",
+             `{run} --quic443 {stance} {name}`.",
             name = entry.name,
         )
     } else {
@@ -3267,7 +3630,7 @@ pub(crate) fn session_box_expansion_with_rules(
         Some(entry) => entry.clone(),
         // An undecided pick refuses the start. It never falls back to the
         // project's `[session]` table.
-        None => pick_session_entry(&entries)?,
+        None => pick_session_entry(&bytes, &entries)?,
     };
     box_entry(project, &bytes, picked, hooks_enabled, selected, global).map(Some)
 }
@@ -3308,8 +3671,8 @@ fn wire_env_vars(
 /// composes from the expanded spec.
 ///
 /// A list the spec has no key for stays `None`. An entry whose type's
-/// built-in root is `task` sends only `packages` and `lifecycle_hooks`. It
-/// sends no `env_vars` or `patches`: the run stages the task's own
+/// built-in root is `task`, and an entry that sets a run command, send only
+/// `packages` and `lifecycle_hooks`. They send no `env_vars` or `patches`: the run stages the task's own
 /// variables for the box's first process, and the box host mounts the
 /// task's own `patch` table, read from its entry table (`mfile::File::task`),
 /// for that process. So `env_vars` and `patches`
@@ -3463,14 +3826,15 @@ pub(crate) fn box_entry(
             .transpose()
             .map_err(format_error)?;
     }
-    // A task-rooted entry sends no `env_vars` or `patches`: the run stages
-    // the task's own variables for the box's first process, and the box host
-    // mounts the task's own `patch` table, read from its entry table, for
-    // that process. Sending the expansion's too would apply the entry's
-    // twice. The values of `[defaults]` and `[defaults.task]` do not reach
-    // the task box, which gominimal/minimal#3266 tracks. A project type's are
-    // refused at the run (`refuse_task_type_env`).
-    if entry.root != Some(boxes::TASK_BOX_TYPE) {
+    // A task-rooted entry, and an entry that sets a run command, send no
+    // `env_vars` or `patches`: the run stages the task's own variables for
+    // the box's first process, and the box host mounts the task's own
+    // `patch` table, read from its entry table, for that process. Sending
+    // the expansion's too would apply the entry's twice. The values of
+    // `[defaults]` and `[defaults.task]` do not reach the task box, which
+    // gominimal/minimal#3266 tracks. A project type's are refused at the run
+    // (`refuse_task_type_env`).
+    if entry.root != Some(boxes::TASK_BOX_TYPE) && !entry.sets_run_command() {
         wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
         wire.patches = list(spec, "patches").map_err(format_error)?;
     }
@@ -5681,8 +6045,9 @@ pub(crate) struct EntrypointRun {
 /// Puts the stored spec of a box that ends with its run on `request`
 /// (BOX-068). `spec` is the task's spec, built from the entry's expansion
 /// when there is one ([`task_box_spec_from`]). `expanded` is that
-/// expansion, whose Box Type, `[[file_exports]]` items,
-/// `network.vpn_network_names` and `[secrets]` the spec takes (BOX-001,
+/// expansion with its type chain, root first. The spec takes the
+/// expansion's Box Type and root, `[[file_exports]]` items,
+/// `network.vpn_network_names` and `[secrets]` (BOX-001,
 /// BOX-203, BCLI-024, BOX-071). The client digest is the projection of that
 /// spec, so it binds the box's secret grants, and the daemon reads the same
 /// `[secrets]`.
@@ -5693,16 +6058,19 @@ pub(crate) struct EntrypointRun {
 pub(crate) fn put_run_spec(
     request: &mut minimald_rpc::CreateSessionRequest,
     spec: &mut mfile::spec::BoxSpec,
-    expanded: Option<&toml::Table>,
+    expanded: Option<(&toml::Table, &[String])>,
 ) -> Result<(), anyhow::Error> {
     // BOX-211, BCLI-069: the box name goes on the request, never into
     // the stored spec. So `--name` changes neither the spec nor its
     // projection digest.
     spec.name = None;
-    if let Some(expanded) = expanded {
+    let expanded = expanded.map(|(expanded, type_chain)| {
         // BOX-001: the spec names the entry's own Box Type, such as a
         // project type that extends `task`, and its built-in root.
-        spec.take_entry_type(expanded);
+        spec.take_entry_type_in(expanded, type_chain);
+        expanded
+    });
+    if let Some(expanded) = expanded {
         take_expanded_exports(spec, expanded);
         // The expansion holds the names `[defaults]` and the entry's
         // type declare too. A `--vpn-network-names` value adds to them.
@@ -5722,7 +6090,7 @@ pub(crate) fn put_run_spec(
 
 /// Refuses the run spec `spec` of `entry` when its lifetime is not
 /// `until_complete`. The run checked the lifetime before it created
-/// anything ([`refuse_run_lifetime`]), but the spec is built from a later
+/// anything ([`refuse_entry_run`]), but the spec is built from a later
 /// read of `minimal.toml`, so this checks the spec the create sends. The
 /// refusal names the table that sets the lifetime when `minimal.toml`
 /// still sets it, and the entry's own table otherwise.
@@ -5736,11 +6104,24 @@ fn refuse_built_run_lifetime(
     verb: &'static str,
     spec: &mfile::spec::BoxSpec,
 ) -> anyhow::Result<()> {
-    let lifetime = match spec.lifetime {
-        mfile::spec::Lifetime::UntilComplete => return Ok(()),
-        mfile::spec::Lifetime::UntilStopped => "until_stopped",
-    };
-    refuse_run_lifetime(dir, entry, verb)?;
+    match spec.lifetime {
+        mfile::spec::Lifetime::UntilComplete => Ok(()),
+        mfile::spec::Lifetime::UntilStopped => Err(until_stopped_run_refusal(dir, entry, verb)),
+    }
+}
+
+/// The refusal of a run of `entry` of the project at `dir` whose lifetime
+/// is `until_stopped` (BCLI-010): [`refuse_run_lifetime`]'s, which names
+/// the table that sets the lifetime, when `minimal.toml` still sets it, and
+/// one that names the entry's own table otherwise.
+fn until_stopped_run_refusal(
+    dir: &camino::Utf8Path,
+    entry: &str,
+    verb: &'static str,
+) -> anyhow::Error {
+    if let Err(error) = refuse_run_lifetime(dir, entry, verb) {
+        return error;
+    }
     let entry_table = project_file_bytes(dir)
         .ok()
         .flatten()
@@ -5750,16 +6131,17 @@ fn refuse_built_run_lifetime(
             || format!("[tasks.{entry}]"),
             |found| format!("[{}.{}]", found.table.key(), found.name),
         );
-    Err(crate::task::RunLifetimeRefused {
+    crate::task::RunLifetimeRefused {
         task: entry.to_owned(),
         verb,
-        lifetime: lifetime.to_owned(),
+        lifetime: "until_stopped".to_owned(),
         key: "lifetime",
         layer: entry_table.clone(),
         entry_table,
         removable: false,
+        start_hint: None,
     }
-    .into())
+    .into()
 }
 
 /// [`stamp_session_spec_as`] over the loadouts the create selected, so the
@@ -5794,7 +6176,13 @@ pub(crate) fn stamp_session_spec_with(
         if request.config.name.is_none() {
             request.config.name = name.map(str::to_string);
         }
-        put_run_spec(request, &mut spec, expanded.as_ref().map(|e| &e.spec))?;
+        put_run_spec(
+            request,
+            &mut spec,
+            expanded
+                .as_ref()
+                .map(|e| (&e.spec, e.type_chain.as_slice())),
+        )?;
         if let Some(expanded) = &expanded {
             request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
         }
@@ -6322,7 +6710,10 @@ pub(crate) fn with_github_sign_in(
         boxes::core::services::service(name).is_some_and(|service| {
             matches!(
                 service.secret,
-                boxes::core::services::ServiceSecret::Module { module: "github" }
+                boxes::core::services::ServiceSecret::Module {
+                    module: "github",
+                    ..
+                }
             )
         })
     });
@@ -6396,7 +6787,10 @@ pub(crate) fn loadout_github_grant(
         boxes::core::services::service(name).filter(|service| {
             matches!(
                 service.secret,
-                boxes::core::services::ServiceSecret::Module { module: "github" }
+                boxes::core::services::ServiceSecret::Module {
+                    module: "github",
+                    ..
+                }
             )
         })
     };
@@ -9018,6 +9412,7 @@ mod tests {
             StartEntryRefusal::NotSession {
                 entry: bad.clone(),
                 box_type: Some(boxes::TASK_BOX_TYPE.to_owned()),
+                hint: None,
             },
         ];
         let mut texts: Vec<String> = refusals.iter().map(ToString::to_string).collect();
@@ -11495,8 +11890,8 @@ mod tests {
             )
             .unwrap();
             let run = run.then(|| {
-                let declared =
-                    crate::task::declared_task(&self.root, "build").expect("the task is declared");
+                let declared = crate::task::declared_task(&self.root, "build", true)
+                    .expect("the task is declared");
                 EntrypointRun {
                     command: crate::task::run_command("min task run", "build", &declared, &[])
                         .expect("the task resolves"),
@@ -12061,7 +12456,8 @@ mod tests {
             ..Default::default()
         };
         let check = |task: &str| {
-            let declared = crate::task::declared_task(&f.root, task).expect("the task is declared");
+            let declared =
+                crate::task::declared_task(&f.root, task, true).expect("the task is declared");
             let run = EntrypointRun {
                 command: crate::task::run_command("min task run", task, &declared, &[])
                     .expect("the task resolves"),
@@ -12120,7 +12516,8 @@ mod tests {
             ..Default::default()
         };
         let check = |task: &str, selected: &SelectedLoadouts| {
-            let declared = crate::task::declared_task(&f.root, task).expect("the task is declared");
+            let declared =
+                crate::task::declared_task(&f.root, task, true).expect("the task is declared");
             let run = EntrypointRun {
                 command: crate::task::run_command("min task run", task, &declared, &[])
                     .expect("the task resolves"),

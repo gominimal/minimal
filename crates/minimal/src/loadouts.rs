@@ -59,6 +59,41 @@ pub(crate) fn entry_loadout_gate(
     entry: &mfile::entry::BoxEntry,
     named: &[String],
 ) -> Result<mfile::expand::LoadoutMode, mfile::Error> {
+    let layers = entry_gate_layers(bytes, entry, named)?;
+    let mode = mfile::expand::loadout_gate(entry, &layers)?;
+    tracing::info!(entry = %entry.name, loadout_mode = ?mode, "the box's loadout mode");
+    Ok(mode)
+}
+
+/// The facts that admit `entry` to `min box start` or `min box run`: its
+/// `pty_enabled`, its run command and its `lifetime`, read from the same
+/// layers as [`entry_loadout_gate`] with no named loadout.
+///
+/// # Errors
+///
+/// The refusals of [`entry_gate_layers`] and of
+/// [`mfile::expand::verb_facts`], each with exit 3.
+pub(crate) fn entry_verb_facts(
+    bytes: Option<&[u8]>,
+    entry: &mfile::entry::BoxEntry,
+) -> Result<mfile::expand::EntryVerbFacts, mfile::Error> {
+    let layers = entry_gate_layers(bytes, entry, &[])?;
+    mfile::expand::verb_facts(entry, &layers)
+}
+
+/// The layers up to and including `entry` in the `minimal.toml` whose
+/// bytes are `bytes`: the file's defaults, the type chain's defaults and
+/// constraints, and `named`.
+///
+/// # Errors
+///
+/// A legacy table this release no longer reads, and an entry whose type
+/// name is not built in and does not resolve, each with exit 3.
+pub(crate) fn entry_gate_layers(
+    bytes: Option<&[u8]>,
+    entry: &mfile::entry::BoxEntry,
+    named: &[String],
+) -> Result<mfile::expand::Layers, mfile::Error> {
     let mut doc = match bytes {
         Some(bytes) => toml::from_slice::<toml::Table>(bytes).map_err(mfile::Error::Format)?,
         None => toml::Table::new(),
@@ -101,9 +136,7 @@ pub(crate) fn entry_loadout_gate(
         ..mfile::expand::Layers::default()
     }
     .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
-    let mode = mfile::expand::loadout_gate(entry, &layers)?;
-    tracing::info!(entry = %entry.name, loadout_mode = ?mode, "the box's loadout mode");
-    Ok(mode)
+    Ok(layers)
 }
 
 /// A type chain's layers: its defaults and its constraints, each by type.

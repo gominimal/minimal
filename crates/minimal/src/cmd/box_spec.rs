@@ -1188,14 +1188,23 @@ fn expand_entry(
         .box_type
         .clone()
         .unwrap_or_else(|| boxes::SESSION_BOX_TYPE.to_owned());
-    // The entry's built-in root picks the task path, never its type's name
-    // (BOX-059, BCLI-090): an entry of a project Box Type that extends
-    // `task` renders as `min task run` and `min box start` create it.
-    let task_rooted = entry.root == Some(boxes::TASK_BOX_TYPE);
+    // The entry's run command picks the run path, never its type's name
+    // (BOX-160, BCLI-090): the spec is the one the verb its run command
+    // selects creates, and it refuses what that verb refuses.
+    let task_rooted = entry.sets_run_command();
+    let (verb, command) = if task_rooted {
+        (mfile::spec::CreateVerb::Run, "min box run")
+    } else {
+        (mfile::spec::CreateVerb::Start, "min box start")
+    };
+    if task_rooted {
+        crate::refuse_entry_run(&root, &bytes, entry, command)?;
+    } else {
+        crate::refuse_entry_verb(Some(&bytes), entry, verb, command)?;
+    }
     let overrides = &args.overrides;
     if task_rooted {
-        // `min box start` refuses these two flags for a task entry, so the
-        // spec refuses them the same way (`StartEntryRefusal::FlagUnsupported`).
+        // The run path takes neither flag, so the spec refuses them.
         let unsupported = [
             (!overrides.ingress.is_empty(), "--ingress"),
             (!overrides.loadout.is_empty(), "--loadout"),
@@ -1205,8 +1214,8 @@ fn expand_entry(
             return Err(crate::InitRefusal {
                 code: 2,
                 message: format!(
-                    "min box spec does not take {flag} for {name}. A box from a task \
-                     entry does not take {flag}. Run min box spec {name} without {flag}.",
+                    "min box spec does not take {flag} for {name}. min box run does not \
+                     take {flag}. Run min box spec {name} without {flag}.",
                     name = entry.name
                 ),
             }
