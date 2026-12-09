@@ -624,7 +624,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   verify:   cargo nextest run -p minimal type_noun_verbs_alias_box_forms
   verify:   cargo nextest run -p minimal typed_records_cover_types_built_on_the_noun
   verify:   cargo nextest run -p minimal type_nouns_cover_project_types_built_on_them
-  - WHERE a box's type is `box`, or a type whose built-in root is `box`, THE SYSTEM SHALL show it under `min box` and `min ls` only. `min session` and `min task` SHALL not list or address it.
+  - WHERE a box's type is `box`, or a type whose built-in root is `box`, THE SYSTEM SHALL show it under `min box` and `min ls` only. `min session` and `min task` SHALL not list or address it. A `min session start` with no entry name that BOX-165 points at such an entry still starts it, and `min box` then addresses the box it creates.
     tier:   T0
     verify: cargo nextest run -p minimald create_records_box_type_and_root_for_typeless_entry
   <!-- owner ruling 2026-12-03, gominimal/minimal#3997 (Karl), pending in gominimal/arch#217 ("Type nouns filter by built-in root"), which amends the architecture's Type nouns paragraph (L482) that filters each noun to boxes of that type: a type noun covers the types that extend it, as `min session start` starts an entry of a session-rooted project type. A box records its own type (BOX-001), and the noun matches it by its built-in root, so recording `netsess` or `ci` hides no box from `min session` or `min task`. -->
