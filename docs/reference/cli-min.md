@@ -853,11 +853,16 @@ min box show [-o <json|yaml>] <BOX>
 min box show --network [-o json] <BOX>
 ```
 
-Shows one box: its id, name, type, parent, project and state, how it ended,
-when it was created, its last activity and its title, its address and egress,
-its ports, whether the host stores its spec, the
-identity it runs under, and its provider and host. `Project` reads as in
-[`box list`](#box-list). `Ports` lists the ports the box declared, then the
+Shows one box. The first line is its name, or its id when it has none. The
+rest prints in groups. `Box` gives its type, entry, project, parent, id and
+name origin. `State` gives its state, how it ended, the disk it uses, when it
+was created, its last activity and its title. `Network` gives its address,
+egress and ports. `Host` gives its provider and host, the identity it runs
+under, and whether the host stores its spec. A value the box does not have
+is left out. `Project` reads as in [`box list`](#box-list). `Ended` gives
+the reason, the exit code and the signal. An exit code above 128 names the
+signal it stands for, such as `exit code 129 (hangup)` or
+`exit code 143 (terminated)`. `Ports` lists the ports the box declared, then the
 ports it published at runtime, marked `(runtime)`. `Spec` names
 `min box spec <BOX>` when the host stores the spec. `Name origin` is
 `written` for a name given with `--name` or the spec's `[box] name`, and

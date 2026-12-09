@@ -12441,7 +12441,6 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     let shown = &runs[1].stdout;
     for line in [
         format!("ID: {id}"),
-        "Name: web".to_owned(),
         format!("Type: {}", boxes::SESSION_BOX_TYPE),
         "State: running".to_owned(),
         "Provider: local".to_owned(),
@@ -13306,7 +13305,7 @@ async fn exec_attach_detach_key_returns_0_exec_keeps_running() {
     assert_eq!(
         live_exec_rows(&text),
         [
-            "Live execs:".to_owned(),
+            "Live execs".to_owned(),
             format!("  {AN_EXEC_ID}  tty       sh -i"),
         ],
         "{text}"
@@ -14626,14 +14625,15 @@ async fn box_address_and_json_output_end_to_end() {
         let transcript = box_transcript(&runs);
         assert_eq!(exit, 0, "{transcript}");
         let shown = &runs.last().expect("the step ran").stdout;
-        for line in [format!("ID: {id}"), "Name: web".to_owned()] {
-            assert!(
-                shown
-                    .lines()
-                    .any(|shown| shown.split_whitespace().eq(line.split_whitespace())),
-                "no `{line}` line\n{transcript}"
-            );
-        }
+        // gominimal/minimal#4006: the record opens with the box's name.
+        assert_eq!(shown.lines().next(), Some("web"), "{transcript}");
+        let line = format!("ID: {id}");
+        assert!(
+            shown
+                .lines()
+                .any(|shown| shown.split_whitespace().eq(line.split_whitespace())),
+            "no `{line}` line\n{transcript}"
+        );
     }
 
     // `min box show no-such-box`: exit 4, and the refusal names the
@@ -17132,8 +17132,12 @@ async fn show_and_prune_dry_run_report_disk() {
     // no disk line.
     let (shown, text) = show(web).await;
     let bytes = shown.disk_bytes.expect("the daemon measures a stopped box");
-    let disk = format!("Disk:          {}", format_disk(bytes));
-    assert!(text.lines().any(|line| line == disk), "{text}");
+    let disk = format!("Disk: {}", format_disk(bytes));
+    assert!(
+        text.lines()
+            .any(|line| line.split_whitespace().eq(disk.split_whitespace())),
+        "{text}"
+    );
     let (_, text) = show(live).await;
     assert!(!text.contains("Disk:"), "{text}");
 
@@ -18523,7 +18527,7 @@ async fn type_noun_verbs_alias_box_forms() {
     assert_eq!(
         live_exec_rows(&text),
         [
-            "Live execs:".to_owned(),
+            "Live execs".to_owned(),
             format!("  {FIRST_EXEC_ID}  detached  sleep 600"),
         ],
         "the task box's exec runs on\n{text}"
@@ -21353,7 +21357,7 @@ async fn box_show_lists_live_execs() {
     assert_eq!(
         live_exec_rows(&text),
         [
-            "Live execs:".to_owned(),
+            "Live execs".to_owned(),
             format!("  {FIRST_EXEC_ID}  tty       sh -i"),
             format!("  {SECOND_EXEC_ID}  detached  sh -c 'sleep 600; echo done'"),
         ],
@@ -21365,7 +21369,7 @@ async fn box_show_lists_live_execs() {
     assert_eq!(
         live_exec_rows(&text),
         [
-            "Live execs:".to_owned(),
+            "Live execs".to_owned(),
             format!("  {SECOND_EXEC_ID}  detached  sh -c 'sleep 600; echo done'"),
         ],
         "the ended exec leaves the list\n{text}"
@@ -21416,10 +21420,12 @@ async fn box_show_output_json_writes_box_with_execs() {
     assert_eq!(doc["schema"], "min/v1/box", "{json}");
     assert_eq!(doc["name"], "web", "{json}");
     assert_eq!(doc["state"], "running", "{json}");
-    // Each field the text form shows carries the same value.
+    // Each field the text form shows carries the same value. The text
+    // opens with the name, and leaves out a field the document has as
+    // `null` (gominimal/minimal#4006).
+    assert_eq!(text.lines().next(), doc["name"].as_str(), "{text}");
     for (label, field) in [
         ("ID", "id"),
-        ("Name", "name"),
         ("Type", "type"),
         ("Parent", "parent"),
         ("State", "state"),
@@ -21430,17 +21436,15 @@ async fn box_show_output_json_writes_box_with_execs() {
     ] {
         let shown = text
             .lines()
-            .find_map(|line| line.strip_prefix(&format!("{label}:")))
-            .unwrap_or_else(|| panic!("no {label} in {text}"))
-            .trim();
-        let value = doc[field].as_str().unwrap_or(NO_VALUE);
-        assert_eq!(value, shown, "{field} in {json}");
+            .find_map(|line| line.trim_start().strip_prefix(&format!("{label}:")))
+            .map(str::trim);
+        assert_eq!(doc[field].as_str(), shown, "{field} in {json}\n{text}");
     }
     // gominimal/minimal#3937: the text's Project line is the project's
     // name and its root, which the document keeps apart.
     let project = text
         .lines()
-        .find_map(|line| line.strip_prefix("Project:"))
+        .find_map(|line| line.trim_start().strip_prefix("Project:"))
         .unwrap_or_else(|| panic!("no Project in {text}"))
         .trim();
     assert_eq!(
@@ -21687,13 +21691,14 @@ async fn box_stop_exec_stops_that_exec() {
     // The box runs on, with its other exec.
     let text = box_show_text(&alpha.host, "web").await;
     assert!(
-        text.lines().any(|line| line == "State:         running"),
+        text.lines()
+            .any(|line| line.split_whitespace().eq(["State:", "running"])),
         "{text}"
     );
     assert_eq!(
         live_exec_rows(&text),
         [
-            "Live execs:".to_owned(),
+            "Live execs".to_owned(),
             format!("  {SECOND_EXEC_ID}  detached  sleep 600"),
         ],
         "{text}"
@@ -22399,7 +22404,7 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         assert_eq!(
             live_exec_rows(&text),
             [
-                "Live execs:".to_owned(),
+                "Live execs".to_owned(),
                 format!("  {TERMINAL_EXEC_ID}  tty       sh -i"),
                 format!("  {DETACHED_EXEC_ID}  detached  sh -c 'echo building; sleep 600'"),
             ],
@@ -22447,13 +22452,14 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         let text = box_show_text(&alpha.host, "web").await;
         ran.push("min box show web", text.as_bytes(), b"", 0);
         assert!(
-            text.lines().any(|line| line == "State:         running"),
+            text.lines()
+                .any(|line| line.split_whitespace().eq(["State:", "running"])),
             "the box runs on\n{ran}"
         );
         assert_eq!(
             live_exec_rows(&text),
             [
-                "Live execs:".to_owned(),
+                "Live execs".to_owned(),
                 format!("  {DETACHED_EXEC_ID}  detached  sh -c 'echo building; sleep 600'"),
             ],
             "the other exec runs on\n{ran}"
