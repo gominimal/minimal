@@ -17,10 +17,15 @@
 //! Everything after the fork is async-signal-safe: `sigaction`, `kill`,
 //! `waitpid` and `_exit`, with no allocation.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// The program's pid, for the signal handler. Zero before the fork.
 static PROGRAM: AtomicI32 = AtomicI32::new(0);
+
+/// Set while the init unblocks the signals that waited from before it knew
+/// the program ([`release_waiting`]): [`forward`] then passes each on
+/// whoever sent it.
+static PASS_ALL: AtomicBool = AtomicBool::new(false);
 
 /// The signals the init passes on to the program: what a stop and a timeout
 /// send, and what a person may send to the box's first process.
@@ -47,7 +52,7 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut l
         unsafe { (*info).si_pid() }
     };
     let program = PROGRAM.load(Ordering::SeqCst);
-    if program > 0 && sender != 0 {
+    if program > 0 && (sender != 0 || PASS_ALL.load(Ordering::SeqCst)) {
         // SAFETY: `kill` is async-signal-safe.
         unsafe {
             libc::kill(program, signal);
@@ -71,7 +76,7 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
     // it has no handler for. The child restores the mask before it returns
     // to its exec, which resets the handlers. The init unblocks once it
     // knows the program, and a signal that waited is passed on then,
-    // whoever sent it ([`pass_on_pending`]).
+    // whoever sent it ([`release_waiting`]).
     // SAFETY: zeroed signal sets and a zeroed `sigaction` are valid, and
     // `forward` is async-signal-safe.
     let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -118,8 +123,7 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
         libc::close(0);
         libc::close(1);
         libc::close(2);
-        pass_on_pending(program);
-        libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+        release_waiting(&previous);
     }
     loop {
         let mut status = 0;
@@ -146,39 +150,22 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
     }
 }
 
-/// Passes on to `program` each forwarded signal that waits, blocked, from
-/// before the init knew the program, whoever sent it, and takes it off the
-/// pending set. A stop sends from outside the box, so [`forward`] would
-/// drop it once unblocked; and a stop that listed the box's processes
-/// before the program existed reached only the init, so passing it on is
-/// the only way the program gets it.
+/// Restores the mask `previous`, which unblocks the forwarded signals,
+/// with [`PASS_ALL`] set. Every signal that waited, blocked, from before the
+/// init knew the program is delivered to [`forward`] while the mask
+/// changes, and passed on to the program whoever sent it. A stop sends from
+/// outside the box, which `forward` otherwise ignores, and a stop that listed
+/// the box's processes before the program existed reached only the init.
+/// A signal that arrives after the restore is handled as usual.
 ///
 /// # Safety
 ///
-/// Call it with the forwarded signals blocked.
-unsafe fn pass_on_pending(program: libc::pid_t) {
-    // SAFETY: zeroed signal sets are valid, and each call gets valid
-    // pointers.
-    unsafe {
-        let mut pending: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut pending);
-        libc::sigpending(&mut pending);
-        for signal in FORWARDED {
-            if libc::sigismember(&pending, signal) != 1 {
-                continue;
-            }
-            let mut one: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut one);
-            libc::sigaddset(&mut one, signal);
-            let now = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            if libc::sigtimedwait(&one, std::ptr::null_mut(), &now) == signal {
-                libc::kill(program, signal);
-            }
-        }
-    }
+/// Call it with the forwarded signals blocked and [`PROGRAM`] set.
+unsafe fn release_waiting(previous: &libc::sigset_t) {
+    PASS_ALL.store(true, Ordering::SeqCst);
+    // SAFETY: restoring a mask the caller saved.
+    unsafe { libc::sigprocmask(libc::SIG_SETMASK, previous, std::ptr::null_mut()) };
+    PASS_ALL.store(false, Ordering::SeqCst);
 }
 
 /// Writes `signal <n>` and a newline to the init's `report`, with no
@@ -361,11 +348,11 @@ mod tests {
     }
 
     /// A stop's SIGTERM that reaches the init before its program exists
-    /// waits, blocked, and [`super::pass_on_pending`] passes it on to the
-    /// program and takes it off the pending set, though its sender is
-    /// outside the box (pid 0), whom [`super::forward`] ignores. The test
-    /// queues that signal with sender pid 0, as a stop from outside the PID
-    /// namespace reads.
+    /// waits, blocked, and [`super::release_waiting`] has [`super::forward`]
+    /// pass it on to the program as it unblocks, though its sender is
+    /// outside the box (pid 0), whom `forward` otherwise ignores. The test
+    /// installs `forward` as the init does and queues that signal with sender
+    /// pid 0, as a stop from outside the PID namespace reads.
     #[test]
     fn a_stop_that_waited_for_the_program_reaches_it() {
         // SAFETY: the child blocks and queues a signal, forks a sleep and
@@ -378,7 +365,13 @@ mod tests {
                 let mut term: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut term);
                 libc::sigaddset(&mut term, libc::SIGTERM);
-                libc::sigprocmask(libc::SIG_BLOCK, &term, std::ptr::null_mut());
+                let mut previous: libc::sigset_t = std::mem::zeroed();
+                libc::sigprocmask(libc::SIG_BLOCK, &term, &mut previous);
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = super::forward as *const () as usize;
+                action.sa_flags = libc::SA_RESTART | libc::SA_SIGINFO;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
                 let mut info: libc::siginfo_t = std::mem::zeroed();
                 info.si_signo = libc::SIGTERM;
                 info.si_code = libc::SI_QUEUE;
@@ -390,11 +383,13 @@ mod tests {
                 );
                 let program = libc::fork();
                 if program == 0 {
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
                     libc::sigprocmask(libc::SIG_UNBLOCK, &term, std::ptr::null_mut());
                     libc::sleep(30);
                     libc::_exit(0);
                 }
-                super::pass_on_pending(program);
+                super::PROGRAM.store(program, std::sync::atomic::Ordering::SeqCst);
+                super::release_waiting(&previous);
                 let mut status = 0;
                 libc::waitpid(program, &mut status, 0);
                 let mut still: libc::sigset_t = std::mem::zeroed();
