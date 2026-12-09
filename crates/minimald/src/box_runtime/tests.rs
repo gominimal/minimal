@@ -10344,3 +10344,31 @@ fn a_specs_state_key_picks_the_boxs_state_base() {
          `state_key` in minimal.toml to one directory name, such as \"dev\""
     );
 }
+
+/// #4184: a program the spec names, such as a task's command, starts at the
+/// spawn, so the launch holds it at a gate until the box is wired onto the
+/// switch, in every network mode: its first connection then finds the Box
+/// Egress Proxy's lane in place. A shell is held only on a host-address box
+/// (NET-070), and only until its namespace is recorded, before the attach. A
+/// launch for hooks holds its shell at a gate of its own.
+#[test]
+fn a_program_entrypoint_waits_for_the_switch_attach() {
+    use super::launcher::{LaunchEntrypoint, gates_program_start, releases_after_attach};
+    use boxes::NetworkMode;
+    let program = LaunchEntrypoint::Argv {
+        program: "/usr/bin/bash".to_owned(),
+        args: vec!["-c".to_owned(), "curl https://api.github.com".to_owned()],
+    };
+    let shell = LaunchEntrypoint::Shell;
+    for mode in [NetworkMode::NoNet, NetworkMode::HostNet, NetworkMode::OwnIp] {
+        assert!(gates_program_start(mode, &program, false), "{mode:?}");
+        assert!(
+            !gates_program_start(mode, &program, true),
+            "{mode:?}: hooks"
+        );
+    }
+    assert!(releases_after_attach(&program));
+    assert!(gates_program_start(NetworkMode::HostNet, &shell, false));
+    assert!(!gates_program_start(NetworkMode::OwnIp, &shell, false));
+    assert!(!releases_after_attach(&shell));
+}
