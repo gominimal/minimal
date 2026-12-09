@@ -10344,3 +10344,33 @@ fn a_specs_state_key_picks_the_boxs_state_base() {
          `state_key` in minimal.toml to one directory name, such as \"dev\""
     );
 }
+
+/// #4174: a program under the box's init that a signal ended exits the init
+/// with `128 + n`, and the init reports the signal. The host reads that as
+/// the signal's end, so a stop records `Signalled` and no exit code
+/// (BOX-011, BOX-013). A program that exits 143 by itself, with no report,
+/// keeps its own exit, and a report that does not match the code is not
+/// read as one.
+#[test]
+fn the_init_report_turns_a_128_plus_n_exit_into_the_signal() {
+    use super::backend::{ExitReason, read_init_end_signal, with_init_report};
+    let exited = |code: i32| ExitReason {
+        code,
+        exit_code: Some(code),
+        reason: format!("process exited with code {code}"),
+    };
+    let signalled = with_init_report(exited(143), Some(15));
+    assert_eq!(signalled.exit_code, None);
+    assert_eq!(signalled.code, 143);
+    assert_eq!(signalled.reason, "process received signal SIGTERM");
+    assert_eq!(with_init_report(exited(143), None).exit_code, Some(143));
+    assert_eq!(with_init_report(exited(0), Some(15)).exit_code, Some(0));
+
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("minimal-init-end");
+    assert_eq!(read_init_end_signal(&report), None, "no report");
+    std::fs::write(&report, "").unwrap();
+    assert_eq!(read_init_end_signal(&report), None, "a program that exited");
+    std::fs::write(&report, "signal 15\n").unwrap();
+    assert_eq!(read_init_end_signal(&report), Some(15));
+}

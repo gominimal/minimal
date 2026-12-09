@@ -7639,8 +7639,20 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "--- task stderr ---"; cat "$WORK/task-term.err" 2>/dev/null || true
     fail
   fi
+  # 143 is the same for a program that SIGTERM ended and for one that exited
+  # 143 itself. The record says which: the stop's signal, and no exit code
+  # (BOX-011, BOX-013).
+  tn_json="$(mnl box show "$tn_name" -o json </dev/null 2>"$WORK/task-term-show.err")" || tn_json=""
+  tn_signal="$(printf '%s' "$tn_json" | jq -r '.signal' 2>/dev/null)"
+  tn_code="$(printf '%s' "$tn_json" | jq -r '.exit_code' 2>/dev/null)"
+  if [ "$tn_signal" != 15 ] || [ "$tn_code" != null ]; then
+    echo "::error::stopped task box $tn_name records signal '${tn_signal:-<none>}' and exit code '${tn_code:-<none>}' (expected signal 15 and no exit code)"
+    echo "--- min box show $tn_name -o json ---"; printf '%s\n' "$tn_json"
+    cat "$WORK/task-term-show.err" 2>/dev/null || true
+    fail
+  fi
   mnl box rm --force "$tn_name" </dev/null >/dev/null 2>&1 || true
-  echo "task run box-stop: a task with no SIGTERM handler stopped after $((t1 - t0))ms, run exits 143 OK"
+  echo "task run box-stop: a task with no SIGTERM handler stopped after $((t1 - t0))ms, run exits 143, record holds signal 15 OK"
 
   # The step that ran a declared task inside a running session is gone: the
   # CLI no longer has that verb, and no box verb replaces it yet.

@@ -193,6 +193,16 @@ impl<C: Channel> Sandbox<C> {
     /// Each call makes a FIFO of its own, so two gates on one sandbox never
     /// share one: a container's commands wait at the gate its own call
     /// returned, and releasing one gate starts no other container's program.
+    /// Where, on the daemon's side, the init a program runs under
+    /// ([`Container::run_program_under_init`]) reports that a signal ended
+    /// the program (#4174): `signal <n>` and a newline, or nothing when the
+    /// program exited by itself. It is in the box's `/run`, which the box
+    /// and the daemon share. Each launch truncates it.
+    #[must_use]
+    pub fn init_end_report_path(&self) -> PathBuf {
+        self.base_dir.join("run").join(INIT_END_NAME)
+    }
+
     #[cfg(target_os = "linux")]
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn hold_start(&self, container: &mut Container) -> Result<StartGate, Error> {
@@ -472,6 +482,11 @@ pub struct Container {
 /// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
 /// its own number. See [`Sandbox::hold_start`].
 pub const START_GATE_NAME: &str = "minimal-start-gate";
+
+/// The name, in the box's `/run`, of the file where the init a program runs
+/// under reports the signal that ended the program. See
+/// [`Sandbox::init_end_report_path`].
+pub const INIT_END_NAME: &str = "minimal-init-end";
 
 /// The daemon's half of a box's start gate: the one writer of the FIFO the
 /// box's first process waits on, just before it execs its program. The
@@ -1902,6 +1917,16 @@ fn exec_box_program(
     // the box uid cannot open. Waited on only after the seal is in, the last
     // step before the exec.
     let start_gate = start_gate.and_then(open_start_gate);
+    // The init's report (#4174), opened here for the same reason: the box
+    // uid cannot open a file in the daemon-owned `/run` once the
+    // credentials drop. Close-on-exec, so the program never holds it. A box
+    // that cannot open it still runs, and its stop records the init's exit
+    // code, as without the report.
+    let init_end = if pid1_init {
+        open_init_end_report()
+    } else {
+        None
+    };
     // SAFETY: `assume_box_credentials` is async-signal-safe; this is the
     // pre-exec moment it is for, with the namespace built and CAP_SETPCAP in
     // it still held.
@@ -1945,7 +1970,7 @@ fn exec_box_program(
         // SAFETY: this child is single-threaded and the init is
         // async-signal-safe: it forks, then only calls `sigaction`, `kill`,
         // `waitpid` and `_exit`.
-        unsafe { init::fork_into_init() };
+        unsafe { init::fork_into_init(init_end.as_ref()) };
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
@@ -2417,6 +2442,22 @@ fn execv_in_child(program: &str, args: &[String]) -> std::io::Error {
     unsafe { libc::execv(argv_c[0].as_ptr(), argv_ptrs.as_ptr()) };
     // execv returns only on failure.
     std::io::Error::last_os_error()
+}
+
+/// Opens the box's init report in its `/run` for writing, created and
+/// emptied, close-on-exec. `None` when it cannot be opened.
+#[cfg(target_os = "linux")]
+fn open_init_end_report() -> Option<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(Path::new("/run").join(INIT_END_NAME))
+        .ok()
+        .map(std::os::fd::OwnedFd::from)
 }
 
 /// Opens the box's end of its start gate, read-only. Non-blocking for the

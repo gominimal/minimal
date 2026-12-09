@@ -53,7 +53,7 @@ extern "C" fn forward(signal: libc::c_int) {
 ///
 /// Call it in a single-threaded process, such as the box's first process
 /// just before it execs its program.
-pub(crate) unsafe fn fork_into_init() {
+pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
     // SAFETY: the caller is single-threaded.
     let program = unsafe { libc::fork() };
     if program <= 0 {
@@ -76,6 +76,14 @@ pub(crate) unsafe fn fork_into_init() {
         // SAFETY: `waitpid` with a valid status pointer.
         let reaped = unsafe { libc::waitpid(-1, &mut status, 0) };
         if reaped == program {
+            // A signal's end goes to the host through the report, since the
+            // exit code alone reads the same as a program that exited
+            // `128 + n` itself.
+            if libc::WIFSIGNALED(status)
+                && let Some(report) = report
+            {
+                write_signal_report(report, libc::WTERMSIG(status));
+            }
             // SAFETY: `_exit` ends the init without running anything else.
             unsafe { libc::_exit(exit_code(status)) };
         }
@@ -85,6 +93,37 @@ pub(crate) unsafe fn fork_into_init() {
             // SAFETY: as above.
             unsafe { libc::_exit(1) };
         }
+    }
+}
+
+/// Writes `signal <n>` and a newline to the init's `report`, with no
+/// allocation: the digits go into a buffer on the stack.
+fn write_signal_report(report: &std::os::fd::OwnedFd, signal: libc::c_int) {
+    use std::os::fd::AsRawFd as _;
+    let mut out = [0u8; 12];
+    out[..7].copy_from_slice(b"signal ");
+    // The digits, least significant first, then copied back in order.
+    let mut digits = [0u8; 3];
+    let mut count = 0;
+    let mut n = signal.clamp(0, 999).unsigned_abs();
+    loop {
+        digits[count] = b'0' + (n % 10) as u8;
+        n /= 10;
+        count += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut len = 7;
+    for digit in digits[..count].iter().rev() {
+        out[len] = *digit;
+        len += 1;
+    }
+    out[len] = b'\n';
+    len += 1;
+    // SAFETY: `write` is async-signal-safe, and `out` holds `len` bytes.
+    unsafe {
+        libc::write(report.as_raw_fd(), out.as_ptr().cast(), len);
     }
 }
 
@@ -112,6 +151,19 @@ mod tests {
         signal & 0x7f
     }
 
+    /// The report holds `signal <n>` for each signal number, with no
+    /// padding, so the host reads it back as the signal.
+    #[test]
+    fn the_signal_report_writes_the_signal_number() {
+        for (signal, text) in [(9, "signal 9\n"), (15, "signal 15\n"), (64, "signal 64\n")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("report");
+            let file = std::fs::File::create(&path).unwrap();
+            super::write_signal_report(&std::os::fd::OwnedFd::from(file), signal);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
     #[test]
     fn exit_code_passes_a_code_through_and_maps_a_signal_to_128_plus_it() {
         assert_eq!(super::exit_code(exited(0)), 0);
@@ -120,8 +172,9 @@ mod tests {
         assert_eq!(super::exit_code(signaled(libc::SIGKILL)), 137);
     }
 
-    /// The init passes a SIGTERM sent to it on to its program, and exits
-    /// with the status the program ended with, 143. Without the init's
+    /// The init passes a SIGTERM sent to it on to its program, reports that
+    /// SIGTERM ended it, and exits with the status the program ended with,
+    /// 143. Without the init's
     /// handler the SIGTERM would end the init itself, and the wait would
     /// read a signal, not an exit.
     #[test]
@@ -133,6 +186,9 @@ mod tests {
         let program = std::ffi::CString::new(sleep).unwrap();
         let arg = std::ffi::CString::new("30").unwrap();
         let argv = [program.as_ptr(), arg.as_ptr(), std::ptr::null()];
+        let dir = tempfile::tempdir().unwrap();
+        let report_path = dir.path().join("report");
+        let report = std::os::fd::OwnedFd::from(std::fs::File::create(&report_path).unwrap());
         // SAFETY: the child only forks, sets handlers, waits and execs, as
         // the box's first process does.
         let init = unsafe { libc::fork() };
@@ -140,7 +196,7 @@ mod tests {
         if init == 0 {
             // SAFETY: the forked child is single-threaded.
             unsafe {
-                super::fork_into_init();
+                super::fork_into_init(Some(&report));
                 libc::execv(program.as_ptr(), argv.as_ptr());
                 libc::_exit(127);
             }
@@ -162,6 +218,11 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the program ended on SIGTERM, well before its 30 s"
+        );
+        // The host reads the signal from the report, not from the code.
+        assert_eq!(
+            std::fs::read_to_string(&report_path).unwrap(),
+            "signal 15\n"
         );
     }
 }

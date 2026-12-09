@@ -2343,6 +2343,9 @@ impl BoxLauncher for SandboxLauncher {
             _ => None,
         };
 
+        // The init a program runs under reports a signal's end here (#4174).
+        let init_end =
+            matches!(entrypoint, LaunchEntrypoint::Argv { .. }).then(|| env.init_end_report_path());
         Ok(Launched {
             master,
             process: SandboxProcess::new(SandboxBackend {
@@ -2351,6 +2354,7 @@ impl BoxLauncher for SandboxLauncher {
                 // is placed in, and its removal at session end is the last
                 // thing the box owes.
                 leaf: leaf_guard.take().map(BoxLeafGuard::release),
+                init_end,
             }),
             guard: env,
             net_guard,

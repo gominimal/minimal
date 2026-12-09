@@ -866,6 +866,12 @@ impl Env {
     /// Holds the program of every command `container` spawns at a start gate
     /// until the returned gate is released; see [`sandbox::Sandbox::hold_start`].
     #[cfg_attr(test, allow(dead_code))]
+    /// Where the init a box's program runs under reports the signal that
+    /// ended it (#4174), on the daemon's side.
+    pub(crate) fn init_end_report_path(&self) -> std::path::PathBuf {
+        self.sandbox.init_end_report_path()
+    }
+
     pub(crate) fn hold_start(
         &self,
         container: &mut Container,
