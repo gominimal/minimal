@@ -6,9 +6,9 @@ description: Upgrade a Minimal 0.7 install to 0.9. This page lists what changes,
 
 Every session and task is a [box](./glossary.md#box). Minimal keeps your
 boxes in one directory, the box state. 0.7 cannot read the box state that 0.8
-and later write. To go back to 0.7 with your boxes
-after the upgrade, you need a copy of the state from before it. The installer
-makes that copy for you when it upgrades a 0.7 install.
+and later write. To go back to 0.7 with your boxes after the upgrade, you need
+a copy of the state from before it. The installer makes that copy for you when
+it upgrades a 0.7 install.
 
 Before you upgrade, run `min --version` and note the 0.7 version. You need
 that version to go back to 0.7. To upgrade, run the install command for your
@@ -304,9 +304,8 @@ them again. Do not create or remove a box on 0.7 before you do these steps.
    `copy="$HOME/minimal-state-saved"`.
 
 3. Install the release that you had, from the channel that you installed it
-   from. For a development build, that channel is `unstable`. A channel
-   serves its newest release, which can be newer than yours. When you know
-   your version, pass it with `--version`:
+   from. A channel serves its newest release, which can be newer than yours.
+   When you know your version, pass it with `--version`:
 
    ```shell
    curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <version>

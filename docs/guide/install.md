@@ -98,8 +98,8 @@ how to go back to 0.7 with your boxes.
 
 Run the uninstall from the channel that you installed from. Each channel
 serves the installer of the release that is on it, and an installer from 0.7
-cannot stop a daemon from 0.8 or later. For a development build, use `unstable` in place
-of `stable`.
+cannot stop a daemon from 0.8 or later. For a development build, use
+`unstable` in place of `stable`.
 
 ```shell
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --uninstall
