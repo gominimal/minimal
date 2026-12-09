@@ -9945,6 +9945,7 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
         hosts(),
         &mut Vec::new(),
         "beta",
+        None,
         async |_client, _request| Err(anyhow::anyhow!("the restart is never sent")),
     )
     .await;
@@ -12733,6 +12734,7 @@ async fn box_restart_until_stopped_restarts_same_id_and_name() {
             vec![alpha.host.clone()],
             &mut out,
             &address,
+            None,
             async |_client, request| {
                 asked.push(request.id);
                 Ok(Errorable::Ok(RestartBoxResponse::Restarted { was_running }))
@@ -12752,6 +12754,46 @@ async fn box_restart_until_stopped_restarts_same_id_and_name() {
             listed_ids_and_names(&alpha.host).await,
             before,
             "{address}: the boxes keep their ids and names"
+        );
+    }
+}
+
+/// BCLI-074, BCLI-009: the restart refusal's hint names the entry the
+/// box's record names. A box whose name was written keeps that name, and
+/// a new box from the entry would ask for it (BCLI-069), so the hint gives
+/// the new run a name of its own. A record with no entry gets no hint,
+/// since no command can be named as written.
+#[test]
+fn restart_lifetime_refusal_names_the_entry_or_no_command() {
+    use boxes::NameOrigin::{Derived, Written};
+    let lead = "The spec of job does not set lifetime = \"until_stopped\", so min box restart \
+                cannot restart it.";
+    assert_eq!(
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Derived, None).to_string(),
+        format!("{lead} Run it again with min box run nightly.")
+    );
+    assert_eq!(
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Written, None).to_string(),
+        format!("{lead} Run it again with min box run nightly --name <new-name>.")
+    );
+    // A box of another project: `-C` runs its own entry, and a root with a
+    // character a shell reads is quoted.
+    let other = paths::HostAbsPath::try_new("/work/api").unwrap();
+    assert_eq!(
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Derived, Some(&other)).to_string(),
+        format!("{lead} Run it again with min box run nightly -C /work/api.")
+    );
+    let spaced = paths::HostAbsPath::try_new("/work/my api's").unwrap();
+    assert_eq!(
+        cmd::restart_lifetime_refusal("job", Some("nightly"), Written, Some(&spaced)).to_string(),
+        format!(
+            "{lead} Run it again with min box run nightly --name <new-name> -C '/work/my api'\\''s'."
+        )
+    );
+    for origin in [Derived, Written] {
+        assert_eq!(
+            cmd::restart_lifetime_refusal("job", None, origin, Some(&other)).to_string(),
+            lead
         );
     }
 }
@@ -12776,9 +12818,14 @@ async fn box_restart_not_until_stopped_exit2_hint_by_lifetime() {
             alpha.stop("job").await;
         }
         let mut out = Vec::new();
-        let err = cmd::restart_box_on_hosts(vec![alpha.host.clone()], &mut out, "job")
-            .await
-            .expect_err("a box that runs to completion does not restart");
+        let err = cmd::restart_box_on_hosts(
+            vec![alpha.host.clone()],
+            &mut out,
+            "job",
+            Some(&alpha.scope()),
+        )
+        .await
+        .expect_err("a box that runs to completion does not restart");
         let refusal = err
             .downcast_ref::<minimald_rpc::RestartRefusal>()
             .unwrap_or_else(|| panic!("a restart refusal: {err:#}"));
@@ -12787,7 +12834,7 @@ async fn box_restart_not_until_stopped_exit2_hint_by_lifetime() {
             refusal.to_string(),
             "The spec of job does not set lifetime = \"until_stopped\", \
              so min box restart cannot restart it. \
-             Run it again with min box run <entry>.",
+             Run it again with min box run default --name <new-name>.",
             "{state}"
         );
         assert_eq!(refusal.kind, minimald_rpc::RestartRefusalKind::Lifetime);
@@ -14309,7 +14356,7 @@ async fn attach_ended_by_restart_names_restart_exit254_through_the_host() {
         );
         let restart = async {
             attached_rx.await.expect("the attach ran");
-            let err = cmd::restart_box_on_hosts(hosts.clone(), &mut Vec::new(), "web")
+            let err = cmd::restart_box_on_hosts(hosts.clone(), &mut Vec::new(), "web", None)
                 .await
                 .expect_err("the harness cannot start the box again");
             assert!(
@@ -14937,10 +14984,13 @@ async fn run_box_exec_on_host(host: &ExecHost, request: &cmd::BoxExecRequest) ->
 }
 
 /// What one scripted exec channel answers: after `delay`, these messages,
-/// then the close.
+/// with `gap` between the first and the rest, then the close, or nothing
+/// more and no close when `hang` is set.
 struct Script {
     delay: std::time::Duration,
     msgs: Vec<russh::ChannelMsg>,
+    hang: bool,
+    gap: std::time::Duration,
 }
 
 /// A daemon's answer on an exec channel: `stdout`, `stderr`, then `status`.
@@ -14964,6 +15014,8 @@ fn answer(stdout: &[u8], stderr: &[u8], status: u32) -> Script {
     Script {
         delay: std::time::Duration::ZERO,
         msgs,
+        hang: false,
+        gap: std::time::Duration::ZERO,
     }
 }
 
@@ -14977,6 +15029,9 @@ struct ScriptedChannels {
 struct ScriptedChannel {
     delay: std::time::Duration,
     msgs: std::collections::VecDeque<russh::ChannelMsg>,
+    hang: bool,
+    gap: std::time::Duration,
+    sent: usize,
 }
 
 impl cmd::ExecChannel for ScriptedChannel {
@@ -14984,7 +15039,14 @@ impl cmd::ExecChannel for ScriptedChannel {
         if !self.delay.is_zero() {
             tokio::time::sleep(std::mem::take(&mut self.delay)).await;
         }
-        self.msgs.pop_front()
+        if self.sent == 1 && !self.gap.is_zero() {
+            tokio::time::sleep(std::mem::take(&mut self.gap)).await;
+        }
+        self.sent += 1;
+        match self.msgs.pop_front() {
+            None if self.hang => std::future::pending().await,
+            next => next,
+        }
     }
 
     async fn eof(&mut self) -> Result<(), anyhow::Error> {
@@ -15008,6 +15070,9 @@ impl cmd::ExecChannels for ScriptedChannels {
         Ok(ScriptedChannel {
             delay: script.delay,
             msgs: script.msgs.into(),
+            hang: script.hang,
+            gap: script.gap,
+            sent: 0,
         })
     }
 }
@@ -15055,6 +15120,262 @@ fn exec_form(
         mode,
         timeout_secs,
     })
+}
+
+/// The modes of `min box exec`, as its flags give them.
+const EXEC_MODES: [&[&str]; 3] = [&[], &["--detach"], &["-t"]];
+
+// #4099: a box removed before its exec's command started is answered with
+// the daemon's removed line and exit 4 (not found), and `min box exec`
+// says so in its own words, in every mode.
+#[tokio::test]
+async fn box_exec_says_the_box_was_removed_before_the_command_started() {
+    for flags in EXEC_MODES {
+        let (run, _) = run_scripted_exec(
+            &box_exec_request("web", flags, &["true"]),
+            vec![answer(
+                b"",
+                minimald_rpc::exec::BOX_REMOVED_TEXT.as_bytes(),
+                u32::from(minimald_rpc::exec::BOX_REMOVED_EXIT),
+            )],
+        )
+        .await;
+        assert_eq!(run.exit, 4, "{flags:?}\n{run}");
+        assert_eq!(
+            run.message().as_deref(),
+            Some("web was removed before the command started."),
+            "{flags:?}\n{run}"
+        );
+        assert_eq!(run.stderr, "", "{flags:?}: no other words\n{run}");
+    }
+}
+
+// #4099: a host that answers the exec request with a bare failure, and
+// keeps the channel open, no longer keeps `min box exec` waiting.
+#[tokio::test]
+async fn box_exec_ends_when_the_host_refuses_the_request_and_keeps_the_channel() {
+    for flags in EXEC_MODES {
+        let refused = Script {
+            delay: std::time::Duration::ZERO,
+            msgs: vec![russh::ChannelMsg::Failure],
+            hang: true,
+            gap: std::time::Duration::ZERO,
+        };
+        let (run, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_scripted_exec(&box_exec_request("web", flags, &["true"]), vec![refused]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{flags:?}: min box exec hung on a refused request"));
+        assert_eq!(run.exit, 1, "{flags:?}\n{run}");
+        assert_eq!(
+            run.message().as_deref(),
+            Some("The host of web did not run the command. Run `min box show web` to see the box."),
+            "{flags:?}\n{run}"
+        );
+    }
+}
+
+// #4099: `--timeout` bounds the wait for the box's host to take the
+// command. A host that never answers ends the wait with exit 124 at the
+// timeout, in every mode.
+#[tokio::test(start_paused = true)]
+async fn box_exec_timeout_bounds_a_host_that_never_answers() {
+    for flags in EXEC_MODES {
+        let mut words = flags.to_vec();
+        words.extend(["--timeout", "2s"]);
+        let silent = Script {
+            delay: std::time::Duration::ZERO,
+            msgs: Vec::new(),
+            hang: true,
+            gap: std::time::Duration::ZERO,
+        };
+        let started = tokio::time::Instant::now();
+        let (run, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            run_scripted_exec(&box_exec_request("web", &words, &["true"]), vec![silent]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{flags:?}: --timeout did not bound the wait"));
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_secs(2),
+            "{flags:?}\n{run}"
+        );
+        assert_eq!(run.exit, BoxExecTimedOut::EXIT_CODE, "{flags:?}\n{run}");
+        assert_eq!(
+            run.message().as_deref(),
+            Some(
+                "min stopped waiting for web after the command's timeout of 2s, because the \
+                 box's host did not answer."
+            ),
+            "{flags:?}\n{run}"
+        );
+    }
+}
+
+// #4099: once the box's host has taken the command, `min box exec` waits
+// for it on the host's own timeout and stops its own clock. A command
+// whose start and output come well past `--timeout` on the client's clock
+// still runs to its end.
+#[tokio::test(start_paused = true)]
+async fn box_exec_timeout_leaves_a_taken_command_to_the_host() {
+    let mut taken = answer(b"done\n", b"", 0);
+    taken.msgs.insert(0, russh::ChannelMsg::Success);
+    taken.gap = std::time::Duration::from_secs(10);
+    let (run, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_scripted_exec(
+            &box_exec_request("web", &["--timeout", "2s"], &["make"]),
+            vec![taken],
+        ),
+    )
+    .await
+    .expect("the run ends");
+    assert_eq!(run.exit, 0, "{run}");
+    assert!(run.error.is_none(), "{run}");
+    assert_eq!(run.stdout, "done\n", "{run}");
+}
+
+// #4099: against a real daemon, an exec for a box the daemon no longer has
+// is answered and returns at once, with the removed refusal. Before the
+// fix the daemon answered a bare failure and never closed the channel.
+#[tokio::test]
+async fn box_exec_into_a_box_the_host_no_longer_has_returns_at_once() {
+    let host = exec_host().await;
+    let local = local_hosts(&host.global)
+        .expect("the local hosts")
+        .remove(0);
+    for flags in EXEC_MODES {
+        let client = cmd::gated_box_host_client(&local)
+            .await
+            .expect("a host client");
+        let gone = boxes::SessionId::mint();
+        let mut channels = cmd::HostChannels::new(client, gone, "gone");
+        let request = box_exec_request("gone", flags, &["true"]);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            cmd::exec_over(
+                &mut channels,
+                &request,
+                cmd::TtyAttach::Pipes,
+                None,
+                &mut stdout,
+                &mut stderr,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{flags:?}: min box exec hung on a removed box"));
+        let run = ExecRun::of(result, &stdout, &stderr);
+        assert_eq!(run.exit, 4, "{flags:?}\n{run}");
+        assert_eq!(
+            run.message().as_deref(),
+            Some("gone was removed before the command started."),
+            "{flags:?}\n{run}"
+        );
+    }
+}
+
+// #4099: the answer bound counts the answers a real host still owes once
+// the channel is open. Against the harness daemon, the answers that come
+// before anything else on an exec channel number `replies_to_exec()`: the
+// host's open has read the session env request's answer, so the exec's is
+// the one left. A count one too high would keep the bound armed past the
+// host taking the command, and end a silent command at the client's clock.
+#[tokio::test]
+async fn box_exec_counts_the_answers_a_real_host_still_owes() {
+    use cmd::ExecChannels as _;
+
+    let host = exec_host().await;
+    let local = local_hosts(&host.global)
+        .expect("the local hosts")
+        .remove(0);
+    let client = cmd::gated_box_host_client(&local)
+        .await
+        .expect("a host client");
+    let mut channels = cmd::HostChannels::new(client, host.web, "web");
+    let request = box_exec_request("web", &[], &["true"]);
+    let mut channel = channels
+        .open(&request.wire())
+        .await
+        .expect("the channel opens");
+    let mut answers = 0;
+    let first_other = loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(30), channel.wait())
+            .await
+            .expect("the host answers");
+        match msg {
+            Some(russh::ChannelMsg::Success) => answers += 1,
+            Some(russh::ChannelMsg::WindowAdjusted { .. }) => {}
+            other => break other,
+        }
+    };
+    assert_eq!(answers, channels.replies_to_exec(), "then {first_other:?}");
+}
+
+// #4099: six `min box exec` racing `min box rm --force` against a real
+// daemon all return. Each run either ran, or ends with a refusal that names
+// why: the box was removed, is not running, or no longer has its name.
+#[tokio::test]
+async fn box_exec_racing_a_forced_removal_never_hangs() {
+    for round in 0..3 {
+        let host = exec_host().await;
+        let execs = (0..6u64).map(|i| {
+            let host = &host;
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(15 * i)).await;
+                // Every other exec is detached, so the race also reaches the
+                // start that a detached exec makes after the request is taken.
+                let flags: &[&str] = if i % 2 == 0 {
+                    &["--timeout", "20s"]
+                } else {
+                    &["--detach", "--timeout", "20s"]
+                };
+                let request = box_exec_request("web", flags, &["true"]);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    run_box_exec_on_host_with(host, &request, false),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("round {round}, exec {i}: min box exec hung"))
+            }
+        });
+        let rm = async {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            cmd::rm_box_on_hosts(
+                local_hosts(&host.global).expect("the local hosts"),
+                "web",
+                true,
+                &mut confirmed_rm(),
+            )
+            .await
+            .expect("the forced removal");
+        };
+        let (runs, ()) = tokio::join!(futures::future::join_all(execs), rm);
+        for run in runs {
+            let refused = run.message().is_some_and(|m| {
+                m == "web was removed before the command started."
+                    || m.starts_with("web is ")
+                    || m.starts_with("web stopped before the command started.")
+                    || m.starts_with("No box named web.")
+            });
+            assert!(
+                run.error.is_none() || refused,
+                "round {round}: an unexpected ending\n{run}"
+            );
+            // A start that fails once the removal has begun is answered as
+            // removed, never with the daemon's internal error. The harness
+            // cannot spawn a command, so a run that loses no race still
+            // ends with the spawn's own status, and only this line can be
+            // pinned.
+            assert!(
+                !run.stderr.contains("session actor is gone"),
+                "round {round}: the box's removal reached the client as an internal error\n{run}"
+            );
+            assert_ne!(run.exit, BoxExecTimedOut::EXIT_CODE, "round {round}\n{run}");
+        }
+    }
 }
 
 // BCLI-053: `min box exec web -- <cmd>` sends the command to the box as
@@ -18345,6 +18666,14 @@ fn resume_spec(pty: bool, lifetime: Option<&str>) -> serde_json_lenient::Value {
     }
 }
 
+/// [`resume_spec`] for a box made from the entry `entry`, which its record
+/// then names.
+fn resume_spec_for(pty: bool, lifetime: Option<&str>, entry: &str) -> serde_json_lenient::Value {
+    let mut spec = resume_spec(pty, lifetime);
+    spec["entry"] = entry.into();
+    spec
+}
+
 /// The box `verb` attaches to on `hosts`, with the attach that records it
 /// in place of the ssh hand-off. The hand-off is where the host resumes a
 /// stopped or exited box.
@@ -18384,6 +18713,28 @@ async fn refused_by(
     attach_refusal(&err)
 }
 
+/// [`refused_by`] from inside the project whose root is `here`, as the
+/// command's own project.
+async fn refused_here(
+    verb: AttachVerb,
+    hosts: &[LocalHost],
+    address: Option<&str>,
+    here: &paths::HostAbsPath,
+) -> (String, u8) {
+    let err = attach_on_hosts(
+        verb,
+        hosts.to_vec(),
+        address,
+        None,
+        Some(here),
+        true,
+        no_attach,
+    )
+    .await
+    .expect_err("the attach is refused");
+    attach_refusal(&err)
+}
+
 /// BCLI-007: `min box resume --detach` finds a stopped box with a terminal,
 /// and a running box with or without one, which its host then leaves as it
 /// is. A stopped box with no terminal is refused as `min box resume`
@@ -18397,7 +18748,11 @@ async fn resume_detached_finds_stopped_pty_and_running_boxes() {
     let live = alpha.create("live", Some(true)).await;
     let quiet = alpha.create("quiet", Some(false)).await;
     alpha
-        .create_with("job", resume_spec(false, None), CreatingVerb::Task)
+        .create_with(
+            "job",
+            resume_spec_for(false, None, "job"),
+            CreatingVerb::Task,
+        )
         .await;
     alpha.stop("job").await;
     let hosts = vec![alpha.host.clone()];
@@ -18408,20 +18763,27 @@ async fn resume_detached_finds_stopped_pty_and_running_boxes() {
             hosts.clone(),
             Some(address),
             None,
+            None,
         )
         .await
         .unwrap_or_else(|err| panic!("{address}: {err:#}"));
         assert_eq!(target.box_id, id, "{address}");
         assert_eq!(target.label, address);
     }
-    let err = attach_target(AttachVerb::BoxResumeDetached, hosts, Some("job"), None)
-        .await
-        .expect_err("a stopped box with no terminal does not resume");
+    let err = attach_target(
+        AttachVerb::BoxResumeDetached,
+        hosts,
+        Some("job"),
+        None,
+        Some(&alpha.scope()),
+    )
+    .await
+    .expect_err("a stopped box with no terminal does not resume");
     let (message, code) = attach_refusal(&err);
     assert_eq!(code, 2, "{message}");
     assert_eq!(
         message,
-        "job has no terminal to resume.\nRun it again with min box run <entry>."
+        "job has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
     );
     assert_eq!(address_state(&alpha.host, "web").await, "stopped");
     assert_eq!(address_state(&alpha.host, "live").await, "running");
@@ -18700,6 +19062,7 @@ async fn resume_name_conflict_exit2_names_holder() {
         hosts.to_vec(),
         Some(&id),
         None,
+        None,
     )
     .await
     .expect_err("the detached resume is refused");
@@ -18737,24 +19100,52 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
         )
         .await;
     let job = alpha
-        .create_with("job", resume_spec(false, None), CreatingVerb::Task)
+        .create_with(
+            "job",
+            resume_spec_for(false, None, "job"),
+            CreatingVerb::Task,
+        )
+        .await;
+    // A record that names no entry: no command can be named as written,
+    // so the refusal says only why.
+    alpha
+        .create_with("loose", resume_spec(false, None), CreatingVerb::Task)
         .await;
     alpha.stop("agent").await;
     alpha.stop("job").await;
+    alpha.stop("loose").await;
     let hosts = [alpha.host.clone()];
 
-    for verb in [AttachVerb::BoxAttach, AttachVerb::BoxResume] {
+    for verb in [
+        AttachVerb::BoxAttach,
+        AttachVerb::BoxResume,
+        AttachVerb::BoxResumeDetached,
+    ] {
         let (message, code) = refused_by(verb, &hosts, Some("agent"), None).await;
         assert_eq!(code, 2, "{verb:?}: {message}");
         assert_eq!(
             message,
-            "agent has no terminal to resume.\nRestart it with min box restart agent."
+            "agent has no terminal, so it cannot resume.\nRestart it with min box restart agent."
         );
-        let (message, code) = refused_by(verb, &hosts, Some("job"), None).await;
+        let (message, code) = refused_here(verb, &hosts, Some("job"), &alpha.scope()).await;
         assert_eq!(code, 2, "{verb:?}: {message}");
         assert_eq!(
             message,
-            "job has no terminal to resume.\nRun it again with min box run <entry>."
+            "job has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
+        );
+        let (message, code) = refused_by(verb, &hosts, Some("loose"), None).await;
+        assert_eq!(code, 2, "{verb:?}: {message}");
+        assert_eq!(message, "loose has no terminal, so it cannot resume.");
+        // From outside the box's project, the hint runs the box's own entry
+        // with -C, not an entry of the same name where the command runs.
+        let (message, _) = refused_by(verb, &hosts, Some("job"), None).await;
+        assert_eq!(
+            message,
+            format!(
+                "job has no terminal, so it cannot resume.\nRun it again with min box run job \
+                 --name <new-name> -C {}.",
+                alpha.scope().as_str()
+            )
         );
     }
 
@@ -18764,11 +19155,14 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
     let running = alpha.create("job-b", Some(true)).await;
     rename_stored_record(&state, running, "job");
     let id = job.to_string();
-    let (message, code) = refused_by(AttachVerb::BoxResume, &hosts, Some(&id), None).await;
+    let (message, code) =
+        refused_here(AttachVerb::BoxResume, &hosts, Some(&id), &alpha.scope()).await;
     assert_eq!(code, 2, "{message}");
     assert_eq!(
         message,
-        format!("{id} has no terminal to resume.\nRun it again with min box run <entry>.")
+        format!(
+            "{id} has no terminal, so it cannot resume.\nRun it again with min box run job --name <new-name>."
+        )
     );
     assert_eq!(address_state(&alpha.host, "agent").await, "stopped");
     assert_eq!(shown_record(&alpha.host, job).await.state, "stopped");
@@ -18950,10 +19344,7 @@ async fn session_attach_non_pty_reports_box_attach_refusal() {
     );
     assert_eq!(
         stopped,
-        (
-            "worker has no terminal to resume.\nRun it again with min box run <entry>.".to_owned(),
-            2
-        )
+        ("worker has no terminal, so it cannot resume.".to_owned(), 2)
     );
 }
 
@@ -24399,7 +24790,7 @@ async fn retained_box_management_end_to_end() {
     let mut asked = Vec::new();
     let mut out = Vec::new();
     let restarted =
-        cmd::restart_box_on_hosts_with(hosts(), &mut out, "api", async |_client, request| {
+        cmd::restart_box_on_hosts_with(hosts(), &mut out, "api", None, async |_client, request| {
             asked.push(request.id);
             Ok(Errorable::Ok(RestartBoxResponse::Restarted {
                 was_running: true,
@@ -25852,12 +26243,19 @@ async fn start_attach_resume_end_to_end() {
     // `resume_non_pty_box_exit2_hint_by_lifetime` covers a box that runs
     // until stopped, which no verb creates.
     alpha
-        .create_with("job", resume_spec(false, None), CreatingVerb::Task)
+        .create_with(
+            "job",
+            resume_spec_for(false, None, "job"),
+            CreatingVerb::Task,
+        )
         .await;
     alpha.stop("job").await;
-    for (address, next) in [("job", "Run it again with min box run <entry>.")] {
+    for (address, next) in [(
+        "job",
+        "Run it again with min box run job --name <new-name>.",
+    )] {
         for verb in [AttachVerb::BoxAttach, AttachVerb::BoxResume] {
-            let (message, code) = refused_by(verb, &hosts(), Some(address), None).await;
+            let (message, code) = refused_here(verb, &hosts(), Some(address), &alpha.scope()).await;
             ran.push(
                 &format!("min {} {address}", verb.name()),
                 b"",
@@ -25867,7 +26265,7 @@ async fn start_attach_resume_end_to_end() {
             assert_eq!(code, 2, "{ran}");
             assert_eq!(
                 message,
-                format!("{address} has no terminal to resume.\n{next}"),
+                format!("{address} has no terminal, so it cannot resume.\n{next}"),
                 "{ran}"
             );
         }

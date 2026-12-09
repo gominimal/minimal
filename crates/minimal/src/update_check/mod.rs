@@ -10,8 +10,9 @@
 //!   --background` and goes on at once. The parent never waits on the
 //!   network: the notice lands on a later command, which a daily cadence
 //!   tolerates.
-//! - The child makes one `GET {endpoint}/<channel>/<key>?os&arch&install&id`
-//!   with a [`REQUEST_BUDGET`] and no retry, writes the answer into the
+//! - The child makes one
+//!   `GET {endpoint}/<channel>/<key>?os&arch&install[&origin]&id` with a
+//!   [`REQUEST_BUDGET`] and no retry, writes the answer into the
 //!   state file, and always exits 0. A 404, a timeout or an offline host
 //!   produce no output.
 //! - "Up to date" is `latest == key`, the key this build was installed from
@@ -63,7 +64,9 @@ mod tests;
 
 pub use notice::{disclosure, disclosure_due, notice, notice_due};
 use request::spawn_background;
-pub use request::{USER_AGENT, answer_line, cmd_update_check, fetch_latest, request_url};
+pub use request::{
+    USER_AGENT, answer_line, cmd_update_check, dry_run_lines, fetch_latest, request_url,
+};
 pub use state::{
     Install, State, acquire_lock, build_key, due, now_secs, read_install, read_state,
     record_answer, record_notified, release_lock, valid_field, valid_install_id, write_state,
