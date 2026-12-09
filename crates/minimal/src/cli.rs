@@ -1432,7 +1432,8 @@ pub struct BoxExecArgs {
 
 /// Why `min box exec` ran no command in the box: `-t` without a terminal
 /// (exit 2), the box is not running or stopped before the command started
-/// (BOX-149, exit 2), its spec turns exec off (BOX-153, exit 5), or the
+/// (BOX-149, exit 2), the box was removed before the command started (exit
+/// 4), its spec turns exec off (BOX-153, exit 5), or the
 /// box's network rules could not be applied to the command (NET-079, exit
 /// 5). `target` is the box as the user named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1472,6 +1473,12 @@ pub enum BoxExecRefusal {
         /// `min box resume --detach` starts it (BCLI-053).
         resumable: bool,
     },
+    /// The box was removed before the command started, as the exec
+    /// raced its removal (#4099). Exit 4.
+    RemovedBeforeStart {
+        /// The box as the user named it.
+        target: String,
+    },
     /// The box's host could not apply the box's network rules to the
     /// command, so the command never started. Exit 5.
     NetworkRulesNotApplied {
@@ -1491,6 +1498,8 @@ impl BoxExecRefusal {
             Self::NoTerminal { .. } | Self::NotRunning { .. } | Self::StoppedBeforeStart { .. } => {
                 2
             }
+            // The box is gone: not found, as for a box `min box rm` removed.
+            Self::RemovedBeforeStart { .. } => 4,
             Self::ExecDisabled { .. }
             | Self::SpecUnreadable { .. }
             | Self::NetworkRulesNotApplied { .. } => 5,
@@ -1506,6 +1515,7 @@ impl BoxExecRefusal {
             Self::ExecDisabled { .. } => "exec disabled",
             Self::SpecUnreadable { .. } => "spec unreadable",
             Self::StoppedBeforeStart { .. } => "stopped before start",
+            Self::RemovedBeforeStart { .. } => "removed before start",
             Self::NetworkRulesNotApplied { .. } => "network rules not applied",
         }
     }
@@ -1544,6 +1554,9 @@ impl std::fmt::Display for BoxExecRefusal {
             Self::StoppedBeforeStart { target, resumable } => {
                 write!(f, "{target} stopped before the command started.")?;
                 write_resume_hint(f, target, *resumable)
+            }
+            Self::RemovedBeforeStart { target } => {
+                write!(f, "{target} was removed before the command started.")
             }
             Self::NetworkRulesNotApplied { target, cause } => write!(
                 f,
@@ -1672,6 +1685,20 @@ impl BoxExecTimedOut {
                 "The command in {target} ran for longer than its timeout of {secs}s and was stopped."
             ),
             hint: "Run the command again with a longer --timeout.".to_string(),
+        }
+    }
+
+    /// `min box exec` in `target` with `--timeout`, when the box's host did
+    /// not take the command within `secs` seconds (#4099). The command did
+    /// not start, so the text does not say it ran.
+    #[must_use]
+    pub fn unanswered(target: &str, secs: u64) -> Self {
+        Self {
+            message: format!(
+                "min stopped waiting for {target} after the command's timeout of {secs}s, \
+                 because the box's host did not answer."
+            ),
+            hint: format!("Run `min box show {target}` to see the box."),
         }
     }
 
