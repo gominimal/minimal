@@ -7934,6 +7934,62 @@ fn a_runs_failed_setup_step_exits_125() {
     );
 }
 
+/// BOX-160: a start's box whose spec runs a command with a terminal starts
+/// that argv on the terminal, not on pipes. Its program is held at the gate
+/// that opens once the box is on the switch, as any argv's is. A hook launch
+/// of the same box holds the shell, so the command does not start before
+/// the activate hooks end. Its failed setup keeps the sandbox's status, and
+/// no task patch is read for it.
+#[test]
+fn a_launch_runs_a_command_on_the_terminal_when_the_spec_has_one() {
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let spec = Arc::new(BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            entry: "dev",
+            run: Some(vec![
+                "bash".to_string(),
+                "--noprofile".to_string(),
+                "-l".to_string(),
+            ]),
+            terminal: true,
+            ..mfile::spec::EntrySource::default()
+        },
+        SpecFlags::default(),
+    ));
+    let launch = |for_hooks: bool| LaunchSpec {
+        spec: Some(spec.clone()),
+        for_hooks,
+    };
+    let entrypoint = launch(false).entrypoint().unwrap();
+    assert_eq!(
+        entrypoint,
+        LaunchEntrypoint::Argv {
+            program: "/usr/bin/bash".to_string(),
+            args: vec!["--noprofile".to_string(), "-l".to_string()],
+        }
+    );
+    assert!(!launch(false).runs_on_pipes(&entrypoint), "on the terminal");
+    assert!(releases_after_attach(&entrypoint));
+    assert!(gates_program_start(NetworkMode::OwnIp, &entrypoint, false));
+    assert_eq!(launch(false).unstarted_program_code(&entrypoint), None);
+    assert_eq!(
+        launch(true).entrypoint().unwrap(),
+        LaunchEntrypoint::Shell,
+        "a hook launch holds the shell"
+    );
+    // The same argv with no terminal is a run's, on pipes.
+    let mut run = (*spec).clone();
+    run.pty_enabled = false;
+    let on_pipes = LaunchSpec {
+        spec: Some(Arc::new(run)),
+        for_hooks: false,
+    };
+    assert!(on_pipes.runs_on_pipes(&entrypoint));
+    assert_eq!(on_pipes.unstarted_program_code(&entrypoint), Some(125));
+}
+
 /// What a box's argv entrypoint on pipes gets: the grant's sealed value, the
 /// proxy variables, the trust store's variables and the git helper pairs, as
 /// the box's login shell gets them. A run variable of a name the connection

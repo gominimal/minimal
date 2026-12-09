@@ -384,9 +384,21 @@ A session entry applies these keys:
 | `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
 
 A session box always has a terminal, and its first process is its login
-shell. A start refuses an entry that sets an action key of a task, such as
-`exec` or `bash`, with exit code 2. A session ignores the other keys that
-only a [task](./tasks.md) reads.
+shell, unless the entry sets an action key of a task: `exec`, `bash` or
+`echo`. The box then runs that command on its terminal as its first
+process, in place of the shell, and ends when the command exits, as it ends
+when the shell exits:
+
+```toml
+[sessions.dev]
+exec = "bash --noprofile -l"
+```
+
+The command starts at the first attach, after the `on_activate` hooks end.
+It keeps the `TERM` it starts with, because the shell's per-attach refresh
+of `TERM` does not reach it. `SHELL` does not change the command. A
+session ignores the other keys that only a [task](./tasks.md) reads, and
+`min task run` refuses the entry, because it has a terminal.
 
 `min box spec <name>` shows every value of the entry and the layer that set
 it.
@@ -475,9 +487,9 @@ run when a more specific table sets `mode = "none"`, or when the run uses
 the task expands from, `[defaults]` included, and the task's own table wins.
 A `lifetime` other than `until_complete` in any of those layers refuses the
 task's run with exit code 2, before any box exists. To start the entry with
-`min box start <entry>` instead, remove its run command and set
-`pty_enabled = true` in its own table, where its type allows a terminal. To
-run it, set
+`min box start <entry>` instead, which runs its command on the box's
+terminal, set `pty_enabled = true` in its own table, where its type allows a
+terminal. To run it, set
 `lifetime = "until_complete"` in the task's own table, or remove `lifetime`
 from each layer that sets another value.
 `min box start` refuses an entry of another built-in type, or of a type

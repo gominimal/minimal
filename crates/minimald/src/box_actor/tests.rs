@@ -18682,6 +18682,132 @@ async fn until_complete_ends_on_entrypoint_return_without_client_plain_exec_keep
     assert!(again.same_host(&host), "the hook shell, not a new launch");
 }
 
+/// The spec of a start's box of the entry `dev` that runs `argv` on its
+/// terminal (BOX-160).
+fn terminal_command_spec(argv: &[&str]) -> mfile::spec::BoxSpec {
+    mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource {
+            entry: "dev",
+            run: Some(argv.iter().map(ToString::to_string).collect()),
+            terminal: true,
+            ..mfile::spec::EntrySource::default()
+        },
+        mfile::spec::SpecFlags::default(),
+    )
+}
+
+/// Creates and finalizes a start's box of `spec` whose activate hook
+/// touches `marker`, and returns its id and the launches so far.
+async fn finalize_terminal_command_box_with_hook(
+    client: &mut TestClient,
+    spec: &mfile::spec::BoxSpec,
+    marker: &std::path::Path,
+) -> (SessionId, usize) {
+    use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
+    let mut req = crate::test_harness::create_session_req("dev", "/tmp");
+    req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+    req.spec = Some(serde_json_lenient::to_value(spec).expect("a spec serializes"));
+    let id = client.call::<CreateSession>(&req).await.unwrap().id;
+    crate::test_harness::unwrap_ready(
+        client
+            .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
+                session_id: id,
+                contribution: contribution_with_hook(boxes::wire::primitives::WireLifecycleHook {
+                    on_activate: Some(inline(marker_body(marker))),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap(),
+    );
+    finalize_session(client, id).await;
+    assert!(marker.exists(), "the activate hook launched the box");
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert!(
+        launches.last().is_some_and(|launch| launch.for_hooks),
+        "the box holds a hook shell: {launches:?}"
+    );
+    (id, launches.len())
+}
+
+// BOX-160: a start's box that runs a command on its terminal and holds a
+// shell for its activate hooks replaces that shell at the first attach, so
+// the command, not the shell, is what the attach starts, and only after the
+// hooks ended. A box with a login shell keeps the shell's own rule
+// (`a_hook_launched_shell_takes_the_attaching_terminals_term`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_its_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, before) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
+
+    let _channel = client.open_shell_with_term(id, "xterm-256color").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let launches = loop {
+        let launches = crate::box_actor::launch_spec_seam::observed(id);
+        if launches.len() > before || tokio::time::Instant::now() > deadline {
+            break launches;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        launches.len(),
+        before + 1,
+        "the attach launched the box once more: {launches:?}"
+    );
+    let launch = launches.last().expect("a launch");
+    assert!(!launch.for_hooks, "the attach's launch is no hook launch");
+    assert!(
+        matches!(
+            launch.entrypoint(),
+            Ok(crate::box_runtime::LaunchEntrypoint::Argv { .. })
+        ),
+        "the attach starts the box's command: {launch:?}"
+    );
+}
+
+// BOX-160: a plain exec on such a box, before any attach, replaces the hook
+// shell too, so a later attach finds the box's command, never a shell that
+// the attach would release. A task box keeps its hook shell for a plain
+// exec (`until_complete_ends_on_entrypoint_return_without_client_plain_exec_keeps_the_hook_shell`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_exec_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_its_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, before) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
+
+    let manager = server.state.sessions_manager().await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    let host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("a plain exec takes the box's command");
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert_eq!(launches.len(), before + 1, "{launches:?}");
+    assert!(
+        launches.last().is_some_and(|launch| !launch.for_hooks),
+        "the exec launched the box's command: {launches:?}"
+    );
+    let again = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("a second plain exec takes the same host");
+    assert!(
+        again.same_host(&host),
+        "the command's host, not a new launch"
+    );
+}
+
 // BOX-038, T43: the entrypoint of an `until_complete` box returns, and its
 // host's mailbox closes, but the loop's exit does not come within the
 // settle wait. An exec queued beside it is refused as a box in the wrong

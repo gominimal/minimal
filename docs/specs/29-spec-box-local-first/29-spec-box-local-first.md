@@ -59,11 +59,11 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile typeless_entry_spec_names_box_type_and_root
     verify: cargo nextest run -p minimald create_records_box_type_and_root_for_typeless_entry
-  - IF a start's received spec runs a command or sets `io.pty_enabled` to `false`, or a run's received spec sets `io.pty_enabled` to `true`, runs no command, or sets `box.lifetime` to `until_stopped`, THEN THE SYSTEM SHALL refuse the creation with exit 3, naming the attribute that the verb does not admit and, where the other verb admits the spec, the command that creates it, and file no record.
+  - IF a start's received spec sets `io.pty_enabled` to `false`, or a run's received spec sets `io.pty_enabled` to `true`, runs no command, or sets `box.lifetime` to `until_stopped`, THEN THE SYSTEM SHALL refuse the creation with exit 3, naming the attribute that the verb does not admit and, where the other verb admits the spec, the command that creates it, and file no record. A start's spec that runs a command and sets `io.pty_enabled` to `true` SHALL be admitted (BOX-245).
     tier:   T0
     verify: cargo nextest run -p minimald create_refuses_a_spec_whose_attributes_break_the_verb
     verify: cargo nextest run -p minimald verb_attribute_refusal_reply_carries_exit_code
-    <!-- unwanted; the check reads the spec's attributes, never its type, so it holds for every box and a setting carries the difference between a start and a run. A spec stored with no `[execution]` runs the command its root implies, so a run admits a `task` spec from an earlier client. -->
+    <!-- unwanted; the check reads the spec's attributes, never its type, so it holds for every box and a setting carries the difference between a start and a run. A spec stored with no `[execution]` runs the command its root implies, so a run admits a `task` spec from an earlier client. The terminal is the difference: a start's box has one, whatever it runs on it, and a run's box has none. A daemon that predates the command on a terminal refuses such a spec from a newer client with this refusal's exit 3. -->
   - IF a received spec does not set `io.pty_enabled` THEN THE SYSTEM SHALL refuse the creation with exit 3 and file no record.
     tier:   T0
     verify: cargo nextest run -p minimald create_refuses_a_spec_whose_attributes_break_the_verb
@@ -510,10 +510,12 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile pty_enabled_against_built_in_root_exit3
     verify: cargo nextest run -p minimal pty_enabled_against_built_in_root_refused_by_start_and_box_spec
-  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry setting a run command or no `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. `min box spec` SHALL NOT apply this check: it renders the spec of the verb the entry's run command selects, a run where the entry sets one, else a start, whether or not that verb would admit the entry.
+  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry without `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. A start's entry that sets a run command and `pty_enabled = true` fits the start (BOX-245). `min box spec` SHALL NOT apply this check: it renders the spec of the verb the entry's run command selects, a run where the entry sets one, else a start, whether or not that verb would admit the entry.
     tier:   T0
     verify: cargo nextest run -p minimal start_refuses_entry_with_run_command_exit2_hints_box_run
     verify: cargo nextest run -p minimal start_refuses_entry_without_terminal_exit2
+    verify: cargo nextest run -p minimal bare_min_starts_a_picked_session_entry_with_a_run_command
+    verify: cargo nextest run -p mfile create_verb_mismatch_order
     verify: cargo nextest run -p minimal run_refuses_entry_without_run_command_exit2
     verify: cargo nextest run -p minimal run_refuses_until_stopped_entry_exit2
     verify: cargo nextest run -p minimal box_spec_renders_an_entry_its_verb_would_refuse
@@ -713,6 +715,19 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     none
   verify:   none, the launch path is shared by construction and BOX-243's run sub-requirement pins the variables
   <!-- ubiquitous; a task box is a box, not a box nested in another, so its command gets what the box holds: on a VM-backed host with `host_ip` egress, the sealed token, the proxy root certificate and the steering. A native host has no proxy, so it delivers none of them -->
+  - WHEN a start creates a box from an entry whose own table sets an action key (`exec`, `bash` or `echo`) and whose expanded `pty_enabled` is `true` THE SYSTEM SHALL store the action's argv, resolved as a run resolves a task's with no arguments, as the spec's `execution.exec` with `io.pty_enabled = true`, and SHALL start that argv on the box's terminal as the box's first process in place of the login shell. The box SHALL keep the settings of a box with a terminal: its `env_vars`, `patches` and `network.bep` from every layer, and its lifecycle hooks.
+    tier:   T0
+    verify: cargo nextest run -p mfile from_entry_puts_a_run_command_on_a_terminal_only_when_asked
+    verify: cargo nextest run -p minimal dashboard_create_starts_an_entry_with_a_run_command_on_its_terminal
+    verify: cargo nextest run -p minimald a_launch_runs_a_command_on_the_terminal_when_the_spec_has_one
+    <!-- event-driven; the architecture's Box Spec example sets `[execution] exec = "bash --noprofile -l"` (architecture.md, the `[execution]` table), and its type table constrains only `pty_enabled` for `session`, so `exec` is an ordinary key of a session. `SHELL` does not choose a custom shell: the box host starts only the shells it knows. The command runs where the shell would have run, so it keeps the `TERM` it started with across a later attach: the per-attach refresh of `TERM` is a shell rc hook. Interim, as BoxSpec's builder is (#2410): the terminal is read from the entry's expanded attributes. -->
+  - WHILE a box that runs a command on its terminal holds the shell its activate hooks ran in THE SYSTEM SHALL replace that shell with the box's command at the first attach or exec, so the command starts only after the activate hooks end and never as the shell. IF the box holds a host-side row (NET-138) that the VM host daemon does not confirm stands THEN THE SYSTEM SHALL refuse the attach or the exec, start nothing and keep the box's state.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_attach_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_its_terminal
+    <!-- state-driven; a shell held at the start gate for the hooks would otherwise start at the attach that releases it, and the command would never run. A task run already replaces that shell with its entrypoint, rejoining a standing row (#3077); this is the same replacement for a command on a terminal -->
+  - WHEN the command a box runs on its terminal exits THE SYSTEM SHALL end the box as it ends a box whose login shell exits (BOX-038), recording the command's exit code. No task run SHALL relay such a box, and no launch of it SHALL mount a task's `patch` table.
+    tier:   T0
+    verify: cargo nextest run -p minimald a_command_on_a_terminal_is_no_task_entrypoint
   - WHEN the box host reads a session box's stored spec that predates run commands THE SYSTEM SHALL start the box's login shell.
     tier:   T0
     verify: cargo nextest run -p mfile spec_carries_entrypoint_lifetime_and_terminal_flag
@@ -735,13 +750,13 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald a_task_launch_mounts_its_tasks_own_patch_table
     verify: cargo nextest run -p minimald a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does
     <!-- event-driven; interim, beside BCLI's refusal of a type's `env_vars` and `patches` for a task: a task takes both from its own entry table, and the stored spec does not carry the task's patches, so the box host reads the table from the box's copy of the file. Anything in the box can edit that copy, and no policy judged it, so the host mounts only paths under the box's home. The launch decides from the run entrypoint, never from the Box Type -->
-  - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 2 before it creates a box. The refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it. WHERE no type of the entry's chain fixes `pty_enabled`, it SHALL name the changes that let `min box start <entry>` start the entry. These are removing the run command from the entry's own table and setting `pty_enabled = true` there. It SHALL offer only a change to `minimal.toml` that clears the refusal.
+  - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 2 before it creates a box. The refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it. WHERE no type of the entry's chain fixes `pty_enabled`, it SHALL name the change that lets `min box start <entry>` start the entry, which runs the command on the box's terminal: setting `pty_enabled = true` in the entry's own table. It SHALL offer only a change to `minimal.toml` that clears the refusal.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_lifetime_other_than_until_complete
     verify: cargo nextest run -p minimal task_run_takes_an_unset_or_until_complete_lifetime
     verify: cargo nextest run -p minimal task_run_with_another_lifetime_creates_no_box
     verify: cargo nextest run -p minimal run_refuses_until_stopped_entry_exit2
-    <!-- unwanted; the architecture's `min box run` paragraph refuses a run of an entry that `run` cannot take with exit 2. A start refuses an entry that sets a run command (BOX-160), so a bare hint naming `min box start` would lead to a second refusal. The hint names the two changes that make a start admit the entry, and the entry's own table ranks above every other layer, so the changes there decide. A type that fixes `pty_enabled = false` admits no start, so that refusal gives no hint. The run's attribute check (BOX-160) gives this refusal, so one rule and one text cover the lifetime. A run ends with its command, and the box host ends a box with its command only under `until_complete` (BOX-038). A run's spec comes from the whole expansion, so `[defaults]`, `[defaults.<type>]` or a type's defaults can give a task another lifetime, and its box would outlive the command the run waits for. Setting `until_complete` in the entry's own table always clears the refusal, because every other layer of the file ranks under the entry. Removing the key from the named table clears it only when no other layer sets another lifetime -->
+    <!-- unwanted; the architecture's `min box run` paragraph refuses a run of an entry that `run` cannot take with exit 2. A start refuses an entry without `pty_enabled = true` (BOX-160), so a bare hint naming `min box start` would lead to a second refusal. The hint names the change that makes a start admit the entry, and the entry's own table ranks above every other layer, so the change there decides. A type that fixes `pty_enabled = false` admits no start, so that refusal gives no hint. The run's attribute check (BOX-160) gives this refusal, so one rule and one text cover the lifetime. A run ends with its command, and the box host ends a box with its command only under `until_complete` (BOX-038). A run's spec comes from the whole expansion, so `[defaults]`, `[defaults.<type>]` or a type's defaults can give a task another lifetime, and its box would outlive the command the run waits for. Setting `until_complete` in the entry's own table always clears the refusal, because every other layer of the file ranks under the entry. Removing the key from the named table clears it only when no other layer sets another lifetime -->
 
 - **BOX-168** THE SYSTEM SHALL supply `loadout_mode = "open"` as the type default of the `session` and `box` built-in roots.
   tier:     T0
