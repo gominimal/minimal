@@ -779,7 +779,9 @@ fn version_skew_message_names_both_builds_the_recovery_and_the_override() {
 }
 
 /// A request only an older `min` sends is refused with the skew lead and
-/// the stop steps, and without the override, which the daemon cannot honour.
+/// the build of `min` that can run the command. It leaves out the
+/// override, which the daemon cannot honour, and the host stop steps, which
+/// can restart the same daemon.
 #[test]
 fn the_older_client_refusal_leaves_out_the_override() {
     assert_eq!(
@@ -787,11 +789,8 @@ fn the_older_client_refusal_leaves_out_the_override() {
         "This min is an older build, and the running minimald is 0.8.1. \
          The two work together only when they come from the same build. \
          A command run across two builds can fail partway through and remove what it created. \
-         Run `min host list` to find the host. \
-         Run `min host stop <host>` to stop each running box on that host and then its daemon. \
-         If the daemon does not stop, run `min host stop <host> --force`, which force-stops each \
-         box and then the daemon. \
-         Then run this command again."
+         This minimald no longer serves the request this min sent. \
+         Only a min of build 0.8.1 can run this command."
     );
 }
 

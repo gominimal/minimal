@@ -200,13 +200,16 @@ pub const OLDER_CLIENT: &str = "an older build";
 /// The daemon's refusal of a request only a `min` of an older build sends,
 /// such as a task run from before T43 ([`exec::ExecParseError::OlderClient`]).
 /// The daemon is `daemon`. The skew override does not apply: the daemon no
-/// longer serves the request, so the text leaves the override out.
+/// longer serves the request, so the text leaves the override out. The
+/// stop steps are left out too: a restart can start the same daemon, and
+/// only a `min` of the daemon's build can send the request this daemon
+/// serves. No `min` command updates `min` itself, so the text names none.
 #[must_use]
 pub fn older_client_skew_message(daemon: &str) -> String {
     format!(
-        "{} {} Then run this command again.",
+        "{} This minimald no longer serves the request this min sent. \
+         Only a min of build {daemon} can run this command.",
         version_skew_lead(OLDER_CLIENT, daemon, None),
-        version_skew_stop_steps(None),
     )
 }
 
