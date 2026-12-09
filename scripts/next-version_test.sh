@@ -402,17 +402,17 @@ git -C "$repo" merge -q -s ours -m "chore: merge v0.7.5 back" release/0.7.x
 expect 1 "is not on the 0.7 release line" \
     "lines: main cannot drop back after an ours merge of an old-line release" -- check 0.7.6
 
-# git's version sort puts rc10 above rc2; SemVer compares "rc10" and "rc2" as
-# strings, so rc2 is the newer tag.
+# git's version sort puts rc10 above rc2, SemVer puts it below. The newest tag
+# stays git's first, as on every other line, and an equal tag is refused.
 repo="$root/rcsort"
 git init -q "$repo"
 commit "chore: initial" v0.7.0
 commit "chore: cut rc2" v0.8.0-rc2
 commit "chore: cut rc10" v0.8.0-rc10
-expect 1 "not strictly greater than the newest tag v0.8.0-rc2 on line 0.8" \
+expect 1 "package.version 0.8.0-rc2 equals the existing tag v0.8.0-rc2" \
     "lines: an existing rc tag fails when a two-digit rc sorts above it" -- check 0.8.0-rc2
-expect 0 "is greater than the newest tag v0.8.0-rc2 on line 0.8" \
-    "lines: the line's newest tag is the SemVer newest" -- check 0.8.0-rc3
+expect 0 "is greater than the newest tag v0.8.0-rc10 on line 0.8" \
+    "lines: the next two-digit rc passes as before" -- check 0.8.0-rc11
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

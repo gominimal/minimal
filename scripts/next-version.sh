@@ -33,9 +33,9 @@
 #   1. strictly greater than the newest v* tag on its own X.Y line, the line
 #      of package.version's core (pre-release tags included: after
 #      `v0.6.0-rc1` is cut, `0.6.0-rc1` must become `0.6.0-rc2` or `0.6.0`).
-#      A line with no tag yet compares against the newest tag overall. A tag
-#      equal to package.version is always on its line, so an existing tag is
-#      always refused;
+#      A line with no tag yet compares against the newest tag overall. "Newest"
+#      is git's version order, so package.version must also equal no tag on
+#      its line;
 #   2. when any tag is on a line above package.version's, the rev must be on
 #      package.version's line: the newest tag it reaches (pre-release tags
 #      included) is on that line, and its history shared with the newest tag
@@ -352,14 +352,14 @@ case "$MODE" in
         is_semver "$package_version" || die "package.version '$package_version' in $CARGO_TOML is not SemVer"
 
         line="$(line_of "$package_version")"
-        # The SemVer maximum, not git's first: git's version sort ranks
-        # `-rc10` above `-rc2`, SemVer ranks it below.
-        line_tag=""
+        # The newest is git's first, which can rank below package.version
+        # under SemVer while an older tag equals it (`-rc10` sorts above
+        # `-rc2`), so every tag on the line is also checked for equality.
+        line_tag="" equal_tag=""
         while IFS= read -r t; do
             [ "$(line_of "${t#v}")" = "$line" ] || continue
-            if [ -z "$line_tag" ] || [ "$(semver_cmp "${t#v}" "${line_tag#v}")" = gt ]; then
-                line_tag="$t"
-            fi
+            [ -n "$line_tag" ] || line_tag="$t"
+            if [ "$(semver_cmp "$package_version" "${t#v}")" = eq ]; then equal_tag="$t"; fi
         done < <(semver_tags)
         if [ -n "$line_tag" ]; then
             against="the newest tag $line_tag on line $line"
@@ -369,6 +369,9 @@ case "$MODE" in
         cmp_tag="${line_tag:-$newest_tag}"
         if [ "$(semver_cmp "$package_version" "${cmp_tag#v}")" != gt ]; then
             die "package.version $package_version is not strictly greater than $against — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
+        fi
+        if [ -n "$equal_tag" ]; then
+            die "package.version $package_version equals the existing tag $equal_tag — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
         fi
         reach_tag="$(semver_tags --merged "$REV" | sed -n '1p' || true)"
         # A branch that forked from the newer line's history after this line's
