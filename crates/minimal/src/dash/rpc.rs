@@ -1214,7 +1214,16 @@ fn put_picked_entry_with(
     // The pick `min session start` makes: a typed entry the project does
     // not declare as a session is refused, and no entry picks one.
     let entries = crate::project_entries(&dir)?;
-    let entry = crate::pick_session_start_entry(&entries, picked.name.as_deref())?.name;
+    let picked_entry = crate::pick_session_start_entry(&entries, picked.name.as_deref())?;
+    // BOX-160: the entry's attributes must fit a start, as for `min session
+    // start`. The refusal names the dashboard, where the person started it.
+    crate::refuse_entry_verb(
+        crate::project_file_bytes(&dir)?.as_deref(),
+        &picked_entry,
+        mfile::spec::CreateVerb::Start,
+        "The dashboard",
+    )?;
+    let entry = picked_entry.name;
     // The form's mode acts as `--network`, so it would replace the entry's
     // `network.mode`. An entry whose declared mode differs is refused, and
     // the request gets no spec and no expansion. This refusal is interim. It
@@ -2259,10 +2268,7 @@ mod tests {
                 overrides: crate::StartOverrideArgs::default(),
             };
             let crate::StartPlan::Session { options, .. } =
-                crate::plan_start(&start, &entries, false).unwrap()
-            else {
-                panic!("{entry:?} is a session entry");
-            };
+                crate::plan_start(&start, &entries, false).unwrap();
             let mut started = blank();
             crate::put_session_entry(
                 &mut started,
@@ -2526,10 +2532,7 @@ mod tests {
             overrides: crate::StartOverrideArgs::default(),
         };
         let crate::StartPlan::Session { options, .. } =
-            crate::plan_start(&start, &entries, false).unwrap()
-        else {
-            panic!("dev is a session entry");
-        };
+            crate::plan_start(&start, &entries, false).unwrap();
         let mut args = crate::cli::ActivateArgs::unflagged();
         let flags = crate::flag_network_overrides(&args).unwrap();
         let checks = crate::check_project(
@@ -2685,6 +2688,23 @@ mod tests {
         );
         assert!(request.spec.is_some());
         assert!(contribution.entry.is_some());
+    }
+
+    /// BOX-160: a session entry that sets a run command is refused, as
+    /// `min session start` refuses it, before the request gets a spec.
+    #[test]
+    fn dashboard_create_refuses_an_entry_with_a_run_command() {
+        let (result, request, contribution) =
+            dashboard_request_for_entry_with("bash = \"make\"\n", NetworkMode::HostNet);
+        let error = result.expect_err("an entry with a run command is refused");
+        assert_eq!(
+            format!("{error:#}"),
+            "Cannot start dev. `[sessions.dev]` in minimal.toml sets `bash`, a run command. \
+             The dashboard starts only an entry with no run command. Remove `bash` from \
+             `[sessions.dev]`."
+        );
+        assert!(request.spec.is_none());
+        assert!(contribution.entry.is_none());
     }
 
     /// An entry whose `network.mode` differs from the form's mode is

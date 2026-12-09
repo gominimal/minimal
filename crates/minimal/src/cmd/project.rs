@@ -940,6 +940,11 @@ pub(crate) fn append_entry_text(
         })?;
     let mut table = Table::new();
     table.insert("type", value(box_type));
+    // The type `box` sets no terminal, and `min box start` admits only an
+    // entry with one, so the entry states it.
+    if box_type == boxes::UNTYPED_BOX_TYPE {
+        table.insert("pty_enabled", value(true));
+    }
     boxes.insert(entry, Item::Table(table));
     Ok(doc.to_string())
 }
