@@ -320,6 +320,55 @@ pub fn record_box_id(id: &str) {
     }
 }
 
+/// The golden files that pin the bytes of the machine modes (gominimal/minimal#4006).
+///
+/// Each file under `crates/minimal/tests/fixtures/json/` holds what one
+/// `-o json` or `-o jsonl` rendering writes for a fixed input, byte for byte.
+/// A change to human text never touches them, so a test that fails here
+/// means a change reached the machine output. To pin another rendering, add
+/// a test that renders it from a fixed input and calls [`assert_fixture`]
+/// with a new file name, then run it once with `MIN_BLESS_JSON_FIXTURES=1`
+/// to write the file. Blessing an existing file is a schema change and
+/// needs its own review.
+#[cfg(test)]
+pub(crate) mod json_fixtures {
+    use std::path::PathBuf;
+
+    /// The variable that writes a missing or changed fixture instead of
+    /// failing.
+    pub(crate) const BLESS_VAR: &str = "MIN_BLESS_JSON_FIXTURES";
+
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/json")
+            .join(name)
+    }
+
+    /// Assert that `actual` is byte-identical to the fixture `name`.
+    pub(crate) fn assert_fixture(name: &str, actual: &[u8]) {
+        let path = path(name);
+        if std::env::var_os(BLESS_VAR).is_some_and(|v| !v.is_empty()) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, actual).unwrap();
+            return;
+        }
+        let expected = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}. Run the test with {BLESS_VAR}=1 to write a new fixture.",
+                path.display()
+            )
+        });
+        assert!(
+            expected == actual,
+            "the machine output changed; {} no longer matches.\n\
+             --- expected\n{}\n--- actual\n{}",
+            path.display(),
+            String::from_utf8_lossy(&expected),
+            String::from_utf8_lossy(actual),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +525,22 @@ mod tests {
             assert_eq!(value["hint"], hint);
             assert_eq!(error_line(&failure).unwrap(), text.trim_end());
         }
+    }
+
+    /// gominimal/minimal#4006: the `min/v1/error` line of a failed
+    /// machine-mode run, byte for byte, with and without a hint.
+    #[test]
+    fn json_output_fixture_error_object() {
+        let mut err = Vec::new();
+        for hint in ["Run min box list --all to list every box.", ""] {
+            let failure = crate::MachineModeFailure::new(
+                "not_found",
+                "No box named web.".into(),
+                hint.into(),
+            );
+            write_error(&mut err, &failure).unwrap();
+        }
+        json_fixtures::assert_fixture("error.jsonl", &err);
     }
 
     /// A grant renders as its reference, never its source's value.
