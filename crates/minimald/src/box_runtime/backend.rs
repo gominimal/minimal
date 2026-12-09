@@ -275,7 +275,10 @@ pub(super) fn read_init_end_signal(path: &std::path::Path) -> Option<i32> {
     file.take(INIT_END_REPORT_MAX)
         .read_to_string(&mut report)
         .ok()?;
-    report.trim().strip_prefix("signal ")?.parse().ok()
+    let signal: i32 = report.trim().strip_prefix("signal ")?.parse().ok()?;
+    // Only a signal Linux has: a number the box made up never stands in
+    // for the program's exit code.
+    (1..=libc::SIGRTMAX()).contains(&signal).then_some(signal)
 }
 
 /// The most of the init's report the daemon reads: `signal <n>` and a

@@ -74,6 +74,8 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
     // SAFETY: zeroed signal sets and a zeroed `sigaction` are valid, and
     // `forward` is async-signal-safe.
     let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // The actions the signals had before, for the program to get back.
+    let mut inherited: [libc::sigaction; FORWARDED.len()] = unsafe { std::mem::zeroed() };
     unsafe {
         let mut blocked: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut blocked);
@@ -81,25 +83,26 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
             libc::sigaddset(&mut blocked, signal);
         }
         libc::sigprocmask(libc::SIG_BLOCK, &blocked, &mut previous);
-        for signal in FORWARDED {
+        for (signal, old) in FORWARDED.into_iter().zip(inherited.iter_mut()) {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = forward as *const () as usize;
             action.sa_flags = libc::SA_RESTART | libc::SA_SIGINFO;
             libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(signal, &action, std::ptr::null_mut());
+            libc::sigaction(signal, &action, old);
         }
     }
     // SAFETY: the caller is single-threaded.
     let program = unsafe { libc::fork() };
     if program <= 0 {
         // The program, or a failed fork that runs it as the first process:
-        // the default actions back while the signals are still blocked, so
-        // one that arrives before the exec is not swallowed by `forward`,
-        // then the mask it had.
-        // SAFETY: setting default actions and restoring the mask saved above.
+        // the actions it inherited back while the signals are still blocked,
+        // so one that arrives before the exec is not swallowed by `forward`
+        // and an ignored signal stays ignored across the exec, then the
+        // mask it had.
+        // SAFETY: restoring the actions and the mask saved above.
         unsafe {
-            for signal in FORWARDED {
-                libc::signal(signal, libc::SIG_DFL);
+            for (signal, old) in FORWARDED.into_iter().zip(inherited.iter()) {
+                libc::sigaction(signal, old, std::ptr::null_mut());
             }
             libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
         }
@@ -317,6 +320,41 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&report_path).unwrap(),
             "signal 15\n"
+        );
+    }
+
+    /// The program gets back the actions its signals had before the init:
+    /// a signal the box's first process ignored stays ignored, as it would
+    /// across an exec without the init.
+    #[test]
+    fn the_program_keeps_an_ignored_signal_ignored() {
+        // SAFETY: the child only sets a disposition, forks and reads its
+        // own disposition back, as the box's first process does.
+        let init = unsafe { libc::fork() };
+        assert!(init >= 0, "fork");
+        if init == 0 {
+            // SAFETY: the forked child is single-threaded.
+            unsafe {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                super::fork_into_init(None);
+                let mut now: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now);
+                libc::_exit(if now.sa_sigaction == libc::SIG_IGN {
+                    0
+                } else {
+                    1
+                });
+            }
+        }
+        let mut status = 0;
+        // SAFETY: `init` is this test's own child.
+        let reaped = unsafe { libc::waitpid(init, &mut status, 0) };
+        assert_eq!(reaped, init);
+        assert!(libc::WIFEXITED(status), "{status:#x}");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "the program still ignores SIGHUP"
         );
     }
 }

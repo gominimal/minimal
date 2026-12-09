@@ -10373,6 +10373,23 @@ fn the_init_report_turns_a_128_plus_n_exit_into_the_signal() {
     assert_eq!(read_init_end_signal(&report), None, "a program that exited");
     std::fs::write(&report, "signal 15\n").unwrap();
     assert_eq!(read_init_end_signal(&report), Some(15));
+    // A real-time signal is a signal too.
+    let rtmax = libc::SIGRTMAX();
+    std::fs::write(&report, format!("signal {rtmax}\n")).unwrap();
+    assert_eq!(read_init_end_signal(&report), Some(rtmax));
+
+    // A number the box could write that is no signal reads as no report,
+    // so the program's own exit code stays on the record.
+    for forged in ["0", "-100", "2147483647", &(rtmax + 1).to_string()] {
+        std::fs::write(&report, format!("signal {forged}\n")).unwrap();
+        let read = read_init_end_signal(&report);
+        assert_eq!(read, None, "signal {forged}");
+        assert_eq!(
+            with_init_report(exited(28), read).exit_code,
+            Some(28),
+            "signal {forged}"
+        );
+    }
 }
 
 /// The report is in the box's `/run`, which the box's program can write.
