@@ -529,7 +529,9 @@ jobs:
         # One publish across all channels at a time, so a stable and a preview
         # promotion cannot both read the old Latest release and then both set
         # the badge. A third publish that arrives while one waits cancels the
-        # waiting one; rerun its failed jobs.
+        # waiting one; rerun that run's publish job, and GitHub reruns the jobs
+        # that need it. `queue: max` would keep every waiting run, but the
+        # actionlint that CI pins (1.7.12) rejects the key.
         concurrency:
             group: promote-cli-publish
             cancel-in-progress: false
