@@ -34769,3 +34769,52 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
         assert_eq!(entry.patches, None, "{key}: no box patch for a task run");
     }
 }
+
+/// gominimal/minimal#4006: `min box --help` and `min session --help` list
+/// their verbs in groups, each verb once with its own one-line help, and
+/// every visible verb is in a group.
+#[test]
+fn box_and_session_help_group_their_verbs() {
+    use clap::CommandFactory as _;
+    let cli = Cli::command();
+    for (noun, groups) in [
+        ("box", crate::cli::BOX_VERB_GROUPS),
+        ("session", crate::cli::SESSION_VERB_GROUPS),
+    ] {
+        let cmd = cli.find_subcommand(noun).expect("the noun");
+        let mut visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|verb| !verb.is_hide_set() && verb.get_name() != "help")
+            .map(clap::Command::get_name)
+            .collect();
+        visible.sort_unstable();
+        let mut grouped: Vec<&str> = groups.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+        grouped.sort_unstable();
+        assert_eq!(
+            grouped, visible,
+            "min {noun}: every visible verb in one group"
+        );
+        for long in [false, true] {
+            let help = if long {
+                rendered_help(&[noun])
+            } else {
+                let mut argv = vec!["min", noun, "-h"];
+                let err = Cli::try_parse_from(argv.drain(..))
+                    .map(|_| ())
+                    .expect_err("help");
+                err.to_string()
+            };
+            for (heading, verbs) in groups {
+                assert!(help.contains(&format!("\n{heading}:\n")), "{help}");
+                for verb in *verbs {
+                    let lines = help
+                        .lines()
+                        .filter(|line| line.split_whitespace().next() == Some(verb))
+                        .count();
+                    assert_eq!(lines, 1, "min {noun} --help lists {verb} once:\n{help}");
+                }
+            }
+            assert!(!help.contains("\nCommands:\n"), "{help}");
+        }
+    }
+}

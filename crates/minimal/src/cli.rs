@@ -84,11 +84,68 @@ pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
     "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions,\n  mesh\n"
 );
 
+/// The verbs of `min box`, in the groups its help lists them under
+/// (gominimal/minimal#4006). A test holds the groups to the visible verbs.
+pub(crate) const BOX_VERB_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Create and use",
+        &["start", "run", "attach", "resume", "exec", "cp", "wait"],
+    ),
+    ("Look", &["list", "show", "logs", "events", "audit", "spec"]),
+    ("Change", &["stop", "restart", "rename"]),
+    ("Clean up", &["rm", "prune"]),
+];
+
+/// The verbs of `min session`, in the groups its help lists them under.
+pub(crate) const SESSION_VERB_GROUPS: &[(&str, &[&str])] = &[
+    ("Create and use", &["start", "attach"]),
+    ("Look", &["list", "logs"]),
+    ("Change", &["stop"]),
+    ("Clean up", &["rm"]),
+];
+
+/// `min box --help` and `min session --help` list their verbs in groups
+/// (gominimal/minimal#4006), each verb with its own one-line help, so the
+/// groups cannot drift from the verbs' help. Every other command keeps
+/// clap's layout.
+fn grouped_verb_help(cmd: clap::Command) -> clap::Command {
+    let groups = match cmd.get_name() {
+        "box" => BOX_VERB_GROUPS,
+        "session" => SESSION_VERB_GROUPS,
+        _ => return cmd,
+    };
+    let width = groups
+        .iter()
+        .flat_map(|(_, verbs)| verbs.iter())
+        .map(|verb| verb.len())
+        .max()
+        .unwrap_or(0);
+    let mut verbs = String::new();
+    for (heading, names) in groups {
+        verbs.push_str(&format!("{heading}:\n"));
+        for name in *names {
+            let about = cmd
+                .find_subcommand(name)
+                .and_then(clap::Command::get_about)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            verbs.push_str(&format!("  {name:<width$}  {about}\n"));
+        }
+        verbs.push('\n');
+    }
+    // `{all-args}` would list the verbs a second time, so the options come
+    // from `{options}`, which lists the global options with -h.
+    cmd.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{verbs}Options:\n{{options}}{{after-help}}"
+    ))
+}
+
 #[derive(Parser)]
 #[command(name = "min", version = version::VERSION, long_version = version::LONG_VERSION)]
 #[command(about = "min runs your coding agent in a box on this computer.")]
 #[command(help_template = TOP_LEVEL_HELP)]
 #[command(subcommand_required = false, max_term_width = 100)]
+#[command(mut_subcommands(grouped_verb_help))]
 pub struct Cli {
     // Optional: a bare `min` (no subcommand) routes into a session in a
     // terminal, and prints a read-only state report otherwise — see
@@ -872,19 +929,21 @@ pub enum BoxCommand {
     Audit(BoxAuditArgs),
     /// List this project's boxes
     ///
-    /// The list has boxes in any state. The table shows each box's id,
-    /// type, name, entry, state, address, egress and project. The state of
-    /// a stopped or exited box says how it ended. -o wide adds the parent,
-    /// provider, host and last activity. --all lists the boxes of every
+    /// The list has boxes in any state, grouped by project. The table shows
+    /// each box's name, entry, type and state, and the egress posture a box
+    /// declared. The state of a stopped or exited box says how it ended.
+    /// -o wide adds the id, address, parent, provider, host and last
+    /// activity, and every box's posture. --all lists the boxes of every
     /// project.
     List(BoxListArgs),
     /// Show the details of one box
     ///
-    /// The details are the box's id, name, type, parent, project and
-    /// state, how it ended, when it was created, its last activity and
-    /// title, its address, egress and ports, whether its spec is stored,
-    /// the identity it runs under, and its provider and host. --network
-    /// shows the box's network policy in their place.
+    /// The details print in groups: the box's type, entry, project, parent
+    /// and id; its state, how it ended, when it was created, its last
+    /// activity and title; its address, egress and ports; and its provider,
+    /// host, identity and whether its spec is stored. A detail the box does
+    /// not have is left out. --network shows the box's network policy in
+    /// their place.
     ///
     /// Name origin says where the box's name came from: written for a name
     /// given with --name or the spec's [box] name, and derived for a name
