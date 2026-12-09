@@ -526,6 +526,13 @@ jobs:
         # (dry_run) publishes nothing.
         needs: promote
         if: ${{ (inputs.target == 'stable' || inputs.target == 'preview') && !inputs.dry_run }}
+        # One publish across all channels at a time, so a stable and a preview
+        # promotion cannot both read the old Latest release and then both set
+        # the badge. A third publish that arrives while one waits cancels the
+        # waiting one; rerun its failed jobs.
+        concurrency:
+            group: promote-cli-publish
+            cancel-in-progress: false
         runs-on: ubuntu-latest
         timeout-minutes: 10
         permissions:
