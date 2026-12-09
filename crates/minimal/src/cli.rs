@@ -408,8 +408,7 @@ pub enum Command {
     /// The --provider option picks the provider for one command. Without
     /// it, min uses MIN_PROVIDER, then the provider key in config.toml.
     /// After those, it uses local-minvmd where /dev/kvm opens for you, and
-    /// local where it does not. On macOS, local-minvmd is the only provider,
-    /// so --provider changes nothing there.
+    /// local where it does not. On macOS, --provider changes nothing.
     ///
     /// The --vm option names the minvmd VM to use instead of the default
     /// one. A named VM keeps its own state directory, socket and in-VM
