@@ -1018,8 +1018,9 @@ reruns the jobs that need it too, and the rerun publishes the draft.
 `gominimal/release-ops` with the version, the channel and the person who
 started the run. The `record-release.yml`
 workflow there appends the version to `releases` in `rotation.yaml`, with a
-commit to `main`. It skips a version that it already logged, so a rerun or a
-rollback changes nothing. A nightly commit hash is not reported. Do not edit
+commit to `main`. It skips a version that it already logged in the same
+channel, so a rerun changes nothing, and neither does a rollback to a version
+that channel carried before. A nightly commit hash is not reported. Do not edit
 `releases` by hand.
 
 ### Slack notifications
