@@ -17,8 +17,10 @@ use crate::diag;
 /// once, and it names no other command:
 /// `top_level_help_names_every_visible_command` in `tests.rs` holds it to
 /// that. `$computer` is the indented list under "This computer:", the one
-/// part that changes with the `remote-access` feature. `{options}` renders
-/// the short option help for `-h` and the long help for `--help`.
+/// part that changes with the `remote-access` feature. The options are
+/// written out too, one line each, because clap's `{options}` prints the
+/// long help for `--help` and the global options carry long help for the
+/// subcommands. The same test holds the lines to the visible options.
 macro_rules! top_level_help {
     ($computer:literal) => {
         concat!(
@@ -53,7 +55,12 @@ macro_rules! top_level_help {
             $computer,
             "\n",
             "Options:\n",
-            "{options}\n",
+            "  -C, --repo-dir <DIR>    Use this directory as the project\n",
+            "      --provider <NAME>   Run boxes with this provider: local, local-minvmd\n",
+            "      --vm <NAME>         Use this named minvmd VM, not the default one\n",
+            "      --no-input          Fail with the choices instead of asking you to pick\n",
+            "  -h, --help              Print help\n",
+            "  -V, --version           Print version\n",
             "\n",
             "Examples:\n",
             "  min auth login\n",
@@ -396,8 +403,19 @@ pub enum Command {
     /// A provider is a kind of host. On Linux, the local provider runs the
     /// daemon on this computer. The local-minvmd provider runs the daemon in
     /// a VM. On macOS, local-minvmd is the only provider. Inside a box, min
-    /// also has the local-box provider. The --provider option picks the
-    /// provider for one command.
+    /// also has the local-box provider.
+    ///
+    /// The --provider option picks the provider for one command. Without
+    /// it, min uses MIN_PROVIDER, then the provider key in config.toml.
+    /// After those, it uses local-minvmd where /dev/kvm opens for you, and
+    /// local where it does not. On macOS, local-minvmd is the only provider,
+    /// so --provider changes nothing there.
+    ///
+    /// The --vm option names the minvmd VM to use instead of the default
+    /// one. A named VM keeps its own state directory, socket and in-VM
+    /// daemon, so several VMs can run side by side on this computer. It
+    /// needs the local-minvmd provider. The local provider runs no VMs, so
+    /// it refuses --vm. The name default, or no name, means the default VM.
     #[command(
         visible_alias = "providers",
         after_long_help = "Examples:\n  min provider list\n  min provider list --all"
@@ -429,8 +447,21 @@ pub enum Command {
     ///
     /// min dirs prints the config, state and cache paths, such as
     /// config.toml, the loadouts directory and the daemon logs. It marks
-    /// each path that exists. --config-dir moves the config paths, and
-    /// --minimal-dir moves the state paths.
+    /// each path that exists.
+    ///
+    /// Every min command takes two options that move these directories.
+    ///
+    /// --config-dir <DIR> moves the config paths. min reads config.toml,
+    /// your loadouts and its other settings from the minimal directory
+    /// inside DIR. The default is $XDG_CONFIG_HOME when it is an absolute
+    /// path, else $HOME/.config. macOS uses the same rule, not
+    /// ~/Library/Application Support.
+    ///
+    /// --minimal-dir <DIR> moves the state paths. The box records, the
+    /// provider instances and the rest of min's state live in DIR. The
+    /// default is $XDG_STATE_HOME/minimal when XDG_STATE_HOME is an
+    /// absolute path, else $HOME/.local/state/minimal. Linux and macOS use
+    /// the same rule.
     #[command(after_long_help = "Examples:\n  min dirs\n  min --config-dir ~/minimal-test dirs")]
     Dirs,
     /// Check that no record of the egress audit log was changed
@@ -2230,41 +2261,27 @@ pub struct MeshJoinArgs {
 // comment into the parent command's long_about, which would replace the
 // top-level `min --help` description with this text.
 #[derive(Debug, Default, Clone, Args)]
+#[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
-    /// Use this directory as the project, not the current directory
+    /// Use this directory as the project
     ///
     /// min takes this directory as the project root and does not look in
     /// the directories above it. Without the flag, min looks for the
     /// project from the current directory up.
-    #[arg(long, short = 'C', global = true)]
+    #[arg(long, short = 'C', global = true, value_name = "DIR")]
     pub repo_dir: Option<PathBuf>,
-    /// Keep min's state in this directory
-    ///
-    /// The box records, the provider instances and the rest of min's state
-    /// live in this directory. The default is $XDG_STATE_HOME/minimal when
-    /// XDG_STATE_HOME is an absolute path, else $HOME/.local/state/minimal.
-    /// Linux and macOS use the same rule.
-    #[arg(long, global = true, hide_short_help = true)]
+    // Hidden from every help: min dirs --help documents it.
+    #[arg(long, global = true, value_name = "DIR", hide = true)]
     pub minimal_dir: Option<PathBuf>,
-    /// Read your settings from this directory
-    ///
-    /// min reads config.toml, your loadouts and its other settings from the
-    /// minimal directory inside this one. The default is $XDG_CONFIG_HOME
-    /// when it is an absolute path, else $HOME/.config. macOS uses the same
-    /// rule, not ~/Library/Application Support.
-    #[arg(long, global = true, hide_short_help = true)]
+    // Hidden from every help: min dirs --help documents it.
+    #[arg(long, global = true, value_name = "DIR", hide = true)]
     pub config_dir: Option<PathBuf>,
-    /// Choose the provider that runs your boxes
-    ///
-    /// On Linux, local runs minimald on this computer, and local-minvmd runs
-    /// it in the minvmd microVM. Without this flag, min uses MIN_PROVIDER,
-    /// then the provider key in config.toml. After those, it uses
-    /// local-minvmd where /dev/kvm opens for you, and local where it does
-    /// not. On macOS minvmd is the only provider, so the flag changes
-    /// nothing there. min provider list --all lists the providers on this
-    /// computer.
-    #[arg(long, global = true, value_name = "PROVIDER")]
+    /// Run boxes with this provider: local, local-minvmd
+    #[arg(long, global = true, value_name = "NAME", hide_possible_values = true)]
     pub provider: Option<Provider>,
+    /// Use this named minvmd VM, not the default one
+    #[arg(long, global = true, value_name = "NAME")]
+    pub vm: Option<String>,
     /// Fail with the choices instead of asking you to pick
     ///
     /// When a command needs you to pick, it prints the choices and fails
@@ -2273,15 +2290,6 @@ pub struct GlobalArgs {
     /// flag when stdin or stdout is not a terminal.
     #[arg(long, global = true, default_value_t = false)]
     pub no_input: bool,
-    /// Use this named minvmd VM, not the default one
-    ///
-    /// A named VM keeps its own state directory, socket and in-VM daemon,
-    /// so several VMs can run side by side on this computer. It needs the
-    /// local-minvmd provider. The local provider runs no VMs, so it refuses
-    /// this flag. The name default, or no name, means the default
-    /// VM.
-    #[arg(long, global = true, value_name = "NAME")]
-    pub vm: Option<String>,
 }
 
 impl GlobalArgs {
