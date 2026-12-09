@@ -10,8 +10,8 @@ description: "How to cut a stable release, and how the pipeline builds, stages, 
 A release goes out in two separate steps. First, a release run builds and
 tests the artifacts. It uploads them to a write-once folder in the
 `gs://minimal-one` bucket. Nobody receives that build yet. Second, a promotion
-moves a channel pointer (`stable`, `unstable`, or `nightly`) to the folder.
-Users install whatever their channel points at.
+moves a channel pointer (`stable`, `preview`, `unstable`, or `nightly`) to
+the folder. Users install whatever their channel points at.
 
 ## Cut a stable release
 
@@ -219,7 +219,8 @@ on it. Then the workflow does these things, in this order:
    version from this point.
 3. It tells the docs site to rebuild from the release commit.
 4. It creates the annotated `vX.Y.Z` tag on the release commit, then publishes
-   the draft GitHub Release onto it and marks the release Latest.
+   the draft GitHub Release onto it. It marks the release Latest unless a
+   release with a higher version already has that badge.
 5. It reports the version to `gominimal/release-ops`, which appends it to
    `releases` in `rotation.yaml`.
 
@@ -348,6 +349,39 @@ tip already has everything that was in `0.7.3`. The next planned version is
 The [release manager runbook](https://github.com/gominimal/release-ops/blob/main/RUNBOOK.md)
 says who decides and how to log the release.
 
+### Promote to preview
+
+`preview` carries the next minor line while `stable` stays on the line before
+it: `preview` carries `release/0.8.x` while `stable` carries
+`release/0.7.x`. Fixes for the older line keep reaching `stable` through
+backports.
+
+A release reaches `preview` through the steps in
+[Cut a stable release](#cut-a-stable-release), with `target=preview` in step 7:
+
+```sh
+gh workflow run promote.yml -f target=preview -f version=X.Y.Z -f dry_run=true
+gh workflow run promote.yml -f target=preview -f version=X.Y.Z
+```
+
+- Promote only a final version, such as `0.8.0`, to `preview`. Do not
+  promote a candidate such as `0.8.0-rc2`. The workflow does not refuse one.
+- The workflow does not compare the version with the current `preview`, so a
+  lower version is not refused. Read the current version before you start:
+  `curl -fsS https://storage.googleapis.com/minimal-one/preview`.
+- A real promotion to `preview` does what a promotion to `stable` does. It
+  creates the tag, publishes the GitHub Release, reports the version to
+  `gominimal/release-ops`, and opens the next-patch PR on the line.
+- When the same version later goes to `stable`, the publish job finds the
+  release already public and changes nothing. The next-patch job finds that
+  the line declares a later version and changes nothing.
+- Do not promote to `preview` until the webapp serves it. Before that,
+  `go.minimal.dev/preview` does not serve the installer and the update check
+  does not answer for `preview`.
+
+To roll `preview` back, promote an earlier version that has a smoke record.
+`rollback` applies only to `stable`.
+
 ### Roll back
 
 Run the promotion again with `target=stable`, `rollback=true`, and an earlier
@@ -462,7 +496,7 @@ A release run makes a nightly build or a versioned release:
 | Version the binaries report | `0.6.0-dev.70.g9b763dd5` | `0.6.0` |
 | GitHub Release | `release-<sha>`, deleted later by `prune-releases` | Draft `vX.Y.Z`, published in step 7 |
 | Git tag | None | `vX.Y.Z`, created in step 7 |
-| Stable promotion publishes | Nothing | GitHub Release |
+| Stable or preview promotion publishes | Nothing | GitHub Release |
 
 ### release.yml: build, test, stage
 
@@ -875,7 +909,7 @@ See [docs/ci-strategy.md](../ci-strategy.md).
 ### promote.yml: move a channel
 
 [`.github/workflows/promote.yml`](../../.github/workflows/promote.yml), named
-`promote-cli` in the Actions list, moves `stable` or `unstable`. Its inputs are
+`promote-cli` in the Actions list, moves `stable`, `preview` or `unstable`. Its inputs are
 `version`, `target`, `dry_run`, `override_provenance`, and `rollback`. `version` is a
 version number or a nightly commit hash. When you leave it empty, the
 workflow uses the newest staged nightly build, so an empty `version` works
@@ -923,9 +957,9 @@ approval issue shows that choice.
 
 **Channel move and docs.** `set-channel.sh` moves the channel. The job then
 sends a `reference-docs-promoted` event to `gominimal/webapp` with the release
-commit, and the docs site at docs.minimal.dev rebuilds from that commit.
+commit and the channel, and the docs site at docs.minimal.dev rebuilds.
 
-**Next-patch bump.** After a real `stable` promotion of `X.Y.Z`, the `bump-line`
+**Next-patch bump.** After a real `stable` or `preview` promotion of `X.Y.Z`, the `bump-line`
 job sets `package.version` to the next patch with
 [`scripts/set-package-version.sh`](../../scripts/set-package-version.sh). It opens
 a PR from `chore/bump-X.Y.Z+1` to `release/X.Y.x`, as the `minimal-backporter` App, so
@@ -939,18 +973,21 @@ not exist. It fails if it cannot read the line, so you can run it again.
 To start the next version with a candidate, change the PR to `X.Y.Z-rc1` before
 you merge it.
 
-**Release publish.** A `stable` promotion that is not a dry run then runs the
-`publish` job. It creates `vX.Y.Z` as an annotated tag on the release commit,
+**Release publish.** A `stable` or `preview` promotion that is not a dry run
+then runs the `publish` job. The job creates `vX.Y.Z` as an annotated tag on the release commit,
 so plain `git describe` finds it, then publishes the draft onto that tag. If
 an annotated tag already exists on the release commit, it keeps it, and it
-fails on a lightweight one. It does not start a build. The job fails if the
+fails on a lightweight one. It marks the release Latest unless a release with
+a higher version already has that badge. A `stable` patch on the older line
+leaves the badge on the `preview` release. It does not start a build. The job fails if the
 release does not exist. If the release is already public, the job changes
 nothing, but it fails if the `vX.Y.Z` tag is missing or is not on the release
 commit. For a nightly commit hash, it prints a notice and does nothing.
 
-**Report to release-ops.** After a real `stable` promotion, the `report-release`
-job sends a `release-promoted` `repository_dispatch` to `gominimal/release-ops`
-with the version and the person who started the run. The `record-release.yml`
+**Report to release-ops.** After a real `stable` or `preview` promotion, the
+`report-release` job sends a `release-promoted` `repository_dispatch` to
+`gominimal/release-ops` with the version, the channel and the person who
+started the run. The `record-release.yml`
 workflow there appends the version to `releases` in `rotation.yaml`, with a
 commit to `main`. It skips a version that it already logged, so a rerun or a
 rollback changes nothing. A nightly commit hash is not reported. Do not edit

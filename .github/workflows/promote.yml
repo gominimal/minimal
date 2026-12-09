@@ -1,7 +1,7 @@
 name: promote-cli
 
 # Point a channel at a staged, SMOKED version behind a human approval gate.
-# Promoting a semver row to `stable` also publishes it: the draft GitHub
+# Promoting a semver row to `stable` or `preview` also publishes it: the draft GitHub
 # Release the versioned build parked is published — which creates the
 # v<semver> tag, last, on the already-smoked commit (the `publish` job).
 on:
@@ -18,6 +18,7 @@ on:
                 type: choice
                 options:
                     - stable
+                    - preview
                     - unstable
             dry_run:
                 description: "Dry run — open issue + wait for approval but skip the GCS write"
@@ -372,10 +373,12 @@ jobs:
             - name: Trigger docs rebuild
               # client_payload[sha] is a COMMIT sha (the webapp pins its docs
               # sync to it as MINIMAL_DOCS_SHA), resolved above; a version
-              # string would not do.
+              # string would not do. client_payload[channel] says which
+              # channel's docs that commit is for.
               env:
                   GH_TOKEN: ${{ steps.docs-token.outputs.token }}
                   DRY_RUN: ${{ inputs.dry_run }}
+                  TARGET: ${{ inputs.target }}
                   VERSION: ${{ steps.promote.outputs.version }}
                   SHA: ${{ steps.promote.outputs.sha }}
               run: |
@@ -389,7 +392,8 @@ jobs:
                   else
                      gh api repos/gominimal/webapp/dispatches \
                        -f event_type=reference-docs-promoted \
-                       -F "client_payload[sha]=${SHA}"
+                       -F "client_payload[sha]=${SHA}" \
+                       -f "client_payload[channel]=${TARGET}"
                      echo "Dispatched reference-docs-promoted to gominimal/webapp for ${VERSION} (commit ${SHA})"
                    fi
 
@@ -399,7 +403,7 @@ jobs:
         # the line still declares the version just promoted: on a rollback or
         # a rerun the line has moved on, or the PR's branch is already there.
         needs: [promote, publish]
-        if: ${{ inputs.target == 'stable' && !inputs.dry_run }}
+        if: ${{ (inputs.target == 'stable' || inputs.target == 'preview') && !inputs.dry_run }}
         # The minimal-backporter key lives in the `release` environment, which
         # only main and release/* can deploy to.
         environment: release
@@ -465,6 +469,7 @@ jobs:
                   GH_TOKEN: ${{ steps.bump-token.outputs.token }}
                   APP_SLUG: ${{ steps.bump-token.outputs.app-slug }}
                   VERSION: ${{ needs.promote.outputs.version }}
+                  TARGET: ${{ inputs.target }}
                   LINE: ${{ steps.line.outputs.line }}
                   NEXT: ${{ steps.line.outputs.next }}
               run: |
@@ -504,10 +509,10 @@ jobs:
                     git -C line push "$remote" "HEAD:refs/heads/$branch"
                   fi
                   gh pr create --repo "$GITHUB_REPOSITORY" --base "$LINE" --head "$branch" --title "$title" \
-                    --body "Moves $LINE to the next patch after $VERSION reached stable, so the next stage-release run needs no version PR. Opened by promote.yml."
+                    --body "Moves $LINE to the next patch after $VERSION reached $TARGET, so the next stage-release run needs no version PR. Opened by promote.yml."
 
     publish:
-        # A stable promotion of a versioned (semver) row publishes the DRAFT
+        # A stable or preview promotion of a versioned (semver) row publishes the DRAFT
         # GitHub Release `v<semver>` the versioned release build parked
         # (release.yml). It first creates v<semver> as an annotated tag on the
         # commit the draft targets — already built, staged, smoked, and
@@ -519,7 +524,7 @@ jobs:
         # versioned to publish and skips with a notice. A rehearsal promotion
         # (dry_run) publishes nothing.
         needs: promote
-        if: ${{ inputs.target == 'stable' && !inputs.dry_run }}
+        if: ${{ (inputs.target == 'stable' || inputs.target == 'preview') && !inputs.dry_run }}
         runs-on: ubuntu-latest
         timeout-minutes: 10
         permissions:
@@ -584,6 +589,21 @@ jobs:
                     *-*) make_latest=false
                          echo "::notice::$tag is a prerelease — published without the Latest badge" ;;
                   esac
+                  # stable and preview carry different minor lines, so a patch
+                  # on the older line must not take the badge from the newer one.
+                  # Only a 404 means no Latest release yet.
+                  if [ "$make_latest" = true ]; then
+                    if latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>&1)"; then
+                      newest="$(printf '%s\n%s\n' "${latest#v}" "$semver" | sort -V | tail -n 1)"
+                      if [ "$newest" != "$semver" ]; then
+                        make_latest=false
+                        echo "::notice::$latest is newer than $tag and keeps the Latest badge"
+                      fi
+                    elif [[ "$latest" != *"HTTP 404"* ]]; then
+                      echo "::error::could not read the Latest release: $latest"
+                      exit 1
+                    fi
+                  fi
                   # Annotated, so plain `git describe` finds it. A rerun after
                   # a failed publish finds the tag already there and keeps it,
                   # as long as it is annotated and on the target.
@@ -617,12 +637,12 @@ jobs:
                   echo "published $tag at $tagged (draft targeted $target)"
 
     report-release:
-        # Tell release-ops a version reached stable, so rotation.yaml `releases`
+        # Tell release-ops a version reached stable or preview, so rotation.yaml `releases`
         # updates itself. Runs last: the release is out by now, so a red job
         # here means rerun this job, not roll back. release-ops ignores a
         # version it has already logged, so a rerun or a rollback changes nothing.
         needs: [promote, publish]
-        if: ${{ inputs.target == 'stable' && !inputs.dry_run }}
+        if: ${{ (inputs.target == 'stable' || inputs.target == 'preview') && !inputs.dry_run }}
         # The minimal-backporter key lives in the `release` environment, which
         # only main and release/* can deploy to.
         environment: release
@@ -646,6 +666,7 @@ jobs:
               env:
                   GH_TOKEN: ${{ steps.ops-token.outputs.token }}
                   VERSION: ${{ needs.promote.outputs.version }}
+                  TARGET: ${{ inputs.target }}
                   ACTOR: ${{ github.triggering_actor }}
               run: |
                   set -euo pipefail
@@ -656,6 +677,7 @@ jobs:
                   gh api repos/gominimal/release-ops/dispatches \
                     -f event_type=release-promoted \
                     -f "client_payload[version]=$VERSION" \
+                    -f "client_payload[channel]=$TARGET" \
                     -f "client_payload[actor]=$ACTOR"
                   echo "reported $VERSION to gominimal/release-ops"
 

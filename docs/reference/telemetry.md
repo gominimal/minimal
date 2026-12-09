@@ -298,7 +298,7 @@ same for every install:
 
 | field | value |
 |---|---|
-| channel | `stable`, `unstable`, `nightly`; `pinned` for an install made with `--version`; `source` for a binary that no install record describes (a development build, or a copy of `min` other than the one the installer put in place). Only a channel install is ever notified |
+| channel | `stable`, `preview`, `unstable`, `nightly`; `pinned` for an install made with `--version`; `source` for a binary that no install record describes (a development build, or a copy of `min` other than the one the installer put in place). Only a channel install is ever notified |
 | key | The channel pointer for this build. The installer writes it to `<state>/minimal/install.toml`, and a package writes it to `<prefix>/share/minimal/install.toml`. A build without either file sends the commit hash in `min version`, or the version itself when it does not hold a hash |
 | os, arch | `linux`/`macos`, `x86_64`/`aarch64` |
 | install | `installer`, the package that installed `<prefix>/share/minimal/install.toml`, or `source` for a build that no install record describes |
@@ -336,7 +336,7 @@ on your terminal first ([Upgrade](../guide/install.md#upgrade) has the details):
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
 ```
 
-Use `unstable` or `nightly` in place of `stable` for those channels. An
+Use `preview`, `unstable` or `nightly` in place of `stable` for those channels. An
 install made with `--version` is pinned and gets no notice; run the
 installer with the version you want. An install from a package manager
 updates through that package manager.

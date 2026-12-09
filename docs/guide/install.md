@@ -4,6 +4,11 @@ description: Install Minimal on Linux (x86_64/aarch64) or macOS (Apple Silicon).
 
 # Install Minimal
 
+The commands on this page install from the `preview` channel, which has the
+newest release line. The `stable` channel has the line before it and gets
+only fixes. To install from `stable`, use `go.minimal.dev/stable/docs` in
+place of `go.minimal.dev/preview/docs`.
+
 ## Linux
 
 ### Requirements
@@ -16,7 +21,7 @@ description: Install Minimal on Linux (x86_64/aarch64) or macOS (Apple Silicon).
 ### Install
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview/docs | sh
 ```
 
 ### Check the install
@@ -43,7 +48,7 @@ On macOS, Minimal boots a lightweight Linux microVM via libkrun on Apple's Hyper
 Copy and paste the following into your terminal:
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview/docs | sh
 ```
 
 ### Check the install
@@ -260,8 +265,9 @@ boxes that you made on 0.8 are lost when you go back.
    ```
 
    Each channel serves the installer of the release that is on it. The check
-   below is in the installer from 0.8.0 on. On a 0.8 development build, run
-   this step from `unstable` in place of `stable`.
+   below is in the installer from 0.8.0 on. On a 0.8 release from `preview`,
+   run this step from `preview` in place of `stable`. On a 0.8 development
+   build, run it from `unstable`.
 
    Over 0.8 state, the installer stops before it downloads or changes
    anything. It prints how to stop the 0.8 hosts: `min host list`, then
@@ -299,7 +305,8 @@ again. Do not create or remove a box on 0.7 before you do these steps.
    3 of the copy steps above, with `copy="$HOME/minimal-state-0.8"`.
 
 3. Install the 0.8 build that you had, from the channel that you installed
-   it from. For a development build, that channel is `unstable`:
+   it from. For a 0.8 release, that channel is `preview`. For a development
+   build, that channel is `unstable`:
 
    ```shell
    curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/unstable | sh
@@ -324,8 +331,8 @@ the link that it prints to the Minimal team.
 
 Run the uninstall from the channel that you installed from. Each channel
 serves the installer of the release that is on it, and an installer from 0.7
-cannot stop a 0.8 daemon. For a development build, use `unstable` in place
-of `stable`.
+cannot stop a 0.8 daemon. For a 0.8 release from `preview`, use `preview` in
+place of `stable`. For a development build, use `unstable`.
 
 ```shell
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --uninstall
