@@ -330,6 +330,22 @@ pub(crate) async fn assess_baseline_first(
                     commits: commits.subjects,
                 }
             }
+            // A `.git` that git no longer reads as this box's repository,
+            // in a box that started with one: its commits cannot be
+            // counted, so the box is not read as clean (#4201).
+            Err(VcsDecline::NoRepository)
+                if root.join(".git").exists()
+                    && delta
+                        .start_tips
+                        .as_ref()
+                        .is_some_and(|tips| !tips.is_empty()) =>
+            {
+                Unread {
+                    path: root.join(".git"),
+                    error: "git does not read it as this box's repository".to_owned(),
+                }
+                .into_response()
+            }
             Ok(_) | Err(VcsDecline::NoRepository) => {
                 minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows }
             }
@@ -578,8 +594,11 @@ async fn start_tips(root: &Path) -> Option<Vec<String>> {
 
 /// The commits on any branch or on HEAD of `root` that no remote has and
 /// that none of `start_tips` reaches: the commits made in the box that a
-/// removal deletes. With no recorded tips, every commit that no remote has
-/// counts, so a box is never read as clean for want of them.
+/// removal deletes. With no recorded tips (a baseline saved before they
+/// were, or git did not answer at the start), every commit that no remote
+/// has counts, those the box started with included: #3994's rule needs the
+/// tips, and without them the box errs toward being refused, never toward
+/// being removed with commits in it.
 async fn new_commits(root: &Path, start_tips: Option<&[String]>) -> Result<Commits, VcsDecline> {
     git_repository_at(root).await?;
     unpushed_commits(root, start_tips.unwrap_or_default()).await
@@ -595,17 +614,22 @@ async fn unpushed_commits(root: &Path, known: &[String]) -> Result<Commits, VcsD
         .await
         .is_ok();
     // A tip gone since the start (a branch deleted and its objects pruned)
-    // is skipped, not an error.
-    let mut revs = vec!["--ignore-missing"];
+    // is skipped, not an error. The tips go on standard input, one `^<tip>`
+    // a line, so a repository with many refs stays within the argument
+    // limit.
+    let mut revs = vec!["--ignore-missing", "--stdin"];
     if has_head {
         revs.push("HEAD");
     }
     revs.extend(["--branches", "--not", "--remotes"]);
-    revs.extend(known.iter().map(String::as_str));
+    let excluded: Vec<u8> = known
+        .iter()
+        .flat_map(|tip| format!("^{tip}\n").into_bytes())
+        .collect();
 
     let mut count_args = vec!["rev-list", "--count"];
     count_args.extend(&revs);
-    let count = run_git(root, &count_args)
+    let count = run_git_with_input(root, &count_args, Some(excluded.clone()))
         .await
         .map_err(VcsDecline::GitFailed)?;
     let count = count.trim().parse::<u64>().map_err(|e| {
@@ -619,7 +643,7 @@ async fn unpushed_commits(root: &Path, known: &[String]) -> Result<Commits, VcsD
     let shown = format!("--max-count={SUBJECTS_SHOWN}");
     let mut log_args = vec!["log", "--format=%s", shown.as_str()];
     log_args.extend(&revs);
-    let subjects = run_git(root, &log_args)
+    let subjects = run_git_with_input(root, &log_args, Some(excluded))
         .await
         .map_err(VcsDecline::GitFailed)?
         .lines()
@@ -646,10 +670,54 @@ fn is_same_dir(a: &Path, b: &Path) -> bool {
 /// binary), non-zero exit, non-UTF-8 output, or timeout. The abandoned
 /// process keeps running detached until it finishes; nothing awaits it.
 async fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_with_input(root, args, None).await
+}
+
+/// [`run_git`], with `input` written to git's standard input.
+///
+/// The repository is the box's: the box wrote its config and its objects,
+/// so git runs with nothing in them able to start another program as the
+/// daemon (#4201). No fsmonitor, no signature check (`gpg.program`), no
+/// transport (an `ext::` remote), no lazy fetch of a partial clone's
+/// missing object, and no pager.
+async fn run_git_with_input(
+    root: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+) -> Result<String, String> {
     let sub = args.first().copied().unwrap_or_default();
     let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(root).args(args);
-    let task = crate::traced::spawn_blocking(move || cmd.output());
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "protocol.allow=never",
+        "--no-pager",
+    ])
+    .arg("-C")
+    .arg(root)
+    .args(args)
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .stdin(if input.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    });
+    let task = crate::traced::spawn_blocking(move || {
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            use std::io::Write as _;
+            // A git that exits before reading it all has said why on stderr.
+            let _ = stdin.write_all(&input);
+        }
+        child.wait_with_output()
+    });
     let out = match tokio::time::timeout(WALK_TIMEOUT, task).await {
         Err(_) => {
             return Err(format!(
@@ -1376,6 +1444,143 @@ mod tests {
             minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
             "pushed: nothing is lost"
         );
+    }
+
+    /// The repository is the box's, so nothing in its config starts a
+    /// program as the daemon: not an fsmonitor hook when git reads the
+    /// status, and not `gpg.program` when `log.showSignature` is set and a
+    /// commit made in the box carries a signature (#4201).
+    #[tokio::test]
+    async fn git_runs_nothing_the_box_s_config_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        let marks = tempfile::tempdir().unwrap();
+        let ran = marks.path().join("ran");
+        let script = marks.path().join("hook.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch {}\nexit 1\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = script.to_str().unwrap();
+        assert!(git_in(&root, &["config", "core.fsmonitor", script]));
+        assert!(git_in(&root, &["config", "gpg.program", script]));
+        assert!(git_in(&root, &["config", "log.showSignature", "true"]));
+        // A commit with a signature header, made by hand: git asks
+        // `gpg.program` to check it when it shows the signature.
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["cat-file", "commit", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout;
+        let head = String::from_utf8(head).unwrap();
+        let (headers, _) = head.split_once("\n\n").unwrap();
+        let signed = format!(
+            "{headers}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\nsigned work\n"
+        );
+        let mut hash = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                "--stdin",
+                "--literally",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            hash.stdin
+                .take()
+                .unwrap()
+                .write_all(signed.as_bytes())
+                .unwrap();
+        }
+        let id = String::from_utf8(hash.wait_with_output().unwrap().stdout).unwrap();
+        assert!(git_in(
+            &root,
+            &["update-ref", "refs/heads/signed", id.trim()]
+        ));
+        // A new commit with another message, which no start tip reaches.
+        let answer = assess_baseline_first(root.clone(), Some(delta)).await;
+        assert!(
+            matches!(&answer, minimald_rpc::SessionDeltaResponse::ChangedWithCommits { commits, .. }
+                if commits == &["signed work".to_owned()]),
+            "{answer:?}"
+        );
+        assert!(vcs_at_risk(&root).await.is_some(), "git answers");
+        assert!(!ran.exists(), "git ran a program the box's config names");
+
+        // A partial clone whose promisor remote is an `ext::` command, and a
+        // branch that names an object the clone lacks: git would fetch it
+        // lazily, through the command.
+        let Some(partial) = repo() else { return };
+        let root = partial.path().to_path_buf();
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        let fetched = marks.path().join("fetched");
+        let ext = format!("ext::sh -c touch\\ {}", fetched.display());
+        assert!(git_in(&root, &["config", "remote.origin.url", &ext]));
+        assert!(git_in(
+            &root,
+            &["config", "core.repositoryformatversion", "1"]
+        ));
+        assert!(git_in(&root, &["config", "remote.origin.promisor", "true"]));
+        assert!(git_in(
+            &root,
+            &["config", "extensions.partialClone", "origin"]
+        ));
+        write(
+            &root,
+            ".git/refs/heads/ghost",
+            &format!("{}\n", "1".repeat(40)),
+        );
+        let _ = assess_baseline_first(root.clone(), Some(delta)).await;
+        let _ = vcs_at_risk(&root).await;
+        assert!(!fetched.exists(), "git ran the promisor remote's command");
+    }
+
+    /// A box that breaks its `.git` inside an enclosing repository: git
+    /// answers for the enclosing one, and the box's commits cannot be
+    /// counted, so the box is not read as clean (#4201).
+    #[tokio::test]
+    async fn a_broken_git_folder_is_not_read_as_clean() {
+        let Some(outer) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = outer.path().join("box");
+        std::fs::create_dir(&root).unwrap();
+        assert!(git_in(&root, &["init", "-q", "-b", "main"]));
+        write(&root, "tracked.txt", "v1");
+        assert!(git_in(&root, &["add", "-A"]));
+        assert!(git_in(&root, &["commit", "-qm", "box start"]));
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert!(
+            delta
+                .start_tips
+                .as_ref()
+                .is_some_and(|tips| !tips.is_empty())
+        );
+        write(&root, ".git/HEAD", "not a ref\n");
+        let minimald_rpc::SessionDeltaResponse::Unchecked { path, .. } =
+            assess_baseline_first(root.clone(), Some(delta)).await
+        else {
+            panic!("a broken .git is not clean");
+        };
+        assert_eq!(Path::new(&path), root.join(".git"));
     }
 
     /// A baseline with no recorded tips (saved before they were recorded)
