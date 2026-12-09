@@ -457,15 +457,20 @@ lists the keys a session applies. `packages`, `patches`, `env_vars`, and
 [`[defaults.session]`](#session). [`trusted_cas`](#trusted_cas) is described
 below.
 
-Minimal reserves some box setting names that it does not implement. A
-reserved key fails with exit code 3 when a table that the entry takes its
+Minimal reserves these box setting names and does not implement them:
+`volumes`, `on_oom`, `restart`, `machine`, `nesting`, `otel`, `params`,
+`file_imports`, `github_imports` and `github_token_mode`. It also reserves
+`volumes` under `[box]`, `on_oom` and `restart` under `[execution]`,
+`raw_packages` under `[install]`, and `stdin_mimetype`, `stdout_mimetype`
+and `stderr_mimetype` under `[io]`. A reserved key fails with exit code 3 when a table that the entry takes its
 settings from sets it. Those tables are `[defaults]`, `[defaults.<type>]`,
 the `defaults` of a type, a selected loadout and the entry itself. The
 error names the key and the table, and says that this release does not
 support the key. `min box spec <name>` refuses the entry with the same
 error.
-An `upstream` key fails the same way in any table but the top-level
-`[upstream]`.
+An `upstream` key in any table but the top-level `[upstream]` fails with
+exit code 3 too. That error names the key and the table, and says that the
+key is not a box setting.
 
 #### `pty_enabled` - Whether the box has a terminal {#pty_enabled}
 
@@ -1016,7 +1021,7 @@ POSIX-shaped, such as `A-B`, with exit code 3. When you move such a
 `vars_lenient` entry, rename the variable to a POSIX-shaped name, such as
 `A_B`. Then update each script and file that reads the old name.
 
-Profiles were removed. A start or `min box spec` of an entry fails with
+Minimal has no profiles. A start or `min box spec` of an entry fails with
 exit code 3 when a table that the entry takes its settings from sets
 `profile`. The error names the table. List the packages a box needs in
 `packages` of the same table instead.

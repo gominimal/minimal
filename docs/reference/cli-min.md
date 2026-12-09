@@ -345,7 +345,7 @@ The command refuses these starts before it creates a box:
 | Without `ENTRY`: several session entries, and none of them is named `default` | 2 |
 | Without `ENTRY`: no session entry, and an entry of another type is named `default` | 2 |
 | The entry sets an action key, such as `exec` or `bash`. The refusal names the setting and its table, and names `min box run <entry>` where that fits | 2 |
-| A table that the entry takes its settings from sets `pty_enabled = false`, flat or under `[io]`. A session always has a terminal. The refusal names the key, the table and the entry's built-in type, as [`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says | 3 |
+| The last table that sets `pty_enabled`, flat or under `[io]`, among the tables the entry takes its settings from, sets it to `false`. A session always has a terminal. The refusal names the key, the table and the entry's built-in type, as [`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says | 3 |
 | An entry in `minimal.toml` has a type that does not resolve to a built-in type. A type does not resolve when it is neither built in nor in `[box_types]`, or when its `extends` chain forms a cycle or names a type that does not exist. A `[box_types]` type that does not resolve also refuses the start of an entry of any other `[box_types]` type. The refusal names the entry or the type and says why. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 3 |
 | No terminal, and no `--detach` | 2 |
 | `--no-loadouts` and `--loadout` together | 2 |

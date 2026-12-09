@@ -55,7 +55,7 @@ platform from [Install](./install.md).
   directory. A `state_key` in an entry, or in a `[defaults.<type>]` table such
   as `[defaults.task]`, takes the place of the `[defaults]` key for those
   boxes.
-- Profiles were removed. A start or `min box spec` of an entry fails with
+- Minimal has no profiles. A start or `min box spec` of an entry fails with
   exit code 3 when a table that the entry takes its settings from sets
   `profile`, `[defaults]` included. The error names the table. List the
   packages a box needs in `packages` of the same table instead.
