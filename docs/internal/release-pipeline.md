@@ -388,8 +388,9 @@ gh workflow run promote.yml -f target=preview -f version=X.Y.Z
 
 To roll `preview` back, promote an earlier version that has a smoke record.
 `rollback` applies only to `stable`. A `preview` rollback is not announced in
-`#releases`: it sends no `rollback` event, and release-ops has already logged
-the earlier version in `preview`, so it posts nothing for it.
+`#releases` as a rollback, because it sends no `rollback` event. If the earlier
+version was in `preview` before, release-ops has it logged and posts nothing.
+Otherwise release-ops announces it as a new `preview` release.
 
 ### Roll back
 
