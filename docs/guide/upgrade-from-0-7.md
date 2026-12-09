@@ -35,9 +35,9 @@ platform from [Install](./install.md).
   [Box Host](./glossary.md#box-host) has that name, in any state, the command
   refuses and creates nothing.
 - One table, `env_vars`, sets environment variables in `minimal.toml` and in
-  [loadout](./glossary.md#loadout) files. `min` reads `vars` and
+  [loadout](./glossary.md#loadout) files. `min` refuses `vars` and
   `vars_lenient` in a session, task or defaults table and in a loadout file
-  as `env_vars`. It prints a hint that names the file and the key. Rename
+  with exit code 3. The error names the file and the key. Rename
   `vars` to `env_vars`. Move each `vars_lenient` entry into `env_vars` and
   keep its value form: a literal stays `NAME = "value"`, and an inherited
   value stays `NAME = { inherit = true }`, with its default when it has one.
@@ -46,17 +46,19 @@ platform from [Install](./install.md).
   Rename such a variable, for example `A-B` to `A_B`, and
   update each script and file that reads the old name.
   [Legacy tables](../reference/minimal-dot-toml.md#legacy) lists every older
-  spelling that `min` reads.
+  spelling that `min` refuses.
+- `min` refuses a `minimal.toml` with a top-level `[session]` or `[params]`
+  table with exit code 3. Rename `[session]` to `[defaults.session]`, and
+  `[params]` to `[args]`.
 - `state_key` under `[defaults]` applies to every box of the project,
   whatever its type. Boxes with the same key share one `/state`
   directory. A `state_key` in an entry, or in a `[defaults.<type>]` table such
   as `[defaults.task]`, takes the place of the `[defaults]` key for those
   boxes.
-- `min` starts a box from a table that sets `profile`. Loading the file
-  prints a warning that names the table. A `profile` under `[defaults]` moves
-  to `[defaults.task]`, and loading the file also prints a hint that says so.
-  `profile` is deprecated. List the packages a box needs in that table's
-  `packages` instead.
+- Profiles were removed. A start or `min box spec` of an entry fails with
+  exit code 3 when a table that the entry takes its settings from sets
+  `profile`, `[defaults]` included. The error names the table. List the
+  packages a box needs in `packages` of the same table instead.
 - `min init` writes the session entry as `[sessions.default]`, which holds the
   session's packages. It writes `state_key = "dev"` under `[defaults]`, and
   no `[boxes]` table.
