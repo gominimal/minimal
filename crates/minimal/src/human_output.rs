@@ -185,10 +185,12 @@ impl Style {
         }
     }
 
-    /// Secondary text, dim where colour is on, plain otherwise.
+    /// Secondary text, dim where colour is on, plain otherwise. Its
+    /// control characters are escaped, as in every line this module
+    /// renders.
     #[must_use]
     pub fn dim(self, text: &str) -> String {
-        self.paint(DIM, text)
+        self.paint(DIM, &escape_controls(text))
     }
 }
 
@@ -746,6 +748,16 @@ mod tests {
         let text = std::fs::read_to_string(notes.path()).unwrap();
         assert!(!text.contains("2026-12-09"), "{text}");
         assert!(text.contains("2026-12-10"), "{text}");
+    }
+
+    #[test]
+    fn output_dim_escapes_control_characters() {
+        for style in [Style::plain(), Style::detect(true, env(&[]))] {
+            let line = style.dim("\u{1b}[2J\n");
+            assert!(line.contains("\\u{1b}[2J\\n"), "{line:?}");
+            assert!(!line.contains('\n'), "{line:?}");
+            assert!(!line.contains("\u{1b}[2J"), "{line:?}");
+        }
     }
 
     #[test]

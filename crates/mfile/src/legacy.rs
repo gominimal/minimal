@@ -618,6 +618,11 @@ fn fold_layer(layer: &mut toml::Table, label: &str, types: &[String]) -> Result<
         let Some(vars) = layer.get(key.key()).and_then(|v| legacy_vars(key, v)) else {
             continue;
         };
+        // N186: a name no release takes stays under the key that set it,
+        // so the expansion's refusal names that key. The valid names move.
+        let (vars, invalid): (Vec<_>, Vec<_>) = vars
+            .into_iter()
+            .partition(|(name, _)| crate::expand::is_posix_var_name(name));
         for (name, value) in vars {
             if let Some(first) = set_by.get(&name) {
                 if merged.get(&name) == Some(&value) {
@@ -629,12 +634,46 @@ fn fold_layer(layer: &mut toml::Table, label: &str, types: &[String]) -> Result<
             merged.insert(name, value);
         }
         layer.remove(key.key());
+        if !invalid.is_empty() {
+            layer.insert(key.key().to_owned(), legacy_value(key, invalid));
+        }
         read = true;
     }
     if read {
         layer.insert(env_vars.to_owned(), toml::Value::Table(merged));
     }
     Ok(())
+}
+
+/// `vars` as the 0.7 key `key` writes them.
+fn legacy_value(key: LegacyVarKey, vars: Vec<(String, toml::Value)>) -> toml::Value {
+    match key {
+        LegacyVarKey::Vars => toml::Value::Table(vars.into_iter().collect()),
+        LegacyVarKey::VarsLenient => toml::Value::Array(
+            vars.into_iter()
+                .map(|(name, value)| {
+                    toml::Value::Table(toml::Table::from_iter([
+                        ("name".to_owned(), toml::Value::String(name)),
+                        ("value".to_owned(), value),
+                    ]))
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// The first 0.7 key of `layer`, `vars` before `vars_lenient`, that sets a
+/// name that is not POSIX-shaped, with that name (N186).
+pub(crate) fn invalid_legacy_var(layer: &toml::Table) -> Option<(&'static str, String)> {
+    [LegacyVarKey::Vars, LegacyVarKey::VarsLenient]
+        .into_iter()
+        .find_map(|key| {
+            let vars = legacy_vars(key, layer.get(key.key())?)?;
+            vars.into_iter()
+                .map(|(name, _)| name)
+                .find(|name| !crate::expand::is_posix_var_name(name))
+                .map(|name| (key.key(), name))
+        })
 }
 
 /// The variables of one 0.7 key, by name, in the order the file writes
@@ -678,6 +717,37 @@ mod tests {
     // takes is refused by this run's expansion, so the hint that a later
     // release refuses the key is not printed beside that refusal. A valid
     // name keeps its hint.
+    // N186 (Karl, #4006): a name no release takes stays under the 0.7 key
+    // that set it, and the refusal names that key, not `env_vars`. The
+    // valid names move to `env_vars`.
+    #[test]
+    fn an_invalid_name_is_reported_against_the_key_that_set_it() {
+        let mut doc = doc(
+            "[sessions.dev]\nvars_lenient = [{ name = \"A-B\", value = \"1\" }, \
+             { name = \"OK\", value = \"2\" }]\n",
+        );
+        fold_var_keys(&mut doc, IN_GRACE, None).expect("inside the grace window");
+        let layer = doc["sessions"]["dev"].as_table().unwrap();
+        assert!(layer["env_vars"].as_table().unwrap().contains_key("OK"));
+        assert_eq!(
+            invalid_legacy_var(layer),
+            Some(("vars_lenient", "A-B".to_owned()))
+        );
+        let error = Error::InvalidVarName {
+            name: "A-B".to_owned(),
+            table: Some("`[sessions.dev]`".to_owned()),
+            file: crate::MFILE_NAME.to_owned(),
+            key: "vars_lenient",
+            in_project_file: true,
+        };
+        assert!(
+            error.to_string().starts_with(
+                "`[sessions.dev]` in minimal.toml sets the variable `A-B` in `vars_lenient`."
+            ),
+            "{error}"
+        );
+    }
+
     #[test]
     fn var_key_hint_is_left_out_when_the_run_refuses_the_name() {
         let hints = |src: &str| {

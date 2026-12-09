@@ -1814,8 +1814,11 @@ how a new box gets one. See [`network.uses`](./minimal-dot-toml.md).
 branch — rewriting `locked_commit` and leaving the file modified in your
 working tree — then refreshes the local checkouts to match. The standard
 library is embedded in the `min` binary and is only refreshed or verified
-locally — its commit is not re-pinned. The new packages download the next
-time a box starts, which can take a few minutes. When no pin has moved it
+locally — its commit is not re-pinned. On a host whose boxes run in a VM,
+every macOS host included, the new packages download the next time a box
+starts, which can take a few minutes, and `min update` says so. On a Linux
+host whose boxes run natively (the `local` provider), `min update` downloads
+them before it returns. When no pin has moved it
 reports that and leaves `minimal.toml` unchanged. To update the `min` binary
 itself, reinstall it with the installer.
 

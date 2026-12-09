@@ -29,6 +29,18 @@ pub struct BoxTimedOut {
     /// ([`crate::human_errors`]): the box by its name, never by its id,
     /// when its record holds one.
     problem: Option<crate::human_output::Problem>,
+    /// What the person's text of a wait that ran out is made of: the
+    /// box's name, its id, the exec and the time waited.
+    parts: Option<WaitParts>,
+}
+
+/// What [`wait_problem`] makes the person's text of a wait from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaitParts {
+    name: Option<String>,
+    id: String,
+    exec_id: Option<String>,
+    after: String,
 }
 
 impl BoxTimedOut {
@@ -45,6 +57,7 @@ impl BoxTimedOut {
             hint: String::new(),
             printed: false,
             problem: None,
+            parts: None,
         }
     }
 
@@ -61,7 +74,13 @@ impl BoxTimedOut {
                 "Run `min box wait {id}` to wait again, or `min box stop {id}` to stop it."
             ),
             printed: false,
-            problem: Some(wait_problem(name, id, None, after)),
+            problem: Some(wait_problem(name, id, None, after, true)),
+            parts: Some(WaitParts {
+                name: name.map(str::to_owned),
+                id: id.to_owned(),
+                exec_id: None,
+                after: after.to_owned(),
+            }),
         }
     }
 
@@ -82,8 +101,31 @@ impl BoxTimedOut {
                  or `min box stop {id} --exec {exec_id}` to stop it."
             ),
             printed: false,
-            problem: Some(wait_problem(name, id, Some(exec_id), after)),
+            problem: Some(wait_problem(name, id, Some(exec_id), after, true)),
+            parts: Some(WaitParts {
+                name: name.map(str::to_owned),
+                id: id.to_owned(),
+                exec_id: Some(exec_id.to_owned()),
+                after: after.to_owned(),
+            }),
         }
+    }
+
+    /// The same wait, whose next steps name the box by its id: its name is
+    /// ambiguous across the local hosts, so `min box wait <name>` would be
+    /// refused (Karl, #4006). The sentence still names the box.
+    #[must_use]
+    pub fn steps_by_id(mut self) -> Self {
+        if let Some(parts) = &self.parts {
+            self.problem = Some(wait_problem(
+                parts.name.as_deref(),
+                &parts.id,
+                parts.exec_id.as_deref(),
+                &parts.after,
+                false,
+            ));
+        }
+        self
     }
 
     /// The `code` of the machine-mode error object: `timeout` for a box
@@ -141,16 +183,23 @@ fn box_label(name: Option<&str>, id: &str) -> String {
 
 /// The person's text of a wait that stopped after `after`: the box by its
 /// name when its record holds one, else by its id, and the commands that
-/// wait again and stop it.
+/// wait again and stop it. The commands name the box as the sentence does
+/// when `steps_by_name`, else by its id.
 fn wait_problem(
     name: Option<&str>,
     id: &str,
     exec_id: Option<&str>,
     after: &str,
+    steps_by_name: bool,
 ) -> crate::human_output::Problem {
     let address = match name {
         Some(name) if !name.is_empty() => crate::human_errors::printable(name),
         _ => id.to_owned(),
+    };
+    let step = if steps_by_name {
+        address.clone()
+    } else {
+        id.to_owned()
     };
     let (what, exec) = match exec_id {
         Some(exec_id) => (
@@ -162,8 +211,27 @@ fn wait_problem(
     crate::human_output::Problem::new(format!(
         "stopped waiting after {after}: {what} has not ended"
     ))
-    .then(format!("min box wait {address}{exec}"), "wait again")
-    .then(format!("min box stop {address}{exec}"), "stop it")
+    .then(format!("min box wait {step}{exec}"), "wait again")
+    .then(format!("min box stop {step}{exec}"), "stop it")
+}
+
+/// Whether `name` addresses the box `id` and no other on the local
+/// `hosts`, by the lookup every `min box` verb makes: a name that boxes on
+/// two hosts have is ambiguous. A lookup that fails, or does not answer
+/// inside [`NAME_LOOKUP_LIMIT`], counts as ambiguous, so the steps fall
+/// back to the id.
+pub(crate) async fn name_addresses_only(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    name: Option<&str>,
+    id: boxes::SessionId,
+) -> bool {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return true;
+    };
+    matches!(
+        tokio::time::timeout(NAME_LOOKUP_LIMIT, resolve_box_on_hosts(hosts, name, "box wait")).await,
+        Ok(Ok(resolved)) if resolved.box_id == id
+    )
 }
 
 /// How long the lookup of a box's name can take after a wait ran out. The
@@ -509,12 +577,16 @@ pub(crate) async fn box_wait_all_on_hosts(
             let now = tokio::time::Instant::now();
             if now >= at {
                 tracing::info!(verb = "box wait", box_id = %id, outcome = "wait timeout");
-                return Err(BoxTimedOut::waited(
-                    name.as_deref(),
-                    &id.to_string(),
-                    &wait_label(after),
-                )
-                .into());
+                let timed_out =
+                    BoxTimedOut::waited(name.as_deref(), &id.to_string(), &wait_label(after));
+                return Err(
+                    if name_addresses_only(hosts.clone(), name.as_deref(), id).await {
+                        timed_out
+                    } else {
+                        timed_out.steps_by_id()
+                    }
+                    .into(),
+                );
             }
             pause = pause.min(at - now);
         }
@@ -567,7 +639,7 @@ where
     let mut box_id = None;
     let result = async {
         let exec_id = exec_id_arg(target, exec_text)?;
-        let resolved = resolve_box_on_hosts(hosts, target, VERB).await?;
+        let resolved = resolve_box_on_hosts(hosts.clone(), target, VERB).await?;
         box_id = Some(resolved.box_id);
         crate::output::record_box_id(&resolved.box_id.to_string());
         let mut channels = exec_channels_of(&resolved, target).await?;
@@ -576,15 +648,23 @@ where
             None => waited.await,
             Some(after) => match tokio::time::timeout(after, waited).await {
                 Ok(waited) => waited,
-                Err(_) => Err(BoxTimedOut::waited_exec(
-                    box_name_on(&resolved.host, resolved.box_id)
-                        .await
-                        .as_deref(),
-                    &resolved.box_id.to_string(),
-                    exec_id.as_str(),
-                    &wait_label(after),
-                )
-                .into()),
+                Err(_) => {
+                    let name = box_name_on(&resolved.host, resolved.box_id).await;
+                    let timed_out = BoxTimedOut::waited_exec(
+                        name.as_deref(),
+                        &resolved.box_id.to_string(),
+                        exec_id.as_str(),
+                        &wait_label(after),
+                    );
+                    Err(
+                        if name_addresses_only(hosts, name.as_deref(), resolved.box_id).await {
+                            timed_out
+                        } else {
+                            timed_out.steps_by_id()
+                        }
+                        .into(),
+                    )
+                }
             },
         }
     }

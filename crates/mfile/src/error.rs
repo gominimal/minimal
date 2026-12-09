@@ -210,6 +210,9 @@ pub enum Error {
         name: String,
         table: Option<String>,
         file: String,
+        /// The key that sets it: `env_vars`, or a 0.7 `vars` or
+        /// `vars_lenient` that a release in the grace window reads (N186).
+        key: &'static str,
         /// Whether `file` is the project's `minimal.toml`.
         in_project_file: bool,
     },
@@ -824,16 +827,20 @@ impl fmt::Display for Error {
                 }
             }
             Error::InvalidVarName {
-                name, table, file, ..
+                name,
+                table,
+                file,
+                key,
+                ..
             } => {
                 match table {
                     Some(table) => write!(f, "{table} in {file} sets ")?,
                     None => write!(f, "{file} sets ")?,
                 }
                 if name.is_empty() {
-                    write!(f, "a variable with an empty name in `env_vars`.")?;
+                    write!(f, "a variable with an empty name in `{key}`.")?;
                 } else {
-                    write!(f, "the variable `{name}` in `env_vars`.")?;
+                    write!(f, "the variable `{name}` in `{key}`.")?;
                 }
                 write!(
                     f,

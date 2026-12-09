@@ -2246,6 +2246,7 @@ mod tests {
             name: "my.var".to_owned(),
             table: table.map(str::to_owned),
             file: file.to_owned(),
+            key: "env_vars",
             in_project_file: false,
         };
         type Make = Box<dyn Fn() -> mfile::Error>;

@@ -34858,3 +34858,35 @@ fn start_of_a_folder_quotes_the_folder_in_its_step() {
         "{text}"
     );
 }
+
+// Karl, #4006: the steps of a `box wait` that ran out name the box by its
+// name, or by its id when its name is ambiguous across the local hosts,
+// since `min box wait <name>` would then be refused. The sentence names
+// the box by its name either way.
+#[tokio::test]
+async fn wait_timeout_steps_use_the_id_only_when_the_name_is_ambiguous() {
+    let alpha = AttachHost::start("alpha.local-minvmd0").await;
+    let beta = AttachHost::start("beta.local-minvmd0").await;
+    let web = alpha.create("web", Some(true)).await;
+    let api = alpha.create("api", Some(true)).await;
+    beta.create("web", Some(true)).await;
+    let hosts = vec![alpha.host.clone(), beta.host.clone()];
+
+    assert!(name_addresses_only(hosts.clone(), Some("api"), api).await);
+    assert!(!name_addresses_only(hosts.clone(), Some("web"), web).await);
+
+    let render = |t: BoxTimedOut| {
+        t.problem()
+            .expect("a wait that ran out has the person's text")
+            .render(crate::human_output::Style::plain())
+    };
+    let by_name = render(BoxTimedOut::waited(Some("web"), &web.to_string(), "5s"));
+    assert!(by_name.contains("→ min box wait web "), "{by_name}");
+    let by_id = render(BoxTimedOut::waited(Some("web"), &web.to_string(), "5s").steps_by_id());
+    assert!(
+        by_id.starts_with("error: stopped waiting after 5s: web has not ended"),
+        "{by_id}"
+    );
+    assert!(by_id.contains(&format!("→ min box wait {web}")), "{by_id}");
+    assert!(by_id.contains(&format!("→ min box stop {web}")), "{by_id}");
+}
