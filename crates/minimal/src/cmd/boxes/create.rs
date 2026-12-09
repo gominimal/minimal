@@ -640,6 +640,55 @@ impl StartEntryRefusal {
             Self::Several { .. } | Self::DefaultBlocked { .. } => 2,
         }
     }
+
+    /// The person's text for an entry the start does not find
+    /// ([`crate::human_errors`]). A typed entry that is a folder, such as
+    /// `.`, is told apart from an entry name, with the `-C` that starts
+    /// the project in that folder. `None` for the other refusals, which
+    /// print their `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let Self::Unknown {
+            verb,
+            entry,
+            entries,
+        } = self
+        else {
+            return None;
+        };
+        let (one, many, verb_words) = match verb {
+            StartVerb::Box => ("entry", "entries", "box start"),
+            StartVerb::Session => ("session entry", "session entries", "session start"),
+        };
+        if std::path::Path::new(entry).is_dir() {
+            let folder = printable(entry);
+            return Some(
+                crate::human_output::Problem::new(format!(
+                    "{folder} is a folder, and {command} takes the name of an entry in {file}",
+                    command = verb.command(),
+                    file = mfile::MFILE_NAME,
+                ))
+                .then(
+                    format!("min -C {folder} {verb_words}"),
+                    format!("start the project in {folder}"),
+                )
+                .then(
+                    format!("{} <{}>", verb.command(), one.replace(' ', "-")),
+                    format!("start one of this project's {many}"),
+                ),
+            );
+        }
+        Some(crate::human_errors::not_declared(
+            crate::human_errors::Lookup {
+                one,
+                many,
+                command: verb.command(),
+                does: "start",
+                init_type: None,
+            },
+            entry,
+            entries,
+        ))
+    }
 }
 
 /// The entry names of a refusal, each with its control characters escaped.
@@ -1058,7 +1107,11 @@ pub(crate) fn refuse_run_entry_verb(
         ) {
             message.push_str(&format!(" Run min box run {} to run it.", printable(name)));
         }
-        return Err(crate::task::TaskNotFound { message }.into());
+        return Err(crate::task::TaskNotFound {
+            message,
+            unknown: None,
+        }
+        .into());
     }
     refuse_entry_run(project, &bytes, &entry, command)
 }
@@ -1194,6 +1247,63 @@ pub struct StartNameHeld {
 impl StartNameHeld {
     /// The exit code of the held-name refusal.
     pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
+
+    /// The person's text ([`crate::human_errors`]): the box that has the
+    /// name by its name, never by its id, and the two ways on.
+    pub(crate) fn problem(&self) -> crate::human_output::Problem {
+        let minimald_rpc::HeldNameRefusal {
+            name,
+            holder_name,
+            state,
+            ..
+        } = &self.refusal;
+        let entry = printable(&self.entry);
+        let name = printable(name);
+        let other_name = (
+            format!("{} {entry} --name <name>", self.command),
+            "start it under another name",
+        );
+        // The daemon names the box that has the name only to the person
+        // who may read that box. Otherwise the name is only taken.
+        let Some(holder_name) = holder_name else {
+            return crate::human_output::Problem::new(format!(
+                "cannot start {entry}: the name {name} is taken"
+            ))
+            .then(other_name.0, other_name.1);
+        };
+        let holder_name = printable(holder_name);
+        let state_word = state.as_deref().map(printable);
+        let holder = match state_word.as_deref() {
+            Some(state) => format!("the {state} box {holder_name}"),
+            None => format!("the box {holder_name}"),
+        };
+        let back = match self.verb {
+            Some(HolderVerb::Attach) => (
+                format!("min box attach {holder_name}"),
+                "go back into it".to_owned(),
+            ),
+            Some(HolderVerb::Restart) => (
+                format!("min box restart {holder_name}"),
+                "restart it".to_owned(),
+            ),
+            None => {
+                let force = if state_word.as_deref() == Some("running") {
+                    "--force "
+                } else {
+                    ""
+                };
+                (
+                    format!("min box rm {force}{holder_name}"),
+                    "remove it and free the name".to_owned(),
+                )
+            }
+        };
+        crate::human_output::Problem::new(format!(
+            "cannot start {entry}: {holder} has the name {name}"
+        ))
+        .then(back.0, back.1)
+        .then(other_name.0, other_name.1)
+    }
 }
 
 impl std::fmt::Display for StartNameHeld {
@@ -3004,6 +3114,13 @@ pub(crate) fn refuse_run_lifetime(
         crate::loadouts::entry_verb_facts(Some(&bytes), &entry)
             .is_ok_and(|facts| facts.pty_type.is_none())
     });
+    let starts = refuse_entry_verb(
+        Some(&bytes),
+        &entry,
+        mfile::spec::CreateVerb::Start,
+        "min box start",
+    )
+    .is_ok();
     Err(crate::task::RunLifetimeRefused {
         task: name.to_owned(),
         verb,
@@ -3013,6 +3130,7 @@ pub(crate) fn refuse_run_lifetime(
         entry_table,
         removable,
         start_hint,
+        starts,
     }
     .into())
 }
@@ -6143,15 +6261,25 @@ fn until_stopped_run_refusal(
     if let Err(error) = refuse_run_lifetime(dir, entry, verb) {
         return error;
     }
-    let entry_table = project_file_bytes(dir)
-        .ok()
-        .flatten()
-        .and_then(|bytes| mfile::entry::read_entries(&bytes).ok())
-        .and_then(|entries| entries.into_iter().find(|found| found.name == entry))
-        .map_or_else(
-            || format!("[tasks.{entry}]"),
-            |found| format!("[{}.{}]", found.table.key(), found.name),
-        );
+    let bytes = project_file_bytes(dir).ok().flatten();
+    let found = bytes
+        .as_deref()
+        .and_then(|bytes| mfile::entry::read_entries(bytes).ok())
+        .and_then(|entries| entries.into_iter().find(|found| found.name == entry));
+    // A start admits an entry with no run command and a terminal (BOX-160).
+    let starts = found.as_ref().is_some_and(|found| {
+        refuse_entry_verb(
+            bytes.as_deref(),
+            found,
+            mfile::spec::CreateVerb::Start,
+            "min box start",
+        )
+        .is_ok()
+    });
+    let entry_table = found.map_or_else(
+        || format!("[tasks.{entry}]"),
+        |found| format!("[{}.{}]", found.table.key(), found.name),
+    );
     crate::task::RunLifetimeRefused {
         task: entry.to_owned(),
         verb,
@@ -6161,6 +6289,7 @@ fn until_stopped_run_refusal(
         entry_table,
         removable: false,
         start_hint: None,
+        starts,
     }
     .into()
 }

@@ -632,10 +632,10 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
         }),
         Some(Command::Add(args)) => cmd_add(&cli.global_args, args)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}")),
+            .map_err(crate::human_errors::from_mctx),
         Some(Command::Update(args)) => cmd_update(&cli.global_args, args)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}")),
+            .map_err(crate::human_errors::from_mctx),
         Some(Command::CompleteSessionStr(args)) => {
             completion::cmd_complete_session_str(&cli.global_args, args).await
         }

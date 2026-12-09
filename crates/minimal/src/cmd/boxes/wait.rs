@@ -25,6 +25,10 @@ pub struct BoxTimedOut {
     /// The command already printed this fact on stderr, so a human-mode
     /// run prints no `error:` line for it.
     printed: bool,
+    /// The person's text of a wait that ran out
+    /// ([`crate::human_errors`]): the box by its name, never by its id,
+    /// when its record holds one.
+    problem: Option<crate::human_output::Problem>,
 }
 
 impl BoxTimedOut {
@@ -40,6 +44,7 @@ impl BoxTimedOut {
             message: format!("{target} ran for longer than its timeout and was stopped."),
             hint: String::new(),
             printed: false,
+            problem: None,
         }
     }
 
@@ -56,6 +61,7 @@ impl BoxTimedOut {
                 "Run `min box wait {id}` to wait again, or `min box stop {id}` to stop it."
             ),
             printed: false,
+            problem: Some(wait_problem(name, id, None, after)),
         }
     }
 
@@ -76,6 +82,7 @@ impl BoxTimedOut {
                  or `min box stop {id} --exec {exec_id}` to stop it."
             ),
             printed: false,
+            problem: Some(wait_problem(name, id, Some(exec_id), after)),
         }
     }
 
@@ -102,6 +109,12 @@ impl BoxTimedOut {
         self.printed
     }
 
+    /// The person's text of a wait that ran out, `None` for a box that
+    /// its own timeout ended ([`crate::human_errors`]).
+    pub fn problem(&self) -> Option<crate::human_output::Problem> {
+        self.problem.clone()
+    }
+
     /// The hint of the machine-mode error object.
     #[must_use]
     pub fn hint(&self) -> &str {
@@ -124,6 +137,33 @@ fn box_label(name: Option<&str>, id: &str) -> String {
         Some(name) if !name.is_empty() => format!("{name} ({id})"),
         _ => id.to_owned(),
     }
+}
+
+/// The person's text of a wait that stopped after `after`: the box by its
+/// name when its record holds one, else by its id, and the commands that
+/// wait again and stop it.
+fn wait_problem(
+    name: Option<&str>,
+    id: &str,
+    exec_id: Option<&str>,
+    after: &str,
+) -> crate::human_output::Problem {
+    let address = match name {
+        Some(name) if !name.is_empty() => crate::human_errors::printable(name),
+        _ => id.to_owned(),
+    };
+    let (what, exec) = match exec_id {
+        Some(exec_id) => (
+            format!("exec {exec_id} in {address}"),
+            format!(" --exec {exec_id}"),
+        ),
+        None => (address.clone(), String::new()),
+    };
+    crate::human_output::Problem::new(format!(
+        "stopped waiting after {after}: {what} has not ended"
+    ))
+    .then(format!("min box wait {address}{exec}"), "wait again")
+    .then(format!("min box stop {address}{exec}"), "stop it")
 }
 
 /// How long the lookup of a box's name can take after a wait ran out. The

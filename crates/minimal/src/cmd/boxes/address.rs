@@ -102,6 +102,20 @@ pub enum BoxAddressRefusal {
         /// The address as the caller wrote it.
         address: String,
     },
+    /// A typed verb, such as `min session logs`, found no box of its type
+    /// at the address, and a box of another type has it. Exit 4, and the
+    /// `Display` and the `-o json` object of [`Self::NotFound`]: only the
+    /// person's text ([`Self::problem`]) names the other type.
+    OfOtherType {
+        /// The address as the caller wrote it.
+        address: String,
+        /// The type noun of the verb, such as `session`.
+        wanted: String,
+        /// The type of the box that has the address.
+        found: String,
+        /// The verb that was typed, such as `session logs`.
+        verb: &'static str,
+    },
     /// The address resolved to a box on a VM that is stopped, so no daemon
     /// can act on it (NET-058). Exit 4.
     OnStoppedVm {
@@ -119,7 +133,7 @@ impl BoxAddressRefusal {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => 2,
-            Self::NotFound { .. } | Self::OnStoppedVm { .. } => 4,
+            Self::NotFound { .. } | Self::OfOtherType { .. } | Self::OnStoppedVm { .. } => 4,
             Self::Unreachable { .. } => 7,
         }
     }
@@ -130,7 +144,9 @@ impl BoxAddressRefusal {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => "ambiguous",
-            Self::NotFound { .. } | Self::OnStoppedVm { .. } => "not_found",
+            Self::NotFound { .. } | Self::OfOtherType { .. } | Self::OnStoppedVm { .. } => {
+                "not_found"
+            }
             Self::Unreachable { .. } => "host_unreachable",
         }
     }
@@ -143,7 +159,7 @@ impl BoxAddressRefusal {
         match self {
             Self::Ambiguous { .. } => Cow::Borrowed("Name one box as provider/host/name."),
             Self::AmbiguousIdStart { .. } => Cow::Borrowed("Give more of the id."),
-            Self::NotFound { .. } => {
+            Self::NotFound { .. } | Self::OfOtherType { .. } => {
                 Cow::Borrowed("Run `min box list --all` to see the boxes of every project.")
             }
             Self::OnStoppedVm { name, vm } => Cow::Owned(format!(
@@ -155,11 +171,40 @@ impl BoxAddressRefusal {
         }
     }
 
+    /// The person's text ([`crate::human_errors`]) of a typed verb that
+    /// found a box of another type: it names the type, and the `min box`
+    /// verb that reaches a box of every type. `None` for the other
+    /// refusals, which print their `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let Self::OfOtherType {
+            address,
+            wanted,
+            found,
+            verb,
+        } = self
+        else {
+            return None;
+        };
+        let address = crate::human_errors::printable(address);
+        let found = crate::human_errors::printable(found);
+        let action = verb.split_once(' ').map_or(*verb, |(_, action)| action);
+        Some(
+            crate::human_output::Problem::new(format!(
+                "{address} is a {found} box, and min {verb} works only on {wanted} boxes"
+            ))
+            .then(
+                format!("min box {action} {address}"),
+                "works on a box of every type",
+            ),
+        )
+    }
+
     /// The outcome the command's tracing event records.
     fn outcome(&self) -> &'static str {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => "ambiguous",
             Self::NotFound { .. } => "not found",
+            Self::OfOtherType { .. } => "of another type",
             Self::OnStoppedVm { .. } => "on a stopped VM",
             Self::Unreachable { .. } => "host unreachable",
         }
@@ -222,7 +267,7 @@ impl std::fmt::Display for BoxAddressRefusal {
                     )
                 }
             }
-            Self::NotFound { address } => write!(
+            Self::NotFound { address } | Self::OfOtherType { address, .. } => write!(
                 f,
                 "No box named {address}. \
                  Run `min box list --all` to see the boxes of every project."
@@ -501,12 +546,21 @@ pub(crate) async fn resolve_box_over(
         hosts.retain(|h| h.provider == provider && h.host == host);
     }
     let mut listings = Vec::with_capacity(hosts.len());
+    // Every type's records, for a typed verb that finds no box of its type:
+    // the box of another type that has the address is named to the person.
+    let mut every_type = Vec::new();
     // The stopped VMs' hosts, each with the VM's name.
     let mut stopped: Vec<(String, String)> = Vec::new();
     for host in hosts {
         let read = read_host(&host).await.inspect_err(|err| {
             tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
         })?;
+        if let (Some(_), HostRead::Answered(Ok(records))) = (box_type, &read) {
+            every_type.push(HostListing {
+                host: host.clone(),
+                boxes: Ok(records.clone()),
+            });
+        }
         let boxes = match read {
             HostRead::Answered(boxes) => boxes.map(|records| match box_type {
                 Some(box_type) => records
@@ -525,24 +579,39 @@ pub(crate) async fn resolve_box_over(
         };
         listings.push(HostListing { host, boxes });
     }
-    let resolution = resolve_box_address(address, &listings).and_then(|resolved| {
-        let Some((_, vm)) = stopped.iter().find(|(host, _)| *host == resolved.host.host) else {
-            return Ok(resolved);
-        };
-        let name = listings
-            .iter()
-            .filter(|l| l.host.host == resolved.host.host)
-            .filter_map(|l| l.boxes.as_ref().ok())
-            .flatten()
-            .find(|e| e.box_id == resolved.box_id)
-            .and_then(|e| e.name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| resolved.box_id.to_string());
-        Err(BoxAddressRefusal::OnStoppedVm {
-            name,
-            vm: vm.clone(),
+    let resolution = resolve_box_address(address, &listings)
+        .map_err(|refusal| match (refusal, box_type) {
+            (BoxAddressRefusal::NotFound { address }, Some(wanted)) => {
+                match other_type_at(&address, &every_type) {
+                    Some(found) => BoxAddressRefusal::OfOtherType {
+                        address,
+                        wanted: wanted.to_owned(),
+                        found,
+                        verb,
+                    },
+                    None => BoxAddressRefusal::NotFound { address },
+                }
+            }
+            (refusal, _) => refusal,
         })
-    });
+        .and_then(|resolved| {
+            let Some((_, vm)) = stopped.iter().find(|(host, _)| *host == resolved.host.host) else {
+                return Ok(resolved);
+            };
+            let name = listings
+                .iter()
+                .filter(|l| l.host.host == resolved.host.host)
+                .filter_map(|l| l.boxes.as_ref().ok())
+                .flatten()
+                .find(|e| e.box_id == resolved.box_id)
+                .and_then(|e| e.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| resolved.box_id.to_string());
+            Err(BoxAddressRefusal::OnStoppedVm {
+                name,
+                vm: vm.clone(),
+            })
+        });
     match resolution {
         Ok(resolved) => {
             tracing::info!(
@@ -563,6 +632,19 @@ pub(crate) async fn resolve_box_over(
             Err(refusal.into())
         }
     }
+}
+
+/// The type of the box that `address` resolves to among `listings`, the
+/// records of every type, when it resolves to one.
+fn other_type_at(address: &str, listings: &[HostListing]) -> Option<String> {
+    let resolved = resolve_box_address(address, listings).ok()?;
+    listings
+        .iter()
+        .filter(|l| l.host.host == resolved.host.host)
+        .filter_map(|l| l.boxes.as_ref().ok())
+        .flatten()
+        .find(|e| e.box_id == resolved.box_id)
+        .and_then(|e| e.box_type.clone().or_else(|| e.type_root.clone()))
 }
 
 /// The VM that serves `host`, when a VM does: its name and its socket. The

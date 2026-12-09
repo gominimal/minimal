@@ -457,11 +457,28 @@ pub struct RunLifetimeRefused {
     /// setting `pty_enabled = true` there lets `min box start` take the
     /// entry. `None` when a type of the chain fixes `pty_enabled`.
     pub(crate) start_hint: Option<&'static str>,
+    /// Whether `min box start` takes the entry as it is: it sets no run
+    /// command and has a terminal (BOX-160).
+    pub(crate) starts: bool,
 }
 
 impl RunLifetimeRefused {
     /// The usage-refusal code of the architecture's exit-code table.
     pub const EXIT_CODE: u8 = 2;
+
+    /// The person's text ([`crate::human_errors`]): the refusal, and
+    /// `min box start <entry>` when that command takes the entry as it is.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        self.starts.then(|| {
+            crate::human_output::Problem::new(self.to_string()).then(
+                format!(
+                    "min box start {}",
+                    crate::human_errors::printable(&self.task)
+                ),
+                "start it as a box that runs until you stop it",
+            )
+        })
+    }
 }
 
 impl std::fmt::Display for RunLifetimeRefused {
@@ -475,6 +492,7 @@ impl std::fmt::Display for RunLifetimeRefused {
             entry_table,
             removable,
             start_hint,
+            starts: _,
         } = self;
         write!(
             f,
@@ -732,6 +750,8 @@ pub(crate) async fn detach_run(
 pub struct ProjectFileNotFound {
     /// The refusal, with the command that creates the file.
     pub message: String,
+    /// The folder the search started from.
+    pub dir: std::path::PathBuf,
 }
 
 impl ProjectFileNotFound {
@@ -754,11 +774,44 @@ impl std::error::Error for ProjectFileNotFound {}
 pub struct TaskNotFound {
     /// The refusal, with the tasks the file declares.
     pub message: String,
+    /// The task that was asked for and the tasks the file declares, when
+    /// the file declares no task of that name. `None` for an entry that is
+    /// there but does not run as a task.
+    pub unknown: Option<UnknownTask>,
+}
+
+/// A task name that `minimal.toml` does not declare, and what it does
+/// declare.
+#[derive(Debug)]
+pub struct UnknownTask {
+    /// The name that was asked for.
+    pub task: String,
+    /// The tasks the file declares, in name order.
+    pub declared: Vec<String>,
+    /// The command that was typed: `min task run` or `min box run`.
+    pub command: &'static str,
 }
 
 impl TaskNotFound {
     /// The architecture's exit code for a thing not found.
     pub const EXIT_CODE: u8 = 4;
+
+    /// The person's text ([`crate::human_errors`]): the one wording for a
+    /// name that `minimal.toml` does not declare.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let unknown = self.unknown.as_ref()?;
+        Some(crate::human_errors::not_declared(
+            crate::human_errors::Lookup {
+                one: "task",
+                many: "tasks",
+                command: unknown.command,
+                does: "run",
+                init_type: Some("task"),
+            },
+            &unknown.task,
+            &unknown.declared,
+        ))
+    }
 }
 
 impl std::fmt::Display for TaskNotFound {
@@ -825,6 +878,7 @@ pub(crate) fn declared_task(
         // BCLI-034: no project file is a thing not found (exit 4).
         Err(mfile::Error::NotFound) => {
             return Err(ProjectFileNotFound {
+                dir: dir.as_std_path().to_path_buf(),
                 message: format!(
                     "no {name} found at {dir} (or any parent directory); \
                      run `min init` to create one",
@@ -850,6 +904,15 @@ pub(crate) fn declared_task(
     // (exit 4). The text is the same as before.
     Err(TaskNotFound {
         message: unknown_task_message(&file, task, as_task),
+        unknown: Some(UnknownTask {
+            task: task.to_owned(),
+            declared: declared_task_names(&file, as_task),
+            command: if as_task {
+                "min task run"
+            } else {
+                "min box run"
+            },
+        }),
     }
     .into())
 }
@@ -1152,13 +1215,7 @@ fn untrimmed_task_message(task: &str) -> String {
 /// The unknown-task error body: names the task and lists what IS declared,
 /// in name order, so the fix is one copy-paste away. Split out for unit tests.
 fn unknown_task_message(file: &mfile::File, task: &str, as_task: bool) -> String {
-    // An entry of the type `box` runs only through `min box run`, so the
-    // list for `min task run` leaves it out.
-    let names: Vec<&str> = file
-        .iter_tasks()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| !(as_task && file.runs_as_box(name)))
-        .collect();
+    let names = declared_task_names(file, as_task);
     if names.is_empty() {
         format!(
             "unknown task '{task}': {} declares no tasks",
@@ -1170,6 +1227,16 @@ fn unknown_task_message(file: &mfile::File, task: &str, as_task: bool) -> String
             names.join(", ")
         )
     }
+}
+
+/// The tasks `file` declares, in name order. An entry of the type `box`
+/// runs only through `min box run`, so the list for `min task run`
+/// (`as_task`) leaves it out.
+fn declared_task_names(file: &mfile::File, as_task: bool) -> Vec<String> {
+    file.iter_tasks()
+        .map(|(name, _)| name.clone())
+        .filter(|name| !(as_task && file.runs_as_box(name)))
+        .collect()
 }
 
 /// The line the first Ctrl-C of a task run prints, before the box is

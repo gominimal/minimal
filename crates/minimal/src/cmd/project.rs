@@ -39,7 +39,12 @@ pub(crate) fn offer_mfile_scaffold(
         return Ok(());
     }
 
-    eprintln!("\nNo {} found at {}.", mfile::MFILE_NAME, project_path);
+    // Off a terminal with no notice to give, the caller's own error says
+    // there is no file, so this line would only say it twice (#4006).
+    let can_ask = !global.no_input && std::io::stdin().is_terminal();
+    if can_ask || decline_notice.is_some() {
+        eprintln!("\nNo {} found at {}.", mfile::MFILE_NAME, project_path);
+    }
 
     // `confirm` treats empty/EOF input as "yes", so on non-interactive
     // stdin (CI, pipes, agents) it would silently default this scaffold to
@@ -1207,8 +1212,13 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
             match mctx::Context::new(build_config(global)?) {
                 Ok(ctx) => ctx,
                 Err(e @ mctx::Error::MFile(mfile::Error::NotFound)) => {
-                    return Err(mctx::Error::Other(anyhow::anyhow!(
-                        "{e}\nRun 'min init' to give the project its own config."
+                    return Err(mctx::Error::Other(anyhow::Error::new(
+                        crate::human_errors::NoProjectFile {
+                            dir: project_path.clone().into_std_path_buf(),
+                            message: format!(
+                                "{e}\nRun 'min init' to give the project its own config."
+                            ),
+                        },
                     )));
                 }
                 Err(e) => return Err(e),
@@ -1274,8 +1284,15 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
         // Point a user with no `minimal.toml` at `min init`, matching the hint
         // `min session start` gives in the same situation.
         Err(e @ mctx::Error::MFile(mfile::Error::NotFound)) => {
-            return Err(mctx::Error::Other(anyhow::anyhow!(
-                "{e}\nRun 'min init' to give the project its own config."
+            let dir = global
+                .repo_dir
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            return Err(mctx::Error::Other(anyhow::Error::new(
+                crate::human_errors::NoProjectFile {
+                    dir,
+                    message: format!("{e}\nRun 'min init' to give the project its own config."),
+                },
             )));
         }
         Err(e) => return Err(e),

@@ -18376,7 +18376,9 @@ async fn type_noun_verbs_alias_box_forms() {
     }
 
     // A type noun does not reach a box of the other type: the address is
-    // refused as one that no box holds, and the box keeps running.
+    // refused as one that no box of the type holds, and the box keeps
+    // running. The refusal ends as a box that is not there does, and the
+    // person's text names the other type (#4006).
     let stop = |target: &str| BoxStopArgs {
         target: target.to_owned(),
         force: false,
@@ -18388,30 +18390,51 @@ async fn type_noun_verbs_alias_box_forms() {
     };
     let session = boxes::SESSION_BOX_TYPE;
     let task = boxes::TASK_BOX_TYPE;
-    for (box_type, other) in [(session, "build"), (task, "web")] {
+    for (box_type, other, other_type) in [(session, "build", task), (task, "web", session)] {
         let mut out = Vec::new();
         let err = cmd::typed_box_stop_on_hosts(hosts(), &mut out, &stop(other), box_type, "stop")
             .await
             .expect_err("a box of another type is not found");
+        let refusal = err.downcast_ref::<BoxAddressRefusal>();
         assert!(
             matches!(
-                err.downcast_ref::<BoxAddressRefusal>(),
-                Some(BoxAddressRefusal::NotFound { .. })
+                refusal,
+                Some(BoxAddressRefusal::OfOtherType { wanted, found, .. })
+                    if wanted == box_type && found == other_type
             ),
             "{err:#}"
+        );
+        let refusal = refusal.unwrap();
+        assert_eq!(refusal.exit_code(), 4);
+        assert_eq!(refusal.code(), "not_found");
+        assert_eq!(
+            err.to_string(),
+            BoxAddressRefusal::NotFound {
+                address: other.to_owned()
+            }
+            .to_string()
         );
         assert!(out.is_empty());
-        let err =
-            cmd::typed_box_rm_on_hosts(hosts(), &rm(other), box_type, "rm", &mut headless_rm())
-                .await
-                .expect_err("a box of another type is not removed");
-        assert!(
-            matches!(
-                err.downcast_ref::<BoxAddressRefusal>(),
-                Some(BoxAddressRefusal::NotFound { .. })
+        let err = cmd::typed_box_rm_on_hosts(
+            hosts(),
+            &rm(other),
+            box_type,
+            format!("{box_type} rm").leak(),
+            &mut headless_rm(),
+        )
+        .await
+        .expect_err("a box of another type is not removed");
+        let text = crate::human_errors::problem_for(&err)
+            .expect("the person's text")
+            .render(crate::human_output::Style::plain());
+        assert_eq!(
+            text,
+            format!(
+                "error: {other} is a {other_type} box, and min {box_type} rm works only on \
+                 {box_type} boxes\n→ min box rm {other}  works on a box of every type\n"
             ),
-            "{err:#}"
         );
+        assert!(!text.contains("box list --all"), "{text}");
     }
 
     // With `--exec`, the exec stop reaches the box the type noun resolved.

@@ -65,6 +65,15 @@ Bad: one problem with several wordings, some capitalised with backticks and
 others lowercase with quotes and semicolons. Bad: a hint that sends you to a
 command that does not help.
 
+The `human_errors` module of the `minimal` crate holds this text for the
+errors it knows. A run with `-o json`, `-o jsonl` or `-o yaml` never prints
+it. The `message` of its error object stays the error's own text, so a
+reworded error leaves the machine output as it was.
+
+A usage mistake that the argument parser refuses, such as a command that
+`min` does not have, gets the same shape in place of the parser's usage
+block, and still ends with exit code 2.
+
 ## 5. The person's words
 
 Write box, entry, project and task. Put names before ids. In prose an id is

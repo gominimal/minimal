@@ -450,11 +450,17 @@ fn project_rows(global: &GlobalArgs, args: &BoxSpecArgs, out: &mut Vec<u8>) -> a
     // message. The expansion below loads the file again.
     match mfile::File::from_dir_recursive(&project) {
         Ok(file) => file.print_diagnostics(),
-        Err(mfile::Error::NotFound) => anyhow::bail!(
-            "No {} found in {} or its parent directories.",
-            mfile::MFILE_NAME,
-            project.display()
-        ),
+        Err(mfile::Error::NotFound) => {
+            return Err(crate::human_errors::NoProjectFile {
+                message: format!(
+                    "No {} found in {} or its parent directories.",
+                    mfile::MFILE_NAME,
+                    project.display()
+                ),
+                dir: project,
+            }
+            .into());
+        }
         Err(error) => {
             return Err(crate::ProjectFileInvalid { error }.into());
         }
@@ -1158,11 +1164,15 @@ fn expand_entry(
 ) -> anyhow::Result<EntrySpec> {
     let invalid = |error| crate::ProjectFileInvalid { error };
     let Some((root, bytes)) = project_file_bytes(project)? else {
-        anyhow::bail!(
-            "No {} found in {} or its parent directories.",
-            mfile::MFILE_NAME,
-            project.display()
-        );
+        return Err(crate::human_errors::NoProjectFile {
+            message: format!(
+                "No {} found in {} or its parent directories.",
+                mfile::MFILE_NAME,
+                project.display()
+            ),
+            dir: project.to_path_buf(),
+        }
+        .into());
     };
     let root = camino::Utf8PathBuf::from_path_buf(root)
         .map_err(|_| anyhow::anyhow!("Project path is not valid UTF-8"))?;
