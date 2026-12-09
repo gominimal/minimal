@@ -1054,6 +1054,21 @@ pub(crate) struct BoxAttachTarget {
     pub label: String,
 }
 
+impl BoxAttachTarget {
+    /// The box as the lines after an attach name it: the address the
+    /// caller typed, except a full box id when the box has a name. A start
+    /// that attaches goes by the id it created, and its lines then name the
+    /// box as `min box attach <name>` does (#4006).
+    pub(crate) fn ended_label(&self) -> String {
+        match self.name.as_deref() {
+            Some(name) if !name.is_empty() && self.label == self.box_id.to_string() => {
+                crate::human_errors::printable(name)
+            }
+            _ => self.label.clone(),
+        }
+    }
+}
+
 /// How an attach ended: the code the command exits with, and the one
 /// stderr line that names why the daemon ended it, if it did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1243,6 +1258,18 @@ async fn attach_command(
     target: Option<&str>,
 ) -> Result<(), anyhow::Error> {
     let stdin_is_tty = std::io::stdin().is_terminal();
+    // `min box resume <box>` without a terminal names a box that has none
+    // first: a terminal would not help it (#4006).
+    if !stdin_is_tty
+        && verb == AttachVerb::BoxResume
+        && let Some(address) = target
+    {
+        ensure_daemon(global)?;
+        let hosts = crate::cmd::list::local_hosts(global)?;
+        let hosts = named_attach_hosts(global, hosts, verb, address).await?;
+        let here = super::command_project_root(global);
+        attach_target(verb, hosts, Some(address), None, here.as_ref()).await?;
+    }
     ensure_box_attach_tty(stdin_is_tty)?;
     let scope = match target {
         Some(_) => None,
@@ -2068,12 +2095,20 @@ pub(crate) fn box_attach_ending(
 ) -> Result<AttachEnding, BoxAttachRefusal> {
     let running = matches!(after, BoxAfterAttach::Listed(entry) if entry.state == "running");
     let stopped = matches!(after, BoxAfterAttach::Listed(entry) if entry.state == "stopped");
+    // A detach leaves the box running: the line after the shell says so,
+    // and how to go back (#4006).
+    if code == 0 && running {
+        return Ok(AttachEnding {
+            code,
+            notice: Some(detached_running_line(&target.ended_label())),
+        });
+    }
     if code != DAEMON_ENDED_ATTACH || !(running || stopped) {
         return attach_ending(target, code, after);
     }
     match restarted {
         BoxRestart::Restarted => {
-            let label = &target.label;
+            let label = &target.ended_label();
             Ok(AttachEnding {
                 code: DAEMON_ENDED_ATTACH,
                 notice: Some(format!(
@@ -2086,6 +2121,14 @@ pub(crate) fn box_attach_ending(
         BoxRestart::Unread if stopped => attach_ending(target, code, after),
         BoxRestart::Unread => attach_ending(target, code, &BoxAfterAttach::Unread),
     }
+}
+
+/// The line after the shell of a detach that left the box `label`
+/// running.
+pub(crate) fn detached_running_line(label: &str) -> String {
+    format!(
+        "Detached from {label}, which is still running. Run min box attach {label} to go back into it."
+    )
 }
 
 /// Whether a box that the attach knew as `before` ended again, when the
@@ -2477,7 +2520,7 @@ pub(crate) fn attach_ending(
     code: i32,
     after: &BoxAfterAttach,
 ) -> Result<AttachEnding, BoxAttachRefusal> {
-    let label = &target.label;
+    let label = &target.ended_label();
     let ended = |line: String| {
         Ok(AttachEnding {
             code: DAEMON_ENDED_ATTACH,

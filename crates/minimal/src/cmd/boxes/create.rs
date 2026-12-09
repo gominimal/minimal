@@ -1354,10 +1354,14 @@ impl std::fmt::Display for StartNameHeld {
 
 impl std::error::Error for StartNameHeld {}
 
-/// The one stderr line of a create whose box took a number (BCLI-081):
-/// the name the box took, the name it did not get and why. To a caller who
-/// may read the box that has that name, it names that box, its state and
-/// the verb that fits it. It always names `min box prune`.
+/// The result line of a start that does not attach, whose box took a
+/// number (BCLI-081): `Started <took>`, then the name it did not get and
+/// why. To a caller who may read the box that has that name, it names that
+/// box, its state and the verb that fits it. It names `min box prune` only
+/// where that command can free the name: when the box that has it is
+/// stopped or exited, or when the caller may not read that box. A running
+/// holder, a reserved name and a name in the form of a box id get no
+/// `min box prune`.
 #[must_use]
 pub(crate) fn numbered_name_line(
     took: &str,
@@ -1367,23 +1371,29 @@ pub(crate) fn numbered_name_line(
     use minimald_rpc::NameTakenReason;
     let took = printable(took);
     let wanted = printable(&not_taken.name);
-    let mut line = format!("The box is named {took}, because ");
+    let mut line = format!("Started {took}: ");
     match &not_taken.reason {
-        NameTakenReason::Held { holder } => {
-            line.push_str(&format!("the name {wanted} is taken."));
-            if let Some(holder) = holder {
-                let holder_name = printable(&holder.name);
-                line.push_str(&format!(
-                    " The {state} box {holder_name} ({id}) has it.",
-                    state = printable(&holder.state),
-                    id = holder.id,
-                ));
-                line.push(' ');
-                line.push_str(&match verb {
-                    Some(verb) => verb.sentence(&holder_name),
-                    None => format!("Run min box logs {holder_name} for its output."),
-                });
+        NameTakenReason::Held {
+            holder: Some(holder),
+        } => {
+            let holder_name = printable(&holder.name);
+            let state = printable(&holder.state);
+            line.push_str(&format!(
+                "the {state} box {holder_name} has the name {wanted}. "
+            ));
+            line.push_str(&match verb {
+                Some(verb) => verb.sentence(&holder_name),
+                None => format!("Run min box logs {holder_name} for its output."),
+            });
+            if matches!(holder.state.as_str(), "stopped" | "exited") {
+                line.push_str(" Run min box prune to remove stopped boxes.");
             }
+        }
+        NameTakenReason::Held { holder: None } => {
+            line.push_str(&format!(
+                "the name {wanted} is taken. If a stopped box has it, run min box prune to \
+                 remove stopped boxes."
+            ));
         }
         NameTakenReason::Reserved => {
             line.push_str(&format!("the name {wanted} is reserved."));
@@ -1392,14 +1402,13 @@ pub(crate) fn numbered_name_line(
             line.push_str(&format!("the name {wanted} has the form of a box id."));
         }
     }
-    line.push_str(" Run min box prune to remove stopped boxes.");
     line
 }
 
-/// The numbered line of a create, or `None` (BCLI-081, BCLI-082). `None`
-/// when the box did not take a number, and when the command attaches this
-/// terminal to the box, because the shell's first paint replaces any line
-/// printed before it.
+/// The result line of a start that took a number, or `None` (BCLI-081,
+/// BCLI-082). `None` when the box did not take a number, and when the
+/// command attaches this terminal to the box, because the shell's first
+/// paint replaces any line printed before it.
 #[must_use]
 pub(crate) fn numbered_line_for_start(
     attach: bool,
@@ -1412,6 +1421,36 @@ pub(crate) fn numbered_line_for_start(
     let not_taken = created.name_not_taken.as_ref()?;
     let took = created.name.as_deref()?;
     Some(numbered_name_line(took, not_taken, verb))
+}
+
+/// The result line of a start that does not attach (rule 1 of the output
+/// guide): the numbered line when the box took a number, else
+/// `Started <name>`, or the box's short id when it has no name.
+#[must_use]
+pub(crate) fn start_result_line(
+    id: &boxes::SessionId,
+    name: Option<&str>,
+    numbered: Option<&str>,
+) -> String {
+    if let Some(line) = numbered {
+        return line.to_owned();
+    }
+    match name {
+        Some(name) => format!("Started {}", printable(name)),
+        None => {
+            let id = id.to_string();
+            format!("Started {}", id.split('-').next().unwrap_or(&id))
+        }
+    }
+}
+
+/// Whether a start prints the box's id on stdout: when it does not attach
+/// (`--detach`, or a run with no terminal), or when stdout is not a
+/// terminal, so a script that captures stdout gets it. An attached start
+/// on a terminal prints no bare id.
+#[must_use]
+pub(crate) fn start_prints_id(attach: bool, stdout_is_terminal: bool) -> bool {
+    !attach || !stdout_is_terminal
 }
 
 /// The holder verb of a numbered create's line: read from the stored spec
@@ -1829,8 +1868,14 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
             .map_err(print_file_refusal)?,
         None => Vec::new(),
     };
-    diagnostics.print();
     let has_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    // A start that attaches hands the terminal to the box shell, whose first
+    // paint wipes a hint printed before it, so the hints wait for a later
+    // command (rule 2 of the output guide).
+    if !start.detach && has_terminal {
+        crate::human_output::hold_hints();
+    }
+    diagnostics.print();
     let plan = plan_start_with(&start, &entries, has_terminal, bytes.as_deref()).inspect_err(|error| {
         tracing::info!(verb = start.verb.command(), %error, "the start was refused before it created a box");
     })?;
@@ -7020,10 +7065,12 @@ pub(crate) fn loadout_github_grant(
         .unwrap_or(&project.root)
         .display();
     let policy = policy_path.display();
-    let mut lines = vec![
-        "This box starts without your GitHub token.".to_owned(),
-        format!("The loadout {loadout} names the github service."),
-    ];
+    // Two lines (#4006): what happened, then why. The rule that would
+    // approve the token is `min`'s to name on a terminal, where the start
+    // asks.
+    let mut lines = vec![format!(
+        "This box starts without your GitHub token, which the loadout {loadout} asks for."
+    )];
     match (decision.action, ask) {
         (boxes::credential_rules::CredentialAction::Allow, _) => return unchanged(facts),
         (boxes::credential_rules::CredentialAction::Deny, _) => lines.push(format!(
@@ -7091,24 +7138,13 @@ pub(crate) fn loadout_github_grant(
                 ));
             } else if !approval::rule_can_name(&project) {
                 lines.push(format!(
-                    "No rule approves your GitHub sign-in for {shown}, and min cannot ask here."
+                    "min cannot ask here, and no rule can approve it for {shown}: the path holds \
+                     one of the characters * ? [ {{ or \\."
                 ));
-                lines.push(
-                    "A rule cannot name this project, because its path holds one of the \
-                     characters * ? [ { or \\."
-                        .to_owned(),
-                );
             } else {
                 lines.push(format!(
-                    "No rule in {policy} approves your GitHub sign-in for {shown}, and min cannot \
-                     ask here."
-                ));
-                lines.push(format!(
-                    "To give new boxes in this project the token, add these lines to {policy}:"
-                ));
-                lines.extend(approval::rule_lines(
-                    &policy_path,
-                    &approval::remembered_rule(&project, &credential, true),
+                    "No rule in {policy} approves it for {shown}, and min cannot ask here. Start \
+                     the box from a terminal to answer."
                 ));
             }
         }
@@ -7121,6 +7157,26 @@ pub(crate) fn loadout_github_grant(
             approved: None,
         },
     ))
+}
+
+/// The id of the note that a start left out the GitHub token, in
+/// [`crate::human_output::DailyNotes`].
+pub(crate) const GITHUB_TOKEN_NOTE: &str = "github-token-left-out";
+
+/// The note that a start left out the GitHub token, as it prints: its
+/// first line a warning, each later line indented under it.
+pub(crate) fn github_token_note(style: crate::human_output::Style, lines: &[String]) -> String {
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index == 0 {
+            text.push_str(&style.warning(line));
+        } else {
+            text.push_str("  ");
+            text.push_str(&crate::human_output::escape_controls(line));
+        }
+        text.push('\n');
+    }
+    text
 }
 
 /// The services that the selected loadouts name in `network.uses`, in
@@ -7403,12 +7459,25 @@ pub(crate) fn check_project_with(
     if let Some(lines) = &loadout_github.note {
         // At a terminal the shell's first paint would hide the lines, and
         // the person has just answered, so they go to the log.
-        if can_ask_approval || prompts == ProjectPrompts::Dashboard {
-            tracing::info!(note = %lines.join("\n"), "a loadout's GitHub grant is left out");
+        // Off a terminal it prints once a day for the project (rule 2), and
+        // never before a box shell.
+        let shown = !can_ask_approval
+            && prompts == ProjectPrompts::Terminal
+            && !args.attach
+            && crate::human_output::DailyNotes::for_run(global).is_none_or(|notes| {
+                notes.first_today(
+                    GITHUB_TOKEN_NOTE,
+                    project.as_std_path(),
+                    crate::human_output::today(),
+                )
+            });
+        if shown {
+            crate::human_output::to_stderr(&github_token_note(
+                crate::human_output::Style::for_stderr(),
+                lines,
+            ));
         } else {
-            for line in lines {
-                eprintln!("{line}");
-            }
+            tracing::info!(note = %lines.join("\n"), "a loadout's GitHub grant is left out");
         }
     }
     let selected = SelectedLoadouts {
@@ -8124,10 +8193,21 @@ pub(crate) async fn enter_active_box(
         project_root: _,
         timeout: _,
     } = active;
-    println!("{id}");
+    // The bare id is for a script: it prints when the start does not attach
+    // or stdout is not a terminal (#4006).
+    if start_prints_id(attach, std::io::stdout().is_terminal()) {
+        println!("{id}");
+    }
     crate::output::record_box_id(&id.to_string());
-    if let Some(line) = &numbered_line {
-        eprintln!("{line}");
+    // Rule 1: a start that does not attach ends with its result line. An
+    // attached start prints none before the shell, whose first paint would
+    // wipe it; the line after the shell names the box instead.
+    if !attach {
+        let line = start_result_line(&id, box_name.as_deref(), numbered_line.as_deref());
+        crate::human_output::to_stderr(&format!(
+            "{}\n",
+            crate::human_output::Style::for_stderr().success(&line)
+        ));
     }
 
     // T126 (NET-138): a `host_ip` box on a VM host names each of its
@@ -8139,16 +8219,9 @@ pub(crate) async fn enter_active_box(
     }
 
     if attach {
-        // Chain into attach. Announce the freshly created session first: the
-        // bare id printed to stdout above is the scripting contract, while this
-        // stderr line tells an interactive operator which session they just
-        // created and are entering.
-        if should_announce_box(global) {
-            eprintln!(
-                "Created session {}",
-                box_announce_label(&id, box_name.as_deref())
-            );
-        }
+        // Chain into attach. No line before the shell: its first paint would
+        // wipe it. The attach goes by the id, and its lines name the box by
+        // its name.
         let attach_args = AttachArgs {
             session: Some(id.to_string()),
         };
@@ -8177,6 +8250,11 @@ pub(crate) async fn activate_box(
     } = create;
     let ends_with_run = run.is_some();
     let offer_scaffold = options.offer_scaffold;
+    // A box shell follows an attaching start, so the hints of
+    // `minimal.toml` wait for a later command (rule 2).
+    if args.attach && can_prompt_interactively() {
+        crate::human_output::hold_hints();
+    }
     let (utf8_path, abs_path, port_mappings, egress) = ActivationStep::CheckArguments
         .run(async {
             let effective_path = match (&args.path, &global.repo_dir) {
@@ -8344,7 +8422,10 @@ pub(crate) async fn activate_box(
                 )?;
             }
 
-            inputs.announce_loadouts();
+            // The loadouts a start applies are a detail: `-v` prints them.
+            if global.verbose {
+                inputs.announce_loadouts();
+            }
 
             // The contribution carries the banner's loadout display list as a
             // first-class orientation field (the daemon seeds MINIMAL_LOADOUTS
@@ -8741,7 +8822,10 @@ pub(crate) async fn activate_box(
             // `none` box with no switch address — prints nothing: it has no row to
             // name. Keyed on the host kind the registration itself keyed on, never
             // on `use_minvmd()`, so the flagless VM-backed host prints it too.
-            if let Some(addresses) = request.config.box_addresses.as_ref() {
+            // A detail of the start, printed under `-v` only (#4006).
+            if global.verbose
+                && let Some(addresses) = request.config.box_addresses.as_ref()
+            {
                 eprintln!(
                     "{}",
                     box_registered_start_line(
@@ -8845,7 +8929,14 @@ pub(crate) async fn activate_box(
             // publish unconfirmed, because the sibling cause no longer displaces
             // the state — and the proxy's publish outcome, when the reply carries
             // one, names itself once below, with the surface verdict.
+            // A detail of the start under `-v`, except the state where no
+            // box name is answered, which every start names (#4006).
             if let Some(reply) = &vm_answerer
+                && (global.verbose
+                    || matches!(
+                        reply.answerer,
+                        minimald_rpc::ZoneAnswererStatus::PortHeldNoChannel { .. }
+                    ))
                 && let Some(line) = vm_host_answerer_start_line(reply.answerer.clone())
             {
                 eprintln!("{line}");
@@ -11565,15 +11656,21 @@ mod tests {
         let (left, out) = decide(&[], &selected, None);
         assert!(!left.loadout_github_grant);
         assert!(left.github_grant, "the box's own uses is not affected");
-        let note = out.note.expect("the note").join("\n");
-        assert!(
-            note.starts_with(
-                "This box starts without your GitHub token.\n\
-                 The loadout tool names the github service.\n"
-            ),
-            "{note}"
+        let lines = out.note.expect("the note");
+        // Two lines (#4006): what happened, then why and what to do.
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "This box starts without your GitHub token, which the loadout tool asks for."
         );
-        assert!(note.contains("github:user-token"), "{note}");
+        assert!(
+            lines[1].ends_with("and min cannot ask here. Start the box from a terminal to answer."),
+            "{lines:?}"
+        );
+        assert_eq!(
+            github_token_note(crate::human_output::Style::plain(), &lines),
+            format!("{}\n  {}\n", lines[0], lines[1])
+        );
 
         // Undecided at a terminal: a no leaves it out, a yes keeps it.
         let mut no = |_: &Question| -> anyhow::Result<Answer> {
@@ -11667,7 +11764,7 @@ mod tests {
             loadout_github_grant(facts, &global, odd, None, &[], &selected, None).unwrap();
         assert!(!left.loadout_github_grant);
         let note = out.note.expect("the note").join("\n");
-        assert!(note.contains("A rule cannot name this project"), "{note}");
+        assert!(note.contains("no rule can approve it"), "{note}");
         assert!(!note.contains("add these lines"), "{note}");
     }
 
@@ -13749,6 +13846,7 @@ mod tests {
                 provider: None,
                 no_input: true,
                 vm: None,
+                verbose: false,
             };
             let case = format!("{egress:?} {flags:?}");
 
@@ -13817,6 +13915,7 @@ mod tests {
                 provider: vm.then_some(crate::Provider::LocalMinvmd),
                 no_input: true,
                 vm: None,
+                verbose: false,
             };
             let case = format!("{body:?} {flags:?} vm={vm}");
 
@@ -13866,6 +13965,7 @@ mod tests {
             provider: None,
             no_input: true,
             vm: None,
+            verbose: false,
         };
         let mut out = Vec::new();
         let err = crate::cmd::box_spec::box_spec_to(

@@ -5221,7 +5221,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # The box declares reach to every address: it is the live control for the
   # declared box's refusal below, and a bare own-address box now has the
   # deny-all default (NET-074), so it could not be one.
-  boxreg_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --detach \
+  boxreg_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --verbose --detach \
     --no-input --name e2e-box-reg --network own_ip --allow-subnets 0.0.0.0/0 \
     2>"$WORK/boxreg-activate.err")" || {
     echo "::error::'min session start --network own_ip' (no provider flag) failed"
@@ -5514,7 +5514,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # register request carries the expanded declaration verbatim, so the row
   # the VM host daemon holds for this box is the declared one the host gate
   # decides by.
-  boxreg_declared_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --detach --no-input \
+  boxreg_declared_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --verbose --detach --no-input \
     --name e2e-box-declared --network own_ip \
     --allow-subnets 203.0.113.0/24 \
     --allow-dns-hosts example.com \
@@ -5719,7 +5719,7 @@ proof_vm_host_row_read_tracks_create_and_destroy() {
   VHR_SEED_DIR="$(hook_mktemp /tmp/mnlhr.XXXXXX)"
   hook_seed_preamble > "$VHR_SEED_DIR/minimal.toml"
   mkdir "$VHR_SEED_DIR/.git"
-  vhr_sid="$(cd "$VHR_SEED_DIR" && mnl session start --detach --no-input \
+  vhr_sid="$(cd "$VHR_SEED_DIR" && mnl session start --verbose --detach --no-input \
     --name "$vhr_name" --network own_ip \
     --allow-subnets 10.0.0.0/8 --allow-protocols tcp \
     2>"$WORK/vhr-activate.err")" || {
@@ -28534,7 +28534,7 @@ proof_listen_published_port_reaches_peer_and_host() {
   LP_SEED_DIR="$(hook_mktemp /tmp/mnllp.XXXXXX)"
   hook_seed_preamble > "$LP_SEED_DIR/minimal.toml"
   mkdir "$LP_SEED_DIR/.git"
-  lp_sid="$(cd "$LP_SEED_DIR" && mnl session start --detach --no-input \
+  lp_sid="$(cd "$LP_SEED_DIR" && mnl session start --verbose --detach --no-input \
     --name "$lp_target_name" --network own_ip \
     --ingress "$lp_ctl_port:$lp_ctl_port" \
     --dynamic-ingress "$lp_stance" --dynamic-range "$lp_lo-$lp_hi" \
@@ -29157,7 +29157,7 @@ eib_vm_ask_legs() {
     box_seed="$(hook_mktemp /tmp/mnleva.XXXXXX)"
     hook_seed_preamble > "$box_seed/minimal.toml"
     mkdir "$box_seed/.git"
-    if ! (cd "$box_seed" && mnl session start --detach --no-input \
+    if ! (cd "$box_seed" && mnl session start --verbose --detach --no-input \
         --name "$1" --network own_ip \
         --dynamic-ingress ask --dynamic-range "$lo-$hi" \
         2>"$WORK/eib-vm-$1-activate.err") >"$WORK/eib-vm-$1-activate.out"; then
@@ -29636,7 +29636,7 @@ proof_expose_from_inside_box() {
     EIB_ALLOW_SEED_DIR="$(hook_mktemp /tmp/mnlevm.XXXXXX)"
     hook_seed_preamble > "$EIB_ALLOW_SEED_DIR/minimal.toml"
     mkdir "$EIB_ALLOW_SEED_DIR/.git"
-    eib_allow_sid="$(cd "$EIB_ALLOW_SEED_DIR" && mnl session start --detach --no-input \
+    eib_allow_sid="$(cd "$EIB_ALLOW_SEED_DIR" && mnl session start --verbose --detach --no-input \
       --name "$eib_allow_name" --network own_ip \
       --dynamic-ingress allow --dynamic-range "$eib_lo-$eib_hi" \
       2>"$WORK/eib-vm-allow-activate.err")" || {
@@ -29945,7 +29945,7 @@ proof_expose_from_inside_box() {
       EIB_TWO_SEED_DIR="$(hook_mktemp /tmp/mnlevt.XXXXXX)"
       hook_seed_preamble > "$EIB_TWO_SEED_DIR/minimal.toml"
       mkdir "$EIB_TWO_SEED_DIR/.git"
-      eib_two_sid="$(cd "$EIB_TWO_SEED_DIR" && eib_two_mn session start --detach --no-input \
+      eib_two_sid="$(cd "$EIB_TWO_SEED_DIR" && eib_two_mn session start --verbose --detach --no-input \
         --name "$eib_two_name" --network own_ip \
         --dynamic-ingress allow --dynamic-range "$eib_lo-$eib_hi" \
         2>"$WORK/eib-vm-two-activate.err")" || {

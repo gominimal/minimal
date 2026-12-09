@@ -1623,7 +1623,10 @@ pub(crate) async fn run_entry_with(
         name,
         mut client,
         control_sock,
-        numbered_line,
+        // A rerun of a task takes a number each time, so a run prints no
+        // numbered-name line: its result and kept-box lines name the box
+        // (#4006).
+        numbered_line: _,
         project_root: upload_root,
         timeout: timeout_secs,
         ..
@@ -1638,11 +1641,6 @@ pub(crate) async fn run_entry_with(
         let end = remove_task_box(&mut client, id).await;
         release_task_box_holds(end, control_sock, id, &session_name).await;
         return Err(error);
-    }
-    // BCLI-081: a task box never has a terminal, so a run never attaches
-    // one, and a box that took a number gets its one stderr line.
-    if let Some(line) = numbered_line {
-        eprintln!("{line}");
     }
     let task_cwd = if inherit_cwd {
         task_run_cwd(&upload_root, &utf8_path)

@@ -39,6 +39,7 @@ These apply to every subcommand.
 | `--config-dir <PATH>` | | Override the user config directory. Everything under `<config_dir>/minimal/` (`config.toml`, `loadouts/`, ...) resolves relative to it. Defaults to `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. Linux and macOS use the same rule |
 | `--provider <PROVIDER>` | | Daemon backend that hosts sessions: `local` (`minimald` natively on the host) or `local-minvmd` (`minimald` inside the `minvmd` microVM). Without the flag, Linux uses `MIN_PROVIDER`, then the `provider` key of `config.toml`, then `local-minvmd` where `/dev/kvm` opens for you and `local` where it does not. No effect on macOS, where `minvmd` is the only backend |
 | `--no-input` | | Skip interactive prompts that need a terminal (such as the session picker); ambiguous choices error with a list of candidates instead. Implied when stdin/stdout is not a terminal |
+| `--verbose` | `-v` | Print the detail lines of a start: the loadouts it applies, the box's registration with the VM host and the state of the DNS service. Without it, a start prints the DNS service line only when no box name is answered |
 
 ### Choosing the provider on Linux
 
@@ -435,13 +436,8 @@ as on [`box start`](#box-start). It also names `min box rm <name>`, or
 frees the name. Every refusal names `min task run <TASK> --name <name>`, which
 starts a box from the task under another name.
 
-When the box takes a number, the command prints one line on stderr, also with
-`--detach`. The line names the name that the box took and the name that it did
-not get. When you can read the box that has that name, the line names that box
-and its state. It also names `min box attach`, `min box restart` or
-`min box logs` for that box. When the host reserves the name, or the name has
-the form of a box id, the line says so. The line always names `min box prune`,
-which removes stopped boxes.
+When the box takes a number, the command says nothing about it: each rerun
+takes the next number, and the command's own lines name the box.
 
 | Flag | Description |
 |------|-------------|
@@ -520,14 +516,19 @@ names `min box attach <name>` for a box with a terminal, or
 removes that box and frees the name. Every refusal names `--name <name>`,
 which starts a box from the entry under another name.
 
+When the command does not attach this terminal, it ends with one result line
+on stderr, `Started <name>`, and prints the box's id on stdout. A start that
+attaches prints neither before the box shell. When you leave the shell and
+the box still runs, the command says so and names `min box attach <name>`.
+
 When the name is derived and taken, the box takes the name with `-<n>` added.
-When the command does not attach this terminal, it prints one line on stderr.
-The line names the name that the box took and the name that it did not get.
+When the command does not attach this terminal, its result line says so. The
+line names the name that the box took and the name that it did not get.
 When you can read the box that has that name, the line names that box, its
 state, and `min box attach`, `min box restart` or `min box logs` for it. A
 reserved name, or a name in the form of a box id, is named as such. The line
-always names `min box prune`, which removes stopped boxes. A start that
-attaches this terminal prints no such line.
+names `min box prune`, which removes stopped boxes, when a stopped or exited
+box has the name, or when you cannot read the box that has it.
 
 ### `box run`
 
@@ -556,13 +557,8 @@ as on [`box start`](#box-start). It also names `min box rm <name>`, or
 frees the name. Every refusal names `min box run <ENTRY> --name <name>`, which
 starts a box from the entry under another name.
 
-When the box takes a number, the command prints one line on stderr, also with
-`--detach`. The line names the name that the box took and the name that it did
-not get. When you can read the box that has that name, the line names that box
-and its state. It also names `min box attach`, `min box restart` or
-`min box logs` for that box. When the host reserves the name, or the name has
-the form of a box id, the line says so. The line always names `min box prune`,
-which removes stopped boxes.
+When the box takes a number, the command says nothing about it: each rerun
+takes the next number, and the command's own lines name the box.
 
 | Flag | Description |
 |------|-------------|

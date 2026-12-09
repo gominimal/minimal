@@ -1360,7 +1360,41 @@ impl std::fmt::Display for Refusal {
 /// the same way. Only a caller that owns stderr calls this: `min dash` puts
 /// the lines on its status line instead.
 pub fn print_diagnostics(file: Option<&Path>, content_hash: Option<u64>, lines: &[String]) {
-    write_new_diagnostics(file, content_hash, lines, &mut std::io::stderr());
+    let lines = gated_hints(file, lines);
+    write_new_diagnostics(file, content_hash, &lines, &mut std::io::stderr());
+}
+
+/// Decides whether one hint line of a file's diagnostics prints: the
+/// file's path when known, and the line. A command line installs one with
+/// [`set_hint_gate`] to print a deprecation hint once a day for a project,
+/// and never twice in one run, even after the file changed under it.
+pub type HintGate = fn(file: Option<&Path>, line: &str) -> bool;
+
+/// The installed [`HintGate`], if any. Without one, every hint prints.
+static HINT_GATE: std::sync::OnceLock<HintGate> = std::sync::OnceLock::new();
+
+/// The text each hint line of a file's diagnostics starts with.
+pub const HINT_PREFIX: &str = "hint: ";
+
+/// Installs `gate` over the hint lines [`print_diagnostics`] prints, for
+/// the rest of the process. The first gate installed stays. A line that is
+/// not a hint, such as an unknown-field warning, never reaches it.
+pub fn set_hint_gate(gate: HintGate) {
+    if HINT_GATE.set(gate).is_err() {
+        tracing::debug!("a hint gate was already installed");
+    }
+}
+
+/// `lines` without the hint lines the installed gate holds back.
+fn gated_hints(file: Option<&Path>, lines: &[String]) -> Vec<String> {
+    match HINT_GATE.get() {
+        Some(gate) => lines
+            .iter()
+            .filter(|line| !line.starts_with(HINT_PREFIX) || gate(file, line))
+            .cloned()
+            .collect(),
+        None => lines.to_vec(),
+    }
 }
 
 /// Writes to `out` each of `lines` that this process did not write yet for

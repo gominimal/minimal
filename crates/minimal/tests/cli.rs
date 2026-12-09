@@ -38,6 +38,7 @@ async fn version_succeeds_without_daemon() {
         provider: None,
         no_input: false,
         vm: None,
+        verbose: false,
     };
     // Should print client version and note daemon is unreachable, but return Ok.
     cmd_version(&args, &mut std::io::stdout()).await.unwrap();
@@ -66,6 +67,7 @@ async fn version_reports_broken_pipe_when_output_is_closed() {
         provider: None,
         no_input: false,
         vm: None,
+        verbose: false,
     };
     // The first line fails before any daemon contact, so no daemon is needed.
     let err = cmd_version(&args, &mut ClosedPipe).await.unwrap_err();
@@ -2958,6 +2960,7 @@ async fn setup_opted_out() -> (
         provider: None,
         no_input: false,
         vm: None,
+        verbose: false,
     };
     (server, args, temp)
 }

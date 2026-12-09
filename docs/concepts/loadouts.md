@@ -212,7 +212,7 @@ $ min session start --loadout dev --loadout scratch
 Loadouts are read and composed on the client, before the CLI contacts the
 daemon, so a missing or malformed loadout file fails the start loudly and
 immediately rather than producing a silently-empty session. When loadouts are
-applied, the CLI prints `Applying loadouts: <names>` to stderr.
+applied, a start run with `-v` prints `Applying loadouts: <names>` to stderr.
 
 Applying a loadout is also the moment its contents are captured: files are
 read once, inherited variables are resolved against your current host environment,

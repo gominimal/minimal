@@ -2452,6 +2452,12 @@ pub struct GlobalArgs {
     /// VM.
     #[arg(long, global = true, value_name = "NAME")]
     pub vm: Option<String>,
+    /// Print the detail lines of a start
+    ///
+    /// A box start then also prints the loadouts it applies, the box's
+    /// registration with the VM host and the state of the DNS service.
+    #[arg(long, short = 'v', global = true, default_value_t = false)]
+    pub verbose: bool,
 }
 
 impl GlobalArgs {

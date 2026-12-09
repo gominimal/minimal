@@ -729,8 +729,8 @@ pub fn approve(
         };
         let question = Question {
             text: format!(
-                "{holds} {verb} {what}.{who}{hosts} Approve it for the project {project}? \
-                 An approval lets the code in the box {effect}.{worktree}",
+                "{holds} {verb} {what}.{who}{hosts} With it, the code in this box of the \
+                 project {project} can {effect}.{worktree}",
                 verb = if variables.len() == 1 { "is" } else { "are" },
                 what = describe(credential, widened),
                 project = project.root.display(),
@@ -762,8 +762,8 @@ pub fn approve(
                 )
             } else {
                 format!(
-                    "A remembered answer applies to later creations in {} for this credential, \
-                     and min writes it to {}.",
+                    "\"Don't ask again\" keeps your answer for this credential for the later \
+                     boxes in {}: min writes it to {}.",
                     shown_root.display(),
                     tables.policy_path.display()
                 )
@@ -804,7 +804,7 @@ pub fn ask_at_terminal(question: &Question) -> anyhow::Result<Answer> {
     eprintln!("{}", question.remember_text);
     let choices = answer_choices(question);
     let picked = inquire::Select::new(
-        "Approve this credential?",
+        "Give this box the credential?",
         choices.iter().map(|c| c.0).collect(),
     )
     .raw_prompt()
@@ -823,9 +823,9 @@ pub fn ask_at_terminal(question: &Question) -> anyhow::Result<Answer> {
 fn answer_choices(question: &Question) -> Vec<(&'static str, bool, bool)> {
     [
         ("No", false, false),
-        ("No, and remember", false, true),
+        ("No, and don't ask again", false, true),
         ("Yes, for this box only", true, false),
-        ("Yes, and remember", true, true),
+        ("Yes, and don't ask again", true, true),
     ]
     .into_iter()
     .filter(|(_, _, remember)| question.can_remember || !remember)
@@ -1063,7 +1063,10 @@ mod tests {
             question.remember_text
         );
         let labels: Vec<&str> = answer_choices(question).iter().map(|c| c.0).collect();
-        assert_eq!(labels, ["No", "No, and remember", "Yes, and remember"]);
+        assert_eq!(
+            labels,
+            ["No", "No, and don't ask again", "Yes, and don't ask again"]
+        );
         let written = std::fs::read_to_string(&f.policy).unwrap();
         assert!(written.contains("project = \"/work/app\""), "{written}");
         assert!(written.contains("action = \"allow\""), "{written}");
@@ -1181,7 +1184,7 @@ mod tests {
             text.contains("the item npm in the keychain store"),
             "{text}"
         );
-        assert!(text.contains("lets the code in the box"), "{text}");
+        assert!(text.contains("With it, the code in this box"), "{text}");
         // A narrowed credential and a wider one are different questions.
         let grant = |scopes: &[&str]| SecretGrant {
             source: GrantSource::Broker,
@@ -1241,7 +1244,7 @@ mod tests {
         let f = Fixture::new("", "");
         let (_, questions, _) = f.run(true, Some(YES));
         let text = &questions[0].remember_text;
-        assert!(text.contains("later creations in /work/app"), "{text}");
+        assert!(text.contains("later boxes in /work/app"), "{text}");
         assert!(text.contains("for this credential"), "{text}");
         assert!(text.contains(&f.policy.display().to_string()), "{text}");
     }

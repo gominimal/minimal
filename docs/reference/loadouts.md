@@ -527,7 +527,7 @@ Resolution order:
 Loadouts are resolved and composed **before** the CLI contacts the daemon:
 a missing or malformed loadout file fails the activation loudly on the
 client rather than producing a silently-empty session. When loadouts are
-applied, the CLI prints `Applying loadouts: <names>` to stderr.
+applied, a start run with `-v` prints `Applying loadouts: <names>` to stderr.
 
 Activation is also when loadout contents are captured: the files are read
 once, inherited vars are resolved against the host environment, and the

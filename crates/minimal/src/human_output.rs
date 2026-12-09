@@ -69,6 +69,7 @@ const GREEN: &str = "32";
 const RED: &str = "31";
 const YELLOW: &str = "33";
 const DIM: &str = "2";
+const BOLD: &str = "1";
 
 /// How the lines for one stream look: with or without the status symbols,
 /// with or without colour.
@@ -169,6 +170,19 @@ impl Style {
     #[must_use]
     pub fn warning(self, text: &str) -> String {
         self.status(Status::Warning, text)
+    }
+
+    /// The line a command prints as it starts a step that prints its own
+    /// output after it, such as a task: `▸ lint` on a terminal. Piped, the
+    /// mark becomes the word `Running`, so the line still says what it is.
+    #[must_use]
+    pub fn step(self, text: &str) -> String {
+        let text = escape_controls(text);
+        if self.symbols {
+            format!("{} {text}", self.paint(BOLD, "▸"))
+        } else {
+            format!("Running {text}")
+        }
     }
 
     /// Secondary text, dim where colour is on, plain otherwise.
@@ -348,6 +362,78 @@ impl DailyNotes {
             tracing::debug!(path = %self.path.display(), %error, "the day a note printed was not saved");
         }
         true
+    }
+}
+
+/// What this run does with the deprecation hints of a `minimal.toml`
+/// (rule 2): print each at most once a run, and once a day for a project,
+/// or hold them all back.
+#[derive(Debug, Default)]
+struct HintState {
+    /// Where the days a hint printed are kept. `None`: no state directory,
+    /// so a hint prints on every run, still once a run.
+    notes: Option<DailyNotes>,
+    /// True on a listing and before an interactive shell: no hint prints,
+    /// and none is marked shown.
+    held: bool,
+    /// The hints this run already printed.
+    printed: std::collections::HashSet<String>,
+}
+
+static HINTS: std::sync::LazyLock<std::sync::Mutex<HintState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HintState::default()));
+
+/// Installs this run's gate over the hints of `minimal.toml`. `notes` keeps
+/// the days each hint printed. `held` holds every hint back for the whole
+/// run, as a listing does.
+pub fn install_hint_gate(notes: Option<DailyNotes>, held: bool) {
+    {
+        let mut state = HINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.notes = notes;
+        state.held = held;
+    }
+    mfile::set_hint_gate(hint_gate);
+}
+
+/// Holds every hint back for the rest of the run: the command is about to
+/// hand the terminal to a box shell, whose first paint wipes the lines
+/// before it. A held hint is not marked shown, so a later command prints it.
+pub fn hold_hints() {
+    HINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .held = true;
+}
+
+/// The [`mfile::HintGate`] of a `min` run.
+fn hint_gate(file: Option<&Path>, line: &str) -> bool {
+    let mut state = HINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let project = file
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let today = today();
+    hint_decision(&mut state, &project, line, today)
+}
+
+/// Whether `line` prints for `project` on `today`, and the marks that
+/// decision leaves.
+fn hint_decision(state: &mut HintState, project: &Path, line: &str, today: NaiveDate) -> bool {
+    if state.held {
+        tracing::info!(hint = line, "a minimal.toml hint was held back on this run");
+        return false;
+    }
+    if !state.printed.insert(line.to_owned()) {
+        return false;
+    }
+    match &state.notes {
+        Some(notes) => notes.first_today(line, project, today),
+        None => true,
     }
 }
 
@@ -577,6 +663,51 @@ mod tests {
         let text = std::fs::read_to_string(notes.path()).unwrap();
         assert!(!text.contains("2026-12-09"), "{text}");
         assert!(text.contains("2026-12-10"), "{text}");
+    }
+
+    #[test]
+    fn output_hint_prints_once_a_run_and_once_a_day_and_never_when_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let web = Path::new("/home/dev/web");
+        let hint = "hint: Rename `[session]` to `[defaults.session]` in minimal.toml.";
+        let mut run = HintState {
+            notes: Some(DailyNotes::in_dir(dir.path())),
+            ..HintState::default()
+        };
+        assert!(hint_decision(&mut run, web, hint, day(9)));
+        // A second read of the file in the same run, even after a write
+        // changed it, prints nothing.
+        assert!(!hint_decision(&mut run, web, hint, day(9)));
+        // The next run on the same day prints nothing either.
+        let mut next = HintState {
+            notes: Some(DailyNotes::in_dir(dir.path())),
+            ..HintState::default()
+        };
+        assert!(!hint_decision(&mut next, web, hint, day(9)));
+        // A listing, or a start that attaches a shell, holds it back and
+        // does not mark it shown: the next day's first command prints it.
+        let mut held = HintState {
+            notes: Some(DailyNotes::in_dir(dir.path())),
+            held: true,
+            ..HintState::default()
+        };
+        assert!(!hint_decision(&mut held, web, hint, day(10)));
+        let mut later = HintState {
+            notes: Some(DailyNotes::in_dir(dir.path())),
+            ..HintState::default()
+        };
+        assert!(hint_decision(&mut later, web, hint, day(10)));
+        // With no state directory, a hint still prints once a run.
+        let mut stateless = HintState::default();
+        assert!(hint_decision(&mut stateless, web, hint, day(9)));
+        assert!(!hint_decision(&mut stateless, web, hint, day(9)));
+    }
+
+    #[test]
+    fn output_step_line_marks_the_step_on_a_terminal_only() {
+        let tty = Style::detect(true, env(&[("NO_COLOR", "1")]));
+        assert_eq!(tty.step("lint"), "▸ lint");
+        assert_eq!(Style::plain().step("lint"), "Running lint");
     }
 
     #[test]

@@ -3770,15 +3770,21 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
         // The first start takes the derived name. The later two take a
         // number, and an unattached start says so in one line (BCLI-081).
         // Nothing else reaches stderr.
+        // Each start ends with its one result line, which says so when the
+        // box took a number (#4006).
         if round == 0 {
-            assert_eq!(
-                stderr, "",
-                "{verb:?} round {round}: the start prints nothing on stderr"
+            assert!(
+                stderr.starts_with("Started ")
+                    && !stderr.contains(':')
+                    && stderr.matches('\n').count() == 1,
+                "{verb:?} round {round}: the start prints only its result line: {stderr:?}"
             );
         } else {
+            // The box that has the name runs, so the line names no prune.
             assert!(
-                stderr.starts_with("The box is named ")
-                    && stderr.ends_with(" Run min box prune to remove stopped boxes.\n")
+                stderr.starts_with("Started ")
+                    && stderr.contains(" has the name ")
+                    && !stderr.contains("prune")
                     && stderr.matches('\n').count() == 1,
                 "{verb:?} round {round}: the start prints only the numbered line: {stderr:?}"
             );
@@ -4778,29 +4784,26 @@ fn create_written_name_held_without_box_read_names_no_box() {
     }
 }
 
-// BCLI-081: an unattached create whose box took a number prints one
-// stderr line. It names the name the box took, the name it did not get,
-// the box that has that name, its state, the verb that fits, and
-// `min box prune`.
+// BCLI-081: an unattached start whose box took a number says so in its
+// one result line. It names the name the box took, the name it did not
+// get, the box that has that name, its state, the verb that fits, and
+// `min box prune` where a stopped box has the name.
 #[test]
 fn unattached_create_numbered_prints_one_stderr_line() {
     let cases = [
         (
             Some(HolderVerb::Attach),
-            "The box is named dev-1, because the name dev is taken. The stopped box \
-             dev (0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b) has it. Run min box attach dev \
+            "Started dev-1: the stopped box dev has the name dev. Run min box attach dev \
              to go back into it. Run min box prune to remove stopped boxes.",
         ),
         (
             Some(HolderVerb::Restart),
-            "The box is named dev-1, because the name dev is taken. The stopped box \
-             dev (0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b) has it. Run min box restart dev \
+            "Started dev-1: the stopped box dev has the name dev. Run min box restart dev \
              to restart it. Run min box prune to remove stopped boxes.",
         ),
         (
             None,
-            "The box is named dev-1, because the name dev is taken. The stopped box \
-             dev (0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b) has it. Run min box logs dev \
+            "Started dev-1: the stopped box dev has the name dev. Run min box logs dev \
              for its output. Run min box prune to remove stopped boxes.",
         ),
     ];
@@ -4818,7 +4821,8 @@ fn unattached_create_numbered_prints_one_stderr_line() {
     }
 
     // A running box that runs until stopped still gets the restart
-    // sentence: the verb follows the stored spec, not the state.
+    // sentence: the verb follows the stored spec, not the state. A prune
+    // would not free a running box's name, so the line does not name it.
     let running = numbered_reply(
         "dev-1",
         minimald_rpc::NameNotTaken {
@@ -4829,9 +4833,8 @@ fn unattached_create_numbered_prints_one_stderr_line() {
     assert_eq!(
         numbered_line_for_start(false, &running, Some(HolderVerb::Restart)).as_deref(),
         Some(
-            "The box is named dev-1, because the name dev is taken. The running box \
-             dev (0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b) has it. Run min box restart \
-             dev to restart it. Run min box prune to remove stopped boxes."
+            "Started dev-1: the running box dev has the name dev. Run min box restart dev \
+             to restart it."
         )
     );
 
@@ -4842,7 +4845,7 @@ fn unattached_create_numbered_prints_one_stderr_line() {
 }
 
 // BCLI-081: a derived name that the form rule excludes is named as such,
-// the line names no box, and it names `min box prune`.
+// and the line names no box and no `min box prune`, which cannot free it.
 #[test]
 fn unattached_create_numbered_excluded_name_names_no_box() {
     use minimald_rpc::NameTakenReason;
@@ -4850,14 +4853,12 @@ fn unattached_create_numbered_excluded_name_names_no_box() {
         (
             "self",
             NameTakenReason::Reserved,
-            "The box is named self-1, because the name self is reserved. Run min box \
-             prune to remove stopped boxes.",
+            "Started self-1: the name self is reserved.",
         ),
         (
             "0192f3c4",
             NameTakenReason::BoxIdForm,
-            "The box is named 0192f3c4-1, because the name 0192f3c4 has the form of a \
-             box id. Run min box prune to remove stopped boxes.",
+            "Started 0192f3c4-1: the name 0192f3c4 has the form of a box id.",
         ),
     ];
     for (name, reason, text) in cases {
@@ -4871,7 +4872,7 @@ fn unattached_create_numbered_excluded_name_names_no_box() {
         let line = numbered_line_for_start(false, &reply, Some(HolderVerb::Attach))
             .expect("the box took a number");
         assert_eq!(line, text, "{name}");
-        for word in ["has it", "attach", "logs", "restart"] {
+        for word in ["has the name", "attach", "logs", "restart", "prune"] {
             assert!(!line.contains(word), "{word}: {line}");
         }
     }
@@ -4893,11 +4894,11 @@ fn unattached_create_numbered_without_box_read_names_no_box() {
         .expect("the box took a number");
     assert_eq!(
         line,
-        "The box is named dev-2, because the name dev is taken. Run min box prune to \
-         remove stopped boxes."
+        "Started dev-2: the name dev is taken. If a stopped box has it, run min box prune \
+         to remove stopped boxes."
     );
     for word in [
-        "has it",
+        "has the name",
         "attach",
         "logs",
         "restart",
@@ -4906,6 +4907,35 @@ fn unattached_create_numbered_without_box_read_names_no_box() {
     ] {
         assert!(!line.contains(word), "{word}: {line}");
     }
+}
+
+// Rule 1 of the output guide (#4006): a start that does not attach ends
+// with `Started <name>`, or the numbered line, or the short id of a box
+// with no name. The bare id goes to stdout only when the start does not
+// attach or stdout is not a terminal.
+#[test]
+fn unattached_start_ends_with_one_result_line_and_the_id_for_a_script() {
+    let id = boxes::SessionId::parse_str("0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b").unwrap();
+    assert_eq!(start_result_line(&id, Some("web"), None), "Started web");
+    assert_eq!(start_result_line(&id, None, None), "Started 0192f3c4");
+    assert_eq!(
+        start_result_line(
+            &id,
+            Some("web-1"),
+            Some("Started web-1: the name web is reserved.")
+        ),
+        "Started web-1: the name web is reserved."
+    );
+    assert_eq!(
+        start_result_line(&id, Some("web\u{1b}[2J"), None),
+        "Started web\\u{1b}[2J"
+    );
+    // --detach, piped or not, prints the id.
+    assert!(start_prints_id(false, true));
+    assert!(start_prints_id(false, false));
+    // An attached start prints it only when stdout is not a terminal.
+    assert!(!start_prints_id(true, true));
+    assert!(start_prints_id(true, false));
 }
 
 // BCLI-082: a start that attaches this terminal prints nothing about the
@@ -6504,6 +6534,7 @@ fn vm_globals(state: &std::path::Path, vm: Option<String>) -> GlobalArgs {
         provider: Some(Provider::LocalMinvmd),
         no_input: true,
         vm,
+        verbose: false,
     }
 }
 
@@ -12172,6 +12203,7 @@ async fn box_rm_without_force_gates_changed_files() {
         provider: Some(Provider::LocalMinimald),
         no_input: true,
         vm: None,
+        verbose: false,
     };
     let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
         .expect("the native daemon's socket path");
@@ -12237,6 +12269,7 @@ async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
         provider: Some(Provider::LocalMinimald),
         no_input: true,
         vm: None,
+        verbose: false,
     };
     let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
         .expect("the native daemon's socket path");
@@ -12336,6 +12369,7 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         provider: Some(Provider::LocalMinimald),
         no_input: true,
         vm: None,
+        verbose: false,
     };
     let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
         .expect("the native daemon's socket path");
@@ -12920,7 +12954,7 @@ async fn box_attach_reattaches_pty_box() {
             ending,
             AttachEnding {
                 code: 0,
-                notice: None
+                notice: Some(detached_running_line(&target.ended_label()))
             },
             "{address}: a detach ends with 0"
         );
@@ -13895,7 +13929,8 @@ async fn box_attach_without_address_unreachable_host_exit7() {
 }
 
 /// BCLI-068: a detach, or a box's entrypoint that exits on its own, ends
-/// the attach with exit 0 and no line of its own.
+/// the attach with exit 0. A detach that leaves the box running says so
+/// in one line (#4006).
 #[tokio::test]
 async fn attach_detach_or_entrypoint_exit_returns_0() {
     let target = ending_target("local0");
@@ -13933,7 +13968,17 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
     )
     .await
     .expect("the detach ends the attach");
-    assert_eq!(ending, quiet);
+    assert_eq!(
+        ending,
+        AttachEnding {
+            code: 0,
+            notice: Some(
+                "Detached from web, which is still running. Run min box attach web to go back \
+                 into it."
+                    .to_owned()
+            ),
+        }
+    );
 }
 
 /// BCLI-068: an attach the daemon ends from the other side exits with 254
@@ -14302,12 +14347,14 @@ fn attach_ended_by_restart_names_restart_exit254() {
         by_restart(2)
     );
     assert_eq!(ends_of(&[restart_stop, plain_stop]), count(2));
+    // A detach leaves the box running, and the line after the shell says
+    // so (#4006).
     for restarted in [BoxRestart::Restarted, BoxRestart::Unread] {
         assert_eq!(
             box_attach_ending(&target, 0, &running, restarted),
             Ok(AttachEnding {
                 code: 0,
-                notice: None
+                notice: Some(detached_running_line(&target.ended_label()))
             })
         );
     }
@@ -14574,6 +14621,7 @@ async fn box_address_and_json_output_end_to_end() {
         provider: Some(Provider::LocalMinimald),
         no_input: true,
         vm: None,
+        verbose: false,
     };
     let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
         .expect("the native daemon's socket path");
@@ -14838,6 +14886,7 @@ async fn exec_host() -> ExecHost {
         provider: Some(Provider::LocalMinimald),
         no_input: true,
         vm: None,
+        verbose: false,
     };
     let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
         .expect("the native daemon's socket path");
@@ -15832,6 +15881,7 @@ async fn native_box_daemon(
         provider: Some(Provider::LocalMinimald),
         no_input: true,
         vm: None,
+        verbose: false,
     };
     let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
         .expect("the native daemon's socket path");
@@ -20405,6 +20455,7 @@ async fn show_network_daemon() -> (
         provider: Some(Provider::LocalMinimald),
         no_input: true,
         vm: None,
+        verbose: false,
     };
     let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
         .expect("the native daemon's socket path");
