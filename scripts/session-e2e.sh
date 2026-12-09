@@ -7731,6 +7731,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   TP_DIR="$(hook_mktemp /tmp/mnlp.XXXXXX)"
   TP_DEF_DIR="$(hook_mktemp /tmp/mnlq.XXXXXX)"
   TP_REF_DIR="$(hook_mktemp /tmp/mnlr.XXXXXX)"
+  TP_CMD_DIR="$(hook_mktemp /tmp/mnlc.XXXXXX)"
   {
     hook_seed_preamble
     cat <<'EOF'
@@ -7826,9 +7827,15 @@ EOF
     printf '\n[tasks.e2e-p-dstate]\nbash = "cat /state/e2e-p-mark 2>/dev/null || echo NONE; echo SEEN > /state/e2e-p-mark"\n'
   } > "$TP_DEF_DIR/minimal.toml"
   mkdir "$TP_DEF_DIR/.git"
+  # A `cmdcmd` task refuses the load of its whole file, so it has a project
+  # of its own and the empty exec in TP_REF_DIR reaches its own check.
   {
     hook_seed_preamble
     printf '\n[tasks.e2e-p-cmdcmd]\ncmdcmd = ["/bin/echo", "/bin/true"]\n'
+  } > "$TP_CMD_DIR/minimal.toml"
+  mkdir "$TP_CMD_DIR/.git"
+  {
+    hook_seed_preamble
     printf '\n[tasks.e2e-p-empty]\nexec = ""\n'
   } > "$TP_REF_DIR/minimal.toml"
   mkdir "$TP_REF_DIR/.git"
@@ -7989,11 +7996,11 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
 
   # cmdcmd and an empty exec are refused with exit 3 before any box exists.
   tp_ls_before="$(mnl ls 2>/dev/null | grep -c 'e2e-p-' || true)"
-  tp_run "$TP_REF_DIR" e2e-p-cmdcmd
+  tp_run "$TP_CMD_DIR" e2e-p-cmdcmd
   # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
   { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
-    && grep -qF 'Task e2e-p-cmdcmd sets `cmdcmd`' "$WORK/tp.err" \
-    && grep -qF 'Set `exec` or `bash` for e2e-p-cmdcmd in minimal.toml.' "$WORK/tp.err"; } \
+    && grep -qF '`[tasks.e2e-p-cmdcmd]` in minimal.toml sets `cmdcmd`, which is not a box setting.' "$WORK/tp.err" \
+    && grep -qF 'The `cmdcmd` action was removed. Set the task'"'"'s command in `exec` or `bash` of the same table.' "$WORK/tp.err"; } \
     || tp_fail "a cmdcmd task was not refused with exit 3 and the cmdcmd text"
   tp_run "$TP_REF_DIR" e2e-p-empty
   # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
@@ -8005,7 +8012,7 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
     || tp_fail "a refused task run left a box in 'min ls'"
   echo "task run parity: cmdcmd and empty exec refused before create OK"
 
-  rm -rf "$TP_DIR" "$TP_DEF_DIR" "$TP_REF_DIR"
+  rm -rf "$TP_DIR" "$TP_DEF_DIR" "$TP_REF_DIR" "$TP_CMD_DIR"
   rm -f "$WORK"/tp.*
   echo "task run parity proof OK"
   echo "::endgroup::"
