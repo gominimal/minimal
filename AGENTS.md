@@ -244,8 +244,7 @@ proves, `nightly` ships.
 - **Do not restate an inventory.** Counts and lists of crates, workflows,
   binaries, and recipes are wrong as soon as one changes. Link to the document
   that owns the list, or give the command that prints it (`just crates`,
-  `ls .github/workflows/`, `just --list`). The prose rules reject a stated
-  count (`inventory.StatedCount`).
+  `ls .github/workflows/`, `just --list`).
 
 ### User-facing text
 
