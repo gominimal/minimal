@@ -984,16 +984,17 @@ To start the next version with a candidate, change the PR to `X.Y.Z-rc1` before
 you merge it.
 
 **Release publish.** A `stable` or `preview` promotion that is not a dry run
-then runs the `publish` job. The job creates `vX.Y.Z` as an annotated tag on the release commit,
-so plain `git describe` finds it, then publishes the draft onto that tag. If
-an annotated tag already exists on the release commit, it keeps it, and it
-fails on a lightweight one. It marks the release Latest unless a release with
-a higher version already has that badge
-([`scripts/latest-badge.sh`](../../scripts/latest-badge.sh)). A `stable` patch on the older line
-leaves the badge on the `preview` release. It does not start a build. The job fails if the
-release does not exist. If the release is already public, the job changes
-nothing, but it fails if the `vX.Y.Z` tag is missing or is not on the release
-commit. For a nightly commit hash, it prints a notice and does nothing.
+then runs the `publish` job. The job creates `vX.Y.Z` as an annotated tag on
+the release commit, so plain `git describe` finds it, then publishes the
+draft onto that tag. If an annotated tag already exists on the release
+commit, it keeps it, and it fails on a lightweight one. It marks the release
+Latest unless a release with a higher version already has that badge
+([`scripts/latest-badge.sh`](../../scripts/latest-badge.sh)). A `stable`
+patch on the older line leaves the badge on the `preview` release. It does
+not start a build. The job fails if the release does not exist. If the
+release is already public, the job changes nothing, but it fails if the
+`vX.Y.Z` tag is missing or is not on the release commit. For a nightly commit
+hash, it prints a notice and does nothing.
 
 **Report to release-ops.** After a real `stable` or `preview` promotion, the
 `report-release` job sends a `release-promoted` `repository_dispatch` to
