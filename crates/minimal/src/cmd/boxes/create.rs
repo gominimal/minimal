@@ -509,9 +509,11 @@ pub(crate) fn start_candidates(
 /// The entry a start with no entry name takes in place of the implicit
 /// `default` session entry (BOX-165): when the project's `entries` include
 /// no session entry and no entry named `default`, the only one whose
-/// attributes in `bytes` a start admits (BOX-160). `None` when there are
-/// none or several, or when an entry's type does not resolve, so the start
-/// keeps the implicit `default` or refuses as it would without this pick.
+/// attributes in `bytes` a start admits (BOX-160). An entry this release
+/// cannot create, such as an `[agents.*]` entry or one of the type
+/// `service`, is never the pick. `None` when there are none or several, or
+/// when an entry's type does not resolve, so the start keeps the implicit
+/// `default` or refuses as it would without this pick.
 pub(crate) fn sole_startable_entry(
     bytes: &[u8],
     entries: &[mfile::entry::BoxEntry],
@@ -522,6 +524,7 @@ pub(crate) fn sole_startable_entry(
     }
     let mut startable = entries
         .iter()
+        .filter(|entry| mfile::expand::unsupported_entry(entry).is_none())
         .filter(|entry| fitting_verb(bytes, entry) == Some(mfile::spec::CreateVerb::Start));
     match (startable.next(), startable.next()) {
         (Some(only), None) => Some(only.clone()),

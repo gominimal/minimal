@@ -5216,6 +5216,16 @@ fn start_without_entry_picks_the_only_startable_entry() {
             "[boxes.dev]\npty_enabled = true\n[boxes.job]\nbash = \"make\"\n",
             "dev",
         ),
+        // An entry this release cannot create is never the pick.
+        (
+            "[boxes.web]\ntype = \"service\"\npty_enabled = true\n",
+            "default",
+        ),
+        (
+            "[boxes.dev]\npty_enabled = true\n[boxes.web]\ntype = \"service\"\n\
+             pty_enabled = true\n",
+            "dev",
+        ),
     ];
     for (toml, want) in cases {
         for verb in [StartVerb::Box, StartVerb::Session] {
