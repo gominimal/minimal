@@ -2119,10 +2119,27 @@ case_closing_card_lists_the_origin() {
     run card_channel "$HK"
     check 0 "$rc" "a channel install exits 0 (INA-064)"
     want_origin_item "a channel install"
-    HKV="$root/hkov"; mkdir -p "$HKV"
-    run card_pinned "$HKV" --version v1
-    check 0 "$rc" "a --version install exits 0 (INA-064)"
-    want_origin_item "a --version install"
+    # A pinned release may predate the origin field, so the --version card
+    # says which releases send it and never claims an older one does.
+    # The mock serves the same bytes under one more version name: 0.7.5 is a
+    # release the card can place, one that reports but predates the origin.
+    ln -s v1 "$mock/versions/0.7.5"
+    for pin in v1 0.7.5; do
+        HKV="$root/hkov-$pin"; mkdir -p "$HKV"
+        run card_pinned "$HKV" --version "$pin"
+        check 0 "$rc" "a --version $pin install exits 0 (INA-064)"
+        want_ok "--version $pin: the card says from which release the item is sent (INA-064)" \
+            grep -q "install method, and, from Minimal 0.8.0 on, where the" "$OUT"
+        want_ok "--version $pin: the card names the item (INA-064)" \
+            grep -q "install command was copied from" "$OUT"
+        want_err "--version $pin: the card never claims an older release sends the item" \
+            grep -q "install method, where the install command was copied from" "$OUT"
+        want_ok "--version $pin: the card gives the docs as the example (INA-064)" \
+            grep -q "(for example, the docs) and a random install id to update.minimal.dev." "$OUT"
+        want_ok "--version $pin: the card says the item names a page or a file (INA-064)" \
+            grep -q "command was copied from names a page or a file, not a person or a machine." "$OUT"
+    done
+    rm "$mock/versions/0.7.5"
 }
 
 case_daemon_stop() {
