@@ -511,13 +511,14 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile pty_enabled_against_built_in_root_exit3
     verify: cargo nextest run -p minimal pty_enabled_against_built_in_root_refused_by_start_and_box_spec
-  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry setting a run command or no `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. `min box spec` SHALL check an entry against the verb its run command selects: a run where the entry sets one, else a start.
+  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry setting a run command or no `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. `min box spec` SHALL NOT apply this check: it renders the spec of the verb the entry's run command selects, a run where the entry sets one, else a start, whether or not that verb would admit the entry.
     tier:   T0
     verify: cargo nextest run -p minimal start_refuses_entry_with_run_command_exit2_hints_box_run
     verify: cargo nextest run -p minimal start_refuses_entry_without_terminal_exit2
     verify: cargo nextest run -p minimal run_refuses_entry_without_run_command_exit2
     verify: cargo nextest run -p minimal run_refuses_until_stopped_entry_exit2
-    verify: cargo nextest run -p minimal box_spec_refuses_what_the_entry_verb_refuses
+    verify: cargo nextest run -p minimal box_spec_renders_an_entry_its_verb_would_refuse
+    <!-- Karl, 2026-12-09 (#4175): a spec shows what a box would be, so it never refuses with a verb's admission; an unshipped type still gets BOX-063's refusal, as from min box start -->
     verify: cargo nextest run -p minimal dashboard_create_refuses_an_entry_with_a_run_command
 
 - **BOX-062** THE SYSTEM SHALL never let a type constraint add a package, a port, or an egress entry.
