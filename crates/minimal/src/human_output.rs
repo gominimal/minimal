@@ -17,7 +17,9 @@
 //!   The `error:` label and the `→` of a next step stay in every mode: they
 //!   are words and structure, not status marks.
 //!
-//! `min` has no `--color` flag, so the stream and the environment decide.
+//! The architecture also gives a global `--no-color` flag, which `min` does
+//! not take yet (gominimal/minimal#4200). Until it does, the stream and the
+//! environment decide.
 //!
 //! [`DailyNotes`] keeps the days a note printed, per note and per project,
 //! in one file in the state directory. Reading or writing that file never
