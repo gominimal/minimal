@@ -69,14 +69,15 @@ pub fn builtin(name: &str) -> Option<&'static str> {
 }
 
 /// The defaults that the built-in type `root` supplies as the first layer
-/// of a type chain. `session` is `open` to loadouts (BOX-168) and `task`
-/// is `sealed` (BOX-169). gominimal/inbox#678 owns the defaults of the
-/// `agent`, `service`, `build` and `container-build` types. Until then
-/// they supply nothing, and the expansion gate seals those roots.
+/// of a type chain. `session` and `box` are `open` to loadouts (BOX-168)
+/// and `task` is `sealed` (BOX-169). gominimal/inbox#678 owns the
+/// defaults of the `agent`, `service`, `build` and `container-build`
+/// types. Until then they supply nothing, and the expansion gate seals
+/// those roots.
 #[must_use]
 pub fn builtin_defaults(root: &str) -> toml::Table {
     let loadout_mode = match root {
-        "session" => "open",
+        "session" | "box" => "open",
         "task" => "sealed",
         _ => return toml::Table::new(),
     };
@@ -854,9 +855,9 @@ mod tests {
         assert!(types("").expect("resolves").project().is_empty());
     }
 
-    // BOX-168, BOX-169: the session root supplies `loadout_mode = "open"`
-    // and the task root `loadout_mode = "sealed"`, as the first type
-    // defaults of every chain that ends at them.
+    // BOX-168, BOX-169: the session and box roots supply
+    // `loadout_mode = "open"` and the task root `loadout_mode = "sealed"`,
+    // as the first type defaults of every chain that ends at them.
     #[test]
     fn builtin_roots_default_loadout_mode() {
         let t = types(
@@ -874,6 +875,7 @@ mod tests {
             ("dev", "session", "open"),
             ("task", "task", "sealed"),
             ("ci", "task", "sealed"),
+            ("box", "box", "open"),
         ] {
             let r = t.resolve(name).expect("resolves");
             let (first, defaults) = &r.defaults[0];
@@ -881,13 +883,11 @@ mod tests {
             assert_eq!(defaults["loadout_mode"].as_str(), Some(mode), "{name}");
             assert_eq!(defaults.len(), 1, "{name}");
         }
-        for other in ["agent", "service", "build", "container-build", "box"] {
+        for other in ["agent", "service", "build", "container-build"] {
             assert!(builtin_defaults(other).is_empty(), "{other}");
         }
-        // BOX-046: `box` is its own root and supplies no defaults.
-        let r = t.resolve("box").expect("resolves");
-        assert_eq!(r.root, "box");
-        assert!(r.defaults.iter().all(|(_, d)| d.is_empty()), "{r:?}");
+        // BOX-046: `box` is its own root.
+        assert_eq!(t.resolve("box").expect("resolves").root, "box");
     }
 
     /// A type graph whose chains all end at a built-in: type `t<i>` extends

@@ -25075,11 +25075,20 @@ fn type_show_matches_shipped_table_with_sources() {
             );
         }
     }
-    // BOX-046: `box`, the type of an entry with no type, has no defaults
-    // and no constraints.
+    // BOX-046, BOX-168: `box`, the type of an entry with no type, has the
+    // one default `loadout_mode = "open"` and no constraints.
     let resolved = types.resolve(boxes::UNTYPED_BOX_TYPE).unwrap();
     let detail = cmd::types::type_detail(&types, &resolved);
-    assert!(detail.defaults.is_empty(), "{:?}", detail.defaults);
+    assert_eq!(
+        detail
+            .defaults
+            .iter()
+            .map(|v| (v.key.as_str(), v.value.as_str()))
+            .collect::<Vec<_>>(),
+        [("loadout_mode", "\"open\"")],
+        "{:?}",
+        detail.defaults
+    );
     assert!(detail.constraints.is_empty(), "{:?}", detail.constraints);
 }
 

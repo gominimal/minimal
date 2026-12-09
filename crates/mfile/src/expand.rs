@@ -5932,24 +5932,26 @@ mod tests {
         }
     }
 
-    // BOX-046, BOX-170: the type `box` supplies no `loadout_mode`, so an
-    // entry with no type whose layers set none is sealed and takes no
-    // loadout. One that sets `open` takes it.
+    // BOX-046, BOX-168, BOX-170: the type `box` supplies
+    // `loadout_mode = "open"`, as `session` does, so an entry with no type
+    // whose layers set none takes the selected loadout. One that sets
+    // `sealed` takes none.
     #[test]
-    fn box_entry_without_loadout_mode_is_sealed() {
+    fn box_entry_without_loadout_mode_is_open() {
         let file = "[boxes.bare]\npty_enabled = true\n\
-                    [boxes.opened]\npty_enabled = true\nloadout_mode = \"open\"\n";
+                    [boxes.closed]\npty_enabled = true\nloadout_mode = \"sealed\"\n";
         let (entry, layers) = typed_layers(file, "bare", |l| l.loadouts = one(whole_loadout()));
-        assert!(matches!(
-            loadout_gate(&entry, &layers),
-            Ok(LoadoutMode::Sealed)
-        ));
-        assert_no_loadout(&expand(&entry, &layers).expect("expands"), "bare");
-        let (entry, layers) = typed_layers(file, "opened", |l| l.loadouts = one(whole_loadout()));
         assert!(matches!(
             loadout_gate(&entry, &layers),
             Ok(LoadoutMode::Open)
         ));
+        assert_whole_loadout(&expand(&entry, &layers).expect("expands"), "bare");
+        let (entry, layers) = typed_layers(file, "closed", |l| l.loadouts = one(whole_loadout()));
+        assert!(matches!(
+            loadout_gate(&entry, &layers),
+            Ok(LoadoutMode::Sealed)
+        ));
+        assert_no_loadout(&expand(&entry, &layers).expect("expands"), "closed");
     }
 
     // BOX-166: a sealed entry takes no loadout at the selected-loadouts

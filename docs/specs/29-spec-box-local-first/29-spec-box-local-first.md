@@ -391,7 +391,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF an entry name is not DNS-safe, is not unique across the file, or is `self` THEN THE SYSTEM SHALL fail with exit 3 naming the entry.
     tier:   T0
     verify: cargo nextest run -p mfile entry_name_invalid_exit3_names_entry
-  - WHERE a `[boxes.<name>]` entry sets no `type` THE SYSTEM SHALL give it the built-in type `box`, which is its own root and has no defaults and no constraints.
+  - WHERE a `[boxes.<name>]` entry sets no `type` THE SYSTEM SHALL give it the built-in type `box`: its own root, with no constraints and with BOX-168's default only.
     tier:   T0
     verify: cargo nextest run -p mfile typeless_boxes_entry_resolves_to_box_root
 
@@ -732,7 +732,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimal run_refuses_until_stopped_entry_exit2
     <!-- unwanted; the architecture's `min box run` paragraph refuses a run of an entry that `run` cannot take with exit 2. A start refuses an entry that sets a run command (BOX-160), so a bare hint naming `min box start` would lead to a second refusal. The hint names the two changes that make a start admit the entry, and the entry's own table ranks above every other layer, so the changes there decide. A type that fixes `pty_enabled = false` admits no start, so that refusal gives no hint. The run's attribute check (BOX-160) gives this refusal, so one rule and one text cover the lifetime. A run ends with its command, and the box host ends a box with its command only under `until_complete` (BOX-038). A run's spec comes from the whole expansion, so `[defaults]`, `[defaults.<type>]` or a type's defaults can give a task another lifetime, and its box would outlive the command the run waits for. Setting `until_complete` in the entry's own table always clears the refusal, because every other layer of the file ranks under the entry. Removing the key from the named table clears it only when no other layer sets another lifetime -->
 
-- **BOX-168** THE SYSTEM SHALL supply `loadout_mode = "open"` as the type default of the `session` built-in root.
+- **BOX-168** THE SYSTEM SHALL supply `loadout_mode = "open"` as the type default of the `session` and `box` built-in roots.
   tier:     T0
   verify:   cargo nextest run -p mfile builtin_roots_default_loadout_mode
 
@@ -740,9 +740,9 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p mfile builtin_roots_default_loadout_mode
   <!-- the architecture's shipped-types table; the agent, service, build and container-build defaults stay with gominimal/inbox#678, which defines those types (BOX-063) -->
-  - WHERE an entry's type is built on `box`, which supplies no defaults (BOX-046), and no layer up to and including the entry sets `loadout_mode` THE SYSTEM SHALL treat the box as sealed.
+  - WHERE an entry's type is built on `box` (BOX-046) and no layer up to and including the entry sets `loadout_mode` THE SYSTEM SHALL treat the box as open.
     tier:   T0
-    verify: cargo nextest run -p mfile box_entry_without_loadout_mode_is_sealed
+    verify: cargo nextest run -p mfile box_entry_without_loadout_mode_is_open
     verify: cargo nextest run -p mfile builtin_roots_default_loadout_mode
 
 - **BOX-170** THE SYSTEM SHALL decide whether to apply a selected loadout from the `loadout_mode` that BOX-064's layers up to and including the entry set, whatever the box's type name.
@@ -882,7 +882,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF an entry of the built-in root `box` declares a `github:*` grant with no `mode` THEN THE SYSTEM SHALL refuse the expansion with exit 3. The refusal SHALL name the grant and the layer that declares it, and say to set `mode` on it.
     tier:   T0
     verify: cargo nextest run -p mfile box_root_refuses_github_grant_without_mode
-    <!-- unwanted; the type `box` supplies no defaults, so it has no token mode to fill, and a grant stored with no `mode` cannot be redeemed. A grant that `network.uses` derives is not declared by a layer, and carries the service's `mode` -->
+    <!-- unwanted; the type `box` supplies no `github_token_mode`, so it has no token mode to fill, and a grant stored with no `mode` cannot be redeemed. A grant that `network.uses` derives is not declared by a layer, and carries the service's `mode` -->
 
 - **BOX-072** IF the client's and the daemon's projection digests differ THEN THE SYSTEM SHALL refuse creation.
   tier:     T1
@@ -1286,7 +1286,7 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 
 **Generality:** the principal belongs to the layer model, so it applies to any new layer or Box Type. A layer with no project or loadout reports no principal.
 
-**An entry with no type is a `box`, admitted by its attributes.** A `[boxes.<name>]` entry without a `type` resolves to the built-in type `box`. That type is its own root, without defaults or constraints (BOX-046). A start or a run admits a box by the attributes of its spec (BOX-001, BOX-160). A start makes a box that has a terminal and runs its shell, and a run makes one without a terminal that runs a command until it completes. The naming rule makes a setting, rather than the type's name, mark the difference between two boxes. The client refuses a mismatch with exit 2, as a usage error, before it creates anything. The daemon refuses it again with exit 3, since any socket client can send a spec. The daemon also refuses a root that this release does not create boxes of (BOX-063), because otherwise only the client checks that. The type nouns still narrow by root, so `min session` and `min task` neither list nor create a `box` box. Only `min box` and `min ls` show one. For now, the client's spec constructors set the terminal and the entrypoint from the verb. The verb check makes those values the entry's own until one constructor builds the spec from the attributes. The other option kept admission by root and gave `box` a default verb. This spec rejects it, because it puts back the branching on the type that the naming rule removes.
+**An entry with no type is a `box`, admitted by its attributes.** A `[boxes.<name>]` entry without a `type` resolves to the built-in type `box`. That type is its own root, without constraints, and its one default opens it to loadouts (BOX-046, BOX-168). A person works in an untyped shell entry as in a session, so it takes their loadouts unless it sets `sealed`. With a sealed default, a start leaves out the person's editor and dotfiles. Nothing tells them why. A start or a run admits a box by the attributes of its spec (BOX-001, BOX-160). A start makes a box that has a terminal and runs its shell, and a run makes one without a terminal that runs a command until it completes. The naming rule makes a setting, rather than the type's name, mark the difference between two boxes. The client refuses a mismatch with exit 2, as a usage error, before it creates anything. The daemon refuses it again with exit 3, since any socket client can send a spec. The daemon also refuses a root that this release does not create boxes of (BOX-063), because otherwise only the client checks that. The type nouns still narrow by root, so `min session` and `min task` neither list nor create a `box` box. Only `min box` and `min ls` show one. For now, the client's spec constructors set the terminal and the entrypoint from the verb. The verb check makes those values the entry's own until one constructor builds the spec from the attributes. The other option kept admission by root and gave `box` a default verb. This spec rejects it, because it puts back the branching on the type that the naming rule removes.
 
 ## Security considerations
 

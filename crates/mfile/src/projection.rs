@@ -1104,8 +1104,8 @@ mod tests {
         }
     }
 
-    // BOX-046, BOX-071: the type `box` supplies no defaults, so it fills no
-    // GitHub grant `mode`.
+    // BOX-046, BOX-071: the type `box` supplies no `github_token_mode`, so
+    // it fills no GitHub grant `mode`.
     #[test]
     fn box_root_fills_no_token_mode() {
         assert_eq!(builtin_token_mode(boxes::UNTYPED_BOX_TYPE), None);
