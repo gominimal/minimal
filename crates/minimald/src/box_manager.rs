@@ -8072,13 +8072,22 @@ mod create_stamp_tests {
         let err = mngr
             .create_box_with_spec(
                 config("bad-spec", "/home/dev/proj"),
-                Some(serde_json_lenient::json!({"box": {"type": "session"}})),
+                // It fits a start, so only the missing version refuses it.
+                Some(serde_json_lenient::json!({
+                    "box": {"type": "session"},
+                    "io": {"pty_enabled": true},
+                })),
                 None,
                 None,
             )
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("carries a box spec without a version"),
+            "{err}"
+        );
         assert!(
             mngr.get_record(BoxKeyPredicate::Name("bad-spec".to_string()))
                 .await
