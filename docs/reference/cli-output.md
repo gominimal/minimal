@@ -1,0 +1,134 @@
+---
+title: CLI output style
+description: "How min writes text for a person: result lines, errors with next steps, notes that print once, symbols and colour, and exit codes. The -o json, jsonl and yaml output never changes."
+---
+
+# CLI output style
+
+This page is the style guide for the text that `min` prints for a person:
+warnings, errors, hints, prompts, progress and status lines. Every change to
+that text follows it. AGENTS.md ("User-facing text") gives the test that
+each message must pass, and this page gives the shape of the message.
+
+The guide covers human text only. **The output of `-o json`, `-o jsonl`
+and `-o yaml` does not change.** Each `min/v1/*` schema stays as it is, and
+so does a value that a command prints on stdout for a script to read. The
+error object of a failed machine-mode run is part of that contract, so it
+stays as well.
+
+The code that applies the rules is the `human_output` module of the
+`minimal` crate. It writes stderr only.
+
+## 1. Result first, one line
+
+A command that does something ends with one line that says what happened.
+Detail goes after that line, never before it.
+
+```text
+✓ Started web
+✗ fail exited with code 3
+```
+
+Bad: four lines of DNS and loadout progress, then the result, or no result
+line at all after a successful export.
+
+## 2. Say it once
+
+A note that would print on every command prints at most once a day for each
+project, or moves to `-v`. State that belongs to the host, such as the
+proxy, the DNS and the resource pool, goes in `min doctor` and
+`min host show`, not in every listing.
+
+Bad: the same deprecation hint on every command, `min box list` included.
+Good: the hint prints on the first command of the day in this project.
+
+## 3. Check before you narrate
+
+Check names, entries and flags before any notice prints. A command that
+fails prints only its error.
+
+Bad: an invalid box name prints the credential question and
+`Applying loadouts` before the error that refuses the name.
+
+## 4. One shape for problems
+
+`error:` says what failed, in one sentence. After it come at most two `→`
+lines. Each one is a command you can paste, and a few words on what it does.
+
+```text
+error: no minimal.toml in /home/dev/notes or a folder above it
+→ min init             create a minimal.toml here
+→ min -C <dir> <args>  use the project in <dir>
+```
+
+Bad: one problem with several wordings, some capitalised with backticks and
+others lowercase with quotes and semicolons. Bad: a hint that sends you to a
+command that does not help.
+
+## 5. The person's words
+
+Write box, entry, project and task. Put names before ids. In prose an id is
+short, and in JSON it is full. Never name an internal component.
+
+Bad: activation, blueprint, derived, authorities, injection, `Reason: exit`.
+
+## 6. Never show a prompt you won't wait for
+
+A command without a terminal does not print a question. It says what it does
+instead.
+
+Bad: `min init` piped prints `Continue? [Y/n]` and goes on without an
+answer.
+
+## 7. Symbols and colour on a terminal only
+
+On a terminal, `✓` is green, `✗` is red, `!` is yellow, and secondary text
+is dim. Piped or redirected output keeps the same words, with no symbol and
+no colour:
+
+| Where stderr goes | Example |
+|-------------------|---------|
+| A terminal | `✓ Started web`, with a green `✓` |
+| A terminal, with `NO_COLOR` set or `TERM=dumb` | `✓ Started web`, with no colour |
+| A pipe or a file | `Started web` |
+
+`NO_COLOR` turns off colour and nothing else, as [no-color.org](https://no-color.org/)
+defines it. An empty `NO_COLOR` counts as unset. `min` has no `--color`
+flag. The `error:` label and the `→` of a next step print in every mode,
+because they are words and structure, not status marks.
+
+## 8. One exit code per kind of problem (proposed)
+
+> **Proposed, not adopted.** This rule waits for a decision and for a check
+> against the exit-code table in the architecture. Until then the codes that
+> commands return today stand, and no change makes them follow this table.
+
+| Code | Kind of problem |
+|------|-----------------|
+| 1 | Failed, or declined at a prompt |
+| 2 | Usage |
+| 3 | Invalid `minimal.toml` |
+| 4 | Not found |
+| 5 | Refused by policy |
+| 124 | Timeout |
+| 130 | Interrupted |
+
+A task's own exit codes pass through as they are.
+
+## Notes that print once a day
+
+`min` keeps the day it last printed each such note, for each project, in
+`notes-shown.json` in its state directory (`$XDG_STATE_HOME/minimal`, or the
+`--minimal-dir` directory). The file holds only the current day's entries.
+When `min` cannot read or write it, the note prints, and the command goes
+on. To see a note again, delete the file.
+
+## Checking that the JSON stays the same
+
+The tests named `json_output_fixture_*` in the `minimal` crate render
+`-o json` and `-o jsonl` output from fixed inputs and compare it, byte for
+byte, with the files in `crates/minimal/tests/fixtures/json/`. A change to
+human text must leave them passing. To pin another machine output, add a
+test of the same kind with a new file name. Run it once with
+`MIN_BLESS_JSON_FIXTURES=1` to write the file. Rewriting an existing file
+changes a schema, which needs its own review.
