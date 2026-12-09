@@ -142,11 +142,10 @@ A task takes its `env_vars` from its own entry table, as
 [tasks](./tasks.md) says.
 
 `env_vars` is the key that sets variables, in `minimal.toml` and in a
-loadout file. Minimal reads the older keys `vars` and `vars_lenient` as
-`env_vars`, with a hint. See [Legacy tables](#legacy). A name in
-`env_vars` holds only ASCII letters,
-digits and `_`, and does not start with a digit. Any other name fails with
-exit code 3 in the same way.
+loadout file. Minimal refuses the older keys `vars` and `vars_lenient` with
+exit code 3. See [Legacy tables](#legacy). A name in `env_vars` holds only
+ASCII letters, digits and `_`, and does not start with a digit. Any other
+name fails with exit code 3.
 
 The `network` table also merges by key, not as one value.
 [`network`](#network) gives its rules.
@@ -982,30 +981,30 @@ Minimal holds is older than `minimum_version`.
 
 ### Legacy tables {#legacy}
 
-Minimal reads these older spellings, each as its new place. Each time
-Minimal reads one, it prints a hint that names the change to make.
+Minimal refuses these older spellings with exit code 3. The error names the
+file and the first older spelling that Minimal finds in it. A hint names the
+change to make.
 
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-| `profile` under `[defaults]` | no `profile`: list its packages in `packages`, as the paragraph below this table says |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
 
-The hint for `vars` or `vars_lenient` names the table, such as
-`[sessions.dev]`. A loadout file reads its `vars` and `vars_lenient` the
-same way, and its hint names the loadout file. See
+The error for `vars` or `vars_lenient` names the table, such as
+`[sessions.dev]`. Minimal refuses `vars` and `vars_lenient` in a loadout
+file the same way, and that error names the loadout file. See
 [Loadouts](./loadouts.md#retired-var-keys).
 
-A name that `env_vars` and `vars` in one table both set must have one
-value. Two different values fail with exit code 3, and the error names the
-table and the variable. A `vars_lenient` name that is not POSIX-shaped,
-such as `A-B`, fails as the same name in `env_vars` fails. Rename the
-variable to a POSIX-shaped name, such as `A_B`. Then update each script
-and file that reads the old name.
+Minimal refuses a table that sets `vars` or `vars_lenient` even when the
+table also sets `env_vars`. `env_vars` refuses a name that is not
+POSIX-shaped, such as `A-B`, with exit code 3. When you move such a
+`vars_lenient` entry, rename the variable to a POSIX-shaped name, such as
+`A_B`. Then update each script and file that reads the old name.
 
-`profile` is deprecated. A box still starts from a table that sets
-`profile`, and loading the file prints a warning that names the table. List
-the packages a box needs in `packages` instead.
+Profiles were removed. A start or `min box spec` of an entry fails with
+exit code 3 when a table that the entry takes its settings from sets
+`profile`. The error names the table. List the packages a box needs in
+`packages` of the same table instead.
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.
