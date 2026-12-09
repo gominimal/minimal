@@ -29584,17 +29584,22 @@ async fn task_run_refuses_a_bad_argument_before_create() {
 // longer has, is refused by the load, with exit 3, before any box exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_task_with_no_command_before_create() {
-    let (err, created) = refused_task_run("[tasks.gen]\nexec = \"\"\n", "gen", &[]).await;
-    let refused = err
-        .downcast_ref::<task::TaskCommandRefused>()
-        .unwrap_or_else(|| panic!("the command refusal: {err:#}"));
-    assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
-    assert_eq!(
-        refused.to_string(),
-        "Task gen has an empty `exec`, so min task run has no command to start. Set \
-         `exec` or `bash` for gen in minimal.toml."
-    );
-    assert!(!created, "the refused run created no box");
+    // The list form's empty first word is an empty program too.
+    for exec in ["\"\"", "[\"\"]"] {
+        let toml = format!("[tasks.gen]\nexec = {exec}\n");
+        let (err, created) = refused_task_run(&toml, "gen", &[]).await;
+        let refused = err
+            .downcast_ref::<task::TaskCommandRefused>()
+            .unwrap_or_else(|| panic!("{exec}: the command refusal: {err:#}"));
+        assert_eq!(task::TaskCommandRefused::EXIT_CODE, 3);
+        assert_eq!(
+            refused.to_string(),
+            "Task gen has an empty `exec`, so min task run has no command to start. Set \
+             `exec` or `bash` for gen in minimal.toml.",
+            "{exec}"
+        );
+        assert!(!created, "{exec}: the refused run created no box");
+    }
 
     let (err, created) =
         refused_task_run("[tasks.gen]\ncmdcmd = [\"./list-steps\"]\n", "gen", &[]).await;

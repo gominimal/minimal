@@ -102,12 +102,12 @@ impl Task {
     /// interpolations that need to be resolved.
     ///
     /// If a command is invoked by name (i.e. not an absolute path nor a local ./), it is mapped
-    /// to an absolute path out of /bin.
+    /// to an absolute path out of /bin. An empty program stays empty, so a caller can refuse it.
     ///
     /// i.e. returns None when action is [TaskAction::CmdCmd], and a value otherwise.
     pub fn exec_and_args(&self) -> Option<(String, Vec<String>)> {
         let maybe_make_abs = |exec: &str| -> String {
-            if !(exec.starts_with("/") || exec.starts_with("./")) {
+            if !(exec.is_empty() || exec.starts_with("/") || exec.starts_with("./")) {
                 format!("/bin/{}", exec)
             } else {
                 exec.to_string()
@@ -236,6 +236,19 @@ mod tests {
             let t: Task = toml::from_str(raw).unwrap();
             assert_eq!(t.exec_and_args(), Some(("".to_string(), vec![])));
         }
+    }
+
+    /// An empty first word is an empty program, not `/bin/`, and a named
+    /// program still resolves out of `/bin`.
+    #[test]
+    fn exec_empty_first_word_stays_empty() {
+        for raw in ["exec = [\"\"]", "exec = [\"\", \"x\"]", "exec = \"'' x\""] {
+            let t: Task = toml::from_str(raw).unwrap();
+            let (program, _) = t.exec_and_args().unwrap();
+            assert_eq!(program, "", "{raw}");
+        }
+        let t: Task = toml::from_str("exec = [\"true\"]").unwrap();
+        assert_eq!(t.exec_and_args(), Some(("/bin/true".to_string(), vec![])));
     }
 
     #[test]
