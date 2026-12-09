@@ -73,6 +73,7 @@ WRITING
   where it appears. Inside the printed content, never a design term or a
   requirement ID. A requirement that freezes existing printed text says so,
   and why.
+  The shape of that text follows docs/reference/cli-output.md.
   The lint comments on the PR. It never blocks a merge.
 -->
 
