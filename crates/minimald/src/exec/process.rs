@@ -312,8 +312,20 @@ pub(super) async fn task_entrypoint_box(
 /// task relays it: the spec sets `lifetime = "until_complete"`, names an
 /// argv as its entrypoint and this task as its entry. The spec's settings
 /// decide, never its Box Type.
-pub(super) fn runs_task_as_entrypoint(spec: &mfile::spec::BoxSpec, task: &str) -> bool {
-    crate::box_actor::entry_run_as_entrypoint(spec) == Some(task)
+///
+/// A `min` of an older build stored the in-box helper `min task run
+/// <task>` as the entrypoint, which ran the task in a sandbox nested in the
+/// box. That box does not run the task as its entrypoint, so the client
+/// that created it gets the version-skew refusal.
+pub(crate) fn runs_task_as_entrypoint(spec: &mfile::spec::BoxSpec, task: &str) -> bool {
+    if crate::box_actor::entry_run_as_entrypoint(spec) != Some(task) {
+        return false;
+    }
+    let mfile::spec::Entrypoint::Exec(argv) = &spec.entrypoint else {
+        return false;
+    };
+    let helper = ["min", "task", "run", task];
+    !(argv.len() >= helper.len() && argv.iter().zip(helper).all(|(word, h)| word == h))
 }
 
 /// The refusal of a task run whose box's settings cannot be read. The
