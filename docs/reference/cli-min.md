@@ -592,15 +592,14 @@ entry that only runs a command does not count.
 
 The command starts an entry whose `pty_enabled` is `true` and that sets no
 action key, such as `exec` or `bash`, whatever its type. It refuses any other
-entry before it creates a box. When a table that the entry takes its settings
-from sets `pty_enabled` to the value that the entry's built-in type excludes,
-such as `true` on a `task` entry, the command fails with exit code 3, as
+entry before it creates a box. When the `pty_enabled` that the entry ends with
+is the value its built-in type excludes, such as `true` on a `task` entry, or
+is not a boolean, the command fails with exit code 3, as
 [`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says. It refuses every
 other entry that does not fit with exit code 2. That refusal names the setting
 and the table that sets it. When the entry's type allows only
-`pty_enabled = false`, as `task` does, and no table sets it, the refusal names
-that type instead. Where `min box run <entry>` fits the entry, the refusal
-names that command.
+`pty_enabled = false`, as `task` does, the refusal names that type instead.
+Where `min box run <entry>` fits the entry, the refusal names that command.
 A `[boxes.<name>]` entry without `type` has the type `box`. That type adds
 one default, `loadout_mode = "open"`, so the entry's own keys and the
 `[defaults]` table decide the rest. An entry of a `[box_types]` type takes
@@ -646,9 +645,9 @@ min box run [OPTIONS] <ENTRY> [ARGS]...
 Creates a box from an entry of the project, runs it without a terminal, and
 exits with its exit code. The entry sets an action key, such as `exec` or
 `bash`, its `pty_enabled` is `false`, and its `lifetime` is `until_complete`.
-The command refuses any other entry before it creates a box. When a table
-that the entry takes its settings from sets `pty_enabled` to the value that
-the entry's built-in type excludes, such as `false` on a `session` entry, the
+The command refuses any other entry before it creates a box. When the
+`pty_enabled` that the entry ends with is the value its built-in type
+excludes, such as `false` on a `session` entry, or is not a boolean, the
 command fails with exit code 3, as
 [`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says. It refuses every
 other entry that does not fit with exit code 2. That refusal names the setting
