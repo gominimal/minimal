@@ -29142,6 +29142,18 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         )
     );
 
+    // The named layer writes both spellings: removing the one the refusal
+    // names leaves the other, so only the entry's own table is offered.
+    let spellings = format!(
+        "[defaults]\nlifetime = \"until_stopped\"\nbox = {{ lifetime = \"until_stopped\" }}\n\n{task}"
+    );
+    let refusal =
+        run_lifetime_refusal(&spellings, "build", "min task run").expect("the run is refused");
+    assert!(
+        refusal.ends_with("Set lifetime = \"until_complete\" in [tasks.build]."),
+        "{refusal}"
+    );
+
     // A project Box Type's defaults, through `min box run`.
     let typed = "[box_types.ci]\nextends = \"task\"\n\n\
                  [box_types.ci.defaults]\nlifetime = \"until_stopped\"\n\n\

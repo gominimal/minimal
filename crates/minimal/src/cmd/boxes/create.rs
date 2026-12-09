@@ -2469,16 +2469,21 @@ fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> a
 const UNTIL_COMPLETE: &str = "until_complete";
 
 /// Whether a layer table writes a lifetime other than `until_complete`,
-/// flat as `lifetime` or under `box`.
-fn writes_other_lifetime(table: &toml::Table) -> bool {
+/// flat as `lifetime` or under `box`, leaving out the key `except` names:
+/// `lifetime` or `box.lifetime`.
+fn writes_other_lifetime(table: &toml::Table, except: Option<&str>) -> bool {
     let nested = table
         .get("box")
         .and_then(toml::Value::as_table)
         .and_then(|section| section.get("lifetime"));
-    [table.get("lifetime"), nested]
-        .into_iter()
-        .flatten()
-        .any(|value| value.as_str() != Some(UNTIL_COMPLETE))
+    [
+        ("lifetime", table.get("lifetime")),
+        ("box.lifetime", nested),
+    ]
+    .into_iter()
+    .filter(|(key, _)| Some(*key) != except)
+    .filter_map(|(_, value)| value)
+    .any(|value| value.as_str() != Some(UNTIL_COMPLETE))
 }
 
 /// Refuses the run of the task entry `name` of the project at `project`
@@ -2489,8 +2494,9 @@ fn writes_other_lifetime(table: &toml::Table) -> bool {
 /// `until_complete`. The refusal names the entry, the lifetime and the
 /// table that sets it. It offers to set `until_complete` in the entry's
 /// own table, which every other layer of `minimal.toml` ranks under. It
-/// offers to remove the key from that table only when no other layer
-/// writes a lifetime other than `until_complete`. `verb` is the command
+/// offers to remove the key from that table only when no other layer, and
+/// no other spelling in that table, writes a lifetime other than
+/// `until_complete`. `verb` is the command
 /// that refuses. The run calls this before it creates anything.
 ///
 /// # Errors
@@ -2616,10 +2622,12 @@ pub(crate) fn refuse_run_lifetime(
             .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
             .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
     );
-    let removable = written
-        .iter()
-        .filter(|(table, _)| *table != layer)
-        .all(|(_, table)| !writes_other_lifetime(table));
+    // The named layer can write the other spelling too, which removing
+    // `key` leaves in place.
+    let removable = written.iter().all(|(table_name, table)| {
+        let except = (*table_name == layer).then_some(key);
+        !writes_other_lifetime(table, except)
+    });
     Err(crate::task::RunLifetimeRefused {
         task: name.to_owned(),
         verb,
