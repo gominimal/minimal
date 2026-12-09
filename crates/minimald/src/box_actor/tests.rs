@@ -2257,9 +2257,23 @@ async fn actor_hands_stored_spec_to_launcher_and_keeps_hold() {
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.entrypoint =
         mfile::spec::Entrypoint::Exec(vec!["/bin/sleep".to_string(), "600".to_string()]);
+    // No verb creates a box with a terminal that runs an argv, so the
+    // spec is stored as an earlier release stored it.
     let mut req = crate::test_harness::create_session_req("spec-hold", "/tmp");
-    req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
+    req.spec = Some(
+        serde_json_lenient::to_value(mfile::spec::BoxSpec::from_entry(
+            mfile::spec::EntrySource::default(),
+            mfile::spec::SpecFlags::default(),
+        ))
+        .expect("a spec serializes"),
+    );
     let session_id = client.call::<CreateSession>(&req).await.unwrap().id;
+    rewrite_spec(
+        &server,
+        session_id,
+        &serde_json_lenient::to_value(&spec).expect("a spec serializes"),
+    )
+    .await;
     crate::test_harness::unwrap_ready(
         client
             .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
@@ -16358,6 +16372,26 @@ async fn create_session_with_spec(
     .await
 }
 
+/// Creates an `Active` box under the task verb, then stores `spec` as its
+/// spec, as an earlier release stored a box with no terminal that runs its
+/// shell or lasts until it is stopped. No verb creates such a box
+/// (BOX-001), so the create carries `spec` as a run of a command that
+/// completes.
+async fn create_task_stored_as(
+    server: &TestServer,
+    client: &mut TestClient,
+    name: Option<&str>,
+    project: &str,
+    spec: serde_json_lenient::Value,
+) -> SessionId {
+    let mut admitted = spec.clone();
+    admitted["box"]["lifetime"] = "until_complete".into();
+    admitted["execution"]["exec"] = serde_json_lenient::json!(["min", "task", "run", "default"]);
+    let id = create_task_with_spec(client, name, project, Some(admitted)).await;
+    rewrite_spec(server, id, &spec).await;
+    id
+}
+
 /// Creates an `Active` box through the whole create flow under the task
 /// verb, as a `task` spec needs (BOX-160). Its create carries `spec`.
 async fn create_task_with_spec(
@@ -16834,8 +16868,8 @@ async fn resume_refuses_unsatisfiable_spec_keeps_state() {
 }
 
 /// BOX-025, BOX-160: a resume meets the admission check a create of its
-/// stored spec meets, against the constraints of the spec's built-in root
-/// and of the type the record is filed under. A stored spec that check
+/// stored spec meets, against the constraints of the spec's built-in root.
+/// A stored spec that check
 /// refuses is refused with the create's exit status 3, and the record stays
 /// as it was, byte for byte. Each refused spec keeps `pty_enabled`, so the
 /// terminal check passes it on. The control: the spec the create accepted
@@ -16900,30 +16934,8 @@ async fn resume_refuses_stored_spec_its_root_excludes_keeps_state() {
     .await;
     assert_eq!(std::fs::read(&record_path).unwrap(), before);
 
-    // A `session` spec on a record filed as a `task`: the record's type is
-    // checked as a create checks the creating verb's.
-    rewrite_spec(&server, id, &resume_spec(true)).await;
-    rewrite_record(&server, id, |record| {
-        record.box_type = Some(boxes::TASK_BOX_TYPE.to_string());
-    })
-    .await;
-    let before = std::fs::read(&record_path).unwrap();
-    assert_resume_refused(
-        &server,
-        &mut client,
-        id,
-        RecordState::Stopped(ending),
-        &["the built-in type `task` allows only `false`"],
-        3,
-    )
-    .await;
-    assert_eq!(std::fs::read(&record_path).unwrap(), before);
-
     // The control: the box as the create filed it resumes.
-    rewrite_record(&server, id, |record| {
-        record.box_type = Some(boxes::SESSION_BOX_TYPE.to_string());
-    })
-    .await;
+    rewrite_spec(&server, id, &resume_spec(true)).await;
     attach_and_echo(&mut client, id)
         .await
         .expect("a stored spec the create accepted resumes");
@@ -17150,11 +17162,12 @@ async fn resume_non_pty_box_refuses_keeps_state() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_with_spec(
+    let id = create_task_stored_as(
+        &server,
         &mut client,
         Some("no-pty"),
         "/uwu",
-        Some(resume_spec(false)),
+        resume_spec(false),
     )
     .await;
     let ending = stop_through_daemon(&server, id).await;
@@ -17193,11 +17206,12 @@ async fn resume_of_a_pre_0_7_task_box_is_refused() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_with_spec(
+    let id = create_task_stored_as(
+        &server,
         &mut client,
         Some("legacy-task"),
         "/uwu",
-        Some(resume_spec(false)),
+        resume_spec(false),
     )
     .await;
     let ending = stop_through_daemon(&server, id).await;
@@ -19559,11 +19573,12 @@ async fn resume_detached_refuses_non_pty_box_keeps_state() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_with_spec(
+    let id = create_task_stored_as(
+        &server,
         &mut client,
         Some("no-pty-detached"),
         "/uwu",
-        Some(resume_spec(false)),
+        resume_spec(false),
     )
     .await;
     let ending = stop_through_daemon(&server, id).await;
@@ -19904,11 +19919,12 @@ async fn project_typed_boxes_launch_resume_and_restart_from_stored_spec() {
     assert_eq!(record.box_type.as_deref(), Some("netsess"));
 
     // A `ci` box, built on `task`.
-    let ci = create_task_with_spec(
+    let ci = create_task_stored_as(
+        &server,
         &mut client,
         Some("ci-box"),
         "/ci",
-        Some(project_type_spec("ci", "task", false)),
+        project_type_spec("ci", "task", false),
     )
     .await;
     assert_eq!(
@@ -19975,19 +19991,21 @@ async fn restart_takes_resume_refusals_before_it_stops_anything() {
     // The name: two running boxes answer to `pair`. A create and a launch
     // refuse a held name, so the first box takes it in its record after
     // both run.
-    let first = create_task_with_spec(
+    let first = create_task_stored_as(
+        &server,
         &mut client,
         Some("pair-first"),
         "/a/x",
-        Some(until_stopped_spec(false)),
+        until_stopped_spec(false),
     )
     .await;
     launch_host_for(&server, first).await;
-    let holder = create_task_with_spec(
+    let holder = create_task_stored_as(
+        &server,
         &mut client,
         Some("pair"),
         "/b/y",
-        Some(until_stopped_spec(false)),
+        until_stopped_spec(false),
     )
     .await;
     rewrite_record(&server, first, |record| {
@@ -20024,11 +20042,12 @@ async fn restart_takes_resume_refusals_before_it_stops_anything() {
 
     // The spec: the box's own name does not trip the name check, and a
     // stored spec this daemon cannot start from is refused with exit 3.
-    let alone = create_task_with_spec(
+    let alone = create_task_stored_as(
+        &server,
         &mut client,
         Some("alone"),
         "/c/alone",
-        Some(until_stopped_spec(false)),
+        until_stopped_spec(false),
     )
     .await;
     launch_host_for(&server, alone).await;
@@ -20083,11 +20102,12 @@ async fn restart_start_failure_leaves_box_stopped_with_its_stop_recorded() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let id = create_task_with_spec(
+    let id = create_task_stored_as(
+        &server,
         &mut client,
         Some("start-fails"),
         "/uwu",
-        Some(until_stopped_spec(false)),
+        until_stopped_spec(false),
     )
     .await;
     // A setting the stored spec changes on a start: the stored spec has
