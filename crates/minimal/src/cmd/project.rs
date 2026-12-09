@@ -1302,11 +1302,14 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
     let report = op::UpdateProject.run(&mut env)?;
 
     let warms = should_warm_host_cache(global.use_minvmd());
-    crate::human_output::to_stderr(&update_result(
+    let text = update_result(
         &report,
         warms,
+        crate::human_output::Style::for_stdout(),
         crate::human_output::Style::for_stderr(),
-    ));
+    );
+    print!("{}", text.result);
+    crate::human_output::to_stderr(&text.notes);
 
     // Re-initialize the context to pick up the updated minimal.toml, then
     // download any newly-reachable packages.
@@ -1327,16 +1330,24 @@ fn short_commit(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
-/// What `min update` prints on stderr: a result line for each pin it
-/// moved, then what happens next. The first result line asks for the
-/// commit. When the packages do not download now (`warms` is false), a
-/// line says when they do. A pin that minimal.toml changed under, and a
-/// run that moved nothing, get a line of their own.
+/// What `min update` prints: the result on stdout, the rest on stderr.
+struct UpdateText {
+    /// A result line for each pin it moved, or the line that nothing moved.
+    /// The first asks for the commit.
+    result: String,
+    /// A pin that minimal.toml changed under, then what happens next. When
+    /// the packages do not download now (`warms` is false), a line says
+    /// when they do.
+    notes: String,
+}
+
+/// What `min update` prints, the result in `out` and the notes in `err`.
 fn update_result(
     report: &op::UpdateReport,
     warms: bool,
-    style: crate::human_output::Style,
-) -> String {
+    out: crate::human_output::Style,
+    err: crate::human_output::Style,
+) -> UpdateText {
     let moved = |c: &op::RevChange| {
         format!(
             "({} → {})",
@@ -1361,36 +1372,37 @@ fn update_result(
             moved(c)
         ));
     }
-    let mut text = String::new();
+    let mut result = String::new();
+    let mut notes = String::new();
     for (at, pin) in pins.iter().enumerate() {
         let line = if at == 0 {
             format!("{pin} Commit the change.")
         } else {
             pin.clone()
         };
-        text.push_str(&style.success(&line));
-        text.push('\n');
+        result.push_str(&out.success(&line));
+        result.push('\n');
     }
     for c in &report.skipped {
-        text.push_str(&style.warning(&c.skipped_message("min update")));
-        text.push('\n');
+        notes.push_str(&err.warning(&c.skipped_message("min update")));
+        notes.push('\n');
     }
     if report.repinned() {
         if !warms {
-            text.push_str(
+            notes.push_str(
                 "  New packages download the next time a box starts, which can take a few \
                  minutes.\n",
             );
         }
-        text.push_str("  This doesn't update min itself; run the installer for that.\n");
+        notes.push_str("  This doesn't update min itself; run the installer for that.\n");
     } else if report.skipped.is_empty() {
-        text.push_str(&style.success(&format!(
+        result.push_str(&out.success(&format!(
             "Already up to date. No pin moved, and {} is unchanged.",
             mfile::MFILE_NAME
         )));
-        text.push('\n');
+        result.push('\n');
     }
-    text
+    UpdateText { result, notes }
 }
 
 #[cfg(test)]
@@ -1421,37 +1433,44 @@ mod update_tests {
         let tty = crate::human_output::Style::detect(true, |name| {
             (name == "NO_COLOR").then(|| "1".into())
         });
+        let text = update_result(&report, false, tty, tty);
+        // The result is stdout's (Karl, 2026-12-09); what happens next is
+        // stderr's.
         assert_eq!(
-            update_result(&report, false, tty),
+            text.result,
             "✓ Updated the package registry pin in minimal.toml (1ab13ae → b018b20). \
-             Commit the change.\n  New packages download the next time a box starts, which \
-             can take a few minutes.\n  This doesn't update min itself; run the installer for \
-             that.\n"
+             Commit the change.\n"
+        );
+        assert_eq!(
+            text.notes,
+            "  New packages download the next time a box starts, which can take a few \
+             minutes.\n  This doesn't update min itself; run the installer for that.\n"
         );
         // Piped: the same words, without the mark. With the warm cache the
         // packages download now, so no line says when.
-        let piped = update_result(&report, true, crate::human_output::Style::plain());
+        let plain = crate::human_output::Style::plain();
+        let piped = update_result(&report, true, plain, plain);
         assert!(
-            piped.starts_with("Updated the package registry pin"),
-            "{piped}"
+            piped.result.starts_with("Updated the package registry pin"),
+            "{}",
+            piped.result
         );
-        assert!(!piped.contains("New packages"), "{piped}");
+        assert!(!piped.notes.contains("New packages"), "{}", piped.notes);
+        let all = format!("{}{}", piped.result, piped.notes);
         for internal in ["materializes", "closure", "activate", "Re-pinned", "Note:"] {
-            assert!(!piped.contains(internal), "{internal}: {piped}");
+            assert!(!all.contains(internal), "{internal}: {all}");
         }
     }
 
     #[test]
     fn update_result_without_a_moved_pin_says_so() {
-        let text = update_result(
-            &op::UpdateReport::default(),
-            false,
-            crate::human_output::Style::plain(),
-        );
+        let plain = crate::human_output::Style::plain();
+        let text = update_result(&op::UpdateReport::default(), false, plain, plain);
         assert_eq!(
-            text,
+            text.result,
             "Already up to date. No pin moved, and minimal.toml is unchanged.\n"
         );
+        assert_eq!(text.notes, "");
     }
 }
 

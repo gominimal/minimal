@@ -96,6 +96,15 @@ impl Style {
         })
     }
 
+    /// The style for stdout, for the few result lines a command prints
+    /// there.
+    #[must_use]
+    pub fn for_stdout() -> Self {
+        Self::detect(std::io::stdout().is_terminal(), |name| {
+            std::env::var_os(name)
+        })
+    }
+
     /// The style for a stream that is or is not a terminal, under the
     /// environment `var` reads. Symbols need a terminal. Colour needs a
     /// terminal, `NO_COLOR` unset or empty, and a `TERM` other than `dumb`.
