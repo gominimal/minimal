@@ -5174,6 +5174,22 @@ fn box_start_without_entry_picks_default_else_sole() {
     )));
 }
 
+// BOX-165: an entry of the type `box` with another name than `default`
+// leaves the implicit session in place, so a start with no entry name
+// starts that session, not the entry. A bare `min` passes the start check
+// for that session.
+#[test]
+fn start_without_entry_beside_a_box_entry_picks_the_implicit_default() {
+    let toml = "[boxes.dev]\npty_enabled = true\n";
+    for verb in [StartVerb::Box, StartVerb::Session] {
+        assert_eq!(picked(verb, toml).as_deref(), Ok("default"), "{verb:?}");
+    }
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    crate::refuse_bare_start(root).expect("a bare min starts the implicit session");
+}
+
 // BCLI-072: several entries and none named `default`: exit 2, listing
 // them, with a hint naming `min box start <entry>`.
 #[test]
