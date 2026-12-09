@@ -55,18 +55,18 @@ Stop and ask your user before pasting any credential into a box.
 
 ## Onboard a project
 
-You need a GitHub account. Run the commands from the root of your repository. The installer puts `min` on your PATH in new shells. When it prints that `min` is not on your PATH in this shell yet, start a new shell or run the `export PATH` command that it prints.
+You need a GitHub account and `min` from [Install](#install). The installer puts `min` on your PATH in new shells. When it prints that `min` is not on your PATH in this shell yet, start a new shell or run the `export PATH` command that it prints.
 
-### Start in four commands
+### Start in two commands
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/gh | sh
 min auth login
-min init
-min session start
+min
 ```
 
-`min auth login` asks you to install the Minimal GitHub App on your account. `min init` writes `minimal.toml`. When the repository's `origin` is on github.com, that file gives every box `git` and GitHub access through your sign-in. `min session start` asks you to approve your GitHub sign-in for this project. Choose `Yes, and remember`. It then creates the box and attaches your terminal to it.
+`min auth login` asks you to install the Minimal GitHub App on your account. Run `min` in the directory or version control project that you want a box for. When you have no box yet, `min` starts one for that directory and attaches your terminal to it. The box gets common Linux tools, `git`, `gh` and GitHub access through your sign-in. `min` asks you to approve your GitHub sign-in for this project. Choose `Yes, and remember`. If the directory has files, is not a version control root and has no `minimal.toml`, `min` asks whether to upload them.
+
+When boxes exist, `min` attaches to one of them or lets you pick. If one box belongs to the directory, `min` attaches to it. If no box belongs to the directory and exactly one box exists, `min` attaches to that box. In every other case, `min` shows a picker that lists the boxes and has a row that starts a new box for the directory. Without a terminal, `min` creates nothing and prints a report. `min init` writes a `minimal.toml` that you can commit, so everyone who clones the project starts a box from the same file.
 
 [Secrets and services](docs/how-to/secrets-and-services.md) shows how to store an API key or a token and let a box use it. [Run an agent](docs/how-to/run-an-agent.md) shows how to run Claude Code or another agent in the box.
 
