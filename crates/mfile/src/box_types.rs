@@ -241,6 +241,13 @@ impl BoxTypeError {
                 "`[{BOX_TYPES_TABLE}.{name}]` has no `extends`. \
                  Set `extends` to `session`, `task` or another type in `[{BOX_TYPES_TABLE}]`."
             ),
+            BoxTypeError::Redefinition(name) if name == boxes::UNTYPED_BOX_TYPE => write!(
+                f,
+                "`[{BOX_TYPES_TABLE}.{name}]` uses the reserved name `{name}`. \
+                 `{name}` is the type of every `[boxes.<name>]` entry that sets no `type`. \
+                 Rename `[{BOX_TYPES_TABLE}.{name}]`, and set `type` to the new name in each \
+                 entry that has `type = \"{name}\"`."
+            ),
             BoxTypeError::Redefinition(name) => write!(
                 f,
                 "`[{BOX_TYPES_TABLE}.{name}]` has the name of the built-in type `{name}`. \
@@ -783,6 +790,11 @@ fn read_type(name: &str, value: &toml::Value) -> Result<ProjectType, BoxTypeErro
 
 #[cfg(test)]
 mod tests {
+    /// The refusal of a `[box_types.box]` (BOX-046).
+    const RESERVED_BOX_TYPE_REFUSAL: &str = "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
+         `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`, and set \
+         `type` to the new name in each entry that has `type = \"box\"`.";
+
     /// A control character in a type name is printed escaped, so a hostile
     /// name in minimal.toml cannot rewrite the refusal it is printed in.
     #[test]
@@ -983,16 +995,12 @@ mod tests {
              A project type cannot replace a built-in type. \
              Rename `[box_types.task]` and set `extends = \"task\"` in it."
         );
-        // BOX-046: `box`, the type of an entry with no type, is built in.
+        // BOX-046: `box`, the type of an entry with no type, is a reserved
+        // name.
         let err = types("[box_types.box]\nextends = \"session\"\n").expect_err("fails");
         assert_eq!(err, BoxTypeError::Redefinition("box".to_owned()));
         assert_eq!(err.exit_code(), 3);
-        assert_eq!(
-            err.to_string(),
-            "`[box_types.box]` has the name of the built-in type `box`. \
-             A project type cannot replace a built-in type. \
-             Rename `[box_types.box]` and set `extends = \"box\"` in it."
-        );
+        assert_eq!(err.to_string(), RESERVED_BOX_TYPE_REFUSAL);
 
         let err = types("[box_types.ci]\nextends = \"nothing\"\n").expect_err("fails");
         assert_eq!(

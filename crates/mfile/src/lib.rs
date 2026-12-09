@@ -1541,6 +1541,26 @@ fn without_removed_tasks(bytes: &[u8]) -> Option<String> {
     toml::to_string(&doc).ok()
 }
 
+/// Refuses a project file that declares `[box_types.box]` (BOX-046). `box`
+/// is the reserved name of the type of every `[boxes.<name>]` entry that
+/// sets no `type`, so the table would change what `type = "box"` means. A
+/// file that is not TOML passes here, for the parse to refuse it.
+fn refuse_reserved_box_type(bytes: &[u8]) -> Result<(), Error> {
+    let Ok(doc) = toml::from_slice::<toml::Table>(bytes) else {
+        return Ok(());
+    };
+    let declared = doc
+        .get(box_types::BOX_TYPES_TABLE)
+        .and_then(toml::Value::as_table)
+        .is_some_and(|types| types.contains_key(boxes::UNTYPED_BOX_TYPE));
+    if declared {
+        return Err(Error::BoxType(Box::new(
+            box_types::BoxTypeError::Redefinition(boxes::UNTYPED_BOX_TYPE.to_owned()),
+        )));
+    }
+    Ok(())
+}
+
 /// An entry table that does not read, an entry whose type does not
 /// resolve, and a broken `[box_types]` add no task here. The start of such
 /// an entry refuses it with the entry reader's error. An entry that does not
@@ -1637,6 +1657,7 @@ impl File {
         let bytes = match tasks {
             TaskCheck::Refuse => {
                 refuse_removed_task_keys(bytes)?;
+                refuse_reserved_box_type(bytes)?;
                 bytes
             }
             TaskCheck::Skip => match without_removed_tasks(bytes) {
@@ -3923,6 +3944,23 @@ mod tests {
         assert!(!file.runs_as_box("shell"));
         assert!(file.task("shell").is_none());
         assert!(file.task_entry_refusal("shell").is_none());
+    }
+
+    // BOX-046: `box` is a reserved type name, so a project file that
+    // declares `[box_types.box]` does not load, with exit 3.
+    #[test]
+    fn reserved_box_type_name_refused_at_load() {
+        let err = File::from_toml_bytes(
+            b"[box_types.box]\nextends = \"session\"\n[boxes.web]\ntype = \"box\"\n",
+        )
+        .expect_err("the reserved name is refused");
+        assert_eq!(err.exit_code(), Some(3), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
+             `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`, and set \
+             `type` to the new name in each entry that has `type = \"box\"`."
+        );
     }
 
     // BOX-063, BCLI-090: a `[boxes.<name>]` entry whose type's built-in
