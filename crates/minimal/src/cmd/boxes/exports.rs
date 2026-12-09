@@ -649,6 +649,10 @@ where
             None => {
                 outcome.copied = true;
                 // Rule 1: a copy says what it did (#4006).
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a line that stderr cannot take has nowhere else to go, as for the other lines here"
+                )]
                 let _ = writeln!(err, "{}", copied_line(path));
             }
             Some(line) => {

@@ -314,8 +314,8 @@ fn refused_command_at(args: &[String], path: &[String], arg: &str) -> Option<usi
         }
         // The command's own words, in order. A word between them is the
         // value of a global option, such as the folder of `-C`.
-        if words_seen < path.len() {
-            if *word == path[words_seen] {
+        if let Some(next) = path.get(words_seen) {
+            if word == next {
                 words_seen += 1;
             }
             continue;

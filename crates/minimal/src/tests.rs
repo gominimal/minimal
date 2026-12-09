@@ -17450,7 +17450,7 @@ async fn show_and_prune_dry_run_report_disk() {
     finish_prune_dry_run(&tally, true, &mut out, &mut err).expect("the dry run ends cleanly");
     let text = String::from_utf8(out).unwrap();
     let size = format_disk(bytes);
-    let short = web.to_string()[..8].to_owned();
+    let short = web.to_string().chars().take(8).collect::<String>();
     let root = shown_record(&local_hosts(&global).unwrap()[0], web)
         .await
         .project_root
@@ -25133,7 +25133,10 @@ async fn retained_box_management_end_to_end() {
             [
                 "Would remove these boxes, in every project:".to_owned(),
                 format!("  {}", front_root(&host, web).await),
-                format!("    front ({}): {size}", &web.to_string()[..8]),
+                format!(
+                    "    front ({}): {size}",
+                    web.to_string().chars().take(8).collect::<String>()
+                ),
                 format!("Total: {size}"),
                 "Nothing was removed.".to_owned(),
             ],
@@ -34987,10 +34990,11 @@ fn init_off_a_terminal_refuses_and_names_yes() {
         .expect_err("nothing can answer");
     assert_eq!(refusal.code, 2);
     assert!(refusal.message.contains("min init --yes"), "{refusal}");
-    assert!(cmd::refuse_init_question_off_terminal(&path, true, false, false).is_ok());
-    assert!(cmd::refuse_init_question_off_terminal(&path, false, false, true).is_ok());
+    cmd::refuse_init_question_off_terminal(&path, true, false, false).expect("--yes answers it");
+    cmd::refuse_init_question_off_terminal(&path, false, false, true).expect("a terminal asks");
     std::fs::write(&path, "").unwrap();
-    assert!(cmd::refuse_init_question_off_terminal(&path, false, false, false).is_ok());
+    cmd::refuse_init_question_off_terminal(&path, false, false, false)
+        .expect("the file that exists has its own refusal");
     assert!(cmd::refuse_init_question_off_terminal(&path, false, true, false).is_err());
     // The file that exists gets the two ways on.
     let exists = cmd::InitFileExists { path: path.clone() };

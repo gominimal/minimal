@@ -28,10 +28,10 @@ pub struct BoxTimedOut {
     /// The person's text of a wait that ran out
     /// ([`crate::human_errors`]): the box by its name, never by its id,
     /// when its record holds one.
-    problem: Option<crate::human_output::Problem>,
+    problem: Option<Box<crate::human_output::Problem>>,
     /// What the person's text of a wait that ran out is made of: the
     /// box's name, its id, the exec and the time waited.
-    parts: Option<WaitParts>,
+    parts: Option<Box<WaitParts>>,
 }
 
 /// What [`wait_problem`] makes the person's text of a wait from.
@@ -74,13 +74,13 @@ impl BoxTimedOut {
                 "Run `min box wait {id}` to wait again, or `min box stop {id}` to stop it."
             ),
             printed: false,
-            problem: Some(wait_problem(name, id, None, after, true)),
-            parts: Some(WaitParts {
+            problem: Some(Box::new(wait_problem(name, id, None, after, true))),
+            parts: Some(Box::new(WaitParts {
                 name: name.map(str::to_owned),
                 id: id.to_owned(),
                 exec_id: None,
                 after: after.to_owned(),
-            }),
+            })),
         }
     }
 
@@ -101,13 +101,13 @@ impl BoxTimedOut {
                  or `min box stop {id} --exec {exec_id}` to stop it."
             ),
             printed: false,
-            problem: Some(wait_problem(name, id, Some(exec_id), after, true)),
-            parts: Some(WaitParts {
+            problem: Some(Box::new(wait_problem(name, id, Some(exec_id), after, true))),
+            parts: Some(Box::new(WaitParts {
                 name: name.map(str::to_owned),
                 id: id.to_owned(),
                 exec_id: Some(exec_id.to_owned()),
                 after: after.to_owned(),
-            }),
+            })),
         }
     }
 
@@ -117,13 +117,13 @@ impl BoxTimedOut {
     #[must_use]
     pub fn steps_by_id(mut self) -> Self {
         if let Some(parts) = &self.parts {
-            self.problem = Some(wait_problem(
+            self.problem = Some(Box::new(wait_problem(
                 parts.name.as_deref(),
                 &parts.id,
                 parts.exec_id.as_deref(),
                 &parts.after,
                 false,
-            ));
+            )));
         }
         self
     }
@@ -154,7 +154,7 @@ impl BoxTimedOut {
     /// The person's text of a wait that ran out, `None` for a box that
     /// its own timeout ended ([`crate::human_errors`]).
     pub fn problem(&self) -> Option<crate::human_output::Problem> {
-        self.problem.clone()
+        self.problem.as_deref().cloned()
     }
 
     /// The hint of the machine-mode error object.
