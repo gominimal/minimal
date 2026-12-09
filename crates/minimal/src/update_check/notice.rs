@@ -4,11 +4,15 @@
 use super::{DOCS_URL, Install, PINNED_CHANNEL, SOURCE_CHANNEL, State};
 
 /// The one line printed before the first short command with a terminal
-/// (see [`super::leaves_the_notice_visible`]), before any request.
+/// (see [`super::leaves_the_notice_visible`]), before any request. It lists
+/// the items the installer's closing card and the telemetry page list, with
+/// the same content (INA-064, INA-065, INA-066).
 pub fn disclosure() -> String {
     format!(
         "min checks once a day whether a newer release of its channel exists, sending its channel, \
-         version, OS, architecture, install method and a random install id to update.minimal.dev. \
+         version, OS, architecture, install method, where the install command was copied from \
+         (for example, the docs) and a random install id to update.minimal.dev. Where the install \
+         command was copied from names a page or a file, not a person or a machine. \
          Off: MINIMAL_TELEMETRY=0, or [telemetry] enabled = false in config.toml. {DOCS_URL}"
     )
 }

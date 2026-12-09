@@ -2581,8 +2581,28 @@ if [ "$version_set" -eq 1 ]; then
 else
     install_channel="$target"
 fi
-printf 'channel = "%s"\nmethod = "installer"\nkey = "%s"\nbin = '"'"'%s'"'"'\n' \
-    "$install_channel" "$VERSION" "$bindir/min" >"$state_dir/install.toml.tmp"
+# `origin` is where the install command was copied from: the installer
+# endpoint adds MINIMAL_INSTALL_ORIGIN to the script it serves for a path
+# such as /stable/docs (INA-057). It is written only when it is 1 to 64
+# characters of the target charset, spelled out so no locale widens the
+# ranges (INA-058). The installed min sends it with its update check; this
+# script sends it nowhere (INA-063, INA-078).
+install_origin=
+case "${MINIMAL_INSTALL_ORIGIN:-}" in
+    ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) ;;
+    *)
+        if [ "${#MINIMAL_INSTALL_ORIGIN}" -le 64 ]; then
+            install_origin="$MINIMAL_INSTALL_ORIGIN"
+        fi
+        ;;
+esac
+{
+    printf 'channel = "%s"\nmethod = "installer"\nkey = "%s"\n' "$install_channel" "$VERSION"
+    if [ -n "$install_origin" ]; then
+        printf 'origin = "%s"\n' "$install_origin"
+    fi
+    printf "bin = '%s'\n" "$bindir/min"
+} >"$state_dir/install.toml.tmp"
 mv -f "$state_dir/install.toml.tmp" "$state_dir/install.toml"
 record_generated install-metadata "$state_dir/install.toml"
 mv -f "$records" "$prev_record"
@@ -2885,14 +2905,18 @@ if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "no" ]; then
 else
     if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "yes" ]; then
         say "  ${dim}min reports this install once a day (no release notices for --version), sending the channel$rst"
-        say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
+        say "  ${dim}(pinned), version, OS, architecture, install method, where the install command was copied from$rst"
     elif [ "$version_set" -eq 1 ]; then
         say "  ${dim}min 0.7.4 and later report this install once a day (no release notices for --version), sending the channel$rst"
-        say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
+        say "  ${dim}(pinned), version, OS, architecture, install method, where the install command was copied from$rst"
     else
         say "  ${dim}min checks once a day for a newer $target release, sending its channel, version, OS,$rst"
-        say "  ${dim}architecture, install method and a random install id to update.minimal.dev.$rst"
+        say "  ${dim}architecture, install method, where the install command was copied from$rst"
     fi
+    # The origin item (INA-064): the same content as min's disclosure and
+    # the telemetry page.
+    say "  ${dim}(for example, the docs) and a random install id to update.minimal.dev. Where the install$rst"
+    say "  ${dim}command was copied from names a page or a file, not a person or a machine.$rst"
     say "  ${dim}Off: MINIMAL_TELEMETRY=0$rst"
 fi
 say "  ${dim}docs.minimal.dev/reference/telemetry#update-check$rst"
