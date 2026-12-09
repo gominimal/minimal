@@ -246,7 +246,7 @@ impl std::fmt::Display for ProjectFileInvalid {
         // cause (the io error of `Error::IO`) is in its Display already.
         // A refusal that a loadout causes names the loadout, so it does
         // not say that the project's file does not load.
-        if !self.error.is_in_project_file() {
+        if !self.error.is_in_project_file() || self.error.refuses_one_entry() {
             return write!(f, "Cannot start the box: {}", self.error);
         }
         write!(

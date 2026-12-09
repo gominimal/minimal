@@ -941,8 +941,11 @@ use another project, give `--repo-dir <DIR>` (short `-C`).
 
 `min box spec <ENTRY>` shows the spec that `min box start <ENTRY>` sends to
 the host, before any box exists. For an entry that sets an action key, it
-shows the spec that `min box run <ENTRY>` sends. It refuses an entry that
-command refuses, with the same error. Minimal renders it from the project's
+shows the spec that `min box run <ENTRY>` sends. It shows the spec also
+when that command refuses the entry, so you can see why a start or a run
+refuses it. For an entry of a Box Type that this release does not create
+boxes of, it gives the refusal and exit code 3 that `min box start` gives.
+Minimal renders it from the project's
 `minimal.toml` each time and does not save the render. A box keeps the spec
 that its creation stored, and `min box spec <BOX>` shows it. To change the spec of the
 next box, edit the entry, its [`[box_types]`](./minimal-dot-toml.md#box-types)

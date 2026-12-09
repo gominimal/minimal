@@ -278,7 +278,7 @@ impl std::fmt::Display for SpecFileInvalid {
         // printer's `{:#}` shows it once. A refusal that a loadout causes
         // names the loadout, so it does not say that the project's file
         // does not load.
-        if !self.error.is_in_project_file() {
+        if !self.error.is_in_project_file() || self.error.refuses_one_entry() {
             return write!(f, "Cannot show the spec: {}", self.error);
         }
         write!(
@@ -1200,18 +1200,12 @@ fn expand_entry(
         .unwrap_or_else(|| boxes::SESSION_BOX_TYPE.to_owned());
     // The entry's run command picks the run path, never its type's name
     // (BOX-160, BCLI-090): the spec is the one the verb its run command
-    // selects creates, and it refuses what that verb refuses.
+    // selects creates. A spec shows that spec whether or not the verb would
+    // admit the entry (#4175): it is how a person sees why a start or a run
+    // refuses, so it never refuses with the verb's admission itself. An
+    // entry of a type this release creates no box of is still refused, by
+    // the expansion, with the text `min box start` gives it (BOX-063).
     let task_rooted = entry.sets_run_command();
-    let (verb, command) = if task_rooted {
-        (mfile::spec::CreateVerb::Run, "min box run")
-    } else {
-        (mfile::spec::CreateVerb::Start, "min box start")
-    };
-    if task_rooted {
-        crate::refuse_entry_run(&root, &bytes, entry, command)?;
-    } else {
-        crate::refuse_entry_verb(Some(&bytes), entry, verb, command)?;
-    }
     let overrides = &args.overrides;
     if task_rooted {
         // The run path takes neither flag, so the spec refuses them.

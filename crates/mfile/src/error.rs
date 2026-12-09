@@ -401,6 +401,14 @@ impl Error {
         }
     }
 
+    /// Whether the error refuses one entry of a file that loads: an entry
+    /// of a type this release creates no box of (BOX-063). The file's other
+    /// entries stay usable, so a caller does not say that it does not load.
+    #[must_use]
+    pub fn refuses_one_entry(&self) -> bool {
+        matches!(self, Error::BoxType(e) if matches!(**e, crate::box_types::BoxTypeError::Unsupported { .. }))
+    }
+
     /// Whether the error is in the project's `minimal.toml`. A refusal
     /// that a loadout or a `--loadout` flag causes is not: its message
     /// names the loadout or the flag, so a caller does not add that the
