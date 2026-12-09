@@ -10530,6 +10530,7 @@ fn the_init_report_reader_refuses_what_a_box_could_plant() {
         None,
         "a device"
     );
+}
 
 /// #4184: a program the spec names, such as a task's command, starts at the
 /// spawn, so the launch holds it at a gate until the box is wired onto the
