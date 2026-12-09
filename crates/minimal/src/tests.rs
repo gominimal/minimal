@@ -909,36 +909,220 @@ fn top_level_help_names_every_visible_command() {
             "the top-level help says what a bare min does:\n{help}"
         );
         assert!(
-            help.contains("Examples:\n  min auth login\n  min init\n  min session start\n"),
+            help.contains("Examples:\n  min auth login\n  min\n  min ls\n"),
             "the top-level help ends with examples:\n{help}"
         );
         assert!(
             help.trim_end().ends_with("Docs: https://minimal.dev/docs"),
             "the top-level help ends with the docs link:\n{help}"
         );
+        // clap prints the template as written, without wrapping it.
+        for line in help.lines() {
+            assert!(
+                line.chars().count() <= 60,
+                "the top-level help fits a 60-column terminal: {line:?}"
+            );
+        }
     }
 
-    // `-h` keeps one short line per option and leaves out the directory
-    // overrides. `--help` shows them, with the long text.
+    // `-h` and `--help` print the same lines, one per visible option, each
+    // with the option's short help. The directory overrides are hidden.
+    assert_eq!(short, long, "min -h and min --help print the same help");
+    let (_, options) = short
+        .split_once("\nOptions:\n")
+        .expect("the top-level help has an Options: heading");
+    let (options, _) = options
+        .split_once("\n\n")
+        .expect("a blank line ends the options");
+    let lines: Vec<&str> = options.lines().collect();
+    cli.build();
+    let visible: Vec<&clap::Arg> = cli
+        .get_arguments()
+        .filter(|arg| {
+            !arg.is_hide_set() && !arg.is_hide_short_help_set() && !arg.is_hide_long_help_set()
+        })
+        .collect();
+    assert_eq!(
+        lines.len(),
+        visible.len(),
+        "one line for each visible option:\n{options}"
+    );
+    for arg in visible {
+        let long = format!("--{}", arg.get_long().expect("each option has a long name"));
+        let line = lines
+            .iter()
+            .find(|line| {
+                line.split_whitespace()
+                    .any(|word| word.trim_end_matches(',') == long)
+            })
+            .unwrap_or_else(|| panic!("the top-level help lists {long}:\n{options}"));
+        if let Some(short_flag) = arg.get_short() {
+            assert!(
+                line.trim_start()
+                    .starts_with(&format!("-{short_flag}, {long}")),
+                "{line}"
+            );
+        }
+        if let Some(value) = arg
+            .get_value_names()
+            .and_then(|names| names.first())
+            .filter(|_| arg.get_action().takes_values())
+        {
+            assert!(line.contains(&format!("{long} <{value}>")), "{line}");
+        }
+        // clap writes the help of -h and -V itself.
+        if !matches!(arg.get_id().as_str(), "help" | "version") {
+            let help = arg.get_help().expect("each option has help").to_string();
+            assert!(line.ends_with(&format!("  {help}")), "{line}");
+        }
+    }
     for flag in ["--minimal-dir", "--config-dir"] {
         assert!(!short.contains(flag), "min -h hides {flag}:\n{short}");
-        assert!(long.contains(flag), "min --help shows {flag}:\n{long}");
     }
-    for flag in ["--repo-dir", "--provider", "--no-input", "--vm"] {
-        assert!(short.contains(flag), "min -h shows {flag}:\n{short}");
+
+    // A subcommand's --help lists the global options under their own
+    // heading, after its own options, with the long help of -C.
+    let list = rendered_help(&["box", "list"]);
+    let (own, global) = list
+        .split_once("\nGlobal options:\n")
+        .unwrap_or_else(|| panic!("min box list --help has a Global options: heading:\n{list}"));
+    assert!(
+        own.contains("\nOptions:\n") && own.contains("--all"),
+        "{list}"
+    );
+    for flag in ["--repo-dir", "--provider", "--vm", "--no-input"] {
+        assert!(
+            global.contains(flag),
+            "{flag} under Global options:\n{list}"
+        );
+        assert!(
+            !own.contains(flag),
+            "{flag} only under Global options:\n{list}"
+        );
     }
     assert!(
-        short.contains("Use this directory as the project, not the current directory"),
-        "min -h shows the short help of -C:\n{short}"
+        global
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("does not look in the directories above it"),
+        "min box list --help shows the long help of -C:\n{list}"
     );
+}
+
+/// The paragraphs the global options do not carry live in the help of the
+/// command they belong to: the directory overrides in `min dirs --help`,
+/// the provider and VM choice in `min provider --help`.
+#[test]
+fn global_option_paragraphs_live_with_their_commands() {
+    let flat = |argv: &[&str]| {
+        rendered_help(argv)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let dirs = flat(&["dirs"]);
+    for phrase in [
+        "--config-dir <DIR> moves the config paths.",
+        "The default is $XDG_CONFIG_HOME when it is an absolute path, else $HOME/.config.",
+        "--minimal-dir <DIR> moves the state paths.",
+        "else $HOME/.local/state/minimal.",
+    ] {
+        assert!(
+            dirs.contains(phrase),
+            "{phrase:?} in min dirs --help:\n{dirs}"
+        );
+    }
+    let provider = flat(&["provider"]);
+    for phrase in [
+        "Without it, min uses MIN_PROVIDER, then the provider key in config.toml.",
+        "The --vm option names the minvmd VM to use instead of the default one.",
+        "The local provider runs no VMs, so it refuses --vm.",
+    ] {
+        assert!(
+            provider.contains(phrase),
+            "{phrase:?} in min provider --help:\n{provider}"
+        );
+    }
+    let list = rendered_help(&["provider", "list"]);
     assert!(
-        !short.contains("above"),
-        "min -h leaves out the long help of -C:\n{short}"
+        !list.contains("Possible values") && !list.contains("[possible values"),
+        "--provider names its values in its help line:\n{list}"
     );
-    assert!(
-        long.contains("above"),
-        "min --help shows the long help of -C:\n{long}"
-    );
+}
+
+/// The --provider line of the top-level help and the option's own help, which
+/// every subcommand help shows, list after their colon the providers that
+/// --provider accepts and does not hide, and no other name.
+#[test]
+fn provider_help_line_lists_every_offered_provider() {
+    use clap::CommandFactory as _;
+
+    let mut cli = Cli::command();
+    let help = cli.render_help().to_string();
+    let arg = cli
+        .get_arguments()
+        .find(|arg| arg.get_long() == Some("provider"))
+        .expect("min takes --provider");
+    let mut offered: Vec<String> = arg
+        .get_possible_values()
+        .into_iter()
+        .filter(|value| !value.is_hide_set())
+        .map(|value| value.get_name().to_owned())
+        .collect();
+    offered.sort_unstable();
+    assert!(!offered.is_empty(), "--provider offers providers");
+    let top_level = help
+        .lines()
+        .find(|line| line.trim_start().starts_with("--provider "))
+        .unwrap_or_else(|| panic!("the help lists --provider:\n{help}"))
+        .to_owned();
+    let short_help = arg.get_help().expect("--provider has help").to_string();
+    for line in [top_level, short_help] {
+        let (_, list) = line.rsplit_once(": ").unwrap_or_else(|| {
+            panic!("the --provider line lists the providers after a colon: {line}")
+        });
+        let mut named: Vec<&str> = list.split(", ").collect();
+        named.sort_unstable();
+        assert_eq!(named, offered, "{line}");
+    }
+}
+
+/// The directory overrides stay out of every help but shell completion
+/// still offers them with the other options.
+#[test]
+fn directory_overrides_complete_but_stay_out_of_help() {
+    use clap::Parser as _;
+    let short_help = |argv: &[&str]| {
+        let mut full = vec!["min"];
+        full.extend_from_slice(argv);
+        full.push("-h");
+        Cli::try_parse_from(&full)
+            .map(|_| ())
+            .expect_err("-h ends the parse")
+            .to_string()
+    };
+    let helps = [
+        short_help(&[]),
+        rendered_help(&[]),
+        short_help(&["ls"]),
+        rendered_help(&["ls"]),
+    ];
+    let top = completion_values(&["--"]);
+    let sub = completion_values(&["ls", "--"]);
+    for flag in ["--minimal-dir", "--config-dir"] {
+        for help in &helps {
+            assert!(!help.contains(flag), "the help leaves out {flag}:\n{help}");
+        }
+        assert!(
+            top.iter().any(|v| v == flag),
+            "min -- completes {flag}: {top:?}"
+        );
+        assert!(
+            sub.iter().any(|v| v == flag),
+            "min ls -- completes {flag}: {sub:?}"
+        );
+    }
 }
 
 /// The CLI reference documents no retired command (NET-111): the reference
