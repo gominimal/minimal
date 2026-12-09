@@ -1,5 +1,5 @@
 ---
-description: What a box is, how Box Types, entries, Box Hosts and Box Providers relate to it, how min puts a box together from its sources, and which old command names 0.8 refuses.
+description: What a box is, how Box Types, entries, Box Hosts and Box Providers relate to it, how min puts a box together from its sources, and which old command names min refuses.
 ---
 
 # Domain model
@@ -29,19 +29,21 @@ of Linux namespaces, mounts and cgroups.
 [How a box is isolated](./supply-chain-and-sandboxing.md#how-a-box-is-isolated)
 says what the sandbox separates.
 
-## Box Types: session and task
+## Box Types: session, task and box
 
 A [Box Type](../guide/glossary.md#box-type) is a named set of default
 settings and limits for a box. It is not a different kind of box. Every box
 has one type.
 
-You start a box from an [entry](#entries-and-the-box-spec) of type `session`
-or `task`, or of a project type that extends one of them.
+You start a box from an [entry](#entries-and-the-box-spec) of type `session`,
+`task` or `box`, or of a project type that extends one of them. `box` is the
+type of a `[boxes.<name>]` entry that sets no `type`.
 
 | Box Type | What the box does | Command |
 |---|---|---|
 | `session` | Gives you a terminal that you can leave and attach to again. It runs until its shell exits or you stop it. It takes your loadouts by default | [`min session start`](../reference/cli-min.md#session-start) |
 | `task` | Runs one command to completion without a terminal and returns its exit code. It takes no loadouts by default | [`min task run`](../reference/cli-min.md#task-run) |
+| `box` | Gives you a terminal when the entry sets `pty_enabled = true`, or runs one command when the entry sets an action key such as `bash`. It takes your loadouts by default | [`min box start`](../reference/cli-min.md#box-start), [`min box run`](../reference/cli-min.md#box-run) |
 
 To run an LLM agent, start it in a session, as
 [Run an agent](../how-to/run-an-agent.md) shows.
@@ -182,8 +184,10 @@ running. When you exit the shell of a session, `min` asks whether to keep
 the box or delete it.
 
 [`min box resume`](../reference/cli-min.md#box-resume) restarts a stopped or
-exited box that has a terminal. It uses the Box Spec that the box was created
-with. A task box runs to completion, so run the task again to get a new box.
+exited box that has a terminal and attaches this terminal to it.
+`min box resume --detach` starts the box and returns without attaching. A
+resumed box uses the Box Spec that it was created with. A task box runs to
+completion, so run the task again to get a new box.
 
 `min box rm` removes one box, and `--force` stops it first when it runs.
 `min box prune` removes every stopped or exited box and never a running one.
@@ -217,15 +221,15 @@ of each box of the project.
 
 `min` refuses each spelling below as an unknown command or flag, with exit
 code 2, and runs nothing. The refusal names the command on the right. Use that
-command in its place. [Upgrade from 0.7](../guide/upgrade-from-0-7.md) covers
-the rest of the move to 0.8.
+command in its place. [Upgrade from 0.7](../guide/upgrade-from-0-7.md) lists
+the other keys and commands that changed.
 
 | Old spelling | Use |
 |--------------|---------|
 | `min session activate` | `min session start --detach`. `activate` did not attach, and `min session start` attaches unless you add `--detach` |
 | `min session activate --attach` | `min session start` |
 | `min session destroy <box>` | `min box rm --force <box>` |
-| `min session exec <box>` | `min box exec <box> -- <command>` |
+| `min session exec <box>` | `min box exec <box> -- <command>`. It runs a command only in a running box. To start a stopped or exited box that has a terminal, run `min box resume --detach <box>` first |
 | `min session rename <box> <name>` | `min box rename <box> <name>` |
 | `min session policy <box>` | `min box show <box> --network` |
 | `min session hooks <box>` | `min box spec <box>` |

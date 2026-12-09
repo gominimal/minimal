@@ -7,9 +7,7 @@ description: Where the software in a box comes from, how Minimal builds and cach
 A [box](../guide/glossary.md#box) is an isolated Linux environment that
 Minimal creates for one project. Session and task are
 [Box Types](../guide/glossary.md#box-type). A session is a box you work in at
-a terminal, and a task is a box that runs one command. A declared `echo` task
-that `min task run` starts is the exception: `min` prints its fixed string
-without a sandbox or packages. This page explains
+a terminal, and a task is a box that runs one command. This page explains
 where the software in a box comes from and what separates the box from your
 machine.
 
@@ -50,8 +48,9 @@ A registry can have an `[upstream]` of its own. An organization can keep an
 internal registry with private packages and stacks, whose upstream is the
 public one. Its projects then name the internal registry. Each registry in
 that chain is a layer, which gets the definitions of its upstream and adds
-its own. When two layers define one name, that is an error. The project is the last layer. It can
-define packages in its own `packages/` directory, beside `minimal.toml`. A
+its own. When two layers define one name, that is an error. The project is
+the last layer. It can define packages in its own `packages/` directory,
+beside `minimal.toml`. A
 [sideload](../reference/minimal-dot-toml.md#sideload) adds the packages and
 stacks of one more repository. Minimal builds them with the package versions
 of your upstream.
@@ -181,10 +180,10 @@ egress = { allow_dns_hosts = ["registry.npmjs.org"] }
 
 Minimal enforces the egress rules of every `own_ip` box. A `host_ip` box
 shares the address of the machine that `minimald` runs on. On Linux with the
-`local` provider, `minimald` cannot always filter the traffic of one `host_ip` box. It then
-runs the box and does not enforce the box's egress rules. Use `own_ip` for a
-box that runs an agent, because Minimal enforces its egress rules on every
-host.
+`local` provider, `minimald` cannot always filter the traffic of one
+`host_ip` box. It then runs the box and does not enforce the box's egress
+rules. Use `own_ip` for a box that runs an agent, because Minimal enforces
+its egress rules on every host.
 
 A [service](../guide/glossary.md#service), such as `github`, is a set of
 hosts with a name that an entry can allow.
@@ -198,12 +197,12 @@ add to the entry's rules for one box.
 
 A box never holds the value of a credential that Minimal manages. The values
 stay in the [host keychain](../guide/glossary.md#host-keychain). On Linux, a
-session that has no Secret Service keeps them in the
+login session that has no Secret Service keeps them in the
 [encrypted file store](../reference/cli-min.md#the-encrypted-file-store-on-linux)
 instead. A credential stays in the store that took it, because nothing moves
 between the two. After Secret Service held your secrets on a machine, a
-session that cannot reach it does not fall back to the file store.
-`min auth login` and `min secret set` fail in that session.
+login session that cannot reach it does not fall back to the file store.
+`min auth login` and `min secret set` fail in that login session.
 [After Secret Service held your secrets](../reference/cli-min.md#after-secret-service-held-your-secrets)
 gives the recovery steps. Your
 [GitHub sign-in](../guide/glossary.md#github-sign-in) is there after
