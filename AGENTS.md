@@ -260,6 +260,8 @@ proves, `nightly` ships.
 Everything `min`, `mip`, the daemons and the installer scripts print for a
 person is part of the product. Treat a message like an interface: specify it,
 test it, and review it.
+[docs/reference/cli-output.md](docs/reference/cli-output.md) gives the
+shape of that text: result lines, errors, notes, symbols and colour.
 
 **Every message passes one test.** It states the current situation in plain
 words, or it tells the user one action to take and what that action does.
