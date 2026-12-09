@@ -136,10 +136,11 @@ impl Style {
     /// terminal, `Started web` piped.
     #[must_use]
     pub fn status(self, status: Status, text: &str) -> String {
+        let text = escape_controls(text);
         if self.symbols {
             format!("{} {text}", self.paint(status.colour(), status.symbol()))
         } else {
-            text.to_owned()
+            text
         }
     }
 
@@ -219,23 +220,30 @@ impl Problem {
     /// and each description dim where colour is on.
     #[must_use]
     pub fn render(&self, style: Style) -> String {
-        let mut text = format!("{} {}\n", style.paint(RED, "error:"), self.message);
-        let width = self
+        let mut text = format!(
+            "{} {}\n",
+            style.paint(RED, "error:"),
+            escape_controls(&self.message)
+        );
+        let steps: Vec<(String, String)> = self
             .next
             .iter()
-            .map(|step| step.command.chars().count())
+            .map(|step| (escape_controls(&step.command), escape_controls(&step.does)))
+            .collect();
+        let width = steps
+            .iter()
+            .map(|(command, _)| command.chars().count())
             .max()
             .unwrap_or(0);
-        for step in &self.next {
-            if step.does.is_empty() {
-                text.push_str(&format!("→ {}\n", step.command));
+        for (command, does) in &steps {
+            if does.is_empty() {
+                text.push_str(&format!("→ {command}\n"));
             } else {
-                let pad = width.saturating_sub(step.command.chars().count());
+                let pad = width.saturating_sub(command.chars().count());
                 text.push_str(&format!(
-                    "→ {}{}  {}\n",
-                    step.command,
+                    "→ {command}{}  {}\n",
                     " ".repeat(pad),
-                    style.dim(&step.does)
+                    style.dim(does)
                 ));
             }
         }
@@ -265,6 +273,10 @@ struct NotesShown {
 }
 
 /// The notes that print at most once a day for each project (rule 2).
+///
+/// Ask [`DailyNotes::first_today`] only where the note can be read: never
+/// before an interactive shell, whose first paint wipes it. The question
+/// marks the note shown for the day.
 #[derive(Debug, Clone)]
 pub struct DailyNotes {
     path: PathBuf,
@@ -330,6 +342,24 @@ impl DailyNotes {
     }
 }
 
+/// `text` with each control character written as its escape (`\u{1b}`,
+/// `\n`), and every other character as it is. Every line this module
+/// renders goes through it, because a box name, a path or a project folder
+/// can come from a box or a checkout: a newline there would add a line, and
+/// an escape sequence could move the cursor or clear the screen.
+#[must_use]
+pub fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Today's date on this machine's clock, the day [`DailyNotes`] counts in.
 #[must_use]
 pub fn today() -> NaiveDate {
@@ -356,6 +386,26 @@ fn write_atomically(path: &Path, notes: &NotesShown) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendered_text_escapes_control_characters() {
+        let hostile = "web\u{1b}[2J\nfake";
+        let rendered = Problem::new(format!("no box named {hostile}"))
+            .then(format!("min box rm {hostile}"), "remove\nit")
+            .render(Style::plain());
+        assert_eq!(
+            rendered,
+            "error: no box named web\\u{1b}[2J\\nfake\n\
+             → min box rm web\\u{1b}[2J\\nfake  remove\\nit\n"
+        );
+        assert!(!rendered.contains('\u{1b}'));
+        assert_eq!(rendered.lines().count(), 2);
+        for style in [Style::plain(), Style::detect(true, env(&[]))] {
+            let line = style.success(hostile);
+            assert!(line.ends_with("web\\u{1b}[2J\\nfake"), "{line:?}");
+            assert!(!line.contains('\n'));
+        }
+    }
 
     fn temp_files_left(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
