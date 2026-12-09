@@ -3044,10 +3044,18 @@ impl File {
         // A warning names the file it is about. A command can load a file
         // the user did not write (`min init` reads a fetched checkout), so a
         // bare `minimal.toml` would point at the wrong file.
-        let shown = self
-            .mfile_path
-            .as_ref()
-            .map_or_else(|| MFILE_NAME.to_owned(), |p| p.display().to_string());
+        // One form for every command: the absolute path, whether the
+        // command loaded the file by a relative path (`./minimal.toml`) or
+        // by its full path.
+        let shown = self.mfile_path.as_ref().map_or_else(
+            || MFILE_NAME.to_owned(),
+            |p| {
+                std::path::absolute(p)
+                    .unwrap_or_else(|_| p.clone())
+                    .display()
+                    .to_string()
+            },
+        );
 
         let mut lines: Vec<String> = Vec::new();
         let mut warn = |line: String| lines.push(format!("warning: {line}"));
@@ -3096,13 +3104,15 @@ impl File {
                     None => unknown.push(key.clone()),
                 }
             }
+            // A key this release does not know at the top level is a typo
+            // or a table out of place far more often than a key from a
+            // newer release, so it gets no upgrade hint.
             if !unknown.is_empty() {
                 warn(format!(
                     "unknown fields in {}: {}",
                     shown,
                     unknown.join(",")
                 ));
-                was_unknown_fields = true;
             }
         }
         // BOX-048: `[defaults]` also holds box settings for every entry, and
@@ -6310,6 +6320,20 @@ mod tests {
         std::fs::write(&path, body).unwrap();
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         (capture.contents(), path, dir)
+    }
+
+    /// #4006: an unknown key at the top level is a typo or a table out of
+    /// place, so it gets no upgrade hint. The warning names the file by its
+    /// absolute path, whatever path the command loaded it by.
+    #[test]
+    fn top_level_unknown_key_has_no_upgrade_hint_and_an_absolute_path() {
+        let (out, path, _dir) = load_warnings("bogus = 1\n");
+        assert!(
+            out.contains(&format!("unknown fields in {}: bogus", path.display())),
+            "{out}"
+        );
+        assert!(!out.contains("update to a newer version"), "{out}");
+        assert!(path.is_absolute());
     }
 
     /// #3188: the entry tables, `[box_types]`, the box settings in

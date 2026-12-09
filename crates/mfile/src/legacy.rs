@@ -493,6 +493,10 @@ pub fn fold_var_keys(
     path: Option<&Path>,
 ) -> Result<Vec<LegacyTable>, Error> {
     let mut found = Vec::new();
+    // The hints to print: a key that sets a name no release takes is
+    // refused by this run's expansion, so its hint, which says a later
+    // release refuses the key, is left out (N145, N167).
+    let mut hints = Vec::new();
     let mut layers = Vec::new();
     let project_types = project_types(doc);
     // Only `[defaults]` holds a table for each type, `[defaults.<type>]`.
@@ -512,11 +516,17 @@ pub fn fold_var_keys(
         if keys.is_empty() {
             continue;
         }
-        found.extend(keys.into_iter().map(|key| LegacyTable::VarKey {
-            key,
-            table: Some(label.clone()),
-            file: crate::MFILE_NAME.to_owned(),
-        }));
+        for key in keys {
+            let legacy = LegacyTable::VarKey {
+                key,
+                table: Some(label.clone()),
+                file: crate::MFILE_NAME.to_owned(),
+            };
+            if !sets_invalid_name(layer, key) {
+                hints.push(legacy.clone());
+            }
+            found.push(legacy);
+        }
         layers.push((at, label));
     }
     admit(&found, release, path)?;
@@ -526,7 +536,19 @@ pub fn fold_var_keys(
             fold_layer(layer, &label, &types)?;
         }
     }
-    Ok(found)
+    Ok(hints)
+}
+
+/// Whether the 0.7 variable key `key` of `layer` sets a variable whose
+/// name is not POSIX-shaped, which the expansion refuses (BOX-207).
+fn sets_invalid_name(layer: &toml::Table, key: LegacyVarKey) -> bool {
+    layer
+        .get(key.key())
+        .and_then(|value| legacy_vars(key, value))
+        .is_some_and(|vars| {
+            vars.iter()
+                .any(|(name, _)| !crate::expand::is_posix_var_name(name))
+        })
 }
 
 /// [`fold_var_keys`] for one entry's table, `body`, of `minimal.toml`,
@@ -636,6 +658,26 @@ mod tests {
 
     /// A release inside the grace window.
     const IN_GRACE: &str = "0.8.0-dev.412.gd9915d40";
+
+    // #4006 (N145, N167): a `vars_lenient` that sets a name no release
+    // takes is refused by this run's expansion, so the hint that a later
+    // release refuses the key is not printed beside that refusal. A valid
+    // name keeps its hint.
+    #[test]
+    fn var_key_hint_is_left_out_when_the_run_refuses_the_name() {
+        let hints = |src: &str| {
+            let mut doc = doc(src);
+            fold_var_keys(&mut doc, IN_GRACE, None).expect("inside the grace window")
+        };
+        assert!(
+            hints("[sessions.dev]\nvars_lenient = [{ name = \"A-B\", value = \"1\" }]\n")
+                .is_empty()
+        );
+        assert!(hints("[sessions.dev]\nvars = { \"A B\" = \"1\" }\n").is_empty());
+        let kept = hints("[sessions.dev]\nvars_lenient = [{ name = \"A_B\", value = \"1\" }]\n");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].hint().contains("vars_lenient"), "{kept:?}");
+    }
 
     fn doc(src: &str) -> toml::Table {
         toml::from_str(src).expect("test TOML parses")
