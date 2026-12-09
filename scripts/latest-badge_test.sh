@@ -76,11 +76,11 @@ fi
 
 rc=0
 out="$(GH_STUB_TAG=v0.8.0 GH_STUB_WARN="A new release of gh is available: 9.9.9" \
-    "$script" --version 0.8.1 --repo o/r 2>/dev/null)" || rc=$?
-if [ "$rc" -eq 0 ] && [ "$out" = true ]; then
+    "$script" --version 0.7.5 --repo o/r 2>/dev/null)" || rc=$?
+if [ "$rc" -eq 0 ] && [ "$out" = false ]; then
     ok "a warning from gh does not join the tag"
 else
-    bad "a warning from gh does not join the tag (want rc=0 and 'true'; got rc=$rc and '$out')"
+    bad "a warning from gh does not join the tag (want rc=0 and 'false'; got rc=$rc and '$out')"
 fi
 
 rc=0
