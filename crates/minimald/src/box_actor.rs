@@ -857,6 +857,9 @@ pub struct BoxActor {
     /// nothing: a launch could run an `until_complete` entrypoint a second
     /// time (BOX-038).
     exit_unsettled: bool,
+    /// Set by [`Self::end_on_failed_start`] once it set the record to
+    /// `stopped`, for the `EnsureHost` arm to end the actor.
+    start_failed_recorded: bool,
 
     /// Set from a [`Self::resume`] that set the record to `running` until
     /// its [`Self::finish_resume`]. The attach's launch then writes no
@@ -989,6 +992,7 @@ impl BoxActor {
             // No launch yet, so no loop to watch.
             entrypoint_watch: None,
             exit_unsettled: false,
+            start_failed_recorded: false,
             resume_in_flight: false,
             resume_attach_minted: false,
             // Read from the events file by the first `record_started`.
@@ -1630,6 +1634,24 @@ impl BoxActor {
             .await
             .map_err(AttachError::LoadoutFailed)?;
         let stored = object.load_spec().map_err(AttachError::LoadoutFailed)?;
+
+        // A task box stored before 0.7.0 names no command. Refused before
+        // the terminal check, whose text does not say how to clear it.
+        let unstartable = stored
+            .as_deref()
+            .and_then(|bytes| box_runtime::stored_spec(bytes).ok())
+            .is_some_and(|spec| spec.entrypoint == mfile::spec::Entrypoint::Unstartable);
+        if unstartable {
+            tracing::info!(
+                refusal = "unstartable",
+                "resume: the stored spec names no command this release can start"
+            );
+            return Err(refused(
+                std::io::ErrorKind::InvalidInput,
+                3,
+                box_runtime::unstartable_why(&format!("min box rm {name}")),
+            ));
+        }
 
         // BOX-030: only a box whose spec sets `pty_enabled` resumes. A box
         // filed with no spec (a client that predates it, the dashboard
@@ -2597,6 +2619,7 @@ impl BoxActor {
             "box exited: its entrypoint returned"
         );
         self.write_exited_event(ending).await;
+        self.revoke_ended_run().await;
         // No actor hosts an ended box (#2393), as after a stop.
         ControlFlow::Break(Teardown::SelfInitiated)
     }
@@ -2770,7 +2793,15 @@ impl BoxActor {
                 );
             }
             BoxMessage::EnsureHost(r, session_hnd, conn_username) => {
-                let _ = r.send(self.ensure_host(session_hnd, conn_username).await);
+                let ensured = self.ensure_host(session_hnd, conn_username).await;
+                let start_failed = ensured.is_err() && self.start_failed_recorded;
+                self.start_failed_recorded = false;
+                let _ = r.send(ensured);
+                if start_failed {
+                    // The run's start failed and the record says `stopped`:
+                    // no actor hosts an ended box (#2393).
+                    return ControlFlow::Break(Teardown::SelfInitiated);
+                }
             }
             BoxMessage::GetWorkspaceDelta(r) => match &self.inner {
                 BoxInner::Active {

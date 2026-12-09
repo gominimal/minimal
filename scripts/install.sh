@@ -187,6 +187,30 @@ shq() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+# The word that runs the installed `min` in advice: bare `min` when PATH
+# resolves `min` to $bindir/min, else its path, shell-quoted when it holds a
+# character a shell would read. A bare `min` that PATH does not resolve
+# there fails, or runs another install's `min`.
+min_word() {
+    if [ "$(command -v min 2>/dev/null)" = "$bindir/min" ]; then
+        printf 'min'
+        return 0
+    fi
+    case "$bindir/min" in
+        *[!A-Za-z0-9_./+@%,:=-]*) shq "$bindir/min" ;;
+        *) printf '%s' "$bindir/min" ;;
+    esac
+}
+
+# A command quoted for a line of advice: in single quotes, or in double
+# quotes when it holds a single quote of its own (a shell-quoted path).
+cmdq() {
+    case "$1" in
+        *"'"*) printf '"%s"' "$1" ;;
+        *) printf "'%s'" "$1" ;;
+    esac
+}
+
 # $HOME-relative display path: the card and the table are meant to be read, and
 # an absolute /Users/... prefix on every line is noise. A path resolved with
 # `pwd -P` (a symlinked state's target) starts with the physical $HOME, which
@@ -966,10 +990,20 @@ do_uninstall() {
     # version skew. Same escalation as the upgrade swap: graceful stop, consent
     # on the terminal if sessions are live, --force after. Uninstall and the
     # upgrade share the once-guard, so a `min` removed here stays removed.
+    # A daemon that is still running after the stop aborts the uninstall
+    # before anything is removed: with `min` gone, nothing the user has left
+    # can stop it. The dry run names the stop only when a daemon answers, or
+    # when this run cannot tell whether one does.
     if [ "$dry_run" -eq 1 ]; then
-        say "  would stop the running daemon (it is stopped on the real run)"
+        if [ -x "$bindir/min" ]; then
+            case "$(daemon_state)" in
+                running) say "  would stop the running daemon (it is stopped on the real run)" ;;
+                unknown) say "  would stop the daemon if one is running (this run cannot tell whether one is)" ;;
+            esac
+        fi
     else
-        stop_running_daemon || die "aborted: the daemon is still running; nothing was removed"
+        stop_running_daemon || uninstall_stop_abort
+        [ "$daemon_still_running" = 0 ] || uninstall_stop_abort
     fi
 
     # Before the walk (which deletes `min` and the shipped loader), offer to
@@ -1210,10 +1244,13 @@ sessions_live_msg='daemon has active sessions'
 # box without consent. A listing that could not reach a host exits 0 but
 # leaves that host's boxes out, so it counts as a failed listing. A failed
 # `min host list` names no host to stop, so min_stop refuses with
-# $hosts_unknown_msg, with or without --force. An older `min`, without
-# `min host stop`, still gets bare `min stop`.
+# $hosts_unknown_msg, with or without --force. A `min host list` that exits 0
+# but notes named VMs it could not read may leave out a host that runs, so
+# min_stop refuses that with $hosts_incomplete_msg, with or without --force.
+# An older `min`, without `min host stop`, still gets bare `min stop`.
 boxes_unknown_msg='daemon did not list its boxes'
 hosts_unknown_msg='min host list failed'
+hosts_incomplete_msg='min host list left out named VMs'
 # What `min box list` prints on stderr for a host it could not reach.
 host_unreached_msg='its boxes are not listed'
 
@@ -1225,12 +1262,26 @@ min_has_host_stop() {
 # The local hosts that are not stopped, one name per line. A row of `min host
 # list` is `HOST PROVIDER STATE`. The header and the notes after the rows do
 # not name a provider, and the box `min` runs in (local-box) is never stopped.
-# Fails when `min host list` fails.
+# Fails when `min host list` fails, and when it notes named VMs it could not
+# read: a host left out of the listing can run.
 live_hosts() {
     _hl="$("$bindir/min" host list 2>/dev/null </dev/null)" || return 1
-    printf '%s\n' "$_hl" \
-        | awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" { print $1 }'
+    case "$_hl" in
+        *"$hosts_unlisted_msg"*) return 1 ;;
+    esac
+    printf '%s\n' "$_hl" | live_host_rows
 }
+
+# The rows of a `min host list` on stdin that name a local host that is not
+# stopped, as live_hosts prints them.
+live_host_rows() {
+    awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" { print $1 }'
+}
+
+# What `min host list` prints after its table for a VM host whose named VMs
+# it could not read.
+hosts_unlisted_msg='are not listed, because'
+
 
 # min_stop [--force]: stop the daemons the `min` on disk talks to. Its output
 # and exit status are those of the stop, as bare `min stop` gave them.
@@ -1239,10 +1290,17 @@ min_stop() {
         "$bindir/min" stop "$@" </dev/null
         return
     fi
-    if ! _hosts="$(live_hosts)"; then
+    if ! _hl_out="$("$bindir/min" host list 2>/dev/null </dev/null)"; then
         echo "$hosts_unknown_msg" >&2
         return 1
     fi
+    case "$_hl_out" in
+        *"$hosts_unlisted_msg"*)
+            echo "$hosts_incomplete_msg" >&2
+            return 1
+            ;;
+    esac
+    _hosts="$(printf '%s\n' "$_hl_out" | live_host_rows)"
     [ -n "$_hosts" ] || return 0
     if [ "${1:-}" != --force ]; then
         # stderr rides with the JSON, so a host the listing did not reach
@@ -1280,9 +1338,9 @@ stop_command() {
             ""|*"
 "*) _sh='<host>' ;;
         esac
-        printf 'min host stop%s %s' "${1:+ $1}" "$_sh"
+        printf '%s host stop%s %s' "$(min_word)" "${1:+ $1}" "$_sh"
     else
-        printf '%s stop%s' "$_stale_min" "${1:+ $1}"
+        printf '%s stop%s' "${_stale_min:-$(min_word)}" "${1:+ $1}"
     fi
 }
 
@@ -1320,6 +1378,7 @@ confirm_force_stop() {
             ;;
     esac
     say ""
+    stop_question_asked=0
     if ! (exec <"$_tty") 2>/dev/null; then
         if [ "${1:-pre}" = post ]; then
             say "there is no terminal to confirm on."
@@ -1335,6 +1394,7 @@ confirm_force_stop() {
         say "The uninstall keeps your boxes and their files. Only --purge deletes them."
     fi
     printf 'Stopping the daemon ends %s. Continue? [y/N] ' "$_ends" >&2
+    stop_question_asked=1
     _ans=
     read -r _ans <"$_tty" || _ans=
     case "$_ans" in
@@ -1420,8 +1480,8 @@ stop_running_daemon() {
                 confirm_force_stop pre "$_stop_out" || return 1
                 daemon_stop_consent=1
                 ;;
-            *"$hosts_unknown_msg"*)
-                hosts_unknown_refusal
+            *"$hosts_unknown_msg"*|*"$hosts_incomplete_msg"*)
+                hosts_unknown_refusal "$_stop_out"
                 return 1
                 ;;
         esac
@@ -1429,21 +1489,138 @@ stop_running_daemon() {
     fi
     if ! _stop_out="$(min_stop --force 2>&1)"; then
         case "$_stop_out" in
-            *"$hosts_unknown_msg"*)
-                hosts_unknown_refusal
+            *"$hosts_unknown_msg"*|*"$hosts_incomplete_msg"*)
+                hosts_unknown_refusal "$_stop_out"
                 return 1
                 ;;
+        esac
+        # A failed stop with no daemon answering is the ordinary "nothing to
+        # stop" (no daemon, a `min` too old to stop). One that answers is
+        # still running, and a probe that fails proves nothing: either way
+        # the uninstall must not remove `min` under it.
+        case "$(daemon_state)" in
+            running) daemon_still_running=1 ;;
+            unknown) daemon_still_running=unknown ;;
         esac
     fi
     return 0
 }
 
-# Why the pre-swap stop refuses when `min host list` fails: with no host
-# list, this run cannot find the daemon to stop.
+# Set to 1 when the force stop failed and a daemon still answers, and to
+# unknown when it failed and the probe after it failed too.
+daemon_still_running=0
+# Set by confirm_force_stop when it asked on the terminal, so a refusal can
+# tell a declined question from one it could not ask.
+stop_question_asked=0
+
+# Prints running, stopped or unknown for the daemon the `min` on disk talks
+# to. A `min` with `min host stop` lists its local hosts. An older one runs
+# `min version`, which never starts a daemon and prints a server line only
+# when one answers. A listing or a `min version` that fails is unknown, never
+# stopped: it cannot show that no daemon runs.
+daemon_state() {
+    if min_has_host_stop; then
+        # A listing that notes named VMs it could not read is incomplete:
+        # a VM left out of it can still run.
+        if ! _da="$("$bindir/min" host list 2>/dev/null </dev/null)" \
+            || printf '%s\n' "$_da" | grep -qF "$hosts_unlisted_msg"; then
+            echo unknown
+        elif [ -n "$(printf '%s\n' "$_da" | live_host_rows)" ]; then
+            echo running
+        else
+            echo stopped
+        fi
+        return 0
+    fi
+    # `min version` writes its server line to stderr when the daemon does
+    # not answer, so stderr is read too.
+    if ! _da="$("$bindir/min" version 2>&1 </dev/null)" \
+        || ! printf '%s\n' "$_da" | grep -q '^Client: '; then
+        echo unknown
+    elif printf '%s\n' "$_da" | grep -q '^Server: minimald '; then
+        echo running
+    elif daemon_unreachable_unknown "$_da"; then
+        echo unknown
+    else
+        echo stopped
+    fi
+}
+
+# Succeeds when `min version` output ($1) says the daemon did not answer for
+# a reason that does not show it is gone. A connect that finds no socket
+# (No such file or directory) or no listener (Connection refused) means no
+# daemon runs. Any other cause (a timeout, a failed handshake) can be a
+# daemon that runs and does not answer.
+daemon_unreachable_unknown() {
+    printf '%s\n' "$1" | grep -F "$daemon_unreachable_line" \
+        | grep -v -e 'No such file or directory' -e 'Connection refused' >/dev/null
+}
+# How `min version` opens the server line it writes to stderr when the
+# daemon does not answer.
+daemon_unreachable_line='Server: (daemon unreachable'
+
+
+# The command that shows whether a daemon runs, for advice.
+daemon_check_command() {
+    if min_has_host_stop; then
+        printf '%s host list' "$(min_word)"
+    else
+        printf '%s version' "${_stale_min:-$(min_word)}"
+    fi
+}
+
+# Ends an uninstall whose daemon stop was refused or failed, before anything
+# is removed, and names the next step for the cause.
+uninstall_stop_abort() {
+    # A failed `min host list` found no daemon to stop, so whether one runs
+    # is unknown. hosts_unknown_refusal already named the check.
+    if [ "$hosts_unknown_refused" -eq 1 ]; then
+        say "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs."
+        exit 1
+    fi
+    if [ "$daemon_still_running" = unknown ]; then
+        say "install: aborted: nothing was removed. This run cannot tell whether the daemon still runs."
+        say "the stop failed. Run $(cmdq "$(daemon_check_command)") to see whether the daemon runs."
+        say "run $(cmdq "$(stop_command --force)") to stop it, then run the uninstall again."
+        exit 1
+    fi
+    say "install: aborted: nothing was removed. The daemon is still running."
+    if [ "$daemon_still_running" = 1 ]; then
+        say "the stop failed. Run $(cmdq "$(stop_command --force)"), then run the uninstall again."
+    else
+        declined_stop_hint uninstall
+    fi
+    exit 1
+}
+
+# After a stop question the user answered no, the next step for the run
+# named by $1 (install or uninstall): --force-stop, which both accept. With
+# no terminal, confirm_force_stop already named it, and a refusal that asked
+# nothing (a failed `min host list`) has its own next step.
+declined_stop_hint() {
+    [ "$stop_question_asked" -eq 1 ] || return 0
+    case "${_stop_out:-}" in
+        *"$boxes_unknown_msg"*)
+            say "to stop the daemon and every box that runs, run the $1 again with --force-stop." ;;
+        *)
+            say "to end the sessions, run the $1 again with --force-stop." ;;
+    esac
+}
+
+# Why the pre-swap stop refuses when `min host list` fails or leaves out
+# named VMs ($1 is what the refused stop printed): with no complete host
+# list, this run cannot find every daemon to stop.
+hosts_unknown_refused=0
 hosts_unknown_refusal() {
+    hosts_unknown_refused=1
     say ""
-    say "warning: 'min host list' failed, so this run cannot find the daemon to stop."
-    say "run '$bindir/min host list' to see why."
+    case "${1:-}" in
+        *"$hosts_incomplete_msg"*)
+            say "warning: 'min host list' left out named VMs it could not read, so this run cannot find every daemon to stop." ;;
+        *)
+            say "warning: 'min host list' failed, so this run cannot find the daemon to stop." ;;
+    esac
+    say "run $(cmdq "$(min_word) host list") to see why."
 }
 
 # Dispatch uninstall before any target/manifest work. resolve_prefix and
@@ -1857,7 +2034,9 @@ installed=0 skipped=0
 # graceful again. A graceful stop refused for live sessions asks
 # on the terminal, as the pre-swap stop does. Declined, or with no terminal to
 # ask on, it leaves the daemon running and says how to stop it: the swaps are
-# done, so the install itself still succeeds.
+# done, so the install itself still succeeds. A stop that fails for any other
+# reason is never escalated to a force stop: if the daemon still answers on
+# the old build, the run says so and names the stop.
 #
 # The new `min` must reach the daemon the old one ran. On Linux a `min` from
 # before MIN_PROVIDER always ran the native daemon, and a new `min` with no
@@ -1879,13 +2058,13 @@ stop_stale_daemon() {
 }
 
 stop_stale_daemon_now() {
-    _stale_min="min${stale_provider:+ --provider $stale_provider}"
-    _vout="$("$bindir/min" version 2>&1 </dev/null)" || _vout=
-    _cv="$(printf '%s\n' "$_vout" | sed -n 's/^Client: minimal //p')"
-    _sv="$(printf '%s\n' "$_vout" | sed -n 's/^Server: minimald //p')"
-    [ -n "$_cv" ] && [ -n "$_sv" ] && [ "$_cv" != "$_sv" ] || return 0
+    _stale_min="$(min_word)${stale_provider:+ --provider $stale_provider}"
+    _sv="$(skewed_daemon_version)" || return 0
     say "stopping a daemon still running from build $_sv"
     if [ "$force_stop" -eq 0 ] && { [ "$daemon_stop_consent" -eq 0 ] || ! sessions_seen_pre_swap; }; then
+        # The plain stop goes first. Only its refusal for live sessions (or
+        # for boxes it could not list) asks before a force stop: a force
+        # stop ends sessions, and no other failure is the user's consent.
         if _stop_out="$(min_stop 2>&1)"; then
             return 0
         fi
@@ -1895,20 +2074,47 @@ stop_stale_daemon_now() {
                     force_stop_stale "$_sv"
                     return 0
                 fi
+                # Declined, or no terminal to ask on. The binaries are in
+                # place, so the install goes on and says how to stop it.
                 case "$_stop_out" in
                     *"$boxes_unknown_msg"*)
-                        say "the daemon did not list its boxes, so it is still running build $_sv." ;;
+                        say "warning: the daemon did not list its boxes, so it still runs build $_sv."
+                        say "run $(cmdq "$(stop_command --force)") to stop it now. That ends every box that runs in it."
+                        ;;
                     *)
-                        say "the daemon has active sessions, so it is still running build $_sv." ;;
+                        say "warning: the daemon has active sessions, so it still runs build $_sv."
+                        say "run $(cmdq "$(stop_command --force)") to end those sessions and stop it now."
+                        say "run $(cmdq "$(stop_command)") to stop it after those sessions end."
+                        ;;
                 esac
-                say "run '$(stop_command)' after those sessions end, or '$(stop_command --force)' to end them now."
                 return 0
                 ;;
         esac
-        # Any other failure falls through to the force stop, as the pre-swap
-        # stop does: no live sessions were reported, so none are at risk.
+        # Any other failure: the stop may still have worked (a dropped
+        # connection on a stop that went through), so ask the daemon again.
+        stale_stop_failed "$_sv"
+        return 0
     fi
     force_stop_stale "$_sv"
+}
+
+# The build the running daemon reports when it differs from the new `min`'s,
+# in the long form `min version` prints. Exits 1 when no daemon answers or
+# the builds match, and 2 when nothing is known: `min version` fails, prints
+# no client line, or says the daemon did not answer for a reason that does
+# not show it is gone (daemon_unreachable_unknown). The two are compared in the short form, the one the CLI's
+# version gate compares: the long form adds the commit of a dev build in
+# parentheses, and two builds that differ only there are no skew to the gate.
+skewed_daemon_version() {
+    _vout="$("$bindir/min" version 2>&1 </dev/null)" || return 2
+    _cv="$(printf '%s\n' "$_vout" | sed -n 's/^Client: minimal //p')"
+    [ -n "$_cv" ] || return 2
+    _skv="$(printf '%s\n' "$_vout" | sed -n 's/^Server: minimald //p')"
+    if [ -z "$_skv" ] && daemon_unreachable_unknown "$_vout"; then
+        return 2
+    fi
+    [ -n "$_skv" ] && [ "${_cv%% (*}" != "${_skv%% (*}" ] || return 1
+    printf '%s\n' "$_skv"
 }
 
 # Succeeds when every live session the daemon lists now was in the list the
@@ -1922,11 +2128,29 @@ sessions_seen_pre_swap() {
 }
 
 # The post-swap force stop. It follows a "stopping a daemon" line, so a failed
-# stop is reported rather than left looking like success: a daemon of the old
-# build may still be serving, and the user is told how to stop it.
+# stop is reported rather than left looking like success.
 force_stop_stale() {
     min_stop --force >/dev/null 2>&1 && return 0
-    say "the daemon on build $1 may still be running; run '$(stop_command --force)'"
+    stale_stop_failed "$1"
+}
+
+# A post-swap stop that exited non-zero, of the daemon on build $1. When the
+# daemon still answers on another build, say so and name the stop: the
+# install still succeeds, since the binaries are in place. When it no longer
+# answers, the stop worked. When `min version` fails, nothing is known, and
+# that is reported too, never taken as a stop that worked.
+stale_stop_failed() {
+    _frc=0
+    _fsv="$(skewed_daemon_version)" || _frc=$?
+    if [ "$_frc" -eq 2 ]; then
+        say "warning: the stop failed. This run cannot tell whether the daemon still runs build $1."
+        say "run $(cmdq "${_stale_min:-$(min_word)} version") to see the build the daemon runs."
+        say "if it shows build $1, run $(cmdq "$(stop_command --force)") to stop it. That ends every session in it."
+        return 0
+    fi
+    [ "$_frc" -eq 0 ] || return 0
+    say "warning: the stop failed, so the daemon still runs build $_fsv."
+    say "run $(cmdq "$(stop_command --force)") to stop it. That ends every session in it."
 }
 
 # Set once the pre-swap stop has run and the first executable is about to be
@@ -2053,7 +2277,13 @@ while read -r comp _ _ _ want kind dest src; do
         bin|lib)
             stop_running_daemon || {
                 rm -f "$tmp"
-                die "aborted: no executables were replaced, the daemon is still running"
+                if [ "$hosts_unknown_refused" -eq 1 ]; then
+                    say "install: aborted: no executables were replaced. This run cannot tell whether the daemon still runs."
+                else
+                    say "install: aborted: no executables were replaced. The daemon is still running."
+                    declined_stop_hint install
+                fi
+                exit 1
             }
             # A failed copy aborts after the stop above. The trap only stops
             # daemons, so a daemon the stop ended stays down: say so.
@@ -2351,8 +2581,28 @@ if [ "$version_set" -eq 1 ]; then
 else
     install_channel="$target"
 fi
-printf 'channel = "%s"\nmethod = "installer"\nkey = "%s"\nbin = '"'"'%s'"'"'\n' \
-    "$install_channel" "$VERSION" "$bindir/min" >"$state_dir/install.toml.tmp"
+# `origin` is where the install command was copied from: the installer
+# endpoint adds MINIMAL_INSTALL_ORIGIN to the script it serves for a path
+# such as /stable/docs (INA-057). It is written only when it is 1 to 64
+# characters of the target charset, spelled out so no locale widens the
+# ranges (INA-058). The installed min sends it with its update check; this
+# script sends it nowhere (INA-063, INA-078).
+install_origin=
+case "${MINIMAL_INSTALL_ORIGIN:-}" in
+    ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) ;;
+    *)
+        if [ "${#MINIMAL_INSTALL_ORIGIN}" -le 64 ]; then
+            install_origin="$MINIMAL_INSTALL_ORIGIN"
+        fi
+        ;;
+esac
+{
+    printf 'channel = "%s"\nmethod = "installer"\nkey = "%s"\n' "$install_channel" "$VERSION"
+    if [ -n "$install_origin" ]; then
+        printf 'origin = "%s"\n' "$install_origin"
+    fi
+    printf "bin = '%s'\n" "$bindir/min"
+} >"$state_dir/install.toml.tmp"
 mv -f "$state_dir/install.toml.tmp" "$state_dir/install.toml"
 record_generated install-metadata "$state_dir/install.toml"
 mv -f "$records" "$prev_record"
@@ -2655,14 +2905,18 @@ if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "no" ]; then
 else
     if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "yes" ]; then
         say "  ${dim}min reports this install once a day (no release notices for --version), sending the channel$rst"
-        say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
+        say "  ${dim}(pinned), version, OS, architecture, install method, where the install command was copied from$rst"
     elif [ "$version_set" -eq 1 ]; then
         say "  ${dim}min 0.7.4 and later report this install once a day (no release notices for --version), sending the channel$rst"
-        say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
+        say "  ${dim}(pinned), version, OS, architecture, install method, where the install command was copied from$rst"
     else
         say "  ${dim}min checks once a day for a newer $target release, sending its channel, version, OS,$rst"
-        say "  ${dim}architecture, install method and a random install id to update.minimal.dev.$rst"
+        say "  ${dim}architecture, install method, where the install command was copied from$rst"
     fi
+    # The origin item (INA-064): the same content as min's disclosure and
+    # the telemetry page.
+    say "  ${dim}(for example, the docs) and a random install id to update.minimal.dev. Where the install$rst"
+    say "  ${dim}command was copied from names a page or a file, not a person or a machine.$rst"
     say "  ${dim}Off: MINIMAL_TELEMETRY=0$rst"
 fi
 say "  ${dim}docs.minimal.dev/reference/telemetry#update-check$rst"

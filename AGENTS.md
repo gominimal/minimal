@@ -43,7 +43,8 @@ Use these terms in code, comments, docs and commit messages. The BOX spec
 ([docs/specs/29-spec-box-local-first](docs/specs/29-spec-box-local-first/29-spec-box-local-first.md))
 plans the box model they describe. That spec defines the Box Types and the
 spec settings. Today the tree has `BoxId` and `BoxRecord`, and `minimald`
-still branches on session or task. The rest of this section is the target
+still branches on session or task. The `min` CLI's start and run commands
+create a box through one path. The rest of this section is the target
 for new code.
 
 - A **box** is the thing itself: its record, id, state, lifecycle, events,

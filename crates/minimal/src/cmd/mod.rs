@@ -1636,6 +1636,34 @@ pub(crate) fn composition_failure_message(project_dir: &camino::Utf8Path, error:
     )
 }
 
+/// The refusal for pending items a non-interactive start cannot ask about.
+/// The cause is the first of the facts that made the start non-interactive:
+/// `--no-prompt`, then `--no-input`, then a stdin or stderr that is not a
+/// terminal ([`can_prompt_interactively`]). Shared with `min task run`,
+/// which has no `--no-prompt` and passes `false`.
+pub(crate) fn approval_refusal_message(
+    count: usize,
+    no_prompt: bool,
+    no_input: bool,
+    policy_path: &std::path::Path,
+    snippet: &str,
+) -> String {
+    let cause = if no_prompt {
+        "--no-prompt was set"
+    } else if no_input {
+        "--no-input was set"
+    } else {
+        "stdin/stderr is not a terminal"
+    };
+    let s = if count == 1 { "" } else { "s" };
+    format!(
+        "{count} item{s} would require interactive approval, but {cause}.\n\n\
+         Add the following to {}:\n\n{snippet}\n\
+         Then re-run this command.",
+        policy_path.display(),
+    )
+}
+
 /// The text for a session-creating RPC that failed because the daemon was
 /// shutting down at that moment — the `min stop` race: an activation sent
 /// while the daemon tears down loses that race, and the raw chain beneath

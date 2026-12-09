@@ -48,7 +48,27 @@ pub struct HostView {
     /// stays in the sidebar (with its sessions cleared — stale sessions
     /// aren't actionable) so it can rejoin when the daemon comes back.
     pub reachable: bool,
+    /// Why the version gate refused this provider, when it did: its daemon
+    /// is another build. The group shows the refusal in its row, and the
+    /// detail pane shows this text while the cursor is on the row. The
+    /// dashboard holds no connection to a refused provider, so nothing is
+    /// ever asked of it. `version` is the build its daemon reported.
+    pub refused: Option<String>,
     pub sessions: Vec<minimald_rpc::ListSessionsEntry>,
+}
+
+impl HostView {
+    /// A group for `label` before any refresh or refusal fills it in.
+    fn new(label: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            version: String::new(),
+            collapsed: false,
+            reachable: true,
+            refused: None,
+            sessions: Vec::new(),
+        }
+    }
 }
 
 /// The record + policy behind the detail pane, cached per session.
@@ -80,6 +100,10 @@ pub enum Action {
 /// The create form's fields. `field` is which one has input focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateForm {
+    /// The label of the provider the form creates on: the one under the
+    /// cursor when the form opened. A row that comes or goes while the form
+    /// is open moves the cursor, never the target.
+    pub host: String,
     pub name: String,
     pub path: String,
     /// The session entries of the project at `entries_for`, in the order
@@ -104,12 +128,14 @@ pub enum CreateField {
 }
 
 impl CreateForm {
-    /// A form for the project at `path`. Its session entries are not read
-    /// yet: [`CreateForm::read_request`] gives the read to run off the
-    /// event path, and [`Msg::EntriesRead`] brings the result back.
+    /// A form that creates on the provider labelled `host`, for the project
+    /// at `path`. Its session entries are not read yet:
+    /// [`CreateForm::read_request`] gives the read to run off the event
+    /// path, and [`Msg::EntriesRead`] brings the result back.
     #[must_use]
-    pub fn new(path: String) -> Self {
+    pub fn new(host: String, path: String) -> Self {
         Self {
+            host,
             name: String::new(),
             path,
             entries: Err(ENTRIES_READING.to_string()),
@@ -256,10 +282,14 @@ pub enum Msg {
     Key(KeyEvent),
     Tick,
     /// A refresh pass: every reachable host's data, plus the labels of
-    /// hosts whose connection failed mid-run.
+    /// hosts whose connection failed mid-run. `refused` is every provider
+    /// the version gate refused, when the pass looked for providers (at
+    /// startup, and on each rediscovery); `None` leaves the refusals the
+    /// sidebar shows as they are.
     Refreshed {
         ok: Vec<HostData>,
         failed: Vec<String>,
+        refused: Option<Vec<rpc::RefusedHost>>,
     },
     /// Detail-pane data for a session.
     DetailLoaded(SessionKey, Box<Detail>),
@@ -473,6 +503,22 @@ impl Model {
         self.visible_rows().get(self.cursor).cloned()
     }
 
+    /// The label of the provider under the cursor: the focused session's,
+    /// or the one whose group header the cursor sits on.
+    pub fn cursor_host(&self) -> Option<String> {
+        match self.cursor_row()? {
+            Row::Session(key) => Some(key.host),
+            Row::HostHeader(p) => self.hosts.get(p).map(|pv| pv.label.clone()),
+        }
+    }
+
+    /// Whether the version gate refused the provider labelled `label`.
+    pub fn is_refused(&self, label: &str) -> bool {
+        self.hosts
+            .iter()
+            .any(|pv| pv.label == label && pv.refused.is_some())
+    }
+
     /// The session under the cursor, if the cursor is on a session row.
     pub fn focused(&self) -> Option<SessionKey> {
         match self.cursor_row() {
@@ -611,7 +657,11 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
             }
             effects
         }
-        Msg::Refreshed { ok, failed } => {
+        Msg::Refreshed {
+            ok,
+            failed,
+            refused,
+        } => {
             model.now = Utc::now();
             // Upsert hosts by label: one whose refresh failed keeps its
             // slot (marked unreachable, sessions cleared) instead of
@@ -623,17 +673,27 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
                 .drain(..)
                 .map(|v| (v.label.clone(), v))
                 .collect();
-            for data in ok {
-                let view = views.entry(data.label.clone()).or_insert_with(|| HostView {
-                    label: data.label.clone(),
-                    version: String::new(),
-                    collapsed: false,
-                    reachable: true,
-                    sessions: Vec::new(),
+            // A provider refused before and missing from this pass's
+            // refusals has stopped, or came back on this build and is in
+            // `ok`. Either way its refusal no longer holds.
+            if let Some(refused) = &refused {
+                views.retain(|label, view| {
+                    view.refused.is_none()
+                        || refused.iter().any(|r| &r.label == label)
+                        || ok.iter().any(|d| &d.label == label)
                 });
+            }
+            // A refresh that loaded no provider has no session to focus, so
+            // the saved focus waits for one that does.
+            let loaded = !ok.is_empty();
+            for data in ok {
+                let view = views
+                    .entry(data.label.clone())
+                    .or_insert_with(|| HostView::new(&data.label));
                 view.version = data.version;
                 view.sessions = data.sessions;
                 view.reachable = true;
+                view.refused = None;
             }
             for label in &failed {
                 if let Some(view) = views.get_mut(label) {
@@ -641,12 +701,29 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
                     view.sessions.clear();
                 }
             }
+            for refusal in refused.into_iter().flatten() {
+                let view = views
+                    .entry(refusal.label.clone())
+                    .or_insert_with(|| HostView::new(&refusal.label));
+                view.version = refusal.daemon_version.unwrap_or_default();
+                view.reachable = false;
+                view.refused = Some(refusal.message);
+                view.sessions.clear();
+            }
             model.hosts = views.into_values().collect();
             model.hosts.sort_by(|a, b| {
                 host_rank(&a.label)
                     .cmp(&host_rank(&b.label))
                     .then_with(|| a.label.cmp(&b.label))
             });
+            // An open create form whose provider is now refused closes, so
+            // the status line, which the form hides, shows why.
+            if let Some(Action::Create(form)) = &model.action
+                && model.is_refused(&form.host)
+            {
+                model.status = Some(refused_create_status(&form.host));
+                model.action = None;
+            }
 
             // The cursor tracks the focused session's identity across
             // refreshes, not its row index — a session appearing or
@@ -656,7 +733,11 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
             // the previously focused session when it survives the refresh,
             // else fall back to the first session row — row 0 is a host
             // header, where d/r are dead keys.
-            let focus_target = model.pending_focus.take().or(focused_before);
+            let focus_target = if loaded {
+                model.pending_focus.take().or(focused_before)
+            } else {
+                focused_before
+            };
             if let Some((label, id)) = focus_target {
                 let target = model.visible_rows().iter().position(|row| {
                     matches!(row, Row::Session(key)
@@ -807,6 +888,16 @@ fn error_with_diagnostics(error: &anyhow::Error) -> String {
     }
 }
 
+/// The status line for a create on a provider the version gate refused.
+/// The detail pane shows the reason while the cursor is on that provider's
+/// row.
+fn refused_create_status(host: &str) -> String {
+    format!(
+        "error: no session created, because provider '{host}' is refused. \
+         Its row shows why."
+    )
+}
+
 /// `status` with each of `diagnostics` after it, as one status line: the
 /// dashboard owns the terminal, so a line printed on stderr would land over
 /// the TUI. A line's own line breaks become spaces.
@@ -896,10 +987,21 @@ fn update_key(model: &mut Model, key: KeyEvent) -> Vec<Effect> {
             None => Vec::new(),
         },
         (KeyCode::Char('n'), KeyModifiers::NONE) => {
+            // Create on the host the user is pointing at: the focused
+            // session's host, or the host whose group header the cursor
+            // sits on. The form keeps it, whatever the cursor does next.
+            let Some(host) = model.cursor_host() else {
+                model.status = Some("no provider to create on".to_string());
+                return Vec::new();
+            };
+            if model.is_refused(&host) {
+                model.status = Some(refused_create_status(&host));
+                return Vec::new();
+            }
             let path = std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            let form = CreateForm::new(path);
+            let form = CreateForm::new(host, path);
             let read = form.read_request();
             model.action = Some(Action::Create(form));
             vec![read]
@@ -1067,26 +1169,22 @@ fn update_modal(model: &mut Model, key: KeyEvent) -> Vec<Effect> {
                     return reads;
                 }
                 (KeyCode::Enter, CreateField::Network) => {
-                    // Create on the host the user is pointing at: the
-                    // focused session's host, or the host whose
-                    // group header the cursor sits on.
-                    let label = match model.cursor_row() {
-                        Some(Row::Session(key)) => Some(key.host),
-                        Some(Row::HostHeader(p)) => model.hosts.get(p).map(|pv| pv.label.clone()),
-                        None => None,
-                    };
-                    let Some(host) = label else {
-                        model.status = Some("no provider to create on".to_string());
-                        model.action = Some(Action::Create(form));
+                    // The provider the form opened on, never the one under
+                    // the cursor now. A refused one closes the form, so the
+                    // status line shows why.
+                    let host = form.host.clone();
+                    if model.is_refused(&host) {
+                        model.status = Some(refused_create_status(&host));
+                        model.action = None;
                         return Vec::new();
-                    };
+                    }
                     if !model
                         .hosts
                         .iter()
                         .any(|pv| pv.label == host && pv.reachable)
                     {
                         model.status = Some(format!("error: provider '{host}' is unreachable"));
-                        model.action = Some(Action::Create(form));
+                        model.action = None;
                         return Vec::new();
                     }
                     // The entries of the path as it is now. While they are
@@ -1351,6 +1449,7 @@ fn prepare_create(
                 .loadouts,
             ignore: Some(inputs.user_policy.vars().ignore().clone()),
             service_facts: mfile::expand::ServiceFacts::default(),
+            left_out_grants: std::collections::BTreeSet::new(),
         },
         global: Some(global.clone()),
     };
@@ -1375,10 +1474,9 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
         anyhow::bail!("min dash requires an interactive terminal on stdin and stdout");
     }
 
-    // Gated before the terminal is taken over, so a skewed daemon refuses the
-    // dashboard the same way it refuses `min ls` — plain message, terminal
-    // untouched.
-    let mut hosts = rpc::discover(opts.minimal_dir.as_deref()).await?;
+    // Each provider is version-gated on its own connection: one of another
+    // build is refused and shown in its sidebar row, and the others open.
+    let rpc::Discovered { mut hosts, refused } = rpc::discover(opts.minimal_dir.as_deref()).await;
     // The create task resolves each session's activation inputs through the
     // CLI's helper; it needs a `GlobalArgs` carrying the same directory
     // overrides the dashboard was launched with (the other fields do not
@@ -1427,8 +1525,16 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
     // `oneshot::Sender` its task awaits; the modal answers the front one.
     let mut pending_confirms: VecDeque<PendingConfirm> = VecDeque::new();
 
-    // Prime the list immediately rather than waiting out the first tick.
-    let mut inbox: VecDeque<Msg> = VecDeque::from([Msg::Tick]);
+    // Show the refused providers from the first frame, then prime the list
+    // immediately rather than waiting out the first tick.
+    let mut inbox: VecDeque<Msg> = VecDeque::from([
+        Msg::Refreshed {
+            ok: Vec::new(),
+            failed: Vec::new(),
+            refused: Some(refused),
+        },
+        Msg::Tick,
+    ]);
     loop {
         terminal
             .draw(|frame| crate::dash::render::view(&mut model, frame))
@@ -1778,9 +1884,10 @@ async fn exec_effect(
         Effect::Refresh => {
             // Give a daemon that (re)appeared since startup a chance to
             // join, throttled so a wedged acceptor can't stall the loop.
+            let mut refused = None;
             if last_rediscovery.elapsed() >= REDISCOVERY_INTERVAL {
                 *last_rediscovery = std::time::Instant::now();
-                rpc::connect_missing(hosts, minimal_dir).await;
+                refused = Some(rpc::connect_missing(hosts, minimal_dir).await);
             }
             let mut ok = Vec::with_capacity(hosts.len());
             let mut failed = Vec::new();
@@ -1802,7 +1909,11 @@ async fn exec_effect(
                     }
                 }
             }
-            Some(Msg::Refreshed { ok, failed })
+            Some(Msg::Refreshed {
+                ok,
+                failed,
+                refused,
+            })
         }
         Effect::FetchDetail(key) => {
             let host = hosts.iter_mut().find(|p| p.label == key.host)?;
@@ -2289,6 +2400,7 @@ mod tests {
             Msg::Refreshed {
                 ok: hosts,
                 failed: Vec::new(),
+                refused: None,
             },
         );
         model
@@ -2520,6 +2632,7 @@ mod tests {
                     host("vm", vec![entry(3, Some("bench"))]),
                 ],
                 failed: Vec::new(),
+                refused: None,
             },
         );
         assert_eq!(model.focused().map(|k| k.id), Some(id(1)));
@@ -2540,6 +2653,7 @@ mod tests {
                     host("vm", vec![entry(3, Some("bench"))]),
                 ],
                 failed: Vec::new(),
+                refused: None,
             },
         );
         assert_eq!(model.focused(), Some(skey("vm", 3)));
@@ -2557,6 +2671,7 @@ mod tests {
             Msg::Refreshed {
                 ok: vec![host("host", vec![entry(1, Some("api"))])],
                 failed: Vec::new(),
+                refused: None,
             },
         );
         // The fallback is the first session row, not row 0 (a host
@@ -2652,7 +2767,7 @@ mod tests {
     /// A form for the project at `path`, with its session entries read.
     fn read_form(path: &str) -> CreateForm {
         let mut model = two_hosts();
-        let form = CreateForm::new(path.to_string());
+        let form = CreateForm::new("host".to_string(), path.to_string());
         let read = form.read_request();
         model.action = Some(Action::Create(form));
         run_reads(&mut model, vec![read]);
@@ -2678,7 +2793,7 @@ mod tests {
         let path = project.path().display().to_string();
         // The form reads nothing on the event path: it asks for a read, and
         // the entry field shows `reading…` until the result comes back.
-        let unread = CreateForm::new(path.clone());
+        let unread = CreateForm::new("host".to_string(), path.clone());
         assert!(!unread.entries_current());
         assert_eq!(unread.entry(), None);
         assert!(matches!(unread.read_request(), Effect::ReadEntries(p) if p == path));
@@ -3026,6 +3141,7 @@ mod tests {
             Msg::Refreshed {
                 ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
                 failed: vec!["vm".to_string()],
+                refused: None,
             },
         );
         let vm = model
@@ -3049,6 +3165,7 @@ mod tests {
             Msg::Refreshed {
                 ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
                 failed: vec!["vm".to_string()],
+                refused: None,
             },
         );
         update(
@@ -3059,6 +3176,7 @@ mod tests {
                     host("vm", vec![entry(3, Some("bench"))]),
                 ],
                 failed: Vec::new(),
+                refused: None,
             },
         );
         let vm = model.hosts.iter().find(|p| p.label == "vm").unwrap();
@@ -3103,6 +3221,7 @@ mod tests {
             Msg::Refreshed {
                 ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
                 failed: vec!["vm".to_string()],
+                refused: None,
             },
         );
         // Rows: host header, api-staging, vm header (sessions cleared).
@@ -3120,6 +3239,220 @@ mod tests {
             model.status.as_deref(),
             Some("error: provider 'vm' is unreachable")
         );
+    }
+
+    /// A refusal from the version gate for `label`.
+    fn refusal(label: &str) -> rpc::RefusedHost {
+        rpc::RefusedHost {
+            label: label.to_string(),
+            daemon_version: Some("0.0.1".to_string()),
+            message: format!("{label} is another build"),
+        }
+    }
+
+    /// A provider the version gate refused gets its own group, marked
+    /// refused with its daemon's build and no sessions, while the providers
+    /// of this build keep theirs (gominimal/inbox#1143).
+    #[test]
+    fn a_refused_provider_shows_beside_the_others() {
+        let mut model = model_with(vec![host("host", vec![entry(1, Some("api-staging"))])]);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
+                failed: Vec::new(),
+                refused: Some(vec![refusal("vm")]),
+            },
+        );
+        let labels: Vec<&str> = model.hosts.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["host", "vm"]);
+        let vm = &model.hosts[1];
+        assert_eq!(vm.refused.as_deref(), Some("vm is another build"));
+        assert_eq!(vm.version, "0.0.1");
+        assert!(!vm.reachable);
+        assert!(vm.sessions.is_empty());
+        assert_eq!(model.entry(&skey("host", 1)).map(|e| e.id), Some(id(1)));
+        // A pass that did not look for providers keeps the refusal.
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
+                failed: Vec::new(),
+                refused: None,
+            },
+        );
+        assert!(model.hosts[1].refused.is_some());
+    }
+
+    /// A refused provider that comes back on this build rejoins as any
+    /// other, and one that is gone from the next rediscovery's refusals
+    /// leaves the sidebar.
+    #[test]
+    fn a_refusal_ends_when_the_provider_rejoins_or_stops() {
+        let mut model = model_with(vec![host("host", Vec::new())]);
+        let refuse = |model: &mut Model| {
+            update(
+                model,
+                Msg::Refreshed {
+                    ok: vec![host("host", Vec::new())],
+                    failed: Vec::new(),
+                    refused: Some(vec![refusal("vm")]),
+                },
+            );
+        };
+        refuse(&mut model);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", Vec::new()), host("vm", vec![entry(3, None)])],
+                failed: Vec::new(),
+                refused: Some(Vec::new()),
+            },
+        );
+        let vm = model.hosts.iter().find(|p| p.label == "vm").unwrap();
+        assert!(vm.refused.is_none());
+        assert!(vm.reachable);
+        assert_eq!(model.entry(&skey("vm", 3)).map(|e| e.id), Some(id(3)));
+
+        let mut model = model_with(vec![host("host", Vec::new())]);
+        refuse(&mut model);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", Vec::new())],
+                failed: Vec::new(),
+                refused: Some(Vec::new()),
+            },
+        );
+        let labels: Vec<&str> = model.hosts.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["host"], "a stopped refused provider leaves");
+    }
+
+    /// `n` on a refused provider's row opens no form, so the status line,
+    /// which an open form hides, shows the refusal.
+    #[test]
+    fn create_on_a_refused_provider_errors() {
+        let mut model = model_with(vec![host("host", Vec::new())]);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", Vec::new())],
+                failed: Vec::new(),
+                refused: Some(vec![refusal("vm")]),
+            },
+        );
+        // Rows: host header, vm header.
+        update(&mut model, key(KeyCode::Down));
+        assert!(matches!(model.cursor_row(), Some(Row::HostHeader(1))));
+        let effects = update(&mut model, key(KeyCode::Char('n')));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(model.action.is_none(), "no form opens");
+        assert_eq!(
+            model.status.as_deref(),
+            Some("error: no session created, because provider 'vm' is refused. Its row shows why.")
+        );
+    }
+
+    /// An open create form whose provider becomes refused closes, with the
+    /// refusal on the status line, and creates nothing.
+    #[test]
+    fn an_open_form_closes_when_its_provider_is_refused() {
+        let mut model = two_hosts();
+        // Rows: host header, api-staging, (unnamed), vm header, bench.
+        for _ in 0..3 {
+            update(&mut model, key(KeyCode::Down));
+        }
+        let reads = update(&mut model, key(KeyCode::Char('n')));
+        run_reads(&mut model, reads);
+        assert!(matches!(&model.action, Some(Action::Create(f)) if f.host == "vm"));
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("host", vec![entry(1, Some("api-staging"))])],
+                failed: Vec::new(),
+                refused: Some(vec![refusal("vm")]),
+            },
+        );
+        assert!(model.action.is_none(), "the form closes");
+        assert_eq!(
+            model.status.as_deref(),
+            Some("error: no session created, because provider 'vm' is refused. Its row shows why.")
+        );
+    }
+
+    /// The create form keeps the provider it opened on. A refused row that
+    /// goes away above it moves the cursor onto another provider's row, and
+    /// the create still goes to the provider the form opened on.
+    #[test]
+    fn a_create_form_stays_bound_to_its_provider() {
+        let mut model = model_with(vec![host("beta", Vec::new()), host("gamma", Vec::new())]);
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("beta", Vec::new()), host("gamma", Vec::new())],
+                failed: Vec::new(),
+                refused: Some(vec![refusal("alpha")]),
+            },
+        );
+        // Rows: alpha header, beta header, gamma header.
+        update(&mut model, key(KeyCode::Down));
+        assert_eq!(model.cursor_host().as_deref(), Some("beta"));
+        let reads = update(&mut model, key(KeyCode::Char('n')));
+        run_reads(&mut model, reads);
+        // alpha stops, so its row goes, and the cursor's row is now gamma's.
+        update(
+            &mut model,
+            Msg::Refreshed {
+                ok: vec![host("beta", Vec::new()), host("gamma", Vec::new())],
+                failed: Vec::new(),
+                refused: Some(Vec::new()),
+            },
+        );
+        assert_eq!(model.cursor_host().as_deref(), Some("gamma"));
+        update(&mut model, key(KeyCode::Enter)); // name -> path
+        update(&mut model, key(KeyCode::Enter)); // path -> entry
+        update(&mut model, key(KeyCode::Enter)); // entry -> network
+        let effects = update(&mut model, key(KeyCode::Enter)); // submit
+        let hosts: Vec<&str> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Create { host, .. } => Some(host.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hosts, ["beta"], "{effects:?}");
+    }
+
+    /// Startup shows the refused providers in a refresh that loads no
+    /// session. That refresh must leave the saved focus for the first one
+    /// that does, with a refused provider and without one.
+    #[test]
+    fn startup_restores_the_saved_focus_past_the_refusals() {
+        for refused in [Vec::new(), vec![refusal("vm")]] {
+            let mut model = Model::new(Utc::now());
+            model.pending_focus = Some(("host".to_string(), id(2)));
+            update(
+                &mut model,
+                Msg::Refreshed {
+                    ok: Vec::new(),
+                    failed: Vec::new(),
+                    refused: Some(refused.clone()),
+                },
+            );
+            update(
+                &mut model,
+                Msg::Refreshed {
+                    ok: vec![host("host", vec![entry(1, Some("a")), entry(2, Some("b"))])],
+                    failed: Vec::new(),
+                    refused: None,
+                },
+            );
+            assert_eq!(
+                model.focused(),
+                Some(skey("host", 2)),
+                "refused: {refused:?}"
+            );
+        }
     }
 
     /// `min dash` hands the terminal to the attach the same way the CLI

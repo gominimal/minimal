@@ -293,7 +293,7 @@ detached `min update-check --background` with a 2 second budget and no
 retry, and the command that spawned it does not wait. An endpoint that is
 down, slow, or answers 404 produces nothing.
 
-The request carries six fields, and a `User-Agent: min` header that is the
+The request carries these fields, and a `User-Agent: min` header that is the
 same for every install:
 
 | field | value |
@@ -302,15 +302,28 @@ same for every install:
 | key | The channel pointer for this build. The installer writes it to `<state>/minimal/install.toml`, and a package writes it to `<prefix>/share/minimal/install.toml`. A build without either file sends the commit hash in `min version`, or the version itself when it does not hold a hash |
 | os, arch | `linux`/`macos`, `x86_64`/`aarch64` |
 | install | `installer`, the package that installed `<prefix>/share/minimal/install.toml`, or `source` for a build that no install record describes |
+| origin | Where the install command was copied from (for example, the docs). It names a page or a file, not a person or a machine. Sent only when `install.toml` holds it |
 | id | a random UUID minted on the first run, stored in `<state>/minimal/update-check.json`; delete the file to rotate it |
+
+**Where the install command was copied from** (for example, the docs) names
+a page or a file, not a person or a machine. The install command on the
+[install page](../guide/install.md) ends in `/stable/docs`, and the one in
+the README ends in `/stable/gh`. The installer writes that name to
+`install.toml` as `origin`, and sends it nowhere itself. `min` sends it only
+in this check, and the switches below stop it. An install from a command
+with no name after the channel, such as `/stable`, records none and sends
+none. The install command sets the name from its path. The installer reads
+it from `MINIMAL_INSTALL_ORIGIN`, so a value that you set there yourself is
+recorded and sent as you wrote it.
 
 The endpoint also sees the country and network (ASN) of the request, as any
 web request shows, and does not store the address. The service source is
 `workers/update-check/` in the gominimal/webapp repository, beside the
 other edge Workers.
 
-`min update-check --dry-run` prints the exact request that would be made
-and the switch that stops it, if one is set. `min update-check` with no
+`min update-check --dry-run` prints the exact request that would be made,
+the switch that stops it, if one is set, and where the install command was
+copied from, when `install.toml` holds it. `min update-check` with no
 flag makes the request now and prints the answer.
 
 **Updating.** An install made by the installer updates by running the
@@ -469,9 +482,15 @@ settings they started with.
 
 ## Privacy
 
-minimal does not send telemetry to its authors. Nothing leaves your machine
-or reaches your disk unless you set `MINIMAL_TELEMETRY`. Then records go
-only to the endpoints you name and to the spool on your own disk.
+By default, Minimal receives one request from your machine: the daily
+[update check](#update-check). From it, Minimal records the fields in that
+section's table, and the country and network (ASN) that any web request
+shows. Minimal does not store your address. Cloudflare, which serves the
+endpoint, sees it as it does for any website, and keeps it briefly only for
+requests it blocks as abuse. The switches in that section turn the check
+off. No other record leaves your machine or reaches your disk unless you set
+`MINIMAL_TELEMETRY`. Then records go only to the endpoints you name and to
+the spool on your own disk.
 `DO_NOT_TRACK` and `OTEL_SDK_DISABLED=true` always win over every other
 setting in the process that has them. A command run with either tells the
 daemon to record nothing for it. Request headers go only to the collector

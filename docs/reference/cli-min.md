@@ -102,7 +102,7 @@ else goes to stderr for that failure. The command still exits non-zero.
 | `github_sign_in_required` | 3 | The box spec needs a GitHub sign-in, and you are not signed in. Run `min auth login` |
 | `gatehouse_unenrolled_node` | 5 | The box spec asks for a grant that this host cannot give, because the host is not enrolled |
 | `audit_self_unsupported_unenrolled` | 1 | `min box audit self` inside a box on a host that is not enrolled. On the host, run `min box audit <box>` |
-| `timeout` | 124 | A box ran past its own timeout, or `min box exec --timeout` ended the command |
+| `timeout` | 124 | A box ran past its own timeout, `min box exec --timeout` ended the command, or `min box exec` stopped waiting for a host that did not take the command within its timeout |
 | `wait_timeout` | 124 | `min box wait --timeout` ran out before the box ended |
 | `policy_unavailable` | 1 | The command found the box but did not read its network policy |
 | `output_failed` | 1 | The command did not write its JSON output to stdout, for example on a full disk |
@@ -180,6 +180,15 @@ microVM). The left pane lists sessions grouped by provider; the right pane
 stacks the focused session's Info, networking Policy, and a read-only live
 Preview of its terminal screen (no attach, no PTY resize). Requires a
 terminal.
+
+A provider whose daemon is not the same build as `min` shows as refused in
+its own row, beside its daemon's version. With the cursor on that row, the
+right pane shows both versions and the `min host stop` command for its host.
+A provider whose daemon gives no version also shows as refused, and the
+right pane names `min host show` for its host. `min dash` asks nothing else
+of a refused provider, and the other providers work as usual.
+`MINIMAL_ALLOW_VERSION_SKEW=1 min dash` opens a provider of another build
+anyway.
 
 Keys: `↑`/`↓` (or `k`/`j`) move, `/` fuzzy-filters by name, ID, and
 project path, `enter` attaches to the focused session (suspend TUI → ssh →
@@ -401,6 +410,14 @@ name given with `--name`, else the task's `[box] name`. Without either, the
 host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
 that name. The box stays when the task ends: `min box show <NAME>` shows it
 and `min box rm <NAME>` removes it.
+
+When the task's program does not exist, the command exits with exit code
+127. When the program exists but cannot run, such as a file without the
+execute permission, it exits with exit code 126. The box then ends as
+exited, with that code. If the command does not start for another reason,
+`min task run` prints that the task did not start and exits with exit code
+125. The box stays, stopped. The last line names the box and
+`min box rm <NAME>`, which removes it.
 
 A name from `--name` or the task's `[box] name` is a written name. When a box
 on the host has the written name, in any state, the command refuses with exit
@@ -752,14 +769,17 @@ no notice and exits 254, as an attach the daemon ends does. With
 |------|-------|-------------|
 | `--tty` | `-t` | Give the command a terminal and connect this terminal to it. The command's exec id is printed on stderr, so stdout has only the command's output. Refused when stdin is not a terminal |
 | `--detach` | | Start the command and return at once. Only the command's exec id is printed, on stdout. Cannot be combined with `--tty` |
-| `--timeout <DURATION>` | | Stop the command when it runs for longer than this: a number of seconds, or a number followed by `s`, `m` or `h`, such as `30s`, `5m` or `1h`. The command then ends with exit code 124 |
+| `--timeout <DURATION>` | | Stop the command when it runs for longer than this: a number of seconds, or a number followed by `s`, `m` or `h`, such as `30s`, `5m` or `1h`. The command then ends with exit code 124. When the box's host does not take the command within this time, `min` stops waiting and exits 124 |
 
 `min box show <BOX>` lists the box's running commands with their exec ids.
 `min box logs <BOX> --exec <ID>` shows what one of them printed.
 
 The command refuses a box that is not running, and exits with code 2. It does
 not start the box. When the box stopped or exited and has a terminal, the
-refusal names `min box resume --detach <BOX>`, which starts it.
+refusal names `min box resume --detach <BOX>`, which starts it. When something
+removes the box before the command starts, such as `min box rm --force`,
+`min` prints `<BOX> was removed before the command started.` and exits with
+code 4.
 
 ### `box rm`
 
@@ -911,9 +931,10 @@ includes their values. A package, a variable or a lifecycle hook from a
 loadout names that loadout as its layer, such as `loadout dev`. Each
 variable of `env_vars` shows once, with the value that the box gets, and
 names the layer that set that value. With no `--loadout` and no
-`default_loadouts`, the `default` loadout applies: your `default` loadout
-file, or the built-in `default` loadout when there is no such file. An entry
-with `loadout_mode = "sealed"` applies no loadout.
+`default_loadouts`, your `default` loadout file applies when you have one.
+When you have no loadout, `min` writes the `default` loadout first. To stop
+it, set `write_default = false` under `[loadouts]` in `config.toml`. An
+entry with `loadout_mode = "sealed"` applies no loadout.
 
 The spec holds each CA certificate of
 [`trusted_cas`](./minimal-dot-toml.md#trusted_cas) as PEM text. Beside the
@@ -1291,6 +1312,11 @@ remain until `min box rm` removes them. `--force` force-stops each box, and
 stops the daemon without waiting for it to shut down cleanly. On a VM host,
 `--force` stops the VM from this machine, and data not yet written to disk
 inside the VM can be lost.
+
+A daemon of an older release on a native host cannot list its boxes, so
+`min host stop` sends it the daemon stop alone. Without `--force`, that
+daemon refuses to stop while boxes run on it. With `--force`, it stops and
+its boxes end.
 
 ### `auth login` (alias: `min login`)
 
@@ -1740,9 +1766,10 @@ details.
 
 When the repository's `origin` remote is on github.com, `min init` also writes
 `uses = ["github"]` under `[defaults.network]`. Each box then gets GitHub's
-hosts. After you run `min auth login`, new session boxes that a Box Egress
-Proxy serves also get the GitHub token. Task boxes and older boxes start
-without the token. When git in one of them needs a GitHub credential, it says
+hosts. After you run `min auth login`, new boxes that a Box Egress
+Proxy serves also get the GitHub token, task boxes included. A task run asks
+about the token once for the project and keeps a yes, as
+[tasks](./tasks.md#networking) describes. Older boxes start without the token. When git in one of them needs a GitHub credential, it says
 how a new box gets one. See [`network.uses`](./minimal-dot-toml.md).
 
 `min update` is not a self-update. It re-pins the project's `[upstream]` link

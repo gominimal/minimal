@@ -3325,8 +3325,8 @@ async fn stopped_box_record_readable_until_reaped() {
     let id = create_active_session_with(&mngr, sample_config()).await;
     // A spec beside the record, as a create that carries one writes it
     // (BOX-068). A launch reads it, so it must be a spec the daemon reads.
-    let spec = serde_json_lenient::to_vec(&mfile::spec::BoxSpec::for_session(
-        None,
+    let spec = serde_json_lenient::to_vec(&mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
         mfile::spec::SpecFlags::default(),
     ))
     .expect("a spec serializes");
@@ -3921,7 +3921,10 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.pty_enabled = true;
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
     let kept = create_box_by_verb(
@@ -4051,7 +4054,10 @@ fn named_task(name: &str) -> minimald_rpc::BoxConfig {
 /// The JSON spec of a `[tasks.<entry>]` box, with `name` as its
 /// `[box] name` when set.
 fn task_spec(entry: &str, name: Option<&str>) -> serde_json_lenient::Value {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.box_type = boxes::TASK_BOX_TYPE.to_string();
     spec.pty_enabled = false;
     spec.entry = entry.to_string();
@@ -7626,7 +7632,10 @@ async fn unenrolled_operations_over_file_mode_trust() {
     let mut client = connect_uds(&sock).await;
 
     let stop = |id: SessionId| StopBoxRequest { id, force: true };
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifetime = mfile::spec::Lifetime::UntilStopped;
     spec.pty_enabled = true;
     let spec = serde_json_lenient::to_value(&spec).expect("a spec serializes");
@@ -8483,7 +8492,10 @@ fn declared_hook(
 /// A session spec whose hooks are a project hook `from-spec` and a hook
 /// of the loadout `dev`, each with its declarer.
 fn spec_with_declared_hooks() -> mfile::spec::BoxSpec {
-    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    let mut spec = mfile::spec::BoxSpec::from_entry(
+        mfile::spec::EntrySource::default(),
+        mfile::spec::SpecFlags::default(),
+    );
     spec.lifecycle_hooks = Some(vec![
         declared_hook("from-spec", serde_json_lenient::json!({"kind": "project"})),
         declared_hook(

@@ -359,7 +359,7 @@ pub(crate) fn stopped_host_boxes(sock: &std::path::Path) -> Vec<minimald_rpc::Bo
 }
 
 /// The project root that a scoped listing sends for `dir`: the root a
-/// create from `dir` stamps on its box, as `stamp_project_root` resolves
+/// create from `dir` stamps on its box, as `activation_project_root` resolves
 /// it, so the listing finds the boxes this project created.
 pub(crate) fn box_list_scope(dir: &camino::Utf8Path) -> Result<paths::HostAbsPath, anyhow::Error> {
     let root = resolve_upload_root(dir)?;
@@ -1209,7 +1209,7 @@ ID                                    TYPE     NAME          ENTRY  STATE       
             boxes::NetworkMode::HostNet,
             boxes::BoxPolicy::default(),
         );
-        stamp_project_root(&mut create, &sub).unwrap();
+        set_project_root(&mut create, activation_project_root(None, &sub).unwrap()).unwrap();
         let scope = box_list_scope(&sub).unwrap();
         assert_eq!(
             Some(scope.clone()),

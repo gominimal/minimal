@@ -6,6 +6,8 @@
 //! default VM's and every named VM's, each under its own state dir. On Linux
 //! all of them can be up at once; on macOS only the VM side exists.
 
+#[cfg(test)]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::{SessionRpc, session_rpc_failed};
@@ -145,16 +147,185 @@ fn push_candidate(candidates: &mut Vec<(String, PathBuf)>, label: String, sock: 
     candidates.push((label, sock));
 }
 
+/// A provider the dashboard reached and did not join, because its daemon is
+/// not this `min`'s build. Nothing is ever asked of it past the version:
+/// the dashboard shows its refusal in its own sidebar row, and the other
+/// providers keep working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedHost {
+    /// The sidebar group label, as a joined host's [`Host::label`].
+    pub label: String,
+    /// The version the daemon reported. `None` when it gave none: the
+    /// version check timed out or failed.
+    pub daemon_version: Option<String>,
+    /// What the dashboard shows for it: why it is refused, and the next
+    /// step.
+    pub message: String,
+}
+
+/// What [`discover`] found: the providers it joined, and the ones it
+/// reached and refused.
+#[derive(Debug, Default)]
+pub struct Discovered {
+    pub hosts: Vec<Host>,
+    pub refused: Vec<RefusedHost>,
+}
+
+/// The version gate the dashboard applies to each provider on its own
+/// connection: `cli` is this `min`'s build, and `allow_skew` is
+/// [`minimal_client::SKEW_OVERRIDE_VAR`]. A parameter rather than a lookup,
+/// so the tests set the override without a process-global env var.
+#[derive(Debug, Clone)]
+pub(crate) struct VersionGate {
+    pub(crate) cli: String,
+    pub(crate) allow_skew: bool,
+    /// What the provider at a label answers the version check with, in
+    /// place of its daemon's own answer: the test daemons are all this
+    /// build and all answer, and a test needs one of another build, or one
+    /// that does not answer, beside them.
+    #[cfg(test)]
+    pub(crate) reports: HashMap<String, Result<String, String>>,
+}
+
+impl VersionGate {
+    /// The gate for this process: its own build, and the override as the
+    /// environment sets it.
+    fn this_build() -> Self {
+        Self {
+            cli: version::VERSION.to_string(),
+            allow_skew: minimal_client::skew_override_set(),
+            #[cfg(test)]
+            reports: HashMap::new(),
+        }
+    }
+
+    /// Admit a provider whose daemon reported `daemon`, or refuse it.
+    /// `host` is its name as `min host list` prints it, when this machine's
+    /// state dir names it, so the refusal fills it into the next step.
+    fn admit(&self, label: &str, host: Option<&str>, daemon: &str) -> Result<(), RefusedHost> {
+        if daemon == self.cli {
+            return Ok(());
+        }
+        if self.allow_skew {
+            tracing::info!(
+                provider = label,
+                cli = %self.cli,
+                daemon,
+                "provider build is skewed; joined under the override"
+            );
+            return Ok(());
+        }
+        Err(RefusedHost {
+            label: label.to_string(),
+            daemon_version: Some(daemon.to_string()),
+            message: dash_skew_message(&self.cli, daemon, host),
+        })
+    }
+}
+
+/// The refusal the dashboard shows for a provider whose build is not this
+/// `min`'s: the lead and the stop steps every skew refusal shares, then
+/// what the dashboard does once the daemon runs this build. The dashboard
+/// is not the command to run again, since it starts no daemon, and the
+/// override applies when `min dash` opens.
+fn dash_skew_message(cli: &str, daemon: &str, host: Option<&str>) -> String {
+    let again = match host {
+        Some(host) => format!(
+            "The dashboard lists {host} again when its daemon runs the same build as this min."
+        ),
+        None => "The dashboard lists the host again when its daemon runs the same build as \
+                 this min."
+            .to_string(),
+    };
+    format!(
+        "{} {} {again} Run `{}=1 min dash` to use it anyway.",
+        minimald_rpc::version_skew_lead(cli, daemon, host),
+        minimald_rpc::version_skew_stop_steps(host),
+        minimal_client::SKEW_OVERRIDE_VAR,
+    )
+}
+
+/// The refusal the dashboard shows for a provider whose daemon connected
+/// but gave no version: the check timed out, or the daemon answered it
+/// with an error. Either way the dashboard cannot tell its build, so it
+/// does not use it, and the next look for providers asks again. The
+/// cause goes to the log, since it can name an RPC.
+fn dash_unanswered_message(host: Option<&str>) -> String {
+    match host {
+        Some(host) => format!(
+            "The minimald on {host} gave no version when the dashboard asked for it, so the \
+             dashboard does not use {host}. \
+             Run `min host show {host}` to see the state of {host}. \
+             The dashboard asks {host} again while it runs."
+        ),
+        None => "The minimald of this provider gave no version when the dashboard asked for \
+                 it, so the dashboard does not use it. \
+                 Run `min host list` to see the state of each host. \
+                 The dashboard asks it again while it runs."
+            .to_string(),
+    }
+}
+
+/// The name `min host list` prints for the host whose daemon listens on
+/// `sock`, when this machine's state dir holds it.
+fn host_name_at(minimal_dir: Option<&Path>, sock: &Path) -> Option<String> {
+    let hosts = crate::cmd::hosts::local_hosts(minimal_dir).ok()?;
+    hosts
+        .into_iter()
+        .find(|h| h.socket() == sock)
+        .map(|h| h.name)
+}
+
+/// Ask a newly connected provider for its build and put it through `gate`.
+/// The connection is used for nothing else until the gate admits it: a
+/// refused provider is shown, never driven. A daemon that gives no version
+/// is refused too, since its build cannot be told.
+async fn admit_version_gated(
+    client: &mut Client,
+    gate: &VersionGate,
+    label: &str,
+    sock: &Path,
+    minimal_dir: Option<&Path>,
+) -> Result<(), RefusedHost> {
+    let answer = timed::<GetVersion>(client, ())
+        .await
+        .map(|v| v.version)
+        .map_err(|e| format!("{e:#}"));
+    #[cfg(test)]
+    let answer = gate.reports.get(label).cloned().unwrap_or(answer);
+    let host = host_name_at(minimal_dir, sock);
+    match answer {
+        Ok(daemon) => gate.admit(label, host.as_deref(), &daemon),
+        Err(error) => {
+            tracing::warn!(provider = label, %error, "daemon gave no version; refused");
+            Err(RefusedHost {
+                label: label.to_string(),
+                daemon_version: None,
+                message: dash_unanswered_message(host.as_deref()),
+            })
+        }
+    }
+}
+
 /// Probe both known socket paths and connect to each reachable daemon.
 /// Sockets that don't exist are skipped without a connect attempt, so
 /// discovery never pays the connect-retry delay for a down host.
 ///
-/// Each connection is version-gated like `min ls`'s: the dashboard's create
-/// path (`activate`) is a multi-step mutation, and opening on a skewed pair
-/// is refused before the TUI takes over the terminal. The override var
-/// downgrades each refusal to a warning, as everywhere else.
-pub async fn discover(minimal_dir: Option<&Path>) -> Result<Vec<Host>, anyhow::Error> {
-    let mut hosts = Vec::new();
+/// Each connection is version-gated on its own, as the architecture's
+/// "a connection outside the supported window fails closed" reads: per
+/// connection, not for the whole view. The dashboard's create path
+/// (`activate`) is a multi-step mutation, so a provider of another build is
+/// refused — returned in [`Discovered::refused`] for the sidebar to show,
+/// never joined — and the providers of this build open as usual. The
+/// override var admits a skewed provider, as everywhere else. `min ls` is
+/// stricter only for the VM it selected, and lists the others ungated.
+pub async fn discover(minimal_dir: Option<&Path>) -> Discovered {
+    discover_gated(minimal_dir, &VersionGate::this_build()).await
+}
+
+/// [`discover`] under `gate`.
+pub(crate) async fn discover_gated(minimal_dir: Option<&Path>, gate: &VersionGate) -> Discovered {
+    let mut found = Discovered::default();
     for (label, sock) in probe_candidates(minimal_dir) {
         if !sock.exists() {
             continue;
@@ -166,24 +337,44 @@ pub async fn discover(minimal_dir: Option<&Path>) -> Result<Vec<Host>, anyhow::E
                 continue;
             }
         };
-        match minimal_client::ensure_version_match(&mut client).await {
-            Ok(()) => hosts.push(Host {
+        match admit_version_gated(&mut client, gate, &label, &sock, minimal_dir).await {
+            Ok(()) => found.hosts.push(Host {
                 label,
                 sock,
                 client,
             }),
-            Err(e) => return Err(e.context(format!("provider {label}"))),
+            Err(refused) => {
+                tracing::warn!(provider = label, "provider refused");
+                found.refused.push(refused);
+            }
         }
     }
-    Ok(hosts)
+    found
 }
 
 /// Connect to any canonical host not already served, so a daemon that
 /// (re)appears mid-run joins the dashboard. Each attempt is bounded by
-/// [`CONNECT_TIMEOUT`] so a wedged acceptor can't stall the UI loop. A
-/// host whose build is skewed is skipped with a warning rather than
-/// joined, but never fails the loop for the hosts already listed.
-pub async fn connect_missing(hosts: &mut Vec<Host>, minimal_dir: Option<&Path>) {
+/// [`CONNECT_TIMEOUT`] so a wedged acceptor can't stall the UI loop.
+///
+/// Version-gated like [`discover`], per connection: a provider of another
+/// build is not joined, and never fails the loop for the hosts already
+/// listed. It is returned instead, so the sidebar shows its refusal. The
+/// list is every provider this pass refused, so one that has since stopped
+/// or come back on this build drops out of it.
+pub async fn connect_missing(
+    hosts: &mut Vec<Host>,
+    minimal_dir: Option<&Path>,
+) -> Vec<RefusedHost> {
+    connect_missing_gated(hosts, minimal_dir, &VersionGate::this_build()).await
+}
+
+/// [`connect_missing`] under `gate`.
+pub(crate) async fn connect_missing_gated(
+    hosts: &mut Vec<Host>,
+    minimal_dir: Option<&Path>,
+    gate: &VersionGate,
+) -> Vec<RefusedHost> {
+    let mut refused = Vec::new();
     for (label, sock) in probe_candidates(minimal_dir) {
         if hosts.iter().any(|p| p.label == label || p.sock == sock) {
             continue;
@@ -202,21 +393,22 @@ pub async fn connect_missing(hosts: &mut Vec<Host>, minimal_dir: Option<&Path>) 
                 continue;
             }
         };
-        // Version-gated like `discover`, but a skewed host that appears
-        // mid-run must not kill the dashboard the other hosts are still
-        // serving, so the refusal skips it — the warning it logged is the
-        // operator's cue to `min host stop <host>` and reopen.
-        if let Err(e) = minimal_client::ensure_version_match(&mut client).await {
-            tracing::warn!(provider = label, error = %e, "provider build is skewed");
-            continue;
+        match admit_version_gated(&mut client, gate, &label, &sock, minimal_dir).await {
+            Ok(()) => {
+                tracing::info!(provider = label, "provider connected");
+                hosts.push(Host {
+                    label,
+                    sock,
+                    client,
+                });
+            }
+            Err(refusal) => {
+                tracing::debug!(provider = label, "provider refused");
+                refused.push(refusal);
+            }
         }
-        tracing::info!(provider = label, "provider connected");
-        hosts.push(Host {
-            label,
-            sock,
-            client,
-        });
     }
+    refused
 }
 
 /// A oneshot RPC bounded by [`RPC_TIMEOUT`]: the UI loop awaits these
@@ -893,6 +1085,7 @@ async fn mint_box_grants(
         grants.config_dir.clone(),
         row.control_sock.clone(),
         grants.proxy_log.clone(),
+        &crate::ProxyHost::this_host(),
     )
     .await?;
     Ok(minting.config)
@@ -1094,6 +1287,7 @@ fn put_picked_entry_with(
             selected: &selected,
             global: picked.global.as_ref(),
         },
+        None,
     )?;
     Ok(BoxGrants {
         github: checks.github_grants,
@@ -1170,6 +1364,138 @@ mod tests {
             }
             lines
         })
+    }
+
+    /// A harness daemon behind the native host's socket (label `host`,
+    /// host `local0`) and one behind the default VM's (label `vm`, host
+    /// `local-minvmd0`), both under `dir`. The servers must outlive the
+    /// test's connections.
+    async fn two_providers(dir: &tempfile::TempDir) -> Vec<minimald::test_harness::TestServer> {
+        let mut servers = Vec::new();
+        for host_dir in ["local-minimald0", "local-minvmd0"] {
+            let host_dir = dir.path().join("providers").join(host_dir);
+            std::fs::create_dir_all(&host_dir).unwrap();
+            let server = minimald::test_harness::TestServer::new().await;
+            server.listen_on_uds(&host_dir.join("ssh.sock")).await;
+            servers.push(server);
+        }
+        servers
+    }
+
+    /// The gate for this build, under which the provider labelled `vm`
+    /// reports `0.0.0-skewed`.
+    fn vm_skewed(allow_skew: bool) -> VersionGate {
+        VersionGate {
+            cli: version::VERSION.to_string(),
+            allow_skew,
+            reports: HashMap::from([("vm".to_string(), Ok("0.0.0-skewed".to_string()))]),
+        }
+    }
+
+    /// The refusal the dashboard shows for the default VM at `0.0.0-skewed`.
+    fn vm_refusal() -> RefusedHost {
+        RefusedHost {
+            label: "vm".to_string(),
+            daemon_version: Some("0.0.0-skewed".to_string()),
+            message: format!(
+                "This min is {}, and the minimald on local-minvmd0 is 0.0.0-skewed. \
+                 The two work together only when they come from the same build. \
+                 A command run across two builds can fail partway through and remove what it \
+                 created. \
+                 Run `min host stop local-minvmd0` to stop each running box on local-minvmd0 \
+                 and then its daemon. \
+                 If the daemon does not stop, run `min host stop local-minvmd0 --force`, which \
+                 force-stops each box and then the daemon. \
+                 The dashboard lists local-minvmd0 again when its daemon runs the same build as \
+                 this min. \
+                 Run `MINIMAL_ALLOW_VERSION_SKEW=1 min dash` to use it anyway.",
+                version::VERSION
+            ),
+        }
+    }
+
+    fn labels(hosts: &[Host]) -> Vec<&str> {
+        hosts.iter().map(|h| h.label.as_str()).collect()
+    }
+
+    /// A provider of another build is refused on its own connection, with
+    /// both builds and the next step for its own host, while the provider
+    /// of this build still opens (gominimal/inbox#1143). Before, one skewed
+    /// provider refused the whole dashboard.
+    #[tokio::test]
+    async fn discover_refuses_only_the_skewed_provider() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _servers = two_providers(&dir).await;
+        let found = discover_gated(Some(dir.path()), &vm_skewed(false)).await;
+        assert_eq!(labels(&found.hosts), ["host"]);
+        assert_eq!(found.refused, [vm_refusal()]);
+    }
+
+    /// A provider whose daemon connects but gives no version is refused with
+    /// its own text, not the skew text, and the other provider still opens.
+    /// Before, it was dropped with a line in the log alone.
+    #[tokio::test]
+    async fn a_provider_that_gives_no_version_is_refused_with_its_own_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _servers = two_providers(&dir).await;
+        let gate = VersionGate {
+            cli: version::VERSION.to_string(),
+            allow_skew: true,
+            reports: HashMap::from([(
+                "vm".to_string(),
+                Err("GetVersion RPC timed out after 5s".to_string()),
+            )]),
+        };
+        let unanswered = RefusedHost {
+            label: "vm".to_string(),
+            daemon_version: None,
+            message: "The minimald on local-minvmd0 gave no version when the dashboard asked \
+                      for it, so the dashboard does not use local-minvmd0. \
+                      Run `min host show local-minvmd0` to see the state of local-minvmd0. \
+                      The dashboard asks local-minvmd0 again while it runs."
+                .to_string(),
+        };
+        let found = discover_gated(Some(dir.path()), &gate).await;
+        assert_eq!(labels(&found.hosts), ["host"]);
+        assert_eq!(
+            found.refused,
+            std::slice::from_ref(&unanswered),
+            "the override does not admit it"
+        );
+
+        let mut hosts = Vec::new();
+        let refused = connect_missing_gated(&mut hosts, Some(dir.path()), &gate).await;
+        assert_eq!(labels(&hosts), ["host"]);
+        assert_eq!(refused, [unanswered]);
+    }
+
+    /// `MINIMAL_ALLOW_VERSION_SKEW` admits the skewed provider beside the
+    /// other one, as it admits a skewed daemon everywhere else.
+    #[tokio::test]
+    async fn discover_admits_a_skewed_provider_under_the_override() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _servers = two_providers(&dir).await;
+        let found = discover_gated(Some(dir.path()), &vm_skewed(true)).await;
+        assert_eq!(labels(&found.hosts), ["host", "vm"]);
+        assert!(found.refused.is_empty(), "{:?}", found.refused);
+    }
+
+    /// A rediscovery pass joins the provider of this build and returns the
+    /// skewed one's refusal for the sidebar, where before it dropped the
+    /// skewed provider with a line in the log alone. Under the override,
+    /// the next pass joins it.
+    #[tokio::test]
+    async fn connect_missing_surfaces_a_skewed_provider() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _servers = two_providers(&dir).await;
+        let mut hosts = Vec::new();
+        let refused = connect_missing_gated(&mut hosts, Some(dir.path()), &vm_skewed(false)).await;
+        assert_eq!(labels(&hosts), ["host"]);
+        assert_eq!(refused, [vm_refusal()]);
+
+        let refused = connect_missing_gated(&mut hosts, Some(dir.path()), &vm_skewed(true)).await;
+        assert_eq!(labels(&hosts), ["host", "vm"]);
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     /// A VM host's host dir inside `dir` — the dir a dashboard's ssh
@@ -1949,6 +2275,7 @@ mod tests {
                     selected: &crate::SelectedLoadouts::default(),
                     global: None,
                 },
+                None,
             )
             .unwrap();
             let start_daemon = minimald::test_harness::TestServer::new().await;
@@ -2230,6 +2557,7 @@ mod tests {
                 selected: &crate::SelectedLoadouts::default(),
                 global: Some(&global),
             },
+            None,
         )
         .unwrap();
 
@@ -2512,9 +2840,9 @@ mod tests {
 mod version_gate_tests {
     /// The dashboard opens three daemon connections, and #1251's gate reached
     /// none of them. `activate` and the two discovery connections are all
-    /// gated now — the dashboard opens on the same terms `min ls` does, and a
-    /// host that reappears mid-run with a skewed build joins only under
-    /// the override.
+    /// gated now, each on its own connection: a provider of another build
+    /// is refused and shown as refused, never joined unless the override
+    /// is set, and the other providers still open (gominimal/inbox#1143).
     ///
     /// Asserted as an inventory rather than a count, so adding, removing, or
     /// reclassifying a connection fails here and forces the same judgement.
@@ -2524,8 +2852,8 @@ mod version_gate_tests {
             connect_site_inventory(),
             [
                 "activate = gated",
-                "connect_missing = gated",
-                "discover = gated",
+                "connect_missing_gated = gated",
+                "discover_gated = gated",
             ]
         );
     }
@@ -2628,6 +2956,7 @@ mod version_gate_tests {
                 l.contains("must_match_version")
                     || l.contains("ensure_version_reported")
                     || l.contains("ensure_version_match")
+                    || l.contains("_version_gated(")
             });
             let explained = body.iter().any(|l| l.contains("not version-gated"));
             let label = match (gated, explained) {

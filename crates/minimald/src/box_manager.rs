@@ -2858,15 +2858,17 @@ pub struct BoxManager {
 
 impl BoxManager {
     /// Launches a sessions manager managing sessions in
-    /// the given minimal state dir.
+    /// the given minimal state dir. `home` is where it looks for the
+    /// node-local proxy's published identity.
     pub async fn init(
         minimal_state_dir: DaemonAbsPath,
         minimal_cache_dir: DaemonAbsPath,
         daemon_ctx: Arc<mctx::DaemonContext>,
         net_switch: Arc<Mutex<crate::net::SwitchClient>>,
         deny_all_opt_out: bool,
+        home: Option<&std::path::Path>,
     ) -> Result<BoxManagerHandle, std::io::Error> {
-        let bep_identity = std::env::home_dir().map(|home| published_identity_path(&home));
+        let bep_identity = home.map(published_identity_path);
         Self::init_with_bep_identity(
             minimal_state_dir,
             minimal_cache_dir,
