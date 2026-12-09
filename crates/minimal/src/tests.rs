@@ -33169,6 +33169,39 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
             2
         )
     );
+
+    // A run does not admit an `until_stopped` entry, and a start needs a
+    // terminal too, so the remedy names both edits, and following them
+    // lets the start admit the entry.
+    let toml = "[boxes.svc]\nbash = \"serve\"\nlifetime = \"until_stopped\"\n";
+    let error = planned_with(StartVerb::Box, toml, "svc").expect_err("a run command");
+    assert_eq!(
+        verb_refusal(&error),
+        (
+            "Cannot start svc. `[boxes.svc]` in minimal.toml sets `bash`, a run command. \
+             min box start starts only an entry with no run command. Remove `bash` from \
+             `[boxes.svc]`, and set `pty_enabled = true` in `[boxes.svc]`."
+                .to_owned(),
+            2
+        )
+    );
+    let edited = "[boxes.svc]\nlifetime = \"until_stopped\"\npty_enabled = true\n";
+    planned_with(StartVerb::Box, edited, "svc").expect("the edited entry starts");
+
+    // A type that admits no terminal: no edit of the entry starts it.
+    let toml = "[boxes.svc]\ntype = \"task\"\nbash = \"serve\"\nlifetime = \"until_stopped\"\n";
+    let error = planned_with(StartVerb::Box, toml, "svc").expect_err("a run command");
+    assert_eq!(
+        verb_refusal(&error),
+        (
+            "Cannot start svc. `[boxes.svc]` in minimal.toml sets `bash`, a run command. \
+             min box start starts only an entry with no run command. Its type `task` allows \
+             only `pty_enabled = false`. min box start starts only an entry with \
+             `pty_enabled = true`."
+                .to_owned(),
+            2
+        )
+    );
 }
 
 // BOX-160: a start refuses an entry without a terminal, exit 2.

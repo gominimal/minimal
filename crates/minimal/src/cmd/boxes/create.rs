@@ -791,10 +791,23 @@ impl std::fmt::Display for EntryVerbRefusal {
                     "Cannot start {entry}. `{table}` in {file} sets `{key}`, a run command. \
                      {command} starts only an entry with no run command."
                 )?;
-                if self.other_fits {
-                    write!(f, " Run min box run {entry} to run it.")
-                } else {
-                    write!(f, " Remove `{key}` from `{table}`.")
+                // A start needs `pty_enabled = true` too, so the remedy names
+                // that edit when the entry lacks it, and none when a type
+                // of the chain fixes it.
+                match (&self.facts.pty_type, self.facts.attributes.pty_enabled) {
+                    _ if self.other_fits => write!(f, " Run min box run {entry} to run it."),
+                    (_, Some(true)) => write!(f, " Remove `{key}` from `{table}`."),
+                    (Some(box_type), _) => write!(
+                        f,
+                        " Its type `{box_type}` allows only `pty_enabled = false`. \
+                         {command} starts only an entry with `pty_enabled = true`.",
+                        box_type = printable(box_type),
+                    ),
+                    (None, _) => write!(
+                        f,
+                        " Remove `{key}` from `{table}`, and set `pty_enabled = true` in \
+                         `{table}`."
+                    ),
                 }
             }
             VerbMismatch::NoTerminal => {
