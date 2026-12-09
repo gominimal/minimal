@@ -378,9 +378,18 @@ gh workflow run promote.yml -f target=preview -f version=X.Y.Z
 - Do not promote to `preview` until the webapp serves it. Before that,
   `go.minimal.dev/preview` does not serve the installer and the update check
   does not answer for `preview`.
+- Do not promote to `preview` until `gominimal/release-ops` records the
+  channel, which it does once gominimal/release-ops#37 is merged. Before that,
+  release-ops logs and announces a `preview` promotion as `stable`, and skips
+  the later `stable` promotion of the same version.
+- Until the first promotion to `preview`, pick `channel=stable` when you run
+  `docs-hotfix.yml`. Its default is `preview`, which has no channel pointer
+  until then.
 
 To roll `preview` back, promote an earlier version that has a smoke record.
-`rollback` applies only to `stable`.
+`rollback` applies only to `stable`. A `preview` rollback is not announced in
+`#releases`: it sends no `rollback` event, and release-ops has already logged
+the earlier version in `preview`, so it posts nothing for it.
 
 ### Roll back
 
