@@ -29,18 +29,25 @@ Detail goes after that line, never before it.
 ✗ fail exited with code 3
 ```
 
-Bad: four lines of DNS and loadout progress, then the result, or no result
-line at all after a successful export.
+Bad: four lines of DNS and loadout progress before the result.
+
+Bad: no result line after a successful export.
 
 ## 2. Say it once
 
-A note that would print on every command prints at most once a day for each
-project, or moves to `-v`. State that belongs to the host, such as the
-proxy, the DNS and the resource pool, goes in `min doctor` and
-`min host show`, not in every listing.
+A note a command repeats on every run prints at most once a day for each
+project, or moves to `-v`. Host state goes in `min doctor` and
+`min host show`, not in every listing. Host state means the proxy, the DNS
+and the resource pool.
 
 Bad: the same deprecation hint on every command, `min box list` included.
 Good: the hint prints on the first command of the day in this project.
+
+A daily note never prints before an interactive shell. The shell's first
+paint wipes the lines printed before it, so nobody can read a note there.
+On an interactive start or attach, the note goes to a surface that stays.
+Examples are `min box list`, `min doctor` and a notice inside the box. A
+command marks a note shown only where the person can read it.
 
 ## 3. Check before you narrate
 
@@ -81,12 +88,12 @@ short, and in JSON it is full. Never name an internal component.
 
 Bad: activation, blueprint, derived, authorities, injection, `Reason: exit`.
 
-## 6. Never show a prompt you won't wait for
+## 6. Ask only when you wait for the answer
 
-On a terminal, a command may ask before it removes something or reads a
-file. Without a terminal, or with `--no-input`, it never asks: a question it
-would have asked is an immediate error that names the flag that answers it,
-such as `--yes` or `--force`, and the command exits 2. This is design
+On a terminal, a command can ask before it removes something or reads a
+file. Without a terminal, or with `--no-input`, it never asks. The question
+becomes an immediate error instead. The error names the flag that answers
+it, such as `--yes` or `--force`, and the command exits 2. This is design
 principle 3, "No hidden prompts", in the
 [architecture](https://github.com/gominimal/arch/blob/main/architecture.md#design-principles).
 
@@ -95,9 +102,9 @@ answer.
 
 ## 7. Symbols and colour on a terminal only
 
-On a terminal, `✓` is green, `✗` is red, `!` is yellow, and secondary text
-is dim. Piped or redirected output keeps the same words, with no symbol and
-no colour:
+On a terminal, the status mark has a colour: a green `✓`, a red `✗` or a
+yellow `!`. Secondary text shows dim. Piped or redirected output keeps the
+same words, with no symbol and no colour:
 
 | Where stderr goes | Example |
 |-------------------|---------|
@@ -107,16 +114,20 @@ no colour:
 
 `NO_COLOR` turns off colour and nothing else, as [no-color.org](https://no-color.org/)
 defines it. An empty `NO_COLOR` counts as unset. The architecture also gives
-a global `--no-color` flag; `min` does not take it yet
-([#4200](https://github.com/gominimal/minimal/issues/4200)). The `error:` label and the `→` of a next step print in every mode,
-because they are words and structure, not status marks.
+a global `--no-color` flag. `min` does not take it yet
+([#4200](https://github.com/gominimal/minimal/issues/4200)). The `error:`
+label and the `→` of a next step print in every mode, because they are words
+and structure, not status marks.
+
+A pipe drops the `✗`, so the words of a failure line say it failed on
+their own. Write `fail exited with code 3`, not `fail: 3`.
 
 ## 8. Exit codes follow the architecture
 
 The [exit-code table](https://github.com/gominimal/arch/blob/main/architecture.md#exit-codes)
 in the architecture says which code each kind of problem returns. A message
 never decides its own code. Where a command returns a code the table does not
-give it, fix the command, not the table. A change to the table is proposed in
+give it, fix the command, not the table. Propose a change to the table in
 gominimal/arch, as [gominimal/arch#220](https://github.com/gominimal/arch/issues/220)
 does for an interrupted command and a declined confirmation.
 
@@ -131,8 +142,8 @@ on. To see a note again, delete the file.
 ## Checking that the JSON stays the same
 
 The tests named `json_output_fixture_*` in the `minimal` crate render
-`-o json` and `-o jsonl` output from fixed inputs and compare it, byte for
-byte, with the files in `crates/minimal/tests/fixtures/json/`. A change to
+`-o json` and `-o jsonl` output from fixed inputs. Each compares the output,
+byte for byte, with its file in `crates/minimal/tests/fixtures/json/`. A change to
 human text must leave them passing. To pin another machine output, add a
 test of the same kind with a new file name. Run it once with
 `MIN_BLESS_JSON_FIXTURES=1` to write the file. The variable writes a missing
