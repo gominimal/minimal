@@ -52,6 +52,7 @@ const KVM_DEVICE: &str = "/dev/kvm";
 /// Open [`KVM_DEVICE`] for reading and writing, as a VM boot does. `Ok` is
 /// the test of whether this user may open KVM: a user outside the `kvm`
 /// group gets a permission error from a device that exists.
+#[cfg(target_os = "linux")]
 pub(crate) fn open_kvm_device() -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -785,6 +786,13 @@ pub async fn cmd_host_stop(
     };
     let listed = match super::list_box_records(&mut client, None).await {
         Ok(listed) => listed,
+        // A native daemon of an older release does not serve the box
+        // listing. It still serves the daemon stop, so the command sends
+        // that alone, as `min stop` did. A VM host keeps the path below.
+        Err(e) if vm_dir.is_none() && super::rpc_not_served(&e) => {
+            tracing::debug!(host = %host.name, "box listing not served: {e:#}");
+            return stop_unlisted_host(client, host, args.force, out).await;
+        }
         // A daemon that answered the listing with an error is not one that
         // does not answer: name its answer, unless `--force` stops the VM.
         Err(e) if !force_vm && !super::rpc_unanswered(&e) => {
@@ -851,6 +859,56 @@ pub async fn cmd_host_stop(
     }
     writeln!(out, "{}", host_stop_summary(stopped, &host.name, vm))?;
     Ok(())
+}
+
+/// The refusal `min host stop` gives when a native daemon that cannot list
+/// its boxes refuses to stop, because boxes run on it and `--force` was not
+/// given.
+#[must_use]
+pub fn unlisted_host_busy(host: &str) -> String {
+    format!(
+        "the daemon on {host} did not stop, because boxes are running on it. \
+         This daemon cannot list its boxes, so `min host stop` did not stop them first. \
+         Run `min host stop {host} --force` to stop the daemon and end its boxes."
+    )
+}
+
+/// `min host stop` for a native daemon that does not serve the box listing,
+/// as a daemon of an older release does not: it sends the daemon stop
+/// alone, forced only under `--force`. Without `--force` the daemon refuses
+/// while boxes run on it, and the refusal names `--force`. A daemon that
+/// does not answer the stop is one that does not answer.
+async fn stop_unlisted_host(
+    mut client: client::Client,
+    host: &LocalHost,
+    force: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    use minimald_rpc::{Shutdown, ShutdownRequest, ShutdownResponse};
+    let resp = client
+        .oneshot_rpc::<Shutdown>(ShutdownRequest { force })
+        .await;
+    // The daemon holds its shutdown open for a drain grace while a client is
+    // still attached, and this is that client.
+    drop(client);
+    match resp {
+        Ok(ShutdownResponse::ShuttingDown) => {
+            writeln!(out, "Stopped the daemon on {}.", host.name)?;
+            Ok(())
+        }
+        Ok(ShutdownResponse::SessionsLive) => Err(anyhow::anyhow!(unlisted_host_busy(&host.name))),
+        Err(e) if super::rpc_unanswered(&e) => {
+            host_unreachable(
+                host,
+                None,
+                force,
+                e.context("the daemon stop was not answered"),
+                out,
+            )
+            .await
+        }
+        Err(e) => Err(e.context(format!("the daemon on {} was not stopped", host.name))),
+    }
 }
 
 /// Why `min host stop --force` did not stop a box on a VM host.

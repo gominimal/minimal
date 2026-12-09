@@ -648,13 +648,7 @@ pub(crate) fn write_init_plan(
 
 /// The message `min init` prints when it gets more than one way to name the
 /// entry's type. The task fixes this text.
-pub const INIT_ONE_TYPE_FLAG: &str = "Pass one of --session, --task, --agent, --service or --type.";
-
-/// The built-in types that `min init` can append an entry of.
-const INIT_EXPANDED_TYPES: [&str; 2] = ["session", "task"];
-
-/// The built-in types that this release refuses an entry of (BOX-063).
-const INIT_REFUSED_TYPES: [&str; 4] = ["agent", "service", "build", "container-build"];
+pub const INIT_ONE_TYPE_FLAG: &str = "Pass one of --session, --task or --type.";
 
 /// A refusal from `min init`: the text for the user and the exit code the
 /// run ends with. Nothing is written when one is returned.
@@ -702,15 +696,10 @@ pub(crate) enum InitRequest {
 /// `<entry> --type <noun>`, and only one of the noun flags and `--type` can
 /// be given.
 pub(crate) fn init_request(args: &InitArgs) -> Result<InitRequest, InitRefusal> {
-    let nouns: Vec<(&str, &String)> = [
-        ("session", &args.session),
-        ("task", &args.task),
-        ("agent", &args.agent),
-        ("service", &args.service),
-    ]
-    .into_iter()
-    .filter_map(|(noun, name)| name.as_ref().map(|name| (noun, name)))
-    .collect();
+    let nouns: Vec<(&str, &String)> = [("session", &args.session), ("task", &args.task)]
+        .into_iter()
+        .filter_map(|(noun, name)| name.as_ref().map(|name| (noun, name)))
+        .collect();
     if nouns.len() + usize::from(args.box_type.is_some()) > 1 {
         return Err(InitRefusal::usage(INIT_ONE_TYPE_FLAG));
     }
@@ -771,9 +760,9 @@ fn check_entry_name(entry: &str) -> Result<(), InitRefusal> {
 /// after the project. The scaffold writes no `[defaults.<type>]` table.
 /// The keys of the generated `[defaults.session]`, and of a legacy
 /// `[session]`, move into `[sessions.default]` with their values and
-/// order. `[defaults.task]` and a legacy `[defaults] state_key` are
-/// removed. `[defaults]` is removed when nothing is left in it, and any
-/// other key in it is kept.
+/// order. `[defaults.task]` is removed. `[defaults] state_key`, the
+/// project-wide state key, is kept, as is any other key of `[defaults]`.
+/// `[defaults]` is removed when nothing is left in it.
 pub(crate) fn to_entry_shape(legacy: &str) -> Result<String, anyhow::Error> {
     use toml_edit::{DocumentMut, Item, Table};
     let mut doc: DocumentMut = legacy
@@ -798,7 +787,6 @@ pub(crate) fn to_entry_shape(legacy: &str) -> Result<String, anyhow::Error> {
         let defaults = defaults
             .as_table_mut()
             .context("the generated [defaults] is not a table")?;
-        defaults.remove("state_key");
         defaults.remove("task");
         take(defaults.remove("session"))?;
         if defaults.is_empty() {
@@ -821,8 +809,7 @@ fn resolve_builtin_root(
     entry: &str,
     box_type: &str,
 ) -> Result<String, InitRefusal> {
-    let is_builtin =
-        |name: &str| INIT_EXPANDED_TYPES.contains(&name) || INIT_REFUSED_TYPES.contains(&name);
+    let is_builtin = |name: &str| mfile::box_types::builtin(name).is_some();
     let mut current = box_type.to_owned();
     let mut seen: Vec<String> = Vec::new();
     while !is_builtin(&current) {
@@ -909,7 +896,8 @@ pub(crate) fn append_entry_text(
             ),
         });
     }
-    if INIT_REFUSED_TYPES.contains(&root.as_str()) {
+    // BOX-063: the same decision as every entry expansion.
+    if !mfile::expand::is_expandable_root(&root) {
         let what = if root == box_type {
             format!("type {box_type} is not supported yet")
         } else {
@@ -918,8 +906,8 @@ pub(crate) fn append_entry_text(
         return Err(InitRefusal {
             code: 3,
             message: format!(
-                "min init did not add the entry {entry}: {what}. Support for it is \
-                 tracked in gominimal/inbox#678. Use --type session or --type task."
+                "min init did not add the entry {entry}: {what}. Use --type session or \
+                 --type task."
             ),
         });
     }
@@ -952,6 +940,11 @@ pub(crate) fn append_entry_text(
         })?;
     let mut table = Table::new();
     table.insert("type", value(box_type));
+    // The type `box` sets no terminal, and `min box start` admits only an
+    // entry with one, so the entry states it.
+    if box_type == boxes::UNTYPED_BOX_TYPE {
+        table.insert("pty_enabled", value(true));
+    }
     boxes.insert(entry, Item::Table(table));
     Ok(doc.to_string())
 }
@@ -1398,7 +1391,7 @@ mod init_tests {
         [upstream] # Source of software & tooling\n\
         repo = \"https://github.com/gominimal/pkgs\"\n\
         locked_commit = \"abc123\"\n\n\
-        [defaults.task]\n\
+        [defaults]\n\
         state_key = \"dev\"\n\n\
         [defaults.session] # min session attach\n\
         packages = [\"base\", \"vim\", \"git\"]\n";
@@ -1447,7 +1440,15 @@ mod init_tests {
             doc.get("session").is_none(),
             "no legacy [session]:\n{shaped}"
         );
-        assert!(doc.get("defaults").is_none(), "no [defaults]:\n{shaped}");
+        // `[defaults]` keeps the project-wide state key and nothing else.
+        assert_eq!(
+            doc["defaults"]
+                .as_table()
+                .map(|d| d.keys().collect::<Vec<_>>()),
+            Some(vec![&"state_key".to_owned()]),
+            "{shaped}"
+        );
+        assert_eq!(doc["defaults"]["state_key"].as_str(), Some("dev"));
         let entry = doc["sessions"]["default"]
             .as_table()
             .unwrap_or_else(|| panic!("[sessions.default] is a table:\n{shaped}"));
@@ -1460,15 +1461,21 @@ mod init_tests {
         );
         assert!(!shaped.contains("# min session attach"), "{shaped}");
 
-        // A legacy [session] moves into the entry too, a legacy
-        // state_key is removed, and any other [defaults] key is kept.
+        // A legacy [session] moves into the entry too, [defaults.task] is
+        // removed, and the state key and any other [defaults] key are kept.
         let legacy = "[defaults]\nstate_key = \"dev\"\n\n[defaults.build]\nx = 1\n\n\
+                      [defaults.task]\nstate_key = \"t\"\n\n\
                       [session]\npackages = [\"base\"]\n";
         let shaped_legacy = to_entry_shape(legacy).expect("the legacy scaffold converts");
         let legacy_doc: toml::Table = shaped_legacy.parse().expect("it parses");
         assert!(legacy_doc.get("session").is_none(), "{shaped_legacy}");
+        assert_eq!(
+            legacy_doc["defaults"]["state_key"].as_str(),
+            Some("dev"),
+            "{shaped_legacy}"
+        );
         assert!(
-            legacy_doc["defaults"].get("state_key").is_none(),
+            legacy_doc["defaults"].get("task").is_none(),
             "{shaped_legacy}"
         );
         assert_eq!(legacy_doc["defaults"]["build"]["x"].as_integer(), Some(1));
@@ -1559,17 +1566,27 @@ mod init_tests {
             let refusal = run(&dir, &["init", "bot", "--type", ty]).unwrap_err();
             assert_eq!(refusal.code, 3, "{ty}: {}", refusal.message);
             assert!(refusal.message.contains(ty), "{}", refusal.message);
-            // A build box is min's to make, so no epic is named for it.
+            // A build box is min's to make, so it has its own reason.
             assert_eq!(
-                refusal.message.contains("gominimal/inbox#678"),
+                refusal.message.contains("is not supported yet"),
                 ty != "build",
+                "{}",
+                refusal.message
+            );
+            assert!(
+                !refusal.message.contains("gominimal/inbox"),
                 "{}",
                 refusal.message
             );
             assert_eq!(read(&dir), original, "{ty}: the file is unchanged");
         }
-        let refusal = run(&dir, &["init", "--agent", "bot"]).unwrap_err();
-        assert_eq!(refusal.code, 3);
+        // `--agent` and `--service` are not flags of `min init`.
+        for flag in ["--agent", "--service"] {
+            assert!(
+                crate::Cli::try_parse_from(["min", "init", flag, "bot"]).is_err(),
+                "{flag}"
+            );
+        }
         assert_eq!(read(&dir), original);
     }
 
@@ -1586,16 +1603,6 @@ mod init_tests {
             assert_eq!(
                 init_request(&init_args(&["init", flag.as_str(), "web"])),
                 init_request(&init_args(&["init", "web", "--type", noun])),
-            );
-        }
-        for noun in ["agent", "service"] {
-            let flag = format!("--{noun}");
-            assert_eq!(
-                init_request(&init_args(&["init", flag.as_str(), "web"])),
-                Ok(InitRequest::Append {
-                    entry: "web".into(),
-                    box_type: noun.into()
-                }),
             );
         }
     }
@@ -1641,20 +1648,8 @@ mod init_tests {
         let dir = project(INIT_SCAFFOLD);
         for argv in [
             &["init", "--session", "a", "--task", "b"][..],
-            &["init", "--agent", "a", "--service", "b"],
-            &[
-                "init",
-                "--session",
-                "a",
-                "--task",
-                "b",
-                "--agent",
-                "c",
-                "--service",
-                "d",
-            ],
             &["init", "--session", "a", "--type", "task"],
-            &["init", "a", "--type", "task", "--service", "b"],
+            &["init", "a", "--type", "task", "--task", "b"],
         ] {
             let refusal = run(&dir, argv).unwrap_err();
             assert_eq!(
@@ -1669,7 +1664,7 @@ mod init_tests {
         }
         assert_eq!(
             INIT_ONE_TYPE_FLAG,
-            "Pass one of --session, --task, --agent, --service or --type."
+            "Pass one of --session, --task or --type."
         );
     }
 

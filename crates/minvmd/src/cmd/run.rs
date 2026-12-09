@@ -1290,7 +1290,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             // nothing does, nothing binds the pool either (`bep_box_source`
             // below), so a box's connection to the proxy's address is
             // reset, the acceptor-down answer the pool is specified to give.
-            let proxy_sock = switch_sock.with_file_name("gvproxy-bep.sock");
+            let proxy_sock = switch_sock.with_file_name(paths::BEP_LISTENER_FILE);
             // MINVMD_BEP_STUB is the e2e lane's flag and nothing else's: it
             // is what puts a stand-in acceptor at the path the wire names,
             // so the lane can read what a delivery presents — and the bind
@@ -2233,19 +2233,32 @@ struct BepWatch {
     on_listening: Option<OnListening>,
 }
 
-/// What the watcher runs when the proxy starts to listen.
-type OnListening = Box<dyn Fn() + Send + 'static>;
+/// What the watcher runs when the proxy starts to listen. It gets the flag
+/// that says whether the proxy still listens.
+type OnListening = Box<dyn Fn(std::sync::Arc<std::sync::atomic::AtomicBool>) + Send + 'static>;
 
 /// The hook that names the boxes of `boxes` to the proxy each time it starts
 /// to listen (BEP-063, #2617), on a thread of its own so the watcher does
-/// not wait for it.
+/// not wait for it. The list names `listener`, the proxy's listener, as its
+/// owner, so it decides only the boxes this host registered (#4077). The
+/// thread sends the list again until the proxy takes it or stops listening.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
-fn send_live_boxes_on_listening(boxes: crate::box_registry::BoxRegistry) -> OnListening {
-    Box::new(move || {
+fn send_live_boxes_on_listening(
+    boxes: crate::box_registry::BoxRegistry,
+    listener: &std::path::Path,
+) -> OnListening {
+    let owner = listener.to_string_lossy().into_owned();
+    Box::new(move |listening| {
         let boxes = boxes.clone();
+        let owner = owner.clone();
         let spawned = std::thread::Builder::new()
             .name("bep-live-boxes".into())
-            .spawn(move || boxes.send_live_boxes());
+            .spawn(move || {
+                let listening: crate::box_registry::Listening = std::sync::Arc::new(move || {
+                    listening.load(std::sync::atomic::Ordering::SeqCst)
+                });
+                boxes.send_live_boxes(Some(&owner), &listening);
+            });
         if let Err(error) = spawned {
             tracing::warn!(
                 %error,
@@ -2537,7 +2550,7 @@ fn watch_bep(mut child: std::process::Child, watch: &BepWatch) {
                 if bound != watch.listening.swap(bound, Ordering::SeqCst) {
                     tracing::debug!(pid, listening = bound, "box egress proxy listener");
                     if bound && let Some(on_listening) = &watch.on_listening {
-                        on_listening();
+                        on_listening(std::sync::Arc::clone(&watch.listening));
                     }
                 }
             }
@@ -2579,7 +2592,7 @@ fn start_bep_proxy(
         return None;
     };
     let log = listener.with_file_name(BEP_LOG_FILE);
-    let on_listening = send_live_boxes_on_listening(boxes.clone());
+    let on_listening = send_live_boxes_on_listening(boxes.clone(), listener);
     match BepProxy::spawn(&binary, listener, token, &log, Some(on_listening)) {
         Ok(proxy) => {
             tracing::info!(
@@ -5198,6 +5211,15 @@ mod tests {
         );
         #[cfg(target_os = "linux")]
         {
+            // A minimal box's procfs has no `/proc/net/tcp`, so the fake
+            // procfs below cannot copy the real socket table.
+            if std::env::var_os("MINIMAL_SESSION_NAME").is_some() {
+                eprintln!(
+                    "skipping the procfs half of port_holder_is_none_when_the_lookup_fails: \
+                     this suite runs inside a minimal box, which has no /proc/net/tcp"
+                );
+                return;
+            }
             // The listener is visible in the tables, but no process's fds
             // are readable: the host would not name the holder.
             let proc = tempfile::tempdir().expect("a fake procfs");
@@ -6311,7 +6333,7 @@ mod tests {
             stale: None,
             log: dir.path().join(super::BEP_LOG_FILE),
             log_from: 0,
-            on_listening: Some(super::send_live_boxes_on_listening(registry)),
+            on_listening: Some(super::send_live_boxes_on_listening(registry, &listener)),
         };
         let stop = std::sync::Arc::clone(&watch.stop);
         let watcher =
@@ -6329,7 +6351,11 @@ mod tests {
         (&stream).write_all(b"{\"ok\":true}\n").unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-            serde_json::json!({"op": "live_boxes", "box_ids": expected})
+            serde_json::json!({
+                "op": "live_boxes",
+                "box_ids": expected,
+                "owner": listener.to_string_lossy(),
+            })
         );
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);

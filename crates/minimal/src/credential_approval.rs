@@ -275,6 +275,9 @@ fn main_worktree_root(root: &Path) -> Option<PathBuf> {
     Some(main_top.join(below))
 }
 
+/// A function that puts a question to the person and returns the answer.
+pub type Ask<'a> = &'a mut dyn FnMut(&Question) -> anyhow::Result<Answer>;
+
 /// What the person answers at the question (BEP-108).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
@@ -294,6 +297,10 @@ pub struct Question {
     /// Whether the person can have the answer remembered. Not under a rule
     /// that asks at every creation, and not for a root that no rule can name.
     pub can_remember: bool,
+    /// Whether a yes is remembered as a no can be: for a box that ends with
+    /// its run, where an answer for this box alone would be asked again at
+    /// the next run. Only where [`Self::can_remember`].
+    pub keeps_approval: bool,
 }
 
 /// The tables that decide, and the place a remembered answer goes.
@@ -306,6 +313,10 @@ pub struct Tables<'a> {
     pub policy_path: &'a Path,
     /// The organization configuration, for a refusal's words.
     pub organization_path: &'a Path,
+    /// Whether the box ends with its run, so a yes at the question is
+    /// remembered: each run starts a new box, and a yes for one box would
+    /// be asked again at the next run.
+    pub keeps_approval: bool,
 }
 
 /// The credential in words, for a question and a refusal. `widened` says a
@@ -535,6 +546,50 @@ fn by(source: &Source, tables: &Tables<'_>) -> String {
     }
 }
 
+/// The GitHub sign-in as a credential rule names it: the whole sign-in,
+/// `mode = "user"` with the scope `github:user-token`.
+#[must_use]
+pub fn github_sign_in() -> Credential {
+    Credential::Broker {
+        mode: "user".to_owned(),
+        scopes: vec!["github:user-token".to_owned()],
+    }
+}
+
+/// The decision that `tables` give `credential` for `project`, as
+/// [`approve`] decides it.
+#[must_use]
+pub fn decision_for(credential: &Credential, project: &Project, tables: &Tables<'_>) -> Decision {
+    let place_user = tables.policy_path.display().to_string();
+    let place_org = tables.organization_path.display().to_string();
+    let table_list = [
+        Table {
+            place: &place_user,
+            rules: tables.user,
+        },
+        Table {
+            place: &place_org,
+            rules: tables.organization,
+        },
+    ];
+    decide(&table_list, credential, project)
+}
+
+/// Who gave a decision from `source`, in words: a rule, a default, or the
+/// user policy file when nothing speaks.
+#[must_use]
+pub fn decided_by(source: &Source, tables: &Tables<'_>) -> String {
+    by(source, tables)
+}
+
+/// Whether a rule can name the root of `project`: one exact path, with none
+/// of the characters a rule reads as a pattern (BEP-106).
+#[must_use]
+pub fn rule_can_name(project: &Project) -> bool {
+    let root = project.main_root.as_ref().unwrap_or(&project.root);
+    boxes::credential_rules::resolve_project(&root.display().to_string(), Path::new("/")).is_some()
+}
+
 /// Approve every credential of `secrets` for `project`, or refuse the
 /// creation (BEP-105, BEP-107, BEP-108).
 ///
@@ -589,9 +644,7 @@ pub fn approve(
     }
     let shown_root = project.main_root.as_ref().unwrap_or(&project.root);
     // A rule can name a root only when it is one exact path (BEP-106).
-    let nameable =
-        boxes::credential_rules::resolve_project(&shown_root.display().to_string(), Path::new("/"))
-            .is_some();
+    let nameable = rule_can_name(project);
     let asker_of = |variables: &[String]| -> Asker {
         let mut found = Asker::default();
         for variable in variables {
@@ -655,6 +708,7 @@ pub fn approve(
         let asker = asker_of(variables);
         let rule_asks = matches!(decision.source, Source::Rule { .. });
         let can_remember = nameable && !rule_asks;
+        let keeps_approval = can_remember && tables.keeps_approval;
         let holds = format!(
             "The credential{} {}",
             if variables.len() == 1 { "" } else { "s" },
@@ -699,6 +753,13 @@ pub fn approve(
                 "The project path holds one of the characters * ? [ { or \\, which a rule \
                  cannot name, so min cannot remember an answer for it."
                     .to_owned()
+            } else if keeps_approval {
+                format!(
+                    "This box ends with its run, so a yes applies to later runs and creations \
+                     in {} for this credential, and min writes it to {}.",
+                    shown_root.display(),
+                    tables.policy_path.display()
+                )
             } else {
                 format!(
                     "A remembered answer applies to later creations in {} for this credential, \
@@ -708,9 +769,10 @@ pub fn approve(
                 )
             },
             can_remember,
+            keeps_approval,
         };
         let answer = ask(&question)?;
-        if answer.remember && can_remember {
+        if can_remember && (answer.remember || (keeps_approval && answer.approve)) {
             let rule = remembered_rule(project, credential, answer.approve);
             if let Err(e) = write_rule(tables.policy_path, &rule) {
                 // The answer holds for this creation, and the lines to add
@@ -740,16 +802,7 @@ pub fn ask_at_terminal(question: &Question) -> anyhow::Result<Answer> {
     use anyhow::Context as _;
     eprintln!("{}", question.text);
     eprintln!("{}", question.remember_text);
-    let all = [
-        ("No", false, false),
-        ("No, and remember", false, true),
-        ("Yes, for this box only", true, false),
-        ("Yes, and remember", true, true),
-    ];
-    let choices: Vec<(&str, bool, bool)> = all
-        .into_iter()
-        .filter(|(_, _, remember)| question.can_remember || !remember)
-        .collect();
+    let choices = answer_choices(question);
     let picked = inquire::Select::new(
         "Approve this credential?",
         choices.iter().map(|c| c.0).collect(),
@@ -761,6 +814,23 @@ pub fn ask_at_terminal(question: &Question) -> anyhow::Result<Answer> {
         .copied()
         .context("the terminal gave an answer that is not a choice")?;
     Ok(Answer { approve, remember })
+}
+
+/// The choices the question offers, each with its label, whether it
+/// approves and whether it is remembered. "No" comes first. A question with
+/// no place to keep an answer offers no remembered choice, and one that
+/// keeps a yes offers no yes for this box only.
+fn answer_choices(question: &Question) -> Vec<(&'static str, bool, bool)> {
+    [
+        ("No", false, false),
+        ("No, and remember", false, true),
+        ("Yes, for this box only", true, false),
+        ("Yes, and remember", true, true),
+    ]
+    .into_iter()
+    .filter(|(_, _, remember)| question.can_remember || !remember)
+    .filter(|(_, approve, remember)| !(question.keeps_approval && *approve && !remember))
+    .collect()
 }
 
 /// Report a remembered answer that was not saved: the lines to add, on
@@ -840,6 +910,7 @@ mod tests {
                 organization: &self.organization,
                 policy_path: &self.policy,
                 organization_path: &self.org,
+                keeps_approval: false,
             }
         }
 
@@ -942,6 +1013,7 @@ mod tests {
             organization: &organization,
             policy_path: &f.policy,
             organization_path: &f.org,
+            keeps_approval: false,
         };
         approve(
             &secrets(),
@@ -953,6 +1025,88 @@ mod tests {
             &mut |_, _| {},
         )
         .unwrap();
+    }
+
+    /// A box that ends with its run keeps a yes as the same rule a
+    /// remembered yes writes, so the next run, with no terminal, asks
+    /// nothing. Its question offers no yes for this box only.
+    #[test]
+    fn a_run_keeps_its_approval_for_the_next_run() {
+        let f = Fixture::new("", "");
+        let tables = Tables {
+            keeps_approval: true,
+            ..f.tables()
+        };
+        let mut asked = Vec::new();
+        approve(
+            &secrets(),
+            &project("/work/app"),
+            &tables,
+            None,
+            &std::collections::BTreeMap::new(),
+            &mut |q| {
+                asked.push(q.clone());
+                Ok(YES)
+            },
+            &mut |_, _| panic!("the file is writable"),
+        )
+        .unwrap();
+        let [question] = asked.as_slice() else {
+            panic!("one question: {asked:?}");
+        };
+        assert!(question.keeps_approval);
+        assert!(
+            question
+                .remember_text
+                .starts_with("This box ends with its run, so a yes applies to later runs"),
+            "{}",
+            question.remember_text
+        );
+        let labels: Vec<&str> = answer_choices(question).iter().map(|c| c.0).collect();
+        assert_eq!(labels, ["No", "No, and remember", "Yes, and remember"]);
+        let written = std::fs::read_to_string(&f.policy).unwrap();
+        assert!(written.contains("project = \"/work/app\""), "{written}");
+        assert!(written.contains("action = \"allow\""), "{written}");
+        let (user, organization) = read_tables(&f.policy, &f.org, Path::new("/home/me")).unwrap();
+        approve(
+            &secrets(),
+            &project("/work/app"),
+            &Tables {
+                user: &user,
+                organization: &organization,
+                policy_path: &f.policy,
+                organization_path: &f.org,
+                keeps_approval: false,
+            },
+            Some(CannotAsk::NoTerminal),
+            &std::collections::BTreeMap::new(),
+            &mut |_| panic!("asked again"),
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        // A plain no is not kept.
+        let f = Fixture::new("", "");
+        let tables = Tables {
+            keeps_approval: true,
+            ..f.tables()
+        };
+        approve(
+            &secrets(),
+            &project("/work/app"),
+            &tables,
+            None,
+            &std::collections::BTreeMap::new(),
+            &mut |_| {
+                Ok(Answer {
+                    approve: false,
+                    remember: false,
+                })
+            },
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(!f.policy.exists());
     }
 
     #[test]
@@ -1055,6 +1209,31 @@ mod tests {
                 scopes: vec!["github:user-token".into()],
             }
         );
+    }
+
+    /// With no rule, the GitHub sign-in is undecided for a project, and a
+    /// rule for that project decides it, as an approval decides it.
+    #[test]
+    fn decision_for_decides_the_github_sign_in_as_approval_does() {
+        let f = Fixture::new("", "");
+        assert_eq!(
+            decision_for(&github_sign_in(), &project("/work/app"), &f.tables()).action,
+            CredentialAction::Ask
+        );
+        let allow = "[credential-rules]\nrules = [{ project = \"/work/app\", credential = \
+                     { source = \"broker\", mode = \"user\", scopes = [\"github:user-token\"] }, \
+                     action = \"allow\" }]\n";
+        let f = Fixture::new(allow, "");
+        assert_eq!(
+            decision_for(&github_sign_in(), &project("/work/app"), &f.tables()).action,
+            CredentialAction::Allow
+        );
+        assert_eq!(
+            decision_for(&github_sign_in(), &project("/work/other"), &f.tables()).action,
+            CredentialAction::Ask
+        );
+        assert!(rule_can_name(&project("/work/app")));
+        assert!(!rule_can_name(&project("/work/app[old]")));
     }
 
     #[test]

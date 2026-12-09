@@ -230,6 +230,12 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// [`Launched::start_gate`] and [`Self::attach`].
     start_gate: Option<sandbox::StartGate>,
 
+    /// A program's gate, still shut ([`Launched::program_gate`]), until the
+    /// box actor asks for it to open ([`HostHandle::release_program`]).
+    /// Declared after `process`, so a host that ends first reaps the box
+    /// before the gate drops.
+    program_gate: Option<sandbox::StartGate>,
+
     // The session's display name, handed to each binding so the shell-exit
     // prompt's save-then-delete lane can name its archive.
     session_name: String,
@@ -1046,14 +1052,11 @@ pub(crate) fn launch_proxy_env(
     subnet: switch::SwitchSubnet,
     host: paths::HostKind,
 ) -> Vec<(String, String)> {
-    use boxes::core::bep::Steering;
     let Some(upstream) = record.policy.credentialed_upstream.as_ref() else {
         return Vec::new();
     };
     let bep = &upstream.bep;
-    let steered =
-        matches!(bep.resolved_steering(), Steering::ProxyEnv | Steering::Both) || bep.proxy_env;
-    if !steered || !boxes::CredentialedUpstream::in_effect(record.network, host) {
+    if !bep.steers_proxy_env() || !boxes::CredentialedUpstream::in_effect(record.network, host) {
         return Vec::new();
     }
     let proxy = format!(
@@ -1067,11 +1070,12 @@ pub(crate) fn launch_proxy_env(
         .chain(bep.no_proxy.iter().cloned())
         .collect::<Vec<_>>()
         .join(",");
+    let [https, http, no, node] = boxes::core::bep::PROXY_ENV_VARIABLES;
     vec![
-        ("HTTPS_PROXY".to_string(), proxy.clone()),
-        ("HTTP_PROXY".to_string(), proxy),
-        ("NO_PROXY".to_string(), no_proxy),
-        ("NODE_USE_ENV_PROXY".to_string(), "1".to_string()),
+        (https.to_string(), proxy.clone()),
+        (http.to_string(), proxy),
+        (no.to_string(), no_proxy),
+        (node.to_string(), "1".to_string()),
     ]
 }
 
@@ -1476,6 +1480,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             host_ip_enforcement,
             listen_plan,
             start_gate,
+            program_gate,
             pipes,
         } = launched?;
 
@@ -1523,15 +1528,29 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         );
 
         let (remote_tx, remote_rx) = mpsc::channel(4);
-        let master = {
+        let io = (|| {
             set_nonblocking(master.as_raw_fd())?;
             let file = unsafe { std::fs::File::from_raw_fd(master.into_raw_fd()) };
             // SAFETY: the `AsyncFd` owns `file` for its whole life, and nothing
             // reaches the `File` through it to close or replace its fd, so the
             // fd stays open and names the same PTY master until it is dropped.
-            unsafe { AsyncFd::register(file) }?
+            let master = unsafe { AsyncFd::register(file) }?;
+            let pipes = pipes.map(HostPipes::new).transpose()?;
+            Ok::<_, std::io::Error>((master, pipes))
+        })();
+        let (master, pipes) = match io {
+            Ok(io) => io,
+            Err(e) => {
+                // A program still at its gate must not leave it: the box is
+                // killed and reaped here, before the gate drops (#4184). The
+                // process's own drop kills nothing for a box with no leaf.
+                let mut process = process;
+                let _ = process.kill();
+                let _ = process.wait();
+                drop(program_gate);
+                return Err(e);
+            }
         };
-        let pipes = pipes.map(HostPipes::new).transpose()?;
 
         let mut host = Host {
             receiver,
@@ -1584,6 +1603,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             seal_injection,
             leaf,
             start_gate,
+            program_gate,
             chord_matcher: ChordMatcher::new(SessionKeys::default()),
             chord_flush_deadline: None,
             guard,
@@ -2164,6 +2184,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     }
                     Message::GetAttrs(s) => {
                         let _ = s.send(self.attrs.clone());
+                    }
+                    Message::ReleaseProgram(s) => {
+                        if let Some(gate) = self.program_gate.take() {
+                            gate.release();
+                        }
+                        let _ = s.send(());
                     }
                     Message::GetScreen(s) => {
                         let _ = s.send(self.screen_snapshot());

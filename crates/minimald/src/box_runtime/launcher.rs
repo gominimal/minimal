@@ -163,6 +163,10 @@ pub(crate) struct LaunchSpec {
     pub(crate) for_hooks: bool,
 }
 
+/// The status a run's first process exits with when a setup step before
+/// the exec of its program fails ([`LaunchSpec::unstarted_program_code`]).
+pub(crate) const UNSTARTED_RUN_CODE: i32 = 125;
+
 /// Whether a launch in `mode` places the box in a classifier leaf. Only a
 /// host-address box is placed: a none box has no traffic to decide, and an
 /// own-IP box runs in a network namespace of its own, with its verdict on
@@ -203,6 +207,27 @@ impl LaunchEntrypoint {
     }
 }
 
+/// Whether a launch holds its program at a start gate until the launch
+/// releases it: a host-address box's until its PID namespace is recorded
+/// (NET-070), and a program the spec names until the box is wired onto the
+/// switch (#4184). A launch for hooks holds its shell at a gate of its own.
+pub(crate) fn gates_program_start(
+    network_mode: NetworkMode,
+    entrypoint: &LaunchEntrypoint,
+    for_hooks: bool,
+) -> bool {
+    !for_hooks
+        && (matches!(network_mode, NetworkMode::HostNet) || releases_after_attach(entrypoint))
+}
+
+/// Whether the launch's gate opens only once the box is wired onto the
+/// switch (#4184): for a program the spec names, which starts at the spawn
+/// and may connect at once. A shell's gate opens before the attach, as it
+/// waits for an attach of its own before anything runs in it.
+pub(crate) fn releases_after_attach(entrypoint: &LaunchEntrypoint) -> bool {
+    matches!(entrypoint, LaunchEntrypoint::Argv { .. })
+}
+
 impl LaunchSpec {
     /// The one place a launch decides its box's first process (T42):
     ///
@@ -223,6 +248,10 @@ impl LaunchSpec {
         };
         match &spec.entrypoint {
             mfile::spec::Entrypoint::Shell => Ok(LaunchEntrypoint::Shell),
+            mfile::spec::Entrypoint::Unstartable => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the box's settings name no command this release can start",
+            )),
             mfile::spec::Entrypoint::Exec(_) if self.for_hooks => Ok(LaunchEntrypoint::Shell),
             mfile::spec::Entrypoint::Exec(argv) => {
                 let Some((program, args)) = argv.split_first() else {
@@ -245,7 +274,175 @@ impl LaunchSpec {
     }
 }
 
+/// The refusal of a launch whose spec's state key gives no durable `/state`
+/// directory. It reads as a clause, so a refusal can follow "because" with
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StateDirRefused {
+    key: String,
+    error: mctx::StateKeyDirError,
+}
+
+impl StateDirRefused {
+    /// The `StateDirRefused` that `err` carries, if any.
+    pub(crate) fn of(err: &io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(key: &str, error: mctx::StateKeyDirError) -> Self {
+        Self {
+            key: key.to_string(),
+            error,
+        }
+    }
+}
+
+impl std::fmt::Display for StateDirRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = &self.key;
+        match &self.error {
+            mctx::StateKeyDirError::NotOneName(reason) => write!(
+                f,
+                "its state key {key:?} is not one directory name: {reason}. Set `state_key` in \
+                 minimal.toml to one directory name, such as \"dev\""
+            ),
+            mctx::StateKeyDirError::Unusable(reason) => write!(
+                f,
+                "the state directory for its state key {key:?} cannot be used: {reason}. Check \
+                 that path for a symlink or a permission problem"
+            ),
+            mctx::StateKeyDirError::NoLocation => write!(
+                f,
+                "the project's minimal.toml has no location on disk, so its state key {key:?} \
+                 has no state directory"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StateDirRefused {}
+
 impl LaunchSpec {
+    /// The directory backing the box's `/state` and its in-box package
+    /// state: the durable directory of the spec's `state_key` when the spec
+    /// names a non-empty one, else `cache`, the box's own cache directory.
+    /// `ctx` is the project's context, which re-validates the key as one
+    /// directory name under the daemon's state base.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` carrying a [`StateDirRefused`] when the key does not
+    /// resolve to a directory under the state base.
+    pub(crate) fn state_base(
+        &self,
+        ctx: &mctx::Context,
+        cache: paths::DaemonAbsPath,
+    ) -> io::Result<paths::DaemonAbsPath> {
+        let Some(spec) = self.spec.as_deref() else {
+            return Ok(cache);
+        };
+        let Some(key) = spec.state_key.as_deref().filter(|key| !key.is_empty()) else {
+            return Ok(cache);
+        };
+        let dir = ctx.state_key_dir(key).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                StateDirRefused {
+                    key: key.to_string(),
+                    error,
+                },
+            )
+        })?;
+        camino::Utf8PathBuf::try_from(dir)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+            .and_then(|dir| {
+                paths::DaemonAbsPath::try_new(dir)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+            })
+    }
+}
+
+/// The refusal of a task box's launch whose task declares a patch entry
+/// that is not under `~/` (inbox#602). It prints as
+/// [`crate::task_patches::refuse_patches_outside_home`] words it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskPatchRefused(pub(crate) String);
+
+impl TaskPatchRefused {
+    /// The `TaskPatchRefused` that `err` carries, if any.
+    pub(crate) fn of(err: &io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+}
+
+impl std::fmt::Display for TaskPatchRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TaskPatchRefused {}
+
+impl LaunchSpec {
+    /// The task's own `patch` table that a launch of a run's box mounts for
+    /// its first process, with the task's name: the table of the task the
+    /// spec's entry names, as the box's `minimal.toml` declares it, in
+    /// either spelling (`patch` or `patches`). `None` for a launch that
+    /// starts the shell, a box whose entrypoint is not a run, whatever its
+    /// Box Type, and a task with no patch entry.
+    ///
+    /// The box's copy of the file is one anything in the box can edit, and
+    /// no policy judged the task's patches, so an entry that is not under
+    /// `~/`, the box's home, is refused (inbox#602).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` carrying a [`TaskPatchRefused`] for such an entry.
+    pub(crate) fn task_patch(
+        &self,
+        ctx: &mctx::Context,
+        entrypoint: &LaunchEntrypoint,
+    ) -> io::Result<Option<(String, mfile::EnvPatches)>> {
+        if !matches!(entrypoint, LaunchEntrypoint::Argv { .. }) {
+            return Ok(None);
+        }
+        let Some(spec) = self.spec.as_deref() else {
+            return Ok(None);
+        };
+        if crate::box_actor::entry_run_as_entrypoint(spec).is_none() {
+            return Ok(None);
+        }
+        let Some(task) = ctx.minimal_file().task(&spec.entry) else {
+            return Ok(None);
+        };
+        if task.patch.dir.is_empty() && task.patch.file.is_empty() {
+            return Ok(None);
+        }
+        crate::task_patches::refuse_patches_outside_home(&spec.entry, &task.patch).map_err(
+            |refusal| io::Error::new(io::ErrorKind::InvalidInput, TaskPatchRefused(refusal)),
+        )?;
+        Ok(Some((spec.entry.clone(), task.patch)))
+    }
+}
+
+impl LaunchSpec {
+    /// The status the box's first process exits with when a setup step
+    /// before the exec of its program fails, for a box whose argv
+    /// entrypoint is a run that the box ends with: 125, a run's start that
+    /// failed. `None` keeps the sandbox's own status for every other
+    /// launch. A failed exec exits 127 or 126 whatever this says
+    /// ([`sandbox::exec_failure_code`]).
+    pub(crate) fn unstarted_program_code(&self, entrypoint: &LaunchEntrypoint) -> Option<i32> {
+        let runs = matches!(entrypoint, LaunchEntrypoint::Argv { .. })
+            && self
+                .spec
+                .as_deref()
+                .and_then(crate::box_actor::entry_run_as_entrypoint)
+                .is_some();
+        runs.then_some(UNSTARTED_RUN_CODE)
+    }
+
     /// Whether `entrypoint` runs on three pipes, not on the box's terminal:
     /// an argv entrypoint of a box whose spec does not set
     /// `io.pty_enabled`. Such a box speaks the pipeline contract, so a task
@@ -358,6 +555,11 @@ pub(crate) struct Launched<P, G> {
     /// down explicitly via [`sandbox::NetGuard::teardown`] at session end.
     /// `None` for `HostNet`/`NoNet` and for the plain mock.
     pub(super) net_guard: Option<Box<dyn sandbox::NetGuard>>,
+    /// The gate a program the spec names waits at, still shut (#4184): the
+    /// box actor opens it once the box's Box Egress Proxy lane is admitted,
+    /// after the launch returns, so the program's first connection finds
+    /// the lane in place. `None` for a shell, whose gate the launch opened.
+    pub(super) program_gate: Option<sandbox::StartGate>,
     /// Path of the session PTY's slave side, so hooks can open the
     /// terminal briefly rather than the host retaining a descriptor.
     pub(super) tty_path: std::path::PathBuf,
@@ -643,9 +845,8 @@ pub(crate) const ATTACH_ENV_JSON: &str =
 /// Trigger half of the launcher-baseline orientation banner: evaluates the
 /// [`BASELINE_MOTD`] payload at the first interactive prompt, then unsets
 /// both vars so the banner prints exactly once and never for
-/// non-interactive commands. Identical to the MOTD recipe the built-in
-/// `default` loadout ships and `docs/reference/loadouts.md` ("Vars in the
-/// attach shell") documents.
+/// non-interactive commands. Identical to the MOTD recipe that
+/// `docs/reference/loadouts.md` ("Vars in the attach shell") documents.
 ///
 /// It carries nothing but the banner. The per-attach environment is refreshed
 /// by the shell hooks the daemon installs into the rootfs (`crate::env`),
@@ -674,14 +875,16 @@ pub(super) const SESSION_WORKSPACE_ROOT: &str = constcat::concat!("/", sandbox::
 /// template tests [`SESSION_WORKSPACE_ROOT`] directly (both mfile
 /// layouts, `minimal.toml` and `.minimal/minimal.toml`) when it prints,
 /// which stays correct across skipped uploads, an in-session `min init`,
-/// and attaches from unrelated host directories. TTY-gated, plain text —
-/// `NO_COLOR`-safe, no box drawing.
+/// and attaches from unrelated host directories. TTY-gated plain text with
+/// no escape sequences, so it renders the same under `NO_COLOR`. It prints
+/// the minimal mark, the orientation lines, and the commands that add and
+/// find packages.
 pub(super) const BASELINE_MOTD: &str = constcat::concat!(
-    r#"[ -t 1 ] && { printf 'minimal · session %s · loadout %s\ndetach: %s' "${MINIMAL_SESSION_NAME:-unnamed}" "${MINIMAL_LOADOUTS:-none}" "${MINIMAL_DETACH_HINT:-ctrl-] then d}"; [ -f "#,
+    r#"[ -t 1 ] && { printf '\n     ████  ████▄\n  ▄▄▄ ▀███▄ ▀███▄\n  ▀███  ▀███  ▀███\n\n'; printf '  minimal · session %s · loadout %s\n  detach: %s' "${MINIMAL_SESSION_NAME:-unnamed}" "${MINIMAL_LOADOUTS:-none}" "${MINIMAL_DETACH_HINT:-ctrl-] then d}"; [ -f "#,
     SESSION_WORKSPACE_ROOT,
     r#"/minimal.toml ] || [ -f "#,
     SESSION_WORKSPACE_ROOT,
-    r#"/.minimal/minimal.toml ] || printf ' · no minimal.toml here — min init to add one'; printf '\n'; }"#,
+    r#"/.minimal/minimal.toml ] || printf ' · no minimal.toml here — min init to add one'; printf '\n\n  Add tools to this box:   min add --box <pkg>\n  Search the registry:     min search <query>\n\n'; }"#,
 );
 
 /// The launcher-baseline environment seeded beneath every other layer of
@@ -690,17 +893,15 @@ pub(super) const BASELINE_MOTD: &str = constcat::concat!(
 /// field carries a display list) and the once-only orientation banner
 /// pair. ALL orientation env is seeded here, daemon-side, from typed
 /// data — none of it rides the user var lane, so user vars and policy
-/// can never collide with it. Sitting on the lowest layer means any
-/// composed `PROMPT_COMMAND` — a user loadout's, or the built-in
-/// default's — overrides the baseline banner cleanly, while the identity
-/// vars stay available for that override to interpolate.
+/// can never collide with it. Sitting on the lowest layer means a
+/// loadout's composed `PROMPT_COMMAND` overrides the baseline banner
+/// cleanly, while the identity vars stay available for that override to
+/// interpolate.
 ///
 /// `loadouts_display` is `None` when the composition carries no display
 /// list (a client that predates the orientation field, or no
-/// composition at all): the var is then left unset so each template's
-/// own `${MINIMAL_LOADOUTS:-…}` fallback renders — the baseline banner
-/// falls back to `none`, the built-in default loadout's MOTD to
-/// `default (built-in)`, each correct for the context it prints in.
+/// composition at all): the var is then left unset so the banner's own
+/// `${MINIMAL_LOADOUTS:-none}` fallback renders.
 pub(super) fn session_baseline_env(
     session_name: &str,
     loadouts_display: Option<&str>,
@@ -759,6 +960,28 @@ pub(super) fn layer_session_env(
         env.insert(k, v);
     }
     env
+}
+
+/// Drops each entrypoint variable whose name the `connection` layer sets: the
+/// proxy variables, the sealed values and the git helper pairs stay the box's,
+/// as they do over a composition variable.
+pub(super) fn without_connection_names(
+    entrypoint: Vec<(String, String)>,
+    connection: &[(String, String)],
+) -> Vec<(String, String)> {
+    entrypoint
+        .into_iter()
+        .filter(|(key, _)| {
+            let set = connection.iter().any(|(name, _)| name == key);
+            if set {
+                tracing::debug!(
+                    variable = %key,
+                    "the box sets this variable for its connection; the run's value is not used"
+                );
+            }
+            !set
+        })
+        .collect()
 }
 
 /// The real [`BoxLauncher`]: evaluates a minimal context into a graph,
@@ -1222,6 +1445,7 @@ impl BoxLauncher for SandboxLauncher {
         // reserves nothing.
         let entrypoint = self.entrypoint()?;
         let on_pipes = self.spec.runs_on_pipes(&entrypoint);
+        let unstarted_code = self.spec.unstarted_program_code(&entrypoint);
         let ctx = self.ctx;
         // Move the session policy out of `self` up front so it can be applied
         // after the switch attach below (the rest of `self` is consumed first).
@@ -1298,6 +1522,12 @@ impl BoxLauncher for SandboxLauncher {
         .await
         .map_err(io::Error::other)?;
         let graph = graph_result.map_err(io::Error::other)?;
+        // Resolved before anything is reserved, so a key the state base
+        // refuses leaves nothing to release.
+        let state_base = self.spec.state_base(&ctx, paths.cache)?;
+        // Read before anything is reserved too: a refused patch entry
+        // leaves nothing to release.
+        let task_patch = self.spec.task_patch(&ctx, &entrypoint)?;
 
         // NET-079: the classifier leaf this host-address box's egress verdict
         // is decided on, decided *before anything is reserved* and before its
@@ -1656,6 +1886,7 @@ impl BoxLauncher for SandboxLauncher {
                  the git credential helper is not set for the grant hosts"
             ),
         }
+        let entrypoint_vars = without_connection_names(entrypoint_vars, &connection);
         let env_vars = layer_session_env(
             session_baseline_env(&name, loadouts_display),
             attach_env.inherited,
@@ -1693,7 +1924,7 @@ impl BoxLauncher for SandboxLauncher {
             // Boxed: inlined, this reaches the cache fetchers' client stack and
             // the launch future's layout overruns rustc's query depth (128).
             let mut env_args =
-                crate::env::EnvArgs::new(name, paths.working, paths.home, paths.cache, session)
+                crate::env::EnvArgs::new(name, paths.working, paths.home, state_base, session)
                     .with_session_id(session_id)
                     .with_packages(packages)
                     .with_resolved_env_vars(env_vars)
@@ -1705,6 +1936,11 @@ impl BoxLauncher for SandboxLauncher {
                     .without_package_attr_wiring()
                     .with_network(plan.clone())
                     .with_username(username);
+            // The task's own `patch` table, for the task the box runs as
+            // its first process.
+            if let Some((task, patch)) = task_patch {
+                env_args = env_args.with_patches(task, patch);
+            }
             // NET-079: the leaf created before this build, so the sandbox
             // binds the tree into the box, joins the box's own first process
             // to the leaf in its pre-exec closure, and names the leaf it
@@ -1732,6 +1968,9 @@ impl BoxLauncher for SandboxLauncher {
             } else {
                 container.set_session_leader();
             }
+            if let Some(code) = unstarted_code {
+                container.set_unstarted_program_code(code);
+            }
             // A launch minted only for hooks holds its shell at the gate: the
             // hooks need the box, not the shell, and the shell's startup —
             // the user's rc files and prompt commands — must not run ahead of
@@ -1748,9 +1987,12 @@ impl BoxLauncher for SandboxLauncher {
             // NET-070: a host-address box's program waits at a gate of its
             // own until the launch records the box's PID namespace, so no
             // connection it opens reaches the hostname proxy unattributed.
-            // A hook launch needs none: its gate holds the program until the
-            // first attach, after the launch returns.
-            let namespace_gate = if matches!(network_mode, NetworkMode::HostNet) && !for_hooks {
+            // A program the spec names waits at it too, until the box is
+            // wired onto the switch (#4184): it starts at the spawn, unlike
+            // a shell, which waits for an attach. A hook launch needs none:
+            // its gate holds the program until the first attach, after the
+            // launch returns.
+            let namespace_gate = if gates_program_start(network_mode, &entrypoint, for_hooks) {
                 Some(
                     env.hold_start(&mut container)
                         .map_err(|e| io::Error::other(format!("start gate: {e}")))?,
@@ -1837,8 +2079,7 @@ impl BoxLauncher for SandboxLauncher {
                 command.env("SHELL", &shell.program);
                 // The session default `PS1` is bash's, so a shell with its
                 // own prompt grammar needs the equivalent in that grammar —
-                // handed the bash one, zsh renders `\[\033[…\]\u@\h` as
-                // literal text. Skipped when the composition set `PS1`: that
+                // handed the bash one, zsh renders `\w\$` as literal text. Skipped when the composition set `PS1`: that
                 // is the user's own prompt, in whatever syntax they meant.
                 if let Some(prompt) = shell.prompt
                     && !composed_prompt
@@ -1922,7 +2163,7 @@ impl BoxLauncher for SandboxLauncher {
         }
         .await;
 
-        let (env, master, process, tty_path, late_notice_fd, start_gate, namespace_gate, pipes) =
+        let (env, master, process, tty_path, late_notice_fd, start_gate, mut namespace_gate, pipes) =
             match build_and_spawn {
                 Ok(parts) => parts,
                 Err(e) => return Err(e),
@@ -1994,7 +2235,14 @@ impl BoxLauncher for SandboxLauncher {
         if matches!(network_mode, NetworkMode::HostNet) {
             require_host_address_box_namespace(session_id, process.get_mut().id())?;
         }
-        if let Some(gate) = namespace_gate {
+        // A shell's gate opens here. A program's gate stays shut through
+        // the attach and goes back with the launch, for the box actor to
+        // open once the box's Box Egress Proxy lane is admitted (#4184).
+        // `namespace_gate` is bound before `process`, so on every way out
+        // below the box is reaped before the gate drops.
+        if !releases_after_attach(&entrypoint)
+            && let Some(gate) = namespace_gate.take()
+        {
             gate.release();
         }
 
@@ -2002,15 +2250,20 @@ impl BoxLauncher for SandboxLauncher {
         // namespace onto the switch; a tap the sandbox layer built travels here
         // inside `Spawned`.
         //
-        // Until this returns, an own-IP PTask's egress isn't up yet, but a shell
-        // PTask never probes the network in this window (the SSH layer dispatches
-        // commands only after `Launched` is returned).
+        // Until this returns, the box's egress isn't up yet, and the Box Egress
+        // Proxy cannot place a connection from it. A shell never probes the
+        // network in this window (the SSH layer dispatches commands only after
+        // `Launched` is returned). A program the spec names, such as a task's
+        // command, stays at its gate past this attach, until the box actor
+        // admits its proxy lane (#4184).
         let net_guard: Option<Box<dyn sandbox::NetGuard>> = {
             let spawned = sandbox::Spawned::from_child(process.get_mut());
             match planned.attach(spawned).await {
                 // The guard owns the release now; it detaches at session end.
                 Ok(guard) => Some(guard),
                 // The release stays with `planned`, which drops on this return.
+                // `process` drops before the gate, so the box is reaped before
+                // its program could leave the gate.
                 Err(e) => return Err(io::Error::other(e)),
             }
         };
@@ -2148,6 +2401,7 @@ impl BoxLauncher for SandboxLauncher {
             // cancelled launch's plan never reaches any host at all.
             listen_plan,
             start_gate,
+            program_gate: namespace_gate,
             pipes,
         })
     }
@@ -2188,6 +2442,15 @@ pub(crate) fn stored_spec(bytes: &[u8]) -> io::Result<mfile::spec::BoxSpec> {
         )));
     }
     Ok(spec)
+}
+
+/// Why a box whose stored spec is [`mfile::spec::Entrypoint::Unstartable`]
+/// cannot start, ending with `rm`, the command that removes it.
+pub(crate) fn unstartable_why(rm: &str) -> String {
+    format!(
+        "It was created by a release before 0.7.0, and its settings name no command \
+         this release can start. Remove it with `{rm}`."
+    )
 }
 
 /// Restarts `record` from `spec` (BOX-025): the network mode, the policy

@@ -17,8 +17,10 @@ use crate::diag;
 /// once, and it names no other command:
 /// `top_level_help_names_every_visible_command` in `tests.rs` holds it to
 /// that. `$computer` is the indented list under "This computer:", the one
-/// part that changes with the `remote-access` feature. `{options}` renders
-/// the short option help for `-h` and the long help for `--help`.
+/// part that changes with the `remote-access` feature. The options are
+/// written out too, one line each, because clap's `{options}` prints the
+/// long help for `--help` and the global options carry long help for the
+/// subcommands. The same test holds the lines to the visible options.
 macro_rules! top_level_help {
     ($computer:literal) => {
         concat!(
@@ -34,11 +36,11 @@ macro_rules! top_level_help {
             "  auth       Sign in to GitHub for your boxes\n",
             "  secret     Store the secrets that boxes use by name\n",
             "  init       Write minimal.toml for this project\n",
-            "  session    Start, attach to and stop session boxes\n",
             "\n",
             "Work with boxes:\n",
             "  ls         List the boxes of every project\n",
             "  box        Create, inspect, stop and remove any box\n",
+            "  session    Start, attach to and stop session boxes\n",
             "  task       Run the project's tasks, each in a box\n",
             "  loadout    List the loadouts that add your tools\n",
             "  net        Forward a box's ports to this computer\n",
@@ -53,12 +55,17 @@ macro_rules! top_level_help {
             $computer,
             "\n",
             "Options:\n",
-            "{options}\n",
+            "  -C, --repo-dir <DIR>    Use DIR as the project\n",
+            "      --provider <NAME>   One of: local, local-minvmd\n",
+            "      --vm <NAME>         Use this named minvmd VM\n",
+            "      --no-input          Fail instead of asking\n",
+            "  -h, --help              Print help\n",
+            "  -V, --version           Print version\n",
             "\n",
             "Examples:\n",
             "  min auth login\n",
-            "  min init\n",
-            "  min session start\n",
+            "  min\n",
+            "  min ls\n",
             "\n",
             "Docs: https://minimal.dev/docs",
         )
@@ -81,7 +88,7 @@ pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
 #[command(name = "min", version = version::VERSION, long_version = version::LONG_VERSION)]
 #[command(about = "min runs your coding agent in a box on this computer.")]
 #[command(help_template = TOP_LEVEL_HELP)]
-#[command(subcommand_required = false)]
+#[command(subcommand_required = false, max_term_width = 100)]
 pub struct Cli {
     // Optional: a bare `min` (no subcommand) routes into a session in a
     // terminal, and prints a read-only state report otherwise — see
@@ -167,6 +174,19 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
         &["ls"],
         Retired::Flag("raw"),
         "`min ls --raw` was removed: list the boxes as JSON with `min ls -o json`",
+    ),
+    (
+        &["session", "list"],
+        Retired::Flag("raw"),
+        "`min session list --raw` was removed: list the session boxes of every project as \
+         JSON with `min session list --all -o json`",
+    ),
+    (
+        // 0.7 had no `min task list`, so its `--raw` was never removed.
+        &["task", "list"],
+        Retired::Flag("raw"),
+        "`min task list` takes no `--raw`: list the boxes as JSON with \
+         `min task list -o json`",
     ),
     (
         &["task", "run"],
@@ -330,7 +350,9 @@ pub enum Command {
     /// start and min box start apply the loadouts you name with --loadout,
     /// else the ones that the default_loadouts key of the [loadouts] table
     /// in config.toml lists. With neither, min applies your loadout named
-    /// default, else the built-in default loadout.
+    /// default, when you have one. When you have no loadout, min writes a
+    /// default loadout first, unless write_default = false is set in the
+    /// [loadouts] table.
     #[command(
         visible_alias = "loadouts",
         after_long_help = "Examples:\n  min loadout list\n  min session start --loadout <name>"
@@ -381,8 +403,18 @@ pub enum Command {
     /// A provider is a kind of host. On Linux, the local provider runs the
     /// daemon on this computer. The local-minvmd provider runs the daemon in
     /// a VM. On macOS, local-minvmd is the only provider. Inside a box, min
-    /// also has the local-box provider. The --provider option picks the
-    /// provider for one command.
+    /// also has the local-box provider.
+    ///
+    /// The --provider option picks the provider for one command. Without
+    /// it, min uses MIN_PROVIDER, then the provider key in config.toml.
+    /// After those, it uses local-minvmd where /dev/kvm opens for you, and
+    /// local where it does not. On macOS, --provider changes nothing.
+    ///
+    /// The --vm option names the minvmd VM to use instead of the default
+    /// one. A named VM keeps its own state directory, socket and in-VM
+    /// daemon, so several VMs can run side by side on this computer. It
+    /// needs the local-minvmd provider. The local provider runs no VMs, so
+    /// it refuses --vm. The name default, or no name, means the default VM.
     #[command(
         visible_alias = "providers",
         after_long_help = "Examples:\n  min provider list\n  min provider list --all"
@@ -414,8 +446,21 @@ pub enum Command {
     ///
     /// min dirs prints the config, state and cache paths, such as
     /// config.toml, the loadouts directory and the daemon logs. It marks
-    /// each path that exists. --config-dir moves the config paths, and
-    /// --minimal-dir moves the state paths.
+    /// each path that exists.
+    ///
+    /// Every min command takes two options that move these directories.
+    ///
+    /// --config-dir <DIR> moves the config paths. min reads config.toml,
+    /// your loadouts and its other settings from the minimal directory
+    /// inside DIR. The default is $XDG_CONFIG_HOME when it is an absolute
+    /// path, else $HOME/.config. macOS uses the same rule, not
+    /// ~/Library/Application Support.
+    ///
+    /// --minimal-dir <DIR> moves the state paths. The box records, the
+    /// provider instances and the rest of min's state live in DIR. The
+    /// default is $XDG_STATE_HOME/minimal when XDG_STATE_HOME is an
+    /// absolute path, else $HOME/.local/state/minimal. Linux and macOS use
+    /// the same rule.
     #[command(after_long_help = "Examples:\n  min dirs\n  min --config-dir ~/minimal-test dirs")]
     Dirs,
     /// Check that no record of the egress audit log was changed
@@ -489,7 +534,7 @@ pub enum Command {
     /// gets the value.
     #[command(
         visible_alias = "secrets",
-        after_long_help = "Examples:\n  min secret set anthropic-api-key --service anthropic-api-key\n  min secret list\n  min secret rm anthropic-api-key"
+        after_long_help = "Examples:\n  min secret set anthropic-api-key\n  min secret list\n  min secret rm anthropic-api-key"
     )]
     Secret(SecretArgs),
     // NET-109: `min login` is the alias for `min auth login`, so it takes
@@ -876,12 +921,14 @@ pub enum BoxCommand {
     /// stopped or exited box, which starts again. --exec attaches to a
     /// command that min box exec -t started.
     Attach(BoxAttachArgs),
-    /// Start a stopped box again and attach this terminal to it
+    /// Start a stopped box again, and attach this terminal to it unless --detach
     ///
     /// It works on a stopped or exited box that has a terminal. The box
     /// starts from the spec it was created with. min refuses a box that is
     /// not stopped or exited. To attach to a running box, use min box
-    /// attach.
+    /// attach. --detach starts the box and returns without attaching, and
+    /// needs no terminal. With --detach, a box that runs already is left as
+    /// it is.
     Resume(BoxResumeArgs),
     /// Create a box from an entry of minimal.toml
     ///
@@ -1184,9 +1231,24 @@ pub struct BoxListArgs {
     /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
+    /// Write the boxes as one JSON array. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
     /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
+}
+
+impl BoxListArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 // BCLI-030: `min session list` and `min task list` are `min box list` for
@@ -1202,9 +1264,24 @@ pub struct TypedBoxListArgs {
     /// Name the box by its name, its id or the start of its id.
     #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
+    /// Write the boxes as one JSON array. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
     /// Write the list as JSON, or as a table with more columns
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
+}
+
+impl TypedBoxListArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 /// The rendering `min box list` writes, beside the table default.
@@ -1293,7 +1370,7 @@ pub struct BoxAttachArgs {
     pub exec: Option<String>,
 }
 
-// BCLI-007, BCLI-009: `min box resume <box>`.
+// BCLI-007, BCLI-009: `min box resume <box> [--detach]`.
 #[derive(Debug, Args)]
 pub struct BoxResumeArgs {
     /// The box: its name, its id or the start of its id
@@ -1301,6 +1378,12 @@ pub struct BoxResumeArgs {
     /// You can also name the box as provider/host/name.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
+    /// Start the box and return without attaching
+    ///
+    /// min needs no terminal, and exits 0 once the box runs. A box that
+    /// runs already is left as it is, and min exits 0.
+    #[arg(long)]
+    pub detach: bool,
 }
 
 // BOX-019 (BCLI-060, BCLI-004): `min box rm <box> [--force]`.
@@ -1379,7 +1462,8 @@ pub struct BoxExecArgs {
 
 /// Why `min box exec` ran no command in the box: `-t` without a terminal
 /// (exit 2), the box is not running or stopped before the command started
-/// (BOX-149, exit 2), its spec turns exec off (BOX-153, exit 5), or the
+/// (BOX-149, exit 2), the box was removed before the command started (exit
+/// 4), its spec turns exec off (BOX-153, exit 5), or the
 /// box's network rules could not be applied to the command (NET-079, exit
 /// 5). `target` is the box as the user named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1396,6 +1480,9 @@ pub enum BoxExecRefusal {
         target: String,
         /// The box's state as its host names it, such as `stopped`.
         state: String,
+        /// The box is stopped or exited and has a terminal, so
+        /// `min box resume --detach` starts it (BCLI-053).
+        resumable: bool,
     },
     /// The box's spec sets `[io] exec_enabled = false`. Exit 5.
     ExecDisabled {
@@ -1410,6 +1497,15 @@ pub enum BoxExecRefusal {
     /// The box stopped after the exec reached it, before the command
     /// started. Exit 2.
     StoppedBeforeStart {
+        /// The box as the user named it.
+        target: String,
+        /// The box is stopped or exited and has a terminal, so
+        /// `min box resume --detach` starts it (BCLI-053).
+        resumable: bool,
+    },
+    /// The box was removed before the command started, as the exec
+    /// raced its removal (#4099). Exit 4.
+    RemovedBeforeStart {
         /// The box as the user named it.
         target: String,
     },
@@ -1432,6 +1528,8 @@ impl BoxExecRefusal {
             Self::NoTerminal { .. } | Self::NotRunning { .. } | Self::StoppedBeforeStart { .. } => {
                 2
             }
+            // The box is gone: not found, as for a box `min box rm` removed.
+            Self::RemovedBeforeStart { .. } => 4,
             Self::ExecDisabled { .. }
             | Self::SpecUnreadable { .. }
             | Self::NetworkRulesNotApplied { .. } => 5,
@@ -1447,6 +1545,7 @@ impl BoxExecRefusal {
             Self::ExecDisabled { .. } => "exec disabled",
             Self::SpecUnreadable { .. } => "spec unreadable",
             Self::StoppedBeforeStart { .. } => "stopped before start",
+            Self::RemovedBeforeStart { .. } => "removed before start",
             Self::NetworkRulesNotApplied { .. } => "network rules not applied",
         }
     }
@@ -1461,11 +1560,19 @@ impl std::fmt::Display for BoxExecRefusal {
                  Stdin is not a terminal. Run `min box exec {target} -- <command>` \
                  without -t, or run it from a terminal."
             ),
-            // BOX-149, BCLI-053: the refusal names the box's state.
-            Self::NotRunning { target, state } => write!(
-                f,
-                "{target} is {state}. Only a running box can run a command."
-            ),
+            // BOX-149, BCLI-053: the refusal names the box's state, and
+            // the command that starts a box that can resume.
+            Self::NotRunning {
+                target,
+                state,
+                resumable,
+            } => {
+                write!(
+                    f,
+                    "{target} is {state}. Only a running box can run a command."
+                )?;
+                write_resume_hint(f, target, *resumable)
+            }
             Self::ExecDisabled { target } => write!(
                 f,
                 "{target} does not allow exec (its spec sets [io] exec_enabled = false)."
@@ -1474,8 +1581,12 @@ impl std::fmt::Display for BoxExecRefusal {
                 f,
                 "{target} does not allow exec: its spec cannot be read, so exec stays off."
             ),
-            Self::StoppedBeforeStart { target } => {
-                write!(f, "{target} stopped before the command started.")
+            Self::StoppedBeforeStart { target, resumable } => {
+                write!(f, "{target} stopped before the command started.")?;
+                write_resume_hint(f, target, *resumable)
+            }
+            Self::RemovedBeforeStart { target } => {
+                write!(f, "{target} was removed before the command started.")
             }
             Self::NetworkRulesNotApplied { target, cause } => write!(
                 f,
@@ -1488,6 +1599,21 @@ impl std::fmt::Display for BoxExecRefusal {
 }
 
 impl std::error::Error for BoxExecRefusal {}
+
+/// The sentence a `min box exec` refusal for a box that can resume ends
+/// with: the command that starts the box `target` (BCLI-053). Nothing when
+/// the box cannot resume.
+fn write_resume_hint(
+    f: &mut std::fmt::Formatter<'_>,
+    target: &str,
+    resumable: bool,
+) -> std::fmt::Result {
+    if resumable {
+        write!(f, " Run `min box resume --detach {target}` to start it.")
+    } else {
+        Ok(())
+    }
+}
 
 /// A refusal of `min box stop`, `min box logs` or `min box wait` with
 /// `--exec <id>` (BCLI-055, BCLI-056, BCLI-057): the text is not an exec
@@ -1589,6 +1715,20 @@ impl BoxExecTimedOut {
                 "The command in {target} ran for longer than its timeout of {secs}s and was stopped."
             ),
             hint: "Run the command again with a longer --timeout.".to_string(),
+        }
+    }
+
+    /// `min box exec` in `target` with `--timeout`, when the box's host did
+    /// not take the command within `secs` seconds (#4099). The command did
+    /// not start, so the text does not say it ran.
+    #[must_use]
+    pub fn unanswered(target: &str, secs: u64) -> Self {
+        Self {
+            message: format!(
+                "min stopped waiting for {target} after the command's timeout of {secs}s, \
+                 because the box's host did not answer."
+            ),
+            hint: format!("Run `min box show {target}` to see the box."),
         }
     }
 
@@ -1753,8 +1893,7 @@ pub enum LoadoutCommand {
     /// Each row shows a loadout's name and description, and how many
     /// packages, variables and patches it adds. A * marks each loadout
     /// that the default_loadouts key of the [loadouts] table in config.toml
-    /// lists. The built-in default loadout is listed too, unless you have a
-    /// loadout named default. When a loadout does not load, min prints its
+    /// lists. When a loadout does not load, min prints its
     /// error on stderr, lists the other loadouts and exits with an error.
     #[command(visible_alias = "ls")]
     List(LoadoutListArgs),
@@ -2121,42 +2260,42 @@ pub struct MeshJoinArgs {
 // comment into the parent command's long_about, which would replace the
 // top-level `min --help` description with this text.
 #[derive(Debug, Default, Clone, Args)]
+#[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
-    /// Use this directory as the project, not the current directory
+    /// Use DIR as the project
     ///
     /// min takes this directory as the project root and does not look in
     /// the directories above it. Without the flag, min looks for the
     /// project from the current directory up.
-    #[arg(long, short = 'C', global = true)]
+    #[arg(long, short = 'C', global = true, value_name = "DIR")]
     pub repo_dir: Option<PathBuf>,
-    /// Keep min's state in this directory
-    ///
-    /// The box records, the provider instances and the rest of min's state
-    /// live in this directory. The default is $XDG_STATE_HOME/minimal when
-    /// XDG_STATE_HOME is an absolute path, else $HOME/.local/state/minimal.
-    /// Linux and macOS use the same rule.
-    #[arg(long, global = true, hide_short_help = true)]
+    // Left out of every help, as min dirs --help documents it, but not
+    // hidden: clap_complete offers a hidden option only to a typed prefix.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        hide_short_help = true,
+        hide_long_help = true
+    )]
     pub minimal_dir: Option<PathBuf>,
-    /// Read your settings from this directory
-    ///
-    /// min reads config.toml, your loadouts and its other settings from the
-    /// minimal directory inside this one. The default is $XDG_CONFIG_HOME
-    /// when it is an absolute path, else $HOME/.config. macOS uses the same
-    /// rule, not ~/Library/Application Support.
-    #[arg(long, global = true, hide_short_help = true)]
+    // Left out of every help, as min dirs --help documents it, but not
+    // hidden: clap_complete offers a hidden option only to a typed prefix.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        hide_short_help = true,
+        hide_long_help = true
+    )]
     pub config_dir: Option<PathBuf>,
-    /// Choose the provider that runs your boxes
-    ///
-    /// On Linux, local runs minimald on this computer, and local-minvmd runs
-    /// it in the minvmd microVM. Without this flag, min uses MIN_PROVIDER,
-    /// then the provider key in config.toml. After those, it uses
-    /// local-minvmd where /dev/kvm opens for you, and local where it does
-    /// not. On macOS minvmd is the only provider, so the flag changes
-    /// nothing there. min provider list --all lists the providers on this
-    /// computer.
-    #[arg(long, global = true, value_name = "PROVIDER")]
+    /// One of: local, local-minvmd
+    #[arg(long, global = true, value_name = "NAME", hide_possible_values = true)]
     pub provider: Option<Provider>,
-    /// Fail with the choices instead of asking you to pick
+    /// Use this named minvmd VM
+    #[arg(long, global = true, value_name = "NAME")]
+    pub vm: Option<String>,
+    /// Fail instead of asking
     ///
     /// When a command needs you to pick, it prints the choices and fails
     /// instead of opening a picker. min session attach does this when you
@@ -2164,15 +2303,6 @@ pub struct GlobalArgs {
     /// flag when stdin or stdout is not a terminal.
     #[arg(long, global = true, default_value_t = false)]
     pub no_input: bool,
-    /// Use this named minvmd VM, not the default one
-    ///
-    /// A named VM keeps its own state directory, socket and in-VM daemon,
-    /// so several VMs can run side by side on this computer. It needs the
-    /// local-minvmd provider. The local provider runs no VMs, so it refuses
-    /// this flag. The name default, or no name, means the default
-    /// VM.
-    #[arg(long, global = true, value_name = "NAME")]
-    pub vm: Option<String>,
 }
 
 impl GlobalArgs {
@@ -2911,18 +3041,6 @@ pub struct InitArgs {
     /// It does what min init NAME --type task does.
     #[arg(long, value_name = "NAME")]
     pub task: Option<String>,
-    /// Add an agent entry with this name, which min refuses today
-    ///
-    /// min does not support the agent type yet, so it adds nothing and
-    /// exits 3.
-    #[arg(long, value_name = "NAME")]
-    pub agent: Option<String>,
-    /// Add a service entry with this name, which min refuses today
-    ///
-    /// min does not support the service type yet, so it adds nothing and
-    /// exits 3.
-    #[arg(long, value_name = "NAME")]
-    pub service: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -3068,9 +3186,9 @@ pub enum SecretCommand {
     /// Store a secret in the host keychain under a name
     ///
     /// min reads the value from the terminal, or from standard input when it
-    /// is not a terminal. It prints only the name, never the value. With
-    /// --service, or with --authority and a header or field, min also writes
-    /// the secret's rule to config.toml.
+    /// is not a terminal. It prints only the name, never the value. For the
+    /// name of a service of the built-in library, or with --authority and a
+    /// header or field, min also writes the secret's rule to config.toml.
     ///
     /// On macOS, only the Box Egress Proxy reads the stored value without a
     /// prompt. On Linux, the host keychain is Secret Service, where any
@@ -3093,17 +3211,20 @@ pub enum SecretCommand {
     Rm(SecretRmArgs),
 }
 
-/// The long help of `min secret set --service`: each service of the library
-/// that holds a stored secret, with the variable the provider's tools read
-/// it from (gominimal/minimal#3916), so two services with the same
-/// injection form are told apart by their variable.
-fn service_long_help() -> String {
+/// The long help of the name of `min secret set`: a name of the Service
+/// Library gets that service's rule, and each service that holds a stored
+/// secret is listed with the variable the provider's tools read it from
+/// (gominimal/minimal#3916), so two services with the same injection form
+/// are told apart by their variable.
+fn secret_name_long_help() -> String {
     use boxes::core::services::{SERVICE_LIBRARY, ServiceSecret};
     let mut help = String::from(
-        "Write the secret's rule from this service of the built-in library. The rule \
-         copies the service's hosts and the header that carries the secret. An unknown name \
-         lists the services. These services hold a stored secret, each with the variable \
-         that the provider's tools read it from:\n",
+        "The name to store the secret under. Use up to 128 ASCII letters, digits, dots, \
+         underscores and hyphens. The name cannot start with a hyphen. A name of a service of \
+         the built-in library writes that service's rule, which copies the service's hosts \
+         and the header that carries the secret, and takes no --authority, --header, \
+         --prefix or --basic-auth. These services hold a stored secret, each with the \
+         variable that the provider's tools read it from:\n",
     );
     let width = SERVICE_LIBRARY
         .iter()
@@ -3118,66 +3239,13 @@ fn service_long_help() -> String {
     help
 }
 
-/// The parser of the retired `--preset`: it refuses every value, naming
-/// `--service`, so clap exits 2. A preset whose rule a stored-secret service
-/// gives as it was, under the same name or another, names that service. A
-/// sign-in service names `min auth login`, as `--service` does. A service
-/// that gives hosts only names `network.uses` and `--allow-service`, as
-/// `--service` does. Any other
-/// value, and a bare `--preset`, lists the stored-secret services instead:
-/// the old `cloudflare`, `linear` and `sentry` presets sent the secret to
-/// an MCP host, and no service does.
-fn refuse_preset(name: &str) -> Result<String, String> {
-    use boxes::core::services::{self, ServiceSecret};
-    // The old `anthropic` preset sent a bearer token, the form of a Claude
-    // subscription's OAuth token (Karl's owner ruling, 2026-12-02).
-    let lookup = if name == "anthropic" {
-        "anthropic-oauth-token"
-    } else {
-        name
-    };
-    Err(
-        match services::service(lookup).map(|service| service.secret) {
-            Some(ServiceSecret::Store { .. }) => format!(
-                "--preset is replaced by --service. Run the command again with --service {lookup}"
-            ),
-            Some(ServiceSecret::Module { .. }) => format!(
-                "--preset is replaced by --service, and {lookup} is a sign-in, not a stored secret. \
-             Run `min auth login` to sign in"
-            ),
-            // A service that gives hosts only exists, but has no secret.
-            Some(ServiceSecret::None) => format!(
-                "--preset is replaced by --service, and {lookup} gives hosts only, with no \
-                 secret to store. To let a box reach its hosts, add \"{lookup}\" to \
-                 network.uses in minimal.toml, or start the box with --allow-service {lookup}"
-            ),
-            None => {
-                let names = services::SERVICE_LIBRARY
-                    .iter()
-                    .filter(|service| matches!(service.secret, ServiceSecret::Store { .. }))
-                    .map(|service| service.name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let missing = if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(", and there is no service named {name}")
-                };
-                format!(
-                    "--preset is replaced by --service{missing}. Run the command again with \
-                 --service <name>, where <name> is one of: {names}"
-                )
-            }
-        },
-    )
-}
-
 #[derive(Debug, Args)]
 pub struct SecretSetArgs {
     /// The name to store the secret under, such as anthropic-api-key
     ///
     /// Use up to 128 ASCII letters, digits, dots, underscores and hyphens.
     /// The name cannot start with a hyphen.
+    #[arg(long_help = secret_name_long_help())]
     pub id: String,
     /// Keep the secret in this store, keychain by default
     ///
@@ -3195,12 +3263,7 @@ pub struct SecretSetArgs {
     ///
     /// Repeat it for more hosts. min writes the secret's rule to config.toml. Give --header or
     /// --basic-auth with it.
-    #[arg(
-        long,
-        value_name = "HOST[:PORT]",
-        conflicts_with = "service",
-        requires = "form"
-    )]
+    #[arg(long, value_name = "HOST[:PORT]", requires = "form")]
     pub authority: Vec<String>,
     /// Send the secret in this HTTP header
     #[arg(long, value_name = "NAME", group = "form", requires = "authority")]
@@ -3212,26 +3275,6 @@ pub struct SecretSetArgs {
     /// password
     #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Write the secret's rule from this service, such as anthropic-api-key
-    #[arg(
-        long,
-        value_name = "NAME",
-        conflicts_with_all = ["header", "prefix", "basic_auth"],
-        long_help = service_long_help()
-    )]
-    pub service: Option<String>,
-    // `--service` replaced `--preset` of the 0.8 development line. The hidden
-    // flag is here so that `--preset` is a usage error that names `--service`
-    // (gominimal/arch#209), not a generic unknown argument.
-    #[arg(
-        long,
-        value_name = "NAME",
-        hide = true,
-        num_args = 0..=1,
-        default_missing_value = "",
-        value_parser = refuse_preset
-    )]
-    pub preset: Option<String>,
     /// Replace a different rule for this secret without asking
     ///
     /// Without a terminal and without --yes, min refuses to replace the rule

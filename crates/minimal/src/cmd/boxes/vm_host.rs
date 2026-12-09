@@ -3427,10 +3427,12 @@ mod tests {
             attach: false,
             ..bare_activate_args()
         };
-        activate_box(&global, args, false).await.expect(
-            "a flagless activation reaches a session on the backend its kind \
+        activate_box(&global, BoxCreate::session(args, false))
+            .await
+            .expect(
+                "a flagless activation reaches a session on the backend its kind \
              resolves to",
-        );
+            );
 
         // The row: asked for on the VM host the flagless kind resolved to, or
         // not asked for at all — the kind's own answer, never the flag's.
@@ -3501,6 +3503,9 @@ mod tests {
         let global = GlobalArgs {
             provider: Some(Provider::LocalMinvmd),
             minimal_dir: Some(state.path().to_path_buf()),
+            // The loadouts resolve from the test's own config directory, so
+            // nothing is written to the developer's.
+            config_dir: Some(state.path().join("config")),
             no_input: true,
             ..Default::default()
         };
@@ -3512,7 +3517,7 @@ mod tests {
             attach: false,
             ..bare_activate_args()
         };
-        let error = activate_box(&global, args, false)
+        let error = activate_box(&global, BoxCreate::session(args, false))
             .await
             .expect_err("a refused registration ends the activation");
         let rendered = format!("{error:#}");

@@ -278,7 +278,7 @@ impl std::fmt::Display for SpecFileInvalid {
         // printer's `{:#}` shows it once. A refusal that a loadout causes
         // names the loadout, so it does not say that the project's file
         // does not load.
-        if !self.error.is_in_project_file() {
+        if !self.error.is_in_project_file() || self.error.refuses_one_entry() {
             return write!(f, "Cannot show the spec: {}", self.error);
         }
         write!(
@@ -638,6 +638,7 @@ fn project_network(
         flags,
         network.into(),
         &activate.egress,
+        true,
     )?;
     let policy = super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
     tracing::debug!(
@@ -1187,14 +1188,17 @@ fn expand_entry(
         .box_type
         .clone()
         .unwrap_or_else(|| boxes::SESSION_BOX_TYPE.to_owned());
-    // The entry's built-in root picks the task path, never its type's name
-    // (BOX-059, BCLI-090): an entry of a project Box Type that extends
-    // `task` renders as `min task run` and `min box start` create it.
-    let task_rooted = entry.root == Some(boxes::TASK_BOX_TYPE);
+    // The entry's run command picks the run path, never its type's name
+    // (BOX-160, BCLI-090): the spec is the one the verb its run command
+    // selects creates. A spec shows that spec whether or not the verb would
+    // admit the entry (#4175): it is how a person sees why a start or a run
+    // refuses, so it never refuses with the verb's admission itself. An
+    // entry of a type this release creates no box of is still refused, by
+    // the expansion, with the text `min box start` gives it (BOX-063).
+    let task_rooted = entry.sets_run_command();
     let overrides = &args.overrides;
     if task_rooted {
-        // `min box start` refuses these two flags for a task entry, so the
-        // spec refuses them the same way (`StartEntryRefusal::FlagUnsupported`).
+        // The run path takes neither flag, so the spec refuses them.
         let unsupported = [
             (!overrides.ingress.is_empty(), "--ingress"),
             (!overrides.loadout.is_empty(), "--loadout"),
@@ -1204,8 +1208,8 @@ fn expand_entry(
             return Err(crate::InitRefusal {
                 code: 2,
                 message: format!(
-                    "min box spec does not take {flag} for {name}. A box from a task \
-                     entry does not take {flag}. Run min box spec {name} without {flag}.",
+                    "min box spec does not take {flag} for {name}. min box run does not \
+                     take {flag}. Run min box spec {name} without {flag}.",
                     name = entry.name
                 ),
             }
@@ -1264,10 +1268,11 @@ fn expand_entry(
     // BOX-244, BCLI-088: the facts that decide whether a loadout's service
     // fits the box are the creation's, so the render shows what a creation
     // does. The network mode is the one a creation would settle on.
+    let entry_egress =
+        super::box_verbs::project_egress_for(&root, Some(&entry.name), overrides.network)?;
     let early_mode: boxes::NetworkMode = match overrides.network {
         Some(flag) => flag.into(),
-        None if box_type == boxes::TASK_BOX_TYPE => crate::cli::default_network_mode().into(),
-        None => super::box_verbs::project_egress(&root, Some(&entry.name))?
+        None => entry_egress
             .mode
             .unwrap_or_else(|| crate::cli::default_network_mode().into()),
     };
@@ -1280,6 +1285,7 @@ fn expand_entry(
                 .clone(),
         ),
         service_facts: mfile::expand::ServiceFacts::default(),
+        left_out_grants: std::collections::BTreeSet::new(),
     };
     // The store is probed only when a selected loadout names a stored secret.
     let service_facts = super::box_verbs::service_facts_for(
@@ -1289,7 +1295,41 @@ fn expand_entry(
         early_mode,
         None,
         super::box_verbs::selected_need_native_store(&selected),
+        &super::box_verbs::ProxyHost::this_host(),
     );
+    // BEP-104: the GitHub service of the box's own `uses` or a loadout's
+    // gives a grant only where the creation would, so the render shows what
+    // a creation does.
+    let uses: Vec<String> = entry_egress
+        .uses
+        .iter()
+        .cloned()
+        .chain(super::box_verbs::selected_loadout_uses(&selected))
+        .collect();
+    let service_facts = own_uses_facts(
+        service_facts,
+        Some(uses.as_slice()),
+        &bep::signin::HostKeychain,
+    );
+    // BEP-108: a rule that decides the sign-in for the project decides a
+    // loadout's GitHub grant in the render too. An undecided sign-in renders
+    // as approved, because a start at a terminal asks for it.
+    let mut approve = |_: &crate::credential_approval::Question| -> anyhow::Result<_> {
+        Ok(crate::credential_approval::Answer {
+            approve: true,
+            remember: false,
+        })
+    };
+    let service_facts = super::box_verbs::loadout_github_grant(
+        service_facts,
+        global,
+        &root,
+        Some(&entry.name),
+        &entry_egress.uses,
+        &selected,
+        Some(&mut approve),
+    )?
+    .0;
     let selected = crate::SelectedLoadouts {
         service_facts,
         ..selected
@@ -1388,7 +1428,8 @@ fn expand_entry(
     // The tables a refusal names: the layer that set `secrets`, and the
     // layer that set `network.bep`, the table the proxy reads.
     let secrets_table = setting_table(&expansion.report, entry, "secrets", "secrets");
-    let bep_table = setting_table(&expansion.report, entry, "network.bep", "network.bep");
+    let bep_table = super::box_verbs::applies_network_bep(entry)
+        .then(|| setting_table(&expansion.report, entry, "network.bep", "network.bep"));
     for (var, id) in &store_ids {
         if layers.store_rules.contains_key(id) {
             for key in ["authorities", "inject"] {
@@ -1403,122 +1444,81 @@ fn expand_entry(
     // flags, from the functions it calls.
     let network_label = sources.get("network").cloned();
     let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
-    let mut ingress_sources = vec![COMMAND_LINE.to_owned()];
+    let ingress_sources: Vec<String>;
     let none_flag_cleared: bool;
-    let (mode, mode_source, egress, ingress, service_hosts, loadout_items, uses_layer) =
-        if task_rooted {
-            let mut project_egress =
-                super::box_verbs::task_project_egress(&root, &entry.name, overrides.network)?;
-            // BCLI-024: as `min task run` does, `--network none` clears the
-            // egress and the ingress the task's layers set.
-            none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
-                &mut project_egress,
-                overrides.network,
-            );
-            let flags = super::box_verbs::flag_egress(&overrides.egress)?;
-            let mut egress = super::box_verbs::effective_egress(
-                project_egress.policy,
-                flags,
-                overrides.egress.deny_all_egress,
-            );
-            let (mode, source) = match (overrides.network, project_egress.mode) {
-                (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
-                (None, Some(mode)) => (mode, network_source("mode")),
-                (None, None) => (
-                    crate::cli::default_network_mode().into(),
-                    vec![DEFAULT_SOURCE.to_owned()],
-                ),
-            };
-            // gominimal/arch#209: as `min task run` resolves them.
-            super::box_verbs::resolve_services(
-                &project_egress.uses,
-                mode,
-                overrides.egress.deny_all_egress,
-                &mut egress,
-            );
-            (
-                mode,
-                source,
-                egress.policy,
-                None,
-                egress.service_hosts,
-                Vec::new(),
-                project_egress.uses_layer,
-            )
-        } else {
-            let mut activate = crate::ActivateArgs::unflagged();
-            activate.network = overrides.network;
-            activate.ingress.clone_from(&overrides.ingress);
-            activate.egress.clone_from(&overrides.egress);
-            let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
-            let mut project_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
-            // gominimal/arch#200: as the start does, `--network none` drops the
-            // entry's `network.egress` and `network.ingress`.
-            none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
-                &mut project_egress,
-                overrides.network,
-            );
-            // #3238: as `min box start` sends them, the entry's `network.mode`
-            // applies when no `--network` replaces it, and each `--ingress` adds
-            // a mapping after the entry's `network.ingress`.
-            let file_ingress = project_egress.ingress.take();
-            let (mode, source) = match (overrides.network, project_egress.mode) {
-                (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
-                (None, Some(mode)) => (mode, network_source("mode")),
-                (None, None) => (
-                    activate.network_mode().into(),
-                    vec![DEFAULT_SOURCE.to_owned()],
-                ),
-            };
-            let mut ingress_source = Vec::new();
-            if file_ingress.is_some() {
-                ingress_source.extend(network_source("ingress"));
-            }
-            if file_ingress.is_none() || !overrides.ingress.is_empty() {
-                ingress_source.push(COMMAND_LINE.to_owned());
-            }
-            let port_mappings = match file_ingress {
-                Some(file_mappings) => {
-                    super::box_verbs::union_ingress(file_mappings, port_mappings)
-                }
-                None => port_mappings,
-            };
-            let mut egress = super::box_verbs::effective_egress(
-                project_egress.policy,
-                flags,
-                activate.egress.deny_all_egress,
-            );
-            // gominimal/arch#209: as `min box start` resolves them.
-            super::box_verbs::resolve_services(
-                &project_egress.uses,
-                mode,
-                activate.egress.deny_all_egress,
-                &mut egress,
-            );
-            // BOX-240, BOX-241: what the selected loadouts bring, as the start
-            // joins it after the box's own `uses`.
-            super::box_verbs::resolve_loadout_network(
-                &loadout_network,
-                &loadout_services,
-                mode,
-                activate.egress.deny_all_egress,
-                &mut egress,
-            );
-            let service_hosts = std::mem::take(&mut egress.service_hosts);
-            let loadout_items = std::mem::take(&mut egress.loadout_items);
-            let policy =
-                super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
-            ingress_sources = ingress_source;
-            (
-                mode,
-                source,
-                policy.egress,
-                policy.ingress,
-                service_hosts,
-                loadout_items,
-                project_egress.uses_layer,
-            )
+    let (mode, mode_source, egress, ingress, service_hosts, loadout_items, uses_layer) = {
+        let mut activate = crate::ActivateArgs::unflagged();
+        activate.network = overrides.network;
+        activate.ingress.clone_from(&overrides.ingress);
+        activate.egress.clone_from(&overrides.egress);
+        let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
+        let mut project_egress =
+            super::box_verbs::project_egress_for(&root, Some(&entry.name), overrides.network)?;
+        // gominimal/arch#200: as the start does, `--network none` drops the
+        // entry's `network.egress` and `network.ingress`.
+        none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
+            &mut project_egress,
+            overrides.network,
+        );
+        // #3238: as `min box start` sends them, the entry's `network.mode`
+        // applies when no `--network` replaces it, and each `--ingress` adds
+        // a mapping after the entry's `network.ingress`.
+        let file_ingress = project_egress.ingress.take();
+        let (mode, source) = match (overrides.network, project_egress.mode) {
+            (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
+            (None, Some(mode)) => (mode, network_source("mode")),
+            (None, None) => (
+                activate.network_mode().into(),
+                vec![DEFAULT_SOURCE.to_owned()],
+            ),
         };
+        let mut ingress_source = Vec::new();
+        if file_ingress.is_some() {
+            ingress_source.extend(network_source("ingress"));
+        }
+        if file_ingress.is_none() || !overrides.ingress.is_empty() {
+            ingress_source.push(COMMAND_LINE.to_owned());
+        }
+        let port_mappings = match file_ingress {
+            Some(file_mappings) => super::box_verbs::union_ingress(file_mappings, port_mappings),
+            None => port_mappings,
+        };
+        let mut egress = super::box_verbs::effective_egress(
+            project_egress.policy,
+            flags,
+            activate.egress.deny_all_egress,
+        );
+        // gominimal/arch#209: as `min box start` resolves them.
+        super::box_verbs::resolve_services(
+            &project_egress.uses,
+            mode,
+            activate.egress.deny_all_egress,
+            &mut egress,
+        );
+        // BOX-240, BOX-241: what the selected loadouts bring, as the start
+        // joins it after the box's own `uses`.
+        super::box_verbs::resolve_loadout_network(
+            &loadout_network,
+            &loadout_services,
+            mode,
+            activate.egress.deny_all_egress,
+            &mut egress,
+        );
+        let service_hosts = std::mem::take(&mut egress.service_hosts);
+        let loadout_items = std::mem::take(&mut egress.loadout_items);
+        let policy =
+            super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
+        ingress_sources = ingress_source;
+        (
+            mode,
+            source,
+            policy.egress,
+            policy.ingress,
+            service_hosts,
+            loadout_items,
+            project_egress.uses_layer,
+        )
+    };
     // BCLI-088: what a loadout brought and the box left out, with the reason.
     let mut left_out: Vec<LeftOut> = loadout_services
         .iter()
@@ -1776,7 +1776,7 @@ fn expand_entry(
     let mut rows = Vec::new();
     let tables = BepTables {
         secrets: &secrets_table,
-        network_bep: &bep_table,
+        network_bep: bep_table.as_deref(),
     };
     proxy_rows(
         global,
@@ -2220,10 +2220,54 @@ fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String
     }
 }
 
+/// `facts` with the GitHub grant of `uses`, the box's own and its loadouts',
+/// decided as the creation decides it (BEP-104). An entry whose `uses` was
+/// not read takes no GitHub grant, and `keychain` is then not read.
+fn own_uses_facts(
+    facts: mfile::expand::ServiceFacts,
+    uses: Option<&[String]>,
+    keychain: &dyn bep::signin::Keychain,
+) -> mfile::expand::ServiceFacts {
+    match uses {
+        Some(uses) => super::box_verbs::with_github_sign_in(facts, uses, keychain),
+        _ => mfile::expand::ServiceFacts {
+            github_grant: false,
+            ..facts
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use boxes::core::bep::{ActivationRefused, BepRefusal, GrantSource};
+
+    // BEP-104: the render takes the GitHub grant of the box's own `uses` as
+    // the creation does. With a sign-in held, any entry takes it.
+    #[test]
+    fn own_uses_facts_give_the_github_grant_of_the_uses() {
+        use bep::signin::{Completed, Flow, Material, MemoryKeychain, store_sign_in};
+        let keychain = MemoryKeychain::default();
+        store_sign_in(
+            &keychain,
+            &Completed {
+                account: "octocat".into(),
+                flow: Flow::Device,
+                material: Material {
+                    instance: String::new(),
+                    access_token: "ghu_test_token".into(),
+                    refresh_token: "ghr_test_refresh".into(),
+                },
+                token_expires_at: 1_800_003_600,
+                refresh_expires_at: 1_800_086_400,
+            },
+        )
+        .unwrap();
+        let facts = mfile::expand::ServiceFacts::default();
+        let uses = vec!["github".to_string()];
+        assert!(own_uses_facts(facts, Some(&uses), &keychain).github_grant);
+        assert!(!own_uses_facts(facts, None, &keychain).github_grant);
+    }
 
     // #3971: `-o toml` prints a loadout's 0.7-key hints as it reads the
     // loadouts, as the start does. `-o json` and `-o yaml` hold them until

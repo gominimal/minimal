@@ -17,8 +17,12 @@ pub(crate) enum AtRiskState {
     /// since activation. Destroy proceeds without a prompt.
     Clean,
     /// At-risk work, with the rendered listing lines to print above the
-    /// confirm.
-    Dirty(Vec<String>),
+    /// confirm. `files_at_risk` is false when the only work at risk is
+    /// commits that no remote has, so the refusal names commits, not files.
+    Dirty {
+        lines: Vec<String>,
+        files_at_risk: bool,
+    },
     /// The state could not be determined: gate, but without a listing.
     Unknowable,
     /// The daemon tried to check the files and said what failed: gate, and
@@ -70,8 +74,10 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
     /// Cap on listing rows, matching the shell-exit prompt's.
     const ROWS_SHOWN: usize = 10;
     fn push_capped(rows: &[String], out: &mut Vec<String>) {
+        // A row names a file in the box, so its control characters are
+        // escaped before any surface prints it.
         for row in rows.iter().take(ROWS_SHOWN) {
-            out.push(format!("  {row}"));
+            out.push(format!("  {}", escape_controls(row)));
         }
         if rows.len() > ROWS_SHOWN {
             out.push(format!("  ... and {} more", rows.len() - ROWS_SHOWN));
@@ -100,7 +106,10 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
                     "{unpushed_commits} commit{s} not pushed to any remote"
                 ));
             }
-            AtRiskState::Dirty(lines)
+            AtRiskState::Dirty {
+                lines,
+                files_at_risk: !uncommitted.is_empty(),
+            }
         }
         Some(R::ChangedSinceActivation { rows }) => {
             if rows.is_empty() {
@@ -118,7 +127,10 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
                 "{n} {noun} {verb} from activation (may include committed work):"
             )];
             push_capped(&rows, &mut lines);
-            AtRiskState::Dirty(lines)
+            AtRiskState::Dirty {
+                lines,
+                files_at_risk: true,
+            }
         }
     }
 }
@@ -395,8 +407,13 @@ pub struct BoxRunningRefusal {
 enum RmRefusalCause {
     /// The box is running.
     Running,
-    /// The box has changed files, and no person was there to confirm.
-    ChangedFiles,
+    /// The box has work that removing it deletes, and no person was there
+    /// to confirm. Holds the at-risk lines the prompt would have shown, and
+    /// whether any of them is a file rather than only unpushed commits.
+    WorkAtRisk {
+        lines: Vec<String>,
+        files_at_risk: bool,
+    },
     /// The box's files could not be checked, and no person was there to
     /// confirm. Holds what failed, when the daemon said.
     Unchecked(Option<CheckFailure>),
@@ -414,11 +431,20 @@ impl BoxRunningRefusal {
         }
     }
 
-    /// The headless refusal for the box `target`, which has changed files.
-    pub(crate) fn changed_files(target: impl Into<String>) -> Self {
+    /// The headless refusal for the box `target`, which has the work at
+    /// risk that `lines` lists. `files_at_risk` is false when that work is
+    /// only commits that no remote has.
+    pub(crate) fn work_at_risk(
+        target: impl Into<String>,
+        lines: Vec<String>,
+        files_at_risk: bool,
+    ) -> Self {
         Self {
             target: target.into(),
-            cause: RmRefusalCause::ChangedFiles,
+            cause: RmRefusalCause::WorkAtRisk {
+                lines,
+                files_at_risk,
+            },
         }
     }
 
@@ -441,12 +467,26 @@ impl std::fmt::Display for BoxRunningRefusal {
                 "{target} is running. Stop it with min box stop {target}, \
                  or remove it now with min box rm {target} --force."
             ),
-            RmRefusalCause::ChangedFiles => write!(
-                f,
-                "{target} has changed files, so it was not removed. \
-                 Removing it deletes them. \
-                 Run min box rm {target} --force to remove it anyway."
-            ),
+            RmRefusalCause::WorkAtRisk {
+                lines,
+                files_at_risk,
+            } => {
+                // Only unpushed commits: no file has changed, so the
+                // headline names the commits.
+                let what = if *files_at_risk {
+                    "changed files"
+                } else {
+                    "commits not pushed to any remote"
+                };
+                writeln!(
+                    f,
+                    "{target} has {what}, so it was not removed. Removing it deletes them."
+                )?;
+                for line in lines {
+                    writeln!(f, "{line}")?;
+                }
+                write!(f, "Run min box rm {target} --force to remove it anyway.")
+            }
             RmRefusalCause::Unchecked(failure) => {
                 write!(
                     f,
@@ -490,7 +530,7 @@ pub(crate) fn box_rm_request(id: boxes::SessionId, force: bool) -> minimald_rpc:
 
 /// The error for a daemon answer to a verb on the box `target` names. A
 /// box removed after its address resolved is the not-found refusal.
-fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
+pub(crate) fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
     if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
         BoxAddressRefusal::NotFound {
             address: target.to_owned(),
@@ -502,17 +542,32 @@ fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
 }
 
 /// Whether `e`, the error of a oneshot RPC, means the daemon did not
-/// answer: the call timed out, or the connection was lost before a reply.
-/// A refusal or a failure the daemon reported is an answer, and so is a
-/// reply that did not decode, unless the reply was empty.
+/// answer: the call timed out, the connection was lost before a reply, or
+/// the daemon does not serve the RPC ([`rpc_not_served`]). A refusal or a
+/// failure the daemon reported is an answer, and so is a reply that did
+/// not decode, unless the reply was empty.
 pub(crate) fn rpc_unanswered(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
-        if cause.downcast_ref::<russh::Error>().is_some() {
+        if cause.downcast_ref::<russh::Error>().is_some()
+            || cause.downcast_ref::<client::RpcNotServed>().is_some()
+        {
             return true;
         }
         let text = cause.to_string();
         // The client's deadline, and a channel that closed without a byte.
         text.contains(" RPC timed out after ") || text.ends_with("(daemon replied: )")
+    })
+}
+
+/// Whether `e`, the error of a oneshot RPC, means the daemon does not serve
+/// that RPC, as a daemon of an older release does not serve one added after
+/// it: it refused the RPC's subsystem request, or closed the channel without
+/// a byte. A daemon that answers nothing at all, before a deadline, is not
+/// this case.
+pub(crate) fn rpc_not_served(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause.downcast_ref::<client::RpcNotServed>().is_some()
+            || cause.to_string().ends_with("(daemon replied: )")
     })
 }
 
@@ -684,7 +739,7 @@ pub(crate) fn rm_gate(
         Ok(DestroyGate::Confirm) => {
             let unchecked = format!("The files of {target} could not be checked for changes.");
             let lines = match at_risk {
-                AtRiskState::Dirty(lines) => lines.clone(),
+                AtRiskState::Dirty { lines, .. } => lines.clone(),
                 AtRiskState::Unreadable(failure) => vec![unchecked, failure.sentence()],
                 _ => vec![unchecked],
             };
@@ -696,7 +751,10 @@ pub(crate) fn rm_gate(
             }
         }
         Err(_) => Err(match at_risk {
-            AtRiskState::Dirty(_) => BoxRunningRefusal::changed_files(target),
+            AtRiskState::Dirty {
+                lines,
+                files_at_risk,
+            } => BoxRunningRefusal::work_at_risk(target, lines.clone(), *files_at_risk),
             AtRiskState::Unreadable(failure) => {
                 BoxRunningRefusal::unchecked(target, Some(failure.clone()))
             }
@@ -960,7 +1018,8 @@ pub async fn cmd_box_restart(
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = std::io::stdout().lock();
-    let restarted = restart_box_on_hosts(hosts, &mut out, &args.target).await?;
+    let here = command_project_root(global);
+    let restarted = restart_box_on_hosts(hosts, &mut out, &args.target, here.as_ref()).await?;
     // NET-169: a box with no row for its builds gets one here.
     register_missing_build_row(&restarted.host, restarted.box_id).await;
     Ok(())
@@ -973,8 +1032,9 @@ pub(crate) async fn restart_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
     target: &str,
+    here: Option<&paths::HostAbsPath>,
 ) -> Result<ResolvedBox, anyhow::Error> {
-    restart_box_on_hosts_with(hosts, out, target, async |client, request| {
+    restart_box_on_hosts_with(hosts, out, target, here, async |client, request| {
         client
             .oneshot_rpc::<minimald_rpc::RestartBox>(request)
             .await
@@ -988,6 +1048,7 @@ pub(crate) async fn restart_box_on_hosts_with(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
     target: &str,
+    here: Option<&paths::HostAbsPath>,
     send: impl AsyncFnOnce(
         &mut client::Client,
         minimald_rpc::RestartBoxRequest,
@@ -1002,27 +1063,137 @@ pub(crate) async fn restart_box_on_hosts_with(
     let answer = send(&mut client, request)
         .await
         .context("RestartBox RPC failed")?;
-    finish_restart(out, resolved.box_id, target, answer)?;
+    // Only the lifetime refusal names the entry, so only it reads the record.
+    let listed = match &answer {
+        minimald_rpc::Errorable::Ok(minimald_rpc::RestartBoxResponse::Refused(refusal))
+            if refusal.kind == minimald_rpc::RestartRefusalKind::Lifetime =>
+        {
+            box_entry(&mut client, resolved.box_id).await
+        }
+        _ => None,
+    };
+    let hint = RunAgain {
+        entry: listed.as_ref().and_then(|l| l.entry.as_deref()),
+        origin: listed.as_ref().map(|l| l.name_origin).unwrap_or_default(),
+        elsewhere: root_elsewhere(listed.as_ref().and_then(|l| l.project_root.as_ref()), here),
+    };
+    finish_restart(out, resolved.box_id, target, &hint, answer)?;
     Ok(resolved)
+}
+
+/// What a restart refusal's run-again hint is made from.
+struct RunAgain<'a> {
+    entry: Option<&'a str>,
+    origin: boxes::NameOrigin,
+    elsewhere: Option<paths::HostAbsPath>,
 }
 
 /// The daemon's answer to a `RestartBox` request.
 pub(crate) type RestartBoxAnswer = minimald_rpc::Errorable<minimald_rpc::RestartBoxResponse>;
 
+/// The hint that a box which runs to completion comes back with a new run
+/// of its entry (BCLI-009, BCLI-074), for the entry its record names.
+/// A box whose name was written keeps that name while it stays, and a new
+/// box from the same entry would ask for it (BCLI-069), so the hint gives
+/// the new run a name of its own. `None` for a box whose record names no
+/// entry: no command can be named as written, so the refusal says nothing
+/// more.
+///
+/// `elsewhere` is the box's project root when it is not the project of the
+/// command that prints the hint: `-C` then runs the box's own entry, not an
+/// entry of the same name in the current project.
+pub(crate) fn run_again_hint(
+    entry: Option<&str>,
+    origin: boxes::NameOrigin,
+    elsewhere: Option<&paths::HostAbsPath>,
+) -> Option<String> {
+    entry.map(|entry| {
+        let mut command = format!("min box run {entry}");
+        if origin == boxes::NameOrigin::Written {
+            command.push_str(" --name <new-name>");
+        }
+        if let Some(root) = elsewhere {
+            command.push_str(" -C ");
+            command.push_str(&shell_word(root.as_str()));
+        }
+        format!("Run it again with {command}.")
+    })
+}
+
+/// `word` as a shell reads it back: as it is when it holds only characters
+/// a shell gives no meaning to, else in single quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+@%:=,".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The root of the project the command runs in, for a hint that must name
+/// the box's own project when it is another. `None` when no project is
+/// found from the command's directory.
+pub(crate) fn command_project_root(global: &GlobalArgs) -> Option<paths::HostAbsPath> {
+    crate::attach::cwd_host_path(global)
+        .and_then(|cwd| super::box_list_scope_quiet(cwd.as_ref()))
+        .ok()
+}
+
+/// The project root `root` when it is not `here`, for [`run_again_hint`].
+pub(crate) fn root_elsewhere(
+    root: Option<&paths::HostAbsPath>,
+    here: Option<&paths::HostAbsPath>,
+) -> Option<paths::HostAbsPath> {
+    root.filter(|root| here != Some(*root)).cloned()
+}
+
 /// The refusal `min box restart` prints when the daemon answers
 /// `Lifetime` (BCLI-074): the box's stored spec does not set
 /// `lifetime = "until_stopped"`. That includes a box with no stored spec,
-/// so the text claims no more than that. It names `min box run`, the hint
-/// BCLI-009 chooses by `lifetime`.
-pub(crate) fn restart_lifetime_refusal(target: &str) -> minimald_rpc::RestartRefusal {
+/// so the text claims no more than that. It names `min box run` with the
+/// box's `entry`, the hint BCLI-009 chooses by `lifetime`.
+pub(crate) fn restart_lifetime_refusal(
+    target: &str,
+    entry: Option<&str>,
+    origin: boxes::NameOrigin,
+    elsewhere: Option<&paths::HostAbsPath>,
+) -> minimald_rpc::RestartRefusal {
+    let mut message = format!(
+        "The spec of {target} does not set lifetime = \"until_stopped\", \
+         so min box restart cannot restart it."
+    );
+    if let Some(hint) = run_again_hint(entry, origin, elsewhere) {
+        message.push(' ');
+        message.push_str(&hint);
+    }
     minimald_rpc::RestartRefusal {
         kind: minimald_rpc::RestartRefusalKind::Lifetime,
         exit_code: 2,
-        message: format!(
-            "The spec of {target} does not set lifetime = \"until_stopped\", \
-             so min box restart cannot restart it. \
-             Run it again with min box run <entry>."
-        ),
+        message,
+    }
+}
+
+/// The entry the record of the box `id` names, and where its name came
+/// from, for a refusal's hint. It reads the host's listing, which reads
+/// each record and not the box's files, where a `ShowBox` of a stopped box
+/// would size its retained files first. A host that does not answer, or a
+/// record with no entry, gives no entry.
+async fn box_entry(
+    client: &mut client::Client,
+    id: boxes::SessionId,
+) -> Option<minimald_rpc::BoxListingEntry> {
+    match client
+        .oneshot_rpc::<minimald_rpc::ListBoxes>(minimald_rpc::ListBoxesRequest::default())
+        .await
+    {
+        Ok(minimald_rpc::Errorable::Ok(listing)) => {
+            listing.boxes.into_iter().find(|entry| entry.box_id == id)
+        }
+        _ => None,
     }
 }
 
@@ -1035,6 +1206,7 @@ fn finish_restart(
     out: &mut impl std::io::Write,
     id: boxes::SessionId,
     target: &str,
+    hint: &RunAgain<'_>,
     answer: RestartBoxAnswer,
 ) -> Result<(), anyhow::Error> {
     use minimald_rpc::{Errorable, RestartBoxResponse};
@@ -1054,9 +1226,13 @@ fn finish_restart(
                 "{refusal}"
             );
             match refusal.kind {
-                minimald_rpc::RestartRefusalKind::Lifetime => {
-                    Err(restart_lifetime_refusal(target).into())
-                }
+                minimald_rpc::RestartRefusalKind::Lifetime => Err(restart_lifetime_refusal(
+                    target,
+                    hint.entry,
+                    hint.origin,
+                    hint.elsewhere.as_ref(),
+                )
+                .into()),
                 _ => Err(refusal.into()),
             }
         }

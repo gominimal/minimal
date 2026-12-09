@@ -486,6 +486,7 @@ pub struct Config {
     /// is the only way to exercise the recorded-fallback branch
     /// deterministically — the branch every launch takes on a host whose
     /// kernel refuses that mount.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) force_cover_fallback: bool,
 }
 
@@ -618,14 +619,11 @@ impl Config {
             set("XDG_CONFIG_HOME", "/home/.config");
             set("XDG_DATA_HOME", "/home/.local/share");
             set("PATH", default_path);
-            // A styled default shell prompt for interactive sessions. Set as a
+            // The session prompt, which says the shell is in a box. Set as a
             // plain default here (not forced) so a user's composition var can
             // override it: the composed `env_vars` are applied further down and
             // win on key collision.
-            set(
-                "PS1",
-                r"\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ ",
-            );
+            set("PS1", r"minimal:\w\$ ");
             // Login-shell identity, mirroring what sshd/pam would set from
             // `/etc/passwd`. `USER`/`LOGNAME` track the configured username;
             // `SHELL` points at the session shell (the `bash` package installs

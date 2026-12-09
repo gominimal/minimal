@@ -40,9 +40,9 @@ command -v perl >/dev/null || { echo "perl required for sub-ms timing" >&2; exit
 # GNU coreutils ships `timeout`, but Homebrew installs it as `gtimeout` unless
 # the gnubin dir is on PATH — accept either so the macOS path works out of box.
 if command -v timeout >/dev/null; then
-  TIMEOUT=timeout
+  TIMEOUT="timeout"
 elif command -v gtimeout >/dev/null; then
-  TIMEOUT=gtimeout
+  TIMEOUT="gtimeout"
 else
   echo "timeout/gtimeout required (install GNU coreutils)" >&2; exit 1
 fi

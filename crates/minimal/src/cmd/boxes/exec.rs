@@ -132,6 +132,13 @@ pub(crate) trait ExecChannels {
     type Channel: ExecChannel;
     /// Opens a channel that carries the exec form `wire` to the box.
     async fn open(&mut self, wire: &str) -> Result<Self::Channel, anyhow::Error>;
+    /// How many answers the host still owes, once [`Self::open`] has
+    /// returned, before it has taken the command: the exec's. The host's
+    /// open reads the first answer, the session env request's, before it
+    /// returns (`Client::exec_channel`).
+    fn replies_to_exec(&self) -> usize {
+        1
+    }
 }
 
 /// The exec channels of the box `id` on the daemon `client` reaches.
@@ -140,6 +147,14 @@ pub(crate) struct HostChannels<'a> {
     client: client::Client,
     id: boxes::SessionId,
     target: &'a str,
+}
+
+#[cfg(test)]
+impl<'a> HostChannels<'a> {
+    /// The exec channels of the box `id`, named `target`, on `client`.
+    pub(crate) fn new(client: client::Client, id: boxes::SessionId, target: &'a str) -> Self {
+        Self { client, id, target }
+    }
 }
 
 impl ExecChannels for HostChannels<'_> {
@@ -275,7 +290,15 @@ where
     refuse_tty_without_terminal(request, terminal)?;
     let resolved = resolve_box_on_hosts(hosts, &request.target, "box exec").await?;
     crate::output::record_box_id(&resolved.box_id.to_string());
-    let ran = exec_in_resolved_box(&resolved, kind, request, config_dir, input, out, err).await;
+    let mut ran = exec_in_resolved_box(&resolved, kind, request, config_dir, input, out, err).await;
+    if let Err(error) = &mut ran
+        && let Some(
+            BoxExecRefusal::NotRunning { resumable, .. }
+            | BoxExecRefusal::StoppedBeforeStart { resumable, .. },
+        ) = error.downcast_mut::<BoxExecRefusal>()
+    {
+        *resumable = box_can_resume(&resolved).await;
+    }
     record_exec_outcome(resolved.box_id, request, &ran);
     ran
 }
@@ -306,6 +329,53 @@ pub(crate) fn record_exec_outcome(
             tracing::info!(verb = "box exec", box_id = %box_id, mode, outcome, "{error:#}");
         }
     }
+}
+
+/// How long `min box exec` waits for the listing that decides the resume
+/// hint. The hint is optional, so a host that is slow to answer costs the
+/// refusal this long at most, and the refusal then prints without it.
+const RESUME_HINT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the box `resolved` names is stopped or exited and has a
+/// terminal, as its host lists it, so `min box resume --detach` starts it
+/// (BOX-030). The listing reads each record and not the box's files. A
+/// host that does not answer within [`RESUME_HINT_DEADLINE`] gives
+/// `false`, so a refusal names no command that the code did not check.
+async fn box_can_resume(resolved: &ResolvedBox) -> bool {
+    use minimald_rpc::{Errorable, ListBoxes, ListBoxesRequest};
+
+    let listed = match box_host_client(&resolved.host).await {
+        Ok(mut client) => {
+            client
+                .oneshot_rpc_with_deadline::<ListBoxes>(
+                    ListBoxesRequest::default(),
+                    RESUME_HINT_DEADLINE,
+                )
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match listed {
+        Ok(Errorable::Ok(listing)) => listing
+            .boxes
+            .iter()
+            .find(|entry| entry.box_id == resolved.box_id)
+            .is_some_and(|entry| can_resume(&entry.state, entry.pty_enabled)),
+        Ok(Errorable::Err { error }) => {
+            tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not list it: {error}");
+            false
+        }
+        Err(error) => {
+            tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not list it: {error:#}");
+            false
+        }
+    }
+}
+
+/// Whether a box in `state`, with a terminal when `pty_enabled`, can
+/// resume (BOX-030).
+pub(crate) fn can_resume(state: &str, pty_enabled: bool) -> bool {
+    pty_enabled && matches!(state, "stopped" | "exited")
 }
 
 /// [`box_exec_on_hosts`] once the address resolved to `resolved`.
@@ -363,10 +433,65 @@ where
     exec_over(&mut channels, request, attach, input, out, err).await
 }
 
+/// How long `min box exec` waits for its box's host to take the command
+/// (#4099). From the start of the command, the host has the request's
+/// `--timeout` to open the channel and give the `replies` answers still
+/// owed after the open, the exec's last. Once it has, or once the command writes or ends, the
+/// host's own timeout bounds the command, as it does from the spawn.
+#[derive(Debug, Clone)]
+pub(crate) struct AnswerBound {
+    at: tokio::time::Instant,
+    replies: usize,
+    target: String,
+    secs: u64,
+}
+
+impl AnswerBound {
+    /// The bound of `request`, started at `started`, for a channel whose
+    /// opening asks for `replies` answers. `None` without a `--timeout`.
+    fn of(request: &BoxExecRequest, replies: usize, started: tokio::time::Instant) -> Option<Self> {
+        let secs = request.timeout_secs?;
+        Some(Self {
+            at: started.checked_add(std::time::Duration::from_secs(secs))?,
+            replies,
+            target: request.target.clone(),
+            secs,
+        })
+    }
+
+    /// The end of a wait that this bound ran out on: exit 124.
+    fn ran_out(&self) -> anyhow::Error {
+        tracing::info!(
+            verb = "box exec",
+            "the box's host did not take the command within its timeout; ending the wait"
+        );
+        BoxExecTimedOut::unanswered(&self.target, self.secs).into()
+    }
+
+    /// Awaits `work` until the bound, and past it ends with
+    /// [`BoxExecTimedOut::unanswered`]. Dropping `work` drops its channel.
+    async fn around<T>(
+        bound: Option<&Self>,
+        work: impl std::future::Future<Output = Result<T, anyhow::Error>>,
+    ) -> Result<T, anyhow::Error> {
+        let Some(bound) = bound else {
+            return work.await;
+        };
+        match tokio::time::timeout_at(bound.at, work).await {
+            Ok(done) => done,
+            Err(_) => Err(bound.ran_out()),
+        }
+    }
+}
+
 /// Runs `request` over the exec `channels` of its box (BOX-149): attached,
 /// with the command's stdio relayed; detached, with only the exec id on
 /// `out`; or with a terminal, the exec id on `err` and then the command's
 /// output on `out`. Returns the exit code to end with.
+///
+/// `--timeout` also bounds the wait for the box's host to take the command
+/// ([`AnswerBound`]), so a host that never answers ends the command with
+/// exit 124 rather than a wait without end.
 pub(crate) async fn exec_over<C, O, E>(
     channels: &mut C,
     request: &BoxExecRequest,
@@ -384,10 +509,15 @@ where
 
     let target = request.target.as_str();
     let started = std::time::Instant::now();
-    let channel = channels.open(&request.wire()).await?;
+    let bound = AnswerBound::of(
+        request,
+        channels.replies_to_exec(),
+        tokio::time::Instant::now(),
+    );
+    let channel = AnswerBound::around(bound.as_ref(), channels.open(&request.wire())).await?;
     match request.mode {
         ExecMode::Attached => {
-            let relayed = relay_box_channel(channel, input, out, err, true).await?;
+            let relayed = relay_box_channel(channel, input, out, err, true, bound.as_ref()).await?;
             let status = relayed_status(target, relayed, err).await?;
             // The daemon ends an attached exec at its timeout with 124 and
             // says nothing more. Only a run that asked for a timeout, and
@@ -403,7 +533,7 @@ where
             }
             Ok(status)
         }
-        ExecMode::Detached => match started_exec_id(target, channel, err).await? {
+        ExecMode::Detached => match started_exec_id(target, channel, err, bound.as_ref()).await? {
             Ok(exec_id) => {
                 out.write_all(format!("{exec_id}\n").as_bytes()).await?;
                 out.flush().await?;
@@ -412,7 +542,7 @@ where
             Err(status) => Ok(status),
         },
         ExecMode::Tty => {
-            let exec_id = match started_exec_id(target, channel, err).await? {
+            let exec_id = match started_exec_id(target, channel, err, bound.as_ref()).await? {
                 Ok(exec_id) => exec_id,
                 Err(status) => return Ok(status),
             };
@@ -424,7 +554,7 @@ where
                     let attach_wire =
                         minimald_rpc::exec::ExecRequest::ExecAttach(exec_id.clone()).encode();
                     let channel = channels.open(&attach_wire).await?;
-                    let relayed = relay_box_channel(channel, input, out, err, false).await?;
+                    let relayed = relay_box_channel(channel, input, out, err, false, None).await?;
                     relayed_status(target, relayed, err).await?
                 }
                 TtyAttach::Terminal {
@@ -452,6 +582,9 @@ where
 pub(crate) struct Relayed {
     status: Option<u32>,
     held: Vec<u8>,
+    /// The host answered the request with a failure before any output or
+    /// status: it took no command, and the channel stays open (#4099).
+    refused: bool,
 }
 
 /// Relays the exec on `channel`: `input` to the command's stdin, its stdout
@@ -465,6 +598,7 @@ async fn relay_box_channel<C, O, E>(
     out: &mut O,
     err: &mut E,
     hold_refusal: bool,
+    bound: Option<&AnswerBound>,
 ) -> Result<Relayed, anyhow::Error>
 where
     C: ExecChannel,
@@ -493,7 +627,22 @@ where
     let mut held = Vec::new();
     let mut seen_output = false;
     let mut status = None;
-    while let Some(msg) = channel.wait().await {
+    let mut refused = false;
+    // The answers the host still owes before it has taken the command.
+    let mut owed = bound.map(|bound| bound.replies);
+    loop {
+        let next = match (bound, owed) {
+            (Some(bound), Some(_)) => tokio::time::timeout_at(bound.at, channel.wait())
+                .await
+                .map_err(|_| bound.ran_out())?,
+            _ => channel.wait().await,
+        };
+        let Some(msg) = next else { break };
+        owed = match (&msg, owed) {
+            (russh::ChannelMsg::Success, Some(n)) if n > 1 => Some(n - 1),
+            (russh::ChannelMsg::Failure, owed) => owed,
+            _ => None,
+        };
         match msg {
             russh::ChannelMsg::Data { data } => {
                 release_held(&mut held, err).await?;
@@ -527,11 +676,21 @@ where
                 }
             }
             russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            // A host that refuses the request with a bare failure never
+            // closes the channel, so the wait ends here, not on a close.
+            russh::ChannelMsg::Failure if status.is_none() && !seen_output && held.is_empty() => {
+                refused = true;
+                break;
+            }
             _ => {}
         }
     }
     drop(pump);
-    Ok(Relayed { status, held })
+    Ok(Relayed {
+        status,
+        held,
+        refused,
+    })
 }
 
 /// Aborts the stdin task when the relay returns, on every path out of it.
@@ -570,8 +729,8 @@ const SPEC_UNREADABLE_MARK: &str = "does not run commands: its stored spec canno
 // because it could not join the box's classifier leaf (`join_refusal` in
 // `minimald`'s nsenter module), shared through `minimald_rpc`.
 use minimald_rpc::exec::{
-    INJECTION_BOX_STOPPED_EXIT, INJECTION_BOX_STOPPED_TEXT, INJECTION_UNPLACED_EXIT,
-    INJECTION_UNPLACED_TEXT,
+    BOX_REMOVED_EXIT, BOX_REMOVED_TEXT, INJECTION_BOX_STOPPED_EXIT, INJECTION_BOX_STOPPED_TEXT,
+    INJECTION_UNPLACED_EXIT, INJECTION_UNPLACED_TEXT,
 };
 
 /// Whether a stderr chunk reads as one of the daemon's refusals.
@@ -581,7 +740,10 @@ fn reads_as_refusal(chunk: &[u8]) -> bool {
         && (text.ends_with(NOT_RUNNING_TAIL)
             || text.contains(EXEC_DISABLED_MARK)
             || text.contains(SPEC_UNREADABLE_MARK));
-    refused_by_box || text == INJECTION_BOX_STOPPED_TEXT || unplaced_cause(&text).is_some()
+    refused_by_box
+        || text == INJECTION_BOX_STOPPED_TEXT
+        || text == BOX_REMOVED_TEXT
+        || unplaced_cause(&text).is_some()
 }
 
 /// What the stderr held at the start of an exec is.
@@ -618,7 +780,10 @@ fn held_stderr(held: &[u8]) -> HeldStderr {
         let n = held.len().min(text.len());
         held[..n] == text[..n]
     };
-    if starts(INJECTION_BOX_STOPPED_TEXT) || starts(INJECTION_UNPLACED_TEXT) {
+    if starts(INJECTION_BOX_STOPPED_TEXT)
+        || starts(INJECTION_UNPLACED_TEXT)
+        || starts(BOX_REMOVED_TEXT)
+    {
         HeldStderr::Partial
     } else {
         HeldStderr::Output
@@ -655,14 +820,24 @@ fn exec_refusal(target: &str, status: u32, held: &[u8]) -> Option<BoxExecRefusal
     let target = target.to_owned();
     match status {
         2 if text.ends_with(NOT_RUNNING_TAIL) => {
-            not_running_state(&text).map(|state| BoxExecRefusal::NotRunning { target, state })
+            not_running_state(&text).map(|state| BoxExecRefusal::NotRunning {
+                target,
+                state,
+                resumable: false,
+            })
         }
         5 if text.contains(EXEC_DISABLED_MARK) => Some(BoxExecRefusal::ExecDisabled { target }),
         5 if text.contains(SPEC_UNREADABLE_MARK) => Some(BoxExecRefusal::SpecUnreadable { target }),
         code if code == u32::from(INJECTION_BOX_STOPPED_EXIT)
             && text == INJECTION_BOX_STOPPED_TEXT =>
         {
-            Some(BoxExecRefusal::StoppedBeforeStart { target })
+            Some(BoxExecRefusal::StoppedBeforeStart {
+                target,
+                resumable: false,
+            })
+        }
+        code if code == u32::from(BOX_REMOVED_EXIT) && text == BOX_REMOVED_TEXT => {
+            Some(BoxExecRefusal::RemovedBeforeStart { target })
         }
         code if code == u32::from(INJECTION_UNPLACED_EXIT) => {
             unplaced_cause(&text).map(|cause| BoxExecRefusal::NetworkRulesNotApplied {
@@ -685,7 +860,17 @@ async fn relayed_status<E>(
 where
     E: tokio::io::AsyncWrite + Unpin,
 {
-    let Relayed { status, mut held } = relayed;
+    let Relayed {
+        status,
+        mut held,
+        refused,
+    } = relayed;
+    if refused {
+        return Err(anyhow::anyhow!(
+            "The host of {target} did not run the command. Run `min box show {target}` to see \
+             the box."
+        ));
+    }
     let Some(status) = status else {
         release_held(&mut held, err).await?;
         tracing::warn!("the exec channel closed with no exit status");
@@ -705,13 +890,14 @@ async fn started_exec_id<C, E>(
     target: &str,
     channel: C,
     err: &mut E,
+    bound: Option<&AnswerBound>,
 ) -> Result<Result<minimald_rpc::exec::ExecId, i32>, anyhow::Error>
 where
     C: ExecChannel,
     E: tokio::io::AsyncWrite + Unpin,
 {
     let mut answer = Vec::new();
-    let relayed = relay_box_channel(channel, None, &mut answer, err, true).await?;
+    let relayed = relay_box_channel(channel, None, &mut answer, err, true, bound).await?;
     let status = relayed_status(target, relayed, err).await?;
     if status != 0 {
         return Ok(Err(status));
@@ -740,8 +926,15 @@ where
     let wire = minimald_rpc::exec::ExecRequest::ExecWait(exec_id.clone()).encode();
     let channel = channels.open(&wire).await?;
     let mut said = Vec::new();
-    let relayed =
-        relay_box_channel(channel, None, &mut tokio::io::sink(), &mut said, false).await?;
+    let relayed = relay_box_channel(
+        channel,
+        None,
+        &mut tokio::io::sink(),
+        &mut said,
+        false,
+        None,
+    )
+    .await?;
     let status = relayed_status(target, relayed, &mut said).await?;
     // The daemon's `timeout_message` says why a wait ended with 124.
     if status == i32::from(BoxExecTimedOut::EXIT_CODE)
@@ -882,7 +1075,7 @@ where
     let wire = minimald_rpc::exec::ExecRequest::ExecOutput(exec_id.clone()).encode();
     let channel = channels.open(&wire).await?;
     let mut said = Vec::new();
-    let relayed = relay_box_channel(channel, None, out, &mut said, false).await?;
+    let relayed = relay_box_channel(channel, None, out, &mut said, false, None).await?;
     let status = relayed_status(target, relayed, &mut said).await?;
     if status != 0 && String::from_utf8_lossy(&said).contains(NO_EXEC_MARK) {
         return Err(BoxExecIdRefusal::Unknown {

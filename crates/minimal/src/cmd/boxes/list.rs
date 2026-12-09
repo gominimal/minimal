@@ -46,7 +46,7 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
     let rows = filter.rows(&listed);
     tracing::info!(verb = "box list", outcome = "ok", boxes = rows.len());
     let mut out = std::io::stdout().lock();
-    match args.output {
+    match args.output() {
         Some(BoxListOutputFormat::Json) => render_box_rows_json(&mut out, &rows)?,
         _ if rows.is_empty() && filter.is_set() => {
             writeln!(out, "{}", filtered_empty_line(&args, scoped))?;
@@ -55,7 +55,7 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
             &mut out,
             &rows,
             scoped,
-            BoxListView::of(args.output),
+            BoxListView::of(args.output()),
             home().as_deref(),
         )?,
     }
@@ -359,7 +359,7 @@ pub(crate) fn stopped_host_boxes(sock: &std::path::Path) -> Vec<minimald_rpc::Bo
 }
 
 /// The project root that a scoped listing sends for `dir`: the root a
-/// create from `dir` stamps on its box, as `stamp_project_root` resolves
+/// create from `dir` stamps on its box, as `activation_project_root` resolves
 /// it, so the listing finds the boxes this project created.
 pub(crate) fn box_list_scope(dir: &camino::Utf8Path) -> Result<paths::HostAbsPath, anyhow::Error> {
     let root = resolve_upload_root(dir)?;
@@ -1026,6 +1026,7 @@ mod tests {
             all: false,
             box_type: Some("task".to_string()),
             parent: Some("web".to_string()),
+            json: false,
             output: None,
         };
         assert_eq!(
@@ -1036,6 +1037,7 @@ mod tests {
             all: true,
             box_type: None,
             parent: Some("web".to_string()),
+            json: false,
             output: None,
         };
         assert_eq!(
@@ -1207,7 +1209,7 @@ ID                                    TYPE     NAME          ENTRY  STATE       
             boxes::NetworkMode::HostNet,
             boxes::BoxPolicy::default(),
         );
-        stamp_project_root(&mut create, &sub).unwrap();
+        set_project_root(&mut create, activation_project_root(None, &sub).unwrap()).unwrap();
         let scope = box_list_scope(&sub).unwrap();
         assert_eq!(
             Some(scope.clone()),

@@ -1963,6 +1963,10 @@ async fn wait_out_commands(
                 refuse_command(command);
             }
             _ = tokio::time::sleep(remaining) => return,
+            // A shutdown ends the wait now, not at the end of the slice: a
+            // daemon whose hook port a foreign process holds sits in this wait
+            // for the whole recheck cadence.
+            () = shutdown.cancelled() => return,
         }
     }
 }

@@ -457,6 +457,10 @@ pub struct Container {
     /// hakoniwa by path, sorted by where they land (inbox#1152; see the
     /// `session_bind` module).
     session_binds: Vec<session_bind::SessionBind>,
+    /// The status a command from this container exits with when a setup
+    /// step of its pre-exec closure fails, so its program never started.
+    /// Set by [`Container::set_unstarted_program_code`].
+    unstarted_code: i32,
 }
 
 /// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
@@ -479,6 +483,48 @@ pub struct StartGate {
 }
 
 impl StartGate {
+    /// Makes a gate at `path`: a new FIFO, held open as its one writer. A
+    /// process that opens `path` for reading and reads waits until the gate
+    /// is released or dropped. [`Container::hold_start`] makes one in the
+    /// box's `/run`.
+    #[cfg(target_os = "linux")]
+    pub fn create(path: PathBuf) -> Result<Self, Error> {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
+            Error::IO(
+                "naming the start gate",
+                path.clone(),
+                std::io::Error::other(e),
+            )
+        })?;
+        // SAFETY: `mkfifo(3)` with a NUL-terminated path and a mode.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            return Err(Error::IO(
+                "creating the start gate",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
+        // `fifo(7)`), and makes this the writer whose close releases the box.
+        // SAFETY: `open(2)` with a NUL-terminated path.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(Error::IO(
+                "opening the start gate",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(Self {
+            // SAFETY: `fd` is a fresh descriptor nothing else owns.
+            _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            path,
+        })
+    }
+
     /// Lets the gated program exec.
     pub fn release(self) {}
 }
@@ -513,15 +559,21 @@ impl Container {
         self.new_session = true;
     }
 
+    /// Makes each command from this container exit with `code`, rather
+    /// than [`UNSTARTED_PROGRAM_CODE`], when a step before the exec of its
+    /// program fails. A failed exec exits 127 or 126 as
+    /// [`exec_failure_code`] says, and a program that starts and exits with
+    /// any code keeps that code.
+    pub fn set_unstarted_program_code(&mut self, code: i32) {
+        self.unstarted_code = code;
+    }
+
     /// Holds the program of every command this container spawns at a start
     /// gate, as [`Sandbox::hold_start`] does. For a caller that has the
     /// container but not its sandbox: the task launch, whose sandbox
     /// `mctx::Env` keeps.
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn hold_start(&mut self) -> Result<StartGate, Error> {
-        use std::os::fd::FromRawFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
-
         static NEXT_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = format!(
             "{START_GATE_NAME}-{}",
@@ -535,38 +587,9 @@ impl Container {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::IO("removing a stale start gate", path, e)),
         }
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
-            Error::IO(
-                "naming the start gate",
-                path.clone(),
-                std::io::Error::other(e),
-            )
-        })?;
-        // SAFETY: `mkfifo(3)` with a NUL-terminated path and a mode.
-        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
-            return Err(Error::IO(
-                "creating the start gate",
-                path,
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
-        // `fifo(7)`), and makes this the writer whose close releases the box.
-        // SAFETY: `open(2)` with a NUL-terminated path.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(Error::IO(
-                "opening the start gate",
-                path,
-                std::io::Error::last_os_error(),
-            ));
-        }
+        let gate = StartGate::create(path)?;
         self.start_gate = Some(Path::new("/run").join(&name));
-        Ok(StartGate {
-            // SAFETY: `fd` is a fresh descriptor nothing else owns.
-            _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
-            path,
-        })
+        Ok(gate)
     }
 
     fn command_inner<C, I, IE, ArgS, EnvK, EnvV>(
@@ -616,6 +639,7 @@ impl Container {
             self.start_gate.clone(),
             self.new_session,
             self.session_binds.clone(),
+            self.unstarted_code,
         )?;
 
         Ok(command)
@@ -1398,6 +1422,7 @@ fn install_box_credentials(
     start_gate: Option<PathBuf>,
     new_session: bool,
     session_binds: Vec<session_bind::SessionBind>,
+    unstarted_code: i32,
 ) -> Result<(), Error> {
     let program = command.get_program().to_string();
     let args = command.get_args();
@@ -1449,6 +1474,7 @@ fn install_box_credentials(
                 start_gate.as_deref(),
                 new_session,
                 &session_binds,
+                unstarted_code,
             )
         })
     };
@@ -1633,7 +1659,12 @@ fn exec_box_program(
     start_gate: Option<&Path>,
     new_session: bool,
     session_binds: &[session_bind::SessionBind],
+    unstarted_code: i32,
 ) -> ! {
+    let exit = ChildExit {
+        report: closure_report,
+        code: unstarted_code,
+    };
     // The patches in the session's home and workbench first, before anything
     // else the box is given: each source and each mount point is opened once
     // beneath its tree, refusing a path out of it, and the bind goes through
@@ -1643,7 +1674,7 @@ fn exec_box_program(
     // bound so ends the box: it must not run with a patch missing or
     // misplaced.
     if let Err((what, e)) = session_bind::bind_all(session_binds) {
-        exit_child(&what, &e, closure_report);
+        exit_child(&what, &e, &exit);
     }
     // A new session and process group for the program, with no controlling
     // terminal: the box's own processes then share neither with the daemon,
@@ -1654,7 +1685,7 @@ fn exec_box_program(
         exit_child(
             "starting the box's own session",
             &std::io::Error::last_os_error(),
-            closure_report,
+            &exit,
         );
     }
     // Cap the box's PTY count before the credentials drop: PTYs are a
@@ -1709,7 +1740,7 @@ fn exec_box_program(
                 "joining the box's classifier leaf",
                 &e,
                 classifier::join_refusal_hint(&e),
-                closure_report,
+                &exit,
             );
         }
         // SAFETY: `unshare(2)` with the cgroup-namespace flag only;
@@ -1718,7 +1749,7 @@ fn exec_box_program(
             exit_child(
                 "unsharing the cgroup namespace onto the box's leaf",
                 &std::io::Error::last_os_error(),
-                closure_report,
+                &exit,
             );
         }
         let target = std::ffi::CString::new(classifier::CONVENTIONAL_CGROUP2_MOUNTPOINT)
@@ -1798,7 +1829,7 @@ fn exec_box_program(
                     "covering the bound classifier tree with the recorded \
                      fallback tmpfs",
                     &std::io::Error::last_os_error(),
-                    closure_report,
+                    &exit,
                 );
             }
             // One more attempt at the design's cover, over the fallback,
@@ -1861,13 +1892,13 @@ fn exec_box_program(
     // pre-exec moment it is for, with the namespace built and CAP_SETPCAP in
     // it still held.
     if let Err(e) = unsafe { assume_box_credentials() } {
-        exit_child("taking the box credentials", &e, closure_report);
+        exit_child("taking the box credentials", &e, &exit);
     }
     {
         // SAFETY: `install_socket_family_filter` is async-signal-safe, and
         // `socket_family_filter` is `&'static`, so it stays valid for the call.
         if let Err(e) = unsafe { install_socket_family_filter(socket_family_filter) } {
-            exit_child("installing the socket-family filter", &e, closure_report);
+            exit_child("installing the socket-family filter", &e, &exit);
         }
     }
     // Held here until the daemon releases the gate (see
@@ -1886,18 +1917,51 @@ fn exec_box_program(
     // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
     // descriptors it marks are this child's own copies.
     if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
-        exit_child(
+        exit_child_hinted(
             "marking inherited descriptors close-on-exec",
             &e,
-            closure_report,
+            cloexec_walk_refusal_hint(&e),
+            &exit,
         );
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
     // with the box's credentials and its socket-family seal in place.
-    let e = execv_in_child(program, args);
-    exit_child(&format!("exec {program}"), &e, closure_report)
+    exec_or_exit(program, args, &exit)
 }
+
+/// Execs `program` with `args`, or reports the failed exec and exits with
+/// [`exec_failure_code`]. Once the exec succeeds, the program's own exit
+/// code is the process's.
+#[cfg(target_os = "linux")]
+fn exec_or_exit(program: &str, args: &[String], exit: &ChildExit<'_>) -> ! {
+    let e = execv_in_child(program, args);
+    let exit = ChildExit {
+        report: exit.report,
+        code: exec_failure_code(&e, exit.code),
+    };
+    exit_child(&format!("exec {program}"), &e, &exit)
+}
+
+/// The status a failed exec of the box's program exits with: 127 when the
+/// program is not found ([`PROGRAM_NOT_FOUND_CODE`]), 126 when it is found
+/// but cannot be executed ([`PROGRAM_NOT_EXECUTABLE_CODE`]), and
+/// `otherwise` for any other errno.
+#[cfg(target_os = "linux")]
+pub fn exec_failure_code(err: &std::io::Error, otherwise: i32) -> i32 {
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR) => PROGRAM_NOT_FOUND_CODE,
+        Some(libc::EACCES | libc::ENOEXEC) => PROGRAM_NOT_EXECUTABLE_CODE,
+        _ => otherwise,
+    }
+}
+
+/// The status of a box's first process whose program was not found.
+pub const PROGRAM_NOT_FOUND_CODE: i32 = 127;
+
+/// The status of a box's first process whose program was found but cannot
+/// be executed.
+pub const PROGRAM_NOT_EXECUTABLE_CODE: i32 = 126;
 
 /// The first descriptor a box process is not handed on purpose: 0, 1 and 2
 /// are its standard streams, and every launch and injection hands it nothing
@@ -1925,13 +1989,14 @@ pub const FIRST_UNHANDED_FD: libc::c_int = 3;
 /// container runtime's default profile, can answer `EPERM` or any other
 /// error), the fallback reads `/proc/self/fd` and marks each descriptor it
 /// lists, one `fcntl` pair per open descriptor. Where `/proc/self/fd`
-/// cannot be read either, it tries every descriptor number up to the most the
-/// process could have opened. Each fallback does the same job, so no answer
-/// from `close_range` stops a box from starting.
+/// cannot be read either, it tries every descriptor number below 2^20, the
+/// kernel's default `fs.nr_open`. Each fallback does the same job, so no
+/// answer from `close_range` alone stops a box from starting.
 ///
 /// # Errors
 ///
-/// A descriptor that is open could not be marked.
+/// A descriptor that is open could not be marked, or the number walk would
+/// have to go past 2^20 (`EOVERFLOW`; see [`mark_fds_cloexec_by_number`]).
 ///
 /// # Safety
 ///
@@ -2116,11 +2181,22 @@ fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
 }
 
 /// [`mark_fds_cloexec_from`] where neither `close_range(2)` nor
-/// `/proc/self/fd` serves: one `fcntl` pair per descriptor number. A
+/// `/proc/self/fd` serves: one `fcntl` pair per descriptor number below
+/// the kernel's default `fs.nr_open` (2^20), about a tenth of a second. A
 /// descriptor can be open above the current hard limit, which a process may
-/// lower after opening it, but not above the most any hard limit could have
-/// been, so the walk ends at the higher of the hard limit and the kernel's
-/// default `fs.nr_open`.
+/// lower after opening it, so the walk does not stop at the limit. It stops
+/// at 2^20 whatever the limit was: the check below reads the hard limit in
+/// force now, so a descriptor above 2^20, opened before the limit was
+/// lowered from above 2^20, is not marked.
+///
+/// A hard limit above 2^20 is refused with `EOVERFLOW` rather than walked: a
+/// container runtime whose service sets `LimitNOFILE=infinity` gets
+/// `fs.nr_open`, which systemd raises to about 2^30, and a billion `fcntl`
+/// calls would hold the spawn for minutes before the exec. Failing names the
+/// problem: the line the box's launch fails with says the hard limit is above
+/// 2^20, how to stop the daemon and how to lower the limit
+/// ([`cloexec_walk_refusal_hint`]). A walk that stopped at 2^20 would leave
+/// any descriptor above it open across the exec.
 ///
 /// # Safety
 ///
@@ -2130,6 +2206,21 @@ unsafe fn mark_fds_cloexec_by_number(first: libc::c_int) -> std::io::Result<()> 
     /// The kernel's default `fs.nr_open`: the most a hard limit can be
     /// raised to unless that sysctl was raised too.
     const NR_OPEN_DEFAULT: libc::rlim_t = 1 << 20;
+    // SAFETY: as this function's own contract.
+    unsafe { mark_fds_cloexec_by_number_below(first, NR_OPEN_DEFAULT) }
+}
+
+/// [`mark_fds_cloexec_by_number`] with the bound as an argument, so a test
+/// can reach the refusal without a hard limit above 2^20.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_by_number_below(
+    first: libc::c_int,
+    most: libc::rlim_t,
+) -> std::io::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -2137,13 +2228,35 @@ unsafe fn mark_fds_cloexec_by_number(first: libc::c_int) -> std::io::Result<()> 
     // SAFETY: `getrlimit(2)` writes one `rlimit` that outlives the call; on
     // failure the zeroed limit leaves the default bound.
     unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
-    let end =
-        libc::c_int::try_from(limit.rlim_max.max(NR_OPEN_DEFAULT)).unwrap_or(libc::c_int::MAX);
+    if limit.rlim_max > most {
+        return Err(std::io::Error::from_raw_os_error(libc::EOVERFLOW));
+    }
+    let end = libc::c_int::try_from(most).unwrap_or(libc::c_int::MAX);
     for fd in first..end {
         // SAFETY: as this function's own contract.
         unsafe { mark_fd_cloexec(fd) }?;
     }
     Ok(())
+}
+
+/// What a failed [`mark_fds_cloexec_from`] most likely means, for the line
+/// the box's launch fails with: `None` for any error but the number walk's
+/// refusal. Nothing else the mark calls returns `EOVERFLOW`: a failed
+/// `close_range(2)` or `/proc/self/fd` read is fallen back from, and
+/// `fcntl`'s `F_GETFD` and `F_SETFD` do not return it.
+#[cfg(target_os = "linux")]
+fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
+    if err.raw_os_error() != Some(libc::EOVERFLOW) {
+        return None;
+    }
+    Some(
+        "the daemon's hard open-file limit is above 1048576. On this host, a box starts only \
+         when that limit is at most 1048576. Stop the daemon with `min host stop <host>`, \
+         which stops each running box first. `min host list` names the host. Then lower both \
+         limits in the shell you run min from: ulimit -Sn 1048576 && ulimit -Hn 1048576. The \
+         next min command starts the daemon with them. A daemon that a service unit starts \
+         takes LimitNOFILE=1048576 in that unit instead.",
+    )
 }
 
 /// Takes the credentials every box process execs with: sets `no_new_privs`,
@@ -2342,17 +2455,32 @@ fn wait_at_start_gate(gate: std::os::fd::OwnedFd) {
     }
 }
 
-/// Reports a failure of the forked child on its stderr and exits it with 127,
-/// the shell's "cannot run" status, so a spawn that never reached the program
-/// is distinguishable from the program's own exit codes.  The failure is
+/// Reports a failure of the forked child on its stderr and exits it with
+/// `exit.code`, by default 127, the shell's "cannot run" status, so a spawn
+/// that never reached the program is distinguishable from the program's own
+/// exit codes.  The failure is
 /// reported into the closure's report file first, with its errno: the box's
 /// stderr is the session's own stdio, so without that line a `127` reaches no
 /// daemon log at all.  Called after the fork, so it uses `write(2)` and
 /// `_exit(2)` rather than the Rust stdio and exit machinery.
 #[cfg(target_os = "linux")]
-fn exit_child(what: &str, err: &std::io::Error, report: Option<&Path>) -> ! {
-    exit_child_hinted(what, err, None, report)
+fn exit_child(what: &str, err: &std::io::Error, exit: &ChildExit<'_>) -> ! {
+    exit_child_hinted(what, err, None, exit)
 }
+
+/// Where a failed pre-exec closure reports, and the status a failed setup
+/// step exits with: [`UNSTARTED_PROGRAM_CODE`] unless the container sets
+/// another ([`Container::set_unstarted_program_code`]). A failed exec exits
+/// with [`exec_failure_code`].
+#[cfg(target_os = "linux")]
+struct ChildExit<'a> {
+    report: Option<&'a Path>,
+    code: i32,
+}
+
+/// The status a box's first process exits with when a step before the
+/// exec of its program failed: 127, the shell's "cannot run" status.
+pub const UNSTARTED_PROGRAM_CODE: i32 = 127;
 
 /// [`exit_child`], with what the failure most likely means appended to the
 /// stderr line only: the report file's line keeps the one shape the daemon
@@ -2362,10 +2490,10 @@ fn exit_child_hinted(
     what: &str,
     err: &std::io::Error,
     hint: Option<&str>,
-    report: Option<&Path>,
+    exit: &ChildExit<'_>,
 ) -> ! {
     write_closure_report(
-        report,
+        exit.report,
         &format!(
             "failed {what} errno {}",
             session_bind::errno_of(err).unwrap_or(0)
@@ -2379,7 +2507,7 @@ fn exit_child_hinted(
     // write, and `_exit` does not return.
     unsafe {
         libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
-        libc::_exit(127)
+        libc::_exit(exit.code)
     }
 }
 
@@ -3010,6 +3138,7 @@ impl<C: Channel> Sandbox<C> {
             run_dir: self.base_dir.join("run"),
             new_session: false,
             session_binds,
+            unstarted_code: UNSTARTED_PROGRAM_CODE,
         })
     }
 
@@ -4122,6 +4251,7 @@ impl Drop for PlannedLaunch {
 
 /// The network plan a sandbox's built-in configuration implies. See
 /// [`Sandbox::built_in_plan`].
+#[cfg(target_os = "linux")]
 fn plan_from_config(config: &config::Config) -> network::NetPlan {
     // A resolver the plan names wins; `setup_dns_config` fills in the host's
     // only where the plan is silent.
@@ -4595,6 +4725,7 @@ fn socket_family_filter_for_plan(
 /// synthesized only if the rootfs has none; named servers replace whatever is
 /// there, unlinking first because the rootfs is a hardlink farm over the
 /// package cache.
+#[cfg(target_os = "linux")]
 fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), Error> {
     let etc_resolv = rootfs.join("etc").join("resolv.conf");
     match resolver {
@@ -4650,6 +4781,7 @@ fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), 
 /// serialized across the whole read-merge-rename, and each call stages under
 /// its own temp name, so concurrent calls neither collide on the temp nor
 /// drop an entry another call merged in.
+#[cfg(target_os = "linux")]
 fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) -> Result<(), Error> {
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4707,6 +4839,7 @@ fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) ->
 /// `/proc` also counts as disabled on purpose, since stripping only drops the
 /// `::1` lines and keeps the IPv4 `localhost` mapping. On other platforms IPv6
 /// is always assumed available (the caller is Linux-only in practice).
+#[cfg(target_os = "linux")]
 fn ipv6_disabled() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -4725,6 +4858,7 @@ fn ipv6_disabled() -> bool {
 /// parses as IPv6 (`::1`, `ff02::1`, a zoned `fe80::1%eth0`) is dropped, and
 /// an `ip6-*` alias on an IPv4 line is removed while the line's other names
 /// are kept. Comments, blank lines, and every other IPv4 entry survive.
+#[cfg(target_os = "linux")]
 fn strip_ipv6_hosts_entries(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     for line in body.lines() {
@@ -4771,12 +4905,30 @@ fn strip_ipv6_hosts_entries(body: &str) -> String {
 /// Whether `body` already answers `entry` — a line whose whitespace-separated
 /// fields carry both the address and the name, in tab- or space-separated
 /// form, and whether it was written by this function or shipped by the rootfs.
+#[cfg(target_os = "linux")]
 fn hosts_entry_present(body: &str, entry: &network::HostEntry) -> bool {
     let address = entry.address.to_string();
     body.lines().any(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         fields.contains(&address.as_str()) && fields.contains(&entry.name.as_str())
     })
+}
+
+/// Test-only: true, with the reason printed, when the test suite runs inside a
+/// minimal box (the daemon seeds `MINIMAL_SESSION_NAME` in every box). A box is
+/// already a sandbox: it has no IPv6 and its seccomp filter and `NoNewPrivs`
+/// refuse the bind remounts, so tests that assert those host capabilities skip
+/// there rather than fail on a setup the box cannot give.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
+    if std::env::var_os("MINIMAL_SESSION_NAME").is_none() {
+        return false;
+    }
+    eprintln!(
+        "skipping {test}: this suite runs inside a minimal box, which has no IPv6 and refuses \
+         the nested mounts the test makes"
+    );
+    true
 }
 
 #[cfg(test)]
@@ -5350,6 +5502,7 @@ mod tests {
     /// namespace gets no tap and the host's resolver only when asked; an
     /// isolated one gets no tap and no resolver; a resolver the plan names is
     /// kept. The mode half is `minimald::net::provider`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_mode_bounds_the_network_access() {
         let plan_for = |plan, dns| {
@@ -5376,6 +5529,7 @@ mod tests {
     }
 
     /// The plan's resolver is what reaches `/etc/resolv.conf`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_plan_names_the_resolver_the_rootfs_gets() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -5410,6 +5564,7 @@ mod tests {
     /// static `/etc/hosts` entry — the plan carries it and the container build
     /// writes it, keeping whatever the rootfs ships and leaving the hardlinked
     /// package cache untouched.
+    #[cfg(target_os = "linux")]
     #[test]
     fn hosts_entry_names_host_min_internal() {
         let plan = tokio::runtime::Builder::new_current_thread()
@@ -5460,6 +5615,7 @@ mod tests {
     /// `/etc/hosts` still ships IPv6 entries. Stripping them keeps resolvers
     /// from handing out `::1` for `localhost`, which makes programs fail with
     /// `EAFNOSUPPORT`. IPv4 entries, comments, and blank lines survive.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_drops_only_ipv6() {
         let shipped = "\
@@ -5480,6 +5636,7 @@ ff02::2\tip6-allrouters
 
     /// A bare `::1 localhost` line carries no `ip6-*` alias, so only parsing
     /// the address as IPv6 catches it; zoned link-local addresses go too.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_drops_bare_v6_addresses() {
         let shipped = "127.0.0.1 localhost\n::1 localhost\nfe80::1%eth0 link\n";
@@ -5492,6 +5649,7 @@ ff02::2\tip6-allrouters
 
     /// An `ip6-*` alias on an IPv4 line goes, but the line's other names stay:
     /// dropping the whole line would lose the IPv4 `localhost` mapping.
+    #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_keeps_ipv4_names_beside_ip6_aliases() {
         let shipped = "127.0.0.1 localhost ip6-localhost # loopback\n127.0.0.2 ip6-only\n";
@@ -5504,6 +5662,7 @@ ff02::2\tip6-allrouters
 
     /// A plan with no entries of its own still has the shipped IPv6 entries
     /// stripped, and an unchanged file is not rewritten.
+    #[cfg(target_os = "linux")]
     #[test]
     fn write_hosts_strips_ipv6_without_plan_entries() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -5543,6 +5702,7 @@ ff02::2\tip6-allrouters
 
     /// Concurrent `write_hosts` calls over one rootfs keep the shipped lines
     /// and every call's entry, and none fails on a shared temp file.
+    #[cfg(target_os = "linux")]
     #[test]
     fn write_hosts_concurrent_writers_lose_nothing() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -5706,7 +5866,7 @@ int main(int argc, char **argv) {
     /// A directory that can hold a sandbox: one that is not `nodev` or
     /// `noexec`, since the sandbox remounts its rootfs and runs from it.
     #[cfg(target_os = "linux")]
-    fn sandbox_base_dir() -> Option<PathBuf> {
+    pub(crate) fn sandbox_base_dir() -> Option<PathBuf> {
         use nix::sys::statvfs::{FsFlags, statvfs};
         let target_tmp = std::env::var_os("CARGO_TARGET_DIR")
             .map(|dir| PathBuf::from(dir).join("tmp"))
@@ -6947,6 +7107,12 @@ int main(void) {
         // then call `socket(2)` for real.  A control child runs unfiltered,
         // so a family the kernel itself cannot create (no AF_VSOCK driver,
         // say) is told apart from one the filter refused.
+        //
+        // Everything above runs the program in a simulator, so it runs in a
+        // box too. Only the live probes skip there: the box has no IPv6.
+        if crate::skip_in_minimal_box("none_plan_refuses_vsock_family") {
+            return;
+        }
         let unfiltered = probe_socket_families_in_child(None)
             .expect("running the unfiltered socket-family probe");
         let filtered = probe_socket_families_in_child(Some(socket_family_filter_for_none_box()))
@@ -7208,6 +7374,13 @@ int main(void) {
         // filter is installed in a forked child and every probed family is
         // asked for for real, with the unfiltered control child from above as
         // the witness for what the kernel could do on its own.
+        //
+        // The per-plan loop above runs the programs in a simulator, so it
+        // runs in a box too. Only the live probes skip there: the box has no
+        // IPv6.
+        if crate::skip_in_minimal_box("every_box_refuses_namespace_bypass_families") {
+            return;
+        }
         let unfiltered = probe_socket_families_in_child(None)
             .expect("running the unfiltered socket-family probe");
         let confined =
@@ -9707,6 +9880,63 @@ int main(int argc, char **argv) {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+mod unstarted_program_tests {
+    //! The status a box's first process exits with when its program does
+    //! not start, against one that starts and exits on its own.
+
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    /// The status of a child that execs `program` with `args` as a box's
+    /// pre-exec closure does, exiting with `code` when the exec fails.
+    fn status_of(program: &'static str, args: &[&str], code: i32) -> Option<i32> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let mut command = std::process::Command::new("/bin/true");
+        command.stderr(std::process::Stdio::null());
+        // SAFETY: the closure execs or `_exit`s; it never returns to the
+        // spawn.
+        unsafe {
+            command
+                .pre_exec(move || exec_or_exit(program, &args, &ChildExit { report: None, code }));
+        }
+        command.status().expect("spawning the child").code()
+    }
+
+    #[test]
+    fn a_program_that_does_not_exist_exits_127() {
+        assert_eq!(
+            status_of("/no/such/program", &[], 125),
+            Some(PROGRAM_NOT_FOUND_CODE)
+        );
+        assert_eq!(status_of("/no/such/dir/program", &[], 125), Some(127));
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_executed_exits_126() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_executable = dir.path().join("script");
+        std::fs::write(&not_executable, "#!/bin/sh\nexit 0\n").unwrap();
+        let path: &'static str =
+            Box::leak(not_executable.to_str().unwrap().to_owned().into_boxed_str());
+        assert_eq!(status_of(path, &[], 125), Some(PROGRAM_NOT_EXECUTABLE_CODE));
+    }
+
+    #[test]
+    fn an_exec_failure_with_another_errno_exits_with_the_unstarted_code() {
+        let e2big = std::io::Error::from_raw_os_error(libc::E2BIG);
+        assert_eq!(exec_failure_code(&e2big, 125), 125);
+        let enoexec = std::io::Error::from_raw_os_error(libc::ENOEXEC);
+        assert_eq!(exec_failure_code(&enoexec, 125), 126);
+    }
+
+    #[test]
+    fn a_program_that_exits_127_keeps_its_code() {
+        assert_eq!(status_of("/bin/sh", &["-c", "exit 127"], 125), Some(127));
+        assert_eq!(status_of("/bin/sh", &["-c", "exit 0"], 125), Some(0));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod inherited_fd_tests {
     //! What a program started after [`mark_fds_cloexec_from`] holds: its
     //! standard streams, and none of the descriptors its parent held without
@@ -9775,7 +10005,14 @@ mod inherited_fd_tests {
         assert_eq!(held_by_child(Some(mark_fds_cloexec_from)), [0, 1, 2]);
         // The fallbacks for a kernel without CLOSE_RANGE_CLOEXEC, run directly.
         assert_eq!(held_by_child(Some(listed)), [0, 1, 2]);
-        assert_eq!(held_by_child(Some(mark_fds_cloexec_by_number)), [0, 1, 2]);
+        // The number walk refuses a hard limit above 2^20, which some hosts
+        // set, so its child lowers its limit first.
+        let by_number = held_by_child_after(|| {
+            lower_open_file_limit()?;
+            // SAFETY: the walk is async-signal-safe.
+            unsafe { mark_fds_cloexec_by_number(FIRST_UNHANDED_FD) }
+        });
+        assert_eq!(by_number, [0, 1, 2]);
         drop(held);
     }
 
@@ -9965,6 +10202,9 @@ mod inherited_fd_tests {
                 libc::syscall(libc::SYS_getdents64, -1, std::ptr::null_mut::<u8>(), 0usize)
             };
             filter_in_force(refused)?;
+            // The number walk refuses a hard limit above 2^20, which some
+            // hosts set.
+            lower_open_file_limit()?;
             // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
             unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }
         });
@@ -10016,6 +10256,100 @@ mod inherited_fd_tests {
         // SAFETY: far above any descriptor this test binary opens; F_GETFD on
         // it is `EBADF` and nothing is changed.
         unsafe { mark_fd_cloexec(1 << 19) }.expect("a closed descriptor is skipped");
+    }
+
+    /// The number walk refuses a hard limit above its bound instead of
+    /// walking it, and the refusal stops the exec. The bound is lowered to 16
+    /// here, as a stand-in for a hard limit above 2^20 that an unprivileged
+    /// test cannot raise to; the child's hard limit is 32.
+    #[test]
+    fn a_hard_limit_above_the_walk_bound_fails_the_mark() {
+        let mut command = std::process::Command::new("/bin/true");
+        let closure = || -> std::io::Result<()> {
+            lower_open_file_limit()?;
+            // SAFETY: the walk is async-signal-safe.
+            unsafe { mark_fds_cloexec_by_number_below(FIRST_UNHANDED_FD, 16) }?;
+            // A walk that ran despite the bound: report it as such rather than
+            // exec.
+            Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+        };
+        // SAFETY: the closure makes only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(closure);
+        }
+        let error = command.spawn().expect_err("the closure never execs");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EOVERFLOW),
+            "a hard limit above the bound must fail the mark: {error}"
+        );
+        assert!(
+            cloexec_walk_refusal_hint(&error).is_some(),
+            "the refusal the walk returns is the one the launch line explains: {error}"
+        );
+    }
+
+    /// The walk's refusal reaches the person with what it means and what to
+    /// do: the hard limit, the bound, how to stop the daemon that runs now,
+    /// and how to lower the limit it starts with next. Any other failure of
+    /// the mark keeps its plain line.
+    #[test]
+    fn the_walk_refusal_carries_a_hint_and_other_errors_do_not() {
+        let hint = cloexec_walk_refusal_hint(&std::io::Error::from_raw_os_error(libc::EOVERFLOW))
+            .expect("the walk's refusal is explained");
+        for names in [
+            "hard open-file limit is above 1048576",
+            "`min host stop <host>`",
+            "LimitNOFILE=1048576",
+            // The soft limit first: a shell refuses a hard limit below the
+            // soft limit in force, and leaves both unchanged.
+            "ulimit -Sn 1048576 && ulimit -Hn 1048576",
+        ] {
+            assert!(hint.contains(names), "the hint names {names:?}: {hint}");
+        }
+        // A lower limit in a shell does not reach a daemon that already
+        // runs, so the stop comes before the limits.
+        assert!(
+            hint.find("min host stop") < hint.find("ulimit"),
+            "the hint stops the daemon before it lowers the limits: {hint}"
+        );
+        // The person needs the limit and the remedy, one fact per sentence,
+        // not the mechanism that refused.
+        for never in ["close_range", "/proc/self/fd", "walk", ";", "("] {
+            assert!(
+                !hint.contains(never),
+                "the hint does not say {never:?}: {hint}"
+            );
+        }
+        assert!(
+            hint.contains(&(1u32 << 20).to_string()),
+            "the hint's number is the walk's bound, 2^20: {hint}"
+        );
+        // What `mark_fd_cloexec` and `mark_fds_cloexec_from` return
+        // otherwise: a refused `fcntl`, a negative first descriptor.
+        for errno in [libc::EPERM, libc::EBADF, libc::EMFILE] {
+            assert_eq!(
+                cloexec_walk_refusal_hint(&std::io::Error::from_raw_os_error(errno)),
+                None,
+                "errno {errno} is not the walk's refusal"
+            );
+        }
+    }
+
+    /// The control for [`a_hard_limit_above_the_walk_bound_fails_the_mark`]:
+    /// with the same hard limit of 32 and a bound above it, the walk runs and
+    /// the child holds only its standard streams, the descriptor at 64 above
+    /// its limit included.
+    #[test]
+    fn a_hard_limit_within_the_walk_bound_is_walked() {
+        let held = inheritable_fd();
+        let held_after = held_by_child_after(|| {
+            lower_open_file_limit()?;
+            // SAFETY: the walk is async-signal-safe.
+            unsafe { mark_fds_cloexec_by_number_below(FIRST_UNHANDED_FD, 1 << 10) }
+        });
+        assert_eq!(held_after, [0, 1, 2]);
+        drop(held);
     }
 
     /// Marked, not closed: the spawn's own pipe still carries a failed exec

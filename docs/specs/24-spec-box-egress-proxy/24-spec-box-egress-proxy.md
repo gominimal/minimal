@@ -5,7 +5,7 @@ owner: norrietaylor
 epic: gominimal/inbox#625
 arch: https://github.com/gominimal/arch/blob/5c1201517ba07347344fb9725efb06ee39d5c03e/specs/authn-authz/gatehouse-spec.md
 arch_sha: "5c1201517ba07347344fb9725efb06ee39d5c03e"
-updated: 2026-12-02
+updated: 2026-12-08
 ---
 
 # BEP — Local Box Egress Proxy — sealed GitHub credentials and host-store secrets without Gatehouse
@@ -402,6 +402,10 @@ Steering and the interception CA
     tier:   T0
     verify: cargo nextest run -p minimald grant_box_git_credential_helper_answers_for_grant_hosts
     <!-- Gatehouse §6.4 (line 718): the helper is the sole helper, with `store` and `cache` disabled; the launch sets the helper's entries at command scope (`GIT_CONFIG_COUNT`), which git reads after `~/.gitconfig` and the repository configuration, as an empty `helper` that clears the list and then the shipped helper; the host set is `bep::module::GITHUB`'s (Gatehouse §6.10 line 851); no git configuration file in the box is changed; the test puts a `store` helper in `~/.gitconfig` and in a repository configuration, and `git credential fill` and `git credential approve` for each grant host write nothing to `~/.git-credentials` -->
+  - WHILE a box does not hold a sealed GitHub member, WHEN git asks for a credential for a host in the GitHub module's host set and the credential helpers that the box configures do not give one, THE SYSTEM SHALL leave the credential empty and tell the person, in the error output of git, that the box does not hold a GitHub token, and what gives a new box one.
+    tier:   T0
+    verify: cargo nextest run -p minimald no_grant_box_git_credential_helper_prints_the_hint
+    <!-- printed text; the condition is a failed GitHub access, which shows only when git needs a credential: a public clone prints nothing. The launch appends a hint helper after every helper the box configures and clears none, so a helper of the box's own that answers keeps the hint from printing. The message names `min auth login` and `network.uses`, the two acts that give a new box the grant (BEP-102 to BEP-104). A restart does not add a grant, so the message speaks of a new box. The exact text is pinned in the test -->
 
 - **BEP-016** WHERE a box spec declares a credentialed upstream and no `steering` THE SYSTEM SHALL resolve `steering` to `dns`.
   tier:     T0
@@ -870,6 +874,12 @@ Review, audit and revocation
     tier:   T0
     verify: ./scripts/session-e2e.sh bep_destroy_with_proxy_down_refuses_by_attachment
     <!-- unwanted; Gatehouse §6.10 v1.24 makes the host-side creator's attachment facts (NET-133) a v1 conformance requirement, so a destroyed box's values arrive from no live box and BEP-020 refuses them whether or not the record was written; a proxy that is down redeems nothing meanwhile; the record adds nothing the withdrawal lacks for a box id that never returns, and a revocation is never a reason to leave a box the operator asked to remove -->
+  - WHEN a box whose spec sets `lifetime = "until_complete"` reaches `exited`, or reaches `stopped` because the start of its first process failed, THE SYSTEM SHALL record a revocation naming the box's id, as a destroy records one, and keep the box's record.
+    tier:   T0
+    verify: cargo nextest run -p minimald an_ended_run_revokes_its_lane_and_an_until_stopped_box_keeps_it
+    verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
+    verify: cargo nextest run -p minvmd an_ended_run_of_a_grant_box_revokes_its_id
+    <!-- event-driven; a task box that ends on its own is not destroyed, and keeps its record for `min task rm` and its logs. Without this, its sealed values stay redeemable by a co-resident box until the box is removed or the values expire. The box host reports the end to the VM host daemon, which revokes the box's lane only when it holds one. A box that runs until it is stopped keeps its lane when its entrypoint returns. A stop revokes nothing, so a restart brings the lane back -->
 
 - **BEP-044** WHEN `min auth logout` is run THE SYSTEM SHALL delete the sign-in item from the host keychain and refuse every sign-in reference to it at its next request.
   tier:     T0
@@ -1078,43 +1088,42 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p bep replaced_secret_is_injected_on_next_request
 
-- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--service <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields to the user-level client configuration, and SHALL give a rule it writes where none was there no consent `action`.
+- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with an `<id>` that names a stored-secret entry of the Service Library THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields to the user-level client configuration, and SHALL give a rule it writes where none was there no consent `action`.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_set_writes_user_level_store_rule
   <!-- the rule is client-owned (BEP-037), so the verb writes the one file the operator owns; consent stays a hand-set field, in the organization configuration's rule or in the user policy file (BEP-094, BEP-097) -->
   - THE SYSTEM SHALL write store rules from `min secret set` to the user-level client configuration alone, and to no project `minimal.toml` and no organization configuration.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_writes_no_project_or_org_config
-  - THE SYSTEM SHALL resolve `--service <name>` to a copy of the authorities and injection form of the Service Library's entry: `anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `anthropic-oauth-token` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `cloudflare-api-token` to `api.cloudflare.com` with header `Authorization` and prefix `Bearer `, `linear-api-key` to `api.linear.app` with header `Authorization` and no prefix, and `sentry-auth-token` to `sentry.io`, `us.sentry.io` and `de.sentry.io` with header `Authorization` and prefix `Bearer `.
+  - THE SYSTEM SHALL resolve an `<id>` that names a stored-secret entry of the Service Library to a copy of the authorities and injection form of the Service Library's entry: `anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `claude-code-oauth-token` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `cloudflare-api-token` to `api.cloudflare.com` with header `Authorization` and prefix `Bearer `, `linear-api-key` to `api.linear.app` with header `Authorization` and no prefix, and `sentry-auth-token` to `sentry.io`, `us.sentry.io` and `de.sentry.io` with header `Authorization` and prefix `Bearer `.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_services_resolve_to_their_rules
     <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): each stored-secret entry is named for its provider and the form of its credential, and gives the API hosts that the clients of its environment variable call. The variables are `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLOUDFLARE_API_TOKEN`, `LINEAR_API_KEY` and `SENTRY_AUTH_TOKEN`, and `GH_TOKEN` for the `github` entry. The entries for the MCP hosts `mcp.cloudflare.com`, `mcp.linear.app` and `mcp.sentry.dev` are not in 0.8, and the `Sentry-Bearer` scheme is gone. arch#209 started the library from the five presets of the 0.8 development line and the GitHub module, whose entry has the module's host set and the sign-in as its secret. -->
     <!-- Owner ruling, Karl, 2026-12-03: the roster drops `anthropic-auth-token`. `ANTHROPIC_AUTH_TOKEN` is mostly used with `ANTHROPIC_BASE_URL` pointing at a gateway, so a library entry sending it to `api.anthropic.com` serves few users; such a user writes a rule for the gateway's host with `--authority`. Agreed with Norrie. -->
-    <!-- Owner ruling, Karl, 2026-12-02: the roster adds `anthropic-oauth-token`, the OAuth token of a Claude subscription, under the variable `CLAUDE_CODE_OAUTH_TOKEN`, sent to `api.anthropic.com` as `Authorization: Bearer`. The 0.8 development line's `anthropic` preset gave that form, and the retired `--preset anthropic` names this service. `anthropic-api-key` and `anthropic-oauth-token` share the authority `api.anthropic.com`, so each marks the other as an alternate form of one provider (gominimal/arch#209), and `service_library_matches_the_reviewed_list` pins the roster. Each secret-holding entry carries its variable as `env` in the library (Karl, 2026-12-02: "env now", ahead of `uses`), and `service_library_env_names_are_valid_unique_and_not_runtime` checks arch#209's rules on it: a name a `[secrets]` entry may have, unique in the library, and no runtime variable (`PATH`, `LD_*`, the proxy and trust variables, `GIT_*`). -->
+    <!-- Owner ruling, Karl, 2026-12-02: the roster adds `anthropic-oauth-token`, the OAuth token of a Claude subscription, under the variable `CLAUDE_CODE_OAUTH_TOKEN`, sent to `api.anthropic.com` as `Authorization: Bearer`. The 0.8 development line's `anthropic` preset gave that form, and the retired `--preset anthropic` names this service. `anthropic-api-key` and `claude-code-oauth-token` share the authority `api.anthropic.com`, so each marks the other as an alternate form of one provider (gominimal/arch#209), and `service_library_matches_the_reviewed_list` pins the roster. Each secret-holding entry carries its variable as `env` in the library (Karl, 2026-12-02: "env now", ahead of `uses`), and `service_library_env_names_are_valid_unique_and_not_runtime` checks arch#209's rules on it: a name a `[secrets]` entry may have, unique in the library, and no runtime variable (`PATH`, `LD_*`, the proxy and trust variables, `GIT_*`). -->
+    <!-- Owner ruling, Karl, 2026-12-04: that entry is named `claude-code-oauth-token`, after the `CLAUDE_CODE_OAUTH_TOKEN` variable that `claude setup-token` gives. Its variable, hosts and injection are unchanged. -->
     <!-- Provider documentation: Anthropic sends `Authorization: Bearer` or `x-api-key` to `api.anthropic.com` (platform.claude.com/docs/en/api/overview), and Claude Code sends `ANTHROPIC_AUTH_TOKEN` as a bearer token and `ANTHROPIC_API_KEY` in `x-api-key` (code.claude.com/docs/en/env-vars). Cloudflare takes `Authorization: Bearer <API_TOKEN>` at `api.cloudflare.com` (developers.cloudflare.com/fundamentals/api/how-to/make-api-calls). Linear takes a personal API key as `Authorization: <API_KEY>` at `api.linear.app` (linear.app/developers/graphql). Sentry takes `Authorization: Bearer <TOKEN>` (docs.sentry.io/api/auth), at `sentry.io` and the region domains `us.sentry.io` and `de.sentry.io` (docs.sentry.io/organization/data-storage-location). -->
     <!-- Owner ruling, Karl, 2026-12-03: the roster adds two entries that give hosts only and hold no secret. `claude-code` is `api.anthropic.com` and `platform.claude.com`, which a `/login` inside a box and Remote Control need: the token exchange and refresh go to `platform.claude.com/v1/oauth/token`, and inference, account information and Remote Control go to `api.anthropic.com`. `claude-ai-connectors` is `mcp-proxy.anthropic.com`, kept apart and opt-in because the connectors reach the user's Drive, Slack and Notion data. Out of the library: `claude.ai`, which a box never contacted because the sign-in pages open on the host, and `storage.googleapis.com`. A box that gets its token from `claude setup-token` needs only `anthropic-oauth-token`. Telemetry and the updater need no host: the package's wrapper sets `DISABLE_AUTOUPDATER=1`, and a refused telemetry call does no harm. Evidence: two probes of a box on 0.8.0-dev.778 with a real token, run on the macOS host (gominimal/inbox#1328). A `/login` in a box leaves its credentials unsealed in `~/.claude/.credentials.json`; sealing them is gominimal/arch#214. -->
     <!-- Owner ruling, Karl, 2026-12-03 (#3972): the `github` entry adds `release-assets.githubusercontent.com` as a host with no credential, because a release download on github.com redirects there with a pre-signed URL that needs no token. The GitHub module's host set, to which the proxy sends the token, does not change. `service_library_module_entries_name_a_module` checks that a module's entry lists none of the module's own hosts. -->
     <!-- fixed-token upstreams only; an upstream whose client signs in through OAuth with expiring tokens needs a module (Non-goals) -->
-  - IF `--service` does not name an entry of the Service Library, or names an entry whose secret is a deep module's sign-in or an entry without a secret, THEN THE SYSTEM SHALL refuse the command before reading the value. The refusal of an unknown name prints the names the library holds. The refusal of a sign-in names `min auth login`. The refusal of an entry without a secret names `network.uses` and `--allow-service`.
+  - IF `<id>` names an entry of the Service Library whose secret is a deep module's sign-in, or an entry without a secret, and no rule is given, THEN THE SYSTEM SHALL refuse the command before reading the value. The refusal of a sign-in names `min auth login`. The refusal of an entry without a secret names `network.uses` and `--allow-service`.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
-  - IF `min secret set` is run with `--preset` THEN THE SYSTEM SHALL refuse it as a usage error, exit 2, that names `--service`.
+    verify: cargo nextest run -p minimal secret_set_library_name_refusals
+  - IF `<id>` names an entry of the Service Library, whatever its secret, and a rule is given, `--authority` with `--header` or `--basic-auth`, THEN THE SYSTEM SHALL refuse the command before reading the value, with exit 3, and name the flags, say that the library sets the entry's rule, and tell the person to store a rule of their own under another name.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
+    verify: cargo nextest run -p minimal secret_set_library_name_refusals
+    <!-- unwanted; printed text. A rule flag given without the flags it needs (`--authority` alone, or `--header` without `--authority`) is a usage error, exit 2, for any name, before this check. -->
+    <!-- Owner ruling, Karl, 2026-12-05, agreed with Norrie and Mike: `min secret set` has no `--service`. A name of a stored-secret entry gets that entry's rule, and the entry's name is the item the derived grant references (BEP-103). A library name with rule flags is refused, so one name never carries two rules. -->
   - WHEN `min secret list` lists an item whose identifier is the name of a stored-secret service THE SYSTEM SHALL name the service and say whether the item's rule sends the value only to the entry's authorities, in the entry's injection form, with header names compared in any case.
     tier:   T0
     verify: cargo nextest run -p minimal secret_list_marks_service_items
-  - IF `--service` names an entry that holds hosts only THEN THE SYSTEM SHALL refuse the command before reading the value and say that the service has no secret.
+  - IF `<id>` names an entry that holds hosts only THEN THE SYSTEM SHALL refuse the command before reading the value and say that the service has no secret.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_service_without_secret_refused
-  - IF `--service` is given with `--store` naming a store other than the host's native store THEN THE SYSTEM SHALL refuse the command before reading the value, and say that a service resolves to an item of the native store.
+  - IF `<id>` names an entry of the Service Library and `--store` names a store other than the host's native store THEN THE SYSTEM SHALL refuse the command before reading the value, and say that a service resolves to an item of the native store.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_service_refuses_non_native_store
+    verify: cargo nextest run -p minimal secret_set_library_name_refuses_non_native_store
     <!-- unwanted; printed text. The derived grant references the item in the default store of `min secret` (BEP-103), so a rule for an item in another store would be unused -->
-  - IF `--service <name>` is given and `<id>` is not `<name>` THEN THE SYSTEM SHALL refuse the command before reading the value, and tell the person to run `min secret set <name> --service <name>`.
-    tier:   T0
-    verify: cargo nextest run -p minimal secret_set_service_requires_id_equal_to_service_name
-    <!-- unwanted; printed text. A service resolves to the item whose identifier is its name (BEP-103). A rule under another identifier would store a value that no box uses, and the command would report success. I chose to refuse, and the author can change it -->
   - IF a rule flag is given and `<id>` holds `*`, `?`, `[`, `{` or `\` THEN THE SYSTEM SHALL refuse the command before reading the value, and say that the identifier holds a character that a rule cannot name.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_rule_refuses_id_with_glob_character
@@ -1218,7 +1227,7 @@ Setting secrets
   - THE SYSTEM SHALL mark an authority that two entries share, in both entries, as an alternate form of one provider.
     tier:   T0
     verify: cargo nextest run -p client-config service_library_marks_shared_authority_as_alternate_form
-    <!-- ubiquitous; `anthropic-oauth-token` and `anthropic-api-key` share `api.anthropic.com`, so a user who registers one sees the other as the same provider -->
+    <!-- ubiquitous; `claude-code-oauth-token` and `anthropic-api-key` share `api.anthropic.com`, so a user who registers one sees the other as the same provider -->
   - THE SYSTEM SHALL require the host set and the injection form of every entry to match a reviewed list of those values for each name, so that a change to an entry shows in review.
     tier:   T0
     verify: cargo nextest run -p client-config service_library_matches_reviewed_list
@@ -1232,7 +1241,7 @@ Setting secrets
     verify: cargo nextest run -p client-config service_library_variable_is_valid_and_unique
     <!-- the runtime variables are `PATH`, the `LD_` variables, the proxy and trust variables and the `GIT_` variables -->
 
-- **BEP-101** THE SYSTEM SHALL include in the library an entry for each of `github`, `anthropic-api-key`, `anthropic-oauth-token`, `cloudflare-api-token`, `linear-api-key` and `sentry-auth-token`.
+- **BEP-101** THE SYSTEM SHALL include in the library an entry for each of `github`, `anthropic-api-key`, `claude-code-oauth-token`, `cloudflare-api-token`, `linear-api-key` and `sentry-auth-token`.
   tier:     T0
   verify:   cargo nextest run -p client-config service_library_ships_the_named_roster
   <!-- ubiquitous; the roster of 0.8.0 is owner ruling, Karl, 2026-12-02 and 2026-12-03, in BEP-079's comments. The authorities, header, prefix and variable of each stored-secret entry are in BEP-079, and the roster changes only by an owner ruling. The two Anthropic entries differ in the header, as Claude Code sends the two credentials in different headers -->
@@ -1264,6 +1273,10 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p mfile uses_derives_one_grant_per_service_secret
   <!-- event-driven; a derived grant is a requirement as a declared one is, so every refusal for a grant applies to it. The grant is a broker grant with the scopes and mode of the entry when the secret is a deep module's, and otherwise a store reference to the item whose identifier is the service name, in the default store of `min secret`. The authorities and injection form come from the rule for the item, as for any store reference -->
+  - WHEN the `github` entry derives a grant THE SYSTEM SHALL give the grant `mode = "user"`, whatever the type of the box.
+    tier:   T0
+    verify: cargo nextest run -p mfile github_service_gives_the_derived_grant_its_mode
+    <!-- event-driven; the service supplies the mode, not the Box Type, so a box of the type `box`, which gives a grant no mode, holds a grant it can redeem. A declared grant of the same variable replaces the derived one, so its own `mode` wins -->
   - WHERE `[secrets]` holds a `broker` or `store` entry of the same variable name, THE SYSTEM SHALL derive no grant and still add the hosts of the service.
     tier:   T0
     verify: cargo nextest run -p mfile declared_grant_beats_derived_grant
@@ -1278,11 +1291,23 @@ Setting secrets
 - **BEP-104** IF the grant that a service derives needs a sign-in, an item or a rule that the user does not hold THEN THE SYSTEM SHALL refuse the creation with exit 3 and name the command that supplies it.
   tier:     T0
   verify:   cargo nextest run -p minimal derived_grant_without_credential_names_command
-  <!-- unwanted; printed text. The command is `min auth login` for `github`, and `min secret set <name> --service <name>` for a stored secret. BEP-092 already refuses a store reference whose item the store lacks, and this requirement extends it to the sign-in and the rule. A rule that registers other authorities or another injection form than the entry is refused the same way, so an item that is registered for other hosts never counts as the service's secret. The message states the situation and one command, as the AGENTS.md rule asks -->
+  <!-- unwanted; printed text. The command is `min auth login` for `github`, and `min secret set <name>` for a stored secret. BEP-092 already refuses a store reference whose item the store lacks, and this requirement extends it to the sign-in and the rule. A rule that registers other authorities or another injection form than the entry is refused the same way, so an item that is registered for other hosts never counts as the service's secret. The message states the situation and one command, as the AGENTS.md rule asks -->
   - WHERE the rule for the item lacks an authority that the entry has, THE SYSTEM SHALL use the rule as written and tell the person which authority is missing.
     tier:   T0
     verify: cargo nextest run -p minimal derived_grant_uses_rule_as_written_and_names_missing_authority
     <!-- optional-feature; the rule is the user's own, and the hint is the only effect -->
+  - IF the grant that a service of the box's own `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
+    tier:   T0
+    verify: cargo nextest run -p mfile uses_derives_no_github_grant_without_a_sign_in_or_a_proxy
+    <!-- unwanted; `min init` writes `uses = ["github"]` for a repository on github.com, so every contributor's box names the service, and one who never signed in still gets a box. The box starts with no token and no message before its shell. When git then needs a GitHub credential, BEP-015's hint names `min auth login`. A declared `[secrets]` grant keeps the refusal, as the user wrote it. A loadout's service follows the next requirement. -->
+  - IF the grant that a service of a selected loadout's `network.uses` derives is the GitHub sign-in, and the user does not hold a GitHub sign-in or the host cannot register the box with a proxy, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_github_service_takes_hosts_without_a_sign_in
+    <!-- unwanted; `min` writes a `default` loadout that names `github` into an empty loadouts directory, so every new user's box names the service through a loadout, and one who never signed in still gets a box. It decides the grant as the requirement above decides it for the box's own `uses`. A host that no proxy serves still leaves the loadout's service out whole (BOX-241) -->
+  - IF the GitHub sign-in grant comes only from the service of a selected loadout, and a rule or default denies the sign-in for the project, the person declines it at the question, or the creation cannot ask and nothing decides it, THEN THE SYSTEM SHALL leave the grant out, add the hosts of the service, and create the box.
+    tier:   T0
+    verify: cargo nextest run -p minimal loadout_github_grant_is_left_out_unless_approved
+    <!-- unwanted; printed text, on stderr of a start that cannot ask, and in the log at a terminal or under `min dash`. The default loadout names `github`, so a person who never asked for the token in this project must not lose the box over it. The question is asked before the expansion, so a no changes the grant and not the start; a yes is not asked again at the approval. For an undecided sign-in the printed lines give the rule that approves it, unless a rule asks at every creation or no rule can name the project path. The box's own `uses` and a declared `[secrets]` grant keep the approval's refusals, as the project wrote them. The exact text is pinned in the test -->
 
 - **BEP-105** THE SYSTEM SHALL create a box that holds a `[secrets]` credential only in a project that the user approved for that credential.
   tier:     T0
@@ -1334,6 +1359,10 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p minimal undecided_credential_off_terminal_refuses_exit2
     <!-- unwanted; AGENTS.md: a prompt off a terminal is an immediate error. An agent that runs unattended needs a rule, or a default, ahead of the creation -->
+  - IF a `min task run` or `min box run` cannot ask, and every variable that holds a credential whose decision of BEP-107 is `ask` comes from a service that a selected loadout names or a service of the box's own `network.uses`, THEN THE SYSTEM SHALL create the box without the grants of that credential, keep the hosts of the service, and print a note on stderr.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_run_that_cannot_ask_leaves_out_an_undecided_grant_it_did_not_declare
+    <!-- unwanted; a run prints its lines before no box shell, so the note stays on screen. The note names the credential, what gave it, and why it is undecided, and gives the rule that approves it unless a rule asks at every creation or no rule can name the project path. A credential that the entry's own table or the project's `[secrets]` declares keeps the exit-2 refusal above, as the project wrote it. The left-out grant is out of the checks, the mint and the stored spec alike (BOX-244). The exact text is pinned in the test -->
   - THE SYSTEM SHALL check that the user holds the credential of a grant, by BEP-104, before it asks or refuses under BEP-108.
     tier:   T0
     verify: cargo nextest run -p minimal missing_credential_refuses_before_approval_is_asked
@@ -1620,9 +1649,8 @@ then stores a key and says where the proxy sends it. The alternative was a
 rule the operator edits by hand. We set it aside because a missing or mistyped
 rule leaves a stored key that no box can use. The verb writes only the
 user-level configuration. The organization configuration is not the
-operator's, and the proxy ignores a project rule (BEP-037). `--service` copies
-an entry of the Service Library, which replaced the presets of the 0.8
-development line. A stored-secret entry covers only a service that takes a
+operator's, and the proxy ignores a project rule (BEP-037). `min secret set <name>`
+copies the entry of the Service Library that has that name. A stored-secret entry covers only a service that takes a
 fixed token. A service that signs in through OAuth needs a renewal that no
 stored value can give. An entry's name gives its provider and the form of
 its credential, because the form decides the header. Anthropic has two entries
@@ -1632,7 +1660,7 @@ give the API hosts that a client of the credential's environment variable
 calls. The presets gave MCP hosts, which a client of that variable never
 calls, so Karl ruled them out of 0.8.
 
-**One name, one approval, and the loadout.** Decided on 2026-12-02 by the architecture of gominimal/arch#209, in the owner rulings that gominimal/inbox#1327 and #1328 cite. Reaching a service took three acts. The user wrote a rule for its secret, a grant, and each of its hostnames. A library entry joins the three under one name (BEP-099 to BEP-104). The library is part of the `min` binary, so a user can rely on an entry as on the binary, and no project file or loadout can choose where a secret goes. A box that names a service gets its hosts, because the box named it. The first form of #1327 gave a loadout a grant and never a host. That worked only where the egress already admitted the hosts, so a loadout now brings the hosts of its service (BEP-109 and spec 29). A holder of a credential is a project, so one approval covers every layer that asks (BEP-105 to BEP-108). A table with no project may only ask or deny. Otherwise a cloned project could inherit an approval. The architecture puts the table in the user policy file, because it is policy, and the ticket puts it in `config.toml`. I followed the architecture, as the Cedar file of spec 32 replaces the policy file. An undecided loadout grant refuses the creation off a terminal, as a project grant does. The ticket says the grant is left out with a notice. I followed the architecture, and the author can change it. `--yes` never answers the approval, because a script would approve every project. The library sits in the `client-config` crate, which `mfile` and `bep` both depend on. Expansion resolves a service name in `mfile`, and `--service` copies an entry into a store rule, which `client-config` already holds. The deny set belongs to `bep`, so the checks take it as an argument, as the store rules do.
+**One name, one approval, and the loadout.** Decided on 2026-12-02 by the architecture of gominimal/arch#209, in the owner rulings that gominimal/inbox#1327 and #1328 cite. Reaching a service took three acts. The user wrote a rule for its secret, a grant, and each of its hostnames. A library entry joins the three under one name (BEP-099 to BEP-104). The library is part of the `min` binary, so a user can rely on an entry as on the binary, and no project file or loadout can choose where a secret goes. A box that names a service gets its hosts, because the box named it. The first form of #1327 gave a loadout a grant and never a host. That worked only where the egress already admitted the hosts, so a loadout now brings the hosts of its service (BEP-109 and spec 29). A holder of a credential is a project, so one approval covers every layer that asks (BEP-105 to BEP-108). A table with no project may only ask or deny. Otherwise a cloned project could inherit an approval. The architecture puts the table in the user policy file, because it is policy, and the ticket puts it in `config.toml`. I followed the architecture, as the Cedar file of spec 32 replaces the policy file. An undecided loadout grant refuses the creation off a terminal, as a project grant does. The ticket says the grant is left out with a notice. I followed the architecture, and the author can change it. A run that cannot ask is the exception: it leaves out an undecided grant that only a loadout or a service of `network.uses` gives, with a note on stderr, because the project did not declare that grant and a run prints lines that stay. A grant the project declares still refuses the run. `--yes` never answers the approval, because a script would approve every project. The library sits in the `client-config` crate, which `mfile` and `bep` both depend on. Expansion resolves a service name in `mfile`, and `min secret set` copies an entry into a store rule, which `client-config` already holds. The deny set belongs to `bep`, so the checks take it as an argument, as the store rules do.
 
 **Prior art.** The `docs/spec-credential-lane` branch's policy gate, resolver
 seam, `min session credentials` review surface and the "tasks stop mapping

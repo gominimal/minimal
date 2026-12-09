@@ -16,7 +16,7 @@ description: Install Minimal on Linux (x86_64/aarch64) or macOS (Apple Silicon).
 ### Install
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
 ```
 
 ### Check the install
@@ -43,7 +43,7 @@ On macOS, Minimal boots a lightweight Linux microVM via libkrun on Apple's Hyper
 Copy and paste the following into your terminal:
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
 ```
 
 ### Check the install
@@ -67,6 +67,11 @@ Note: an upgrade that replaces a Minimal program stops the Minimal daemon,
 which ends any active sessions. The next `min` command that needs the daemon
 starts it again. When sessions are running, the installer lists them and asks
 on your terminal before ending them. If you answer no, nothing changes.
+A daemon can also still run the old build after the installer replaces the
+programs, for example when a `min` command started it again during the
+upgrade. When that daemon has sessions, the installer asks again. If you
+answer no, or no terminal is there to ask on, the upgrade finishes and the old
+daemon keeps running. The installer prints the command that stops it.
 A scripted upgrade can skip the question. Set `MINIMAL_INSTALL_FORCE_STOP=1`,
 or give the installer the flag:
 
@@ -110,6 +115,37 @@ What changes in 0.8:
   other than a letter, a digit or `_`.
 - `min init` writes the session entry as `[sessions.default]`, which holds the
   session's packages, and writes no `[boxes]` or `[defaults]` table.
+- `min box exec` runs a command only in a running box. In 0.7,
+  `min session exec` started a stopped box. `min box exec` does not. A script
+  that ran commands in a session starts the box first:
+  `min box resume --detach <box> && min box exec <box> -- <cmd>`. When the
+  box runs already, `min box resume --detach` leaves it as it is.
+- `min session list` lists the session boxes of the current project only.
+  In 0.7 it listed every session. `min session list --all` lists the session
+  boxes of every project, and `min ls` lists every box.
+- `min ls --json` and `min session list --json` write one JSON array, with one
+  object for each box. 0.7 wrote one object that held the boxes in a
+  `sessions` array. That object's other keys, such as `daemon_version`,
+  `resource_pool` and `vms`, are gone. In each box object:
+  - `project_path` is now `project`, the project root. It can be a parent of
+    the folder the box started from. A script that reads `project_path` must
+    read `project`.
+  - `status` is now `state`. 0.7 printed `active` for every session that
+    finished starting. 0.8 prints `running`, `stopped` or `exited` for such a
+    box. `pending` and `materializing` keep their names.
+  - `attrs` is gone. The terminal title is `title`. `last_activity` is the
+    time of the box's last output. Before the box writes any output, it is
+    the time of its last input.
+  - `git`, `shared_port_collisions` and `vm` are gone.
+  - `id`, `name`, `loopback_address`, `egress_posture` and
+    `host_ip_enforcement` keep their names. 0.7 left out the last three when
+    the daemon reported no value. 0.8 writes them as `null`.
+- While a package build runs for a box, `min ls --json` also writes a row for
+  the build. That row has `"type": "build"` and `"id": null`, and it has no
+  `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` or
+  `last_activity` key.
+- `min ls --raw` and `min session list --raw` are gone. `min ls -o json` and
+  `min session list --all -o json` list the boxes with their ids.
 
 Your boxes from 0.7 stay after the upgrade. They stay stopped until you use
 them. `min box list --all` lists them. `min box attach <box>` starts a box
@@ -298,7 +334,15 @@ curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- -
 This removes every file a previous install placed, including the shell
 integration. It stops your boxes and keeps them. Their files stay in the
 state directory of Minimal, and a later install of Minimal 0.8 or later finds
-them again. It accepts these flags:
+them again.
+
+The uninstall stops the Minimal daemon before it removes anything. When
+sessions are running, it lists them and asks on your terminal before ending
+them. If you answer no, there is no terminal to ask on, or the stop fails, the
+uninstall removes nothing and prints the next step. A failed stop leaves the
+daemon running, or leaves the installer unable to tell whether it runs.
+
+The uninstall accepts these flags:
 
 - `--force` also removes files that you changed.
 - `--purge` also deletes the data, state and cache directories of Minimal.
@@ -306,4 +350,5 @@ them again. It accepts these flags:
   and asks before it deletes them. Without a terminal, it deletes them only
   with `--yes`.
 - `--yes` answers the `--purge` question with yes.
+- `--force-stop` ends running sessions without the question.
 - `--dry-run` shows what the command removes, and removes nothing.

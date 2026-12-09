@@ -53,9 +53,10 @@ pub use finalize_install::*;
 pub use list::*;
 pub use net::*;
 pub use project::*;
+pub use secret::SecretRuleConflict;
 pub use secret::{cmd_secret_list, cmd_secret_rm, cmd_secret_set};
 pub use session::*;
-pub use types::{BoxTypeNotFound, BoxTypesCause, BoxTypesInvalid};
+pub use types::{BoxTypeNotFound, BoxTypeUnsupported, BoxTypesCause, BoxTypesInvalid};
 
 pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
     // A command with no `--provider` takes `MIN_PROVIDER`, then the
@@ -1632,6 +1633,34 @@ pub(crate) fn composition_failure_message(project_dir: &camino::Utf8Path, error:
          that directory's project configuration failed, so no session was activated. If \
          the cause below names the project configuration, fix it there; otherwise re-run.\
          \n\ncause: {error}"
+    )
+}
+
+/// The refusal for pending items a non-interactive start cannot ask about.
+/// The cause is the first of the facts that made the start non-interactive:
+/// `--no-prompt`, then `--no-input`, then a stdin or stderr that is not a
+/// terminal ([`can_prompt_interactively`]). Shared with `min task run`,
+/// which has no `--no-prompt` and passes `false`.
+pub(crate) fn approval_refusal_message(
+    count: usize,
+    no_prompt: bool,
+    no_input: bool,
+    policy_path: &std::path::Path,
+    snippet: &str,
+) -> String {
+    let cause = if no_prompt {
+        "--no-prompt was set"
+    } else if no_input {
+        "--no-input was set"
+    } else {
+        "stdin/stderr is not a terminal"
+    };
+    let s = if count == 1 { "" } else { "s" };
+    format!(
+        "{count} item{s} would require interactive approval, but {cause}.\n\n\
+         Add the following to {}:\n\n{snippet}\n\
+         Then re-run this command.",
+        policy_path.display(),
     )
 }
 

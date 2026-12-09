@@ -25,7 +25,7 @@ locked_commit = "d39aaaa581f983d6b3ba5eaaf383485a602f37f0"
 use = "pnpm"
 build_packages = ["railway"]
 
-[defaults.task]
+[defaults]
 state_key = "dev"
 
 [defaults.session]
@@ -191,6 +191,12 @@ A service that has a secret also gives the box that secret, as a
 `[secrets]` entry under the service's variable. For a GitHub sign-in it is
 a broker grant. For a token you store with `min secret set`, it is a
 reference to the item named for the service in your system's secret store.
+The `github` service, in the box's own `uses` or a loadout's, adds the GitHub
+token to a box you create after `min auth login`. A Box Egress Proxy must
+serve the box, as one does on a VM-backed host with `host_ip` egress. A task
+box's command then gets the token. Without it, the box still gets GitHub's hosts
+and starts. When git in it then needs a GitHub credential, git says how a new box
+gets one. A `[secrets]` grant you declare still needs the sign-in.
 A `broker` or `store` entry for that variable in `[secrets]` takes the
 place of the one the service gives. A `client_env` entry for that variable
 fails with exit code 3, and so does an `env_vars` value for it.
@@ -203,12 +209,20 @@ uses = ["claude-code", "github"]
 ```
 
 ```toml
-[defaults.task]
+[defaults]
 state_key = "<state key>"  # optional
 ```
 
-When set, `defaults.task.state_key` sets a state key on all tasks that do not
-set `state_key`.
+`state_key` under `[defaults]` names one state key for the whole project.
+Every box of the project takes it: sessions, tasks and the entries of `[boxes]`. `min init`
+writes `state_key = "dev"` there. A box that sets its own
+[`state_key`](./tasks.md#state_key) takes its own key, and so does a box
+whose `[defaults.<type>]` sets one, such as `[defaults.task]` for tasks.
+
+All the boxes that name the same key share one `/state` directory. Each of
+them reads and writes it while the others run, so one box can change what
+another box reads from `/state`. A box that sets `state_key = ""` gets a
+`/state` of its own.
 
 `[defaults.session]` is described [below](#session).
 
@@ -352,7 +366,7 @@ A session entry applies these keys:
 
 | Key | What it does |
 |---|---|
-| `type` | The entry's Box Type, `session` for a `[sessions.<name>]` entry. A `[boxes.<name>]` entry names a [`[box_types]`](#box-types) type here |
+| `type` | The entry's Box Type, `session` for a `[sessions.<name>]` entry. A `[boxes.<name>]` entry names a [`[box_types]`](#box-types) type here. Without `type`, a `[boxes.<name>]` entry has the built-in type `box` |
 | `description` | Prose for people. No command reads it |
 | `[box] name` | The box's name. A flat `name` sets it too. Setting both to different values fails with exit code 3. Without either, Minimal derives the name from the project and the entry |
 | `packages` | The packages installed in the box, with those of `[defaults]` and `[defaults.session]` |
@@ -360,17 +374,19 @@ A session entry applies these keys:
 | `patches` | Files copied into the box's home, as in [`[defaults.session]`](#session) |
 | `lifecycle_hooks` | Scripts that run when Minimal activates, attaches, detaches or destroys the box. `--no-hooks` drops them |
 | `hooks_on_resume` | `true` runs the `on_activate` hooks again when the box resumes |
-| `loadout_mode` | `open`, the default for a session, applies your [loadouts](./loadouts.md). `sealed` applies none |
+| `loadout_mode` | `open`, the default for a session, applies your [loadouts](./loadouts.md). `sealed` applies none. An entry of the type `box` is `open` too, unless it sets `sealed` |
 | `lifetime` | `until_complete`, the default, ends the box when its shell exits. `until_stopped` keeps the box after its shell exits, until `min box stop` stops it |
 | `timeout` | How long the box runs before Minimal ends it. See [`timeout`](#timeout). It applies only with `lifetime = "until_complete"` |
 | `network` | The box's network mode and its egress and ingress rules. See [`[defaults]`](#defaults) |
 | `secrets` | Variables whose sealed values come from the credential broker or your secret store. See [`min secret`](./cli-min.md#secret-set-secret-list-and-secret-rm) |
 | `exec_enabled` | `false` stops `min box exec` from running a command in the box. It can also go under `[io]` |
+| `state_key` | One directory name, such as `dev`. Its durable directory backs the box's `/state` and outlives the box. Boxes of the project that name the same key share one `/state` directory, as [tasks](./tasks.md#state_key) do. Sessions share it too, and so do the state directories of each box's packages. Each of those boxes can write to it. No box is its only writer, so one box can change what another reads from it. A key that is not one directory name stops the box from starting |
 | `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
 
 A session box always has a terminal, and its first process is its login
-shell. So a session ignores the action keys of a task, such as `exec` and
-`bash`, and the other keys that only a [task](./tasks.md) reads.
+shell. A start refuses an entry that sets an action key of a task, such as
+`exec` or `bash`, with exit code 2. A session ignores the other keys that
+only a [task](./tasks.md) reads.
 
 `min box spec <name>` shows every value of the entry and the layer that set
 it.
@@ -398,28 +414,79 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 | `[sessions.<name>]` | `[boxes.<name>]` with `type = "session"` |
 | `[tasks.<name>]` | `[boxes.<name>]` with `type = "task"` |
 
-This release starts a box only from an entry whose type is `session` or
-`task`, or a `[box_types]` type that extends one of them. An entry of a
-`[box_types]` type starts as the type it extends, and its box takes the
-type's `defaults`, its `network` among them. So `min session start` and
-`min box start` start an entry whose type extends `session`, and
-`min task run` and `min box start` run an entry whose type extends `task`.
+An entry starts or runs by its settings:
+
+- `min box start` and `min session start` need an entry whose
+  `pty_enabled` is `true`, without an action key such as `exec` or
+  `bash`.
+- `min box run` and `min task run` need an entry that sets an action key,
+  whose `pty_enabled` is `false`, and whose `lifetime` is `until_complete`.
+
+The command refuses an entry that does not fit it with exit code 2, before
+any box exists. The error names the setting and the table that set it, and
+names the other command where that one fits.
+
+A `[boxes.<name>]` entry without `type` has the built-in type `box`. That
+type has no constraints, and its one default is `loadout_mode = "open"`, so
+the entry's own settings decide how it starts:
+
+```toml
+[boxes.shell]
+pty_enabled = true
+lifetime = "until_stopped"
+
+[boxes.report]
+bash = "make report"
+```
+
+`min box start shell` starts the first, and `min box run report` runs the
+second. The type `box` sets `loadout_mode = "open"`, as a session does, so
+an entry of the type `box` applies your loadouts. Set
+`loadout_mode = "sealed"` on the entry to apply none. `min init <name> --type box` appends an entry like the first, with
+`pty_enabled = true`, so `min box start <name>` starts it as written. `min task run` refuses an entry of the type `box` with exit code 4,
+and `min session start` does too. Only `min box` and `min ls` show a box of
+the type `box`. An entry named `default` takes the name of the session that
+a project without session entries gets. So a `[boxes.default]` entry of the
+type `box` leaves the project without that session. An entry of the type
+`box` with another name leaves that session in place. When a project has no
+session entry and only one entry that `min box start` can start, a bare
+`min`, and `min session start` or `min box start` without an entry name,
+start that entry. `min dash` picks it in its create form too. With two such
+entries, those commands start the session `default`.
+`min box start <name>` starts any entry by name.
+
+The type `box` gives a GitHub grant no `mode`. So a `[secrets]` grant with
+a `github:` scope on an entry of the type `box` sets `mode` itself. Without
+it, the command fails with exit code 3 and names the grant and its table.
+The grant that `network.uses = ["github"]` derives has `mode = "user"` on
+every entry, so an entry of the type `box` can use the service as it is.
+
+An entry of a `[box_types]` type takes the type's `defaults`, its `network`
+among them. So `min session start` starts an entry whose type extends
+`session`, and `min task run` runs an entry whose type extends `task`.
 A task's box takes the `packages` of its type's `defaults` and the
 `network` keys that a task box applies, as `min task run` in the CLI
 reference says. Another `network` key in a layer the task expands from,
 `[defaults]` included, refuses its run with exit code 3, so put a key meant
 only for sessions in `[defaults.session]`. An `ingress` does not refuse the
 run when a more specific table sets `mode = "none"`, or when the run uses
-`--network none`, because that mode clears it. A task takes its `timeout`
-from its own entry table, as [`timeout`](#timeout) says.
+`--network none`, because that mode clears it. A task's box takes its
+[`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
+the task expands from, `[defaults]` included, and the task's own table wins.
+A `lifetime` other than `until_complete` in any of those layers refuses the
+task's run with exit code 2, before any box exists. To start the entry with
+`min box start <entry>` instead, remove its run command and set
+`pty_enabled = true` in its own table, where its type allows a terminal. To
+run it, set
+`lifetime = "until_complete"` in the task's own table, or remove `lifetime`
+from each layer that sets another value.
 `min box start` refuses an entry of another built-in type, or of a type
-that extends one, with exit code 2. An entry whose type does not resolve,
-or that has no `type`, is invalid configuration: a start refuses it with
-exit code 3. A `[box_types]` type that does not resolve also refuses the
-start of an entry of any other `[box_types]` type with exit code 3. An
-entry of type `session` or `task` still starts when the start names it. A
-start that names no entry and has to count the entries refuses on the broken
-one.
+that extends one, with exit code 3. An entry whose type does not resolve is
+invalid configuration: a start refuses it with exit code 3. A `[box_types]`
+type that does not resolve also refuses the start of an entry of any other
+`[box_types]` type with exit code 3. An entry of a built-in type still
+starts when the start names it. A start that names no entry and has to count
+the entries refuses on the broken one.
 A `[boxes.<name>]` entry whose type is `task`, or extends `task`, is a task
 in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
 `exec` or `bash`. A run of such an entry that sets no action key, or that
@@ -449,14 +516,14 @@ whose type is `task`, or a type that extends `task`, can set only
 `pty_enabled = false`. The other value fails with exit code 3, whether the
 table writes the key flat or under `[io]`. The error names the key, the
 table that set it and the entry's built-in type. `min box spec <name>`
-refuses the entry with the same error.
+refuses the entry with the same error. An entry of the type `box` can set
+either value. A start needs `true`, and a run needs `false`.
 
 #### `timeout` - How long a box runs {#timeout}
 
 `timeout` sets how long a box can run. Set it in `[defaults]`,
-`[defaults.session]` or a session entry for a session. Set it in a task's own `[tasks.<name>]` or `[boxes.<name>]` table
-for a task. In this release, a task does not read `timeout` from
-`[defaults]`, `[defaults.task]` or its type's `defaults` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
+`[defaults.<type>]`, such as `[defaults.session]` or `[defaults.task]`, a
+type's `defaults`, or the entry's own table. The entry's own table wins:
 
 ```toml
 [defaults.session]
@@ -574,7 +641,7 @@ proxy's root does not get one.
 
 ### `[box_types.<name>]` - Define your own box types {#box-types}
 
-A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session` and `task`. A project defines its own types in
+A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session`, `task` and `box`, the type of a `[boxes.<name>]` entry that sets no `type`. A project defines its own types in
 `[box_types.<name>]`. [Box types](../guide/box-types.md) walks through one.
 
 ```toml
@@ -599,7 +666,7 @@ load with exit code 3:
 
 | Key | What it does |
 |---|---|
-| `extends` | Names the type this type builds on: `session`, `task`, or another type of the project. Required |
+| `extends` | Names the type this type builds on: `session`, `task`, `box`, or another type of the project. Required |
 | `defaults` | Settings that every entry of the type gets, as a layer below the entry. An entry's own key wins over a default |
 | `constraints` | The `loadout_mode` values that an entry of the type can have: one value, or a list of the values it admits |
 | `description` | Prose for people. No command reads it |
@@ -614,23 +681,39 @@ it, in these cases:
 - A key has the wrong shape.
 - Its constraint widens what the type it extends constrains.
 
+`box` is a reserved Box Type name. It is the type of every `[boxes.<name>]`
+entry that sets no `type`. A project file that declares `[box_types.box]`
+fails to load with exit code 3, whatever command reads it. The error tells
+you to rename the table. It also tells you to set `type` to the new name in
+each entry that has `type = "box"`, and `extends` to the new name in each
+type that has `extends = "box"`. A type that still extends `box` after the
+rename extends the built-in type `box`, not the renamed table.
+
 A constraint only narrows, and it sets nothing. An entry whose `loadout_mode`
 falls outside its type's constraint fails with exit code 3. The error names
 the key and the values the type admits.
 `[defaults.<type>]` applies to every entry of a type too, as `[defaults.session]`
-does for sessions.
+does for sessions. `[defaults.box]` is the exception: it is the `[box]` table
+of every entry, not the defaults of the type `box`.
 
 An entry uses a project type with `type = "<name>"` in a `[boxes.<name>]`
 entry. A `[sessions.<name>]` or `[tasks.<name>]` entry always has the type
-`session` or `task`, so it cannot name a project type. What starts the entry
-depends on its type's built-in root:
+`session` or `task`, so it cannot name a project type. The entry's settings
+decide whether it starts or runs, as [entry tables](#entries) says. Its
+type's built-in root decides which type noun reaches it:
 
 - A type whose root is `session` starts with `min session start <entry>` or
   `min box start <entry>`.
 - A type whose root is `task` runs with `min task run <entry>` or
-  `min box start <entry>`. Set its `env_vars` and `patches` on the entry. A
+  `min box run <entry>`. Set its `env_vars` and `patches` on the entry. A
   type whose `defaults`, or whose `[defaults.<type>]`, sets either key fails
   to run with exit code 3, and the error names the key and the table.
+- A type whose root is `box` starts with `min box start <entry>` or runs
+  with `min box run <entry>`. An entry of the type `box` that sets an action
+  key, such as `exec` or `bash`, follows every rule of an entry whose root is
+  `task`. It takes its `env_vars` and `patches` from its own table only, so
+  the values of `[defaults]` do not reach its box. It applies only the `network` keys that a task box applies,
+  and it does not apply `network.bep`.
 
 `min type list` lists the types the project can use, and `min type show
 <name>` shows one type's chain, defaults and constraints. `min box spec
@@ -765,7 +848,6 @@ hint.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-| `state_key` under `[defaults]` | the same key under [`[defaults.task]`](#defaults) |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |

@@ -619,9 +619,15 @@ fuzz crate target *args: (_need "cargo-fuzz" "cargo install cargo-fuzz --locked"
 # `-E 'not binary(/_integration$/)'` stays one word (the macOS lane's unit step).
 #
 # Unit + in-process integration tests. CI: every lane's core-tests suite.
+#
+# Runs 2x the online CPUs as test threads, because many of the slowest tests
+# sleep on a deadline rather than use a CPU, and each holds a slot while it
+# waits. Set NEXTEST_TEST_THREADS to override; an explicit `--test-threads`
+# argument wins over both.
 [positional-arguments]
 test *args: _nextest
-    cargo nextest run {{scope}} {{ci-profile}} --locked --no-tests=fail "$@"
+    NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-$(( $(getconf _NPROCESSORS_ONLN) * 2 ))}" \
+        cargo nextest run {{scope}} {{ci-profile}} --locked --no-tests=fail "$@"
 
 # The tight loop while writing one test. Output is shown, so a test that prints
 # a measurement is readable without remembering `--no-capture`, and

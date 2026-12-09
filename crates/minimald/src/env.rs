@@ -263,7 +263,9 @@ pub struct EnvArgs {
     state_base_dir: DaemonAbsPath,
 
     packages: Vec<String>,
-    patches: Option<EnvPatches>,
+    /// The `patch` table of the task the box runs as its first process,
+    /// with the task's name, mounted over the box's home and tree.
+    patches: Option<(String, EnvPatches)>,
     env_vars: Option<BTreeMap<String, EnvVarValue>>,
     ot: Option<OpTracker>,
     network: sandbox::NetPlan,
@@ -358,11 +360,14 @@ impl EnvArgs {
         self
     }
 
-    /// Adds caller-supplied filesystem patches (pinhole mounts) on top of the
-    /// ones contributed by packages.
+    /// Mounts the own `patch` table of task `task`, the box's first
+    /// process, in the session layout: `~/` is the box's home, as when the
+    /// daemon ran the task in its own sandbox (`mctx::session_patch_mappings`).
+    /// The caller refuses an entry that is not under `~/` first
+    /// (`crate::task_patches::refuse_patches_outside_home`).
     #[must_use]
-    pub fn with_patches(mut self, patches: EnvPatches) -> Self {
-        self.patches = Some(patches);
+    pub fn with_patches(mut self, task: impl Into<String>, patches: EnvPatches) -> Self {
+        self.patches = Some((task.into(), patches));
         self
     }
 
@@ -607,7 +612,8 @@ impl Env {
             tracing::trace!("missing local packages, building session env");
             ctx.build_graph(&graph, false, None).await.map_err(|e| {
                 let failure = e.to_string();
-                std::io::Error::other(unreachable_source(&failure, &args.name).unwrap_or(failure))
+                let text = unreachable_source(&failure, &args.name).unwrap_or(failure.clone());
+                std::io::Error::other(PackageNotBuilt::from_failure(&failure, text))
             })?;
         }
 
@@ -674,10 +680,22 @@ impl Env {
             && crate::trust_store::layers_ship_ca_bundle(rootfs_dirs.iter().map(|ce| ce.path()));
         crate::box_runtime::layer_trust_env(&mut pkg_env_vars, any_ca, ships_bundle);
 
+        let home = args.home.as_utf8_path().as_std_path();
+        let fs_mappings = match &args.patches {
+            Some((task, patch)) => mctx::session_patch_mappings(
+                task,
+                patch,
+                home,
+                args.cwd.as_utf8_path().as_std_path(),
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?,
+            None => Vec::new(),
+        };
         let config = Config::new(args.name.clone())
-            .with_session_dirs(
-                args.home.as_utf8_path().as_std_path().to_path_buf(),
+            .with_session_dirs_mapped(
+                home.to_path_buf(),
                 args.cwd.as_utf8_path().as_std_path().to_path_buf(),
+                fs_mappings,
             )
             //.with_wd(args.cwd.as_utf8_path(), false, patch.into())
             .with_rootfs(
@@ -723,7 +741,20 @@ impl Env {
         let mut sandbox = config
             .build(base_dir, BridgeChannel { tx })
             .await
-            .map_err(sandbox_err_to_io)?;
+            .map_err(|e| {
+                // A task's patch entry behind the failure is named as declared.
+                match args.patches.as_ref().and_then(|(task, patch)| {
+                    mctx::session_patch_error(
+                        &e,
+                        task,
+                        patch,
+                        args.home.as_utf8_path().as_std_path(),
+                    )
+                }) {
+                    Some(error) => std::io::Error::other(error.to_string()),
+                    None => sandbox_err_to_io(e),
+                }
+            })?;
 
         for want_dir in &state_dirs {
             std::fs::create_dir_all(args.state_base_dir.as_utf8_path().join(want_dir))
@@ -1786,9 +1817,9 @@ impl BoxChannel {
         self.has_packages = new_has_packages;
     }
 
-    /// Implements `min task run <task> [args...]`: runs the task and, for a
-    /// helper that sends its argv, relays the task's exit code as `exit:<n>`
-    /// so the helper exits with it. A task box's entrypoint is that helper.
+    /// Implements the in-box `min task run <task> [args...]`: runs the task
+    /// in a sandbox of its own and, for a helper that sends its argv, relays
+    /// the task's exit code as `exit:<n>` so the helper exits with it.
     /// `trace` is what the request's trace hands the task
     /// ([`run_task_trace`]).
     async fn run_task(
@@ -1866,8 +1897,7 @@ impl BoxChannel {
         // A variable the caller does not set, or sets to a value that is not
         // valid UTF-8, refuses the run with the text the laptop's `min task
         // run` prints for both.
-        if let Err(name) = run_task_vars(&mut task.vars, self.session_id.as_ref(), relays, &request)
-        {
+        if let Err(name) = run_task_vars(&mut task.vars, relays, &request) {
             let _ = writeln!(stream, "{}", inherit_refusal(task_name, &name));
             return relay_refusal_exit(stream, relays, task_name, EXIT_USAGE);
         }
@@ -2896,35 +2926,24 @@ pub(crate) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Settles an in-box run's task variables. First each name the client's
-/// `[vars] ignore` matched for box `box_id`'s entrypoint run goes (see
-/// [`crate::box_actor::entrypoint_env`]), so a dropped name never reaches
-/// the task, whatever the uploaded `minimal.toml` declares for it. Then a
-/// relaying helper's caller fills the `inherit` ones
-/// ([`inherit_from_caller`]).
+/// Settles an in-box run's task variables: a relaying helper's caller fills
+/// the `inherit` ones ([`inherit_from_caller`]).
 fn run_task_vars(
     vars: &mut BTreeMap<String, EnvVarValue>,
-    box_id: Option<&boxes::SessionId>,
     relays: bool,
     request: &TaskRunRequest,
 ) -> Result<(), String> {
-    if let Some(id) = box_id {
-        let drops = crate::box_actor::entrypoint_env::drops(id);
-        vars.retain(|name, _| !drops.contains(name));
-    }
     if relays {
         inherit_from_caller(vars, &request.env, &request.invalid_env)?;
     }
     Ok(())
 }
 
-/// Adds the trace variables to an in-box run's task variables (TEL-023), as
-/// the sandboxed task path adds them (`minimald_rpc::taskenv::with_trace`).
-/// Since T43 a task box's entrypoint is the in-box `min task run`: the
-/// exec's `TRACEPARENT` reaches that helper, and the helper hands it on as
-/// the request's trace prefix, but the task runs in a sandbox of its own
-/// whose variables are the task's alone. Without this the task got no
-/// `TRACEPARENT`, and a `min` it ran started a trace of its own.
+/// Adds the trace variables to an in-box run's task variables (TEL-023).
+/// The helper hands the exec's `TRACEPARENT` on as the request's trace
+/// prefix, but the task runs in a sandbox of its own whose variables are
+/// the task's alone. Without this the task got no `TRACEPARENT`, and a
+/// `min` it ran started a trace of its own.
 ///
 /// `trace` is what the request's trace hands the task
 /// ([`channel_request_span`]): the request span's context, so the task's
@@ -3427,6 +3446,55 @@ fn egress_remedy(host: &str) -> Option<String> {
         )
     })
 }
+
+/// A launch whose packages did not build. It prints as the launch always
+/// printed such a failure; [`Self::package`] names the package when the
+/// build's error names one.
+#[derive(Debug)]
+pub(crate) struct PackageNotBuilt {
+    package: Option<(String, String)>,
+    text: String,
+}
+
+impl PackageNotBuilt {
+    /// From the build's error `failure`, printed as `text`.
+    fn from_failure(failure: &str, text: String) -> Self {
+        let package = failure
+            .split_once("` failed to build: ")
+            .and_then(|(head, reason)| {
+                let (_, package) = head.rsplit_once('`')?;
+                Some((package.to_string(), reason.to_string()))
+            });
+        Self { package, text }
+    }
+
+    /// The package that did not build and the build's own reason, when the
+    /// build's error names one.
+    pub(crate) fn package(&self) -> Option<(&str, &str)> {
+        self.package
+            .as_ref()
+            .map(|(package, reason)| (package.as_str(), reason.as_str()))
+    }
+
+    /// A `PackageNotBuilt` from the build's error `failure`, printed as it.
+    #[cfg(test)]
+    pub(crate) fn for_test(failure: &str) -> Self {
+        Self::from_failure(failure, failure.to_string())
+    }
+
+    /// The `PackageNotBuilt` that `err` carries, if any.
+    pub(crate) fn of(err: &std::io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+}
+
+impl std::fmt::Display for PackageNotBuilt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for PackageNotBuilt {}
 
 /// Why a box's egress rules refused a build, with the next step when `host`
 /// has one.
@@ -3995,8 +4063,8 @@ mod tests {
         let rc = rootfs
             .join(ATTACH_ENV_BASH_RC_DIR)
             .join(ATTACH_ENV_BASH_RC_NAME);
-        let out = std::process::Command::new("bash")
-            .args(["--noprofile", "--rcfile"])
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["--noprofile", "--rcfile"])
             .arg(&rc)
             // `-i` is what makes bash read an `--rcfile` at all, and it is
             // what a session bash is started with. Without a tty it warns
@@ -4006,7 +4074,19 @@ mod tests {
             // The rc under test is the only startup file that may run: the
             // developer's own environment must not reach it.
             .env_remove("BASH_ENV")
-            .env_remove("ENV")
+            .env_remove("ENV");
+        // `-i` makes bash do job control, and with no tty on stdin it opens
+        // the controlling terminal for it. A test run from a terminal sits in
+        // a background process group, so bash would stop on SIGTTOU and the
+        // test would hang. A new session has no controlling terminal.
+        // SAFETY: `setsid` is async-signal-safe and touches no memory.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let out = cmd
             .output()
             .map_err(|e| eprintln!("no bash to run the session rc with — skipping: {e}"))
             .ok()?;
@@ -5465,63 +5545,6 @@ exit $rc
         assert_eq!(read_all(rx), "msg:to stdout\nerr:to stderr\n");
     }
 
-    /// T43: a name the client's `[vars] ignore` matched never reaches the
-    /// task on the entrypoint path. The run stages it, the launch takes it,
-    /// and the in-box run drops it before it fills `inherit` variables. That
-    /// holds for a name the uploaded `minimal.toml` gives a value, and for
-    /// an `inherit` one whose value the helper's caller still has.
-    #[test]
-    fn task_entrypoint_drops_ignored_vars() {
-        use crate::box_actor::entrypoint_env;
-
-        let id = boxes::SessionId::mint();
-        entrypoint_env::stage(
-            id,
-            vec![
-                ("KEPT".to_string(), "k".to_string()),
-                ("IGNORED_TOKEN".to_string(), "leak".to_string()),
-            ],
-            None,
-            BTreeSet::from(["IGNORED_TOKEN".to_string(), "IGNORED_FIXED".to_string()]),
-        );
-        // The launch: the dropped name is not among its variables, and the
-        // launch records the names for the in-box run.
-        let (launch_vars, dropped) = entrypoint_env::take(&id).expect("the run staged");
-        assert_eq!(launch_vars, vec![("KEPT".to_string(), "k".to_string())]);
-        entrypoint_env::record(id, dropped);
-
-        // The in-box run, as the helper sends it with the caller's value.
-        let request = TaskRunRequest::parse(&format!(
-            "/workbench{RUN_GROUP_SEP}lint{RUN_GROUP_SEP}IGNORED_TOKEN=caller{RUN_ITEM_SEP}KEPT=k"
-        ));
-        let mut vars = BTreeMap::from([
-            ("IGNORED_TOKEN".to_string(), EnvVarValue::Inherit),
-            (
-                "IGNORED_FIXED".to_string(),
-                EnvVarValue::Value("from-toml".to_string()),
-            ),
-            ("KEPT".to_string(), EnvVarValue::Inherit),
-        ]);
-        assert_eq!(run_task_vars(&mut vars, Some(&id), true, &request), Ok(()));
-        assert_eq!(
-            vars,
-            BTreeMap::from([("KEPT".to_string(), EnvVarValue::Value("k".to_string()))]),
-            "only the kept variable reaches the task"
-        );
-
-        // A box no task run launched drops nothing.
-        let mut vars = BTreeMap::from([(
-            "IGNORED_FIXED".to_string(),
-            EnvVarValue::Value("v".to_string()),
-        )]);
-        let other = boxes::SessionId::mint();
-        assert_eq!(
-            run_task_vars(&mut vars, Some(&other), false, &request),
-            Ok(())
-        );
-        assert_eq!(vars.len(), 1);
-    }
-
     /// TEL-023 on a task box (T43): the task an in-box `min task run` runs
     /// gets the request span's `TRACEPARENT` on opt-in, over whatever the
     /// task declares, and keeps its other variables. The helper's exported
@@ -6362,6 +6385,16 @@ exit $rc
     /// line for a task that fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_task_relays_exit_through_both_paths() {
+        // The `uroot` fixture package ships only an amd64 build of u-root, so
+        // its `/bbin` programs cannot exec on any other architecture.
+        if std::env::consts::ARCH != "x86_64" {
+            eprintln!(
+                "skipping run_task_relays_exit_through_both_paths: the uroot fixture package \
+                 is amd64-only and this host is {}",
+                std::env::consts::ARCH
+            );
+            return;
+        }
         // A host that denies the unprivileged user namespace (stock Ubuntu
         // 24.04+ runners) cannot start the sandbox a task runs in.
         if let Some(reason) = sandbox::user_namespaces_restriction() {
