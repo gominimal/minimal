@@ -38,6 +38,8 @@ pub use error::Error;
 #[cfg(target_os = "linux")]
 pub use hakoniwa::Command;
 
+#[cfg(target_os = "linux")]
+mod init;
 mod listener;
 #[cfg(target_os = "linux")]
 mod session_bind;
@@ -461,6 +463,10 @@ pub struct Container {
     /// step of its pre-exec closure fails, so its program never started.
     /// Set by [`Container::set_unstarted_program_code`].
     unstarted_code: i32,
+    /// Whether a command from this container runs its program under a small
+    /// init as the PID namespace's first process (#4174). Set by
+    /// [`Container::run_program_under_init`].
+    pid1_init: bool,
 }
 
 /// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
@@ -524,6 +530,20 @@ impl Container {
     /// any code keeps that code.
     pub fn set_unstarted_program_code(&mut self, code: i32) {
         self.unstarted_code = code;
+    }
+
+    /// Runs the program of each command from this container under a small
+    /// init (#4174), for a program that is the first process of the box's
+    /// PID namespace. The kernel delivers a signal from outside the
+    /// namespace to that first process only when it has a handler for it,
+    /// so a program with none, such as a shell running a script, would
+    /// ignore a stop's SIGTERM. Under the init the program is not the first
+    /// process: SIGTERM ends it as it ends any process. The init forwards
+    /// the signals a stop or a timeout sends, reaps orphaned children, and
+    /// exits with the program's status, `128 + n` for a program that signal
+    /// `n` ended.
+    pub fn run_program_under_init(&mut self) {
+        self.pid1_init = true;
     }
 
     /// Holds the program of every command this container spawns at a start
@@ -630,6 +650,7 @@ impl Container {
             self.new_session,
             self.session_binds.clone(),
             self.unstarted_code,
+            self.pid1_init,
         )?;
 
         Ok(command)
@@ -1413,6 +1434,7 @@ fn install_box_credentials(
     new_session: bool,
     session_binds: Vec<session_bind::SessionBind>,
     unstarted_code: i32,
+    pid1_init: bool,
 ) -> Result<(), Error> {
     let program = command.get_program().to_string();
     let args = command.get_args();
@@ -1465,6 +1487,7 @@ fn install_box_credentials(
                 new_session,
                 &session_binds,
                 unstarted_code,
+                pid1_init,
             )
         })
     };
@@ -1650,6 +1673,7 @@ fn exec_box_program(
     new_session: bool,
     session_binds: &[session_bind::SessionBind],
     unstarted_code: i32,
+    pid1_init: bool,
 ) -> ! {
     let exit = ChildExit {
         report: closure_report,
@@ -1913,6 +1937,15 @@ fn exec_box_program(
             cloexec_walk_refusal_hint(&e),
             &exit,
         );
+    }
+    // A program that must not be the PID namespace's first process runs
+    // under the init (#4174): the child goes on to the exec below, and this
+    // process stays the namespace's first process until the program ends.
+    if pid1_init {
+        // SAFETY: this child is single-threaded and the init is
+        // async-signal-safe: it forks, then only calls `sigaction`, `kill`,
+        // `waitpid` and `_exit`.
+        unsafe { init::fork_into_init() };
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
@@ -3129,6 +3162,7 @@ impl<C: Channel> Sandbox<C> {
             new_session: false,
             session_binds,
             unstarted_code: UNSTARTED_PROGRAM_CODE,
+            pid1_init: false,
         })
     }
 

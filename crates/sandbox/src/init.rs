@@ -1,0 +1,167 @@
+//! The small init a box's program runs under when that program is the first
+//! process of the box's PID namespace (#4174).
+//!
+//! The kernel delivers a signal sent from outside a PID namespace to the
+//! namespace's first process only when that process has a handler for it. A
+//! program with none, such as a shell running a script, ignores a stop's
+//! SIGTERM there, and the stop then ends it with SIGKILL after its grace
+//! period. Under this init the program is the init's child, not the first
+//! process, so SIGTERM ends it as it ends any process.
+//!
+//! The init forks the program off and stays the first process. It forwards
+//! the signals a stop or a timeout sends to the program, reaps every child
+//! that ends, and exits with the program's status once the program ends:
+//! its exit code, or `128 + n` when signal `n` ended it. The namespace's
+//! other processes end with the init, as they ended with the program before.
+//!
+//! Everything after the fork is async-signal-safe: `sigaction`, `kill`,
+//! `waitpid` and `_exit`, with no allocation.
+
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// The program's pid, for the signal handler. Zero before the fork.
+static PROGRAM: AtomicI32 = AtomicI32::new(0);
+
+/// The signals the init passes on to the program: what a stop and a timeout
+/// send, and what a person may send to the box's first process.
+const FORWARDED: [libc::c_int; 6] = [
+    libc::SIGTERM,
+    libc::SIGINT,
+    libc::SIGHUP,
+    libc::SIGQUIT,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+];
+
+extern "C" fn forward(signal: libc::c_int) {
+    let program = PROGRAM.load(Ordering::SeqCst);
+    if program > 0 {
+        // SAFETY: `kill` is async-signal-safe.
+        unsafe {
+            libc::kill(program, signal);
+        }
+    }
+}
+
+/// Forks the program off this process and makes this process its init.
+///
+/// Returns in the child, which goes on to exec the program, and when the
+/// fork fails, so the program then runs as the first process, as it would
+/// without the init. In the init it never returns.
+///
+/// # Safety
+///
+/// Call it in a single-threaded process, such as the box's first process
+/// just before it execs its program.
+pub(crate) unsafe fn fork_into_init() {
+    // SAFETY: the caller is single-threaded.
+    let program = unsafe { libc::fork() };
+    if program <= 0 {
+        return;
+    }
+    PROGRAM.store(program, Ordering::SeqCst);
+    for signal in FORWARDED {
+        // SAFETY: a zeroed `sigaction` is valid, and `forward` is
+        // async-signal-safe.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = forward as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+    loop {
+        let mut status = 0;
+        // SAFETY: `waitpid` with a valid status pointer.
+        let reaped = unsafe { libc::waitpid(-1, &mut status, 0) };
+        if reaped == program {
+            // SAFETY: `_exit` ends the init without running anything else.
+            unsafe { libc::_exit(exit_code(status)) };
+        }
+        if reaped == -1 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            // No child left to wait for, which cannot happen while the
+            // program runs: end as a program that failed.
+            // SAFETY: as above.
+            unsafe { libc::_exit(1) };
+        }
+    }
+}
+
+/// The status the init exits with for the program's wait `status`: its exit
+/// code, or `128 + n` when signal `n` ended it, as a shell reports it.
+pub(crate) fn exit_code(status: libc::c_int) -> libc::c_int {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    /// A wait status for an exit with `code`, and for an end by `signal`.
+    fn exited(code: i32) -> libc::c_int {
+        (code & 0xff) << 8
+    }
+    fn signaled(signal: i32) -> libc::c_int {
+        signal & 0x7f
+    }
+
+    #[test]
+    fn exit_code_passes_a_code_through_and_maps_a_signal_to_128_plus_it() {
+        assert_eq!(super::exit_code(exited(0)), 0);
+        assert_eq!(super::exit_code(exited(3)), 3);
+        assert_eq!(super::exit_code(signaled(libc::SIGTERM)), 143);
+        assert_eq!(super::exit_code(signaled(libc::SIGKILL)), 137);
+    }
+
+    /// The init passes a SIGTERM sent to it on to its program, and exits
+    /// with the status the program ended with, 143. Without the init's
+    /// handler the SIGTERM would end the init itself, and the wait would
+    /// read a signal, not an exit.
+    #[test]
+    fn the_init_forwards_sigterm_and_exits_143() {
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .expect("a sleep binary");
+        let program = std::ffi::CString::new(sleep).unwrap();
+        let arg = std::ffi::CString::new("30").unwrap();
+        let argv = [program.as_ptr(), arg.as_ptr(), std::ptr::null()];
+        // SAFETY: the child only forks, sets handlers, waits and execs, as
+        // the box's first process does.
+        let init = unsafe { libc::fork() };
+        assert!(init >= 0, "fork");
+        if init == 0 {
+            // SAFETY: the forked child is single-threaded.
+            unsafe {
+                super::fork_into_init();
+                libc::execv(program.as_ptr(), argv.as_ptr());
+                libc::_exit(127);
+            }
+        }
+        // Let the init fork its program and install its handlers.
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        // SAFETY: `init` is this test's own child.
+        unsafe { libc::kill(init, libc::SIGTERM) };
+        let mut status = 0;
+        // SAFETY: as above.
+        let reaped = unsafe { libc::waitpid(init, &mut status, 0) };
+        assert_eq!(reaped, init);
+        assert!(
+            libc::WIFEXITED(status),
+            "the init exits, not killed by the signal: {status:#x}"
+        );
+        assert_eq!(libc::WEXITSTATUS(status), 143);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the program ended on SIGTERM, well before its 30 s"
+        );
+    }
+}

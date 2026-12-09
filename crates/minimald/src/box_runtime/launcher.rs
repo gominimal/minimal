@@ -1945,6 +1945,14 @@ impl BoxLauncher for SandboxLauncher {
             if let Some(code) = unstarted_code {
                 container.set_unstarted_program_code(code);
             }
+            // A program the spec names, such as a task's command, is the box's
+            // first process. Without a SIGTERM handler of its own it would
+            // ignore a stop's SIGTERM there and end only on the SIGKILL after
+            // the grace period (#4174), so it runs under a small init. The
+            // login shell keeps its own stop for now (#3741).
+            if matches!(entrypoint, LaunchEntrypoint::Argv { .. }) {
+                container.run_program_under_init();
+            }
             // A launch minted only for hooks holds its shell at the gate: the
             // hooks need the box, not the shell, and the shell's startup —
             // the user's rc files and prompt commands — must not run ahead of
