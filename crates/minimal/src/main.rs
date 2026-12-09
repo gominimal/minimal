@@ -1791,6 +1791,9 @@ mod tests {
                 minimal::BoxAttachRefusal::NoTerminalToResume {
                     address: "web".to_owned(),
                     until_stopped: true,
+                    entry: None,
+                    name_origin: boxes::NameOrigin::Derived,
+                    elsewhere: None,
                 },
                 2,
             ),
