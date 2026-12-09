@@ -296,7 +296,8 @@ fn answer_failure(
 /// more than one host, 4 when the address names no box, 7 when a host did
 /// not answer the lookup), the code a `min box exec` refusal carries
 /// (`minimal::BoxExecRefusal`: 2 for `-t` without a terminal or a box that
-/// is not running or stopped before the command started, 5 when its spec
+/// is not running or stopped before the command started, 4 for a box
+/// removed before the command started, 5 when its spec
 /// turns exec off or its network rules could not be applied to the
 /// command), the code an `--exec
 /// <id>` refusal of `min box stop`, `logs` or `wait` carries
@@ -1650,6 +1651,12 @@ mod tests {
                     resumable: false,
                 },
                 2,
+            ),
+            (
+                minimal::BoxExecRefusal::RemovedBeforeStart {
+                    target: target.clone(),
+                },
+                4,
             ),
             (
                 minimal::BoxExecRefusal::NetworkRulesNotApplied {
