@@ -883,8 +883,8 @@ fn created_status(
     if egress_deny_all_default {
         status.push_str(
             "; This box can reach no external address: a --network own_ip box with no \
-             egress rules gets the deny-all default. To allow outbound traffic, activate a \
-             new session with --allow-subnets or --allow-dns-hosts, for example \
+             egress rules gets the deny-all default. To allow outbound traffic, start a new \
+             box with --allow-subnets or --allow-dns-hosts, for example \
              --allow-dns-hosts github.com.",
         );
     }
@@ -2445,8 +2445,8 @@ mod tests {
         assert!(
             status.ends_with(
                 "; This box can reach no external address: a --network own_ip box with no \
-                 egress rules gets the deny-all default. To allow outbound traffic, activate \
-                 a new session with --allow-subnets or --allow-dns-hosts, for example \
+                 egress rules gets the deny-all default. To allow outbound traffic, start \
+                 a new box with --allow-subnets or --allow-dns-hosts, for example \
                  --allow-dns-hosts github.com."
             ),
             "{status}"

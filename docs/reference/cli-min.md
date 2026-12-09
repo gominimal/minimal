@@ -311,7 +311,7 @@ installed, nothing bounds it. When an own-address box gets the deny-all
 default, `min session start` prints one line that says so:
 
 ```
-This box can reach no external address: a --network own_ip box with no egress rules gets the deny-all default. To allow outbound traffic, activate a new session with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts github.com.
+This box can reach no external address: a --network own_ip box with no egress rules gets the deny-all default. To allow outbound traffic, start a new box with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts github.com.
 ```
 
 To give such a box reach, declare it with the allow flags, such as
