@@ -2140,38 +2140,62 @@ pub struct EntryVerbFacts {
 /// # Errors
 ///
 /// [`Error::TerminalExcluded`], exit 3, for a `pty_enabled` that the
-/// entry's built-in root excludes.
+/// entry's built-in root excludes, and [`Error::InvalidSpecKey`], exit 3,
+/// for a `pty_enabled` that is not a bool.
 pub fn verb_facts(entry: &BoxEntry, layers: &Layers) -> Result<EntryVerbFacts, Error> {
     let upstream = upstream_layer(layers);
     let ordered = layers_to_entry(entry, layers, &upstream);
     check_terminal(entry, &ordered)?;
+    // The last layer that sets `key`, flat or under its section, with the
+    // key as that layer writes it.
     let last = |key: &str| {
         ordered.iter().rev().find_map(|(origin, table)| {
-            let section = crate::spec::flat_key_section(key)
-                .and_then(|section| table.get(section))
-                .and_then(toml::Value::as_table)
-                .and_then(|section| section.get(key));
+            let section = crate::spec::flat_key_section(key).and_then(|name| {
+                table
+                    .get(name)
+                    .and_then(toml::Value::as_table)
+                    .and_then(|section| section.get(key))
+                    .map(|value| (format!("{name}.{key}"), value))
+            });
             table
                 .get(key)
+                .map(|value| (key.to_owned(), value))
                 .or(section)
-                .map(|value| (layer_words(entry, Some(origin)), value))
+                .map(|(written, value)| (origin, written, value))
         })
     };
     let fixed = only_bool(layers, "pty_enabled");
     let (pty_enabled, pty) = match last("pty_enabled") {
-        Some((layer, value)) if value.as_bool().is_some() => {
-            (value.as_bool().unwrap_or_default(), PtySource::Layer(layer))
-        }
-        _ => match &fixed {
+        Some((origin, written, value)) => match value.as_bool() {
+            Some(set) => (set, PtySource::Layer(layer_words(entry, Some(origin)))),
+            // A value that is not a bool is the expansion's shape error,
+            // not an unset terminal.
+            None => {
+                return Err(Error::InvalidSpecKey {
+                    key: written,
+                    layer: layer_words(entry, Some(origin)),
+                    problem: SpecKeyProblem::WrongShape {
+                        expected: Shape::Bool.words(),
+                        found: Shape::Bool.mismatch(value).unwrap_or("another value"),
+                    },
+                    in_project_file: in_project_file(Some(origin)),
+                });
+            }
+        },
+        None => match &fixed {
             Some((box_type, value)) => (*value, PtySource::Type(box_type.clone())),
             None => (false, PtySource::Unset),
         },
     };
     let (lifetime, lifetime_layer) = match last("lifetime") {
-        Some((layer, value)) if value.as_str() == Some("until_stopped") => {
-            (crate::spec::Lifetime::UntilStopped, Some(layer))
-        }
-        Some((layer, _)) => (crate::spec::Lifetime::UntilComplete, Some(layer)),
+        Some((origin, _, value)) if value.as_str() == Some("until_stopped") => (
+            crate::spec::Lifetime::UntilStopped,
+            Some(layer_words(entry, Some(origin))),
+        ),
+        Some((origin, _, _)) => (
+            crate::spec::Lifetime::UntilComplete,
+            Some(layer_words(entry, Some(origin))),
+        ),
         None => (crate::spec::Lifetime::UntilComplete, None),
     };
     Ok(EntryVerbFacts {
@@ -5309,6 +5333,45 @@ mod tests {
         // A root's own constraint refuses first, exit 3.
         let err = facts("[sessions.dev]\npty_enabled = false\n", "dev").expect_err("excluded");
         assert_eq!(err.exit_code(), Some(3), "{err}");
+    }
+
+    // A `pty_enabled` that is not a bool is the expansion's shape error,
+    // exit 3, naming the key as the layer writes it, not an unset terminal.
+    #[test]
+    fn verb_facts_refuses_a_pty_enabled_that_is_not_a_bool() {
+        let facts = |file: &str| {
+            let entries = read_entries(file.as_bytes()).expect("entries read");
+            let entry = entries.iter().find(|e| e.name == "dev").expect("entry");
+            let defaults = table(file)
+                .get("defaults")
+                .and_then(toml::Value::as_table)
+                .cloned()
+                .unwrap_or_default();
+            verb_facts(
+                entry,
+                &Layers {
+                    defaults,
+                    ..Layers::default()
+                },
+            )
+        };
+        let err = facts("[boxes.dev]\npty_enabled = \"true\"\n").expect_err("a string");
+        assert_eq!(err.exit_code(), Some(3), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "`[boxes.dev]` in minimal.toml sets `pty_enabled` to a string, but `pty_enabled` \
+             takes true or false. Fix the value."
+        );
+        let err =
+            facts("[defaults]\nio = { pty_enabled = 1 }\n[boxes.dev]\n").expect_err("an integer");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == "io.pty_enabled"),
+            "{err:?}"
+        );
+        // A later layer's bool supersedes a malformed lower one.
+        let ok = facts("[defaults]\npty_enabled = \"yes\"\n[boxes.dev]\npty_enabled = true\n")
+            .expect("the entry's own bool wins");
+        assert_eq!(ok.attributes.pty_enabled, Some(true));
     }
 
     // BOX-063: an entry of `agent`, `service`, `build` or `container-build`,
