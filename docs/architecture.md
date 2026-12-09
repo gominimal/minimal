@@ -42,12 +42,12 @@ flowchart TB
         RC["rcache / remote-client<br/>remote cache + execution"] <--> LC
     end
 
-    MD -- "builds packages,<br/>composes task sandboxes" --> GR
+    MD -- "builds packages,<br/>composes boxes" --> GR
     SES -- "package closures" --> LC
 ```
 
 Where the two meet: `minimald` embeds the build machinery (via `mctx`) to build
-or fetch any package a session or task needs, and task sandboxes are composed
+or fetch any package a box needs, and boxes are composed
 from the same cached artifacts a build produces.
 
 ## 1. Running sessions and tasks
@@ -62,8 +62,8 @@ reaches a host is its **provider**: `local` or `local-minvmd`.
 - **min** (the `minimal` crate) is the session CLI. It speaks SSH to
   `minimald` over the host's UNIX domain socket, and it starts a host daemon
   when none is running.
-- **minimald** is the session daemon: an SSH server that hosts sessions and
-  task/sandbox executions within them. On Linux it runs natively on the host.
+- **minimald** is the session daemon: an SSH server that hosts boxes, session and
+  task boxes alike, and the in-box task executions within them. On Linux it runs natively on the host.
   Oneshot RPCs (create session, list, sftp, …) share a wire contract defined
   in the **minimald-rpc** crate, which also defines the tagged vocabulary the
   streaming exec channel speaks.

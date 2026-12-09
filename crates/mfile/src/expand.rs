@@ -2752,7 +2752,7 @@ fn secret_name_warnings(entry: &BoxEntry, loadouts: &[LoadoutLayer], expansion: 
 
 /// The keys whose list is an argument vector. Order and repeats are part of
 /// the command, so a layer replaces such a list whole and keeps every item.
-const ARGV_KEYS: &[&str] = &["cmdcmd", "exec"];
+const ARGV_KEYS: &[&str] = &["exec"];
 
 /// The key of the spec's network settings, which merges by key.
 const NETWORK_KEY: &str = "network";
@@ -2984,7 +2984,6 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("args", Shape::Table),
     ("bash", Shape::Str),
     ("box", Shape::Table),
-    ("cmdcmd", Shape::StrList),
     ("description", Shape::Str),
     ("echo", Shape::Str),
     ("env_vars", Shape::Table),
@@ -3094,11 +3093,26 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     Ok(())
 }
 
+/// The hint for `cmdcmd`, a task action key that the task schema no
+/// longer has. The load of a `[tasks.<name>]` table and of a
+/// `[boxes.<name>]` task entry refuses the key with it, and so does the
+/// expansion of any other layer that sets it.
+pub const CMDCMD_REMOVED: &str = "The `cmdcmd` action was removed. Set the task's command in \
+                                  `exec` or `bash` of the same table.";
+
 /// The problem with `key`, a dotted path that is not a box setting: a hint
 /// that names the key's replacement, for a key that a release or a
 /// committed `minimal.toml` used (#4038), else [`SpecKeyProblem::Unknown`].
-fn unknown_key(key: &str) -> SpecKeyProblem {
+pub(crate) fn unknown_key(key: &str) -> SpecKeyProblem {
     let hint = match key {
+<<<<<<< HEAD
+=======
+        "cmdcmd" => CMDCMD_REMOVED,
+        "profile" => {
+            "Profiles were removed. Remove `profile`, and list the packages \
+             the box needs in `packages` of the same table."
+        }
+>>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
         "install.packages" => {
             "An entry's packages are its `packages` key. Move the list to \
              `packages` in the same table."
@@ -3323,15 +3337,25 @@ mod tests {
         let argv = r#"
             [defaults.task]
             exec = ["cargo", "clippy"]
-            cmdcmd = ["sh", "-c", "x"]
 
             [tasks.test]
             exec = ["cargo", "test", "test"]
-            cmdcmd = ["cp", "a", "a"]
         "#;
         let test = expand_in(argv, "test", Layers::default()).expect("test expands");
         assert_eq!(strings(test.spec.get("exec")), ["cargo", "test", "test"]);
-        assert_eq!(strings(test.spec.get("cmdcmd")), ["cp", "a", "a"]);
+
+        // `cmdcmd` was removed from the task schema: a layer that still sets
+        // it is refused with the hint that names its replacement.
+        let removed = "[defaults.task]\ncmdcmd = [\"sh\", \"-c\", \"x\"]\n\n\
+                       [tasks.test]\nexec = [\"cargo\", \"test\"]\n";
+        let err = expand_in(removed, "test", Layers::default()).expect_err("cmdcmd is refused");
+        assert_eq!(err.exit_code(), Some(3), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "`[defaults.task]` in minimal.toml sets `cmdcmd`, which is not a box setting. \
+             The `cmdcmd` action was removed. Set the task's command in `exec` or `bash` of \
+             the same table."
+        );
 
         // `[defaults.<project type>]` is a type table too.
         let types: BTreeSet<String> = ["rust-dev".to_owned()].into();

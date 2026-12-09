@@ -6,13 +6,13 @@
 //!
 //! `minimald_exec_over_bridge` drives a real russh client over a `UnixStream`
 //! to the bridge UDS: it authenticates, creates a session (`CreateSession` RPC
-//! over an SSH subsystem), uploads a task-only `minimal.toml` into the session
-//! workspace over SFTP, runs the `echo_ok` task in that session, and asserts the
+//! over an SSH subsystem), uploads an empty `minimal.toml` into the session
+//! workspace over SFTP, runs `min://check` in that session, and asserts the
 //! stdout + exit status that come back — proving the full path host UDS →
 //! libkrun bridge → guest vsock → minimald SSH (`run_on_vsock`, direct, no socat
-//! relay) → session task exec. The `echo` task is serviced without a package
-//! graph or sandbox, so the guest needs no network. Requires libkrun >= 1.19.0
-//! on the host.
+//! relay) → session exec. A project with nothing to lint is checked without a
+//! package graph or sandbox, so the guest needs no network. Requires libkrun
+//! >= 1.19.0 on the host.
 //!
 //! Each test boots the VM under its supervisor (`minvmd run --detach`), which
 //! holds the box table and the guest report door. The in-VM daemon takes
@@ -268,26 +268,18 @@ async fn minimald_exec_over_bridge() {
         return;
     }
     let guest = Guest::boot();
-    let sentinel = "MINIMALD_SESSION_OK";
-    // A task-only `minimal.toml` uploaded into the session workspace over
-    // SFTP. The task is named on the wire as a `min://task/run` request and is
-    // serviced straight from this declaration — no `[upstream]`, package graph,
-    // or sandbox — so the guest needs no network and nothing baked into the
-    // rootfs beyond minimald itself.
-    let mfile = format!("[tasks.echo_ok]\necho = \"{sentinel}\"\n");
+    // An empty `minimal.toml` uploaded into the session workspace over SFTP.
+    // `min://check` lints it, and a project with no packages, profiles or
+    // stacks has nothing to lint, so the guest needs no network and nothing
+    // baked into the rootfs beyond minimald itself.
+    let mfile = String::new();
 
     // Retry the whole session to absorb the post-READY startup race.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let mut result = Err("not attempted".to_string());
     for attempt in 1..=6 {
-        let task = minimald_rpc::exec::ExecRequest::TaskRun {
-            task: "echo_ok".to_string(),
-            owns_box: false,
-            args: vec![],
-            cwd: String::new(),
-        }
-        .encode();
-        result = run_session_exec(&guest.sock_path, Some(&mfile), &task).await;
+        let check = minimald_rpc::exec::ExecRequest::Check(String::new()).encode();
+        result = run_session_exec(&guest.sock_path, Some(&mfile), &check).await;
         if result.is_ok() {
             break;
         }
@@ -297,15 +289,15 @@ async fn minimald_exec_over_bridge() {
 
     let (stdout, exit) = result.unwrap_or_else(|e| panic!("minimald_session_integration: {e}"));
     eprintln!("minimald_session_integration: exec stdout={stdout:?} exit={exit:?}");
-    // Exact, not trimmed: the task's output is the whole of stdout, and the
-    // in-process twin (`minimald::exec` `exec_runs_echo_task`) asserts the same
-    // bytes. A trimming compare would swallow anything that leaked in
-    // alongside it — including the leading blank line the old
-    // argv-through-a-shell bug produced (gominimal/inbox#558).
+    // Exact, not trimmed: the check's last line is the whole of stdout, as
+    // the in-process twin (`minimald::exec`
+    // `exec_runs_check_and_exits_zero_when_nothing_fails`) reads it. A
+    // trimming compare would swallow anything that leaked in alongside it —
+    // including the leading blank line the old argv-through-a-shell bug
+    // produced (gominimal/inbox#558).
     assert_eq!(
-        stdout,
-        format!("{sentinel}\n"),
-        "expected stdout {sentinel:?} and nothing else, got {stdout:?}"
+        stdout, "check finished\n",
+        "expected stdout \"check finished\" and nothing else, got {stdout:?}"
     );
     assert_eq!(exit, Some(0), "expected exit status 0, got {exit:?}");
 }

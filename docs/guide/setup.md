@@ -27,12 +27,16 @@ locked_commit = "9d36aa3d0fec09658fe3bbc676beeae49a89c53d"
 [stack]
 use = "rust"
 
+[defaults]
+state_key = "dev"
+
 [sessions.default]
 packages = ["base", "vim"]
 ```
 
 - `[upstream]` pins the software supply chain: the package registry and the exact commit it is read from.
 - `[stack]` declares how the project builds. See the [stack reference](../reference/stack-specs.md).
+- `state_key` under `[defaults]` gives every box of the project, sessions and tasks alike, one shared `/state` directory. See [`state_key`](../reference/tasks.md#state_key).
 - `[sessions.default]` declares the project's session and lists the tools every contributor's session gets. A session started from it is named after the project directory. See the [`minimal.toml` reference](../reference/minimal-dot-toml.md) for the full schema.
 
 ## Declare your session's tools

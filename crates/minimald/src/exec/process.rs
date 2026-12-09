@@ -4,41 +4,28 @@
 
 use super::*;
 
-/// An [`Exec`] that runs a minimal task wired to ssh.
+/// An [`Exec`] that relays the run of a task box's command, its
+/// entrypoint (T43).
 #[derive(Debug, Clone)]
 pub struct TaskExec {
     pub task: String,
-    /// The task's declared arguments, as the client typed them after the
-    /// task name. Parsed against the task's `args` schema in
-    /// [`task_producer`], where the schema is first available. Empty when
-    /// the client sent none — an older `min`, or a task that declares no
-    /// args — in which case the task's defaults apply.
-    pub args: Vec<String>,
     /// The task's `env_vars`, already resolved against the invoking shell
     /// by the client and carried on the channel environment (see
-    /// [`minimald_rpc::taskenv`]). Applied over the task's own
-    /// declarations, so an `inherit` entry never reaches the daemon-side
-    /// `std::env::var` that cannot see the user's `export` (#585).
-    ///
-    /// Empty when the client sent none — an older `min`, or any caller
-    /// other than `min task run` — in which case resolution falls back to
-    /// the daemon-side path exactly as before.
+    /// [`minimald_rpc::taskenv`]). They go to the launch that starts the
+    /// entrypoint.
     pub env: BTreeMap<String, String>,
-    /// Names the client's `[vars] ignore` policy matched, to be removed
-    /// from the task's declarations outright.
-    ///
-    /// Omitting a name from [`Self::env`] cannot express this: the overlay
-    /// only inserts, so an omitted name keeps whatever `minimal.toml`
-    /// declared and an `inherit` among them would be resolved against the
-    /// daemon's own environment — the very indirection #585 removes. A
-    /// dropped name has to be named.
+    /// Names the client's `[vars] ignore` policy matched. The launch that
+    /// starts the entrypoint leaves them out.
     pub drop_env: BTreeSet<String>,
+<<<<<<< HEAD
     /// The client resolved the task's `env_vars` itself and said so
     /// ([`minimald_rpc::taskenv::TASK_ENV_RESOLVED`]), as `min session run`
     /// does (inbox#778). An `inherit` that [`Self::env`] and
     /// [`Self::drop_env`] leave in the task's declarations then refuses the
     /// run: the daemon's own environment never answers it.
     pub client_resolved: bool,
+=======
+>>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
     /// The client's invocation directory relative to the uploaded tree,
     /// already refused by [`minimald_rpc::exec::ExecRequest::parse`] if it
     /// is absolute or holds a `..`. A task that declares `inherit_cwd`
@@ -77,54 +64,41 @@ pub(super) fn task_start_dir(
 impl Exec for TaskExec {
     type Process = TaskProcess;
 
-    // A task runs in a sandbox of its own, beside the box rather than in
-    // it: the destroy's host teardown (`BoxActor::stop_running`) does not
-    // stop it, so a task that ends during a destroy was not ended by it.
+    // The run relays the box's entrypoint and does not own it: a stop of
+    // the run leaves the entrypoint running, and the run returns the exit
+    // code the box's record keeps.
     const ENDED_BY_BOX_DESTROY: bool = false;
 
     fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
-        // T43: a task box runs its task as its entrypoint. The run relays
-        // that entrypoint, and runs nothing beside the box. Any other
-        // request takes the older path below, kept for one release.
+        // T43: a task box runs its task as its entrypoint, and the run
+        // relays that entrypoint. Only a `min` of an older build asks to
+        // run a task in a box whose entrypoint is not that task.
         stream::once(async move {
-            match task_entrypoint_box(&self, &session).await {
-                Some(run) => stream::once(async move { run.start(self, session).await }).boxed(),
-                None => self.sandboxed(session),
+            match task_entrypoint_box(&self.task, &session).await {
+                Ok(Some(run)) => run.start(self, session).await,
+                // A box whose settings cannot be read is not a skew: the
+                // run says only that the task did not start.
+                Err(error) => {
+                    tracing::warn!(
+                        task = %self.task,
+                        %error,
+                        "task run refused: the box's settings cannot be read"
+                    );
+                    Ok(TaskProcess::Refused(RefusedProcess::with_code(
+                        &task_box_unreadable_refusal(&self.task),
+                        RUN_START_FAILED_EXIT,
+                    )))
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        task = %self.task,
+                        "task run refused: the box does not run this task as its entrypoint"
+                    );
+                    Ok(TaskProcess::Refused(RefusedProcess::new(
+                        &minimald_rpc::older_client_skew_message(version::VERSION),
+                    )))
+                }
             }
-        })
-        .flatten()
-        .boxed()
-    }
-}
-
-impl TaskExec {
-    /// The older task path: the task runs in a sandbox of its own, beside
-    /// the box. Kept for one release, for a client that sends its task's
-    /// arguments on the request, as a `min` from before T43 does, and for
-    /// a box that is not a task box.
-    fn sandboxed(self, session: BoxHandle) -> BoxStream<'static, io::Result<TaskProcess>> {
-        // 1-slot request/response channels: the producer only spawns
-        // the next child once the consumer pulls. Dropping a
-        // `HakoniwaProcess` orphans the child, so we don't want to
-        // spawn one we may never deliver.
-        let (req_tx, req_rx) = mpsc::channel::<()>(1);
-        let (proc_tx, proc_rx) = mpsc::channel::<io::Result<TaskProcess>>(1);
-
-        // Producer task: holds `env`, `container`, and the invocation
-        // list on its stack frame. `env` owns the temp dirs and the
-        // `ClaudeMdPatch` whose `Drop` must run only after every
-        // spawned child has finished — which is exactly when the
-        // consumer drops the stream, the channels close, this task
-        // exits, and `env` falls out of scope.
-        crate::traced::spawn(task_producer(self, session, req_rx, proc_tx));
-
-        // Pull-based stream: each `poll_next` sends a request and waits
-        // for the producer's response. `None` from either channel ends
-        // the stream.
-        stream::unfold((req_tx, proc_rx), |(req_tx, mut proc_rx)| async move {
-            req_tx.send(()).await.ok()?;
-            let item = proc_rx.recv().await?;
-            Some((item, (req_tx, proc_rx)))
         })
         .boxed()
     }
@@ -134,9 +108,8 @@ impl TaskExec {
 /// carrying the session's *effective* egress (NET-074) — a task in an
 /// own-address session runs under whatever the session's own gate enforces:
 /// the deny-all default in force, allow-all behind the opt-out — and none of
-/// its ingress. Shared by the two ways a
-/// task starts — over an exec channel here, and from inside the session
-/// (`env::BoxChannel::run_task`).
+/// its ingress. A task started from inside the session
+/// (`env::BoxChannel::run_task`) takes it.
 ///
 /// The mode, not the identity: an own-IP task is a second PTask beside the
 /// session's, on the same switch at the same time, so it registers under its
@@ -144,7 +117,7 @@ impl TaskExec {
 /// applied would come down again at its teardown. It carries no registry
 /// handle either: a task owns no proxy route of its own, so no lease is ever
 /// reported for it. `phase` is the rollout phase to resolve the egress under
-/// — both callers pass [`boxes::EGRESS_DEFAULT_PHASE`], the phase this
+/// — the in-box run passes [`boxes::EGRESS_DEFAULT_PHASE`], the phase this
 /// build ships, while the tests pass the phase by name so each arm's posture
 /// stays proven — and `deny_all_opt_out` is the daemon's opt-out (NET-077),
 /// read through the session handle so a task resolves its egress exactly as
@@ -257,97 +230,10 @@ pub(crate) async fn ensure_task_rows_stand(
     }
 }
 
-/// The slice of `hakoniwa::Child` the attach-failure arm needs, so the arm can
-/// be tested without a container.
-pub(super) trait Reapable {
-    /// Kill the process and wait for it, so it does not outlive its sandbox.
-    fn kill_and_reap(&mut self);
-}
-
-impl Reapable for hakoniwa::Child {
-    fn kill_and_reap(&mut self) {
-        // `wait` runs regardless of `kill`: the process may have already exited.
-        let _ = self.kill();
-        let _ = self.wait();
-    }
-}
-
-/// Step 3 of a task launch: wire the process's namespace, or kill and reap the
-/// process so it does not run on with the network it failed to get — as
-/// `sandbox::run_with_cancel` does. `PlannedLaunch`'s drop releases the plan.
-pub(super) async fn attach_or_reap<P: Reapable>(
-    planned: sandbox::PlannedLaunch,
-    spawned: sandbox::Spawned,
-    child: &mut P,
-) -> io::Result<Box<dyn sandbox::NetGuard>> {
-    match planned.attach(spawned).await {
-        Ok(guard) => Ok(guard),
-        Err(e) => {
-            child.kill_and_reap();
-            Err(io::Error::other(format!(
-                "connecting the task's network failed: {e}"
-            )))
-        }
-    }
-}
-
-/// NET-079: moves a task invocation's supervisor into the leaf of its box,
-/// then releases the program's start gate, or kills and reaps the process
-/// and fails the task with the cause. The program joined the leaf in its own
-/// pre-exec closure and waits at `gate`; the supervisor never runs that
-/// closure, so the daemon moves it after the spawn with the same function a
-/// box launch and a sandbox run use. So the program never runs while its
-/// supervisor is outside the leaf, and a refused task never runs its program:
-/// the process is reaped before `gate` drops. `leaf` is `None` for a box with
-/// no leaf, which places nothing and holds no gate.
-pub(super) fn place_supervisor_or_reap<P: Reapable, G>(
-    leaf: Option<&sandbox::config::ClassifierLeaf>,
-    supervisor: u32,
-    child: &mut P,
-    gate: Option<G>,
-) -> io::Result<()> {
-    let Some(leaf) = leaf else {
-        drop(gate);
-        return Ok(());
-    };
-    match sandbox::classifier::place_supervisor(leaf, supervisor) {
-        Ok(()) => {
-            tracing::debug!(
-                leaf = %leaf.dir().display(),
-                supervisor,
-                "placed the task's supervisor in its box's classifier leaf",
-            );
-            // The supervisor is in the leaf: let the program start.
-            drop(gate);
-            Ok(())
-        }
-        Err(e) => {
-            tracing::error!(
-                leaf = %leaf.dir().display(),
-                supervisor,
-                error = %e,
-                "placing the task's supervisor in its box's classifier leaf failed; \
-                 the task is stopped",
-            );
-            child.kill_and_reap();
-            // Only now, with the process reaped, does the gate go.
-            drop(gate);
-            let cause = match e.kind() {
-                io::ErrorKind::NotFound => "The cgroup no longer exists.".to_string(),
-                io::ErrorKind::PermissionDenied => "The kernel refused the move.".to_string(),
-                _ => format!("The move failed: {e}."),
-            };
-            Err(io::Error::other(format!(
-                "the task did not start: Minimal could not move the task's supervisor \
-                 process into the cgroup that decides the box's network access. {cause} \
-                 If it keeps failing, run `min bug` to collect a diagnostic bundle."
-            )))
-        }
-    }
-}
-
-/// Parse a task run's argv against the task's declared `args` schema.
+/// The [`Process`] produced by a [`TaskExec`]: the relay of the box's
+/// entrypoint ([`EntrypointProcess`]), or a refusal ([`RefusedProcess`]).
 ///
+<<<<<<< HEAD
 /// Returns `None` when the task declares no args (nothing to bind), and
 /// `Some` otherwise — even for an empty argv, which `parse_argv_named`
 /// fills with the task's defaults. This mirrors the in-sandbox path in
@@ -979,10 +865,12 @@ pub(super) fn sandbox_failure_notice(reason: &str) -> String {
 ///
 /// Stdio is boxed so the two variants' differing handle types unify behind
 /// one associated type; the bridge only ever sees `dyn AsyncRead`/`AsyncWrite`.
+=======
+/// Stdio is boxed so the variants' differing handle types unify behind one
+/// associated type; the bridge only ever sees `dyn AsyncRead`/`AsyncWrite`.
+>>>>>>> 60aece1 (fix(minimal): create a task box through the session create path (#4118))
 pub enum TaskProcess {
-    Sandbox(HakoniwaProcess),
-    Echo(EchoProcess),
-    Entrypoint(EntrypointProcess),
+    Entrypoint(Box<EntrypointProcess>),
     Refused(RefusedProcess),
 }
 
@@ -993,13 +881,6 @@ impl Process for TaskProcess {
 
     fn take_stdio(&mut self) -> Option<(Self::Stdin, Self::Stdout, Self::Stderr)> {
         match self {
-            TaskProcess::Sandbox(p) => {
-                let (i, o, e) = p.take_stdio()?;
-                let notice = p.stderr_notice.take().unwrap_or_default();
-                let e = std::io::Cursor::new(notice.into_bytes()).chain(e);
-                Some((Box::pin(i), Box::pin(o), Box::pin(e)))
-            }
-            TaskProcess::Echo(p) => p.take_stdio(),
             TaskProcess::Entrypoint(p) => p.take_stdio(),
             TaskProcess::Refused(p) => p.take_stdio(),
         }
@@ -1007,8 +888,6 @@ impl Process for TaskProcess {
 
     async fn wait(&mut self) -> io::Result<Option<i32>> {
         match self {
-            TaskProcess::Sandbox(p) => p.wait().await,
-            TaskProcess::Echo(p) => p.wait().await,
             TaskProcess::Entrypoint(p) => p.wait().await,
             TaskProcess::Refused(p) => p.wait().await,
         }
@@ -1016,8 +895,6 @@ impl Process for TaskProcess {
 
     fn start_kill(&mut self) -> io::Result<()> {
         match self {
-            TaskProcess::Sandbox(p) => p.start_kill(),
-            TaskProcess::Echo(p) => p.start_kill(),
             TaskProcess::Entrypoint(p) => p.start_kill(),
             TaskProcess::Refused(p) => p.start_kill(),
         }
@@ -1025,8 +902,6 @@ impl Process for TaskProcess {
 
     fn exit_notice(&mut self) -> Option<String> {
         match self {
-            TaskProcess::Sandbox(p) => p.exit_notice(),
-            TaskProcess::Echo(p) => p.exit_notice(),
             TaskProcess::Entrypoint(p) => p.exit_notice(),
             TaskProcess::Refused(p) => p.exit_notice(),
         }
@@ -1040,37 +915,66 @@ pub(super) struct TaskEntrypointBox {
     dir: boxes::store::BoxDir,
 }
 
-/// The task box `exec` runs in, when its entrypoint is the task: a box
-/// whose stored spec sets `lifetime = "until_complete"`, names an argv as
-/// its entrypoint and this task as its entry. The spec's settings decide,
-/// never its Box Type. `None` sends the request down the older path: a
-/// request that carries the task's arguments (a client from before T43
-/// sends them there, not in the spec), a box whose spec says otherwise,
-/// or a box with no spec that can be read. A request's directory is no reason for
-/// the older path: the entrypoint starts there (see
-/// [`TaskEntrypointBox::start`]).
+/// The task box a run of `task` relays, when its entrypoint is the task
+/// ([`runs_task_as_entrypoint`]). `Ok(None)` for a box whose spec says
+/// otherwise, and for a box with no stored spec: only a `min` of an older
+/// build asks for such a run.
+///
+/// # Errors
+///
+/// The box's paths, record or stored spec cannot be read, or the spec
+/// cannot be parsed.
 pub(super) async fn task_entrypoint_box(
-    exec: &TaskExec,
+    task: &str,
     session: &BoxHandle,
-) -> Option<TaskEntrypointBox> {
-    if !exec.args.is_empty() {
-        return None;
+) -> io::Result<Option<TaskEntrypointBox>> {
+    let paths = session.paths().await?;
+    // A box whose tree is not in a box directory has no stored spec.
+    let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
+        return Ok(None);
+    };
+    let record = session.record().await?;
+    let spec_file = paths
+        .home
+        .as_utf8_path()
+        .parent()
+        .ok_or_else(|| io::Error::other("the box's home has no parent directory"))?
+        .join(boxes::store::SPEC_FILE);
+    let bytes = match std::fs::read(spec_file) {
+        Ok(bytes) => bytes,
+        // A box created with no spec does not run a task as its
+        // entrypoint.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let spec = crate::box_runtime::stored_spec(&bytes)?;
+    Ok(runs_task_as_entrypoint(&spec, task).then_some(TaskEntrypointBox { record, dir }))
+}
+
+/// Whether a box of `spec` runs `task` as its entrypoint, so a run of the
+/// task relays it: the spec sets `lifetime = "until_complete"`, names an
+/// argv as its entrypoint and this task as its entry. The spec's settings
+/// decide, never its Box Type.
+///
+/// A `min` of an older build stored the in-box helper `min task run
+/// <task>` as the entrypoint, which ran the task in a sandbox nested in the
+/// box. That box does not run the task as its entrypoint, so the client
+/// that created it gets the version-skew refusal.
+pub(crate) fn runs_task_as_entrypoint(spec: &mfile::spec::BoxSpec, task: &str) -> bool {
+    if crate::box_actor::entry_run_as_entrypoint(spec) != Some(task) {
+        return false;
     }
-    let paths = session.paths().await.ok()?;
-    let dir = boxes::store::BoxDir::for_tree(&paths.working)?;
-    let record = session.record().await.ok()?;
-    let bytes = std::fs::read(
-        paths
-            .home
-            .as_utf8_path()
-            .parent()?
-            .join(boxes::store::SPEC_FILE),
-    )
-    .ok()?;
-    let spec = crate::box_runtime::stored_spec(&bytes).ok()?;
-    let is_task_entrypoint =
-        crate::box_actor::entry_run_as_entrypoint(&spec) == Some(exec.task.as_str());
-    is_task_entrypoint.then_some(TaskEntrypointBox { record, dir })
+    let mfile::spec::Entrypoint::Exec(argv) = &spec.entrypoint else {
+        return false;
+    };
+    let helper = ["min", "task", "run", task];
+    !(argv.len() >= helper.len() && argv.iter().zip(helper).all(|(word, h)| word == h))
+}
+
+/// The refusal of a task run whose box's settings cannot be read. The
+/// reason goes to the log.
+pub(crate) fn task_box_unreadable_refusal(task: &str) -> String {
+    format!("Task {task} did not start, because the settings of its box cannot be read.")
 }
 
 /// The refusal of a task run whose box's entrypoint another run relays:
@@ -1082,6 +986,67 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
          output. Only one run at a time can show a task's output."
     )
 }
+
+/// The refusal of a task run whose box could not launch its entrypoint.
+/// A package that did not build is named with the build's own reason, and
+/// a state key that gives no state directory with the state directory's.
+/// A patch entry of the task that is not under `~/` is refused in the
+/// words of [`crate::task_patches::refuse_patches_outside_home`]. A box
+/// whose network addresses the VM host released keeps that refusal's
+/// text, which tells the user to run the command again (NET-138).
+/// Any other failure says only that the box could not start the command;
+/// the launcher's detail goes to the log.
+pub(crate) fn entrypoint_launch_refusal(
+    task: &str,
+    box_name: &str,
+    error: &crate::box_actor::AttachError,
+) -> String {
+    if let crate::box_actor::AttachError::BoxHostRowEnded = error {
+        return format!("Task {task} did not start in box {box_name}, because {error}.");
+    }
+    let spawn = match error {
+        crate::box_actor::AttachError::SpawnFailed(err) => Some(err),
+        _ => None,
+    };
+    if let Some(refused) = spawn.and_then(crate::box_runtime::TaskPatchRefused::of) {
+        return format!("error: {refused}");
+    }
+    if let Some(state) = spawn.and_then(crate::box_runtime::StateDirRefused::of) {
+        return format!("Task {task} did not start in box {box_name}, because {state}.");
+    }
+    let built = spawn
+        .and_then(crate::env::PackageNotBuilt::of)
+        .and_then(crate::env::PackageNotBuilt::package);
+    match built {
+        Some((package, reason)) => format!(
+            "Task {task} did not start in box {box_name}, because package {package} did not \
+             build: {reason}"
+        ),
+        None => format!(
+            "Task {task} did not start in box {box_name}, because the box could not start its \
+             command."
+        ),
+    }
+}
+
+/// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3
+/// for a patch entry that is not under `~/`, a refusal for the project's
+/// configuration; else [`RUN_START_FAILED_EXIT`]. For a launch that
+/// failed the box's actor set the record to `stopped`, and the box stays.
+pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i32 {
+    match error {
+        crate::box_actor::AttachError::SpawnFailed(err)
+            if crate::box_runtime::TaskPatchRefused::of(err).is_some() =>
+        {
+            i32::from(crate::env::EXIT_CONFIG)
+        }
+        _ => RUN_START_FAILED_EXIT,
+    }
+}
+
+/// The exit code of a run whose box could not start its first process for
+/// a reason other than the program itself: 125, a box runtime failure.
+pub(crate) const RUN_START_FAILED_EXIT: i32 = 125;
 
 /// How often a task run checks whether its box's entrypoint ended, and
 /// whether the box's record keeps the end.
@@ -1111,9 +1076,9 @@ impl TaskEntrypointBox {
             stdin = tracing::field::Empty,
         );
         // `inherit_cwd`: the client sends a directory only for a task that
-        // declares it. The entrypoint starts there, so the in-box `min task
-        // run` reads it as its `$PWD`. A directory that is not in the
-        // uploaded tree starts the entrypoint at the root, with a notice.
+        // declares it. The entrypoint starts there. A directory that is not
+        // in the uploaded tree starts the entrypoint at the root, with a
+        // notice.
         let working = session.paths().await?.working;
         let (start_dir, start_notice) =
             match task_start_dir(true, &exec.cwd, working.as_utf8_path().as_std_path()) {
@@ -1152,7 +1117,22 @@ impl TaskEntrypointBox {
                     why = crate::box_actor::ENTRYPOINT_BEHIND_HOOK_SHELL,
                 ))));
             }
-            Err(error) => return Err(io::Error::other(format!("{error}"))),
+            // A refused resume is not a launch failure: its text names the
+            // box's state (exited, stopped), which the user needs as is.
+            Err(crate::box_actor::AttachError::ResumeRefused(error, _)) => {
+                return Ok(TaskProcess::Refused(RefusedProcess::new(
+                    &error.to_string(),
+                )));
+            }
+            Err(error) => {
+                span.in_scope(|| {
+                    tracing::warn!(%error, "task box: the entrypoint did not launch");
+                });
+                return Ok(TaskProcess::Refused(RefusedProcess::with_code(
+                    &entrypoint_launch_refusal(&exec.task, &box_name, &error),
+                    entrypoint_launch_exit(&error),
+                )));
+            }
         };
         // The box runs its entrypoint on three pipes (T43): the run's stdin
         // goes to the entrypoint's stdin, and its stdout and stderr come
@@ -1196,8 +1176,7 @@ impl TaskEntrypointBox {
                 )));
             }
         };
-        // Whether this run passes its stdin to the entrypoint, whose in-box
-        // `min task run` forwards it to the task (T123).
+        // Whether this run passes its stdin to the entrypoint.
         span.record("stdin", io.stdin.is_some());
         span.in_scope(|| {
             tracing::info!(
@@ -1223,7 +1202,7 @@ impl TaskEntrypointBox {
             spawn(relay_entrypoint_stream(io.stdout, stdout_writer).instrument(span.clone())),
             spawn(relay_entrypoint_stream(io.stderr, stderr_writer).instrument(span.clone())),
         ];
-        Ok(TaskProcess::Entrypoint(EntrypointProcess {
+        Ok(TaskProcess::Entrypoint(Box::new(EntrypointProcess {
             host,
             record_dir: self.dir.clone(),
             box_id,
@@ -1233,7 +1212,7 @@ impl TaskEntrypointBox {
             stdio: Some((stdin, stdout, stderr)),
             relays,
             released: false,
-        }))
+        })))
     }
 }
 
@@ -1255,9 +1234,7 @@ async fn relay_entrypoint_stream(
 }
 
 /// The stdin that the in-box `min task run` forwards over its minenv
-/// connection, as it goes to the task's stdin pipe (T123). The in-box run
-/// is a task box's entrypoint, so this is how the run's own stdin reaches
-/// the task.
+/// connection, as it goes to the task's stdin pipe (T123).
 ///
 /// A thread copies the connection to the pipe and closes the pipe at the
 /// connection's EOF, so the task reads EOF. When the task closes its stdin
@@ -1515,50 +1492,6 @@ impl Process for EntrypointProcess {
             task = %self.task,
             "task run: the client left; the box runs on"
         );
-        Ok(())
-    }
-}
-
-/// A synthetic [`Process`] that emits a fixed string on stdout and exits 0,
-/// without spawning anything. Backs `echo` tasks, whose entire output is
-/// known from the task declaration — so no package graph or sandbox is built.
-///
-/// The stdout carries `text` plus a trailing newline, matching what
-/// `/bin/echo "text"` would produce.
-pub struct EchoProcess {
-    /// `Some` until `take_stdio` hands the streams out; `None` thereafter.
-    pub(super) stdout: Option<Vec<u8>>,
-}
-
-impl EchoProcess {
-    pub(super) fn new(text: &str) -> Self {
-        Self {
-            stdout: Some(format!("{text}\n").into_bytes()),
-        }
-    }
-}
-
-impl Process for EchoProcess {
-    type Stdin = std::pin::Pin<Box<dyn AsyncWrite + Send + Unpin>>;
-    type Stdout = std::pin::Pin<Box<dyn AsyncRead + Send + Unpin>>;
-    type Stderr = std::pin::Pin<Box<dyn AsyncRead + Send + Unpin>>;
-
-    fn take_stdio(&mut self) -> Option<(Self::Stdin, Self::Stdout, Self::Stderr)> {
-        let bytes = self.stdout.take()?;
-        Some((
-            // Client stdin is accepted and discarded, as a real fast-exiting
-            // process would leave it unread.
-            Box::pin(tokio::io::sink()),
-            Box::pin(std::io::Cursor::new(bytes)),
-            Box::pin(tokio::io::empty()),
-        ))
-    }
-
-    async fn wait(&mut self) -> io::Result<Option<i32>> {
-        Ok(Some(0))
-    }
-
-    fn start_kill(&mut self) -> io::Result<()> {
         Ok(())
     }
 }

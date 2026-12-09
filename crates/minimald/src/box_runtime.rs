@@ -1046,14 +1046,11 @@ pub(crate) fn launch_proxy_env(
     subnet: switch::SwitchSubnet,
     host: paths::HostKind,
 ) -> Vec<(String, String)> {
-    use boxes::core::bep::Steering;
     let Some(upstream) = record.policy.credentialed_upstream.as_ref() else {
         return Vec::new();
     };
     let bep = &upstream.bep;
-    let steered =
-        matches!(bep.resolved_steering(), Steering::ProxyEnv | Steering::Both) || bep.proxy_env;
-    if !steered || !boxes::CredentialedUpstream::in_effect(record.network, host) {
+    if !bep.steers_proxy_env() || !boxes::CredentialedUpstream::in_effect(record.network, host) {
         return Vec::new();
     }
     let proxy = format!(
@@ -1067,11 +1064,12 @@ pub(crate) fn launch_proxy_env(
         .chain(bep.no_proxy.iter().cloned())
         .collect::<Vec<_>>()
         .join(",");
+    let [https, http, no, node] = boxes::core::bep::PROXY_ENV_VARIABLES;
     vec![
-        ("HTTPS_PROXY".to_string(), proxy.clone()),
-        ("HTTP_PROXY".to_string(), proxy),
-        ("NO_PROXY".to_string(), no_proxy),
-        ("NODE_USE_ENV_PROXY".to_string(), "1".to_string()),
+        (https.to_string(), proxy.clone()),
+        (http.to_string(), proxy),
+        (no.to_string(), no_proxy),
+        (node.to_string(), "1".to_string()),
     ]
 }
 

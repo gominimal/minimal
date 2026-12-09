@@ -760,9 +760,9 @@ fn check_entry_name(entry: &str) -> Result<(), InitRefusal> {
 /// after the project. The scaffold writes no `[defaults.<type>]` table.
 /// The keys of the generated `[defaults.session]`, and of a legacy
 /// `[session]`, move into `[sessions.default]` with their values and
-/// order. `[defaults.task]` and a legacy `[defaults] state_key` are
-/// removed. `[defaults]` is removed when nothing is left in it, and any
-/// other key in it is kept.
+/// order. `[defaults.task]` is removed. `[defaults] state_key`, the
+/// project-wide state key, is kept, as is any other key of `[defaults]`.
+/// `[defaults]` is removed when nothing is left in it.
 pub(crate) fn to_entry_shape(legacy: &str) -> Result<String, anyhow::Error> {
     use toml_edit::{DocumentMut, Item, Table};
     let mut doc: DocumentMut = legacy
@@ -787,7 +787,6 @@ pub(crate) fn to_entry_shape(legacy: &str) -> Result<String, anyhow::Error> {
         let defaults = defaults
             .as_table_mut()
             .context("the generated [defaults] is not a table")?;
-        defaults.remove("state_key");
         defaults.remove("task");
         take(defaults.remove("session"))?;
         if defaults.is_empty() {
@@ -1387,7 +1386,7 @@ mod init_tests {
         [upstream] # Source of software & tooling\n\
         repo = \"https://github.com/gominimal/pkgs\"\n\
         locked_commit = \"abc123\"\n\n\
-        [defaults.task]\n\
+        [defaults]\n\
         state_key = \"dev\"\n\n\
         [defaults.session] # min session attach\n\
         packages = [\"base\", \"vim\", \"git\"]\n";
@@ -1436,7 +1435,15 @@ mod init_tests {
             doc.get("session").is_none(),
             "no legacy [session]:\n{shaped}"
         );
-        assert!(doc.get("defaults").is_none(), "no [defaults]:\n{shaped}");
+        // `[defaults]` keeps the project-wide state key and nothing else.
+        assert_eq!(
+            doc["defaults"]
+                .as_table()
+                .map(|d| d.keys().collect::<Vec<_>>()),
+            Some(vec![&"state_key".to_owned()]),
+            "{shaped}"
+        );
+        assert_eq!(doc["defaults"]["state_key"].as_str(), Some("dev"));
         let entry = doc["sessions"]["default"]
             .as_table()
             .unwrap_or_else(|| panic!("[sessions.default] is a table:\n{shaped}"));
@@ -1449,15 +1456,21 @@ mod init_tests {
         );
         assert!(!shaped.contains("# min session attach"), "{shaped}");
 
-        // A legacy [session] moves into the entry too, a legacy
-        // state_key is removed, and any other [defaults] key is kept.
+        // A legacy [session] moves into the entry too, [defaults.task] is
+        // removed, and the state key and any other [defaults] key are kept.
         let legacy = "[defaults]\nstate_key = \"dev\"\n\n[defaults.build]\nx = 1\n\n\
+                      [defaults.task]\nstate_key = \"t\"\n\n\
                       [session]\npackages = [\"base\"]\n";
         let shaped_legacy = to_entry_shape(legacy).expect("the legacy scaffold converts");
         let legacy_doc: toml::Table = shaped_legacy.parse().expect("it parses");
         assert!(legacy_doc.get("session").is_none(), "{shaped_legacy}");
+        assert_eq!(
+            legacy_doc["defaults"]["state_key"].as_str(),
+            Some("dev"),
+            "{shaped_legacy}"
+        );
         assert!(
-            legacy_doc["defaults"].get("state_key").is_none(),
+            legacy_doc["defaults"].get("task").is_none(),
             "{shaped_legacy}"
         );
         assert_eq!(legacy_doc["defaults"]["build"]["x"].as_integer(), Some(1));

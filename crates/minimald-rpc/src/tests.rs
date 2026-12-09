@@ -778,6 +778,22 @@ fn version_skew_message_names_both_builds_the_recovery_and_the_override() {
     );
 }
 
+/// A request only an older `min` sends is refused with the skew lead and
+/// the build of `min` that can run the command. It leaves out the
+/// override, which the daemon cannot honour, and the host stop steps, which
+/// can restart the same daemon.
+#[test]
+fn the_older_client_refusal_leaves_out_the_override() {
+    assert_eq!(
+        older_client_skew_message("0.8.1"),
+        "This min is an older build, and the running minimald is 0.8.1. \
+         The two work together only when they come from the same build. \
+         A command run across two builds can fail partway through and remove what it created. \
+         This minimald no longer serves the request this min sent. \
+         Only a min of build 0.8.1 can run this command."
+    );
+}
+
 /// A caller that knows the host's name fills it in, in the lead and in
 /// both stop commands, instead of the placeholder.
 #[test]
