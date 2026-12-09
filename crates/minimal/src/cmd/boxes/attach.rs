@@ -711,6 +711,15 @@ pub enum BoxAttachRefusal {
         /// Whether the box's spec sets `lifetime = "until_stopped"`, so
         /// `min box restart` starts it again. Else `min box run` does.
         until_stopped: bool,
+        /// The entry the box's record names, for the `min box run` hint.
+        /// `None` for a record with no entry: the hint is left out.
+        entry: Option<String>,
+        /// Where the box's name came from: a written name gives the new
+        /// run a name of its own in the hint.
+        name_origin: boxes::NameOrigin,
+        /// The box's project root when it is not the command's project, so
+        /// the hint runs the box's own entry.
+        elsewhere: Option<paths::HostAbsPath>,
     },
     /// `min box resume` named a box that is not stopped or exited. Exit 2.
     NotResumable {
@@ -859,12 +868,19 @@ impl std::fmt::Display for BoxAttachRefusal {
             Self::NoTerminalToResume {
                 address,
                 until_stopped,
+                entry,
+                name_origin,
+                elsewhere,
             } => {
-                writeln!(f, "{address} has no terminal to resume.")?;
+                write!(f, "{address} has no terminal, so it cannot resume.")?;
                 if *until_stopped {
-                    write!(f, "Restart it with min box restart {address}.")
+                    write!(f, "\nRestart it with min box restart {address}.")
+                } else if let Some(hint) =
+                    super::run_again_hint(entry.as_deref(), *name_origin, elsewhere.as_ref())
+                {
+                    write!(f, "\n{hint}")
                 } else {
-                    write!(f, "Run it again with min box run <entry>.")
+                    Ok(())
                 }
             }
             Self::NotResumable {
@@ -1138,7 +1154,8 @@ async fn resume_detached_command(global: &GlobalArgs, address: &str) -> Result<(
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let hosts = named_attach_hosts(global, hosts, verb, address).await?;
-    let target = attach_target(verb, hosts, Some(address), None).await?;
+    let here = super::command_project_root(global);
+    let target = attach_target(verb, hosts, Some(address), None, here.as_ref()).await?;
     let kind = daemon_host_kind(global);
     let sock = target.host.sock.as_path();
     // A VM-backed box gets its row and its name hold back before it
@@ -1743,7 +1760,7 @@ where
 {
     let name = verb.name();
     ensure_box_attach_tty(stdin_is_tty)?;
-    let target = attach_target(verb, hosts, address, scope).await?;
+    let target = attach_target(verb, hosts, address, scope, here).await?;
     tracing::info!(
         verb = name,
         box_id = %target.box_id,
@@ -2127,6 +2144,7 @@ pub(crate) async fn attach_target(
     mut hosts: Vec<crate::cmd::list::LocalHost>,
     address: Option<&str>,
     scope: Option<&paths::HostAbsPath>,
+    here: Option<&paths::HostAbsPath>,
 ) -> Result<BoxAttachTarget, anyhow::Error> {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
@@ -2250,6 +2268,9 @@ pub(crate) async fn attach_target(
         let refusal = BoxAttachRefusal::NoTerminalToResume {
             address: address.to_owned(),
             until_stopped: record.lifetime.as_deref() == Some("until_stopped"),
+            entry: record.entry.clone(),
+            name_origin: record.name_origin,
+            elsewhere: super::root_elsewhere(record.project_root.as_ref(), here),
         };
         return Err(refuse(refusal, Some(box_id)));
     }
