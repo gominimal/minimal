@@ -300,10 +300,13 @@ and it does not use step 1 or step 2. The weekly patch and an emergency fix both
 this path. A second release candidate, and the final version after the
 candidates, go out from the line in the same way.
 
-Any line can get patches, including an older line after the next minor is
-promoted. The version check compares `package.version` with the newest `v*`
-tag on its own `X.Y` line, so `0.7.5` on `release/0.7.x` passes after `v0.8.0`
-exists.
+An older line can still be staged and checked after a newer minor is tagged.
+The version check compares `package.version` with the newest `v*` tag on its
+own `X.Y` line, so `0.7.5` on `release/0.7.x` passes after `v0.8.0` exists.
+This holds only when that line carries a `scripts/next-version.sh` with the
+per-line check, because every check on a line runs the line's own copy. To
+promote the patch, use the channel that carries that line. `stable` refuses a
+version below the one it holds unless you set `rollback`.
 
 Do these steps:
 
@@ -503,8 +506,10 @@ patch. The same check runs as the
 workspace `package_version` test and as `just check-version`. It fails a PR
 whose `package.version` is stale or not above the newest `v*` tag on its own
 `X.Y` line. When a newer line has a tag, a version on an older line passes
-only on a branch that contains a release of that older line, so `main` cannot
-drop back to an older line.
+only on a commit that is on that older line: the newest tag it contains is on
+that line, and its history shared with the newest tag ends at or before that
+tag. `main` shares history with the newer line past its fork point, so it
+cannot drop back to an older line, before or after the newer line merges back.
 
 **Build jobs.**
 
