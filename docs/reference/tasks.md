@@ -475,6 +475,16 @@ exec = ["cargo", "test", "--offline"]
 network.mode = "none"
 ```
 
+A task box gets the credentials of the services in its `network.uses`, as
+any box does. This includes the `uses = ["github"]` that `min init` writes
+under `[defaults.network]`. At a terminal, `min task run` asks about such a
+credential, as `min session start` does, until you answer "Yes, and
+remember". A run with no terminal, or with `--no-input`, cannot ask. It
+starts the box without a credential that only `network.uses` or a loadout
+gives, and prints a note. The box keeps the service's hosts. The note names
+the lines that approve the credential for the project. A credential that the
+task declares in `secrets` refuses such a run with exit 2.
+
 `host_ip` (the default) shares the host's network namespace. The task
 reaches everything the host reaches. This includes the host-side hostname
 proxy, the port clients point `HTTP(S)_PROXY` at. `min ls` prints the port
