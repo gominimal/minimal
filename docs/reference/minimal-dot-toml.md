@@ -374,7 +374,7 @@ A session entry applies these keys:
 | `patches` | Files copied into the box's home, as in [`[defaults.session]`](#session) |
 | `lifecycle_hooks` | Scripts that run when Minimal activates, attaches, detaches or destroys the box. `--no-hooks` drops them |
 | `hooks_on_resume` | `true` runs the `on_activate` hooks again when the box resumes |
-| `loadout_mode` | `open`, the default for a session, applies your [loadouts](./loadouts.md). `sealed` applies none |
+| `loadout_mode` | `open`, the default for a session, applies your [loadouts](./loadouts.md). `sealed` applies none. An entry of the type `box` is `sealed` unless it sets `open` |
 | `lifetime` | `until_complete`, the default, ends the box when its shell exits. `until_stopped` keeps the box after its shell exits, until `min box stop` stops it |
 | `timeout` | How long the box runs before Minimal ends it. See [`timeout`](#timeout). It applies only with `lifetime = "until_complete"` |
 | `network` | The box's network mode and its egress and ingress rules. See [`[defaults]`](#defaults) |
@@ -440,7 +440,9 @@ bash = "make report"
 ```
 
 `min box start shell` starts the first, and `min box run report` runs the
-second. `min init <name> --type box` appends an entry like the first, with
+second. The type `box` sets no `loadout_mode`, so an entry of the type `box`
+has the mode `sealed` and applies none of your loadouts. Set `loadout_mode = "open"` on
+the entry to apply them. `min init <name> --type box` appends an entry like the first, with
 `pty_enabled = true`, so `min box start <name>` starts it as written. `min task run` refuses an entry of the type `box` with exit code 4,
 and `min session start` does too. Only `min box` and `min ls` show a box of
 the type `box`. An entry named `default` takes the name of the session that

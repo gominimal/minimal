@@ -15,7 +15,8 @@ environment comes up matching your muscle memory.
 
 The `loadout_mode` of a box decides whether it takes loadouts. Sessions are
 `open` by default and apply your loadouts, while tasks are `sealed` by default
-and apply none. A task entry that sets `loadout_mode = "open"` applies your
+and apply none. An entry of the type `box`, a `[boxes.<name>]` entry with no
+`type`, is `sealed` unless it sets `loadout_mode = "open"`. A task entry that sets `loadout_mode = "open"` applies your
 default loadouts, and `--no-loadouts` turns them off for that run. `min`
 refuses `--loadout` on a sealed box. A task declares its own
 `packages`, `env_vars` and `patches`, as [Tasks](./tasks.md) describes.
