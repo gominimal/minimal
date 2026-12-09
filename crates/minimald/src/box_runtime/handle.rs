@@ -21,6 +21,11 @@ pub(super) enum Message {
     /// [`SessionKeys`] give the new channel its own negotiation state.
     Attach(Channel<Msg>, WinSize, ConnectionEnv, SessionKeys),
     GetAttrs(oneshot::Sender<HostAttrs>),
+    /// Open the gate the box's program waits at (#4184), once the box actor
+    /// has admitted its proxy lane, and answer on the sender. The host keeps
+    /// the gate until then, so a launch that fails first drops it only with
+    /// the host, after the box is reaped.
+    ReleaseProgram(oneshot::Sender<()>),
     /// Compute the workspace's at-risk report (VCS-exact when the tree is a
     /// git repository, the changed-since-activation delta otherwise) and
     /// reply with it; `Unchecked` with what failed when neither can be
@@ -468,6 +473,18 @@ impl HostHandle {
         let dead = || io::Error::other("session host stopped before the command could be built");
         self.sender.send(message).await.map_err(|_| dead())?;
         recv.await.map_err(|_| dead())?.map_err(io::Error::other)
+    }
+
+    /// Opens the gate the box's program waits at, if it has one (#4184).
+    /// `Err(())` when the host is gone, and with it the gate.
+    #[allow(clippy::result_unit_err)]
+    pub async fn release_program(&self) -> Result<(), ()> {
+        let (send, recv) = oneshot::channel();
+        match self.sender.send(Message::ReleaseProgram(send)).await {
+            Ok(()) => recv.await.map_err(|_| ()),
+            Err(SendError(Message::ReleaseProgram(_))) => Err(()),
+            Err(e) => unreachable!("{:?}", e),
+        }
     }
 
     /// Returns the terminal attributes. A host that goes away between the
