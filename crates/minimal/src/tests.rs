@@ -17089,12 +17089,18 @@ async fn task_run_timeout_prints_why_and_exits_124() {
          The run exits with code 124."
     );
     assert_eq!(
-        crate::task::kept_box_lines(Some(why.clone()), "check-1"),
+        crate::task::kept_box_lines(
+            crate::human_output::Style::plain(),
+            "check",
+            Some(124),
+            Some(why.clone()),
+            "check-1"
+        ),
         vec![
             why,
             "Kept box check-1. Remove it with min box rm check-1.".to_string()
         ],
-        "the timeout line comes before the kept-box line"
+        "the timeout line is the result line, before the kept-box line"
     );
 
     let err = crate::task::exit_outcome(Some(124)).unwrap_err();
@@ -17132,9 +17138,33 @@ async fn task_run_own_exit_124_prints_no_timeout_line() {
     assert!(!timed_out);
     assert!(!read, "a code other than 124 does not read the record");
 
+    // The result line comes first: `✓` for 0 and `✗` for any other code
+    // on a terminal, the same words piped (#4006).
+    let kept = "Kept box check-1. Remove it with min box rm check-1.".to_string();
+    let plain = crate::human_output::Style::plain();
     assert_eq!(
-        crate::task::kept_box_lines(None, "check-1"),
-        vec!["Kept box check-1. Remove it with min box rm check-1.".to_string()]
+        crate::task::kept_box_lines(plain, "check", Some(124), None, "check-1"),
+        vec!["check exited with code 124".to_string(), kept.clone()]
+    );
+    assert_eq!(
+        crate::task::kept_box_lines(plain, "check", Some(0), None, "check-1"),
+        vec!["check exited with code 0".to_string(), kept.clone()]
+    );
+    let tty = crate::human_output::Style::detect(true, |name| {
+        (name == "NO_COLOR").then(|| std::ffi::OsString::from("1"))
+    });
+    assert_eq!(
+        crate::task::kept_box_lines(tty, "check", Some(3), None, "check-1"),
+        vec!["✗ check exited with code 3".to_string(), kept.clone()]
+    );
+    assert_eq!(
+        crate::task::kept_box_lines(tty, "check", Some(0), None, "check-1"),
+        vec!["✓ check exited with code 0".to_string(), kept.clone()]
+    );
+    // A run with no exit status has no result line.
+    assert_eq!(
+        crate::task::kept_box_lines(plain, "check", None, None, "check-1"),
+        vec![kept]
     );
 }
 
@@ -17400,6 +17430,91 @@ fn waited_entry(
         signal,
         ..ending_entry(state)
     }
+}
+
+// #4006: the `-o json` object of `min box wait` stays byte for byte what
+// it was, whatever the person's text around it says.
+#[test]
+fn json_output_fixture_box_wait() {
+    let waited = [
+        BoxWaited {
+            box_id: ending_entry("exited").box_id,
+            ended: Ok(3),
+            record: waited_entry("exited", Some("exit"), Some(3), None),
+        },
+        BoxWaited {
+            box_id: ending_entry("stopped").box_id,
+            ended: Ok(143),
+            record: waited_entry("stopped", Some("stopped"), None, Some(15)),
+        },
+    ];
+    let mut out = Vec::new();
+    write_wait_output(&mut out, Some(BoxWaitOutputFormat::Json), &waited).expect("the json write");
+    crate::cmd::output::json_fixtures::assert_fixture("box-wait.json", &out);
+}
+
+// #4006: a text `min box wait` on a terminal ends with one result line, by
+// the box's name, marked by the wait's code. A box its own timeout ended
+// gets none: the error that ends the command says it.
+#[test]
+fn box_wait_result_line_names_how_the_box_ended() {
+    let one = |record, ended| BoxWaited {
+        box_id: ending_entry("exited").box_id,
+        ended,
+        record,
+    };
+    let plain = crate::human_output::Style::plain();
+    let tty = crate::human_output::Style::detect(true, |name| {
+        (name == "NO_COLOR").then(|| std::ffi::OsString::from("1"))
+    });
+    let exited0 = one(waited_entry("exited", Some("exit"), Some(0), None), Ok(0));
+    assert_eq!(
+        wait_result_line(tty, &exited0, "web").as_deref(),
+        Some("✓ web exited with code 0")
+    );
+    assert_eq!(
+        wait_result_line(plain, &exited0, "web").as_deref(),
+        Some("web exited with code 0")
+    );
+    let exited3 = one(waited_entry("exited", Some("exit"), Some(3), None), Ok(3));
+    assert_eq!(
+        wait_result_line(tty, &exited3, "web").as_deref(),
+        Some("✗ web exited with code 3")
+    );
+    let stopped = one(
+        waited_entry("stopped", Some("stopped"), None, Some(15)),
+        Ok(143),
+    );
+    assert_eq!(
+        wait_result_line(tty, &stopped, "web").as_deref(),
+        Some("✗ web was stopped")
+    );
+    // A clean exit whose export was skipped ends with 125: a failure mark.
+    let skipped = one(waited_entry("exited", Some("exit"), Some(0), None), Ok(125));
+    assert_eq!(
+        wait_result_line(tty, &skipped, "web").as_deref(),
+        Some("✗ web exited with code 0")
+    );
+    let timed_out = one(
+        waited_entry("exited", Some("timeout"), None, None),
+        Err(BoxTimedOut::ended("web")),
+    );
+    assert_eq!(wait_result_line(tty, &timed_out, "web"), None);
+}
+
+// #4006: `min box logs -f` says when the followed box has ended, and that
+// following goes on.
+#[test]
+fn logs_follow_says_when_the_box_ended() {
+    assert_eq!(
+        crate::cmd::follow_ended_line("web", "exited", Some(0)),
+        "web exited with code 0. Following goes on until the box is removed; press Ctrl-C to \
+         stop."
+    );
+    assert_eq!(
+        crate::cmd::follow_ended_line("web", "stopped", Some(143)),
+        "web was stopped. Following goes on until the box is removed; press Ctrl-C to stop."
+    );
 }
 
 /// The record of box `id` on `host`, as `min box show` reads it.
@@ -27817,7 +27932,7 @@ async fn directory_export_copies_its_tree_and_deletes_nothing() {
     assert!(!outcomes[1].copied);
     assert_eq!(
         String::from_utf8(err).unwrap(),
-        "Export missing.txt was not copied: it was not found in the box.\n"
+        "Copied ./site/\nExport missing.txt was not copied: it was not found in the box.\n"
     );
 }
 
@@ -27969,7 +28084,7 @@ async fn directory_export_copies_its_tree_and_deletes_nothing_through_sibling_li
     let mut files: Vec<_> = outcomes[0].files.iter().map(|f| f.path.as_str()).collect();
     files.sort_unstable();
     assert_eq!(files, ["out/latest/log.txt", "out/run-5/log.txt"]);
-    assert_eq!(String::from_utf8(err).unwrap(), "");
+    assert_eq!(String::from_utf8(err).unwrap(), "Copied out/\n");
 }
 
 #[tokio::test]
@@ -28336,7 +28451,8 @@ async fn export_through_escaping_symlink_writes_nothing() {
         String::from_utf8(err).unwrap(),
         "Export out/report.txt was not copied: it leads outside the project folder.\n\
          Export site was not copied: it leads outside the project folder.\n\
-         Export dangling.txt was not copied: it leads outside the project folder.\n"
+         Export dangling.txt was not copied: it leads outside the project folder.\n\
+         Copied inside.txt\n"
     );
 }
 
@@ -28397,7 +28513,8 @@ async fn directory_export_leaves_out_git_dirs() {
         String::from_utf8(err).unwrap(),
         "Export site left out site/.git: an export never writes into a git folder.\n\
          Export site left out site/sub/.GIT: an export never writes into a git folder.\n\
-         Export site left out site/sub/.Git: an export never writes into a git folder.\n"
+         Export site left out site/sub/.Git: an export never writes into a git folder.\n\
+         Copied site\n"
     );
 }
 
@@ -28493,7 +28610,8 @@ async fn export_into_git_dir_under_another_name_is_refused_or_left_out() {
         "Export meta/store/hooks/pre-commit was not copied: it leads into a git folder.\n\
          Export common/config was not copied: it leads into a git folder.\n\
          Export shared/config was not copied: it leads into a git folder.\n\
-         Export meta left out meta/store: an export never writes into a git folder.\n"
+         Export meta left out meta/store: an export never writes into a git folder.\n\
+         Copied meta\n"
     );
 }
 
@@ -28547,7 +28665,8 @@ async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
     assert!(!root.join("store /config").exists());
     assert_eq!(
         String::from_utf8(err).unwrap(),
-        "Export store /config was not copied: it leads into a git folder.\n"
+        "Export store /config was not copied: it leads into a git folder.\n\
+         Copied store/config\n"
     );
 
     let common = tempfile::tempdir().expect("a temp project dir");
@@ -28694,7 +28813,8 @@ async fn export_through_symlink_into_git_dir_writes_nothing() {
         "Export hooks/pre-commit was not copied: it leads into a git folder.\n\
          Export site was not copied: it leads into a git folder.\n\
          Export repo was not copied: it leads into a git folder.\n\
-         Export .git/config was not copied: it leads into a git folder.\n"
+         Export .git/config was not copied: it leads into a git folder.\n\
+         Copied inside.txt\n"
     );
 }
 
@@ -28742,7 +28862,8 @@ async fn export_source_symlink_out_of_workbench_writes_nothing() {
     assert_eq!(
         String::from_utf8(err).unwrap(),
         "Export key.txt was not copied: it leads outside the box's copy of the project.\n\
-         Export site was not copied: it leads outside the box's copy of the project.\n"
+         Export site was not copied: it leads outside the box's copy of the project.\n\
+         Copied docs\n"
     );
 }
 
@@ -30738,7 +30859,8 @@ async fn lost_export_report_named_exit_unchanged() {
     assert_eq!(
         String::from_utf8_lossy(&err),
         format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
+            cmd::copied_line("a.txt"),
             cmd::report_lost_line("a.txt", "web"),
             cmd::copy_stopped_line("b.txt", "web")
         )
@@ -30850,8 +30972,9 @@ async fn refused_export_claim_copies_nothing() {
     assert_eq!(
         String::from_utf8_lossy(&err),
         format!(
-            "{}\n",
-            cmd::claimed_elsewhere_line("out/report.txt", "build")
+            "{}\n{}\n",
+            cmd::claimed_elsewhere_line("out/report.txt", "build"),
+            cmd::copied_line("notes.txt")
         )
     );
     assert_eq!(
@@ -30981,7 +31104,8 @@ async fn missing_export_named_and_others_copied() {
     );
     assert_eq!(
         String::from_utf8(err).unwrap(),
-        "Export out/missing.txt was not copied: it was not found in the box.\n"
+        "Copied first.txt\nExport out/missing.txt was not copied: it was not found in the box.\n\
+         Copied dist\n"
     );
 }
 
@@ -31058,7 +31182,8 @@ async fn failed_export_file_leaves_its_destination_unchanged() {
 
     let err = String::from_utf8(err).unwrap();
     let lines: Vec<_> = err.lines().collect();
-    assert_eq!(lines.len(), 4, "{err}");
+    assert_eq!(lines.len(), 5, "{err}");
+    assert_eq!(lines[4], cmd::copied_line("inside.txt"), "{err}");
     for (line, path) in lines.iter().zip(["report.txt", "dist", "site", "log.txt"]) {
         assert!(
             line.starts_with(&format!("Export {path} was not copied: ")),
@@ -31090,7 +31215,8 @@ async fn skipped_export_exit125_when_task_succeeded() {
         err,
         "Export missing.txt was not copied: it was not found in the box.\n\
          Export out/report.txt was not copied: it leads outside the project folder.\n\
-         Export key.txt was not copied: it leads outside the box's copy of the project.\n"
+         Export key.txt was not copied: it leads outside the box's copy of the project.\n\
+         Copied inside.txt\n"
     );
 
     // `min task run` and `min box run`, attached.

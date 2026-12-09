@@ -116,7 +116,26 @@ pub(crate) async fn box_logs_on_hosts(
                 tracing::warn!(verb, box_id = %box_id, "open the log read: {e:#}");
                 log_read_failed(address)
             })?;
-        copy_log(verb, address, &mut lines, strip.as_mut(), out).await
+        // `-f` says when the box has ended (#4006): it reads the box's
+        // record over a second connection while it follows.
+        let mut watch = if args.follow {
+            box_host_client(&resolved.host)
+                .await
+                .inspect_err(|e| tracing::info!(verb, box_id = %box_id, "no end watch: {e:#}"))
+                .ok()
+                .map(|client| EndWatch::new(client, box_id, address))
+        } else {
+            None
+        };
+        copy_log(
+            verb,
+            address,
+            &mut lines,
+            strip.as_mut(),
+            out,
+            watch.as_mut(),
+        )
+        .await
     }
     .await;
     let outcome = if written.is_ok() { "ok" } else { "error" };
@@ -147,6 +166,69 @@ async fn box_has_terminal(
             false
         }
     }
+}
+
+/// How often `min box logs -f` reads the followed box's record.
+const END_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What `min box logs -f` keeps to say when the followed box has ended:
+/// a connection to its host, the box, how the person named it, and
+/// whether the line for the current end printed.
+pub(crate) struct EndWatch {
+    client: client::Client,
+    box_id: boxes::SessionId,
+    label: String,
+    said: bool,
+}
+
+impl EndWatch {
+    fn new(client: client::Client, box_id: boxes::SessionId, label: &str) -> Self {
+        Self {
+            client,
+            box_id,
+            label: label.to_owned(),
+            said: false,
+        }
+    }
+}
+
+/// Waits one interval, then reads the record of the box `watch` follows,
+/// and prints one line on stderr when the box has ended. A box that runs
+/// again, after a restart, gets a line at its next end. Without a watch it
+/// never returns.
+async fn watch_end(watch: Option<&mut EndWatch>) {
+    use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
+    let Some(watch) = watch else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep(END_WATCH_INTERVAL).await;
+    let Ok(Errorable::Ok(shown)) = watch
+        .client
+        .oneshot_rpc::<ShowBox>(ShowBoxRequest { id: watch.box_id })
+        .await
+    else {
+        return;
+    };
+    let record = &shown.record;
+    let ended = matches!(record.state.as_str(), "stopped" | "exited");
+    if ended && !watch.said {
+        crate::human_output::to_stderr(&format!(
+            "{}\n",
+            follow_ended_line(&watch.label, &record.state, record.exit_code)
+        ));
+    }
+    watch.said = ended;
+}
+
+/// The line `min box logs -f` prints when the box `label` has ended.
+pub(crate) fn follow_ended_line(label: &str, state: &str, exit_code: Option<i32>) -> String {
+    let label = crate::human_errors::printable(label);
+    let how = match (state, exit_code) {
+        ("stopped", _) => format!("{label} was stopped"),
+        (_, Some(code)) => format!("{label} exited with code {code}"),
+        _ => format!("{label} has ended"),
+    };
+    format!("{how}. Following goes on until the box is removed; press Ctrl-C to stop.")
 }
 
 /// Removes terminal control sequences from a byte stream that arrives in
@@ -296,11 +378,18 @@ async fn copy_log(
     lines: &mut client::SubsystemLines,
     mut strip: Option<&mut ControlStripper>,
     out: &mut dyn std::io::Write,
+    mut watch: Option<&mut EndWatch>,
 ) -> Result<(), anyhow::Error> {
     use minimald_rpc::ReadLogUpdate;
     let mut text = Vec::new();
     loop {
-        let line = match lines.next_line().await {
+        let next = loop {
+            tokio::select! {
+                next = lines.next_line() => break next,
+                () = watch_end(watch.as_deref_mut()) => {}
+            }
+        };
+        let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => {
                 tracing::warn!(verb, box_name = address, "the log read ended early");

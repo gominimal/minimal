@@ -4648,7 +4648,7 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
         None,
     );
     assert!(
-        stderr.contains(&format!("Running task e2e-echo in box {box_name}")),
+        stderr.contains(&format!("Running e2e-echo in box {box_name}")),
         "task run must reach its box's entrypoint as {box_name}: stderr={stderr}"
     );
     // The entrypoint never started, so the box is kept, stopped with

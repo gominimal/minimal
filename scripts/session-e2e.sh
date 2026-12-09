@@ -7444,9 +7444,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   ti_pid=$!
   ti_name=""
   for _ in $(seq 1 120); do
-    ti_name="$(grep -o 'Running task e2e-sleep in box [^ .]*' "$WORK/task-int.err" 2>/dev/null \
+    ti_name="$(grep -o 'Running e2e-sleep in box [^ .]*' "$WORK/task-int.err" 2>/dev/null \
       | head -n1)"
-    ti_name="${ti_name#Running task e2e-sleep in box }"
+    ti_name="${ti_name#Running e2e-sleep in box }"
     [ -n "$ti_name" ] && break
     sleep 0.5
   done
@@ -7498,9 +7498,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   ts_pid=$!
   ts_name=""
   for _ in $(seq 1 120); do
-    ts_name="$(grep -o 'Running task e2e-stoptask in box [^ .]*' "$WORK/task-stop.err" 2>/dev/null \
+    ts_name="$(grep -o 'Running e2e-stoptask in box [^ .]*' "$WORK/task-stop.err" 2>/dev/null \
       | head -n1)"
-    ts_name="${ts_name#Running task e2e-stoptask in box }"
+    ts_name="${ts_name#Running e2e-stoptask in box }"
     [ -n "$ts_name" ] && break
     sleep 0.5
   done

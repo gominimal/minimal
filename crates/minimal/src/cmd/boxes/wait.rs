@@ -593,6 +593,31 @@ where
     result
 }
 
+/// The result line of a text `min box wait` on a terminal for the box
+/// `one`, which the person named `target`: how the box ended, by its
+/// name, marked by the wait's exit code. `None` for a box that its own
+/// timeout ended: the error that ends the command says so.
+pub(crate) fn wait_result_line(
+    style: crate::human_output::Style,
+    one: &BoxWaited,
+    target: &str,
+) -> Option<String> {
+    let code = *one.ended.as_ref().ok()?;
+    let record = &one.record;
+    let name = crate::human_errors::printable(record.name.as_deref().unwrap_or(target));
+    let words = match (record.state.as_str(), record.exit_code, record.signal) {
+        ("stopped", _, _) => format!("{name} was stopped"),
+        (_, Some(exit), _) => format!("{name} exited with code {exit}"),
+        (_, None, Some(signal)) => format!("{name} ended on signal {signal}"),
+        _ => format!("{name} ended"),
+    };
+    Some(if code == 0 {
+        style.success(&words)
+    } else {
+        style.failure(&words)
+    })
+}
+
 /// `min box wait <box> [--timeout <d>] [--exec <id>]`: waits until the box,
 /// or the one exec `--exec` names, ends, then exits with its exit code.
 pub async fn cmd_box_wait(global: &GlobalArgs, args: BoxWaitArgs) -> Result<(), anyhow::Error> {
@@ -619,6 +644,19 @@ pub async fn cmd_box_wait(global: &GlobalArgs, args: BoxWaitArgs) -> Result<(), 
             // before the command exits with its code.
             write_wait_output(&mut std::io::stdout().lock(), args.output, &waited)
                 .context(OutputWriteError)?;
+            // A text run on a terminal says how the box ended (rule 1). Piped,
+            // the exit code says it, and nothing prints (#4006).
+            if args.output.is_none() && std::io::stderr().is_terminal() {
+                for one in &waited {
+                    if let Some(line) = wait_result_line(
+                        crate::human_output::Style::for_stderr(),
+                        one,
+                        &args.target,
+                    ) {
+                        crate::human_output::to_stderr(&format!("{line}\n"));
+                    }
+                }
+            }
             let one = waited.into_iter().next().expect("one box for one target");
             tracing::debug!(verb = "box wait", box_id = %one.box_id, "the wait ended");
             one.ended?

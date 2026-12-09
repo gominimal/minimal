@@ -418,6 +418,14 @@ host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
 that name. The box stays when the task ends: `min box show <NAME>` shows it
 and `min box rm <NAME>` removes it.
 
+On stderr, the command first names the task and its box, as
+`▸ <TASK> in box <NAME>` on a terminal and `Running <TASK> in box <NAME>`
+piped. When the task ends, it prints one result line, `<TASK> exited with
+code <n>`, marked `✓` for 0 and `✗` otherwise on a terminal, then the line
+that names the kept box. The first `Ctrl-C` stops the box, and once the box
+has stopped the command prints `Interrupted. Stopped <NAME>.` and exits
+with 130.
+
 When the task's program does not exist, the command exits with exit code
 127. When the program exists but cannot run, such as a file without the
 execute permission, it exits with exit code 126. The box then ends as
@@ -722,7 +730,7 @@ output until `min box rm` removes it.
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--follow` | `-f` | Show the output so far, then keep showing new output, until the box is removed or the command is interrupted |
+| `--follow` | `-f` | Show the output so far, then keep showing new output, until the box is removed or the command is interrupted. When the box ends, a line on stderr says so |
 | `--raw` | | Write the box's output byte for byte, with its terminal control codes. Without `--raw`, the codes are removed from the output of a box with a terminal when stdout is not a terminal |
 | `--exec <EXEC_ID>` | | Show what one command printed, by the exec id that `min box exec` printed for it. The command can be running or ended. Cannot be combined with `--follow` or `--raw` |
 
@@ -888,8 +896,11 @@ min box wait --exec <EXEC_ID> [--timeout <DURATION>] <BOX>
 Waits until the box ends, and exits with the box's exit code. A box that a
 signal stopped gives 128 plus the signal, such as 143 for SIGTERM. A box
 that ran past its own timeout gives 124. When the box ends, the command
-copies the files the box declares as exports into the project. If it skips
-an export of a box that exited with 0, it exits with 125.
+copies the files the box declares as exports into the project, and prints
+`Copied <path>` on stderr for each export it copied. If it skips an export of
+a box that exited with 0, it exits with 125. On a terminal, it ends with one
+line on stderr that says how the box ended. Piped, it prints no such line,
+and the exit code says it.
 
 | Flag | Short | Description |
 |------|-------|-------------|

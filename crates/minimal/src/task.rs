@@ -1242,7 +1242,12 @@ fn declared_task_names(file: &mfile::File, as_task: bool) -> Vec<String> {
 /// The line the first Ctrl-C of a task run prints, before the box is
 /// stopped.
 fn interrupt_line(box_name: &str) -> String {
-    format!("\nInterrupted. Stopping box {box_name}…")
+    format!("\nStopping {box_name}…")
+}
+
+/// The line an interrupted task run prints once its box stopped (#4006).
+fn interrupted_line(box_name: &str) -> String {
+    format!("Interrupted. Stopped {box_name}.")
 }
 
 /// The line an interrupted task run prints when it cannot confirm that its
@@ -1340,7 +1345,9 @@ fn arm_task_run_interrupt(
             res = tokio::time::timeout(bound, end_box) => res.unwrap_or(false),
             _ = tokio::signal::ctrl_c() => false,
         };
-        if !stopped {
+        if stopped {
+            eprintln!("{}", interrupted_line(&box_name));
+        } else {
             eprintln!("{}", stop_not_confirmed_line(&box_name));
         }
         std::process::exit(130);
@@ -1683,7 +1690,14 @@ pub(crate) async fn run_entry_with(
         drop(run_guard);
         return detached.map(|()| id);
     }
-    eprintln!("Running task {} in box {session_name}...", args.entry);
+    // `▸ <entry> in box <name>` on a terminal, `Running …` piped (#4006). It
+    // names no Box Type, so a `box run` of a `box` entry reads right
+    // (#4176).
+    eprintln!(
+        "{}",
+        crate::human_output::Style::for_stderr()
+            .step(&format!("{} in box {session_name}", args.entry))
+    );
     // What the run did with its box: only a box it removed gives up
     // its name hold and its egress ([`release_task_box_holds`]).
     let (outcome, end, timed_out) = async {
@@ -1700,7 +1714,13 @@ pub(crate) async fn run_entry_with(
                             timed_out =
                                 ended_at_timeout(exit, || record_state(&mut client, id)).await;
                             let why = timed_out.then(|| timeout_line(&args.entry, timeout_secs));
-                            for line in kept_box_lines(why, &session_name) {
+                            for line in kept_box_lines(
+                                crate::human_output::Style::for_stderr(),
+                                &args.entry,
+                                exit,
+                                why,
+                                &session_name,
+                            ) {
                                 eprintln!("{line}");
                             }
                             // BOX-185: an attached run copies the box's
@@ -1931,10 +1951,27 @@ pub(crate) fn timeout_line(task: &str, timeout_secs: Option<u64>) -> String {
     )
 }
 
-/// The lines a task run prints on stderr when it keeps its box: why the
-/// task ended, when its timeout ended it, then how to remove the box.
-pub(crate) fn kept_box_lines(why: Option<String>, box_name: &str) -> Vec<String> {
-    why.into_iter()
+/// The lines a task run prints on stderr when it keeps its box: its
+/// result line first (rule 1 of the output guide), then how to remove the
+/// box. The result is `why` when the task's timeout ended it, else
+/// `<task> exited with code <n>`, marked as a success for 0 and a failure
+/// otherwise. A run that got no exit status has no result line: its error
+/// says what happened.
+pub(crate) fn kept_box_lines(
+    style: crate::human_output::Style,
+    task: &str,
+    exit: Option<u32>,
+    why: Option<String>,
+    box_name: &str,
+) -> Vec<String> {
+    let result = match (why, exit) {
+        (Some(why), _) => Some(style.failure(&why)),
+        (None, Some(0)) => Some(style.success(&format!("{task} exited with code 0"))),
+        (None, Some(code)) => Some(style.failure(&format!("{task} exited with code {code}"))),
+        (None, None) => None,
+    };
+    result
+        .into_iter()
         .chain(std::iter::once(crate::kept_box_line(box_name)))
         .collect()
 }
@@ -2194,10 +2231,8 @@ mod tests {
     /// the box.
     #[test]
     fn an_interrupted_entrypoint_run_says_it_stops_the_box() {
-        assert_eq!(
-            interrupt_line("lint-1"),
-            "\nInterrupted. Stopping box lint-1…"
-        );
+        assert_eq!(interrupt_line("lint-1"), "\nStopping lint-1…");
+        assert_eq!(interrupted_line("lint-1"), "Interrupted. Stopped lint-1.");
     }
 
     #[test]
