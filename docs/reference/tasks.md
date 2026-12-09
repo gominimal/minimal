@@ -478,12 +478,15 @@ network.mode = "none"
 A task box gets the credentials of the services in its `network.uses`, as
 any box does. This includes the `uses = ["github"]` that `min init` writes
 under `[defaults.network]`. At a terminal, `min task run` asks about such a
-credential, as `min session start` does, until you answer "Yes, and
-remember". A run with no terminal, or with `--no-input`, cannot ask. It
-starts the box without a credential that only `network.uses` or a loadout
-gives, and prints a note. The box keeps the service's hosts. The note names
-the lines that approve the credential for the project. A credential that the
-task declares in `secrets` refuses such a run with exit 2.
+credential once for the project. A task's box ends with its run, so min
+keeps a yes as a rule in your `user_policy.toml`. "Yes, and remember" does
+the same for a session. Later runs of the project then ask nothing, with or
+without a terminal. A run with no terminal, or with `--no-input`, cannot
+ask. Until a rule decides the credential, such a run starts the box without
+a credential that only `network.uses` or a loadout gives, and prints a note.
+The box keeps the service's hosts. The note names the lines that approve the
+credential for the project. A credential that the task declares in `secrets`
+refuses such a run with exit 2.
 
 `host_ip` (the default) shares the host's network namespace. The task
 reaches everything the host reaches. This includes the host-side hostname

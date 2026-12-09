@@ -6466,6 +6466,7 @@ pub(crate) fn loadout_github_grant(
         organization: &organization_rules,
         policy_path: &policy_path,
         organization_path: organization,
+        keeps_approval: false,
     };
     let credential = approval::github_sign_in();
     let decision = approval::decision_for(&credential, &project, &tables);
@@ -7065,7 +7066,16 @@ pub(crate) fn check_project_with(
     if let Some(approved) = &loadout_github.approved {
         drop_approved(&mut to_approve, approved);
     }
-    approve_credentials(global, &approval_root, &to_approve, cannot_ask, &askers)?;
+    // A run's box ends with its command, so a yes at its question is kept
+    // as a rule, and the next run of the project asks nothing.
+    approve_credentials(
+        global,
+        &approval_root,
+        &to_approve,
+        cannot_ask,
+        &askers,
+        ends_with_run,
+    )?;
     Ok(ProjectChecks {
         policy,
         github_grants,
@@ -7160,13 +7170,15 @@ impl ConnectionVars {
 /// Approve every credential of `secrets` for the project at `project`, or
 /// refuse the creation (BEP-105 to BEP-108): exit 5 for a denial or a no, exit
 /// 2 for an `ask` that `can_ask` cannot answer, and exit 3 for a table that is
-/// not valid. A project file never supplies a table.
+/// not valid. A project file never supplies a table. With `keeps_approval`,
+/// for a box that ends with its run, a yes is remembered as a rule.
 fn approve_credentials(
     global: &GlobalArgs,
     project: &camino::Utf8Path,
     secrets: &boxes::core::bep::SecretGrants,
     cannot_ask: Option<crate::credential_approval::CannotAsk>,
     askers: &std::collections::BTreeMap<String, crate::credential_approval::Asker>,
+    keeps_approval: bool,
 ) -> Result<(), anyhow::Error> {
     if secrets.is_empty() {
         return Ok(());
@@ -7185,6 +7197,7 @@ fn approve_credentials(
             organization: &organization_rules,
             policy_path: &policy_path,
             organization_path: organization,
+            keeps_approval,
         },
         cannot_ask,
         askers,
@@ -7332,6 +7345,7 @@ fn undecided_grants_left_out(
         organization: &organization_rules,
         policy_path: &policy_path,
         organization_path: organization,
+        keeps_approval: false,
     };
     // One decision for each distinct credential, with every variable that
     // holds it, as the approval decides them.
@@ -11576,6 +11590,76 @@ mod tests {
             .expect("the run leaves the grant out");
         assert_eq!(checks.left_out.variables, ["GH_TOKEN".to_owned()].into());
         assert!(checks.github_grants.is_empty());
+    }
+
+    // BEP-108: a yes at a run's question is kept as the project's rule, as a
+    // remembered answer is. The next run, with no terminal, then takes the
+    // GitHub grant of its `uses` and leaves nothing out.
+    #[test]
+    fn a_run_approval_gives_the_next_headless_run_the_grant() {
+        use crate::credential_approval as approval;
+        let project = RunProject::new(
+            "[tasks.build]\nexec = [\"make\"]\n\
+             network = { mode = \"host_ip\", uses = [\"github\"], \
+             egress = { allow_dns_hosts = [\"x.example\"] } }\n",
+        );
+        let headless_run = |project: &RunProject| {
+            let proxy = tempfile::tempdir().unwrap();
+            let identity = proxy.path().join("identity.json");
+            std::fs::write(&identity, "{}").unwrap();
+            let control = proxy.path().join("control.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
+            project.check_at(
+                &mut crate::cli::ActivateArgs::unflagged(),
+                true,
+                true,
+                ProxyHost::at(Some(identity), Some(control)),
+            )
+        };
+        let before = headless_run(&project).expect("the run leaves the grant out");
+        assert_eq!(before.left_out.variables, ["GH_TOKEN".to_owned()].into());
+
+        // The run's question, answered with a yes, through the approval the
+        // run calls.
+        let service = boxes::core::services::service("github").expect("the github service");
+        let (variable, grant) = mfile::expand::service_grant(service).expect("its grant");
+        let secrets = boxes::core::bep::deserialize_project_secrets(toml::Value::Table(
+            toml::Table::from_iter([(variable.to_owned(), toml::Value::Table(grant))]),
+        ))
+        .unwrap();
+        let policy = project.config.path().join("minimal/user_policy.toml");
+        let organization = project.config.path().join("organization.toml");
+        let (user, org) =
+            approval::read_tables(&policy, &organization, std::path::Path::new("/home/me"))
+                .unwrap();
+        let mut questions = 0;
+        approval::approve(
+            &secrets,
+            &approval::project_of(project.root.as_std_path()),
+            &approval::Tables {
+                user: &user,
+                organization: &org,
+                policy_path: &policy,
+                organization_path: &organization,
+                keeps_approval: true,
+            },
+            None,
+            &std::collections::BTreeMap::new(),
+            &mut |_| {
+                questions += 1;
+                Ok(approval::Answer {
+                    approve: true,
+                    remember: false,
+                })
+            },
+            &mut |_, error| panic!("the rule is saved: {error:#}"),
+        )
+        .unwrap();
+        assert_eq!(questions, 1);
+
+        let after = headless_run(&project).expect("the next run takes the grant");
+        assert!(after.left_out.variables.is_empty(), "{:?}", after.left_out);
+        assert_eq!(after.github_grants, vec!["GH_TOKEN".to_owned()]);
     }
 
     // A box that ends with its run cannot be `own_ip` on a host that runs
