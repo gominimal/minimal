@@ -59,6 +59,7 @@ macro_rules! top_level_help {
             "      --provider <NAME>   One of: local, local-minvmd\n",
             "      --vm <NAME>         Use this named minvmd VM\n",
             "      --no-input          Fail instead of asking\n",
+            "  -v, --verbose           Print the detail lines of a start\n",
             "  -h, --help              Print help\n",
             "  -V, --version           Print version\n",
             "\n",
