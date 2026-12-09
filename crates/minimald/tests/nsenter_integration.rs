@@ -56,12 +56,32 @@ fn sandbox(isolate_network: bool) -> hakoniwa::Child {
     let mut container = hakoniwa::Container::new();
     container
         .rootfs("/")
-        .expect("bind-mounting the host rootfs")
-        // The box uid and gid, mapped as `new_container` maps them: the shim
-        // takes them on before it execs, which fails with EINVAL in a user
-        // namespace that does not map them.
-        .uidmap(sandbox::config::BOX_UID)
-        .gidmap(sandbox::config::BOX_GID)
+        .expect("bind-mounting the host rootfs");
+    // The box uid and gid, mapped as `new_container` maps them: the shim takes
+    // them on before it execs, which fails with EINVAL in a user namespace
+    // that does not map them. A daemon whose boxes run as the box kernel ids
+    // (`sandbox::boxes_run_as_kernel_ids`, a root daemon that is the kernel's
+    // root) maps them onto those and the namespace's root onto its own; any
+    // other maps them onto its own ids. The host rootfs bound here is
+    // root-owned and readable by anyone, so this proof needs none of the
+    // idmapped binds a real box gets under a root daemon.
+    let kernel_ids = sandbox::boxes_run_as_kernel_ids()
+        .unwrap_or_else(|refusal| panic!("this process can launch no box: {refusal}"));
+    if kernel_ids {
+        container.uidmaps(&[
+            (0, 0, 1),
+            (sandbox::config::BOX_UID, sandbox::config::BOX_KERNEL_UID, 1),
+        ]);
+        container.gidmaps(&[
+            (0, 0, 1),
+            (sandbox::config::BOX_GID, sandbox::config::BOX_KERNEL_GID, 1),
+        ]);
+    } else {
+        container
+            .uidmap(sandbox::config::BOX_UID)
+            .gidmap(sandbox::config::BOX_GID);
+    }
+    container
         .devfsmount("/dev")
         .tmpfsmount("/tmp")
         .unshare(hakoniwa::Namespace::Cgroup)

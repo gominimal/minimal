@@ -12,6 +12,20 @@ pub enum Error {
     HardlinkFailed(common::HardlinkError),
     #[error("Mapped files in rootfs are not supported: {}", .0.display())]
     MappedFile(PathBuf),
+    /// minimald runs as root, so its boxes must run as the box kernel ids,
+    /// and it lacks something that needs. The text names what is missing
+    /// and is the whole message the user sees.
+    #[error("{0}")]
+    BoxIdsRefused(String),
+    /// A root daemon could not make the user namespace its boxes' idmapped
+    /// binds map through, so no box can start. The text says so in plain
+    /// words, with the cause, which is also the error's source, and is the
+    /// whole message the user sees.
+    #[error(
+        "the box cannot start: the daemon could not set up the id mapping that lets a box use \
+         its own files: {0}"
+    )]
+    BoxIdmapFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Post-spawn network wiring ([`Network::attach`](crate::Network::attach))
     /// failed (e.g. an own-IP switch attach).
     #[error("{0}")]

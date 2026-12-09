@@ -308,6 +308,12 @@ impl From<sandbox::Error> for Error {
                 p.display()
             )),
             sandbox::Error::Network(e) => Self::Other(anyhow::anyhow!(e.to_string())),
+            sandbox::Error::BoxIdsRefused(why) => Self::Other(anyhow::anyhow!(why)),
+            // Wrapped whole: the anyhow error holds this `sandbox::Error`
+            // itself, so the idmap's cause is reachable through its `chain()`
+            // (or `downcast_ref`), and the text is the same. `Error::source()`
+            // does not reach it: `Other`, like every `Other`, has no source.
+            e @ sandbox::Error::BoxIdmapFailed(_) => Self::Other(anyhow::Error::new(e)),
         }
     }
 }
@@ -420,6 +426,44 @@ mod tests {
             cause = e.source();
         }
         assert_eq!(printed.matches("denied").count(), 1, "{printed}");
+    }
+
+    /// A failed box idmap crosses into `mctx` whole: the anyhow error in
+    /// `Other` is the `sandbox::Error` itself, whose source is the cause, so
+    /// the cause is reached through that error's chain, and the text is the
+    /// sandbox error's own. `Error::source()` stops at `Other`.
+    #[test]
+    fn a_failed_box_idmap_keeps_its_cause_in_the_anyhow_chain() {
+        // EPERM's number; any errno does here.
+        const EPERM: i32 = 1;
+        let cause = std::io::Error::from_raw_os_error(EPERM);
+        let sandbox_error = sandbox::Error::BoxIdmapFailed(Box::new(cause));
+        let text = sandbox_error.to_string();
+        let error = Error::from(sandbox_error);
+        assert_eq!(
+            error.to_string(),
+            text,
+            "the text is the sandbox error's own"
+        );
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "Other has no source of its own"
+        );
+        let Error::Other(wrapped) = &error else {
+            panic!("a failed box idmap becomes Error::Other: {error:?}");
+        };
+        assert!(
+            matches!(
+                wrapped.downcast_ref::<sandbox::Error>(),
+                Some(sandbox::Error::BoxIdmapFailed(_))
+            ),
+            "the anyhow error holds the sandbox error itself: {wrapped:?}"
+        );
+        let errno = wrapped
+            .chain()
+            .find_map(|e| e.downcast_ref::<std::io::Error>())
+            .and_then(std::io::Error::raw_os_error);
+        assert_eq!(errno, Some(EPERM), "the cause is in the chain");
     }
 
     /// A remote cache setup failure keeps its cause under `{:#}`, rendered

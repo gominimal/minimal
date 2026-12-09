@@ -9,10 +9,16 @@ use std::path::{Path, PathBuf};
 
 /// The uid every box execs as inside its user namespace.
 ///
+/// The process a box execs is never root inside its user namespace, so the
+/// kernel clears its effective and permitted capability sets at exec. Which
+/// kernel uid it holds depends on the daemon. An unprivileged daemon's
 /// `Sandbox::new_container` maps exactly this uid (and [`BOX_GID`]) onto the
-/// daemon's own uid and gid, so the process a box execs is not root inside its
-/// user namespace and the kernel therefore clears its effective and permitted
-/// capability sets at exec. The same uid is the one
+/// daemon's own uid and gid. A root daemon (minimald as the VM guest's pid 1)
+/// maps it onto [`BOX_KERNEL_UID`] instead, because the kernel compares a
+/// process's kernel uid against root in places a user namespace does not
+/// reach, such as the non-namespaced files under `/proc/sys`: a box mapped
+/// onto a root daemon's own uid would pass those checks as root. The same uid
+/// is the one
 /// `common::synth_user_group_config` writes the box's `/etc/passwd` entry for,
 /// so the name the box reports and the uid it holds agree. `common` cannot
 /// depend on this crate, so no type can hold that agreement;
@@ -21,9 +27,30 @@ use std::path::{Path, PathBuf};
 pub const BOX_UID: u32 = 1000;
 
 /// The gid every box execs as inside its user namespace, mapped onto the
-/// daemon's own gid the same way [`BOX_UID`] is mapped onto its uid. The
-/// synthesized `group` entry is held to it by the same test.
+/// daemon's own gid (or onto [`BOX_KERNEL_GID`] under a root daemon) the same
+/// way [`BOX_UID`] is mapped onto its uid. The synthesized `group` entry is
+/// held to it by the same test.
 pub const BOX_GID: u32 = 1000;
+
+/// The kernel uid [`BOX_UID`] maps onto when the daemon runs as root.
+///
+/// It must not be 0, which is the point of the mapping, and it must not be an
+/// id anything else on the machine holds, or a box would own that owner's
+/// files. The value is `65536 + BOX_UID`, inside the 65536..=524287 block that
+/// systemd's `UIDS-GIDS.md` leaves unallocated: above ordinary users
+/// (1000..=60000), the `systemd-homed` range (60001..=60513) and the
+/// `DynamicUser=` range (61184..=65519), and below both the first subordinate
+/// id `useradd` hands out (`SUB_UID_MIN`, 100000) and systemd's container
+/// range (524288 and up).
+///
+/// Files the daemon creates as root stay owned by root on disk: the binds a
+/// box writes through are idmapped, so on-disk 0 reads as this id inside them
+/// and a write by this id lands on disk as 0.
+pub const BOX_KERNEL_UID: u32 = 65536 + BOX_UID;
+
+/// The kernel gid [`BOX_GID`] maps onto when the daemon runs as root, chosen
+/// the same way as [`BOX_KERNEL_UID`].
+pub const BOX_KERNEL_GID: u32 = 65536 + BOX_GID;
 
 /// The most PTYs one box may hold at once. PTYs are a machine-wide pool: a
 /// devpts instance mounted without a per-instance `max=` draws from the one
