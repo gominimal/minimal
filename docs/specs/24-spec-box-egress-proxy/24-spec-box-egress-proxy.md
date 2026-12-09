@@ -1273,6 +1273,10 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p mfile uses_derives_one_grant_per_service_secret
   <!-- event-driven; a derived grant is a requirement as a declared one is, so every refusal for a grant applies to it. The grant is a broker grant with the scopes and mode of the entry when the secret is a deep module's, and otherwise a store reference to the item whose identifier is the service name, in the default store of `min secret`. The authorities and injection form come from the rule for the item, as for any store reference -->
+  - WHEN the `github` entry derives a grant THE SYSTEM SHALL give the grant `mode = "user"`, whatever the type of the box.
+    tier:   T0
+    verify: cargo nextest run -p mfile github_service_gives_the_derived_grant_its_mode
+    <!-- event-driven; the service supplies the mode, not the Box Type, so a box of the type `box`, which gives a grant no mode, holds a grant it can redeem. A declared grant of the same variable replaces the derived one, so its own `mode` wins -->
   - WHERE `[secrets]` holds a `broker` or `store` entry of the same variable name, THE SYSTEM SHALL derive no grant and still add the hosts of the service.
     tier:   T0
     verify: cargo nextest run -p mfile declared_grant_beats_derived_grant

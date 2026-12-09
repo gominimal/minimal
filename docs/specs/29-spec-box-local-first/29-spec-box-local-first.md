@@ -55,10 +55,18 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p mfile spec_names_project_box_type_and_root
     verify: cargo nextest run -p minimald create_records_the_project_type_its_spec_names
     <!-- owner ruling 2026-12-03, gominimal/minimal#3997 (Karl), pending in gominimal/arch#217 ("Type nouns filter by built-in root"), which amends the architecture's Type nouns paragraph (L482) that filters each noun to boxes of that type: a box of the entry `[boxes.net]` with `type = "netsess"`, which extends `session`, records `netsess`, not `session`. The type nouns match a box by its built-in root (spec 28 BCLI-030), so the record hides nothing from `min session` or `min task`. A record of a built-in type, the only kind an earlier release wrote, is its own root, and BOX-003's migration is unchanged. -->
-  - IF the type that the received spec names has a built-in root other than the creating verb's type, `session` for `min session start` and `task` for `min task run`, THEN THE SYSTEM SHALL refuse the creation with exit 3, naming the spec's type, its root and the verb's type, and file no record.
+  - WHERE the received spec names the built-in type `box` THE SYSTEM SHALL record `box` as the box's `box_type` and report `box` as its root when the box is listed or read.
     tier:   T0
-    verify: cargo nextest run -p minimald create_refuses_a_spec_rooted_at_another_verbs_type
-    <!-- unwanted; the record takes the spec's type, so without the check a `session` create could file a box of the `task` root, or the reverse (gominimal/minimal#4008 review) -->
+    verify: cargo nextest run -p mfile typeless_entry_spec_names_box_type_and_root
+    verify: cargo nextest run -p minimald create_records_box_type_and_root_for_typeless_entry
+  - IF a start's received spec runs a command or sets `io.pty_enabled` to `false`, or a run's received spec sets `io.pty_enabled` to `true`, runs no command, or sets `box.lifetime` to `until_stopped`, THEN THE SYSTEM SHALL refuse the creation with exit 3, naming the attribute that the verb does not admit and, where the other verb admits the spec, the command that creates it, and file no record.
+    tier:   T0
+    verify: cargo nextest run -p minimald create_refuses_a_spec_whose_attributes_break_the_verb
+    verify: cargo nextest run -p minimald verb_attribute_refusal_reply_carries_exit_code
+    <!-- unwanted; the check reads the spec's attributes, never its type, so it holds for every box and a setting carries the difference between a start and a run. A spec stored with no `[execution]` runs the command its root implies, so a run admits a `task` spec from an earlier client. -->
+  - IF a received spec does not set `io.pty_enabled` THEN THE SYSTEM SHALL refuse the creation with exit 3 and file no record.
+    tier:   T0
+    verify: cargo nextest run -p minimald create_refuses_a_spec_whose_attributes_break_the_verb
   - WHERE a box is created on a path that sends the daemon no expanded spec THE SYSTEM SHALL record as its `box_type` the type of the creating verb, `session` for a box created by `min session start` or a bare `min`, and `task` for one created by `min task run`.
     tier:   T0
     verify: cargo nextest run -p minimald legacy_create_path_records_type_from_creating_verb
@@ -291,6 +299,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p minimald restart_takes_resume_refusals_before_it_stops_anything
     <!-- Under BOX-004 only records made before that rule can share a name, so only they can meet the name check (gominimal/arch#187). -->
+    <!-- BOX-001 admits no create of a box without `pty_enabled` whose spec sets `until_stopped`, so the restart of such a box serves a box stored by an earlier release. -->
   - IF a restart's start fails after the restart has stopped the box's processes THEN THE SYSTEM SHALL leave the box `stopped` with the `exited` event its stop recorded (BOX-013), record no `started` event, and fail the restart with the start's error, leaving no other change to the record.
     tier:   T0
     verify: cargo nextest run -p minimald restart_start_failure_leaves_box_stopped_with_its_stop_recorded
@@ -382,6 +391,9 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF an entry name is not DNS-safe, is not unique across the file, or is `self` THEN THE SYSTEM SHALL fail with exit 3 naming the entry.
     tier:   T0
     verify: cargo nextest run -p mfile entry_name_invalid_exit3_names_entry
+  - WHERE a `[boxes.<name>]` entry sets no `type` THE SYSTEM SHALL give it the built-in type `box`, which is its own root and has no defaults and no constraints.
+    tier:   T0
+    verify: cargo nextest run -p mfile typeless_boxes_entry_resolves_to_box_root
 
 - **BOX-048** THE SYSTEM SHALL merge `[defaults]` into every entry and `[defaults.<type>]` into entries of that type, unioning lists and replacing scalars and tables with the more specific layer's, except `env_vars`, which BOX-180 merges by name, and `network`, which merges by key (gominimal/arch#188): each key below `network`, such as `mode`, `egress`, `ingress`, `bep` or `uses`, comes whole from the most specific layer that sets it, and a layer that sets `mode = "none"` clears the `egress`, `ingress` and `uses` that it inherits.
   tier:     T1
@@ -466,6 +478,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T1
     verify: cargo nextest run -p mfile box_type_missing_extends_cycle_or_redefinition_exit3
     property: For every type graph with a missing extends, a cycle, or a built-in name redefinition, resolution fails naming the type, and for a redefinition both definitions.
+    <!-- `box` (BOX-046) is a built-in name, so a `[box_types.box]` is a redefinition. -->
+  - WHERE `minimal.toml` declares `[defaults.box]` THE SYSTEM SHALL read it as the Box Spec's `[box]` table in the defaults of every entry, not as defaults of the type `box`.
+    tier:   T0
+    verify: cargo nextest run -p mfile defaults_box_is_the_box_table_for_every_entry
 
 - **BOX-061** IF the expanded spec, checked as the final step of expansion after BOX-064's command-line override layer, carries a value that its type constrains to a different value THEN THE SYSTEM SHALL fail with exit 3 naming the type, the key and the layer that set the value.
   tier:     T1
@@ -484,18 +500,29 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile pty_enabled_against_built_in_root_exit3
     verify: cargo nextest run -p minimal pty_enabled_against_built_in_root_refused_by_start_and_box_spec
+  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry setting a run command or no `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. `min box spec` SHALL check an entry against the verb its run command selects: a run where the entry sets one, else a start.
+    tier:   T0
+    verify: cargo nextest run -p minimal start_refuses_entry_with_run_command_exit2_hints_box_run
+    verify: cargo nextest run -p minimal start_refuses_entry_without_terminal_exit2
+    verify: cargo nextest run -p minimal run_refuses_entry_without_run_command_exit2
+    verify: cargo nextest run -p minimal run_refuses_until_stopped_entry_exit2
+    verify: cargo nextest run -p minimal box_spec_refuses_what_the_entry_verb_refuses
+    verify: cargo nextest run -p minimal dashboard_create_refuses_an_entry_with_a_run_command
 
 - **BOX-062** THE SYSTEM SHALL never let a type constraint add a package, a port, or an egress entry.
   tier:     T1
   verify:   cargo nextest run -p mfile constraint_never_adds_package_port_or_egress
   property: For every type constraint and expanded spec, the constrained spec's package, port and egress lists are subsets of the unconstrained spec's.
 
-- **BOX-063** THE SYSTEM SHALL expand and validate entries whose type, or whose type's built-in root, is `session` or `task`.
+- **BOX-063** THE SYSTEM SHALL expand and validate entries whose type, or whose type's built-in root, is `session`, `task` or `box`.
   tier:     T0
   verify:   cargo nextest run -p mfile session_and_task_entries_expand_and_validate
   - IF an entry being expanded or created has a type, or a type's built-in root, of `agent`, `service`, `build` or `container-build`, or comes from an `[agents.<name>]` or `[services.<name>]` table, THEN THE SYSTEM SHALL refuse that entry with exit 3 naming the type, and leave the file's other entries usable. The refusal says that a box of that type is not supported yet, for every type but `build`. The `build` refusal says that `min` makes build boxes itself.
     tier:   T0
     verify: cargo nextest run -p mfile other_builtin_type_entry_refused_exit3_other_entries_usable
+  - IF the expanded spec the daemon receives at creation names a type whose built-in root is not `session`, `task` or `box` THEN THE SYSTEM SHALL refuse the creation with exit 3, naming the type and its root, and file no record, whatever client sent the spec.
+    tier:   T0
+    verify: cargo nextest run -p minimald create_refuses_a_spec_built_on_an_unsupported_root
 
 - **BOX-209** WHEN a package is built for a box THE SYSTEM SHALL derive the Box Spec of a box of the `build` type from the Package Build Spec: its type `build`, its parent the requesting box, no PTY, `lifetime = "until_complete"`, `exec_enabled = false`, `loadout_mode = "sealed"`, no hooks, its packages the build's declared dependencies, and its egress as NET-167, NET-168 or NET-169 gives it.
   tier:     T0
@@ -697,12 +724,12 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald a_task_launch_mounts_its_tasks_own_patch_table
     verify: cargo nextest run -p minimald a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does
     <!-- event-driven; interim, beside BCLI's refusal of a type's `env_vars` and `patches` for a task: a task takes both from its own entry table, and the stored spec does not carry the task's patches, so the box host reads the table from the box's copy of the file. Anything in the box can edit that copy, and no policy judged it, so the host mounts only paths under the box's home. The launch decides from the run entrypoint, never from the Box Type -->
-  - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 2 before it creates a box. The refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it, and give `min box start <entry>` as the command that starts the entry. It SHALL then offer only a change to `minimal.toml` that clears the refusal.
+  - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 2 before it creates a box. The refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it. It SHALL offer only a change to `minimal.toml` that clears the refusal.
     tier:   T0
     verify: cargo nextest run -p minimal task_run_refuses_a_lifetime_other_than_until_complete
     verify: cargo nextest run -p minimal task_run_takes_an_unset_or_until_complete_lifetime
     verify: cargo nextest run -p minimal task_run_with_another_lifetime_creates_no_box
-    <!-- unwanted; the architecture's `min box run` paragraph refuses a run of an entry that `run` cannot take with exit 2 and a hint naming `min box start`, the verb that creates such a box. A run ends with its command, and the box host ends a box with its command only under `until_complete` (BOX-038). A run's spec comes from the whole expansion, so `[defaults]`, `[defaults.<type>]` or a type's defaults can give a task another lifetime, and its box would outlive the command the run waits for. Setting `until_complete` in the entry's own table always clears the refusal, because every other layer of the file ranks under the entry. Removing the key from the named table clears it only when no other layer sets another lifetime -->
+    <!-- unwanted; the architecture's `min box run` paragraph refuses a run of an entry that `run` cannot take with exit 2. The refusal names no `min box start`, because a start refuses an entry that sets a run command (BOX-160), so the hint would lead to a second refusal. The run's attribute check (BOX-160) gives this refusal, so one rule and one text cover the lifetime. A run ends with its command, and the box host ends a box with its command only under `until_complete` (BOX-038). A run's spec comes from the whole expansion, so `[defaults]`, `[defaults.<type>]` or a type's defaults can give a task another lifetime, and its box would outlive the command the run waits for. Setting `until_complete` in the entry's own table always clears the refusal, because every other layer of the file ranks under the entry. Removing the key from the named table clears it only when no other layer sets another lifetime -->
 
 - **BOX-168** THE SYSTEM SHALL supply `loadout_mode = "open"` as the type default of the `session` built-in root.
   tier:     T0
@@ -712,6 +739,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p mfile builtin_roots_default_loadout_mode
   <!-- the architecture's shipped-types table; the agent, service, build and container-build defaults stay with gominimal/inbox#678, which defines those types (BOX-063) -->
+  - WHERE an entry's type is built on `box`, which supplies no defaults (BOX-046), and no layer up to and including the entry sets `loadout_mode` THE SYSTEM SHALL treat the box as sealed.
+    tier:   T0
+    verify: cargo nextest run -p mfile box_entry_without_loadout_mode_is_sealed
+    verify: cargo nextest run -p mfile builtin_roots_default_loadout_mode
 
 - **BOX-170** THE SYSTEM SHALL decide whether to apply a selected loadout from the `loadout_mode` that BOX-064's layers up to and including the entry set, whatever the box's type name.
   tier:     T0
@@ -843,9 +874,14 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHEN an entry is expanded THE SYSTEM SHALL resolve each `[secrets]` reference with `source = "store"` to its authorities and injection form from the client's `[secret-store-rules]`, never from the project file, and write them into that reference's entry in the expanded spec as `authorities` and `inject`, so the daemon computes the projection's `secret_grants` from the spec it received.
     tier:   T0
     verify: cargo nextest run -p mfile store_reference_authorities_and_inject_written_into_spec
-  - WHEN an entry is expanded THE SYSTEM SHALL fill, before the projection is canonicalised, each `github:*` grant in `secret_grants` that omits `mode` from the resolved type's `github_token_mode` (for the built-ins, `user` for `session`, `agent` and `task`, and `installation` for `service`, `build` and `container-build`), an omitted `network.quic443` with `auto`, and an omitted `bep.steering` with `dns`, so the digest binds the effective values.
+  - WHEN an entry is expanded THE SYSTEM SHALL fill, before the projection is canonicalised, each `github:*` grant in `secret_grants` that omits `mode` from the resolved type's `github_token_mode` (for the built-ins, `user` for `session`, `agent` and `task`, `installation` for `service`, `build` and `container-build`, and none for `box`; a grant that a service of `network.uses` derives carries the service's own `mode`, BEP-103), an omitted `network.quic443` with `auto`, and an omitted `bep.steering` with `dns`, so the digest binds the effective values.
     tier:   T0
     verify: cargo nextest run -p mfile expansion_fills_token_mode_quic443_steering_before_digest
+    verify: cargo nextest run -p mfile box_root_fills_no_token_mode
+  - IF an entry of the built-in root `box` declares a `github:*` grant with no `mode` THEN THE SYSTEM SHALL refuse the expansion with exit 3. The refusal SHALL name the grant and the layer that declares it, and say to set `mode` on it.
+    tier:   T0
+    verify: cargo nextest run -p mfile box_root_refuses_github_grant_without_mode
+    <!-- unwanted; the type `box` supplies no defaults, so it has no token mode to fill, and a grant stored with no `mode` cannot be redeemed. A grant that `network.uses` derives is not declared by a layer, and carries the service's `mode` -->
 
 - **BOX-072** IF the client's and the daemon's projection digests differ THEN THE SYSTEM SHALL refuse creation.
   tier:     T1
@@ -1131,7 +1167,6 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 - Organization Box Types: resolving a type from an organization registry, and refusing a project type that redefines an organization type's name: the Gatehouse directory work, gominimal/inbox#579. Until it lands, BOX-059 resolves only built-in and project types, and `type.source` in the projection (BOX-071) is `builtin` or `project`.
 - `[network] vpn_network_names`, which this spec accepts and carries but does not enforce, warned of at creation (BOX-076): the mesh spec MRF (gominimal/minimal#1420).
 - Spec sections that the architecture defines and BOX-076 refuses as not supported yet, until their owners implement them: `[[file_imports]]`, whose copy at creation stays with gominimal/arch#163 and whose schema validation the Agent Box epic gominimal/inbox#678 owns; `[[github_imports]]`, gominimal/minimal#4072 (the clone is the broker's creation-time mint under Gatehouse §6.3); `[otel]`, the observability epic gominimal/inbox#515 and the Agent Box epic gominimal/inbox#678's telemetry receiver; `[nesting]`, gominimal/inbox#568; and `volumes`, `docs/specs/27-spec-box-volumes`. The refusal also covers `github_token_mode`, gominimal/minimal#4073; the `io.*_mimetype` keys, gominimal/minimal#4074; `install.raw_packages`, gominimal/minimal#4075; and an entry's `[params]`, gominimal/arch#100. Each key leaves the not-supported-yet list when its feature ships. `[[file_exports]]` is no longer on this list: BOX-185 to BOX-204 copy it, and its schema validation stays with gominimal/inbox#678. A project's `[secret-store-rules]`, `[package-file-rules]` and `[loadout-file-rules]` are not carried: BOX-076 leaves them out with a warning, as BEP-037 does for the first.
-- A session entry's task action keys, such as `exec`, `bash` and `echo`: BOX-076 accepts them on every entry, and a session ignores them, because its first process is its login shell. Refusing them on a session-rooted entry, because the root's constraints leave a session no run command, is gominimal/minimal#4069.
 - A Box Type's `constraints` naming a key that no entry may set, such as `restart`: BOX-156 resolves such a constraint, and it constrains nothing. Refusing it is gominimal/minimal#4070.
 - Nesting, the `local-box` provider, and running `min` inside a box, including `min box spec self` and the project name of a root that is a box's own copy of its project: gominimal/inbox#568.
 - Memory and resource declaration, admission, the per-box cgroup limit, OOM handling and `enforced`/`advisory` reporting (epic story S15): the resources spec (gominimal/inbox#698; BRES), written from that epic. BOX-076 refuses `[machine]` and `on_oom` as not supported yet until it lands.
@@ -1174,7 +1209,7 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 
 **A rename cannot collide, and ambiguity across hosts is refused.** The owner decided on 2026-09-28 that a rename to a name another box on the same host has, running or stopped, or to `self`, is refused with exit 2 naming that box (BOX-010), which is what makes BOX-004's per-host uniqueness hold over rename; and that BOX-005 resolves per host, refusing with exit 2 and a candidate list when running boxes of the name sit on more than one host, the architecture's Addressing rule and the path BCLI-002 renders. Since the box-names amendment (2026-11-23), a rename to a name another box on the host has, in any state, is refused with exit 2, and a rename to `self` or to any other name that breaks a rule of BOX-007 is refused with exit 3 before the name is tested against other boxes (BOX-010). The alternatives were letting a rename make two running boxes share a name, which leaves resolution ambiguous on one host, and letting resolution pick one of two hosts' running boxes silently. An unqualified name that matches a box on more than one host, in any state, is refused with exit 2 and a list of candidates (BOX-005), because the architecture's Addressing makes any unqualified ambiguous name an error listing the candidates (gominimal/arch#187); picking the most recent creation across hosts was the alternative, rejected because a stock Linux install has both local hosts present and the pick would depend on timing the developer cannot see.
 
-**Resume here restarts processes; enrolled identity is Gatehouse's.** BOX-025 and BOX-030 restart a stopped or exited box's processes from its stored spec, and refuse that for a box without `pty_enabled`. A box without `pty_enabled` whose spec sets `lifetime = "until_stopped"` restarts through BOX-176, and any other box's restart is a new `run`. Under an identity plane, re-establishing a box's identity after a stop or a host resume is Gatehouse §6.3.3's, for any box including a non-PTY one; it composes with this rather than contradicting it, and on an un-enrolled host there is no identity to re-establish.
+**Resume here restarts processes; enrolled identity is Gatehouse's.** BOX-025 and BOX-030 restart a stopped or exited box's processes from its stored spec, and refuse that for a box without `pty_enabled`. A box without `pty_enabled` whose spec sets `lifetime = "until_stopped"` restarts through BOX-176, and any other box's restart is a new `run`. No verb creates such a box now (BOX-001), so that path serves boxes an earlier release stored. Under an identity plane, re-establishing a box's identity after a stop or a host resume is Gatehouse §6.3.3's, for any box including a non-PTY one; it composes with this rather than contradicting it, and on an un-enrolled host there is no identity to re-establish.
 
 **An `until_stopped` box restarts from its stored spec, as a resume does.** Decided on 2026-11-09 (gominimal/minimal#2761): BCLI-074's `min box restart` needs a daemon operation for a box whose spec sets `lifetime = "until_stopped"`, which BOX-030 does not resume unless it sets `pty_enabled`. A restart stops the box's processes as a stop does if they run, then starts them from the creation-time spec and the retained filesystem under the same id and name (BOX-176). It takes a resume's refusals in a resume's order, except BOX-030's PTY check, which would refuse the very box a restart is for. It runs a resume's hooks (BOX-177), and records the existing `exited`, `exec_exited` and `started` events (BOX-178), so a restart and a resume cannot drift apart and a reader of the events needs no new case. A box with any other lifetime is refused with exit 2, because a box that runs to completion gets a new run instead. The alternatives were a `restarted` event, rejected because the `exited` and `started` pair already records both halves, and running `on_activate` on every restart, rejected because `hooks_on_resume` already lets an entry ask for that. A restart is an operation a client asks for. The `[execution] restart` policy, which restarts a box by itself, stays with the Agent Box epic under Non-goals.
 
@@ -1249,6 +1284,8 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 **A value names the principal that set it.** Decided on 2026-12-01. A loadout can now set reach as well as packages. A person needs to know which project or loadout supplied a value, and not only which layer. BOX-161 names the layer. BOX-179 names the declarer of a hook and nothing else. BOX-238 adds the principal for every value. The options for the project were its root path, its name, or the loadout name only. The author chose the root path. It matches the project identity a box records (BOX-001), and it keeps the host path outside the stored bytes (BOX-065). A name does not say which project, because projects can share a name. The loadout name alone answers nothing about the project. For `[upstream]` and the defaults of a built-in Box Type, the options were the layer name with no principal, the project root, or no field. The author chose the layer name with no principal, because no project set those values.
 
 **Generality:** the principal belongs to the layer model, so it applies to any new layer or Box Type. A layer with no project or loadout reports no principal.
+
+**An entry with no type is a `box`, admitted by its attributes.** A `[boxes.<name>]` entry without a `type` resolves to the built-in type `box`. That type is its own root, without defaults or constraints (BOX-046). A start or a run admits a box by the attributes of its spec (BOX-001, BOX-160). A start makes a box that has a terminal and runs its shell, and a run makes one without a terminal that runs a command until it completes. The naming rule makes a setting, rather than the type's name, mark the difference between two boxes. The client refuses a mismatch with exit 2, as a usage error, before it creates anything. The daemon refuses it again with exit 3, since any socket client can send a spec. The daemon also refuses a root that this release does not create boxes of (BOX-063), because otherwise only the client checks that. The type nouns still narrow by root, so `min session` and `min task` neither list nor create a `box` box. Only `min box` and `min ls` show one. For now, the client's spec constructors set the terminal and the entrypoint from the verb. The verb check makes those values the entry's own until one constructor builds the spec from the attributes. The other option kept admission by root and gave `box` a default verb. This spec rejects it, because it puts back the branching on the type that the naming rule removes.
 
 ## Security considerations
 

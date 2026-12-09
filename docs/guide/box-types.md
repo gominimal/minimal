@@ -84,7 +84,8 @@ its chain:
 | Root | Starts with |
 |---|---|
 | `session` | `min session start <entry>` or `min box start <entry>` |
-| `task` | `min task run <entry>` or `min box start <entry>` |
+| `task` | `min task run <entry>` or `min box run <entry>` |
+| `box` | `min box start <entry>` with `pty_enabled = true`, or `min box run <entry>` with an action key such as `bash` |
 
 An entry of a type whose root is `task` sets its `env_vars` and `patches`
 itself. If the type's `defaults` set either key, `min task run` refuses the
