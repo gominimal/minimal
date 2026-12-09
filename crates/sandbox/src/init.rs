@@ -93,9 +93,16 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
     let program = unsafe { libc::fork() };
     if program <= 0 {
         // The program, or a failed fork that runs it as the first process:
-        // the mask it had, and the default actions back for what it execs.
-        // SAFETY: restoring the mask saved above.
-        unsafe { libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+        // the default actions back while the signals are still blocked, so
+        // one that arrives before the exec is not swallowed by `forward`,
+        // then the mask it had.
+        // SAFETY: setting default actions and restoring the mask saved above.
+        unsafe {
+            for signal in FORWARDED {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+        }
         return;
     }
     PROGRAM.store(program, Ordering::SeqCst);
@@ -278,12 +285,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         // The init holds none of the standard streams, so the program's
-        // pipes close when the program closes them.
-        for fd in 0..3 {
+        // pipes close when the program closes them. It closes them just
+        // after the fork, so wait for that.
+        let streams_open =
+            || (0..3).any(|fd| std::path::Path::new(&format!("/proc/{init}/fd/{fd}")).exists());
+        let closing = Instant::now();
+        while streams_open() {
             assert!(
-                !std::path::Path::new(&format!("/proc/{init}/fd/{fd}")).exists(),
-                "the init closed fd {fd}"
+                closing.elapsed() < Duration::from_secs(10),
+                "the init closed fds 0, 1 and 2"
             );
+            std::thread::sleep(Duration::from_millis(10));
         }
         let started = Instant::now();
         // SAFETY: `init` is this test's own child.

@@ -175,6 +175,16 @@ impl<C: Channel> Sandbox<C> {
         self.base_dir.join("run").join(name)
     }
 
+    /// Where, on the daemon's side, the init a program runs under
+    /// ([`Container::run_program_under_init`]) reports that a signal ended
+    /// the program (#4174): `signal <n>` and a newline, or nothing when the
+    /// program exited by itself. It is in the box's `/run`, which the box
+    /// and the daemon share. Each launch truncates it.
+    #[must_use]
+    pub fn init_end_report_path(&self) -> PathBuf {
+        self.base_dir.join("run").join(INIT_END_NAME)
+    }
+
     /// Holds the program of every command `container` spawns at a start gate:
     /// the command's pre-exec closure builds the whole box — namespaces,
     /// classifier placement, credentials, seal — and then waits, before it
@@ -193,16 +203,6 @@ impl<C: Channel> Sandbox<C> {
     /// Each call makes a FIFO of its own, so two gates on one sandbox never
     /// share one: a container's commands wait at the gate its own call
     /// returned, and releasing one gate starts no other container's program.
-    /// Where, on the daemon's side, the init a program runs under
-    /// ([`Container::run_program_under_init`]) reports that a signal ended
-    /// the program (#4174): `signal <n>` and a newline, or nothing when the
-    /// program exited by itself. It is in the box's `/run`, which the box
-    /// and the daemon share. Each launch truncates it.
-    #[must_use]
-    pub fn init_end_report_path(&self) -> PathBuf {
-        self.base_dir.join("run").join(INIT_END_NAME)
-    }
-
     #[cfg(target_os = "linux")]
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn hold_start(&self, container: &mut Container) -> Result<StartGate, Error> {
@@ -1917,11 +1917,11 @@ fn exec_box_program(
     // the box uid cannot open. Waited on only after the seal is in, the last
     // step before the exec.
     let start_gate = start_gate.and_then(open_start_gate);
-    // The init's report (#4174), opened here for the same reason: the box
-    // uid cannot open a file in the daemon-owned `/run` once the
-    // credentials drop. Close-on-exec, so the program never holds it. A box
-    // that cannot open it still runs, and its stop records the init's exit
-    // code, as without the report.
+    // The init's report (#4174), opened here, while the box still holds its
+    // user namespace's root. Close-on-exec, so the program never holds it.
+    // The program can still replace the file in `/run`, so the daemon reads
+    // it as untrusted input. A box that cannot open it still runs, and its
+    // stop records the init's exit code, as without the report.
     let init_end = if pid1_init {
         open_init_end_report()
     } else {
@@ -2454,7 +2454,7 @@ fn open_init_end_report() -> Option<std::os::fd::OwnedFd> {
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(Path::new("/run").join(INIT_END_NAME))
         .ok()
         .map(std::os::fd::OwnedFd::from)

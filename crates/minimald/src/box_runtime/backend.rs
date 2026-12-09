@@ -255,14 +255,32 @@ pub(super) fn with_init_report(reason: ExitReason, signal: Option<i32>) -> ExitR
 /// The signal the box's init reported in `path`: `signal <n>`. `None` when
 /// the file is missing or empty, as it is for a program that exited by
 /// itself.
+///
+/// The file is in the box's `/run`, which the box's program can write, so
+/// it is read as untrusted input: a symbolic link is not followed, the open
+/// does not wait on a FIFO, anything but a regular file is refused, and at
+/// most [`INIT_END_REPORT_MAX`] bytes are read.
 pub(super) fn read_init_end_signal(path: &std::path::Path) -> Option<i32> {
-    std::fs::read_to_string(path)
-        .ok()?
-        .trim()
-        .strip_prefix("signal ")?
-        .parse()
-        .ok()
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut report = String::new();
+    file.take(INIT_END_REPORT_MAX)
+        .read_to_string(&mut report)
+        .ok()?;
+    report.trim().strip_prefix("signal ")?.parse().ok()
 }
+
+/// The most of the init's report the daemon reads: `signal <n>` and a
+/// newline fit with room to spare.
+const INIT_END_REPORT_MAX: u64 = 32;
 
 /// The name of signal `signal`, such as `SIGTERM`, else its number.
 fn signal_name(signal: i32) -> String {

@@ -10374,3 +10374,39 @@ fn the_init_report_turns_a_128_plus_n_exit_into_the_signal() {
     std::fs::write(&report, "signal 15\n").unwrap();
     assert_eq!(read_init_end_signal(&report), Some(15));
 }
+
+/// The report is in the box's `/run`, which the box's program can write.
+/// The daemon reads it as untrusted input: a FIFO with no writer does not
+/// block it, a symbolic link is not followed, and a device such as an
+/// endless `/dev/zero` is not read.
+#[test]
+fn the_init_report_reader_refuses_what_a_box_could_plant() {
+    use super::backend::read_init_end_signal;
+    let dir = tempfile::tempdir().unwrap();
+
+    let fifo = dir.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let (done, read) = std::sync::mpsc::channel();
+    let reader = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(read_init_end_signal(&reader));
+    });
+    assert_eq!(
+        read.recv_timeout(std::time::Duration::from_secs(5)),
+        Ok(None),
+        "a FIFO with no writer neither blocks the read nor reads as a report"
+    );
+
+    let target = dir.path().join("target");
+    std::fs::write(&target, "signal 15\n").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(read_init_end_signal(&link), None, "a symbolic link");
+
+    // An endless device: not a regular file, and never read as a report.
+    assert_eq!(
+        read_init_end_signal(std::path::Path::new("/dev/zero")),
+        None,
+        "a device"
+    );
+}
