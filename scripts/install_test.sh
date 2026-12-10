@@ -2351,7 +2351,10 @@ case_closing_card_lists_the_origin() {
 case_preview_install() {
     H_PV="$root/hpreview"; mkdir -p "$H_PV"
     printf 'v1\n' >"$mock/preview"
+    # The line that names the target prints only with -v (R10.2).
+    VERBOSE=1
     run preview "$H_PV" preview
+    VERBOSE=
     check 0 "$rc" "an install from preview exits 0"
     want_ok "an install from preview resolves the preview pointer (R2.1)" grep -q "target 'preview'" "$OUT"
     _im="$H_PV/xdg-state/minimal/install.toml"
