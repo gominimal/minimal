@@ -76,17 +76,12 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
     if args.output.is_none()
         && let Some(name) = shown.record.name.as_deref()
     {
-        details.name_shared = match super::list::list_box_records(&mut client, None).await {
-            Ok(listing) => listing
-                .iter()
-                .any(|entry| entry.box_id != id && entry.name.as_deref() == Some(name)),
-            // Unknown, so the id, which always reaches this box.
-            Err(error) => {
-                tracing::debug!(verb = "box show", box_id = %id, "the records were not listed: {error:#}");
-                true
-            }
-        };
-        details.entry_named_alike = crate::cmd::box_spec::spec_name_reaches_no_box(global, name);
+        // A name that another box on any local host holds, or that a host
+        // that does not answer could hold, refuses as ambiguous, so the
+        // commands name the box by its id. Unknown counts as shared.
+        details.name_shared = name_reaches_another_box_on_local_hosts(global, id, name).await;
+        details.entry_named_alike =
+            crate::cmd::box_spec::spec_name_reaches_no_box_off_executor(global, name).await;
     }
     tracing::info!(verb = "box show", box_id = %id, outcome = "ok", host = %host.host);
     let home = super::list::home();
@@ -138,8 +133,9 @@ pub(crate) struct ShowDetails {
     /// Whether the host stores the spec the box was created with. `None`
     /// when the host did not answer.
     pub(crate) spec_stored: Option<bool>,
-    /// Another box on the host has this box's name, so the next-step
-    /// commands name the box by its id, which reaches only this box.
+    /// Another box on a local host has this box's name, or a host did not
+    /// answer, so the next-step commands name the box by its id, which
+    /// reaches only this box.
     pub(crate) name_shared: bool,
     /// An entry of the project here has the box's name, so `min box spec`
     /// names the box by its id: given the name, it shows the entry.

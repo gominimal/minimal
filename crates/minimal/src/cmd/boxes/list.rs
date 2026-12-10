@@ -44,6 +44,7 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
     // The filter keeps rows, so a running build box matches as a row of
     // its own (BCLI-026, NET-171).
     let rows = filter.rows(&listed);
+    let wide = box_list_wide_command(scoped, &filter);
     tracing::info!(verb = "box list", outcome = "ok", boxes = rows.len());
     let mut out = std::io::stdout().lock();
     match args.output() {
@@ -62,17 +63,26 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
             scoped,
             BoxListView::of(args.output()),
             home().as_deref(),
-            &stdout_look(
-                if scoped {
-                    "min box list -o wide"
-                } else {
-                    "min box list --all -o wide"
-                },
-                scope.clone().or_else(|| current_project(global)),
-            ),
+            &stdout_look(&wide, scope.clone().or_else(|| current_project(global))),
         )?,
     }
     Ok(())
+}
+
+/// The command the footer of a `min box list` table names for the wide
+/// view. It keeps `--type` and the resolved `--parent`, so it lists the
+/// same boxes as the table it follows.
+pub(crate) fn box_list_wide_command(scoped: bool, filter: &BoxListFilter<'_>) -> String {
+    let all = if scoped { "" } else { " --all" };
+    let box_type = filter
+        .box_type
+        .map(|box_type| format!(" --type {box_type}"))
+        .unwrap_or_default();
+    let parent = filter
+        .parent
+        .map(|box_id| format!(" --parent {box_id}"))
+        .unwrap_or_default();
+    format!("min box list{all}{box_type}{parent} -o wide")
 }
 
 /// The boxes `hosts` hold in `scope`, every project's when it is `None`,
@@ -1287,6 +1297,38 @@ mod tests {
 
     // BCLI-026: `min box list --type task` keeps the task boxes and drops
     // the boxes of every other type, and a record with no type.
+    /// gominimal/minimal#4006: the wide command the `min box list` footer
+    /// names keeps `--type` and the resolved `--parent`, so it lists the
+    /// same boxes as the table. With neither flag it is unchanged.
+    #[test]
+    fn box_list_footer_keeps_the_type_and_the_parent() {
+        let id = boxes::SessionId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        let filtered = BoxListFilter {
+            box_type: Some("task"),
+            parent: Some(id),
+        };
+        assert_eq!(
+            super::box_list_wide_command(false, &filtered),
+            format!("min box list --all --type task --parent {id} -o wide")
+        );
+        let typed = BoxListFilter {
+            box_type: Some("task"),
+            parent: None,
+        };
+        assert_eq!(
+            super::box_list_wide_command(true, &typed),
+            "min box list --type task -o wide"
+        );
+        assert_eq!(
+            super::box_list_wide_command(true, &BoxListFilter::default()),
+            "min box list -o wide"
+        );
+        assert_eq!(
+            super::box_list_wide_command(false, &BoxListFilter::default()),
+            "min box list --all -o wide"
+        );
+    }
+
     #[test]
     fn box_list_type_keeps_that_box_type() {
         let task = entry(

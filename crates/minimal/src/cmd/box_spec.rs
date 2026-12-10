@@ -292,6 +292,17 @@ impl std::fmt::Display for SpecFileInvalid {
 
 impl std::error::Error for SpecFileInvalid {}
 
+/// [`spec_name_reaches_no_box`] on a blocking thread, so reading the
+/// project file does not block the async executor. A lookup that does not
+/// finish counts as yes, so the command names the box by its id.
+pub(crate) async fn spec_name_reaches_no_box_off_executor(global: &GlobalArgs, name: &str) -> bool {
+    let global = global.clone();
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || spec_name_reaches_no_box(&global, &name))
+        .await
+        .unwrap_or(true)
+}
+
 /// Whether `min box spec <name>`, run here, would not read the stored spec
 /// of the box named `name`: an entry of the project here has that name, so
 /// the command shows the entry (BCLI-022), or the project file here does not
@@ -2895,5 +2906,24 @@ mod tests {
                 .unwrap()
                 .ends_with("# Infrastructure CAs: none.\n")
         );
+    }
+
+    /// gominimal/minimal#4006: the lookup runs off the async executor. An
+    /// entry of the project with the box's name, or a project file that
+    /// does not load, sends `min box show` to the id. Any other name
+    /// reaches the box.
+    #[tokio::test]
+    async fn spec_name_lookup_runs_off_the_executor() {
+        let project = tempfile::tempdir().expect("tempdir");
+        std::fs::write(project.path().join(mfile::MFILE_NAME), b"[sessions.web]\n")
+            .expect("writes");
+        let global = GlobalArgs {
+            repo_dir: Some(project.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(spec_name_reaches_no_box_off_executor(&global, "web").await);
+        assert!(!spec_name_reaches_no_box_off_executor(&global, "api").await);
+        std::fs::write(project.path().join(mfile::MFILE_NAME), b"[sessions.web\n").expect("writes");
+        assert!(spec_name_reaches_no_box_off_executor(&global, "api").await);
     }
 }

@@ -86,20 +86,22 @@ impl Rendered for EventRow {
 pub(crate) struct EventText {
     /// The box the heading names: the box, or the parent under `--parent`.
     pub(crate) name: String,
-    /// The boxes whose entrypoint is a shell, a session box's, by the name
-    /// their lines carry.
-    pub(crate) shells: std::collections::HashSet<String>,
+    /// The boxes whose entrypoint is a shell, a session box's, by id, so a
+    /// rename keeps them.
+    pub(crate) shells: std::collections::HashSet<boxes::BoxId>,
     pub(crate) style: crate::human_output::Style,
     /// Whether a follow says on stderr when it waits for new events.
     pub(crate) waiting: bool,
     day: Option<chrono::NaiveDate>,
-    started: std::collections::HashSet<String>,
+    /// The boxes that have started once, by id, so a later start reads
+    /// `started again` across a rename.
+    started: std::collections::HashSet<boxes::BoxId>,
 }
 
 impl EventText {
     pub(crate) fn new(
         name: String,
-        shells: std::collections::HashSet<String>,
+        shells: std::collections::HashSet<boxes::BoxId>,
         style: crate::human_output::Style,
     ) -> Self {
         Self {
@@ -113,7 +115,8 @@ impl EventText {
     }
 
     /// Writes `event` of the box `label` names, with the label on the line
-    /// when `labelled`.
+    /// when `labelled`. What the text knows of the box is keyed by the
+    /// event's box id, so a rename keeps it whatever the label says.
     pub(crate) fn write(
         &mut self,
         out: &mut dyn std::io::Write,
@@ -141,19 +144,9 @@ impl EventText {
             self.day = day.or(Some(chrono::NaiveDate::MIN));
         }
         let again = event.kind == boxes::events::BoxEventType::Started
-            && !self.started.insert(label.to_owned());
-        let shell = self.shells.contains(label);
+            && !self.started.insert(event.box_id);
+        let shell = self.shells.contains(&event.box_id);
         let line = event_line(event, labelled.then_some(label), shell, again);
-        // A follow labels a renamed child's later events with its new name,
-        // so what this text knows of the child moves to that name.
-        if let Some(new_name) = renamed_to(event) {
-            if self.shells.remove(label) {
-                self.shells.insert(new_name.to_owned());
-            }
-            if self.started.remove(label) {
-                self.started.insert(new_name.to_owned());
-            }
-        }
         writeln!(out, "{line}")
     }
 
@@ -164,7 +157,9 @@ impl EventText {
 }
 
 /// `  <HH:MM:SS>  [<label>  ]<what happened>`: the event's time in local
-/// time and [`event_words`].
+/// time and [`event_words`]. A rename's line names the box by the name the
+/// event records it had, so a label read after the rename does not print
+/// `api  renamed to api`.
 fn event_line(
     event: &boxes::events::BoxEvent,
     label: Option<&str>,
@@ -183,7 +178,7 @@ fn event_line(
             },
         );
     let mut line = format!("  {time}  ");
-    if let Some(label) = label {
+    if let Some(label) = label.map(|label| renamed_from(event).unwrap_or(label)) {
         line.push_str(&crate::human_output::escape_controls(label));
         line.push_str("  ");
     }
@@ -503,7 +498,7 @@ pub(crate) async fn box_events_on_hosts_in(
                     .iter()
                     .any(|entry| entry.box_id == *id && entry.is_of_type_noun("session"))
             })
-            .map(|(_, label)| label.clone())
+            .map(|(id, _)| *id)
             .collect();
         let mut text = EventText::new(name, shells, style);
         text.waiting = waiting;
@@ -953,6 +948,19 @@ fn renamed_to(event: &boxes::events::BoxEvent) -> Option<&str> {
         .and_then(serde_json_lenient::Value::as_str)
 }
 
+/// The name a `renamed` event records its box had, or `None` for any other
+/// event and for a box that had no name.
+fn renamed_from(event: &boxes::events::BoxEvent) -> Option<&str> {
+    if event.kind != boxes::events::BoxEventType::Renamed {
+        return None;
+    }
+    event
+        .data
+        .get("old_name")
+        .and_then(serde_json_lenient::Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
 /// How long a follow's stream is quiet before the follow says it waits.
 const CAUGHT_UP: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -972,8 +980,12 @@ async fn read_stream<L: EventLines>(
     tx: tokio::sync::mpsc::Sender<Next>,
     mut first: Option<(boxes::BoxId, FirstUpdate)>,
 ) {
+    // The address an error's command names the box by: the label it
+    // started with, then the box's id once it is renamed, because the old
+    // name no longer reaches it and the new one can reach another box.
+    let mut address = label.clone();
     loop {
-        let next = next_event(&label, &mut lines).await;
+        let next = next_event(&address, &mut lines).await;
         if let Some((id, watch)) = first.take() {
             if let Err(e) = next {
                 let _ = watch.send((id, Err(e)));
@@ -985,15 +997,16 @@ async fn read_stream<L: EventLines>(
         // The rename's own line keeps the old name, and every later line
         // names the box by its new one, as a fresh read would.
         let renamed = match &next {
-            Ok(Some(event)) => renamed_to(event).map(str::to_owned),
+            Ok(Some(event)) => renamed_to(event).map(|name| (name.to_owned(), event.box_id)),
             _ => None,
         };
         let next = next.map(|event| event.map(|event| (label.clone(), event)));
         if tx.send(next).await.is_err() || end {
             return;
         }
-        if let Some(new_name) = renamed {
+        if let Some((new_name, box_id)) = renamed {
             label = new_name;
+            address = box_id.to_string();
         }
     }
 }
@@ -1261,7 +1274,7 @@ mod text_tests {
     fn rendered(style: crate::human_output::Style) -> String {
         let mut text = EventText::new(
             "ux-proj".to_owned(),
-            std::iter::once("ux-proj".to_owned()).collect(),
+            std::iter::once(session_events()[0].box_id).collect(),
             style,
         );
         let mut out = Vec::new();
@@ -1315,6 +1328,75 @@ mod text_tests {
                 true, true
             ))),
             "{dim}waiting for new events (ctrl-c to stop)…{/dim}"
+        );
+    }
+
+    /// gominimal/minimal#4211: a replay labels every line of a child with
+    /// the name it has now. What the text knows of the box is keyed by its
+    /// id, so after two renames a later start still reads `started again`
+    /// and its shell's exit `shell exited`. Each rename's line names the box
+    /// by the name the event records it had.
+    #[test]
+    fn box_events_text_keeps_the_box_across_renames() {
+        let id = boxes::BoxId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        let event = |ts: u64, kind, data: serde_json_lenient::Value| boxes::events::BoxEvent {
+            box_id: id,
+            parent: None,
+            ts,
+            kind,
+            data: data.as_object().cloned().unwrap_or_default(),
+        };
+        use boxes::events::BoxEventType as T;
+        let at = 1_765_317_846_000;
+        let events = [
+            event(at, T::Started, serde_json_lenient::json!({})),
+            event(
+                at + 1_000,
+                T::Renamed,
+                serde_json_lenient::json!({"old_name": "web", "new_name": "api"}),
+            ),
+            event(
+                at + 2_000,
+                T::Renamed,
+                serde_json_lenient::json!({"old_name": "api", "new_name": "db"}),
+            ),
+            event(
+                at + 3_000,
+                T::Exited,
+                serde_json_lenient::json!({"reason": "exit", "exit_code": 0}),
+            ),
+            event(at + 4_000, T::Started, serde_json_lenient::json!({})),
+        ];
+        let mut text = EventText::new(
+            "lead".to_owned(),
+            std::iter::once(id).collect(),
+            crate::human_output::Style::plain(),
+        );
+        let mut out = Vec::new();
+        for event in &events {
+            text.write(&mut out, "db", event, true).unwrap();
+        }
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<String> = out
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.split_whitespace()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "db started",
+                "web renamed to api",
+                "api renamed to db",
+                "db shell exited (code 0)",
+                "db started again",
+            ],
+            "{out}"
         );
     }
 

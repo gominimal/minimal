@@ -11683,6 +11683,44 @@ fn box_address_accepts_id_name_and_qualified() {
     );
 }
 
+/// gominimal/minimal#4006: `min box show` names the box by its name in
+/// its next-step commands only when that name reaches it over every local
+/// host. A box of that name on another host, or a host that did not
+/// answer, makes the name ambiguous, so the commands use the id.
+#[test]
+fn box_show_name_checks_every_host() {
+    let alpha = address_host(LOCAL_MINVMD_PROVIDER, "alpha.local-minvmd0", true);
+    let beta = address_host(LOCAL_MINVMD_PROVIDER, "beta.local-minvmd0", false);
+    let web = address_entry("0199f000-0000-7000-8000-000000000001", "web", "running");
+    let db = address_entry("0199f100-0000-7000-8000-000000000002", "db", "exited");
+    let web_beta = address_entry("0199f200-0000-7000-8000-000000000003", "Web", "stopped");
+    // The name is this box's alone.
+    let alone = [
+        answered(alpha.clone(), vec![web.clone()]),
+        answered(beta.clone(), vec![db.clone()]),
+    ];
+    assert!(!name_reaches_another_box(&alone, web.box_id, "web"));
+    // Another host holds the name, compared without case.
+    let shared = [
+        answered(alpha.clone(), vec![web.clone()]),
+        answered(beta.clone(), vec![db.clone(), web_beta]),
+    ];
+    assert!(name_reaches_another_box(&shared, web.box_id, "web"));
+    assert!(
+        refused("web", &shared).1 == 2,
+        "the name the check avoids is refused"
+    );
+    // A host that did not answer could hold it.
+    let silent = [
+        answered(alpha, vec![web.clone()]),
+        HostListing {
+            host: beta,
+            boxes: Err("connection refused".to_owned()),
+        },
+    ];
+    assert!(name_reaches_another_box(&silent, web.box_id, "web"));
+}
+
 /// BCLI-002, BOX-005, BOX-007: a name that boxes on more than one host
 /// have, in any state, is refused with exit 2 and lists every box, even
 /// when one host runs its box. On one host alone, the running box wins.
@@ -16763,6 +16801,48 @@ fn fake_event_line(id: boxes::BoxId) -> String {
         },
     })
     .unwrap()
+}
+
+// gominimal/minimal#4211: once a followed box is renamed, an error's
+// command names it by its id, not by the new name, which can reach another
+// box, nor by the old one, which reaches none.
+#[tokio::test]
+async fn events_follow_retry_names_a_renamed_box_by_its_id() {
+    let id = boxes::BoxId::mint();
+    let (lines, tx) = FakeLines::new();
+    let mut data = boxes::events::EventData::default();
+    data.insert("old_name".to_owned(), "web".into());
+    data.insert("new_name".to_owned(), "api".into());
+    let renamed = serde_json_lenient::to_string(&minimald_rpc::ReadEventsUpdate::Event {
+        event: boxes::events::BoxEvent {
+            box_id: id,
+            parent: None,
+            ts: 1,
+            kind: boxes::events::BoxEventType::Renamed,
+            data,
+        },
+    })
+    .unwrap();
+    tx.send(Ok(Some(renamed))).unwrap();
+    tx.send(Ok(None)).unwrap();
+    let mut out = Vec::new();
+    let err = follow_events::<FakeChildHost>(
+        vec![("web".to_owned(), lines)],
+        None,
+        crate::output::OutputMode::Jsonl,
+        None,
+        &mut out,
+        &mut std::io::sink(),
+    )
+    .await
+    .expect_err("the read ended early");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "The events of box {id} stopped before the last one arrived. \
+             Run `min box events {id}` to read them again."
+        )
+    );
 }
 
 /// A `--parent --follow` of `parent` on `host`, which starts with the
