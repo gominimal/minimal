@@ -1,32 +1,103 @@
 ---
 title: min CLI
-description: "Reference for the min session CLI: create, attach to, and manage sandboxed development sessions, plus the git-remote-min helper."
+description: "Reference for the min CLI: create, attach to, and manage sandboxed development boxes, plus the git-remote-min helper."
 ---
 
-# `min` - session CLI
+# `min` CLI
 
-`min` is the Minimal session CLI. It talks to the `minimald` daemon (see
+`min` is the Minimal CLI. It talks to the `minimald` daemon (see
 [minimald](./cli-minimald.md)) to create, attach to, and manage sandboxed
-development sessions. Most commands start the daemon automatically when it
-is not running, with `bug`, `host stop`, and `version` being the exceptions. On
-macOS the daemon starts inside the [`minvmd`](./cli-minvmd.md) microVM host
-daemon. On Linux the provider decides where it starts, as
+development boxes. A command that needs the daemon starts it when it is not
+running. `bug`, `doctor`, `host stop` and `version` never start it. On
+macOS the daemon starts inside the micro-VM that
+[`minvmd`](./cli-minvmd.md) boots. On Linux the provider decides where it
+starts, as
 [Choosing the provider on Linux](#choosing-the-provider-on-linux) describes.
-Running bare `min` with no subcommand routes you into a session when stdin
-and stdout are both a terminal: it follows the smart-resolution rules of
-`min session attach` with no argument (cwd match → attach, only session →
-attach, ambiguity → picker), and when no sessions exist it creates one from
-the current directory and attaches. Without a terminal it instead prints a
-read-only state report on stderr and exits successfully. Use `min --help` to print this
-help.
 
-Commands are spelled `min <noun> <verb>`, and every noun accepts its singular
-and plural form (`session`/`sessions`, `loadout`/`loadouts`). A handful of
-bare verbs (`ls`,
-`init`, `add`, `update`) survive at the top level as deliberate ergonomic
-exceptions, called out as such below; see
-[the CLI convention](./cli.md#command-naming-convention) for the rule and the
-full list of exceptions.
+When stdin and stdout are both a terminal, `min` with no subcommand attaches
+to a session box or starts one. It picks the box in this order:
+
+1. When exactly one session box matches the current directory, `min`
+   attaches to it. When several match, it opens the session picker with
+   them.
+2. When none matches, `min` attaches to the only session box. With more
+   than one, it opens the session picker with all of them.
+3. When no session box exists, `min` starts one from the current directory
+   and attaches to it.
+
+With `--no-input`, a choice that needs the session picker ends with an error
+that lists the boxes. Without a terminal, `min` prints a read-only state
+report on stderr and exits 0. `min --help` prints the help.
+
+A command has the form `min <noun> <verb>`.
+[Command naming convention](#command-naming-convention) gives the rule and
+lists the bare forms that are exceptions to it.
+
+## Programs
+
+Minimal installs up to four programs. This page documents `min`.
+
+| Program | Role | Reference |
+|---------|------|-----------|
+| `min` | Host CLI. It creates sandboxed development boxes, attaches to them and manages them | This page |
+| `mip` | Package and build CLI, on Linux only. It builds packages and runs tasks without the daemon | [mip](./cli-mip.md) |
+| `minimald` | Host daemon. It creates and supervises boxes, and serves them to `min` over SSH on a Unix domain socket | [minimald](./cli-minimald.md) |
+| `minvmd` | VM daemon. It boots the Linux [micro-VM](../guide/glossary.md#micro-vm) that hosts `minimald` | [minvmd](./cli-minvmd.md) |
+
+`mip` is the command line of the package and build engine that `min` uses.
+The engine evaluates `minimal.toml` and the project's Nickel files. It builds
+each package in its own sandbox, runs tasks in sandboxes, and keeps a cache of
+built packages keyed by the hash of each package's build spec. Most users
+reach the engine only through `min` and their `minimal.toml`.
+
+On Linux, the installer puts all four programs on the host, on amd64 and
+arm64. The [provider](../guide/glossary.md#local-provider) decides where
+`minimald` runs, and your boxes run in the same place. With `local`, that is
+the host. With `local-minvmd`, that is the micro-VM.
+[Choosing the provider on Linux](#choosing-the-provider-on-linux) gives the
+order in which `min` chooses it.
+
+On macOS, the installer puts `min` and `minvmd` on the host, without `mip` or
+a native `minimald`. `minimald` always runs inside the micro-VM, and the
+package and build engine runs there with it. `mip run` runs tasks in Linux
+sandboxes, so `mip` is on Linux only.
+
+## Command naming convention
+
+A command has the form `<noun> <verb>`: `min box start`,
+`min session start`, `min loadout list`, `mip package build`. The noun names
+the thing that the command acts on. The verb names the action.
+
+The convention has these rules:
+
+1. **A noun for a kind of thing accepts the singular and the plural.** In
+   `min`, both forms work, as in `box`/`boxes` and `host`/`hosts`.
+   `min --help` lists the singular form of each noun only. In `mip`,
+   `package` also accepts `packages` and `pkg`, which `--help` does not show.
+2. **A verb means the same thing under every noun.** `list` lists and
+   `stop` stops, so you can guess `<noun> list` for any noun that lists.
+3. **New commands get a noun.** Use an existing noun when one fits. A new
+   kind of thing gets a new noun. Do not add a bare verb at the top level
+   for it.
+
+### Documented exceptions
+
+This table lists the bare forms at the top level. They are intentional
+exceptions to the convention.
+
+| Form | What it does, and why it stays |
+|------|--------------|
+| `min` | With no subcommand, `min` attaches to a session box or starts one. It stays because it is the shortest way into a box. The start of this page gives the order in which it picks the box. |
+| `min ls` | Stays bare at the top level, as a daily shortcut for `min box list --all`, with the host rows first. It is not an alias of `min session list`, which is `min box list` limited to session boxes. |
+| `min init`, `min add`, `min update` | They keep the names of the `mip` commands that do the same job. The same spelling in the two CLIs is more useful than the noun form. |
+| `min login` | It is the same command as `min auth login`. It does not appear in `min --help`, which lists `min auth`. |
+| `min bug` | It is the same command as `min diag collect`. It keeps its name because bug reports ask for it. |
+
+## min inside a box
+
+Inside a box, `/usr/bin/min` is a helper with its own small set of commands,
+not the host CLI. Run `min --help` inside the box to list them.
+[Sandbox operations](./sandbox-operations.md) describes each one.
 
 ## Global flags
 
@@ -34,11 +105,12 @@ These apply to every subcommand.
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--repo-dir <PATH>` | `-C` | Use the given directory as the repository root, instead of the current working directory |
-| `--minimal-dir <PATH>` | | Override the base directory for minimal's state; the session store, provider instances, and other on-disk state live under `<minimal_dir>/`. Defaults to `$XDG_STATE_HOME/minimal` on Linux (or `$HOME/.local/state/minimal`); macOS also uses `$HOME/.local/state/minimal` |
-| `--config-dir <PATH>` | | Override the user config directory. Everything under `<config_dir>/minimal/` (`config.toml`, `loadouts/`, ...) resolves relative to it. Defaults to `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. Linux and macOS use the same rule |
-| `--provider <PROVIDER>` | | Daemon backend that hosts sessions: `local` (`minimald` natively on the host) or `local-minvmd` (`minimald` inside the `minvmd` microVM). Without the flag, Linux uses `MIN_PROVIDER`, then the `provider` key of `config.toml`, then `local-minvmd` where `/dev/kvm` opens for you and `local` where it does not. No effect on macOS, where `minvmd` is the only backend |
+| `--repo-dir <DIR>` | `-C` | Use the given directory as the repository root, instead of the current working directory |
+| `--minimal-dir <DIR>` | | Override the base directory for minimal's state. The box records, provider instances and other on-disk state live under `<minimal_dir>/`. Defaults to `$XDG_STATE_HOME/minimal` when `XDG_STATE_HOME` is an absolute path, else `$HOME/.local/state/minimal`. Linux and macOS use the same rule |
+| `--config-dir <DIR>` | | Override the user config directory. Everything under `<config_dir>/minimal/` (`config.toml`, `loadouts/`, ...) resolves relative to it. Defaults to `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. Linux and macOS use the same rule |
+| `--provider <NAME>` | | Daemon backend that hosts boxes: `local` (`minimald` natively on the host) or `local-minvmd` (`minimald` inside the `minvmd` micro-VM). Without the flag, Linux uses `MIN_PROVIDER`, then the `provider` key of `config.toml`, then `local-minvmd` where `/dev/kvm` opens for you and `local` where it does not. No effect on macOS, where `minvmd` is the only backend |
 | `--no-input` | | Skip interactive prompts that need a terminal (such as the session picker); ambiguous choices error with a list of candidates instead. Implied when stdin/stdout is not a terminal |
+| `--vm <NAME>` | | Use this named `minvmd` VM, not the default one. A named VM keeps its own state directory, socket and in-VM daemon, so several VMs can run side by side. It needs the `local-minvmd` provider, and the `local` provider refuses it. The name `default`, or no name, means the default VM |
 
 ### Choosing the provider on Linux
 
@@ -115,9 +187,9 @@ object.
 
 ## Commands
 
-A command or flag that release 0.8 removed exits 2 before it runs, as any
-command line that `min` cannot parse does. Its error has a tip that names
-the command that replaced it. [Old command names](../concepts/sessions.md#old-command-names)
+A removed command or flag exits 2 before it runs, as any command line that
+`min` cannot parse does. Its error has a tip that names
+the command that replaced it. [Old command names](../concepts/domain-model.md#old-command-names)
 lists each one with its replacement.
 
 ### `ls`
@@ -161,13 +233,15 @@ Lists the session boxes of the current project, in any state. It is
 flags, except `--type`. The noun sets the type. A session box is a box of
 the type `session` or of a `[box_types]` type that extends `session`. Such a
 box shows its own type in the `TYPE` column, and `min session attach`,
-`logs`, `stop` and `rm` find it too. A box of the type `box` is not a session
-box: only `min box` and `min ls` show it. `--all` lists the session
-boxes of every project. `--parent <BOX>` lists only the session boxes that
-are child boxes of that box. `-o json`, `--output json` or
-`--json` writes the boxes as one JSON array, and `-o wide` adds the
-`PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. `min ls` lists the
-boxes of every type and project.
+`logs`, `stop` and `rm` find it too. A box from a `[boxes.<name>]` entry
+with no `type` has the type `box`, so it is not a session box.
+`min box list` and `min ls` list it, and the `min session` commands do not
+find it. `--all` lists the session boxes of every project. `--parent <BOX>`
+lists only the session boxes that are child boxes of that box. `-o json`,
+`--output json` or `--json` writes the boxes as one JSON array, and `-o wide`
+adds the `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. `--json`
+cannot be combined with `-o`. `min ls` lists the boxes of every type and
+project.
 
 ### `dash`
 
@@ -175,10 +249,10 @@ boxes of every type and project.
 min dash
 ```
 
-Opens a full-screen TUI for browsing, inspecting, and managing sessions
+Opens a full-screen TUI for browsing, inspecting, and managing boxes
 across every running provider on the host (native minimald and the minvmd
-microVM). The left pane lists sessions grouped by provider; the right pane
-stacks the focused session's Info, networking Policy, and a read-only live
+micro-VM). The left pane lists boxes grouped by provider. The right pane
+stacks the focused box's Info, networking Policy, and a read-only live
 Preview of its terminal screen (no attach, no PTY resize). Requires a
 terminal.
 
@@ -192,13 +266,13 @@ of a refused provider, and the other providers work as usual.
 anyway.
 
 Keys: `↑`/`↓` (or `k`/`j`) move, `/` fuzzy-filters by name, ID, and
-project path, `enter` attaches to the focused session (suspend TUI → ssh →
-resume on `ctrl-]` then `d` detach) or collapses a provider group, `d` destroys
-(with confirmation — also cancels an in-flight create/upload), `r`
-renames, `n` creates a session through the full activate flow (project
-upload, loadout compose, finalize), `q` quits. The cursor's last position
-is restored on the next launch from `<state>/dash-state.json`; TUI
-diagnostics go to `<state>/dash.log`.
+project path. `enter` attaches to the focused box, or collapses a provider
+group. The attach suspends the TUI, and `ctrl-]` then `d` detaches and
+brings it back. `d` removes the box after you confirm, and also cancels a
+create or upload in progress. `r` renames. `n` starts a session box, with
+the project upload and the loadouts. `q` quits. `min dash` restores the
+cursor's last position from `<state>/dash-state.json` on its next launch. It
+writes its diagnostics to `<state>/dash.log`.
 
 ### `session start`
 
@@ -217,22 +291,21 @@ extends `session`. The box of a `[box_types]` type takes that type's
 | `ENTRY` | The session entry to start. Optional |
 | `--name <NAME>` | Name the box. This replaces the `[box] name` in `minimal.toml` |
 | `--detach` | Create the box, print its id and return. This terminal is not attached to the box |
-| `--network <none\|host_ip\|own_ip>` | Override of the entry's `network.mode`: the box gets this network mode. Without the flag, the box takes the entry's `network.mode`, else `host_ip`. The old hyphenated spellings `no-net`, `host-net`, and `own-ip` still work for one release, with a one-line hint naming the current spelling |
+| `--network <none\|host_ip\|own_ip>` | Override of the entry's `network.mode`: the box gets this network mode. Without the flag, the box takes the entry's `network.mode`, else `host_ip`. The hyphenated spellings `no-net`, `host-net` and `own-ip` work too, and each prints a one-line hint that names the current spelling |
 | `--ingress <EXT:INT[/PROTO]>` | Override of the entry's `network.ingress`: each use adds one port mapping, `EXT:INT[/PROTO]` (PROTO = tcp or udp, default tcp). Requires `--network own_ip` |
-| `--allow-subnets <CIDR>` | Destination subnet the box may reach, in CIDR form (e.g. `10.0.0.0/8`). Repeatable. Adds to the `allow_subnets` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy: write allow-all out as `0.0.0.0/0` and `::/0`. Boxes have no IPv6 path yet, so `::/0` is the forward-compatible spelling and grants nothing today. The opt-out below keeps the old allow-all meaning of an unset flag. An own-address (`--network own_ip`) or host-address (`--network host_ip`) box accepts the rule flags, and only an own-address box enforces them. A host that decides egress per box refuses to create a host-address box that carries them. Any other host runs that box with the rules unenforced. A `--network none` box rejects the whole egress declaration |
-| `--allow-dns-hosts <HOST>` | Destination DNS hostname the box may resolve and reach (e.g. `github.com`). Repeatable. Adds to the `allow_dns_hosts` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy. The opt-out below keeps the old allow-all meaning of an unset flag |
+| `--allow-subnets <CIDR>` | Destination subnet the box may reach, in CIDR form (e.g. `10.0.0.0/8`). Repeatable. Adds to the `allow_subnets` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy: write allow-all out as `0.0.0.0/0` and `::/0`. Boxes have no IPv6 path, so `::/0` grants nothing. On a host with the opt-out below, an unset flag allows all. An own-address (`--network own_ip`) or host-address (`--network host_ip`) box accepts the rule flags. Every host enforces them on an own-address box. On a VM-backed host, the VM host enforces the rules of all running host-address boxes together, so a host-address box can also reach what another one allows. On Linux without KVM, a host with the classifier that `min finalize-install` installs refuses to create a host-address box that carries them. A host without it runs that box with the rules unenforced. A `--network none` box rejects the whole egress declaration |
+| `--allow-dns-hosts <HOST>` | Destination DNS hostname the box may resolve and reach (e.g. `github.com`). Repeatable. Adds to the `allow_dns_hosts` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy. On a host with the opt-out below, an unset flag allows all |
 | `--allow-service <NAME>` | Allow outbound traffic to every host of this service of the built-in Service Library, for example `github` or `claude-code`: the same as `--allow-dns-hosts` with each of the service's hosts written out. Repeatable. An unknown name is a usage error that lists the services. It adds no secret, and conflicts with `--deny-all-egress`. `min box spec` shows each host it added |
 | `--allow-protocols <PROTO>` | Outbound transport protocol the box may use: `tcp`, `udp`, or `icmp`. Repeatable. Unset lets every protocol through: the flag filters the reach the two allow lists grant. Replaces the `allow_protocols` that `minimal.toml` declares |
-| `--deny-subnets <CIDR>` | Destination subnet the box may not reach, in CIDR form — subtracted from what the allow flags admit. Repeatable; unset means nothing is denied. Adds to the `deny_subnets` that `minimal.toml` declares, so it never drops a range the file denies. A declaration with only deny flags admits nothing: there is no allow list to subtract from. Add `--allow-subnets 0.0.0.0/0 --allow-subnets ::/0` to deny a range out of allow-all |
+| `--deny-subnets <CIDR>` | Destination subnet the box may not reach, in CIDR form. The flag subtracts it from what the allow flags admit. Repeatable; unset means nothing is denied. Adds to the `deny_subnets` that `minimal.toml` declares, so it never drops a range the file denies. A declaration with only deny flags admits nothing: there is no allow list to subtract from. Add `--allow-subnets 0.0.0.0/0 --allow-subnets ::/0` to deny a range out of allow-all |
 | `--deny-all-egress` | Declare deny-all egress: the box reaches no external address. Drops every `allow_subnets` and `allow_dns_hosts` value that `minimal.toml` declares. The file's `allow_protocols` and `deny_subnets` stay. With no `allow_protocols` from the file or `--allow-protocols`, it writes the deny-all `egress` section, every allow list present and empty. Combines with `--deny-subnets` and `--allow-protocols`, which only narrow, and conflicts with `--allow-subnets`, `--allow-dns-hosts` and `--allow-service`. A box declared by flag reads in the record exactly like one whose `minimal.toml` carries the section. On a host-address box the host's classifier decides a declared deny-all per box. An own-address box gets deny-all by default when it does not declare egress by flag or in its `minimal.toml` (see below) |
-| `--dynamic-ingress <allow\|ask\|deny>` | Override of the entry's `network.dynamic_ingress`. It sets the stance that decides the box's own requests to publish a port (`min net expose`, or a listen inside `--dynamic-range`). `allow` publishes them. `ask` asks the attached person about a `min net expose`. With nobody attached, `ask` refuses the request at once. `ask` never publishes a listen. `deny` refuses every one, the same as leaving the flag unset. Setting it declares ingress even with no `--ingress` mapping. Requires `--network own_ip`. On a VM-backed host the create registers the stance and range with the VM host daemon. That daemon admits each publish the box requests against that grant. It admits an `ask` publish only on a yes the host records. Every macOS host is VM-backed |
-| `--dynamic-range <LO-HI>` | Override of the port range in the entry's `network.ingress`: the inclusive host port range, such as `8000-8443`, inside which `--dynamic-ingress allow` publishes. A port outside it gets the out-of-range refusal. Requires `--dynamic-ingress`. Setting it declares ingress even with no `--ingress` mapping. The flag refuses a range that starts below 1024, a privileged port |
+| `--dynamic-ingress <allow\|ask\|deny>` | Sets the stance that decides the box's own requests to publish a port (`min net expose`, or a listen inside `--dynamic-range`). `allow` publishes them. `ask` asks the attached person about a `min net expose`. With nobody attached, `ask` refuses the request at once. `ask` never publishes a listen. `deny` refuses every one, the same as leaving the flag unset. Setting it declares ingress even with no `--ingress` mapping. Requires `--network own_ip`. On a VM-backed host the create registers the stance and range with the VM host daemon. That daemon admits each publish the box requests against that grant. It admits an `ask` publish only on a yes the host records. Every macOS host is VM-backed |
+| `--dynamic-range <LO-HI>` | Sets the inclusive host port range, such as `8000-8443`, inside which `--dynamic-ingress allow` publishes. A port outside it gets the out-of-range refusal. Requires `--dynamic-ingress`. Setting it declares ingress even with no `--ingress` mapping. The flag refuses a range that starts below 1024, a privileged port |
 | `--credentialed-upstream` | Declare a credentialed upstream for the box, so the box can reach the Box Egress Proxy. Without the flag, the box has one only when `minimal.toml` grants it a secret through the proxy |
 | `--quic443 <auto\|block\|allow>` | Override of the entry's `network.quic443`: whether the box can send UDP to port 443, the traffic of HTTP/3. `block` always blocks it, `allow` always allows it, and `auto` blocks it only when the box has a credentialed upstream |
-| `--vpn-network-names <NAME>` | Adds a name to the box's `network.vpn_network_names`. Repeatable. The box keeps the names, but `minimald` does not connect the box to a VPN yet |
-| `--loadout <NAME>` | Apply the named loadout. Repeatable. With any `--loadout`, the config file's `default_loadouts` are not applied |
+| `--loadout <NAME>` | Apply the named loadout. Repeatable. With any `--loadout`, `min` applies none of the config file's `default_loadouts` |
 | `--no-loadouts` | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
-| `--no-hooks` | Run none of the box's [lifecycle hooks](./loadouts.md#lifecycle_hooks---scripts-at-session-transition-points), from the loadouts or from `minimal.toml`. The box keeps hooks off, so the choice also holds when the box is attached or detached, and when it ends |
+| `--no-hooks` | Run none of the box's [lifecycle hooks](./loadouts.md#lifecycle_hooks), from the loadouts or from `minimal.toml`. The box keeps hooks off, so the choice also holds when the box is attached or detached, and when it ends |
 
 Each override flag changes only the key it names. The other
 `network.egress` keys of the entry stay as the entry declares them. With no
@@ -250,15 +323,18 @@ for the box.
 `min task run <task>` and `min box run <entry>` take these flags of the
 table: `--network`, the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`. Put them before the task's first argument.
+`--no-loadouts` and `--no-hooks`. Put them before the
+task's first argument.
 
 Without `ENTRY`, the command starts the session entry named `default`. When
 no session entry has that name, it starts the project's only session entry. A
 project with no session entry and no entry named `default` gets a `default`
 session entry with no settings of its own. A project with no `minimal.toml`
-gets that entry too. Such a project can have exactly one entry that
-[`box start`](#box-start) can start. The command then starts that entry in
-place of the `default` session, and so does a bare `min`.
+gets that entry too. When a project with no session entry and no entry
+named `default` has exactly one entry that [`box start`](#box-start)
+starts, the command starts that entry in place of the `default` session. A
+bare `min` does the same. An entry that only runs a command does not count. With two entries that a start takes, the command
+starts the `default` session.
 
 The command refuses these starts before it creates a box:
 
@@ -274,25 +350,39 @@ The command refuses these starts before it creates a box:
 | `--no-loadouts` and `--loadout` together | 2 |
 | A box on the host already has the name from `--name` or `[box] name`, in any state. Pass another `--name` to create the box | 2 |
 | The name from `--name` or `[box] name` breaks a box-name rule. A box name is one DNS label. It must not be a reserved name (`host`, `local`, `localhost`, `minimald` or `self`, in any case), and it must not have the form of a box id | 3 |
+| The box would hold a credential that the project is not approved for, and the command cannot ask: no terminal, or `--no-input` | 2 |
+| A credential rule denies a credential of the box, or you answer `No` to the approval question | 5 |
 
 An invalid `minimal.toml` ends the command with exit code 3.
 
+A box holds a credential when its `[secrets]` table, a service of
+`network.uses` or a service of a loadout gives it one. At a terminal, the command asks once for each
+credential that no rule approves for the project, before it creates the
+box. `--yes` does not answer the question.
+[Approve a credential for a project](../how-to/secrets-and-services.md#approve-a-credential-for-a-project)
+explains the question and the rules. `min box start` and `min task run`
+ask and refuse in the same way, with two exceptions. A GitHub sign-in that
+only a selected loadout asks for never refuses a start. A rule that denies
+it, the answer `No`, or a start that cannot ask leaves it out, and the box
+starts without the token. A task run that cannot ask leaves out a
+credential that only a service gives and that the rules leave at `ask`. The run
+starts without it and prints a note.
+
 #### Egress flags
 
-Together the four `--allow-*`/`--deny-*` rule flags form the box's `egress`
-declaration. Naming one of them stores it on the box, and
+Together the `--allow-*` and `--deny-subnets` rule flags form the box's
+`egress` declaration. Naming one of them stores it on the box, and
 `min box show <box> --network` shows what the box ended up with. The flags apply to the
 `network.egress` keys that `minimal.toml` declares for the box: a list flag
 adds its values to the file's list, and `--allow-protocols` replaces it.
 `--deny-all-egress` can only narrow, so it cannot combine with
-`--allow-subnets` or `--allow-dns-hosts`.
+`--allow-subnets`, `--allow-dns-hosts` or `--allow-service`.
+`--allow-service` adds each host of the service to the `allow_dns_hosts` list.
 
 An unset `--allow-subnets` or `--allow-dns-hosts` inside a declaration
-grants nothing, whatever the box's network mode. This changes
-what a declaration with no allow list does. `--allow-dns-hosts github.com`
+grants nothing, whatever the box's network mode. `--allow-dns-hosts github.com`
 alone reaches `github.com` and no address directly. `--deny-subnets` alone
-reaches nothing. Both used to reach every address the deny left, and the
-operator opt-out named below restores that earlier meaning. An
+reaches nothing. An
 own-address box (`--network own_ip`) gets the deny-all default when it does
 not declare egress by these flags or in the project's `minimal.toml`. It
 then reaches no external address. It can still resolve names in the box zone,
@@ -315,8 +405,8 @@ This box can reach no external address: a --network own_ip box with no egress ru
 ```
 
 To give such a box reach, declare it with the allow flags, such as
-`--allow-dns-hosts github.com` or `--allow-subnets 0.0.0.0/0`. To keep the earlier allow-all default for
-every undeclared box on a host, the operator opts out. A native Linux host
+`--allow-dns-hosts github.com` or `--allow-subnets 0.0.0.0/0`. To give every undeclared own-address box on a
+host allow-all egress, the operator opts out. A native Linux host
 opts out with `minimald run --egress-deny-all-opt-out`, or with
 `MINIMALD_EGRESS_DENY_ALL_OPT_OUT=1` in the environment that starts
 `minimald`. `min` starts the daemon without the flag when it is not running,
@@ -326,8 +416,8 @@ so export the variable to keep the opt-out after such a restart (see
 (see [minvmd](./cli-minvmd.md)). A host-address box with no section
 keeps allow-all either way.
 
-The opt-out also keeps the earlier meaning of an unset allow flag inside a
-declaration. On an opted-out host, `--allow-dns-hosts github.com` alone keeps
+The opt-out also changes what an unset allow flag inside a declaration
+grants. On an opted-out host, `--allow-dns-hosts github.com` alone keeps
 allow-all addresses: the box reaches every address directly, and the names
 bound nothing. The start does not warn about it. Add `--allow-subnets` to
 bound the addresses there.
@@ -352,22 +442,23 @@ VPN routes in 100.64.0.0/16 can fail. No setting changes the range a box uses.
 min session attach [SESSION]
 ```
 
-Attaches to an existing session, identified by UUID, unique id prefix, or
-session name. An exact session name wins over an id prefix. A prefix that
-matches more than one session fails with an error that names the candidates.
-When `SESSION` is omitted, `min session attach` resolves a session from the
-current working directory (or the only existing session). When more than one
-session can match, the command lists them and exits with code 2.
+`min session attach` is [`min box attach`](#box-attach) limited to session
+boxes. `SESSION` is the box's name, its id, the start of its id, or
+`provider/host/name`. An exact name wins over an id prefix. With no box
+named, the command attaches to this project's running session box that has a
+terminal. When none runs, it attaches to the project's only stopped or exited
+session box that has a terminal, and that box starts again. When more than
+one box can match, the command lists them and exits with code 2.
 
-`min session attach` exits 0 when you detach or the session's shell exits.
-It prints a one-line notice and exits 254 when the daemon ends the attach.
-That happens when someone destroys the session, another connection attaches
-to it, or the daemon shuts down. It exits 255 when the connection fails, or
-when the daemon disconnects a terminal that stopped keeping up with output.
+`min session attach` exits 0 when you detach or the box's shell exits. It
+prints a one-line notice and exits 254 when the daemon ends the attach. That
+happens when someone removes the box, another connection attaches to it, or
+the daemon shuts down. It exits 255 when the connection fails, or when the
+daemon disconnects a terminal that stopped keeping up with output.
 
 `min session attach`, `min box attach` and bare `min` exit 1 when the daemon
-refuses the attach. The reason stays on screen. One example is a session
-that still receives its workspace upload. Another is an `own_ip` box that
+refuses the attach. The reason stays on screen. One example is a box that
+still receives its workspace upload. Another is an `own_ip` box that
 cannot get its address back. The reason then names the command that checks
 the setup, such as `min finalize-install --show`.
 
@@ -398,18 +489,19 @@ entry with a terminal, without an action key, or whose `lifetime` is
 `until_stopped` with exit code 2, as on [`box run`](#box-run). The box takes the
 `packages` of the `defaults` of the entry's type and of each type it
 extends. Of their `network` keys, the box applies `mode`, `egress` and
-`uses`, and keeps `vpn_network_names` in its spec. Any other `network` key, such as `quic443`
-or `ingress`, in the entry, in `[defaults.<type>]`, in `[defaults]` or in
-the `defaults` of one of those types refuses the run with exit code 3, and
-the refusal names the table that sets it. This holds for a `[tasks.<name>]`
+`uses`. The keys `ingress`, `dynamic_ingress`, `quic443` and `bep`, in the
+entry, in `[defaults.<type>]`, in `[defaults]` or in the `defaults` of one
+of those types, refuse the run with exit code 3, and the refusal names the
+table that sets it. This holds for a `[tasks.<name>]`
 entry too. An `ingress` that `--network none`, or a more specific
 `mode = "none"`, clears does not refuse the run. A task takes its
 `env_vars` and `patches` from its own entry table only. When the `defaults`
 of a `[box_types]` type it extends, or `[defaults.<type>]` of that type, set
-`env_vars` or `patches`, the run is refused with exit code 3, and the
-refusal names the table and the entry to set them in. Put a `network` key meant only for sessions in
-`[defaults.session]`. A `[box_types]` type that does not resolve refuses the run of an entry of any other
-`[box_types]` type with exit code 3. The command exits with the task's exit
+`env_vars` or `patches`, `min task run` refuses the run with exit code 3,
+and the refusal names the table and the entry to set them in. Put a
+`network` key meant only for session boxes in `[defaults.session]`. A `[box_types]` type
+that does not resolve refuses the run of an entry of any other `[box_types]`
+type with exit code 3. The command exits with the task's exit
 code. The task runs without a
 terminal. Its stdin, stdout and stderr are the command's. The box takes the
 name given with `--name`, else the task's `[box] name`. Without either, the
@@ -447,14 +539,19 @@ which removes stopped boxes.
 |------|-------------|
 | `--name <NAME>` | Name the box. This replaces the `[box] name` in minimal.toml |
 | `--detach` | Start the box, print its id and return. The task gets no input |
-| `--network <none\|host_ip\|own_ip>` | The box's network mode. Without the flag, the task's `network.mode`, else `host_ip` |
+| `--network <none\|host_ip\|own_ip>` | The box's network mode. Without the flag, the task's `network.mode`, else `host_ip`. The hyphenated spellings `no-net`, `host-net` and `own-ip` work too, and each prints a one-line hint that names the current spelling |
 
 The command also takes the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`, as
+`--no-loadouts` and `--no-hooks`, as
 [`session start`](#session-start) describes them. Put the flags before the
 task's first argument. A task argument that has the name of a flag goes
 after `--`. To run a task of another project, give `-C <DIR>`.
+
+On a host that runs boxes in a VM, the command refuses the `own_ip` network
+mode, from `--network own_ip` or from `network.mode` in `minimal.toml`. Every
+macOS host runs boxes in a VM. The refusal suggests `--network host_ip`, and
+also `--network none` when the box has no egress rules.
 
 ### `task list`, `task logs`, `task stop` and `task rm`
 
@@ -471,9 +568,10 @@ with the same flags. `min task list` does not take `--type`, because the
 noun sets the type. A task box is a box of the type `task` or of a
 `[box_types]` type that extends `task`, and the list shows its own type. A
 box of the type `box` is not a task box, even when `min box run` ran it, so
-`min task list` leaves it out. `min box list` and `min ls` show it. A task that ended shows its exit code in the list, such
-as `exited (exit 3)`, until `min box prune` removes it. `min task logs` does
-not take `--exec`.
+`min task list` leaves it out. `min box list` and `min ls` show it. A task
+that ended shows its exit code in the list, such as `exited (exit 3)`, until
+`min box prune` removes it. `--json` writes the same JSON array as `-o json`,
+and cannot be combined with `-o`. `min task logs` does not take `--exec`.
 
 ### `box start`
 
@@ -485,21 +583,23 @@ Creates a box from an entry of the project's `minimal.toml` and attaches this
 terminal to it. Without `ENTRY`, the command starts the entry named
 `default`, whatever its type, else the project's only entry. A project with
 no session entry and no entry named `default` counts a `default` session
-entry too, unless exactly one of its entries can start. The command then
-starts that entry.
+entry too. When such a project has exactly one entry that the command
+starts, the command starts that entry in place of the `default` session. An
+entry that only runs a command does not count.
 
-The command starts an entry whose `pty_enabled` is `true` and that leaves out
-the action keys, such as `exec` or `bash`, whatever its type. The command
-refuses any other entry with exit code 2 before it creates a box. The refusal names
-the setting and the table that set it, and names `min box run <entry>` where
-that command fits the entry. A `[boxes.<name>]` entry without `type` has the
-type `box`, which sets only `loadout_mode = "open"`, so its own settings decide.
-An entry of a `[box_types]` type takes that type's `defaults`. The box
-records the entry's own type, which `min box list` shows.
-The command refuses an entry of the type `agent`, `service`, `build` or
-`container-build`, or of a type that extends one, with exit code 3. It also
-refuses an entry whose type does not resolve, as an invalid `minimal.toml`,
-with exit code 3 and the reason. Both refusals come before it creates a box. A `[box_types]` type that does not resolve also refuses the
+The command starts an entry whose `pty_enabled` is `true` and that sets no
+action key, such as `exec` or `bash`, whatever its type. It refuses any other
+entry with exit code 2 before it creates a box. The refusal names the setting
+and the table that sets it. When the entry's type allows only
+`pty_enabled = false`, as `task` does, the refusal names that type instead.
+Where `min box run <entry>` fits the entry, the refusal names that command.
+A `[boxes.<name>]` entry without `type` has the type `box`. That type adds
+one default, `loadout_mode = "open"`, so the entry's own keys and the
+`[defaults]` table decide the rest. An entry of a `[box_types]` type takes
+that type's `defaults`. The box records the entry's own type, which
+`min box list` shows. An entry whose type does not resolve is an invalid
+`minimal.toml`: the command refuses it with exit code 3 and says why, before
+it creates a box. A `[box_types]` type that does not resolve also refuses the
 start of an entry of any other `[box_types]` type with exit code 3.
 
 | Flag | Description |
@@ -524,9 +624,9 @@ When the name is derived and taken, the box takes the name with `-<n>` added.
 When the command does not attach this terminal, it prints one line on stderr.
 The line names the name that the box took and the name that it did not get.
 When you can read the box that has that name, the line names that box, its
-state, and `min box attach`, `min box restart` or `min box logs` for it. A
-reserved name, or a name in the form of a box id, is named as such. The line
-always names `min box prune`, which removes stopped boxes. A start that
+state, and `min box attach`, `min box restart` or `min box logs` for it.
+When the host reserves the name, or the name has the form of a box id, the
+line says so. The line always names `min box prune`, which removes stopped boxes. A start that
 attaches this terminal prints no such line.
 
 ### `box run`
@@ -539,12 +639,12 @@ Creates a box from an entry of the project, runs it without a terminal, and
 exits with its exit code. The entry sets an action key, such as `exec` or
 `bash`, its `pty_enabled` is `false`, and its `lifetime` is `until_complete`.
 The command refuses any other entry with exit code 2 before it creates a box.
-The refusal names the setting and the table that set it. For an entry that
+The refusal names the setting and the table that sets it. For an entry that
 `min box start` fits, it names that command. A `[boxes.<name>]` entry without
-`type` runs when it sets an action key. The command's stdin, stdout and stderr are the
-box's. The box takes the name given with `--name`, else the entry's
-`[box] name`. Without either, the host names the box `<project>-<ENTRY>`,
-and adds `-<n>` when a box already holds that name.
+`type` runs when it sets an action key. The command's stdin, stdout and
+stderr are the box's. The box takes the name given with `--name`, else the
+entry's `[box] name`. Without either, the host names the box
+`<project>-<ENTRY>`, and adds `-<n>` when a box already holds that name.
 
 A name from `--name` or the entry's `[box] name` is a written name. When a box
 on the host has the written name, in any state, the command refuses with exit
@@ -572,10 +672,13 @@ which removes stopped boxes.
 
 The command also takes the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`, as
+`--no-loadouts` and `--no-hooks`, as
 [`session start`](#session-start) describes them. Put the flags before the
 entry's first argument. An argument that has the name of a flag goes after
 `--`. To run an entry of another project, give `-C <DIR>`.
+
+On a host that runs boxes in a VM, the command refuses the `own_ip` network
+mode, with or without `--detach`, as [`task run`](#task-run) does.
 
 ### `box list`
 
@@ -626,7 +729,7 @@ daemon does not report a posture.
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
 | `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` (RFC 3339, UTC), or `null` where the host reports none |
 | `--output wide` | `-o` | Add the `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns |
-| `--json` | | The same as `--output json` |
+| `--json` | | The same as `--output json`. Cannot be combined with `-o` |
 
 ### `box attach`
 
@@ -656,13 +759,20 @@ min box resume [--detach] <BOX>
 ```
 
 Starts a stopped or exited box that has a terminal again, from the spec it
-was created with, and attaches this terminal to it. The command refuses a box
-that is not stopped or exited. To attach to a running box, use
-`min box attach`.
+was created with. `BOX` is the box's name, its id, the start of its id, or
+`provider/host/name`. Without `--detach`, the command needs a terminal,
+attaches it to the box, and refuses a box that is not stopped or exited. To
+attach to a running box, use `min box attach`.
 
 | Flag | Description |
 |------|-------------|
 | `--detach` | Start the box and return with exit code 0 once it runs, without attaching. It works without a terminal on stdin. When the box runs already, the command leaves it as it is and exits 0 |
+
+With `--detach`, the command prints `Resumed <BOX>.` when it started the box,
+and `<BOX> is running already.` when the box was running. A refusal leaves
+the box as it was. The exit code is 2 when the box has no terminal or another
+box holds its name. It is 3 when the daemon cannot start the box's stored
+spec. It is 1 when an `on_activate` hook fails during the resume.
 
 A script that runs commands in a box with `min box exec` starts the box
 first, because `min box exec` refuses a box that is not running:
@@ -704,8 +814,10 @@ min box prune [--older-than <AGE>] [--parent <BOX>] [-y|--yes] [--dry-run]
 ```
 
 Removes every stopped or exited box: its record, its events and its files.
-The command never removes a running box. Without a terminal, it needs
-`--yes`.
+Without `--parent`, it prunes every running Box Host on this machine, so it
+removes the boxes of every project, not only the current one. The command never removes a
+running box. Without a terminal, or with `--no-input`, it needs `--yes` or
+`--dry-run`.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -726,8 +838,8 @@ output until `min box rm` removes it.
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--follow` | `-f` | Show the output so far, then keep showing new output, until the box is removed or the command is interrupted |
-| `--raw` | | Write the box's output byte for byte, with its terminal control codes. Without `--raw`, the codes are removed from the output of a box with a terminal when stdout is not a terminal |
+| `--follow` | `-f` | Show the output so far, then keep showing new output, until something removes the box or you interrupt the command |
+| `--raw` | | Write the box's output byte for byte, with its terminal control codes. Without `--raw`, `min` removes the codes from the output of a box with a terminal when stdout is not a terminal |
 | `--exec <EXEC_ID>` | | Show what one command printed, by the exec id that `min box exec` printed for it. The command can be running or ended. Cannot be combined with `--follow` or `--raw` |
 
 ### `box events`
@@ -745,7 +857,32 @@ first. A stopped or exited box keeps its events until `min box rm` removes it.
 |------|-------|-------------|
 | `--parent <BOX>` | | Show the events of every child box of this box together, in time order, each event naming its box |
 | `--output jsonl` | `-o` | Write each event as one JSON object on its own line |
-| `--follow` | `-f` | Show the events so far, then keep showing new events, until the box is removed or the command is interrupted |
+| `--follow` | `-f` | Show the events so far, then keep showing new events, until something removes the box or you interrupt the command |
+
+### `box audit`
+
+```
+min box audit <BOX> [-o jsonl] [--follow]
+min box audit --parent <BOX> [-o jsonl] [--follow]
+```
+
+Shows what the local Box Egress Proxy recorded for a box: each request the
+proxy admitted or refused, each secret minted for the box, and the box's
+revocation. Give a box or `--parent`, not both.
+
+Name the box by its id or its name. An id also reads a removed box, for as
+long as the proxy keeps the log files that hold its records. A name reads
+the running box of that name, else the newest box created under it, and
+`min` prints the id it read.
+
+| Flag | Short | Description |
+|------|-------|-------------|
+| `--parent <BOX>` | | Show the records of every child box of this box in one stream. Each line names its box |
+| `--output jsonl` | `-o` | Write each record as one JSON line, as the proxy wrote it |
+| `--follow` | | Show the records so far, then each new record, until you interrupt the command |
+
+Run `min box audit` on the host. Inside a box, it refuses every target. For
+`self`, the refusal has the error code `audit_self_unsupported_unenrolled`.
 
 ### `box cp`
 
@@ -783,8 +920,8 @@ no notice and exits 254, as an attach the daemon ends does. With
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--tty` | `-t` | Give the command a terminal and connect this terminal to it. The command's exec id is printed on stderr, so stdout has only the command's output. Refused when stdin is not a terminal |
-| `--detach` | | Start the command and return at once. Only the command's exec id is printed, on stdout. Cannot be combined with `--tty` |
+| `--tty` | `-t` | Give the command a terminal and connect this terminal to it. `min` prints the command's exec id on stderr, so stdout has only the command's output. `min` refuses the flag when stdin is not a terminal |
+| `--detach` | | Start the command and return at once. `min` prints only the command's exec id, on stdout. Cannot be combined with `--tty` |
 | `--timeout <DURATION>` | | Stop the command when it runs for longer than this: a number of seconds, or a number followed by `s`, `m` or `h`, such as `30s`, `5m` or `1h`. The command then ends with exit code 124. When the box's host does not take the command within this time, `min` stops waiting and exits 124 |
 
 `min box show <BOX>` lists the box's running commands with their exec ids.
@@ -792,10 +929,15 @@ no notice and exits 254, as an attach the daemon ends does. With
 
 The command refuses a box that is not running, and exits with code 2. It does
 not start the box. When the box stopped or exited and has a terminal, the
-refusal names `min box resume --detach <BOX>`, which starts it. When something
-removes the box before the command starts, such as `min box rm --force`,
-`min` prints `<BOX> was removed before the command started.` and exits with
-code 4.
+refusal names `min box resume --detach <BOX>`, which starts it. A box with no
+terminal gets no such hint. When the box's host does not answer in time, the
+refusal leaves the hint out. A box that stops before the command starts gets
+the refusal `<BOX> stopped before the command started.`, with the same hint
+and exit code. When something removes the box before the
+command starts, such as `min box rm --force`, `min` prints
+`<BOX> was removed before the command started.` and exits with code 4. A box
+whose spec sets `exec_enabled = false` under `[io]` refuses the command with
+exit code 5.
 
 ### `box rm`
 
@@ -809,12 +951,16 @@ removes it.
 
 Without `--force`, the command first checks the box's files for changes. In a
 git repository, a change is an uncommitted file or a commit that no remote
-has. Otherwise, it's a file that differs from when the box started. A box
-with no changes is removed. On a terminal, the command asks before it removes
+has. Otherwise, it's a file that differs from when the box started. The
+command removes a box with no changes. On a terminal, it asks before it removes
 a box whose files changed or could not be checked. Off a terminal, or with
-`--no-input`, it refuses that box with exit code 2 and names `--force`. When
-the check fails, the message names the path it could not check and the
-failure.
+`--no-input`, it refuses that box with exit code 2. The message lists the
+work that removing the box deletes, in the same lines a terminal shows above
+the question, and names `--force`. It lists at most 10 files and says how
+many more there are. It escapes control characters in file names. When the
+only work at risk is commits that no remote has, the message says that the
+box has commits not pushed to any remote. When the check fails, the message
+names the path it could not check and the failure.
 
 ### `box rename`
 
@@ -853,7 +999,7 @@ a terminal (`tty`), is connected without one (`attached`) or runs on its own
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--network` | | Show the box's effective network policy in place of the box: the ingress and egress rules in force, the ports the box published while it runs, the names its egress refused, and the VPN networks the box keeps |
+| `--network` | | Show the box's effective network policy in place of the box: the ingress and egress rules in force, the ports the box published while it runs, and the names its egress refused |
 | `--output <json\|yaml>` | `-o` | Write the box and its running commands in this format instead of text. With `--network`, only `json` is available |
 
 `--network` prints the rules the box runs under. A box with no egress rules
@@ -862,18 +1008,15 @@ the box published while it runs follow, under
 `live ingress (published at runtime)`. The names the box looked up that
 its `allow_dns_hosts` does not list follow under
 `refused names (looked up, not in allow_dns_hosts)`. Each row gives the
-name, how many lookups of it were refused, and the time of the last one, in
-UTC. The most recent refusal comes first. A repeat of a name adds to its
+name, how many of its lookups the host refused, and the time of the last
+one, in UTC. The most recent refusal comes first. A repeat of a name adds to its
 count and adds no row. The host keeps up to 32 names for each box, and a
 last row counts the older names it no longer keeps. A stopped box still
 shows the names refused while it ran. A restart of the host daemon clears
-them. With `-o json`, the document lists them in `refused_names`. The VPN networks the box keeps
-follow last, under `vpn networks (not connected yet)`. They are the
-entry's `network.vpn_network_names`, then each `--vpn-network-names`
-value. `minimald` does not connect the box to a VPN yet. With `-o json`,
-`--network` writes one JSON document, `min/v1/session-policy`, in place
-of the text. The document lists the names in `vpn_network_names`. The
-command refuses `-o yaml` with `--network`, with exit code 2.
+them. With `-o json`, `--network` writes one JSON document,
+`min/v1/session-policy`, in place of the text. It lists the refused names
+in `refused_names`. The command refuses `-o yaml` with
+`--network`, with exit code 2.
 
 A `build boxes` block follows while a package builds for the box, with one
 line for each build box and what it can reach. That reach is the build box's,
@@ -935,15 +1078,15 @@ use another project, give `--repo-dir <DIR>` (short `-C`).
 the host, before any box exists. For an entry that sets an action key, it
 shows the spec that `min box run <ENTRY>` sends. It shows the spec also
 when that command refuses the entry, so you can see why a start or a run
-refuses it. For an entry of a Box Type that this release does not create
-boxes of, it gives the refusal and exit code 3 that `min box start` gives.
-Minimal renders it from the project's
-`minimal.toml` each time and does not save the render. A box keeps the spec
-that its creation stored, and `min box spec <BOX>` shows it. To change the spec of the
-next box, edit the entry, its [`[box_types]`](./minimal-dot-toml.md#box-types)
+refuses it. For an entry of a type that `min` creates no boxes of, it gives
+the refusal and exit code 3 that `min box start` gives. Minimal renders it
+from the project's `minimal.toml` each time and does not save the render. A
+box keeps the spec that its creation stored, and `min box spec <BOX>` shows it.
+To change the spec of the next box, edit the entry, its [`[box_types]`](./minimal-dot-toml.md#box-types)
 type or `[defaults]`. [Entry tables](./minimal-dot-toml.md#entries) and
 [`[sessions.<name>]`](./minimal-dot-toml.md#sessions) describe the keys. A comment or a `sources` field names the
-layer that set each value. A secret shows only as its reference, never as its
+layer that set each value. A host that a service of `network.uses` added
+names the service and the table that lists it in `uses`. A secret shows only as its reference, never as its
 value. When the entry declares a broker secret, the Box Egress Proxy rows
 follow.
 
@@ -975,7 +1118,7 @@ the loadout file for a variable from a loadout. Put a secret value in a
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--output <toml\|json\|yaml>` | `-o` | The format of the spec. The default is `toml` |
-| `--network`, `--ingress`, `--allow-subnets`, `--allow-dns-hosts`, `--allow-protocols`, `--deny-subnets`, `--deny-all-egress` | | Overrides of the entry's `[network]` keys, as on [`session start`](#session-start) |
+| `--network`, `--ingress`, `--allow-subnets`, `--allow-dns-hosts`, `--allow-service`, `--allow-protocols`, `--deny-subnets`, `--deny-all-egress` | | Overrides of the entry's `[network]` keys, as on [`session start`](#session-start) |
 | `--loadout <NAME>` | | Apply the named loadout, as on [`session start`](#session-start). Repeatable |
 | `--no-loadouts` | | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
 | `--no-hooks` | | Show the spec with no lifecycle hook, from the loadouts or from `minimal.toml`, as a box started with `--no-hooks` stores it |
@@ -991,7 +1134,7 @@ The spec of a box holds the packages that its loadouts add, and the
 `env_vars` and `patches` of every layer, the loadouts included. So
 `min box spec <BOX>` shows what `min box spec <ENTRY>` shows when you pass it
 the same `--loadout` or `--no-loadouts` flags that you gave `min box start`.
-A box that an earlier release created has a spec without them. The host
+A box that an older `min` created has a spec without them. The host
 builds the box from what `min` sends with the spec, not from these keys.
 
 The TOML form starts with the box's name and its origin, as the box's record
@@ -1002,7 +1145,7 @@ entry asks each new box from it to take. The form labels it so, because
 it is not the name of the box.
 
 The spec of a box lists its
-[lifecycle hooks](./loadouts.md#lifecycle_hooks---scripts-at-session-transition-points),
+[lifecycle hooks](./loadouts.md#lifecycle_hooks),
 each with the loadout or project that declared it. A box started with
 `--no-hooks` lists none. To read a box and not an entry of the same name,
 give the box's id.
@@ -1040,9 +1183,10 @@ min type show <NAME> [-o json|yaml|toml]
 `min type list` lists the box types that the project can use. These are the
 built-in types `session`, `task` and `box`, and each type of the project's
 `[box_types]` in `minimal.toml`. `box` is the type of a `[boxes.<name>]` entry
-that sets no `type`, and `min type show box` lists no default and no
-constraint. Each row shows the type's source, `builtin` or `project`, the
-type it extends, and the built-in type at the end of its chain.
+that sets no `type`. `min type show box` lists one default,
+`loadout_mode = "open"`, and no constraint. Each row shows the type's
+source, `builtin` or `project`, the type it extends, and the built-in type
+at the end of its chain.
 
 `min type show <NAME>` shows one type. It shows the type that it extends,
 and the chain of types from the built-in type to this type. It lists each
@@ -1065,48 +1209,46 @@ Outside a project, they show the built-in types only.
 ### `net forward`
 
 ```
-min net forward <SESSION> <LOCAL>:<PORT>
+min net forward <BOX> <LOCAL>:<PORT>
 ```
 
-Forwards a port from a session's box to the laptop: binds
-`localhost:<LOCAL>` and relays every accepted connection over the session's
-SSH channel to `127.0.0.1:<PORT>` inside the box, so a service running in
-the session answers on the laptop with nothing else installed or configured
-on the remote side. `min net forward web 8080:3000` puts the box's port 3000
-on `localhost:8080`. A `<LOCAL>` of `0` binds a free port the OS picks, and
-the forward prints the port it bound. `<PORT>` must be 1-65535.
+Forwards a port of a box to this computer. `BOX` is the box's name, its id
+or the start of its id. `LOCAL` is the port on this computer, and `PORT` is
+the port in the box. The command binds `localhost:<LOCAL>` and relays each
+connection it accepts over SSH to `127.0.0.1:<PORT>` inside the box.
+`min net forward web 8080:3000` puts the box's port 3000 on
+`localhost:8080`. A `LOCAL` of `0` picks a free port, and `min` prints the
+port it picked. `PORT` is a number from 1 to 65535.
 
-Each accepted connection gets its own SSH channel, and the daemon dials
-`127.0.0.1:<PORT>` on the box's side of the session: inside the box's own
-network namespace when it has one (`--network none`, `--network own_ip`), or
-the namespace it shares with the daemon when it does not (`--network
-host_ip`). Either way the port reached is the one the box's service binds,
-so the command works for every network mode a session can have.
+Each connection gets its own SSH channel. The daemon dials
+`127.0.0.1:<PORT>` in the box's own network namespace when the box has one
+(`--network none` or `--network own_ip`). A `--network host_ip` box shares
+the daemon's namespace, and the daemon dials there. In every network mode,
+the port reached is the one that the box's service binds.
 
-The forward follows the session, not the box's process: a session record
-that outlives its box is the normal state after [`host stop`](#host-stop), which keeps
-records, and a forward that refused such a session would be stranded against
-every session that survived a daemon restart. Where the dial has to run
-inside the box — an isolated session's own network namespace — the daemon
-brings a box that isn't running up for the dial. A
-`--network host_ip` box shares the daemon's namespace, so its dial needs no
-box up: a session nothing has started answers with a refused connection
-until something starts the box.
+The forward needs the box's record, not a running box, and it does not
+resume a stopped or exited box. While a box with its own network namespace
+is stopped or exited, each connection to the forward closes at once. For a
+`--network host_ip` box the daemon dials the port in its own namespace
+whatever the box's state, so the connection reaches any process that
+listens on that port. `min box resume --detach <BOX>`
+starts a stopped or exited box that has a terminal, and the next connection
+reaches it.
 
-The forward stays in the foreground and ends on `Ctrl-C`, when the box
-is removed, or when the daemon goes away; the listener and every open relay
-close with it. `min host stop` does not remove a box: it ends a forward only because the
-daemon's exit does, and it keeps every box record, so a later
-`min net forward` reaches those sessions again.
+The forward stays in the foreground. It ends when you press `Ctrl-C`, when
+the box is removed, or when the daemon that runs the box stops. The listener
+and every open relay close with it. `min host stop` ends a forward because
+the daemon stops. It stops each running box and keeps its record. A later
+`min net forward` reaches a box again once `min box resume` starts it.
 
 ### `finalize-install`
 
 ```
-min finalize-install [--show [--script | --json]] [--undo]
+min finalize-install [--show [--script | --json]] [--undo] [--ct-mark-mask <MASK>] [--tpm]
 ```
 
-The installer runs without privilege. Anything on this host that needs root
-is left for this command, which runs it in one `sudo` call. Until it runs,
+The installer runs without privilege. It leaves each step on this host that
+needs root to this command, which runs them in one `sudo` call. Until it runs,
 the hostname proxy serves box names. The host line that
 `min session start` prints says how the box name opens. While the proxy
 serves the names, the line is
@@ -1128,11 +1270,11 @@ The `BOX NAMES` row of `min ls` states the same words. While any item is not
 done, the line ends with `; finish setup: min finalize-install`. When the proxy failed
 to bind, the cause replaces the resolution and the box stays named:
 `names: <box>.min.internal: the hostname proxy is not serving: <cause>`, with
-the same clause after it when it applies. A session
-start never prints or runs the privileged step.
+the same clause after it when it applies. A box start never prints or runs
+the privileged step.
 
 On macOS, a box opens at its name directly once `min finalize-install` has
-run. A port that the box publishes, by `--ingress` at activate or by
+run. A port that the box publishes, by `--ingress` at its start or by
 `min net expose` inside the box, opens at `http://<box>.min.internal:<port>`
 in the default profile of Safari, Chrome or Firefox. A browser profile that
 resolves names through DNS over HTTPS does not resolve box names. The box then
@@ -1143,7 +1285,7 @@ the host line names. The hostname proxy keeps serving
 after the step, and it refuses a port that the box did not publish, the same
 as a direct connection.
 
-An activation refuses a declared `--ingress` host port that something on this
+A start refuses a declared `--ingress` host port that something on this
 machine already holds, and leaves no box behind. The refusal names the port
 and its holder, and suggests the next port up:
 
@@ -1191,14 +1333,14 @@ On macOS the step installs the box-name service's program in an app bundle,
 `/Library/PrivilegedHelperTools/Minimal.app`, that root owns. The service and
 the job that reserves the local range both run that program. A release signs
 the bundle, so System Settings lists the two jobs under the bundle's name,
-Minimal, in General, then Login Items & Extensions. A host that ran the step
-from an earlier release has a bare `minzoned` program in the same directory
-and a script for the local range. The next `min finalize-install` replaces
-both with the bundle.
+Minimal, in General, then Login Items & Extensions. A host where an older
+`min` ran the step has a bare `minzoned` program in the same directory and a
+script for the local range. The next `min finalize-install` replaces both
+with the bundle.
 
 After an upgrade, the box-name service on this host can be the one that an
-earlier release installed. When it speaks an older protocol than this
-release's daemon, it refuses the daemon. A box that already exists stays
+older `min` installed. When it speaks an older protocol than the daemon, it
+refuses the daemon. A box that already exists stays
 reachable through the hostname proxy, and its host line ends with
 `; finish setup: min finalize-install`. A new box in a VM does not start,
 because the service gives it no address. The start fails with this reason:
@@ -1215,8 +1357,8 @@ because its name lookups fail.
 
 `min finalize-install --show` lists the names item as missing and gives the
 reason, `the installed DNS service speaks protocol <installed>, not this daemon's <daemon>`.
-The next `min finalize-install` replaces the service with this release's
-copy.
+The next `min finalize-install` replaces the service with the copy that this
+`min` ships.
 
 `min finalize-install` prints the summary of what is missing: one line for
 each item, and under a missing item what it costs you today. `--show` also
@@ -1237,9 +1379,9 @@ enforces deny-all egress installs while a daemon is running, on a host with
 systemd, the script also prints `note: a Minimal daemon is running. If a box you start next still says this machine cannot enforce its egress yet, restart the daemon. Run min host stop local0 --provider local, which stops each running box and then the daemon. Then run min ls --provider local, which starts the daemon again.`
 When `min finalize-install` runs with `--minimal-dir`, both commands in the
 note carry the same `--minimal-dir`, made absolute.
-A daemon of this release reads the machine again once the step places it, so
-the restart is for a daemon started by an earlier release. Without systemd no
-unit places a restarted daemon, so the script does not advise a restart.
+A daemon from this version of `min` reads the machine again once the step
+places it, so only a daemon from an older `min` needs the restart. Without
+systemd no unit places a restarted daemon, so the script does not advise a restart.
 On a host that needs nothing it prints
 `Every part of the install is finished on this machine; there is nothing to run.`
 and exits 0. It lists a fact that no script can change, such as cgroup2
@@ -1275,6 +1417,7 @@ items are installed.
 | `--show --json` | Print the summary as one JSON document under the schema `min/v1/finalize-install`. Each item has a stable id and a state: `done`, `missing`, `waiting`, or `cannot`. Exits non-zero while any item is not `done`. |
 | `--undo` | Remove everything the step installed on this host. It accepts only `--show --script`, which prints the removal script instead. |
 | `--tpm` | On Linux, also add you to the group of the TPM device. The TPM then seals the key of an encrypted file store that `min` makes. A store whose key is in a file already keeps it there. The group lets every program that runs as you send the TPM any command. Where the owner and lockout hierarchies have no password, that includes clearing the TPM. Without `--tpm`, the command never adds that membership. Not with `--undo`. |
+| `--ct-mark-mask <MASK>` | On Linux, set the two connection-mark bits that egress enforcement uses. Give two adjacent bits in hex, such as `0x0c000000`. Use it when another firewall rule already uses the default bits. The boot service keeps the value. Not with `--undo`. |
 
 The names step points at the port the daemon's zone answerer listens on, so
 it needs a running daemon that has bound its answerer. It does not start one.
@@ -1292,7 +1435,7 @@ step added. A profile
 or a classifier tree installed another way stays, with a note. It also removes the box-name
 service and its program copy, the resolver hook, and on macOS the local range
 unit. On macOS the program copy is the app bundle, and `--undo` also removes
-the bare program and the range script that an earlier release installed.
+the bare program and the range script that an older `min` installed.
 On macOS the local range addresses come off the loopback too, and `--undo`
 removes the resolver file's directory when it holds nothing else. While a VM
 is running, the addresses stay and a note says so. Nothing else that `--undo`
@@ -1315,6 +1458,18 @@ place of the question. On a fresh install, box names wait for the first
 `min`, and the step has no script to run yet. Then the card prints no
 question and no sudo line. It names `min finalize-install` as the step to run
 after your first `min`.
+
+### `host list` (alias: `ls`)
+
+```
+min host list
+```
+
+Lists the hosts on this computer, one row each with its name, provider and
+state. The state is `running`, `stopped` or `not responding`. Each named VM
+that you start with `--vm` is a host of its own, such as
+`dev.local-minvmd0`. With no host on this computer, the command prints
+`No local host on this machine yet.`
 
 ### `host show`
 
@@ -1343,10 +1498,24 @@ stops the daemon without waiting for it to shut down cleanly. On a VM host,
 `--force` stops the VM from this machine, and data not yet written to disk
 inside the VM can be lost.
 
-A daemon of an older release on a native host cannot list its boxes, so
+A daemon from an older `min` on a native host cannot list its boxes, so
 `min host stop` sends it the daemon stop alone. Without `--force`, that
 daemon refuses to stop while boxes run on it. With `--force`, it stops and
 its boxes end.
+
+### `provider list` (alias: `ls`)
+
+```
+min provider list [--all]
+```
+
+Lists the provider that `min` uses, with its hosts. On macOS, `min` always
+uses `local-minvmd`. On Linux, it chooses the provider as
+[Choosing the provider on Linux](#choosing-the-provider-on-linux) describes.
+
+`--all` lists every provider on this computer that has a host. When `min`
+runs inside a box, the list also has `local-box`. When `--all` finds no
+provider, the command prints `No local provider on this machine yet.`
 
 ### `auth login` (alias: `min login`)
 
@@ -1358,8 +1527,8 @@ min login [--device]
 Signs in to GitHub and keeps the sign-in in the host keychain. It opens
 GitHub in your browser. With `--device`, or in a build with no browser
 sign-in, it prints a code to enter at github.com. The token stays in the host
-keychain. On Linux the host keychain is Secret Service, and a session with no
-Secret Service keyring keeps the token in the
+keychain. On Linux the host keychain is Secret Service, and a login session
+with no Secret Service keyring keeps the token in the
 [encrypted file store](#the-encrypted-file-store-on-linux). `min auth login`
 then prints one line on standard error that says so, names the directory and
 says how the store's key is held.
@@ -1370,7 +1539,7 @@ GitHub App. With no installation, it gives the install URL,
 `https://github.com/apps/gominimal/installations/new`, where you choose the
 repositories your boxes can reach. The browser page links there too. The
 browser sign-in then waits up to 5 minutes for the installation, and Ctrl-C
-stops the wait. The sign-in is already saved. If the wait ends without an
+stops the wait. `min auth login` has already saved the sign-in. If the wait ends without an
 installation, `min auth login` gives the install URL again.
 
 `min login` is the same command as `min auth login`. It takes the same flags
@@ -1382,25 +1551,74 @@ and prints the same prompts.
 min auth status
 ```
 
-Shows whether `min` holds a GitHub sign-in, and when the token expires. It
-never prints the token. When the sign-in is in the
+Prints whether you are signed in to GitHub. It reads the record of the
+sign-in in the host keychain and never prints the token. It takes no flags.
+It prints one of these lines:
+
+| State of the sign-in | Line |
+|----------------------|------|
+| No sign-in | ``Not signed in to GitHub. Run `min auth login` to sign in.`` |
+| The token has not expired | `Signed in to GitHub as <account>. The token expires at <time>.` |
+| The token expired, and the sign-in can still renew it | `Signed in to GitHub as <account>. The token renews at the proxy on the next request that uses it.` |
+| The token expired, and the sign-in can no longer renew it | ``The GitHub sign-in for <account> expired at <time>. Run `min auth login` to sign in again.`` |
+
+A time has the form `2026-12-03 14:05 UTC`. The command exits 0 in each
+state.
+
+When the sign-in is in the
 [encrypted file store](#the-encrypted-file-store-on-linux), one more line
-names that store, its directory and how its key is held. It then prints one
-line for each key of the Box Egress Proxy that is a software key, and names
-the store that holds the key.
+names that store, its directory and how its key is held, such as
+`The GitHub sign-in is in the encrypted file store in <directory>, with its key sealed by the TPM.`
+
+On Linux, the [Box Egress Proxy](../guide/glossary.md#box-egress-proxy)
+creates each of its keys in the TPM, the hardware key store of the machine.
+When the TPM cannot create a key, the proxy keeps that key as a software key,
+in Secret Service, the keyring service of the Linux desktop, or in the
+encrypted file store on a host with no Secret Service. The command prints one
+more line for each software key:
+`The proxy's <role> key is a software key in <store>. A program running as your user can copy it.`
+The role is `sealing`, `root` or `signing`, and `<store>` names the store
+that holds the key.
+
+### `auth logout`
+
+```
+min auth logout
+```
+
+Signs out of GitHub. It deletes the sign-in from the host keychain, then asks
+GitHub to revoke the token. It takes no flags. It prints
+`Signed out of GitHub. Boxes created before now lose GitHub access at their next request.`
+The processes in those boxes keep running. A later `min auth login` does not
+restore GitHub access to those boxes.
+
+With no sign-in, it prints `Not signed in to GitHub.` and exits 0.
+
+Deleting the sign-in from the host keychain ends the access. If GitHub does not
+confirm the revocation, the command still exits 0 and prints this on stderr:
+
+```
+GitHub did not confirm the sign-out. The sign-in is removed from this machine. To be sure GitHub revoked it, revoke the app at https://github.com/settings/apps/authorizations.
+```
+
+If the keychain still holds the token after the delete, the command fails
+with `The GitHub sign-in was not removed, so you are still signed in`.
 
 ### `secret set`, `secret list` and `secret rm`
 
 ```
-min secret set <ID>
-min secret set <ID> --authority <HOST[:PORT]>... (--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>) [--yes]
-min secret list
-min secret rm <ID> [--yes]
+min secret set <ID> [--store keychain]
+min secret set <ID> --authority <HOST[:PORT]>... (--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>) [--store keychain] [--yes]
+min secret list [--store keychain]
+min secret rm <ID> [--store keychain] [--yes]
 ```
 
-These commands keep secrets for the Box Egress Proxy in the host keychain,
-the one store `--store` takes. The proxy reads a stored value and sends it
-upstream for a box. The box itself never gets the value.
+These commands keep secrets for the Box Egress Proxy in the host keychain.
+The proxy reads a stored value and sends it upstream for a box. The box
+itself never gets the value. `--store` names the store that holds the
+secret. The one store, and the default, is `keychain`, and the commands
+refuse any other store name. `min secret ls` is another name for
+`min secret list`.
 
 `min secret set` reads the value from the terminal, or from standard input
 when that is not a terminal, and prints only the identifier. With
@@ -1471,6 +1689,13 @@ current and the new fields and replaces the rule only when you answer yes.
 `--yes` replaces it without asking. Without a terminal, and without `--yes`,
 the command refuses and changes nothing.
 
+When `min` cannot replace your `config.toml`, `min secret set` prints the
+lines of the rule to add. When no rule for `<ID>` applies, it asks whether to
+store the secret without the rule, and `--yes` stores it. No box uses the
+secret until you add the rule. When a rule with other fields applies, it asks
+too, because the new value goes to the hosts of that rule. Only a terminal
+answers that question, and `--yes` does not.
+
 `min secret list` prints each stored secret and its store. It shows the
 secret's rule: the authorities, the injection form and the consent `action`.
 It also says whether the proxy reads the secret without a prompt. It never
@@ -1483,10 +1708,13 @@ hosts, in the service's form.
 default answer is no. `--yes` removes both without asking. Without a terminal,
 and without `--yes`, `rm` refuses and changes nothing. When the secret is
 already gone, `rm` still removes its rule, after the same question, and says
-so. A rule in the organization's `/etc/minimal/config.toml` stays.
+so. A rule in the organization's `/etc/minimal/config.toml` stays. When
+`min` cannot replace your `config.toml`, `rm` prints the lines of the rule to
+remove and asks before it removes the secret alone. `--yes` removes the
+secret without asking, and the rule stays.
 
-On Linux the host keychain is Secret Service. In a session with no Secret
-Service keyring, `min secret set` keeps the value in the
+On Linux the host keychain is Secret Service. In a login session with no
+Secret Service keyring, `min secret set` keeps the value in the
 [encrypted file store](#the-encrypted-file-store-on-linux). It then prints one
 line on standard error that says so, names the directory and says how the
 store's key is held. `min secret list` shows a `kept in` row for each secret
@@ -1498,8 +1726,8 @@ removed the secret from.
 On Linux, `min` and the Box Egress Proxy keep their items in Secret Service.
 The items are the GitHub sign-in and the secrets of `min secret set`. They
 are also the key that signs this machine's requests to the proxy, and the
-proxy's own keys where no TPM holds them. Some sessions have no Secret Service, such as an SSH session on a
-headless host. There they keep each item in a file under
+proxy's own keys where no TPM holds them. Some login sessions have no Secret
+Service, such as an SSH session on a headless host. There they keep each item in a file under
 `$XDG_DATA_HOME/minimal/secrets`, which is `~/.local/share/minimal/secrets`
 by default. No setting turns this on. macOS does not use this store.
 
@@ -1510,12 +1738,13 @@ An item goes to the file store in three cases only:
 - Secret Service has no default keyring to take a new item.
 
 A locked keyring, and a Secret Service that does not answer in time, stay
-errors. Nothing is written to a file then.
+errors. `min` writes nothing to a file then.
 
 `min` reads both stores. When both hold an item, it uses the one in Secret
 Service. `min auth logout` and `min secret rm` remove the item from each store
-that the session reaches. A session that cannot reach Secret Service leaves
-the copy there, so run the removal again from the desktop session.
+that the login session reaches. A login session that cannot reach Secret
+Service leaves the copy there, so run the removal again from the desktop
+session.
 An item stays in the store that took it: nothing moves between the stores.
 
 A session bus that does not answer does not prove that the host has no
@@ -1530,12 +1759,12 @@ The first time Secret Service takes an item for you, or shows one that it
 holds, `min` writes the file `$XDG_DATA_HOME/minimal/secret-service-used`.
 The file records that your keyring held secrets on this machine.
 
-While the file exists, a session that cannot reach Secret Service does not
-use the file store. Such a session is an SSH session on a machine where you
-also have a desktop session. `min secret set`, `min secret rm`,
+While the file exists, a login session that cannot reach Secret Service does
+not use the file store. Such a login session is an SSH session on a machine
+where you also have a desktop session. `min secret set`, `min secret rm`,
 `min secret list`, `min auth login` and `min auth logout` fail there. The
 error says that a Secret Service keyring has held your secrets and that this
-session cannot reach it. It tells you to run the command from the desktop
+login session cannot reach it. It tells you to run the command from the desktop
 session. A read still returns an item that the file store itself holds.
 
 A machine can lose its desktop keyring for good, such as one that became a
@@ -1652,14 +1881,14 @@ empty and stays in place.
 min loadout list [--dir <DIR>]
 ```
 
-Lists loadouts from the user's config directory, in both layouts —
+Lists loadouts from the user's config directory, in both layouts:
 `<name>.toml` and `<name>/loadout.toml`. `--dir` overrides the
 loadouts directory (default: `<config>/minimal/loadouts`, e.g.
 `~/.config/minimal/loadouts` on Linux).
 
-A loadout that fails to load is reported on stderr and makes the command exit
-non-zero, leaving the table of valid loadouts intact. That covers a malformed
-file and a name defined in both layouts at once, which is
+The command reports each loadout that fails to load on stderr and exits
+non-zero. It still prints the table of the loadouts that load. That covers
+a malformed file and a name defined in both layouts at once, which is
 [an error rather than a precedence rule](./loadouts.md#where-loadouts-live).
 
 ### `dirs`
@@ -1670,54 +1899,68 @@ min dirs
 
 Prints important directories and file paths for debugging.
 
+### `doctor`
+
+```
+min doctor
+```
+
+Checks that no record of the egress audit log was changed or removed. The
+Box Egress Proxy writes this log, and `min doctor` reads its files on this
+computer. The command exits 0 when the hash chain of the log verifies or the
+log has no records. It also exits 0 when old audit files are missing and the
+chain in the remaining files verifies. It then prints that files are
+missing, because `min` removes old audit files itself and the check cannot
+tell who removed them. When a record was changed or removed, the command
+names the record and the file where the chain breaks, and exits 6. It takes
+no flags of its own and starts no daemon.
+
 ### `bug`
 
 ```
-min bug [-o <OUTPUT>] [--upload [--context <TEXT>] [--security] [--endpoint <URL>]]
+min bug [-o <OUTPUT>] [--no-guest] [--guest-timeout-secs <SECONDS>] [--log-tail-bytes <BYTES>] [--upload [--context <TEXT>] [--security] [--endpoint <URL>]]
 ```
 
-Collects a diagnostic bundle (logs, state, config) to send to the minimal
-dev team. Writes `minimal-diag-<timestamp>.tar.zst` to the current
-directory; `-o/--output` overrides the path. The archive contains host
-system facts, log tails, redacted config, and state listings, plus a
-`manifest.json` recording any collector that failed or timed out; a
-broken install still yields a valid archive that explains what is
-missing.
+Collects a diagnostic bundle (logs, state, config) to send to the Minimal
+team. It writes `minimal-diag-<timestamp>.tar.zst` to the current directory,
+and `-o/--output` names another path. The archive holds host system facts,
+log tails, redacted config and state listings. Its `manifest.json` records
+each collector that failed or timed out, so a broken install still gives a
+valid archive that says what is missing.
 
-Because sessions are interactive, the bundle also records the terminal
-`bug` itself ran on (`host/terminal.json`): whether stdin, stdout, and
-stderr are ttys — the same condition `attach` gates on, so a run under a
-pipe or CI is distinguishable from a real terminal — and, for each that
-is, its device and its `TIOCGWINSZ` geometry (rows, columns, and the
-`xpixel`/`ypixel` size emulators report), which is what makes a garbled
-TUI or wrong wrapping diagnosable.
+| Flag | Description |
+|------|-------------|
+| `--no-guest` | Collect from this computer only. The command contacts no daemon and asks none for its bundle |
+| `--guest-timeout-secs <SECONDS>` | Wait this many seconds for each daemon's bundle. The default is 60 |
+| `--log-tail-bytes <BYTES>` | Keep this many bytes from the end of each log file. The default is 32 MiB (33554432 bytes). The value must be at least 1 and at most 64 MiB (67108864 bytes). `min` refuses a value outside that range and collects nothing |
 
-The bundle is scoped to a project, so it can be attributed to one. Every
-other collector describes a machine, and a machine hosts many projects:
-two bundles taken on one host from two checkouts otherwise read
-identically. `manifest.json` therefore opens with the project's name,
-root, and which config file defines it (`minimal.toml` or
-`.minimal/minimal.toml`), repeated in `project/project.json` along with
-the directory `bug` was actually run from. Run outside a project, the
-manifest records that as a finding with its reason rather than falling
-silent.
+The bundle records the terminal that `bug` ran on, in `host/terminal.json`.
+It says whether stdin, stdout and stderr are terminals, the same check that
+`attach` makes, so a run under a pipe or CI shows as such. For each one that
+is a terminal, it records the device and its `TIOCGWINSZ` size: rows,
+columns, and the `xpixel` and `ypixel` size that emulators report. These
+facts explain a garbled TUI or wrong line wrapping.
 
-Only the project's identity is recorded there — its name, its root, its
-config file's relative path, and where `bug` ran from. No configuration
-*values*; the redacted config is collected separately, under the
-allowlist policy below.
+The bundle names the project it was taken in. `manifest.json` opens with the
+project's name, its root, and the config file that defines it
+(`minimal.toml` or `.minimal/minimal.toml`). `project/project.json` repeats
+them with the directory that `bug` ran from. Two bundles taken on one host
+from two checkouts differ there. Outside a project, the manifest records
+that and the reason. These fields hold no configuration values. The redacted
+config is collected separately, under the allowlist below.
 
-Diagnosing a wedged system must not change it: `bug` mutates no state and
-never starts a daemon; it works even when none are running.
+`bug` changes no state and never starts a daemon, so it works when none
+runs.
 
-Secret-shaped values (env vars, tokens) are redacted before they enter
-the archive: only a small allowlist of env names (`RUST_LOG`, `HOME`,
-`SHELL`, `TERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `COLORTERM`,
-`PATH`, and the `XDG_*` / `MINIMAL_*` / `MINVMD_*` / `MINIMALD_*`
-prefixes) have values captured verbatim (a sensitive-shaped
-name always loses to the allowlist), and every other env var is reported
-by name only. Session and project file contents are never included, only
-name/size listings. Review the archive before sharing.
+`min` redacts values that look like secrets, such as tokens, before they
+enter the archive. Only a small allowlist of environment variables keep
+their values: `RUST_LOG`, `HOME`, `SHELL`, `TERM`, `TERM_PROGRAM`,
+`TERM_PROGRAM_VERSION`, `COLORTERM`, `PATH`, and the names that start with
+`XDG_`, `MINIMAL_`, `MINVMD_` or `MINIMALD_`. A name on the allowlist keeps
+its value even when the name looks sensitive. The bundle lists every other
+variable by name only. It lists the files of boxes and projects by name and
+size, and never copies their contents. Review the archive before
+you share it.
 
 `--upload` sends the bundle to the diag portal after `bug` writes it to
 disk. A failed upload leaves the archive in place. The upload sends
@@ -1744,9 +1987,9 @@ line. See [`diag`](#diag).
 
 `--security` sends the bundle as a security report, for a suspected
 vulnerability. It needs `--upload`. Only portal owners can read the
-report. Its description is never public, it is never filed to public
-GitHub, and the results go to a private channel. `bug` prints these
-lines instead:
+report. The portal never makes its description public or files it on
+public GitHub, and it sends the results to a private channel. `bug` prints
+these lines instead:
 
 ```
 Received privately as a security report. Only the minimal team's portal owners can read it.
@@ -1783,39 +2026,66 @@ when nobody uploaded it, it expired, or someone already deleted it.
 ### `init`, `add`, `update`
 
 ```
-min init [-y|--yes]
+min init [-y|--yes] [--force]
+min init <ENTRY> --type <TYPE>
+min init --session <NAME>
+min init --task <NAME>
 min add <--box|--runtime|--build|--task <TASK>> <PACKAGES>...
 min update
 ```
 
-Project-configuration conveniences mirroring the corresponding `mip`
-commands: initialize minimal configuration from your source tree, add a
-tool or dependency, and refresh local checkouts of upstream packages and
-the embedded standard library. See the [mip reference](./cli-mip.md) for
-details.
+`min init`, `min add` and `min update` share their names with `mip`
+commands that do the same job. They are `min` commands, not passthroughs to
+`mip`, and their flags can differ. See the [mip reference](./cli-mip.md) for
+the `mip` commands.
 
-When the repository's `origin` remote is on github.com, `min init` also writes
-`uses = ["github"]` under `[defaults.network]`. Each box then gets GitHub's
-hosts. After you run `min auth login`, new boxes that a Box Egress
+`min init` reads the files in the project directory and writes a
+`minimal.toml` that fits them. It shows the file and asks before it writes.
+`--yes` writes without asking. `min init` refuses to replace a
+`minimal.toml` that exists unless you give `--force`. `--yes` does not
+replace it.
+With an entry name and `--type`, `min init` adds that entry to the
+`minimal.toml` that exists. The type is `session`, `task`, `box`, or a
+`[box_types]` type that extends one of them. For the type `box`, the entry
+also gets `pty_enabled = true`. `--session <NAME>` and
+`--task <NAME>` do the same for those types. A task entry gets only its
+`type`. A run of it fails with exit code 3 until you set `exec`, `bash`
+or `echo` in its `[boxes.<NAME>]` table. An entry name is 1 to 63
+characters of `a-z`, `0-9` and hyphens. It cannot start or end with a
+hyphen, and some names are reserved.
+
+When the repository's `origin` remote is on github.com, `min init` also
+writes `uses = ["github"]` under `[defaults.network]`. Each box then gets
+GitHub's hosts. After you run `min auth login`, new boxes that a Box Egress
 Proxy serves also get the GitHub token, task boxes included. A task run asks
 about the token once for the project and keeps a yes, as
-[tasks](./tasks.md#networking) describes. Older boxes start without the token. When git in one of them needs a GitHub credential, it says
-how a new box gets one. See [`network.uses`](./minimal-dot-toml.md).
+[tasks](./tasks.md#networking) describes. Older boxes start without the
+token. When git in one of them needs a GitHub credential, it says how a new
+box gets one. See [`network.uses`](./minimal-dot-toml.md#uses).
 
-`min update` is not a self-update. It re-pins the project's `[upstream]` link
-(and any sideloads) in `minimal.toml` to the current head of each tracking
-branch — rewriting `locked_commit` and leaving the file modified in your
-working tree — then refreshes the local checkouts to match. The standard
-library is embedded in the `min` binary and is only refreshed or verified
-locally — its commit is not re-pinned. The next `min session start`
-materializes the new closure, which can take several minutes on the first
-start. When no pin has moved it reports that and leaves `minimal.toml`
-unchanged. To update the `min` binary itself, reinstall it with the
-installer.
+`min add` writes the packages to one list in `minimal.toml`, and one flag
+picks the list. `--box` writes them to the `packages` of
+`[defaults.session]`, so each new session box has them. `--runtime` writes
+them to `runtime_packages` and `--build` to `build_packages`, both in the
+`[stack]` table. `--task <TASK>` writes them to the packages of that task,
+which must already exist in `minimal.toml`. On the host, `min add` does not
+install into a box that exists. After `--box`, it says so on stderr and
+names `min add <PACKAGES>`, which you run inside a running box to add the
+packages there. `--session` is a hidden alias of `--box`. Typed on the host,
+it prints a hint that names `--box` and then runs as `--box`. With the
+`local` provider, `min add` downloads the packages at once. With the
+`local-minvmd` provider, the next box you start downloads them.
 
-These three are deliberate exceptions to the `min <noun> <verb>` convention:
-they are passthroughs to the `mip` commands of the same name, and keeping the
-spelling identical across the two CLIs is worth more than the hierarchy.
+`min update` is not a self-update. It moves `locked_commit` in
+`minimal.toml` to the head of the branch that `[upstream]` tracks, and does
+the same for each sideload that names a branch. Then it refreshes the local
+copies. The file stays modified in your working tree, so commit the change.
+The standard library is part of the `min` binary, so its commit does not
+move. With the `local` provider, `min update` downloads the new packages at
+once. With the `local-minvmd` provider, the next box you start downloads
+them, which can take several minutes. When no pin has moved,
+`min update` says so and leaves `minimal.toml` unchanged. To update the
+`min` binary itself, run the installer again.
 
 ### `version`
 
@@ -1846,35 +2116,31 @@ for the three shells with a conventional per-user completion path. With no
 | `zsh` | `$XDG_DATA_HOME/zsh/completions/_min` (default `~/.local/share/...`) |
 | `fish` | `$XDG_CONFIG_HOME/fish/completions/min.fish` (default `~/.config/...`) |
 
-Each file is written atomically — a temporary sibling, then a rename — so a
-half-written completion file never reaches a shell.
+`install` writes each file to a temporary file beside it and then renames
+it, so a shell never reads a half-written completion file.
 
-`install` prints every path it wrote to stdout, one per line. That is a
-contract rather than a convenience: `scripts/install.sh` feeds exactly those
-paths into its install record so `uninstall` can remove them, and derives no
-paths of its own. The bookkeeping therefore has one implementation, reachable
-by everyone rather than only by users who installed via `curl | sh`.
+`install` prints every path it wrote to stdout, one per line. The installer
+records those paths, so `--uninstall` removes them.
 
-A completion directory that exists but is not writable — these are shared,
-user-owned locations that can pre-exist root-owned — produces a warning on
-stderr, not a failure: the other shells still install and the exit status is
-still 0. For `zsh`, a stale `compinit` dump is dropped after a (re)install,
-since it can otherwise keep trusting its cached contents after the completion
-file underneath has changed.
+These directories are shared, and root can own one that exists before the
+install. A completion directory that exists but is not writable gives a
+warning on stderr, not a failure. The other shells still install, and the
+exit status is still 0. After it installs the `zsh` file, `install` deletes
+a stale `compinit` dump, because zsh otherwise keeps its cached completions.
 
-What it emits is a short *registration* shim, not a completion table: it teaches
-the shell to ask `min` itself what to offer. That indirection is what makes
-session arguments completable — `min session attach <TAB>` lists live session
-names, and `min session attach 019<TAB>` lists session IDs, neither of which
-exists at the time a static script would be written. The `SESSION` argument of
+The script does not list completions. It makes the shell ask `min` for them
+when you press Tab. So box arguments complete with
+the boxes that exist when you press the key. `min session attach <TAB>` lists
+the names of live session boxes, and `min session attach 019<TAB>` lists
+their ids. The `SESSION` argument of
 `session attach` completes this way, and so does the box argument of every
 `min box` verb that takes one, such as `box exec`, `box show`, `box rm` and
 `box rename`.
 
-Session completion is best-effort by design. It never starts a daemon — with
-none running there is nothing to list, and booting a VM on a keystroke would be
-a poor trade — and it gives up rather than make you wait if the daemon does not
-answer promptly. In both cases the shell simply offers nothing.
+Box completion never starts a daemon. With no daemon running, there is
+nothing to list, and a keystroke does not boot a VM. When the daemon does not
+answer at once, completion gives up. In both cases the shell offers
+nothing.
 
 To see the candidates without a shell in the loop, or to check completion
 against a non-default backend:
@@ -1884,30 +2150,28 @@ min complete-session-str [<prefix>]              # value<TAB>description per lin
 min --provider local-minvmd complete-session-str # honours global args
 ```
 
-The in-process completer cannot see global args (clap hands a value completer
-only the word being typed), so it always resolves the default backend; this
-hidden command is the way to check any other.
+Shell completion ignores global flags such as `--provider`, so it lists the
+boxes of the default provider. `min complete-session-str` reads global
+flags, so use it to check another provider.
 
-## `git push min://` - the git remote helper
+## The git remote helper for `min://`
 
-Installs of `min` lay down a `bin/git-remote-min` symlink pointing at the
-`min` binary. The binary dispatches on `argv[0]`: when invoked with the
-basename `git-remote-min` (which is how git invokes remote helpers for
-`min://` URLs), it speaks the
-[gitremote-helpers](https://git-scm.com/docs/gitremote-helpers) line
-protocol on stdio instead of the normal CLI.
+The installer creates `bin/git-remote-min`, a symbolic link to `min`. When
+git runs it for a `min://` URL, `min` speaks the
+[gitremote-helpers](https://git-scm.com/docs/gitremote-helpers) protocol on
+stdio in place of its usual commands.
 
-This lets you add a session's workspace as a git remote and push to or
-fetch from it directly:
+This lets you add a box's workspace as a git remote and push to or fetch
+from it directly:
 
 ```
-git remote add session min://<session>
-git push session
+git remote add box min://<box>
+git push box
 ```
 
 When the workspace's worktree is clean, a push to its checked-out branch also
 checks out the new tip. That rewrites files under any process running in the
-session. When the worktree holds uncommitted changes, the branch ref still
+box. When the worktree holds uncommitted changes, the branch ref still
 moves, and the push warns that it skipped the checkout. A push to any other
 branch moves only that branch's ref. A push into a worktree with a detached
 HEAD moves only the refs and warns that it skipped the checkout. HEAD stays
@@ -1915,10 +2179,31 @@ detached. The first push into an empty workspace checks out the branch that
 the fresh repository's HEAD already names, if the push includes it.
 Otherwise it checks out the first pushed branch.
 
-Only the `connect` capability is implemented: on `connect`, the helper
-opens an exec channel to `minimald` over its Unix domain socket (the same
-transport the rest of the CLI uses) and bridges git's pack-protocol
-conversation across it; no external `ssh` or `socat` involved. Only the
-two pack services (`git-upload-pack`, `git-receive-pack`) are accepted.
+The helper implements only the `connect` capability. On `connect`, it opens
+an exec channel to `minimald` over the Unix domain socket that the rest of
+`min` uses, and relays git's pack protocol across it. It needs no `ssh` or
+`socat`, and it accepts only `git-upload-pack` and `git-receive-pack`.
 If the daemon is not running, the helper starts it, using default global
 flags (git invokes helpers without any of `min`'s own flags).
+
+## More reference
+
+These pages are not in the sidebar of the docs site.
+
+- [mip CLI](./cli-mip.md) documents the package and build CLI, which runs on
+  Linux.
+- [Build specs](./build-specs.md) gives the Nickel schema of a package build.
+- [Stack specs](./stack-specs.md) gives the Nickel schema of a build system
+  stack.
+- [Build reproducibility](./reproducibility.md) shows how to make a package
+  build give the same bytes each time.
+- [Linux host setup](./linux-host-setup.md) lists the user namespace settings
+  that `minimald` needs on a Linux host.
+- [Sandbox operations](./sandbox-operations.md) documents the commands of the
+  `min` helper inside a box.
+- [Telemetry](./telemetry.md) describes the opt-in traces and logs of `min`,
+  `minimald` and `minvmd`.
+- [minimald daemon](./cli-minimald.md) shows how to run the host daemon.
+- [minvmd daemon](./cli-minvmd.md) shows how to run the VM daemon.
+- [CLI output style](./cli-output.md) is the style guide for the text that
+  `min` prints for a person: result lines, errors, notes, symbols and colour.
