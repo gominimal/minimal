@@ -208,11 +208,9 @@ order: the current project's boxes first. `-o wide` adds the same columns that i
 The footer names the CPU cores and memory that each host's boxes share,
 such as `VM: 2 CPUs, 32 GiB shared`. A native host says `host:`. A footer
 longer than 80 columns puts each host's resources on a line of their own.
-So does a listing with more than one VM. The footer of `-o wide` names no
-command. It adds a line for where each host answers box names, such as
-`Box names on VM: <box>.min.internal, answered on 127.0.0.1:5353`, and a
-line for where its hostname proxy listens or why it is not serving, such
-as `Proxy on VM: 127.0.0.1:8080 opens <box>.min.internal in a browser`.
+So does a listing with more than one VM. The footer of `-o wide` counts the
+boxes and the running ones, such as `8 boxes · 6 running`, and names no
+command and no resources: the host rows above the table give them.
 
 When the host's own status says that box names do not resolve or open,
 one line on standard error says why, above the list. It names
@@ -745,7 +743,7 @@ With `-o wide`, the table starts with `ID`, the box's id, and adds
 answer, `PARENT`, the box that created this one, `PROVIDER` and `HOST`,
 where the box runs, and `LAST ACTIVITY`, when the box's terminal last wrote output, or
 else last read input, in local time. A value the box does not have shows
-`-`. The wide footer names no command.
+`-`. The wide footer counts the boxes only.
 `NETWORK` shows every box's egress posture, in the words
 `min box show <BOX> --network` uses:
 

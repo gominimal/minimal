@@ -521,9 +521,6 @@ pub(crate) struct ListLook<'a> {
     /// The root of the project the command runs in, whose boxes the table
     /// lists first.
     pub(crate) current: Option<paths::HostAbsPath>,
-    /// The lines the wide view's footer adds about the hosts: where each
-    /// answers box names and serves its hostname proxy.
-    pub(crate) hosts: Vec<String>,
 }
 
 /// One host's resource pool as the footer of `min ls` names it.
@@ -570,7 +567,6 @@ impl ListLook<'_> {
             wide: None,
             pools: Vec::new(),
             current: None,
-            hosts: Vec::new(),
         }
     }
 }
@@ -583,7 +579,6 @@ pub(crate) fn stdout_look(wide: &str, current: Option<paths::HostAbsPath>) -> Li
         wide: Some(wide),
         pools: Vec::new(),
         current,
-        hosts: Vec::new(),
     }
 }
 
@@ -1050,17 +1045,16 @@ pub(crate) fn render_box_rows_in(
         writeln!(out, "{}", line(text, Some(row)))?;
     }
     let running = cells.iter().filter(|row| row.state.running).count();
-    // The wide view shows the ids, so its footer names no command for them,
-    // and it adds where each host answers box names and serves its proxy.
-    let (wide, hosts) = match view {
-        BoxListView::Default => (look.wide, &[][..]),
-        BoxListView::Wide => (None, look.hosts.as_slice()),
+    // The wide view shows the ids, so its footer names no command for them.
+    // It counts the boxes only: `min ls -o wide` prints the host rows, the
+    // resource pool among them, above the table, and no fact appears twice
+    // (Karl, 2026-12-10).
+    let (wide, pools) = match view {
+        BoxListView::Default => (look.wide, look.pools.as_slice()),
+        BoxListView::Wide => (None, &[][..]),
     };
     writeln!(out)?;
-    for line in footer_lines(cells.len(), running, wide, &look.pools)
-        .iter()
-        .chain(hosts)
-    {
+    for line in &footer_lines(cells.len(), running, wide, pools) {
         writeln!(out, "{}", style.dim(line))?;
     }
     Ok(())
@@ -2784,10 +2778,11 @@ keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j
     }
 
     /// Karl's ruling on gominimal/minimal#4211: the wide view puts the id
-    /// first, and its footer names no command. It keeps the counts and the
-    /// pool, and adds the host lines it is given.
+    /// first, and its footer names no command. It keeps only the counts,
+    /// because `min ls -o wide` prints the host rows, the resource pool
+    /// among them, above the table (Karl, 2026-12-10).
     #[test]
-    fn ls_wide_puts_the_id_first_and_names_the_hosts() {
+    fn ls_wide_puts_the_id_first_and_counts_only() {
         let mut out = Vec::new();
         render_box_list_in(
             &mut out,
@@ -2798,9 +2793,6 @@ keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j
             &ListLook {
                 wide: Some("min ls -o wide"),
                 pools: vec![pool("VM", 8)],
-                hosts: vec![
-                    "Proxy on VM: 127.0.0.1:7654 opens <box>.min.internal in a browser".to_owned(),
-                ],
                 ..ListLook::plain()
             },
         )
@@ -2837,13 +2829,46 @@ keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j
             "{text}"
         );
         assert!(!text.contains("for ids and addresses"), "{text}");
-        assert!(
-            text.ends_with(
-                "\n\n8 boxes · 4 running · VM: 2 CPUs, 32 GiB shared\n\
-                 Proxy on VM: 127.0.0.1:7654 opens <box>.min.internal in a browser\n"
-            ),
-            "{text}"
-        );
+        assert!(text.ends_with("\n\n8 boxes · 4 running\n"), "{text}");
+    }
+
+    /// The footer of `min ls -o wide` states no fact that the host rows
+    /// above the table state: no pool, however many VMs report one, and no
+    /// line for box names or the hostname proxy (Karl, 2026-12-10). On a
+    /// terminal it is one dim line.
+    #[test]
+    fn ls_wide_footer_counts_only() {
+        let render = |style: crate::human_output::Style, pools: Vec<PoolFigures>| {
+            let mut out = Vec::new();
+            render_box_list_in(
+                &mut out,
+                &proposal_boxes(),
+                false,
+                BoxListView::Wide,
+                Some(camino::Utf8Path::new("/home/dev")),
+                &ListLook {
+                    style,
+                    wide: Some("min ls -o wide"),
+                    pools,
+                    ..ListLook::plain()
+                },
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let mut dev = pool("VM", 3);
+        dev.label = "VM dev".to_owned();
+        let mut default = pool("VM", 5);
+        default.label = "VM default".to_owned();
+        let two = render(crate::human_output::Style::plain(), vec![default, dev]);
+        let footer = two.rsplit("\n\n").next().unwrap();
+        assert_eq!(footer, "8 boxes · 4 running\n", "{two}");
+        for fact in ["shared", "Box names on", "Proxy on", "min ls -o wide"] {
+            assert!(!two.contains(fact), "{fact}\n{two}");
+        }
+        let terminal = render(TERMINAL, vec![pool("VM", 8)]);
+        let footer = crate::human_output::marked(terminal.rsplit("\n\n").next().unwrap());
+        assert_eq!(footer, "{dim}8 boxes · 4 running{/dim}\n", "{terminal:?}");
     }
 
     fn pool(label: &str, boxes: usize) -> PoolFigures {
