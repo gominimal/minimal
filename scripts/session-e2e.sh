@@ -8251,9 +8251,9 @@ fi
 # entry opens, and the host_ip box can. Then the task box's egress rules:
 # with no rules an own-IP task run reaches no external name (NET-074), and
 # a task whose entry declares `mode = "own_ip"` and one allowed name
-# reaches that name and not another. The own-IP and host_ip legs (the
-# task-run ones too: `min task run` refuses own_ip on a VM host) are
-# native-only: on a VM lane a task self-allocates a switch address the
+# reaches that name and not another. The own-IP and host_ip legs, the
+# task-run ones too, are native-only:
+# on a VM lane a task self-allocates a switch address the
 # host-side table holds no row for, so the egress gate drops its traffic
 # (NET-085, until NET-138 registers every box), and the listener is on the
 # CI host while every task runs in the guest. So a VM lane asserts nothing
@@ -15499,9 +15499,9 @@ proof_task_first_connection_finds_its_lane() {
 # grant runs headless with no sign-in prompt. The task's command sees
 # GH_TOKEN as a sealed value and NODE_EXTRA_CA_CERTS set to the box's added
 # CAs, no plaintext token appears in its output, and `git ls-remote` of a
-# github.com repository succeeds through the proxy. A task box applies no
-# network.bep, so its steering is dns and it gets no proxy variables. A run
-# on a VM host refuses own_ip, so both runs use host_ip. A VM host that
+# github.com repository succeeds through the proxy. The tasks declare no
+# network.bep, so their steering is dns and they get no proxy variables.
+# Both runs use host_ip. A VM host that
 # decides per box refuses a host_ip allow list, so the runs declare none,
 # and a host_ip box with no egress section admits every name. The
 # repository is E2E_BEP_PRIVATE_REPO when set, else a public one. A twin task with no grant sees no GH_TOKEN, and

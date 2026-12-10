@@ -2266,6 +2266,10 @@ pub struct TaskArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per run, parsed once from the command line"
+)]
 pub enum TaskCommand {
     /// Run a task of minimal.toml in a new box
     ///
@@ -2336,21 +2340,8 @@ pub struct TaskRunArgs {
     #[arg(long)]
     pub name: Option<String>,
     // BCLI-042: no `--path`. The global `-C <dir>` names the project.
-    // The same values and parser as `min session activate --network`, with
-    // help worded for a task box. With no flag, the box takes the task's
-    // `network.mode` from minimal.toml, else `NETWORK_DEFAULT`.
-    #[arg(
-        long,
-        value_name = NETWORK_VALUE_NAME,
-        value_parser = parse_network_mode,
-        help = TASK_NETWORK_HELP,
-        long_help = TASK_NETWORK_LONG_HELP
-    )]
-    pub network: Option<CliNetworkMode>,
     #[command(flatten)]
-    pub egress: EgressArgs,
-    #[command(flatten)]
-    pub other: BoxOverrideArgs,
+    pub overrides: StartOverrideArgs,
     /// Start the box, print its id and return
     ///
     /// The task gets no input.
@@ -2376,20 +2367,8 @@ pub struct BoxRunArgs {
     /// The box gets no input.
     #[arg(long)]
     pub detach: bool,
-    // `min task run`'s network flags, from the same definitions: both verbs
-    // run a declared task through one run path.
-    #[arg(
-        long,
-        value_name = NETWORK_VALUE_NAME,
-        value_parser = parse_network_mode,
-        help = TASK_NETWORK_HELP,
-        long_help = TASK_NETWORK_LONG_HELP
-    )]
-    pub network: Option<CliNetworkMode>,
     #[command(flatten)]
-    pub egress: EgressArgs,
-    #[command(flatten)]
-    pub other: BoxOverrideArgs,
+    pub overrides: StartOverrideArgs,
     /// Arguments for the entry, passed to the args it declares
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
     pub args: Vec<String>,
@@ -2442,10 +2421,11 @@ pub struct SessionStartArgs {
     pub overrides: StartOverrideArgs,
 }
 
-// The override flags of `min box start` and `min session start` (BCLI-024,
-// BCLI-073). Each `[network]` flag replaces or adds to the key it names, in
-// the command-line layer that applies last. The egress flags are the ones
-// `min session activate` and `min task run` take, from the same definition.
+// The override flags of `min box start`, `min session start`, `min task
+// run` and `min box run` (BCLI-024, BCLI-073). Each `[network]` flag
+// replaces or adds to the key it names, in the command-line layer that
+// applies last. The egress flags are the ones `min session activate` takes,
+// from the same definition.
 //
 // Deliberately NOT a doc comment: clap propagates a flattened struct's doc
 // comment into the parent command's long_about.
@@ -2455,15 +2435,15 @@ pub struct StartOverrideArgs {
         long,
         value_name = NETWORK_VALUE_NAME,
         value_parser = parse_network_mode,
-        help = START_NETWORK_HELP,
-        long_help = START_NETWORK_LONG_HELP
+        help = BOX_NETWORK_HELP,
+        long_help = BOX_NETWORK_LONG_HELP
     )]
     pub network: Option<CliNetworkMode>,
     /// Publish a port of the box, as EXT:INT[/PROTO]
     ///
     /// PROTO is tcp or udp, and the default is tcp. Repeat the flag for more
     /// ports. Each one adds a port mapping to the box's network.ingress.
-    /// --ingress needs --network own_ip. A task entry does not take it.
+    /// --ingress needs --network own_ip.
     #[arg(long = "ingress", value_name = "EXT:INT[/PROTO]")]
     pub ingress: Vec<String>,
     #[command(flatten)]
@@ -2472,22 +2452,18 @@ pub struct StartOverrideArgs {
     ///
     /// min reads the loadout from CONFIG/minimal/loadouts/NAME.toml.
     /// Repeat the flag for more loadouts. With any --loadout, min does not
-    /// apply the default_loadouts in the [loadouts] table of config.toml. A
-    /// task entry does not take it.
+    /// apply the default_loadouts in the [loadouts] table of config.toml.
     // BCLI-075: `--no-loadouts` with `--loadout` is a usage error, exit 2.
-    // The conflict is declared here because the run verbs take
-    // `--no-loadouts` and no `--loadout`.
     #[arg(long = "loadout", value_name = "NAME", conflicts_with = "no_loadouts")]
     pub loadout: Vec<String>,
     #[command(flatten)]
     pub other: BoxOverrideArgs,
 }
 
-// The override flags that `min box start`, `min session start`, `min task
-// run` and `min box run` take beside `--network` and the egress flags, as
-// `min session activate` takes them (BCLI-024, BCLI-075, BCLI-076). They
-// are the rest of activate's `[network]` flags, `--no-loadouts` and
-// `--no-hooks`.
+// The override flags that `StartOverrideArgs` takes beside `--network`,
+// `--ingress`, `--loadout` and the egress flags, as `min session activate`
+// takes them (BCLI-024, BCLI-075, BCLI-076). They are the rest of
+// activate's `[network]` flags, `--no-loadouts` and `--no-hooks`.
 //
 // Deliberately NOT a doc comment: clap propagates a flattened struct's doc
 // comment into the parent command's long_about.
@@ -2974,41 +2950,21 @@ macro_rules! network_spellings_help {
     };
 }
 
-/// The `--network` short help of `min task run` and `min box run`.
-pub(crate) const TASK_NETWORK_HELP: &str = box_network_help!();
+/// The `--network` short help of `min box start`, `min session start`,
+/// `min task run` and `min box run`.
+pub(crate) const BOX_NETWORK_HELP: &str = box_network_help!();
 
-/// The `--network` long help of `min task run` and `min box run`: the
-/// modes, the default, the VM-host refusal and the legacy spellings.
-/// Neither verb takes `--ingress` yet (#3163), so this names neither a
-/// session nor ingress.
-pub(crate) const TASK_NETWORK_LONG_HELP: &str = concat!(
+/// The `--network` long help of those commands: the modes, the default and
+/// the legacy spellings.
+pub(crate) const BOX_NETWORK_LONG_HELP: &str = concat!(
     box_network_help!(),
     ".\n\n",
     "With none, the box has no network. Each socket it opens to a destination outside the box \
      fails. host_ip shares the host's network namespace. own_ip gives the box its own IP \
-     address. Unless the host opts out, an own_ip box with no egress rules reaches no external \
-     address.\n\n",
-    "Without the flag, the box takes the network.mode that minimal.toml declares for the task, \
-     else host_ip.\n\n",
-    "On a host that runs boxes in a VM, min refuses own_ip.\n\n",
-    network_spellings_help!()
-);
-
-/// The `--network` short help of `min box start` and `min session start`.
-pub(crate) const START_NETWORK_HELP: &str = box_network_help!();
-
-/// The `--network` long help of `min box start` and `min session start`:
-/// the modes, the default, the VM-host refusal of a task entry and the
-/// legacy spellings.
-pub(crate) const START_NETWORK_LONG_HELP: &str = concat!(
-    box_network_help!(),
-    ".\n\n",
-    "With none, the box has no network. Each socket it opens to a destination outside the box \
-     fails. host_ip shares the host's network namespace. own_ip gives the box its own IP \
-     address, so --ingress can publish its ports.\n\n",
+     address, so --ingress can publish its ports. Unless the host opts out, an own_ip box with \
+     no egress rules reaches no external address.\n\n",
     "The flag replaces the network.mode of the entry. Without the flag, the box takes the \
      network.mode that minimal.toml declares for the entry, else host_ip.\n\n",
-    "On a host that runs boxes in a VM, min refuses own_ip for a task entry.\n\n",
     network_spellings_help!()
 );
 
