@@ -1,5 +1,5 @@
 //! The text a failed run prints for a person, in the `error:` shape of the
-//! style guide (`docs/reference/cli-output.md`, rule 4): one sentence that
+//! style guide (`docs/internal/cli-output.md`, rule 4): one sentence that
 //! says what failed, then at most two `→ <command>  <what it does>` steps.
 //!
 //! This text is for a terminal or a log a person reads. A machine-output
