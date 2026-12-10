@@ -53,6 +53,7 @@ body:
       label: Install channel
       options:
         - stable
+        - preview
         - unstable
         - nightly
         - built from source
