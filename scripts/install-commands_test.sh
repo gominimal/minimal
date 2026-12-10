@@ -4,13 +4,14 @@
 # show, and the telemetry page's list of what the update check sends.
 #
 # Pins the install-attribution requirements that live in this repository's
-# docs (gominimal/webapp docs/specs/03-spec-install-attribution): the docs
-# install page's install commands carry `/preview/docs` (INA-054), the
-# README's carry `/stable/gh` (INA-055), the uninstall, force-stop and update
-# commands on the install page, the upgrade page and the telemetry page carry
-# the bare `/preview`, and the README's uninstall command the bare `/stable`
-# (INA-056), every install command is https only (INA-088), and the telemetry
-# page lists the origin (INA-066).
+# docs (gominimal/webapp docs/specs/03-spec-install-attribution): the install
+# commands on the docs install and getting-started pages carry `/preview/docs`
+# (INA-054), the README's carry `/stable/gh` (INA-055), the uninstall,
+# force-stop and update commands on the install page, the upgrade page and the
+# telemetry page carry the bare `/preview`, and the README's uninstall command
+# the bare `/stable` (INA-056), every install command is https only (INA-088),
+# and the telemetry page lists the origin and names the install commands'
+# paths (INA-066).
 #
 # An install command is a `curl` line that fetches a `go.minimal.dev`
 # channel and pipes it to a bare `sh`. A line that passes the script arguments
@@ -29,6 +30,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="${INSTALL_COMMANDS_REPO:-$here/..}"
 readme="$repo/README.md"
 install_page="$repo/docs/guide/install.md"
+getting_started_page="$repo/docs/guide/getting-started.md"
 telemetry_page="$repo/docs/reference/telemetry.md"
 upgrade_page="$repo/docs/guide/upgrade-from-0-7.md"
 
@@ -75,6 +77,8 @@ url_bare_stable="https://go\.minimal\.dev/stable'? \| sh( -s -- .*)?$"
 check_docs_install_commands_carry_docs() {
     want_every "every install command on the docs install page uses /preview/docs (INA-054)" \
         "$url_docs" "$(install_commands "$install_page")"
+    want_every "every install command on the getting-started page uses /preview/docs (INA-054)" \
+        "$url_docs" "$(install_commands "$getting_started_page")"
 }
 
 check_readme_install_commands_carry_gh() {
@@ -136,6 +140,12 @@ check_telemetry_page_lists_the_origin() {
     fi
     want_origin_item "the fields table's origin row" "$_row"
     want_origin_item "the page's text" "$(grep -vE '^\|' "$telemetry_page")"
+    if tr '\n' ' ' <"$telemetry_page" |
+        grep -qF 'ends in `/preview/docs`, and the one in the README ends in `/stable/gh`'; then
+        ok "the page names the paths of the install page's and the README's install commands (INA-066)"
+    else
+        bad "the page names the paths of the install page's and the README's install commands (INA-066)"
+    fi
     if grep -qF "Minimal receives" "$telemetry_page"; then
         ok "the page states what Minimal receives from the update check (INA-066)"
     else
