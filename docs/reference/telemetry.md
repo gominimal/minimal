@@ -303,7 +303,7 @@ same for every install:
 
 **Where the install command was copied from** (for example, the docs) names
 a page or a file, not a person or a machine. The install command on the
-[install page](../guide/install.md) ends in `/stable/docs`, and the one in
+[install page](../guide/install.md) ends in `/preview/docs`, and the one in
 the README ends in `/stable/gh`. The installer writes that name to
 `install.toml` as `origin`, and sends it nowhere itself. `min` sends it only
 in this check, and the switches below stop it. An install from a command
@@ -332,10 +332,10 @@ ends every running box. When boxes are running, it lists them and asks on
 your terminal first ([Upgrade](../guide/install.md#upgrade) has the details):
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview | sh
 ```
 
-Use `preview`, `unstable` or `nightly` in place of `stable` for those channels. An
+Use `stable`, `unstable` or `nightly` in place of `preview` for those channels. An
 install made with `--version` is pinned and gets no notice; run the
 installer with the version you want. An install from a package manager
 updates through that package manager.
