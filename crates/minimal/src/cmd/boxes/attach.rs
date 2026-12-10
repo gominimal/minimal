@@ -811,6 +811,41 @@ impl BoxAttachRefusal {
         }
     }
 
+    /// The person's text ([`crate::human_errors`]) for an attach that
+    /// found more than one box: how many, their names on the line under
+    /// it, and the command that names one. `None` for every other refusal,
+    /// which prints its `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let (candidates, kind, command) = match self {
+            Self::Ambiguous { candidates } => {
+                (candidates, "boxes with a terminal", "min box attach")
+            }
+            Self::AmbiguousSessions { candidates } => {
+                (candidates, "session boxes", "min session attach")
+            }
+            _ => return None,
+        };
+        let names = candidates
+            .iter()
+            .map(|c| {
+                if c.name.is_empty() {
+                    c.box_id.to_string()
+                } else {
+                    crate::human_errors::printable(&c.name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ");
+        Some(
+            crate::human_output::Problem::new(format!(
+                "This project has {} {kind}. Name one:",
+                candidates.len()
+            ))
+            .with_detail([format!("{}{names}", crate::human_output::INDENT)])
+            .then(format!("{command} <name>"), ""),
+        )
+    }
+
     /// The outcome the command's tracing event records.
     fn outcome(&self) -> &'static str {
         match self {
@@ -2573,11 +2608,34 @@ pub(crate) fn attach_ending(
                 target.host.host
             ))
         }
+        (0, BoxAfterAttach::Listed(entry))
+            if stopped(entry) && entry.reason.as_deref() == Some("exit") =>
+        {
+            // The attach ended by itself and the box is stopped by its own
+            // exit: its shell exited, and the person kept the box.
+            ended(shell_exited_lines(
+                crate::human_output::Style::for_stderr(),
+                label,
+            ))
+        }
         (0, BoxAfterAttach::Listed(entry)) if stopped(entry) => {
             ended(format!("Detached: {label} was stopped."))
         }
         _ => Ok(AttachEnding { code, notice: None }),
     }
+}
+
+/// The lines after a box shell exited and so stopped its box: what
+/// happened, then the command that starts it again. No newline at the end.
+pub(crate) fn shell_exited_lines(style: crate::human_output::Style, label: &str) -> String {
+    let shown = crate::human_errors::printable(label);
+    format!(
+        "{shown} stopped (the shell exited). Its files are kept.\n{}",
+        style.next_step(
+            &format!("min box attach {}", super::show::shell_word(label)),
+            "start it again"
+        )
+    )
 }
 
 /// The line for a box the daemon ended the attach of that is neither

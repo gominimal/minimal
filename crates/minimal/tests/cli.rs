@@ -4651,13 +4651,10 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
         stderr.contains(&format!("Running e2e-echo in box {box_name}")),
         "task run must reach its box's entrypoint as {box_name}: stderr={stderr}"
     );
-    // The entrypoint never started, so the box is kept, stopped with
-    // neither code nor signal, and the last line names it and the command
-    // that removes it.
+    // The entrypoint never started, so the box is kept, and the result
+    // line names it (#4006).
     assert!(
-        stderr.contains(&format!(
-            "Kept box {box_name}. Remove it with min box rm {box_name}."
-        )),
+        stderr.contains(&format!("· box {box_name}\n")),
         "a box whose entrypoint never started is kept: stderr={stderr}"
     );
     let mut client = daemon.server.connect().await;

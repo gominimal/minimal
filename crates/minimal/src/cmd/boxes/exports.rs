@@ -724,7 +724,7 @@ where
 
 /// The line for an export the command copied into the project.
 pub(crate) fn copied_line(path: &str) -> String {
-    format!("Copied {path}")
+    format!("  copied {path}")
 }
 
 /// The stderr line for an entry named `.git` that a folder export left

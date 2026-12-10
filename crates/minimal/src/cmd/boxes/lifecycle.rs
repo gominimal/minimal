@@ -1329,6 +1329,36 @@ fn age_label(age: std::time::Duration) -> String {
     format!("{n}{unit}")
 }
 
+/// `age` in words, as a sentence says it: `7 days`, `1 hour`.
+fn age_words(age: std::time::Duration) -> String {
+    let secs = age.as_secs();
+    let (n, unit) = [(86_400, "day"), (3_600, "hour"), (60, "minute")]
+        .into_iter()
+        .find(|(size, _)| secs > 0 && secs.is_multiple_of(*size))
+        .map_or((secs, "second"), |(size, unit)| (secs / size, unit));
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The line of a prune, or a dry run, that matched no box: `Nothing to
+/// remove:` and what the selectors asked for.
+pub(crate) fn nothing_to_remove_line(selectors: PruneSelectors<'_>) -> String {
+    let parent = selectors
+        .parent
+        .map(|parent| format!(" child box of {}", escape_controls(parent)));
+    match (selectors.older_than, parent) {
+        (Some(age), Some(parent)) => format!(
+            "Nothing to remove: no stopped{parent} is older than {}.",
+            age_words(age)
+        ),
+        (Some(age), None) => format!(
+            "Nothing to remove: no stopped box is older than {}.",
+            age_words(age)
+        ),
+        (None, Some(parent)) => format!("Nothing to remove: no{parent} is stopped."),
+        (None, None) => "Nothing to remove: no box is stopped.".to_owned(),
+    }
+}
+
 /// The selectors a `min box prune` passed, as its lines name them. The
 /// `--parent` value prints as the person wrote it. The `--older-than` age
 /// prints in the largest whole unit it takes, as [`age_label`] gives it and
@@ -1425,7 +1455,14 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
             failed_hosts = tally.failed_hosts.len(),
             outcome = "dry run"
         );
-        return finish_prune_dry_run(&tally, parent.is_none(), &mut out, &mut err);
+        return finish_prune_dry_run(
+            &tally,
+            selectors,
+            global.verbose,
+            crate::human_output::Style::for_stdout(),
+            &mut out,
+            &mut err,
+        );
     }
     tracing::info!(
         verb = "box prune",
@@ -1566,57 +1603,39 @@ pub(crate) fn finish_prune(
         bail!("{}", summary.join(" "));
     }
     if tally.reaped == 0 {
-        match selectors.flags() {
-            Some(flags) => writeln!(
-                out,
-                "No stopped or exited box matched {flags}, so nothing was removed."
-            )?,
-            None => writeln!(
-                out,
-                "No stopped or exited box matched, so nothing was removed."
-            )?,
-        }
+        writeln!(out, "{}", nothing_to_remove_line(selectors))?;
     }
     Ok(())
 }
 
 /// Ends `min box prune --dry-run` from its `tally`: one line on `err` for
-/// each host it could not ask, the boxes that matched grouped by project,
-/// the sum of the disk they hold, and how many of them the sum leaves out.
-/// `every_project` says the prune covers every project, as one without
-/// `--parent` does, and the list says so (#4006). With nothing matched and
-/// no host failed, it says so. A host that failed ends it with an error.
+/// each host it could not ask, then a summary of the boxes that matched:
+/// how many, in how many projects, the disk they hold, a line for each
+/// project with its first box names, the command that removes them, and,
+/// dim, that `-v` lists every box. With `verbose`, every box is listed
+/// under its project instead. With nothing matched and no host failed, it
+/// says so. A host that failed ends it with an error.
 pub(crate) fn finish_prune_dry_run(
     tally: &PruneTally,
-    every_project: bool,
+    selectors: PruneSelectors<'_>,
+    verbose: bool,
+    style: crate::human_output::Style,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<(), anyhow::Error> {
     for (host, e) in &tally.failed_hosts {
         writeln!(err, "Could not check host {host}: {e:#}")?;
     }
-    if tally.reaped > 0 {
-        for line in dry_run_lines(&tally.matched, every_project) {
-            writeln!(out, "{line}")?;
-        }
-    }
     if tally.reaped == 0 {
         // A host that failed was not checked and can hold boxes that
         // match, so the no-match line prints only when every host answered.
         if tally.failed_hosts.is_empty() {
-            writeln!(
-                out,
-                "No stopped or exited box matched, so prune would remove nothing."
-            )?;
+            writeln!(out, "{}", nothing_to_remove_line(selectors))?;
         }
     } else {
-        writeln!(out, "Total: {}", format_disk(tally.disk_bytes))?;
-        match tally.unmeasured {
-            0 => {}
-            1 => writeln!(out, "The total leaves out 1 box whose disk is unknown.")?,
-            n => writeln!(out, "The total leaves out {n} boxes whose disk is unknown.")?,
+        for line in dry_run_lines(&tally.matched, tally, selectors, verbose, style) {
+            writeln!(out, "{line}")?;
         }
-        writeln!(out, "Nothing was removed.")?;
     }
     if !tally.failed_hosts.is_empty() {
         let hosts = tally.pruned_hosts + tally.failed_hosts.len();
@@ -1629,15 +1648,25 @@ pub(crate) fn finish_prune_dry_run(
     Ok(())
 }
 
-/// The lines of `min box prune --dry-run` for the boxes that `matched`:
-/// a heading, then each project's folder and, under it, each box by its
-/// name and short id with the disk it holds. Boxes with no project come
-/// last. `every_project` puts "in every project" in the heading.
+/// A project of a dry run, or `None` for boxes with no project, with the
+/// name and the detail of each of its boxes.
+type ProjectGroup = (Option<String>, Vec<(String, String)>);
+
+/// The most box names a project's line of a dry run shows before `+N`.
+const DRY_RUN_NAMES: usize = 5;
+
+/// The lines of `min box prune --dry-run` for the boxes that `matched`.
+/// Boxes with no project come last, under `(no project)`.
 pub(crate) fn dry_run_lines(
     matched: &[minimald_rpc::PrunePreviewEntry],
-    every_project: bool,
+    tally: &PruneTally,
+    selectors: PruneSelectors<'_>,
+    verbose: bool,
+    style: crate::human_output::Style,
 ) -> Vec<String> {
-    let mut by_project: std::collections::BTreeMap<Option<String>, Vec<String>> =
+    // Each project, in name order, with its boxes: their names, or short
+    // ids, and with `verbose` the disk each holds.
+    let mut by_project: std::collections::BTreeMap<Option<String>, Vec<(String, String)>> =
         std::collections::BTreeMap::new();
     for entry in matched {
         let disk = entry
@@ -1646,36 +1675,82 @@ pub(crate) fn dry_run_lines(
         let record = &entry.record;
         let id = record.box_id.to_string();
         let short = id.split('-').next().unwrap_or(&id).to_owned();
-        let what = match &record.name {
-            Some(name) => format!("{} ({short})", escape_controls(name)),
-            None => short,
-        };
-        by_project
-            .entry(
-                record
-                    .project_root
-                    .as_ref()
-                    .map(|root| escape_controls(root.as_str())),
+        let name = record
+            .name
+            .as_deref()
+            .map_or_else(|| short.clone(), escape_controls);
+        let project = record.project_root.as_ref().map(|root| {
+            std::path::Path::new(root.as_str()).file_name().map_or_else(
+                || root.as_str().to_owned(),
+                |n| n.to_string_lossy().into_owned(),
             )
+        });
+        by_project
+            .entry(project.map(|p| escape_controls(&p)))
             .or_default()
-            .push(format!("    {what}: {disk}"));
+            .push((name, format!("{short}, {disk}")));
     }
-    let mut lines = vec![if every_project {
-        "Would remove these boxes, in every project:".to_owned()
-    } else {
-        "Would remove these boxes:".to_owned()
-    }];
     // `None` sorts first in a BTreeMap, so the boxes with no project are
     // moved to the end.
-    let mut groups: Vec<(Option<String>, Vec<String>)> = by_project.into_iter().collect();
+    let mut groups: Vec<ProjectGroup> = by_project.into_iter().collect();
     let loose_first = groups.first().is_some_and(|(root, _)| root.is_none());
     groups.rotate_left(usize::from(loose_first));
-    for (root, boxes) in groups {
-        lines.push(format!(
-            "  {}",
-            root.unwrap_or_else(|| "(no project)".to_owned())
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut size = format_disk(tally.disk_bytes);
+    if tally.unmeasured > 0 {
+        size.push_str(&format!(
+            ", {} not measured",
+            plural(tally.unmeasured, "box", "boxes")
         ));
-        lines.extend(boxes);
+    }
+    let mut lines = vec![format!(
+        "Would remove {} in {} ({size}):",
+        plural(matched.len(), "stopped box", "stopped boxes"),
+        plural(groups.len(), "project", "projects"),
+    )];
+    let label = |root: &Option<String>| root.clone().unwrap_or_else(|| "(no project)".to_owned());
+    let width = groups
+        .iter()
+        .map(|(root, _)| label(root).chars().count())
+        .max()
+        .unwrap_or(0);
+    let count_width = groups
+        .iter()
+        .map(|(_, boxes)| boxes.len().to_string().len())
+        .max()
+        .unwrap_or(0);
+    for (root, boxes) in &groups {
+        let project = label(root);
+        if verbose {
+            lines.push(format!("  {project}"));
+            for (name, detail) in boxes {
+                lines.push(format!("    {name} ({detail})"));
+            }
+            continue;
+        }
+        let mut names: Vec<String> = boxes
+            .iter()
+            .take(DRY_RUN_NAMES)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if boxes.len() > DRY_RUN_NAMES {
+            names.push(format!("+{}", boxes.len() - DRY_RUN_NAMES));
+        }
+        lines.push(format!(
+            "  {project:<width$}   {count:>count_width$}   {}",
+            names.join(", "),
+            count = boxes.len(),
+        ));
+    }
+    let mut command = "min box prune --yes".to_owned();
+    if let Some(flags) = selectors.flags() {
+        command.push(' ');
+        command.push_str(&flags.replace(" and ", " "));
+    }
+    lines.push(style.next_step(&command, "remove them"));
+    if !verbose {
+        lines.push(style.dim("-v lists every box"));
     }
     lines
 }

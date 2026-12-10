@@ -292,12 +292,27 @@ where
     crate::output::record_box_id(&resolved.box_id.to_string());
     let mut ran = exec_in_resolved_box(&resolved, kind, request, config_dir, input, out, err).await;
     if let Err(error) = &mut ran
-        && let Some(
-            BoxExecRefusal::NotRunning { resumable, .. }
-            | BoxExecRefusal::StoppedBeforeStart { resumable, .. },
-        ) = error.downcast_mut::<BoxExecRefusal>()
+        && let Some(refusal) = error.downcast_mut::<BoxExecRefusal>()
     {
-        *resumable = box_can_resume(&resolved).await;
+        match refusal {
+            BoxExecRefusal::NotRunning {
+                resumable,
+                finished,
+                ..
+            } => {
+                let listed = listed_entry(&resolved).await;
+                *resumable = listed
+                    .as_ref()
+                    .is_some_and(|entry| can_resume(&entry.state, entry.pty_enabled));
+                *finished = listed.as_ref().map(finished_box);
+            }
+            BoxExecRefusal::StoppedBeforeStart { resumable, .. } => {
+                *resumable = listed_entry(&resolved)
+                    .await
+                    .is_some_and(|entry| can_resume(&entry.state, entry.pty_enabled));
+            }
+            _ => {}
+        }
     }
     record_exec_outcome(resolved.box_id, request, &ran);
     ran
@@ -341,7 +356,7 @@ const RESUME_HINT_DEADLINE: std::time::Duration = std::time::Duration::from_secs
 /// (BOX-030). The listing reads each record and not the box's files. A
 /// host that does not answer within [`RESUME_HINT_DEADLINE`] gives
 /// `false`, so a refusal names no command that the code did not check.
-async fn box_can_resume(resolved: &ResolvedBox) -> bool {
+async fn listed_entry(resolved: &ResolvedBox) -> Option<minimald_rpc::BoxListingEntry> {
     use minimald_rpc::{Errorable, ListBoxes, ListBoxesRequest};
 
     let listed = match box_host_client(&resolved.host).await {
@@ -358,17 +373,34 @@ async fn box_can_resume(resolved: &ResolvedBox) -> bool {
     match listed {
         Ok(Errorable::Ok(listing)) => listing
             .boxes
-            .iter()
-            .find(|entry| entry.box_id == resolved.box_id)
-            .is_some_and(|entry| can_resume(&entry.state, entry.pty_enabled)),
+            .into_iter()
+            .find(|entry| entry.box_id == resolved.box_id),
         Ok(Errorable::Err { error }) => {
             tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not list it: {error}");
-            false
+            None
         }
         Err(error) => {
             tracing::info!(box_id = %resolved.box_id, "box exec: the box's host did not list it: {error:#}");
-            false
+            None
         }
+    }
+}
+
+/// How the listed box `entry` ended: its exit code, and the command that
+/// runs its entry again: `min task run` for a task box, `min box run` for
+/// a box of another type that names its entry.
+pub(crate) fn finished_box(entry: &minimald_rpc::BoxListingEntry) -> crate::cli::FinishedBox {
+    let rerun = entry.entry.as_deref().map(|name| {
+        let verb = if entry.box_type.as_deref() == Some("task") {
+            "min task run"
+        } else {
+            "min box run"
+        };
+        format!("{verb} {}", crate::cmd::shell_word(name))
+    });
+    crate::cli::FinishedBox {
+        exit_code: entry.exit_code,
+        rerun,
     }
 }
 
@@ -433,9 +465,13 @@ where
     exec_over(&mut channels, request, attach, input, out, err).await
 }
 
+/// How long past the command's `--timeout` `min box exec` waits for the
+/// host's own answer at that timeout.
+const ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long `min box exec` waits for its box's host to take the command
 /// (#4099). From the start of the command, the host has the request's
-/// `--timeout` to open the channel and give the `replies` answers still
+/// `--timeout`, and [`ANSWER_GRACE`] more, to open the channel and give the `replies` answers still
 /// owed after the open, the exec's last. Once it has, or once the command writes or ends, the
 /// host's own timeout bounds the command, as it does from the spawn.
 #[derive(Debug, Clone)]
@@ -452,7 +488,13 @@ impl AnswerBound {
     fn of(request: &BoxExecRequest, replies: usize, started: tokio::time::Instant) -> Option<Self> {
         let secs = request.timeout_secs?;
         Some(Self {
-            at: started.checked_add(std::time::Duration::from_secs(secs))?,
+            // The host ends the command at the same timeout and answers
+            // 124 then. The grace lets that answer win the race, so a
+            // command that ran out reads as its timeout, not as a host that
+            // did not answer.
+            at: started
+                .checked_add(std::time::Duration::from_secs(secs))?
+                .checked_add(ANSWER_GRACE)?,
             replies,
             target: request.target.clone(),
             secs,
@@ -537,6 +579,11 @@ where
             Ok(exec_id) => {
                 out.write_all(format!("{exec_id}\n").as_bytes()).await?;
                 out.flush().await?;
+                // The id on stdout is for a script; the person reads where
+                // the command runs and the command that goes back to it.
+                err.write_all(detached_exec_line(target, exec_id.as_str()).as_bytes())
+                    .await?;
+                err.flush().await?;
                 Ok(0)
             }
             Err(status) => Ok(status),
@@ -824,6 +871,7 @@ fn exec_refusal(target: &str, status: u32, held: &[u8]) -> Option<BoxExecRefusal
                 target,
                 state,
                 resumable: false,
+                finished: None,
             })
         }
         5 if text.contains(EXEC_DISABLED_MARK) => Some(BoxExecRefusal::ExecDisabled { target }),
@@ -886,6 +934,14 @@ where
 /// The exec id a tty or a detached exec start answered on `channel`, or
 /// the exit code of a start that ran nothing. The daemon's own words for
 /// a failed start go to `err`.
+/// The stderr line of a detached exec: the box it runs in and the command
+/// that attaches to it. `--exec` takes the whole exec id.
+pub(crate) fn detached_exec_line(target: &str, exec_id: &str) -> String {
+    let target = crate::human_output::escape_controls(target);
+    let box_word = super::show::shell_word(&target);
+    format!("Running in {target}. Reattach: min box attach {box_word} --exec {exec_id}\n")
+}
+
 async fn started_exec_id<C, E>(
     target: &str,
     channel: C,

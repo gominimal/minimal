@@ -2231,7 +2231,8 @@ mod tests {
         assert_eq!(
             lines
                 .iter()
-                .filter(|l| l.as_str() == "warning: unknown fields in task lint: colour")
+                .filter(|l| l.starts_with("warning: ")
+                    && l.ends_with(": unknown key colour in [tasks.lint] (ignored)."))
                 .count(),
             1,
             "the warning, once: {lines:?}"
@@ -2252,7 +2253,7 @@ mod tests {
         let status = model.status.clone().unwrap_or_default();
         assert!(status.starts_with("session created; hint: "), "{status}");
         assert!(
-            status.contains("; warning: unknown fields in task lint: colour"),
+            status.contains(": unknown key colour in [tasks.lint] (ignored)."),
             "{status}"
         );
         assert!(!status.contains('\n'), "one status line: {status:?}");

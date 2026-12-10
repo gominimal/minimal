@@ -748,6 +748,18 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             refused.hint().to_string(),
         ));
     }
+    // N4 (Karl, #4006): `min box show --network -o yaml` names the formats
+    // `--network` takes. The schema has no code for a usage error, so the
+    // code stays `unspecified`.
+    if let Some(refused) = e.downcast_ref::<minimal::NetworkFlagRefusal>()
+        && refused.message == minimal::BOX_SHOW_NETWORK_YAML
+    {
+        return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
+            "unspecified",
+            format!("{e:#}"),
+            minimal::BOX_SHOW_NETWORK_YAML_HINT.to_string(),
+        ));
+    }
     if e.downcast_ref::<minimal::OutputWriteError>().is_some() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
             "output_failed",
@@ -1706,6 +1718,7 @@ mod tests {
                     target: target.clone(),
                     state: "stopped".to_string(),
                     resumable: true,
+                    finished: None,
                 },
                 2,
             ),
@@ -2177,6 +2190,23 @@ mod tests {
             String::from_utf8_lossy(&object)
         );
         minimal::output::json_fixtures::assert_fixture("host-show-not-found.jsonl", &object);
+    }
+
+    /// N4 (Karl, #4006): `min box show --network -o yaml` answers an error
+    /// object whose hint names the formats `--network` takes, and exits 2.
+    /// The bytes are pinned in a fixture written by hand: this change to
+    /// machine output is deliberate.
+    #[test]
+    fn json_output_fixture_box_show_network_yaml() {
+        let e = anyhow::Error::new(minimal::NetworkFlagRefusal {
+            message: minimal::BOX_SHOW_NETWORK_YAML.to_owned(),
+        });
+        let mut object = Vec::new();
+        assert_eq!(
+            answer_failure(&e, true, false, None, &mut object),
+            ExitCode::from(2)
+        );
+        minimal::output::json_fixtures::assert_fixture("box-show-network-yaml.jsonl", &object);
     }
 
     /// BCLI-078: `min task run` with a `minimal.toml` that does not load
@@ -2694,6 +2724,10 @@ mod tests {
     /// box named by its name and the file named first.
     #[test]
     fn reworded_errors_print_one_shape_for_a_person() {
+        let notes = format!(
+            "error: No minimal.toml in {} or any folder above it.\n  → min init    create one here\n",
+            minimal::human_output::shown_path(std::path::Path::new("/home/dev/notes"))
+        );
         let texts: Vec<String> = reworded_refusals()
             .into_iter()
             .map(|(e, code)| {
@@ -2708,25 +2742,19 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "error: minimal.toml has no task named c (its tasks: a, job)\n\
-                 → min task run <task>  run one of them\n",
-                "error: minimal.toml has no entry named nope (its entries: web, default)\n\
-                 → min box start <entry>  start one of them\n",
-                "error: no minimal.toml in /home/dev/notes or a folder above it\n\
-                 → min init             create a minimal.toml here\n\
-                 → min -C <dir> <args>  use the project in <dir>\n",
-                "error: no minimal.toml in /home/dev/notes or a folder above it\n\
-                 → min init             create a minimal.toml here\n\
-                 → min -C <dir> <args>  use the project in <dir>\n",
+                "error: minimal.toml has no task named c.\n  Tasks: a, job\n",
+                "error: minimal.toml has no entry named nope.\n  Entries: web, default\n",
+                &notes,
+                &notes,
                 &format!(
                     "error: minimal.toml: {}\n",
                     mfile::Error::HarnessTable(None)
                 ),
-                "error: stopped waiting after 5s: web has not ended\n\
-                 → min box wait web  wait again\n\
-                 → min box stop web  stop it\n",
-                "error: check is a task box, and min session logs works only on session boxes\n\
-                 → min box logs check  works on a box of every type\n",
+                "error: web is still running after 5s.\n\
+                 \x20 → min box wait web    keep waiting\n\
+                 \x20 → min box stop web    stop it\n",
+                "error: check is a task box, and min session logs works only on session boxes.\n\
+                 \x20 → min box logs check    works on a box of every type\n",
             ]
         );
         for text in &texts {
@@ -2751,42 +2779,42 @@ mod tests {
         };
         assert_eq!(
             problem(&["min", "qqqq"]).as_deref(),
-            Some("error: min has no command qqqq\n→ min --help  list its commands\n")
+            Some("error: No command qqqq.\n  → min --help    list the commands\n")
         );
         assert_eq!(
             problem(&["min", "bogus"]).as_deref(),
             Some(
-                "error: min has no command bogus. Did you mean box?\n→ min --help  list its commands\n"
+                "error: No command bogus. Did you mean box?\n  → min --help    list the commands\n"
             )
         );
         assert_eq!(
             problem(&["min", "boxs"]).as_deref(),
             Some(
-                "error: min has no command boxs. Did you mean box?\n→ min --help  list its commands\n"
+                "error: No command boxs. Did you mean box?\n  → min --help    list the commands\n"
             )
+        );
+        assert_eq!(
+            problem(&["min", "box", "qqqq"]).as_deref(),
+            Some("error: min box has no command qqqq.\n  → min box --help    list the commands\n")
         );
         assert_eq!(
             problem(&["min", "box", "rm", "a", "b"]).as_deref(),
             Some(
-                "error: min box rm got one argument too many: b\n\
-                 → min box rm --help  show what it takes\n"
+                "error: min box rm got one argument too many: b.\n\
+                 \x20 → min box rm --help    show what it takes\n"
             )
         );
         assert_eq!(
             problem(&["min", "session", "start", "--path", "../api", "web"]).as_deref(),
             Some(
-                "error: min session start has no --path option; -C before the command names \
-                 the project folder\n\
-                 → min -C ../api session start web  run it in the project in that folder\n"
+                "error: min session start has no --path option. -C before the command names \
+                 the project folder.\n\
+                 \x20 → min -C ../api session start web    run it in the project in that folder\n"
             )
         );
         assert_eq!(
             problem(&["min", "box", "exec", "web", "ls", "-la"]).as_deref(),
-            Some(
-                "error: min box exec takes the command to run after --, and got ls before it\n\
-                 → min box exec web -- ls -la  put -- before the command\n\
-                 → min box exec --help         show what it takes\n"
-            )
+            Some("error: Put -- before the command:\n    min box exec web -- ls -la\n")
         );
         // #4006 review: a step is a command to paste. A folder with a space
         // stays one argument, and the `--` goes before the refused command
@@ -2802,33 +2830,25 @@ mod tests {
             ])
             .as_deref(),
             Some(
-                "error: min session start has no --path option; -C before the command names \
-                 the project folder\n\
-                 → min -C '/tmp/my project' session start web  run it in the project in that \
-                 folder\n"
+                "error: min session start has no --path option. -C before the command names \
+                 the project folder.\n\
+                 \x20 → min -C '/tmp/my project' session start web    run it in the project in \
+                 that folder\n"
             )
         );
         assert_eq!(
             problem(&["min", "box", "exec", "web", "-t", "web"]).as_deref(),
-            Some(
-                "error: min box exec takes the command to run after --, and got web before it\n\
-                 → min box exec web -t -- web  put -- before the command\n\
-                 → min box exec --help         show what it takes\n"
-            )
+            Some("error: Put -- before the command:\n    min box exec web -t -- web\n")
         );
         assert_eq!(
             problem(&["min", "-C", "box", "box", "exec", "web", "box"]).as_deref(),
-            Some(
-                "error: min box exec takes the command to run after --, and got box before it\n\
-                 → min -C box box exec web -- box  put -- before the command\n\
-                 → min box exec --help             show what it takes\n"
-            )
+            Some("error: Put -- before the command:\n    min -C box box exec web -- box\n")
         );
         let conflict = problem(&["min", "box", "exec", "web", "-t", "--detach", "--", "ls"])
             .expect("a conflict has a line of help");
         assert!(
-            conflict.starts_with("error: --detach and --tty cannot be used together\n")
-                || conflict.starts_with("error: --tty and --detach cannot be used together\n"),
+            conflict.starts_with("error: --detach and --tty cannot be used together.\n")
+                || conflict.starts_with("error: --tty and --detach cannot be used together.\n"),
             "{conflict}"
         );
         assert!(conflict.contains("→ min box exec --help"), "{conflict}");

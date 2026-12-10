@@ -176,6 +176,15 @@ impl BoxAddressRefusal {
     /// verb that reaches a box of every type. `None` for the other
     /// refusals, which print their `Display`.
     pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        if let Self::NotFound { address } = self {
+            return Some(
+                crate::human_output::Problem::new(format!(
+                    "No box named {}.",
+                    crate::human_errors::printable(address)
+                ))
+                .then("min ls", "list the boxes of every project"),
+            );
+        }
         let Self::OfOtherType {
             address,
             wanted,
@@ -190,7 +199,7 @@ impl BoxAddressRefusal {
         let action = verb.split_once(' ').map_or(*verb, |(_, action)| action);
         Some(
             crate::human_output::Problem::new(format!(
-                "{address} is a {found} box, and min {verb} works only on {wanted} boxes"
+                "{address} is a {found} box, and min {verb} works only on {wanted} boxes."
             ))
             .then(
                 format!("min box {action} {address}"),

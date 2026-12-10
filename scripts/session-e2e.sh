@@ -7338,8 +7338,8 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   # rm is retried briefly before it counts as a failure.
   task_kept_check() {
     local tk_task="$1" tk_err="$2" tk_name tk_ls tk_i
-    tk_name="$(grep -oE "Kept box $TASK_PROJECT_LABEL-$tk_task(-[0-9]+)?" "$tk_err" | head -n1)"
-    tk_name="${tk_name#Kept box }"
+    tk_name="$(grep -oE "(Kept|·) box $TASK_PROJECT_LABEL-$tk_task(-[0-9]+)?" "$tk_err" | head -n1)"
+    tk_name="${tk_name##* box }"
     if [ -z "$tk_name" ]; then
       echo "::error::'min task run $tk_task' did not name its kept box $TASK_PROJECT_LABEL-${tk_task}[-<n>]"
       echo "--- task stderr ---"; cat "$tk_err" 2>/dev/null || true
@@ -7638,7 +7638,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "::error::removed 'min run' unexpectedly succeeded"
     fail
   fi
-  grep -q "min has no command run" "$WORK/task-alias.err" \
+  grep -q "No command run" "$WORK/task-alias.err" \
     || { echo "::error::removed 'min run' error does not say 'run' is not a subcommand"; cat "$WORK/task-alias.err" 2>/dev/null || true; fail; }
 
   # env_vars inherit crosses the VM boundary: the client reads the value out
@@ -7849,8 +7849,8 @@ EOF
     shift
     (cd "$tr_dir" && mnl task run "$@" <"${TP_STDIN:-/dev/null}" >"$WORK/tp.out" 2>"$WORK/tp.err")
     tp_rc=$?
-    tr_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/tp.err" | head -n1)"
-    tp_box="${tr_box#Kept box }"
+    tr_box="$(grep -oE '(Kept|·) box [A-Za-z0-9-]+' "$WORK/tp.err" | head -n1)"
+    tp_box="${tr_box##* box }"
     if [ -n "$tp_box" ]; then
       mnl box rm --force "$tp_box" </dev/null >/dev/null 2>&1 || true
     fi
@@ -8177,10 +8177,10 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   tn_rm_kept() {
     local tn_kept
     # The run names the box, or gives its id when it cannot read the name.
-    tn_kept="$(grep -Eo "Kept box (${2:-e2e-tn-loopback}-[0-9]+|[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12})" "$1" | head -n1)"
-    tn_kept="${tn_kept#Kept box }"
+    tn_kept="$(grep -Eo "(Kept|·) box (${2:-e2e-tn-loopback}-[0-9]+|[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12})" "$1" | head -n1)"
+    tn_kept="${tn_kept##* box }"
     if [ -z "$tn_kept" ]; then
-      echo "::warning::no 'Kept box' line in $1; the task-run box, if any, stays until teardown"
+      echo "::warning::no line naming the kept box in $1; the task-run box, if any, stays until teardown"
       return 0
     fi
     for _ in $(seq 1 20); do
@@ -15306,8 +15306,8 @@ proof_bep_task_run_with_a_brokered_secret() {
     --network host_ip --credentialed-upstream \
     e2e-bep-task </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
   tb_rc=$?
-  tb_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
-  tb_box="${tb_box#Kept box }"
+  tb_box="$(grep -oE '(Kept|·) box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
+  tb_box="${tb_box##* box }"
   [ -n "$tb_box" ] && mnl box rm --force "$tb_box" </dev/null >/dev/null 2>&1
   # The output holds the sealed value, so a failure prints stderr and the
   # proof's own findings only.
@@ -15348,8 +15348,8 @@ proof_bep_task_run_with_a_brokered_secret() {
     --network host_ip \
     e2e-bep-task-nogrant </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
   tb_rc=$?
-  tb_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
-  tb_box="${tb_box#Kept box }"
+  tb_box="$(grep -oE '(Kept|·) box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
+  tb_box="${tb_box##* box }"
   [ -n "$tb_box" ] && mnl box rm --force "$tb_box" </dev/null >/dev/null 2>&1
   if [ "$tb_rc" -ne 0 ]; then
     echo "::error::'min task run e2e-bep-task-nogrant' exited $tb_rc (expected 0)"

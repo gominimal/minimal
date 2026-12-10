@@ -554,10 +554,57 @@ impl InitOutcome {
     fn result_line(&self) -> Option<String> {
         match self {
             Self::Declined => None,
-            Self::Created(path) => Some(format!("Created {}", path.display())),
-            Self::Updated(path) => Some(format!("Updated {}", path.display())),
+            Self::Created(path) => {
+                Some(format!("Created {}", crate::human_output::shown_path(path)))
+            }
+            Self::Updated(path) => {
+                Some(format!("Updated {}", crate::human_output::shown_path(path)))
+            }
         }
     }
+
+    /// The file written, or `None` when nothing was.
+    fn path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Declined => None,
+            Self::Created(path) | Self::Updated(path) => Some(path),
+        }
+    }
+}
+
+/// The lines under `min init`'s result: what the written file's default
+/// session entry holds, then the step that starts a box from it.
+pub(crate) fn init_written_lines(
+    style: crate::human_output::Style,
+    path: Option<&std::path::Path>,
+) -> String {
+    let packages: Vec<String> = path
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| {
+            let entry = table
+                .get("sessions")?
+                .get(mfile::entry::DEFAULT_ENTRY_NAME)?;
+            Some(
+                entry
+                    .get("packages")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|p| p.as_str().map(crate::human_errors::printable))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    let what = match packages.as_slice() {
+        [] => "A session entry.".to_owned(),
+        [one] => format!("A session entry with {one}."),
+        [init @ .., last] => format!("A session entry with {} and {last}.", init.join(", ")),
+    };
+    format!(
+        "{}{what}\n{}\n",
+        crate::human_output::INDENT,
+        style.next_step("min", "start a box and step inside")
+    )
 }
 
 /// Run the init flow for a given config: detect the project's stack,
@@ -583,9 +630,6 @@ pub(crate) fn run_init_flow(
     refuse_init_question_off_terminal(&plan.toml_path, skip_confirm, force, can_ask)?;
     write_init_plan(plan, skip_confirm, force)
 }
-
-/// The step `min init` names after it wrote `minimal.toml`.
-pub const INIT_NEXT_STEP: &str = "Next: min session start starts a box from it.";
 
 /// Rule 6 of the output guide: `min init` asks before it writes, and
 /// without a terminal, or with `--no-input`, nothing can answer. Then the
@@ -691,11 +735,13 @@ impl InitFileExists {
     /// replacing it.
     #[must_use]
     pub fn problem(&self) -> crate::human_output::Problem {
+        let dir = self.path.parent().unwrap_or(&self.path);
         crate::human_output::Problem::new(format!(
-            "{} exists already, so min init did not write it",
-            crate::human_errors::printable(&self.path.display().to_string())
+            "{} already has {}.",
+            crate::human_errors::printable(&crate::human_output::shown_path(dir)),
+            mfile::MFILE_NAME,
         ))
-        .then("min init <name> --session", "add a session entry to it")
+        .then("min init --session <name>", "add an entry to it")
         .then("min init --force", "replace it")
     }
 }
@@ -1089,6 +1135,12 @@ fn find_init_mfile(
 /// The `minimal.toml` path that [`find_init_mfile`] read, found by the
 /// same search as `mfile::File::from_dir` and `from_dir_recursive`, so a
 /// refusal can name a file whose parse error does not carry its path.
+/// The `minimal.toml` a command in `dir` reads: in `dir` or a folder above
+/// it, as `mfile::File::from_dir_recursive` finds it.
+pub(crate) fn located_mfile(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    located_init_mfile(dir, true)
+}
+
 fn located_init_mfile(dir: &std::path::Path, search_ancestors: bool) -> Option<std::path::PathBuf> {
     let home = std::env::home_dir();
     let mut dir = dir;
@@ -1207,9 +1259,15 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
             // survives `min init > audit.log` while the preview and prompt above
             // stay on stderr.
             if let Some(line) = outcome.result_line() {
-                println!("{line}");
-                // It ends with the next step (#4006).
-                eprintln!("{INIT_NEXT_STEP}");
+                println!(
+                    "{}",
+                    crate::human_output::Style::for_stdout().success(&line)
+                );
+                // What it wrote, then the next step (#4006).
+                eprint!(
+                    "{}",
+                    init_written_lines(crate::human_output::Style::for_stderr(), outcome.path())
+                );
             }
             return Ok(());
         }
@@ -1289,11 +1347,20 @@ pub(crate) fn add_session_renamed_hint(packages: &[String]) -> String {
 /// itself.
 pub(crate) fn add_box_note(packages: &[String]) -> String {
     format!(
-        "A box that already exists does not get these packages. \
-         Each new session box has them. To add them to a running box, \
-         run min add {} inside that box.",
+        "{}Running boxes don't change. Inside one: min add {}",
+        crate::human_output::INDENT,
         packages.join(" ")
     )
+}
+
+/// The result line of a host-side `min add --box`: the packages, and the
+/// `minimal.toml` that now gives them to new session boxes.
+pub(crate) fn add_box_result(style: crate::human_output::Style, added: &mctx::AddedDeps) -> String {
+    style.success(&format!(
+        "Added {} to new session boxes in {}",
+        added.packages.join(", "),
+        crate::human_output::shown_path(&added.file)
+    ))
 }
 
 /// Add packages as dependencies to the project's `minimal.toml`.
@@ -1364,14 +1431,21 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
             mctx::AddDepMode::TaskPackages { name: task },
         )?,
         AddKind { in_box: true, .. } => {
-            ctx.add_deps(
+            let added = ctx.add_deps_quietly(
                 &graph,
                 graph.top_levels.clone(),
                 mctx::AddDepMode::SessionPackages,
             )?;
             // The host-side add updates `minimal.toml`; unlike the
             // in-box helper it does not install into a running box.
-            // Qualify the success line so it is not read as a live install.
+            // The result says where the packages go, and the line under it
+            // that running boxes keep what they have.
+            if added.line.is_some() {
+                println!(
+                    "{}",
+                    add_box_result(crate::human_output::Style::for_stdout(), &added)
+                );
+            }
             eprintln!("{}", add_box_note(&args.packages));
         }
         _ => unreachable!(),
@@ -2093,9 +2167,20 @@ mod add_tests {
         );
         assert_eq!(
             add_box_note(&packages),
-            "A box that already exists does not get these packages. Each new session \
-             box has them. To add them to a running box, run min add ripgrep jq \
-             inside that box."
+            "  Running boxes don't change. Inside one: min add ripgrep jq"
+        );
+        let added = mctx::AddedDeps {
+            line: Some(String::new()),
+            packages: vec!["jq".to_owned()],
+            file: std::path::PathBuf::from("/srv/ux-proj/minimal.toml"),
+        };
+        assert_eq!(
+            add_box_result(crate::human_output::Style::plain(), &added),
+            "Added jq to new session boxes in /srv/ux-proj/minimal.toml"
+        );
+        assert_eq!(
+            add_box_result(crate::human_output::Style::detect(true, |_| None), &added),
+            "\x1b[32m✓\x1b[0m Added jq to new session boxes in /srv/ux-proj/minimal.toml"
         );
     }
 

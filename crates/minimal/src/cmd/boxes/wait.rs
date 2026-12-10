@@ -208,11 +208,9 @@ fn wait_problem(
         ),
         None => (address.clone(), String::new()),
     };
-    crate::human_output::Problem::new(format!(
-        "stopped waiting after {after}: {what} has not ended"
-    ))
-    .then(format!("min box wait {step}{exec}"), "wait again")
-    .then(format!("min box stop {step}{exec}"), "stop it")
+    crate::human_output::Problem::new(format!("{what} is still running after {after}."))
+        .then(format!("min box wait {step}{exec}"), "keep waiting")
+        .then(format!("min box stop {step}{exec}"), "stop it")
 }
 
 /// Whether `name` addresses the box `id` and no other on the local
@@ -687,15 +685,16 @@ pub(crate) fn wait_result_line(
     let name = crate::human_errors::printable(record.name.as_deref().unwrap_or(target));
     let words = match (record.state.as_str(), record.exit_code, record.signal) {
         ("stopped", _, _) => format!("{name} was stopped"),
-        (_, Some(exit), _) => format!("{name} exited with code {exit}"),
-        (_, None, Some(signal)) => format!("{name} ended on signal {signal}"),
+        (_, Some(exit), _) => format!("{name} exited (code {exit})"),
+        (_, None, Some(signal)) => format!("{name} ended (signal {signal})"),
         _ => format!("{name} ended"),
     };
-    Some(if code == 0 {
-        style.success(&words)
+    let status = if code == 0 {
+        crate::human_output::Status::Success
     } else {
-        style.failure(&words)
-    })
+        crate::human_output::Status::Failure
+    };
+    Some(style.status_line(status, &words))
 }
 
 /// `min box wait <box> [--timeout <d>] [--exec <id>]`: waits until the box,

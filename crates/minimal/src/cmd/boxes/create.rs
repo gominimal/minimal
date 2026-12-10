@@ -655,27 +655,27 @@ impl StartEntryRefusal {
         else {
             return None;
         };
-        let (one, many, verb_words) = match verb {
-            StartVerb::Box => ("entry", "entries", "box start"),
-            StartVerb::Session => ("session entry", "session entries", "session start"),
+        let (one, many, init_flag, verb_words) = match verb {
+            StartVerb::Box => ("entry", "entries", None, "box start"),
+            StartVerb::Session => (
+                "session entry",
+                "session entries",
+                Some("--session"),
+                "session start",
+            ),
         };
         if std::path::Path::new(entry).is_dir() {
-            let folder = printable(entry);
             return Some(
                 crate::human_output::Problem::new(format!(
-                    "{folder} is a folder, and {command} takes the name of an entry in {file}",
-                    command = verb.command(),
-                    file = mfile::MFILE_NAME,
+                    "{verb_word} takes an entry name, not a folder.",
+                    verb_word = verb_words.split(' ').next_back().unwrap_or("start"),
                 ))
+                .then(verb.command(), "start this project's default entry")
+                // A step is a command to paste, so the folder is quoted as
+                // the shell reads it (#4006 review).
                 .then(
-                    // A step is a command to paste, so the folder is quoted
-                    // as the shell reads it (#4006 review).
                     format!("min -C {} {verb_words}", shell_word(entry)),
-                    format!("start the project in {folder}"),
-                )
-                .then(
-                    format!("{} <{}>", verb.command(), one.replace(' ', "-")),
-                    format!("start one of this project's {many}"),
+                    "start a box for that folder",
                 ),
             );
         }
@@ -683,9 +683,7 @@ impl StartEntryRefusal {
             crate::human_errors::Lookup {
                 one,
                 many,
-                command: verb.command(),
-                does: "start",
-                init_type: None,
+                init_flag,
             },
             entry,
             entries,
@@ -1260,35 +1258,38 @@ impl StartNameHeld {
             state,
             ..
         } = &self.refusal;
-        let entry = printable(&self.entry);
         let name = printable(name);
+        // `--name` after the entry the person typed. The default entry
+        // needs no name typed.
+        let entry = if self.entry == mfile::entry::DEFAULT_ENTRY_NAME {
+            String::new()
+        } else {
+            format!(" {}", shell_word(&self.entry))
+        };
         let other_name = (
-            format!("{} {entry} --name <name>", self.command),
-            "start it under another name",
+            format!("{}{entry} --name <new>", self.command),
+            "start another under a new name",
         );
         // The daemon names the box that has the name only to the person
         // who may read that box. Otherwise the name is only taken.
         let Some(holder_name) = holder_name else {
-            return crate::human_output::Problem::new(format!(
-                "cannot start {entry}: the name {name} is taken"
-            ))
-            .then(other_name.0, other_name.1);
+            return crate::human_output::Problem::new(format!("The name {name} is taken."))
+                .then(other_name.0, other_name.1);
         };
-        let holder_name = printable(holder_name);
+        let holder = shell_word(holder_name);
         let state_word = state.as_deref().map(printable);
-        let holder = match state_word.as_deref() {
-            Some(state) => format!("the {state} box {holder_name}"),
-            None => format!("the box {holder_name}"),
+        let taken = match state_word.as_deref() {
+            Some(state) => format!("The name {name} is taken by a {state} box."),
+            None => format!("The name {name} is taken by a box."),
         };
         let back = match self.verb {
             Some(HolderVerb::Attach) => Some((
-                format!("min box attach {holder_name}"),
+                format!("min box attach {holder}"),
                 "go back into it".to_owned(),
             )),
-            Some(HolderVerb::Restart) => Some((
-                format!("min box restart {holder_name}"),
-                "restart it".to_owned(),
-            )),
+            Some(HolderVerb::Restart) => {
+                Some((format!("min box restart {holder}"), "restart it".to_owned()))
+            }
             None => None,
         };
         let force = if state_word.as_deref() == Some("running") {
@@ -1297,15 +1298,12 @@ impl StartNameHeld {
             ""
         };
         let remove = (
-            format!("min box rm {force}{holder_name}"),
-            "remove it and free the name",
+            format!("min box rm {force}{holder}"),
+            "remove it and reuse the name",
         );
         // The architecture fixes the remedies of this refusal: the verb back
         // into the box that has the name, `min box rm`, and `--name`.
-        let mut problem = crate::human_output::Problem::new(format!(
-            "cannot start {entry}: {holder} has the name {name}"
-        ))
-        .with_fixed_remedies();
+        let mut problem = crate::human_output::Problem::new(taken).with_fixed_remedies();
         if let Some((command, does)) = back {
             problem = problem.then(command, does);
         }
@@ -1363,94 +1361,134 @@ impl std::fmt::Display for StartNameHeld {
 
 impl std::error::Error for StartNameHeld {}
 
-/// The result line of a start that does not attach, whose box took a
-/// number (BCLI-081): `Started <took>`, then the name it did not get and
-/// why. To a caller who may read the box that has that name, it names that
-/// box, its state and the verb that fits it. It names `min box prune` only
-/// where that command can free the name: when the box that has it is
-/// stopped or exited, or when the caller may not read that box. A running
-/// holder, a reserved name and a name in the form of a box id get no
-/// `min box prune`.
+/// Why a start's box took a number (BCLI-081), as its result line and the
+/// steps under it say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NumberedName {
+    /// The detail after the result: the name the box did not get, why, and
+    /// the name it took.
+    pub why: String,
+    /// The next steps under the line: the verb back into the box that has
+    /// the name, and `min box prune` where that can free it.
+    pub steps: Vec<(String, String)>,
+}
+
+/// Why a start's box took the number `took` (BCLI-081): the name it did
+/// not get and why. To a caller who may read the box that has that name,
+/// it names that box's state, and a step with the verb that fits it. It
+/// names `min box prune` only where that command can free the name: when
+/// the box that has it is stopped or exited, or when the caller may not
+/// read that box. A running holder, a reserved name and a name in the form
+/// of a box id get no `min box prune`.
 #[must_use]
-pub(crate) fn numbered_name_line(
+pub(crate) fn numbered_name(
     took: &str,
     not_taken: &minimald_rpc::NameNotTaken,
     verb: Option<HolderVerb>,
-) -> String {
+) -> NumberedName {
     use minimald_rpc::NameTakenReason;
     let took = printable(took);
     let wanted = printable(&not_taken.name);
-    let mut line = format!("Started {took}: ");
-    match &not_taken.reason {
+    let prune = || {
+        (
+            "min box prune".to_owned(),
+            "to remove stopped boxes".to_owned(),
+        )
+    };
+    let mut steps = Vec::new();
+    let why = match &not_taken.reason {
         NameTakenReason::Held {
             holder: Some(holder),
         } => {
-            let holder_name = printable(&holder.name);
+            let holder_name = shell_word(&holder.name);
             let state = printable(&holder.state);
-            line.push_str(&format!(
-                "the {state} box {holder_name} has the name {wanted}. "
-            ));
-            line.push_str(&match verb {
-                Some(verb) => verb.sentence(&holder_name),
-                None => format!("Run min box logs {holder_name} for its output."),
+            steps.push(match verb {
+                Some(HolderVerb::Attach) => (
+                    format!("min box attach {holder_name}"),
+                    "to go back to the first one".to_owned(),
+                ),
+                Some(HolderVerb::Restart) => (
+                    format!("min box restart {holder_name}"),
+                    "to restart the first one".to_owned(),
+                ),
+                None => (
+                    format!("min box logs {holder_name}"),
+                    "for what the first one printed".to_owned(),
+                ),
             });
             if matches!(holder.state.as_str(), "stopped" | "exited") {
-                line.push_str(" Run min box prune to remove stopped boxes.");
+                steps.push(prune());
             }
+            format!("{wanted} is in use by a {state} box, so this one is {took}")
         }
         NameTakenReason::Held { holder: None } => {
-            line.push_str(&format!(
-                "the name {wanted} is taken. If a stopped box has it, run min box prune to \
-                 remove stopped boxes."
+            steps.push((
+                "min box prune".to_owned(),
+                format!("to remove stopped boxes, if one has {wanted}"),
             ));
+            format!("{wanted} is in use, so this one is {took}")
         }
-        NameTakenReason::Reserved => {
-            line.push_str(&format!("the name {wanted} is reserved."));
-        }
+        NameTakenReason::Reserved => format!("{wanted} is reserved, so this one is {took}"),
         NameTakenReason::BoxIdForm => {
-            line.push_str(&format!("the name {wanted} has the form of a box id."));
+            format!("{wanted} has the form of a box id, so this one is {took}")
         }
-    }
-    line
+    };
+    NumberedName { why, steps }
 }
 
-/// The result line of a start that took a number, or `None` (BCLI-081,
-/// BCLI-082). `None` when the box did not take a number, and when the
-/// command attaches this terminal to the box, because the shell's first
-/// paint replaces any line printed before it.
+/// Why a start's box took a number, or `None` (BCLI-081, BCLI-082).
+/// `None` when the box did not take a number, and when the command
+/// attaches this terminal to the box, because the shell's first paint
+/// replaces any line printed before it.
 #[must_use]
 pub(crate) fn numbered_line_for_start(
     attach: bool,
     created: &minimald_rpc::CreateSessionResponse,
     verb: Option<HolderVerb>,
-) -> Option<String> {
+) -> Option<NumberedName> {
     if attach {
         return None;
     }
     let not_taken = created.name_not_taken.as_ref()?;
     let took = created.name.as_deref()?;
-    Some(numbered_name_line(took, not_taken, verb))
+    Some(numbered_name(took, not_taken, verb))
 }
 
-/// The result line of a start that does not attach (rule 1 of the output
-/// guide): the numbered line when the box took a number, else
-/// `Started <name>`, or the box's short id when it has no name.
+/// The result of a start that does not attach (rule 1 of the output
+/// guide), each line ending in a newline: `✓ Started <name>`, then dim its
+/// Box Type and its address, or why it took a number, with the steps of a
+/// numbered name under it. A box with no name is named by its short id.
 #[must_use]
-pub(crate) fn start_result_line(
+pub(crate) fn start_result_lines(
+    style: crate::human_output::Style,
     id: &boxes::SessionId,
     name: Option<&str>,
-    numbered: Option<&str>,
+    box_type: Option<&str>,
+    numbered: Option<&NumberedName>,
 ) -> String {
-    if let Some(line) = numbered {
-        return line.to_owned();
+    let id = id.to_string();
+    let shown = name.unwrap_or_else(|| id.split('-').next().unwrap_or(&id));
+    let about = match (numbered, name) {
+        (Some(numbered), _) => Some(numbered.why.clone()),
+        (None, Some(name)) => Some(format!("{name}.{}", boxes::core::zone_answer::ZONE_APEX)),
+        (None, None) => None,
+    };
+    let detail = [box_type.map(str::to_owned), about]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut text = style.result(
+        crate::human_output::Status::Success,
+        "Started",
+        shown,
+        &detail,
+    );
+    text.push('\n');
+    if let Some(numbered) = numbered {
+        text.push_str(&style.next_steps(&numbered.steps));
     }
-    match name {
-        Some(name) => format!("Started {}", printable(name)),
-        None => {
-            let id = id.to_string();
-            format!("Started {}", id.split('-').next().unwrap_or(&id))
-        }
-    }
+    text
 }
 
 /// Whether a start prints the box's id on stdout: when it does not attach
@@ -1799,6 +1837,7 @@ pub(crate) fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<O
 fn project_file_read(
     project: &camino::Utf8Path,
 ) -> anyhow::Result<(Option<Vec<u8>>, FileDiagnostics)> {
+    crate::human_errors::note_project_dir(project.as_std_path());
     let file = match mfile::File::from_dir_recursive_quiet(project.as_std_path()) {
         Ok(file) => file,
         Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => {
@@ -6040,6 +6079,84 @@ impl std::fmt::Display for DaemonCreateRefusal {
 
 impl std::error::Error for DaemonCreateRefusal {}
 
+impl DaemonCreateRefusal {
+    /// The person's text ([`crate::human_errors`]) for a written name that
+    /// breaks a naming rule (BOX-007), from the CLI's own check or the
+    /// host's: the name, the rule, and a name that keeps it. `None` for any
+    /// other refusal, which prints its `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        name_rule_problem(&self.message).or_else(|| task_allow_list_problem(&self.message))
+    }
+}
+
+/// The start of the host's refusal of a `host_ip` box whose allow lists it
+/// cannot enforce (NET-079).
+const HOST_IP_ALLOW_LIST_LEAD: &str =
+    "with --network host_ip this machine can only block all network access";
+
+/// The person's text for a task run on a VM host that the host refused
+/// over its allow lists. The host's own text names `--network own_ip`,
+/// which a task cannot take on a VM host, so it would send the person in a
+/// circle. `None` for any other refusal, or a run that is not a task run
+/// on a VM host.
+pub(crate) fn task_allow_list_problem(text: &str) -> Option<crate::human_output::Problem> {
+    if !text.starts_with(HOST_IP_ALLOW_LIST_LEAD) {
+        return None;
+    }
+    let task = crate::human_errors::task_run_on_vm_host()?;
+    let shown = printable(&task);
+    Some(
+        crate::human_output::Problem::new(format!(
+            "{shown} can't run with its allow list on this VM host yet."
+        ))
+        .with_detail([
+            "  Allow lists need network mode own_ip, and tasks can't use it on a".to_owned(),
+            "  VM host yet. Remove the task's allow lists from minimal.toml to run".to_owned(),
+            "  it with full network access.".to_owned(),
+        ])
+        .then(
+            format!("min task run --deny-all-egress {}", shell_word(&task)),
+            "run with no network access",
+        ),
+    )
+}
+
+/// The person's text for the refusal `text` of a written name that breaks
+/// a naming rule, or `None` when `text` is not that refusal.
+pub(crate) fn name_rule_problem(text: &str) -> Option<crate::human_output::Problem> {
+    use boxes::box_name::{NameRule, NameRuleRefusal};
+    let rest = text.strip_prefix(NameRuleRefusal::LEAD)?;
+    let (escaped, _) = rest.split_once("`: ")?;
+    // The refusal escapes the name, so it holds no control character; it
+    // is printed as the refusal gave it.
+    let name = printable(escaped);
+    let rule = boxes::box_name::check_written_name(escaped)
+        .err()
+        .map_or(NameRule::NotDnsLabel, |refusal| refusal.rule);
+    let message = match rule {
+        NameRule::NotDnsLabel => {
+            let keeps = boxes::box_name::project_name_from_dir_bytes(escaped.as_bytes());
+            let example = if keeps == boxes::box_name::NO_PROJECT_NAME {
+                String::new()
+            } else {
+                format!(", such as {keeps}")
+            };
+            format!(
+                "{name} can't be a box name. Use letters, digits and -, up to {max} \
+                 characters{example}.",
+                max = boxes::box_name::BOX_NAME_MAX,
+            )
+        }
+        NameRule::Reserved(reserved) => {
+            format!("{name} can't be a box name: the name {reserved} is reserved.")
+        }
+        NameRule::BoxIdForm => {
+            format!("{name} can't be a box name: it has the form of a box id.")
+        }
+    };
+    Some(crate::human_output::Problem::new(message))
+}
+
 /// The id, name and state word of the box that holds `held`, read from
 /// the daemon by name. `None` when the read fails or finds no box.
 async fn held_name_holder(
@@ -6517,6 +6634,7 @@ pub(crate) fn no_project_trusted_cas(
 /// Fails with exit 3 on a `minimal.toml` that does not load, and on a
 /// `[project] name` that is not a DNS label (BOX-216).
 pub(crate) fn project_name_at(dir: &camino::Utf8Path) -> anyhow::Result<Option<String>> {
+    crate::human_errors::note_project_dir(dir.as_std_path());
     let file = match mfile::File::from_dir_recursive_quiet(dir.as_std_path()) {
         Ok(file) => file,
         Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => return Ok(None),
@@ -7076,17 +7194,23 @@ pub(crate) fn loadout_github_grant(
         .as_ref()
         .unwrap_or(&project.root)
         .display();
-    let policy = policy_path.display();
-    // Two lines (#4006): what happened, then why. The rule that would
-    // approve the token is `min`'s to name on a terminal, where the start
-    // asks.
-    let mut lines = vec![format!(
-        "This box starts without your GitHub token, which the loadout {loadout} asks for."
-    )];
+    let name = project
+        .main_root
+        .as_ref()
+        .unwrap_or(&project.root)
+        .file_name()
+        .map_or_else(|| shown.to_string(), |n| n.to_string_lossy().into_owned());
+    // What happened and why, then the one step that answers it (#4006).
+    // The rule that would approve the token is `min`'s to name on a
+    // terminal, where the start asks.
+    let lead = "Starting without your GitHub sign-in:";
+    let from_terminal =
+        format!("{TOKEN_NOTE_STEP}min session start{TOKEN_NOTE_GAP}from a terminal, and pick Yes");
+    let mut lines = Vec::new();
     match (decision.action, ask) {
         (boxes::credential_rules::CredentialAction::Allow, _) => return unchanged(facts),
         (boxes::credential_rules::CredentialAction::Deny, _) => lines.push(format!(
-            "{} denies your GitHub sign-in for {shown}.",
+            "{lead} {} denies it for {name}.",
             approval::decided_by(&decision.source, &tables)
         )),
         (boxes::credential_rules::CredentialAction::Ask, Some(ask)) => {
@@ -7099,10 +7223,7 @@ pub(crate) fn loadout_github_grant(
             let askers = std::collections::BTreeMap::from([(
                 variable.to_owned(),
                 approval::Asker {
-                    who: format!(
-                        "the loadout {loadout}, through its service {},",
-                        service.name
-                    ),
+                    who: format!("the {loadout} loadout's {} service", service.name),
                     loadout: Some(loadout.clone()),
                     hosts: service_host_set(service),
                 },
@@ -7132,9 +7253,7 @@ pub(crate) fn loadout_github_grant(
                         Some(approval::CredentialRefusal::Declined { .. })
                     ) =>
                 {
-                    lines.push(format!(
-                        "You did not approve your GitHub sign-in for {shown}."
-                    ));
+                    lines.push(format!("{lead} you didn't approve it for {name}."));
                 }
                 Err(error) => return Err(error),
             }
@@ -7145,19 +7264,21 @@ pub(crate) fn loadout_github_grant(
                 boxes::credential_rules::Source::Rule { .. }
             ) {
                 lines.push(format!(
-                    "{} asks for your GitHub sign-in at every creation, and min cannot ask here.",
+                    "{lead} {} asks for it at every start,",
                     approval::decided_by(&decision.source, &tables)
                 ));
+                lines.push("and min can't ask without a terminal.".to_owned());
+                lines.push(from_terminal);
             } else if !approval::rule_can_name(&project) {
+                lines.push(format!("{lead} min can't ask without a terminal,"));
                 lines.push(format!(
-                    "min cannot ask here, and no rule can approve it for {shown}: the path holds \
-                     one of the characters * ? [ {{ or \\."
+                    "and no rule can approve it for {shown}: the path holds one of the \
+                     characters * ? [ {{ or \\."
                 ));
             } else {
-                lines.push(format!(
-                    "No rule in {policy} approves it for {shown}, and min cannot ask here. Start \
-                     the box from a terminal to answer."
-                ));
+                lines.push(format!("{lead} {name} hasn't approved it,"));
+                lines.push("and min can't ask without a terminal.".to_owned());
+                lines.push(from_terminal);
             }
         }
     }
@@ -7175,15 +7296,25 @@ pub(crate) fn loadout_github_grant(
 /// [`crate::human_output::DailyNotes`].
 pub(crate) const GITHUB_TOKEN_NOTE: &str = "github-token-left-out";
 
+/// How a line of the GitHub token note marks the step it gives.
+const TOKEN_NOTE_STEP: &str = "→ ";
+
+/// What separates the command of a note's step from what it does.
+const TOKEN_NOTE_GAP: &str = "    ";
+
 /// The note that a start left out the GitHub token, as it prints: its
-/// first line a warning, each later line indented under it.
+/// first line a warning, each later line indented under it, and a step
+/// line as a next step.
 pub(crate) fn github_token_note(style: crate::human_output::Style, lines: &[String]) -> String {
     let mut text = String::new();
     for (index, line) in lines.iter().enumerate() {
         if index == 0 {
             text.push_str(&style.warning(line));
+        } else if let Some(step) = line.strip_prefix(TOKEN_NOTE_STEP) {
+            let (command, does) = step.split_once(TOKEN_NOTE_GAP).unwrap_or((step, ""));
+            text.push_str(&style.next_step(command, does));
         } else {
-            text.push_str("  ");
+            text.push_str(crate::human_output::INDENT);
             text.push_str(&crate::human_output::escape_controls(line));
         }
         text.push('\n');
@@ -7859,7 +7990,7 @@ fn grant_askers(
             let asker = if let Some(derived) = derived {
                 Asker {
                     who: format!(
-                        "the service {}, which {} uses,",
+                        "the {} service, which {} uses,",
                         derived.service,
                         uses_layer.unwrap_or(mfile::MFILE_NAME)
                     ),
@@ -7867,10 +7998,7 @@ fn grant_askers(
                 }
             } else if let Some(l) = by_loadout {
                 Asker {
-                    who: format!(
-                        "the loadout {}, through its service {},",
-                        l.loadout, l.service
-                    ),
+                    who: format!("the {} loadout's {} service", l.loadout, l.service),
                     loadout: Some(l.loadout.clone()),
                     hosts: boxes::core::services::service(&l.service)
                         .map(service_host_set)
@@ -7878,7 +8006,7 @@ fn grant_askers(
                 }
             } else {
                 Asker {
-                    who: format!("{},", declared_in(declared)),
+                    who: declared_in(declared),
                     ..Asker::default()
                 }
             };
@@ -8161,8 +8289,10 @@ pub(crate) struct ActiveBox {
     pub(crate) kind: paths::HostKind,
     pub(crate) network: boxes::NetworkMode,
     pub(crate) control_sock: Option<std::path::PathBuf>,
-    /// The stderr line of a box that took a number, printed with the id.
-    pub(crate) numbered_line: Option<String>,
+    /// Why the box took a number, printed with its result.
+    pub(crate) numbered_line: Option<NumberedName>,
+    /// The Box Type of the box's spec, which its result line names.
+    pub(crate) box_type: Option<String>,
     pub(crate) attach: bool,
     /// The project root the record holds (BOX-001), where the box's tree
     /// was uploaded from.
@@ -8201,6 +8331,7 @@ pub(crate) async fn enter_active_box(
         network,
         control_sock,
         numbered_line,
+        box_type,
         attach,
         project_root: _,
         timeout: _,
@@ -8215,10 +8346,12 @@ pub(crate) async fn enter_active_box(
     // attached start prints none before the shell, whose first paint would
     // wipe it; the line after the shell names the box instead.
     if !attach {
-        let line = start_result_line(&id, box_name.as_deref(), numbered_line.as_deref());
-        crate::human_output::to_stderr(&format!(
-            "{}\n",
-            crate::human_output::Style::for_stderr().success(&line)
+        crate::human_output::to_stderr(&start_result_lines(
+            crate::human_output::Style::for_stderr(),
+            &id,
+            box_name.as_deref(),
+            box_type.as_deref(),
+            numbered_line.as_ref(),
         ));
     }
 
@@ -9610,6 +9743,11 @@ pub(crate) async fn activate_box(
         network: request.config.network,
         control_sock,
         numbered_line,
+        box_type: request
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.get("box")?.get("type")?.as_str())
+            .map(str::to_owned),
         attach: args.attach,
         project_root,
         timeout,
@@ -11669,19 +11807,29 @@ mod tests {
         assert!(!left.loadout_github_grant);
         assert!(left.github_grant, "the box's own uses is not affected");
         let lines = out.note.expect("the note");
-        // Two lines (#4006): what happened, then why and what to do.
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert_eq!(
-            lines[0],
-            "This box starts without your GitHub token, which the loadout tool asks for."
-        );
-        assert!(
-            lines[1].ends_with("and min cannot ask here. Start the box from a terminal to answer."),
-            "{lines:?}"
-        );
+        // What happened and why, then the step that answers it (#4006).
+        let name = canonical
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             github_token_note(crate::human_output::Style::plain(), &lines),
-            format!("{}\n  {}\n", lines[0], lines[1])
+            format!(
+                "Starting without your GitHub sign-in: {name} hasn't approved it,\n\
+                 \x20 and min can't ask without a terminal.\n\
+                 \x20 → min session start    from a terminal, and pick Yes\n"
+            )
+        );
+        // On a colour terminal the mark is yellow and the step's words dim.
+        assert_eq!(
+            github_token_note(crate::human_output::Style::detect(true, |_| None), &lines),
+            format!(
+                "\x1b[33m!\x1b[0m Starting without your GitHub sign-in: {name} hasn't approved \
+                 it,\n\
+                 \x20 and min can't ask without a terminal.\n\
+                 \x20 → min session start    \x1b[2mfrom a terminal, and pick Yes\x1b[0m\n"
+            )
         );
 
         // Undecided at a terminal: a no leaves it out, a yes keeps it.
@@ -11694,10 +11842,7 @@ mod tests {
         let (left, out) = decide(&[], &selected, Some(&mut no));
         assert!(!left.loadout_github_grant);
         let note = out.note.expect("the note").join("\n");
-        assert!(
-            note.contains("You did not approve your GitHub sign-in"),
-            "{note}"
-        );
+        assert!(note.contains("you didn't approve it for"), "{note}");
         let mut yes = |_: &Question| -> anyhow::Result<Answer> {
             Ok(Answer {
                 approve: true,
@@ -11748,7 +11893,7 @@ mod tests {
             let (left, out) = decide(&[], &selected, ask);
             assert!(!left.loadout_github_grant, "{can_ask}");
             let note = out.note.expect("the note").join("\n");
-            assert!(note.contains("denies your GitHub sign-in"), "{note}");
+            assert!(note.contains("denies it for"), "{note}");
         }
 
         // A rule that asks names itself, and no allow rule is offered.
@@ -11756,10 +11901,7 @@ mod tests {
         let (left, out) = decide(&[], &selected, None);
         assert!(!left.loadout_github_grant);
         let note = out.note.expect("the note").join("\n");
-        assert!(
-            note.contains("asks for your GitHub sign-in at every creation"),
-            "{note}"
-        );
+        assert!(note.contains("asks for it at every start"), "{note}");
         assert!(!note.contains("add these lines"), "{note}");
 
         // A rule that allows it keeps it.

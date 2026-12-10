@@ -5,6 +5,16 @@
 
 use super::*;
 
+/// The refusal of `min box show --network -o yaml`: the policy has a text
+/// form and a JSON document, and no YAML one.
+pub const BOX_SHOW_NETWORK_YAML: &str = "`min box show --network` does not write YAML. \
+     Run it with `-o json`, or with no `-o` for text.";
+
+/// The `-o json` hint of [`BOX_SHOW_NETWORK_YAML`]: the formats
+/// `--network` takes (N4, #4006).
+pub const BOX_SHOW_NETWORK_YAML_HINT: &str =
+    "min box show --network writes text, or JSON with -o json";
+
 /// Shows one box: its record, its state with how it ended, and its
 /// identity, and the provider and host it runs on. `target` is a box
 /// address: the box's id, a unique start of its id, its name, or
@@ -16,9 +26,7 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
     // usage error comes before any box is looked up.
     if args.network && args.output == Some(BoxShowOutputFormat::Yaml) {
         return Err(NetworkFlagRefusal {
-            message: "`min box show --network` does not write YAML. \
-                      Run it with `-o json`, or with no `-o` for text."
-                .to_owned(),
+            message: BOX_SHOW_NETWORK_YAML.to_owned(),
         }
         .into());
     }

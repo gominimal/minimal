@@ -215,21 +215,23 @@ async fn watch_end(watch: Option<&mut EndWatch>) {
     if ended && !watch.said {
         crate::human_output::to_stderr(&format!(
             "{}\n",
-            follow_ended_line(&watch.label, &record.state, record.exit_code)
+            crate::human_output::Style::for_stderr()
+                .dim(&follow_ended_line(&watch.label, &record.state))
         ));
     }
     watch.said = ended;
 }
 
-/// The line `min box logs -f` prints when the box `label` has ended.
-pub(crate) fn follow_ended_line(label: &str, state: &str, exit_code: Option<i32>) -> String {
+/// The line `min box logs -f` prints when the box `label` has ended. A
+/// stopped box can start again, and its output then follows, so its line
+/// says so.
+pub(crate) fn follow_ended_line(label: &str, state: &str) -> String {
     let label = crate::human_errors::printable(label);
-    let how = match (state, exit_code) {
-        ("stopped", _) => format!("{label} was stopped"),
-        (_, Some(code)) => format!("{label} exited with code {code}"),
-        _ => format!("{label} has ended"),
-    };
-    format!("{how}. Following goes on until the box is removed; press Ctrl-C to stop.")
+    if state == "stopped" {
+        format!("{label} was stopped; more comes only if it starts again.")
+    } else {
+        format!("{label} has ended; nothing more will come.")
+    }
 }
 
 /// Removes terminal control sequences from a byte stream that arrives in

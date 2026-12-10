@@ -38,6 +38,9 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
     if let Some(invalid) = e.downcast_ref::<crate::task::TaskFileInvalid>() {
         return invalid_project_file(&invalid.error);
     }
+    if let Some(refused) = e.downcast_ref::<crate::DaemonCreateRefusal>() {
+        return refused.problem();
+    }
     if let Some(held) = e.downcast_ref::<crate::StartNameHeld>() {
         return Some(held.problem());
     }
@@ -48,6 +51,12 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
         return refused.problem();
     }
     if let Some(refused) = e.downcast_ref::<crate::BoxAddressRefusal>() {
+        return refused.problem();
+    }
+    if let Some(refused) = e.downcast_ref::<crate::BoxAttachRefusal>() {
+        return refused.problem();
+    }
+    if let Some(refused) = e.downcast_ref::<crate::BoxExecRefusal>() {
         return refused.problem();
     }
     if let Some(exists) = e.downcast_ref::<crate::InitFileExists>() {
@@ -95,27 +104,78 @@ impl std::fmt::Display for NoProjectFile {
 
 impl std::error::Error for NoProjectFile {}
 
+/// The folder a command looked for its `minimal.toml` from, so the text of
+/// a problem with that file names the file by its path. Set where a start
+/// or a task run reads the file.
+static PROJECT_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Notes the folder this run looks for its `minimal.toml` from.
+pub fn note_project_dir(dir: &std::path::Path) {
+    *PROJECT_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir.to_path_buf());
+}
+
+/// The task this run runs, and whether its host is a VM host, for the
+/// text of a refusal that names the task.
+static TASK_RUN: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+
+/// Notes that this run is `min task run <task>`, on a VM host or not.
+pub fn note_task_run(task: &str, vm_host: bool) {
+    *TASK_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((task.to_owned(), vm_host));
+}
+
+/// The task this run runs on a VM host, when it is a task run there.
+#[must_use]
+pub(crate) fn task_run_on_vm_host() -> Option<String> {
+    TASK_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|(task, vm_host)| vm_host.then(|| task.clone()))
+}
+
+/// The project's `minimal.toml` as a problem names it: its path, with the
+/// home folder as `~`, or the bare file name when no folder was noted or
+/// no file is found from it.
+#[must_use]
+pub fn project_file_shown() -> String {
+    let dir = PROJECT_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    dir.and_then(|dir| crate::cmd::located_mfile(&dir))
+        .map_or_else(
+            || mfile::MFILE_NAME.to_owned(),
+            |file| printable(&crate::human_output::shown_path(&file)),
+        )
+}
+
 /// The one text for a folder with no `minimal.toml` in it or above it.
 #[must_use]
 pub fn no_project_file(dir: &std::path::Path) -> Problem {
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     Problem::new(format!(
-        "no {file} in {dir} or a folder above it",
+        "No {file} in {dir} or any folder above it.",
         file = mfile::MFILE_NAME,
-        dir = printable(&dir.display().to_string()),
+        dir = printable(&crate::human_output::shown_path(&dir)),
     ))
-    .then("min init", format!("create a {} here", mfile::MFILE_NAME))
-    .then("min -C <dir> <args>", "use the project in <dir>")
+    .then("min init", "create one here")
 }
 
 /// The one text for a project `minimal.toml` that the command cannot use.
-/// It opens with the file, and the cause names the table and the key
+/// It opens with the file's path, and the cause names the table and the key
 /// where it knows them. `None` for a refusal that a loadout or a flag
 /// causes: its own text names the loadout or the flag, not the file.
 #[must_use]
 pub fn invalid_project_file(error: &mfile::Error) -> Option<Problem> {
     if !error.is_in_project_file() {
         return None;
+    }
+    if let Some(problem) = misplaced_setting(error) {
+        return Some(problem);
     }
     // A cause that names the file first is not given the name twice. A
     // TOML syntax error carries an excerpt and a caret on the lines after
@@ -124,12 +184,79 @@ pub fn invalid_project_file(error: &mfile::Error) -> Option<Problem> {
     let mut lines = cause.lines();
     let first = lines.next().unwrap_or_default().trim_end().to_owned();
     let detail: Vec<String> = lines.map(str::to_owned).collect();
-    let problem = if first.starts_with(mfile::MFILE_NAME) {
-        Problem::new(first)
-    } else {
-        Problem::new(format!("{}: {first}", mfile::MFILE_NAME))
+    let file = project_file_shown();
+    // A cause that opens with the file, by any path, names it once.
+    let named = first
+        .split_once(": ")
+        .filter(|(head, _)| head.ends_with(mfile::MFILE_NAME) && !head.contains(' '))
+        .map(|(_, rest)| rest.to_owned());
+    let first = match named {
+        Some(rest) => format!("{file}: {rest}"),
+        None => first.strip_prefix(mfile::MFILE_NAME).map_or_else(
+            || format!("{file}: {first}"),
+            |rest| format!("{file}{rest}"),
+        ),
     };
-    Some(problem.with_detail(detail))
+    Some(Problem::new(first).with_detail(detail))
+}
+
+/// The keys of a `[network]` table, which an entry sets under `network`.
+const NETWORK_KEYS: &[&str] = &["mode", "ingress", "egress", "uses"];
+
+/// The person's text for a key of an entry table in the project's
+/// `minimal.toml` that is not a box setting: the file and the table, the
+/// key, and for a key of `[network]` set one level too high, where it
+/// belongs with its value. `None` for any other error.
+fn misplaced_setting(error: &mfile::Error) -> Option<Problem> {
+    let mfile::Error::InvalidSpecKey {
+        key,
+        layer,
+        problem: mfile::SpecKeyProblem::Unknown,
+        in_project_file: true,
+    } = error
+    else {
+        return None;
+    };
+    let in_file = format!("in {}", mfile::MFILE_NAME);
+    let table = layer
+        .strip_prefix('`')
+        .and_then(|rest| rest.split_once('`'))
+        .filter(|(table, rest)| table.starts_with('[') && rest.trim() == in_file)
+        .map(|(table, _)| table.to_owned())?;
+    let file = project_file_shown();
+    let shown_key = printable(key);
+    if !NETWORK_KEYS.contains(&key.as_str()) {
+        return Some(Problem::new(format!(
+            "{file}, {table}: {shown_key} isn't a box setting. Remove it or correct its name."
+        )));
+    }
+    let value = written_value(&table, key).unwrap_or_else(|| "…".to_owned());
+    Some(
+        Problem::new(format!(
+            "{file}, {table}: {shown_key} isn't a box setting here. It belongs under [network]:"
+        ))
+        .with_detail([format!("    network.{shown_key} = {}", printable(&value))]),
+    )
+}
+
+/// The value `key` has in `table`, such as `[sessions.default]`, of the
+/// project's `minimal.toml`, as TOML writes it.
+fn written_value(table: &str, key: &str) -> Option<String> {
+    let dir = PROJECT_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()?;
+    let path = crate::cmd::located_mfile(&dir)?;
+    let doc: toml::Table = std::fs::read_to_string(path).ok()?.parse().ok()?;
+    let mut at = &doc;
+    for part in table
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('.')
+    {
+        at = at.get(part)?.as_table()?;
+    }
+    Some(at.get(key)?.to_string())
 }
 
 /// What a lookup in `minimal.toml` did not find: an entry, a session
@@ -140,49 +267,44 @@ pub(crate) struct Lookup {
     pub one: &'static str,
     /// The kind, plural: `entries`.
     pub many: &'static str,
-    /// The command that takes one, such as `min box start`.
-    pub command: &'static str,
-    /// What the command does with one, such as `start`.
-    pub does: &'static str,
-    /// The `--type` that `min init <name>` adds one of, when the file
+    /// The `min init` flag that adds one, such as `--task`, when the file
     /// declares none.
-    pub init_type: Option<&'static str>,
+    pub init_flag: Option<&'static str>,
 }
 
+/// The most names a refusal lists before `…`.
+const LISTED_NAMES: usize = 6;
+
 /// The one text for a name that `minimal.toml` does not declare (an
-/// entry, a session entry or a task): it names the file and lists what
-/// the file does declare.
+/// entry, a session entry or a task): it names the file, and lists what
+/// the file does declare on the line under it.
 pub(crate) fn not_declared(lookup: Lookup, name: &str, declared: &[String]) -> Problem {
     let name = printable(name);
-    let file = mfile::MFILE_NAME;
+    let file = project_file_shown();
     if declared.is_empty() {
-        let problem = Problem::new(format!(
-            "{file} has no {one} named {name}, and declares no {many}",
-            one = lookup.one,
-            many = lookup.many,
-        ));
-        return match lookup.init_type {
-            Some(init_type) => problem.then(
-                format!("min init {name} --type {init_type}"),
-                format!("add the {} {name} to {file}", lookup.one),
-            ),
+        let problem = Problem::new(format!("{file} has no {many} yet.", many = lookup.many));
+        return match lookup.init_flag {
+            Some(flag) => problem.then(format!("min init {flag} <name>"), "add one"),
             None => problem,
         };
     }
-    let list = declared
+    let mut list = declared
         .iter()
+        .take(LISTED_NAMES)
         .map(|n| printable(n))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+    if declared.len() > LISTED_NAMES {
+        list.push("…".to_owned());
+    }
+    let mut many = lookup.many.to_owned();
+    if let Some(first) = many.get(..1) {
+        many.replace_range(..1, &first.to_uppercase());
+    }
     Problem::new(format!(
-        "{file} has no {one} named {name} (its {many}: {list})",
-        one = lookup.one,
-        many = lookup.many,
+        "{file} has no {one} named {name}.",
+        one = lookup.one
     ))
-    .then(
-        format!("{} <{}>", lookup.command, lookup.one.replace(' ', "-")),
-        format!("{} one of them", lookup.does),
-    )
+    .with_detail([format!("  {many}: {}", list.join(", "))])
 }
 
 /// `text` with each control character escaped, so a name from an
@@ -218,13 +340,12 @@ mod tests {
     }
 
     #[test]
-    fn human_errors_no_project_file_names_min_init_and_c() {
-        let text = no_project_file(std::path::Path::new("/home/dev/notes")).render(Style::plain());
+    fn human_errors_no_project_file_names_min_init() {
+        let text = no_project_file(std::path::Path::new("/srv/notes")).render(Style::plain());
         assert_eq!(
             text,
-            "error: no minimal.toml in /home/dev/notes or a folder above it\n\
-             → min init             create a minimal.toml here\n\
-             → min -C <dir> <args>  use the project in <dir>\n"
+            "error: No minimal.toml in /srv/notes or any folder above it.\n\
+             \x20 → min init    create one here\n"
         );
     }
 
@@ -249,31 +370,41 @@ mod tests {
         let task = Lookup {
             one: "task",
             many: "tasks",
-            command: "min task run",
-            does: "run",
-            init_type: Some("task"),
+            init_flag: Some("--task"),
         };
         assert_eq!(
             not_declared(task, "c", &["a".into(), "job".into()]).render(Style::plain()),
-            "error: minimal.toml has no task named c (its tasks: a, job)\n\
-             → min task run <task>  run one of them\n"
+            "error: minimal.toml has no task named c.\n  Tasks: a, job\n"
         );
         assert_eq!(
             not_declared(task, "c", &[]).render(Style::plain()),
-            "error: minimal.toml has no task named c, and declares no tasks\n\
-             → min init c --type task  add the task c to minimal.toml\n"
+            "error: minimal.toml has no tasks yet.\n\
+             \x20 → min init --task <name>    add one\n"
+        );
+        let many: Vec<String> = [
+            "args",
+            "build",
+            "echo-stdin",
+            "fail",
+            "greet",
+            "interleave",
+            "w1",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(
+            not_declared(task, "nosuch", &many).render(Style::plain()),
+            "error: minimal.toml has no task named nosuch.\n\
+             \x20 Tasks: args, build, echo-stdin, fail, greet, interleave, …\n"
         );
         let session = Lookup {
             one: "session entry",
             many: "session entries",
-            command: "min session start",
-            does: "start",
-            init_type: None,
+            init_flag: Some("--session"),
         };
         assert_eq!(
             not_declared(session, "x\u{1b}", &["default".into()]).render(Style::plain()),
-            "error: minimal.toml has no session entry named x\\u{1b} (its session entries: default)\n\
-             → min session start <session-entry>  start one of them\n"
+            "error: minimal.toml has no session entry named x\\u{1b}.\n  Session entries: default\n"
         );
     }
 }

@@ -129,65 +129,76 @@ pub(crate) async fn cmd_bare_non_tty(global: &GlobalArgs) -> Result<(), anyhow::
     }
 }
 
-/// The first line of the non-TTY state report.
-pub(crate) fn bare_status_header(cwd_display: &str) -> String {
-    format!("No terminal: not attaching. State for {cwd_display}:")
+/// The first sentence of the non-TTY state report.
+pub(crate) fn bare_status_header(_cwd_display: &str) -> String {
+    "min needs a terminal to attach.".to_owned()
 }
 
-/// Render the bare-`min` non-TTY state report: header, the cwd's sessions
-/// and whether it has a `minimal.toml`, and the exact next commands. Pure, so the unit tests can
-/// assert the lines verbatim.
+/// Render the bare-`min` non-TTY state report: that `min` needs a
+/// terminal, what the folder has (a `minimal.toml`, its boxes, and how many
+/// boxes other projects have), then the commands that go on without a
+/// terminal. Pure, so the unit tests can assert the lines verbatim.
 pub(crate) fn render_bare_status(
     cwd_display: &str,
     entries: &[minimald_rpc::ListSessionsEntry],
     cwd: &paths::HostAbsPath,
     has_mfile: bool,
 ) -> String {
+    let style = crate::human_output::Style::for_stderr();
     let cwd_matches: Vec<&minimald_rpc::ListSessionsEntry> = entries
         .iter()
         .filter(|e| e.project_path.as_ref() == Some(cwd))
         .collect();
-
-    let sessions = if entries.is_empty() {
-        "none".to_string()
-    } else if cwd_matches.is_empty() {
-        format!("0 here ({} elsewhere)", entries.len())
+    let elsewhere = entries.len() - cwd_matches.len();
+    let file = if has_mfile {
+        format!("has {}", mfile::MFILE_NAME)
     } else {
-        /// Cap on the cwd sessions listed by name; the rest are counted.
+        format!("has no {}", mfile::MFILE_NAME)
+    };
+    let boxes = if cwd_matches.is_empty() {
+        "no boxes".to_owned()
+    } else {
+        /// Cap on the folder's boxes listed by name; the rest are counted.
         const LISTED: usize = 2;
         let listed: Vec<String> = cwd_matches
             .iter()
             .take(LISTED)
-            .map(|e| format!("({}, {})", entry_handle(e), status_label(e.status)))
+            .map(|e| format!("{} ({})", entry_handle(e), status_label(e.status)))
             .collect();
-        let mut line = format!("{} {}", cwd_matches.len(), listed.join(", "));
+        let mut line = format!(
+            "{} {}: {}",
+            cwd_matches.len(),
+            if cwd_matches.len() == 1 {
+                "box"
+            } else {
+                "boxes"
+            },
+            listed.join(", ")
+        );
         if cwd_matches.len() > LISTED {
             line.push_str(&format!(" and {} more", cwd_matches.len() - LISTED));
         }
-        let elsewhere = entries.len() - cwd_matches.len();
-        if elsewhere > 0 {
-            line.push_str(&format!(" ({elsewhere} elsewhere)"));
-        }
         line
     };
-
-    let project_file = if has_mfile {
-        "present".to_string()
+    let others = if elsewhere > 0 {
+        format!(" ({elsewhere} in other projects)")
     } else {
-        "none (min init to create one)".to_string()
+        String::new()
     };
-
-    let mut out = String::new();
-    out.push_str(&bare_status_header(cwd_display));
-    out.push('\n');
-    out.push_str(&format!("  sessions: {sessions}\n"));
-    out.push_str(&format!("  {}: {project_file}\n", mfile::MFILE_NAME));
-    out.push_str("Next:\n");
-    match cwd_matches.first() {
-        Some(_) => out.push_str("  min task run <task>\n"),
-        None => out.push_str("  min session start\n"),
+    let mut out = format!(
+        "{} {} {file} and {boxes}{others}.\n",
+        bare_status_header(cwd_display),
+        crate::human_errors::printable(cwd_display),
+    );
+    let mut steps: Vec<(String, String)> = Vec::new();
+    let mut step = |command: &str, does: &str| steps.push((command.to_owned(), does.to_owned()));
+    if !has_mfile {
+        step("min init", "create one here");
+    } else if cwd_matches.is_empty() {
+        step("min session start --detach", "start one without attaching");
     }
-    out.push_str("  min ls --json\n");
+    step("min ls", "list every box");
+    out.push_str(&style.next_steps(&steps));
     out
 }
 

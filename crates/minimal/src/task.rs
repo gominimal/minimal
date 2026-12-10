@@ -804,9 +804,7 @@ impl TaskNotFound {
             crate::human_errors::Lookup {
                 one: "task",
                 many: "tasks",
-                command: unknown.command,
-                does: "run",
-                init_type: Some("task"),
+                init_flag: Some("--task"),
             },
             &unknown.task,
             &unknown.declared,
@@ -873,6 +871,7 @@ pub(crate) fn declared_task(
     if task.trim() != task {
         bail!(untrimmed_task_message(task));
     }
+    crate::human_errors::note_project_dir(dir.as_std_path());
     let file = match mfile::File::from_dir_recursive(dir.as_std_path()) {
         Ok(f) => f,
         // BCLI-034: no project file is a thing not found (exit 4).
@@ -1457,6 +1456,7 @@ where
 /// command as its first process, relay that process's output and exit
 /// code, and let the box end when the process returns.
 pub async fn cmd_task_run(global: &GlobalArgs, args: TaskRunArgs) -> Result<(), anyhow::Error> {
+    crate::human_errors::note_task_run(&args.task, global.use_minvmd());
     run_entry(global, args.into()).await.map(drop)
 }
 
@@ -1695,9 +1695,13 @@ pub(crate) async fn run_entry_with(
     // (#4176).
     eprintln!(
         "{}",
-        crate::human_output::Style::for_stderr()
-            .step(&format!("{} in box {session_name}", args.entry))
+        task_step_line(
+            crate::human_output::Style::for_stderr(),
+            &args.entry,
+            &session_name
+        )
     );
+    let run_started = std::time::Instant::now();
     // What the run did with its box: only a box it removed gives up
     // its name hold and its egress ([`release_task_box_holds`]).
     let (outcome, end, timed_out) = async {
@@ -1720,6 +1724,7 @@ pub(crate) async fn run_entry_with(
                                 exit,
                                 why,
                                 &session_name,
+                                run_started.elapsed(),
                             ) {
                                 eprintln!("{line}");
                             }
@@ -1951,29 +1956,65 @@ pub(crate) fn timeout_line(task: &str, timeout_secs: Option<u64>) -> String {
     )
 }
 
-/// The lines a task run prints on stderr when it keeps its box: its
-/// result line first (rule 1 of the output guide), then how to remove the
-/// box. The result is `why` when the task's timeout ended it, else
-/// `<task> exited with code <n>`, marked as a success for 0 and a failure
-/// otherwise. A run that got no exit status has no result line: its error
-/// says what happened.
+/// The line a task run prints as its task starts: `▸ <task>`, dim, on a
+/// terminal, where the result line names the box. Piped, `Running <task>
+/// in box <box>`, so a log names the box before the task's output.
+pub(crate) fn task_step_line(
+    style: crate::human_output::Style,
+    task: &str,
+    box_name: &str,
+) -> String {
+    if style.symbols() {
+        style.step(task)
+    } else {
+        style.step(&format!("{task} in box {box_name}"))
+    }
+}
+
+/// How long a run took, as its result line says it: `0.1 s`, or minutes
+/// and seconds from a minute on.
+pub(crate) fn run_time_words(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.1} s")
+    } else {
+        let whole = elapsed.as_secs();
+        format!("{} min {} s", whole / 60, whole % 60)
+    }
+}
+
+/// The lines a task run prints on stderr when it keeps its box: its result
+/// line (rule 1 of the output guide), the whole line green or red, then dim
+/// how long it ran and the box it kept. The result is `why` when the task's
+/// timeout ended it, else `✓ <task>` for 0 on a terminal and `<task> exited
+/// with code <n>` otherwise. A run that got no exit status has no result
+/// line, only the box it kept: its error says what happened.
 pub(crate) fn kept_box_lines(
     style: crate::human_output::Style,
     task: &str,
     exit: Option<u32>,
     why: Option<String>,
     box_name: &str,
+    elapsed: std::time::Duration,
 ) -> Vec<String> {
+    use crate::human_output::Status;
     let result = match (why, exit) {
-        (Some(why), _) => Some(style.failure(&why)),
-        (None, Some(0)) => Some(style.success(&format!("{task} exited with code 0"))),
-        (None, Some(code)) => Some(style.failure(&format!("{task} exited with code {code}"))),
+        (Some(why), _) => Some(style.status_line(Status::Failure, &why)),
+        // On a terminal the green mark says it succeeded; piped, the words.
+        (None, Some(0)) if style.symbols() => Some(style.status_line(Status::Success, task)),
+        (None, Some(0)) => Some(format!("{task} exited with code 0")),
+        (None, Some(code)) => {
+            Some(style.status_line(Status::Failure, &format!("{task} exited with code {code}")))
+        }
         (None, None) => None,
     };
-    result
-        .into_iter()
-        .chain(std::iter::once(crate::kept_box_line(box_name)))
-        .collect()
+    match result {
+        Some(result) => vec![format!(
+            "{result}  {}",
+            style.dim(&format!("{} · box {box_name}", run_time_words(elapsed)))
+        )],
+        None => vec![crate::kept_box_line(box_name)],
+    }
 }
 
 /// Removes a run's box with [`crate::best_effort_destroy`], and says what

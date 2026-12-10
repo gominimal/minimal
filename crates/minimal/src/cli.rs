@@ -379,13 +379,18 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                     })
                     .map(|sub| sub.get_name().to_owned())
             });
-            let problem = match suggested {
-                Some(suggested) => Problem::new(format!(
-                    "{command} has no command {word}. Did you mean {suggested}?"
-                )),
-                None => Problem::new(format!("{command} has no command {word}")),
+            // At the top level the sentence is about the word; under a
+            // command it names that command.
+            let lead = if path.is_empty() {
+                format!("No command {word}.")
+            } else {
+                format!("{command} has no command {word}.")
             };
-            Some(problem.then(format!("{command} --help"), "list its commands"))
+            let problem = match suggested {
+                Some(suggested) => Problem::new(format!("{lead} Did you mean {suggested}?")),
+                None => Problem::new(lead),
+            };
+            Some(problem.then(format!("{command} --help"), "list the commands"))
         }
         ErrorKind::UnknownArgument => {
             let arg = string(ContextKind::InvalidArg)?;
@@ -418,8 +423,8 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                 let rest = rest.strip_prefix("min").unwrap_or(&rest);
                 return Some(
                     Problem::new(format!(
-                        "{command} has no --path option; -C before the command names the \
-                         project folder"
+                        "{command} has no --path option. -C before the command names the \
+                         project folder."
                     ))
                     .then(
                         format!("min -C {dir}{rest}"),
@@ -436,16 +441,12 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                     let mut words = args.to_vec();
                     words.insert(at, "--".to_owned());
                     return Some(
-                        Problem::new(format!(
-                            "{command} takes the command to run after --, and got {shown} \
-                             before it"
-                        ))
-                        .then(named(&words), "put -- before the command")
-                        .then(help.0, help.1),
+                        Problem::new("Put -- before the command:")
+                            .with_detail([format!("    {}", named(&words))]),
                     );
                 }
                 return Some(
-                    Problem::new(format!("{command} got one argument too many: {shown}"))
+                    Problem::new(format!("{command} got one argument too many: {shown}."))
                         .then(help.0, help.1),
                 );
             }
@@ -462,7 +463,7 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                 let mut words = args.to_vec();
                 words.insert(at, "--".to_owned());
                 return Some(
-                    Problem::new(format!("{command} has no option {shown}"))
+                    Problem::new(format!("{command} has no option {shown}."))
                         .then(named(&words), format!("pass {shown} on, after --"))
                         .then(help.0, help.1),
                 );
@@ -472,7 +473,7 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
                     "{command} has no option {shown}. Did you mean {}?",
                     printable(&suggested)
                 )),
-                None => Problem::new(format!("{command} has no option {shown}")),
+                None => Problem::new(format!("{command} has no option {shown}.")),
             };
             Some(problem.then(help.0, help.1))
         }
@@ -480,10 +481,10 @@ pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_
             let first = printable(&string(ContextKind::InvalidArg)?);
             let problem = match string(ContextKind::PriorArg) {
                 Some(prior) => Problem::new(format!(
-                    "{first} and {} cannot be used together",
+                    "{first} and {} cannot be used together.",
                     printable(&prior)
                 )),
-                None => Problem::new(format!("{first} cannot be used with the other options")),
+                None => Problem::new(format!("{first} cannot be used with the other options.")),
             };
             Some(problem.then(help.0, help.1))
         }
@@ -1689,6 +1690,10 @@ pub enum BoxExecRefusal {
         /// The box is stopped or exited and has a terminal, so
         /// `min box resume --detach` starts it (BCLI-053).
         resumable: bool,
+        /// How a box that ended with its run ended, from its host's
+        /// listing, for the person's text. `None` when the host did not
+        /// list it.
+        finished: Option<FinishedBox>,
     },
     /// The box's spec sets `[io] exec_enabled = false`. Exit 5.
     ExecDisabled {
@@ -1725,7 +1730,49 @@ pub enum BoxExecRefusal {
     },
 }
 
+/// How a box that `min box exec` found not running ended, as its host
+/// lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinishedBox {
+    /// The code its run exited with.
+    pub exit_code: Option<i32>,
+    /// The command that runs its entry again, such as `min task run fail`.
+    pub rerun: Option<String>,
+}
+
 impl BoxExecRefusal {
+    /// The person's text ([`crate::human_errors`]) for a box that ended
+    /// with its run: that it finished and how, then its output and the
+    /// command that runs its entry again. `None` for every other refusal,
+    /// which prints its `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let Self::NotRunning {
+            target,
+            state,
+            resumable: false,
+            finished: Some(finished),
+        } = self
+        else {
+            return None;
+        };
+        if state != "exited" {
+            return None;
+        }
+        let shown = crate::human_errors::printable(target);
+        let how = match finished.exit_code {
+            Some(code) => format!("exited with code {code}"),
+            None => "exited".to_owned(),
+        };
+        let word = crate::cmd::shell_word(target);
+        let mut problem =
+            crate::human_output::Problem::new(format!("{shown} has finished ({how})."))
+                .then(format!("min box logs {word}"), "what it printed");
+        if let Some(rerun) = &finished.rerun {
+            problem = problem.then(rerun.clone(), "run the task again");
+        }
+        Some(problem)
+    }
+
     /// The exit code `min box exec` ends with on this refusal, from the
     /// architecture's exit-code table: 2 for the state, 5 for the spec.
     #[must_use]
@@ -1772,6 +1819,7 @@ impl std::fmt::Display for BoxExecRefusal {
                 target,
                 state,
                 resumable,
+                ..
             } => {
                 write!(
                     f,
@@ -2515,6 +2563,7 @@ pub struct GlobalArgs {
     ///
     /// A box start then also prints the loadouts it applies, the box's
     /// registration with the VM host and the state of the DNS service.
+    /// min box prune --dry-run lists every box it would remove.
     #[arg(long, short = 'v', global = true, default_value_t = false)]
     pub verbose: bool,
 }
