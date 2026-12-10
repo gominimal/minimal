@@ -465,13 +465,9 @@ where
     exec_over(&mut channels, request, attach, input, out, err).await
 }
 
-/// How long past the command's `--timeout` `min box exec` waits for the
-/// host's own answer at that timeout.
-const ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// How long `min box exec` waits for its box's host to take the command
 /// (#4099). From the start of the command, the host has the request's
-/// `--timeout`, and [`ANSWER_GRACE`] more, to open the channel and give the `replies` answers still
+/// `--timeout` to open the channel and give the `replies` answers still
 /// owed after the open, the exec's last. Once it has, or once the command writes or ends, the
 /// host's own timeout bounds the command, as it does from the spawn.
 #[derive(Debug, Clone)]
@@ -488,13 +484,7 @@ impl AnswerBound {
     fn of(request: &BoxExecRequest, replies: usize, started: tokio::time::Instant) -> Option<Self> {
         let secs = request.timeout_secs?;
         Some(Self {
-            // The host ends the command at the same timeout and answers
-            // 124 then. The grace lets that answer win the race, so a
-            // command that ran out reads as its timeout, not as a host that
-            // did not answer.
-            at: started
-                .checked_add(std::time::Duration::from_secs(secs))?
-                .checked_add(ANSWER_GRACE)?,
+            at: started.checked_add(std::time::Duration::from_secs(secs))?,
             replies,
             target: request.target.clone(),
             secs,

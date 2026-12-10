@@ -15499,11 +15499,9 @@ async fn box_exec_timeout_bounds_a_host_that_never_answers() {
         )
         .await
         .unwrap_or_else(|_| panic!("{flags:?}: --timeout did not bound the wait"));
-        // The timeout, and the grace that lets the host's own answer at
-        // the timeout win.
         assert_eq!(
             started.elapsed(),
-            std::time::Duration::from_secs(2 + 2),
+            std::time::Duration::from_secs(2),
             "{flags:?}\n{run}"
         );
         assert_eq!(run.exit, BoxExecTimedOut::EXIT_CODE, "{flags:?}\n{run}");
