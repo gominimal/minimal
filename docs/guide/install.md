@@ -84,6 +84,10 @@ or give the installer the flag:
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --force-stop
 ```
 
+The installer ends on a short summary of what it did. To see each file it
+installed and where it keeps its install record, give it `-v`. `--help`
+lists every option.
+
 To upgrade a 0.7 install to 0.8, read
 [Upgrade from 0.7](./upgrade-from-0-7.md) first. 0.7 cannot read the box
 state that 0.8 writes. That page says how to go back to 0.7 with your boxes.
@@ -118,9 +122,10 @@ The uninstall accepts these flags:
 
 - `--force` also removes files that you changed.
 - `--purge` also deletes the data, state and cache directories of Minimal.
-  That deletes every box and its files. The command lists the directories
-  and asks before it deletes them. Without a terminal, it deletes them only
-  with `--yes`.
+  That deletes every box and its files. The command names each box, with its
+  state and project, and lists the directories, then asks before it deletes
+  them. It can name the boxes only while the Minimal daemon runs, and
+  otherwise says so. Without a terminal, it deletes them only with `--yes`.
 - `--yes` answers the `--purge` question with yes.
 - `--force-stop` ends running boxes without asking.
 - `--dry-run` shows what the command removes, and removes nothing.
