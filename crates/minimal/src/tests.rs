@@ -271,6 +271,11 @@ fn every_daemon_connection_is_classified() {
             // ensured, so it keeps the gate. The others are probed ungated,
             // so a skewed host still answers which boxes it holds.
             "cmd/boxes/address.rs::connect_box_host = gated",
+            // The advisory name check before a start's credential question
+            // reads the selected host's boxes only from a daemon that
+            // already runs, and builds nothing. The host's create, which
+            // the gate covers, still decides the name.
+            "cmd/boxes/address.rs::probe_host_boxes = ungated",
             "cmd/boxes/address.rs::probe_other_host = ungated",
             "cmd/boxes/address.rs::read_host = ungated",
             // A read-only look at a box after `min box attach` ended, to say
