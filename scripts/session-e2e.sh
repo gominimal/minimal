@@ -11436,7 +11436,7 @@ proof_box_name_resolves_natively_without_proxy() {
   # it cannot race the listener the daemon spawns beside it.
   bn_port=""
   for _ in $(seq 1 40); do
-    bn_port="$(bn_warm ls 2>/dev/null \
+    bn_port="$(bn_warm ls -o wide 2>/dev/null \
       | sed -n 's/^DNS SERVICE: *listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
       | head -n1)"
     [ -n "$bn_port" ] && break
@@ -12567,7 +12567,7 @@ for row in json.load(open(sys.argv[1])):
   # the re-publish is read from B's status, not its log.
   local asr_b_ls=""
   for _ in $(seq 1 60); do
-    asr_b_ls="$(mnl2 ls 2>/dev/null || true)"
+    asr_b_ls="$(mnl2 ls -o wide 2>/dev/null || true)"
     case "$asr_b_ls" in
       *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*) break ;;
     esac
@@ -12861,7 +12861,7 @@ proof_native_answerer_survives_session_stop() {
     # $1: the CLI function. $2: which node, for the error.
     local _i
     for _i in 1 2 3; do
-      if RUST_LOG="$nasr_log_filter" "$1" ls >/dev/null 2>"$WORK/nasr-up.err"; then
+      if RUST_LOG="$nasr_log_filter" "$1" ls -o wide >/dev/null 2>"$WORK/nasr-up.err"; then
         return 0
       fi
       sleep 2
@@ -13801,7 +13801,7 @@ while True:
   recover_proxy_row="$(printf '%s\n' "$recover_ls_out" | grep -F -- 'HOSTNAME PROXY:' \
     | grep -F -- 'not serving' | head -n1 || true)"
   case "$recover_proxy_row" in
-    "HOSTNAME PROXY:  the hostname proxy is not serving: "*"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*"Minimal retries on its own. Run \`min ls\` again to check.") ;;
+    "HOSTNAME PROXY:  the hostname proxy is not serving: "*"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*"Minimal retries on its own. Run \`min ls -o wide\` again to check.") ;;
     *)
       echo "::error::min ls against the held port did not name the reason and the remedy on its HOSTNAME PROXY row (NET-020)"
       echo "--- min ls stdout ---"; printf '%s\n' "$recover_ls_out"
@@ -13993,7 +13993,7 @@ while True:
   # reports it.
   recover_ls2=""
   for _ in $(seq 1 60); do
-    if recover_ls2="$(mnl2 ls 2>&1)"; then break; fi
+    if recover_ls2="$(mnl2 ls -o wide 2>&1)"; then break; fi
     sleep 0.5
   done
   recover_port2=""
@@ -14003,7 +14003,7 @@ while True:
   fi
   for _ in $(seq 1 60); do
     [ -n "$recover_port2" ] && break
-    recover_ls2="$(mnl2 ls 2>&1)"
+    recover_ls2="$(mnl2 ls -o wide 2>&1)"
     recover_port2="$(printf '%s\n' "$recover_ls2" | grep -F -- 'HOSTNAME PROXY' \
       | grep -oE '127\.0\.0\.1:[0-9]+' | head -n1 | cut -d: -f2 || true)"
     sleep 0.5
@@ -32527,7 +32527,7 @@ proof_two_named_vms_on_one_machine() {
         fi
       fi
       echo "--- the session's ls row (its status) ---"
-      "$runner" ls 2>/dev/null | grep -F -- "$sid" || true
+      "$runner" ls -o wide 2>/dev/null | grep -F -- "$sid" || true
       echo "--- the box's /usr/bin (first entries) ---"
       "$runner" box exec "$sid" -- bash -c 'ls /usr/bin' 2>&1 | head -n 20 || true
       fail
@@ -33212,13 +33212,13 @@ while True:
   tw_redrawn=""
   for _ in $(seq 1 60); do
     # `--vm`: a bare `min ls` would autospawn the stopped default VM.
-    tw_redrawn="$(two_vm_ls_proxy_port "$tw_name" "$(two_vm_mn ls 2>/dev/null || true)" scoped)"
+    tw_redrawn="$(two_vm_ls_proxy_port "$tw_name" "$(two_vm_mn ls -o wide 2>/dev/null || true)" scoped)"
     [ -n "$tw_redrawn" ] && break
     sleep 1
   done
   if [ -z "$tw_redrawn" ] || [ "$tw_redrawn" = "$tw_held" ]; then
     echo "::error::the named VM's hostname proxy is not serving on a port other than the held $tw_held (got '${tw_redrawn:-<none>}') (T93)"
-    two_vm_mn ls 2>&1 || true
+    two_vm_mn ls -o wide 2>&1 || true
     fail
   fi
   tw_skip="$(two_vm_log_since "$tw_log" "$tw_log_lines" \
@@ -33260,7 +33260,7 @@ while True:
   tw_pin_ls=""
   tw_pin_serving=""
   for _ in $(seq 1 60); do
-    tw_pin_ls="$(two_vm_mn ls 2>&1 || true)"
+    tw_pin_ls="$(two_vm_mn ls -o wide 2>&1 || true)"
     tw_pin_serving="$(two_vm_ls_proxy_port "$tw_name" "$tw_pin_ls" scoped)"
     [ -n "$tw_pin_serving" ] && break
     case "$tw_pin_ls" in
@@ -33783,7 +33783,7 @@ $LT_ERR"
   # The watcher probes every 5 s. Allow several probes before the verdict.
   local lt_both="" lt_scoped=""
   for _ in $(seq 1 24); do
-    lt_scoped="$(lt_mn ls 2>/dev/null || true)"
+    lt_scoped="$(lt_mn ls -o wide 2>/dev/null || true)"
     lt_ports_named="$(lt_proxy_ports "" "$lt_scoped")"
     if [[ " $lt_ports_named " == *" $lt_port_default "* ]] \
        && [[ " $lt_ports_named " == *" $lt_substitute "* ]]; then
