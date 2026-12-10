@@ -135,7 +135,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   <!-- Acceptance criteria, for the EARS step:
        - `min` reads loadouts only from `<config>/minimal/loadouts/`. No loadout skips a gate because of its directory.
        - A rule such as `permit(principal == Loadout::"<path>", action, resource);` permits every request from that loadout. A matching `forbid` still wins.
-       - `docs/concepts/loadouts.md` and `docs/reference/user-policy.md` show the trust rule, with and without a pin.
+       - `docs/how-to/loadouts.md` and `docs/reference/user-policy.md` show the trust rule, with and without a pin.
   -->
 - AS A user with no loadouts configured. I WANT the orientation banner and the shaped prompt to come with `min` itself, not from a built-in loadout. SO THAT a box with no loadouts does not make a user-policy request, also under `--no-prompt`.
   <!-- Acceptance criteria, for the EARS step:

@@ -208,20 +208,87 @@ pub(crate) struct SandboxBackend {
     /// so the session's last process — is dropped: a leaf does not outlive the
     /// box it decided.
     pub(super) leaf: Option<sandbox::config::ClassifierLeaf>,
+    /// Where the init the box's program runs under reports the signal that
+    /// ended the program (#4174), on the daemon's side. `None` for a box
+    /// whose first process is its program itself.
+    pub(super) init_end: Option<std::path::PathBuf>,
 }
 
 impl SandboxBackend {
     /// Reduces `hakoniwa`'s account of an exit to the shared [`ExitReport`].
-    fn report(s: hakoniwa::ExitStatus) -> ExitReport {
+    ///
+    /// A program under the init ends the init with `_exit(128 + n)` when
+    /// signal `n` ended it, which reads as an exit the program made. The
+    /// init's report says it was the signal, so the account is a signal's:
+    /// `exit_code` is `None`, as it is for a first process the signal ended
+    /// itself, and a stop records the signal, not a code (BOX-011, BOX-013).
+    fn report(&self, s: hakoniwa::ExitStatus) -> ExitReport {
+        let signal = self.init_end.as_deref().and_then(read_init_end_signal);
         ExitReport {
             code: s.code,
-            reason: ExitReason {
-                code: s.code,
-                exit_code: s.exit_code,
-                reason: s.reason,
-            },
+            reason: with_init_report(
+                ExitReason {
+                    code: s.code,
+                    exit_code: s.exit_code,
+                    reason: s.reason,
+                },
+                signal,
+            ),
         }
     }
+}
+
+/// `reason`, read with the signal the box's init reported: an exit of
+/// `128 + n` with signal `n` reported is the signal's end, not the
+/// program's own exit. Any other report leaves `reason` as it is.
+pub(super) fn with_init_report(reason: ExitReason, signal: Option<i32>) -> ExitReason {
+    match (reason.exit_code, signal) {
+        (Some(code), Some(signal)) if code == 128 + signal => ExitReason {
+            code: reason.code,
+            exit_code: None,
+            reason: format!("process received signal {}", signal_name(signal)),
+        },
+        _ => reason,
+    }
+}
+
+/// The signal the box's init reported in `path`: `signal <n>`. `None` when
+/// the file is missing or empty, as it is for a program that exited by
+/// itself.
+///
+/// The file is in the box's `/run`, which the box's program can write, so
+/// it is read as untrusted input: a symbolic link is not followed, the open
+/// does not wait on a FIFO, anything but a regular file is refused, and at
+/// most [`INIT_END_REPORT_MAX`] bytes are read.
+pub(super) fn read_init_end_signal(path: &std::path::Path) -> Option<i32> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut report = String::new();
+    file.take(INIT_END_REPORT_MAX)
+        .read_to_string(&mut report)
+        .ok()?;
+    let signal: i32 = report.trim().strip_prefix("signal ")?.parse().ok()?;
+    // Only a signal Linux has: a number the box made up never stands in
+    // for the program's exit code.
+    (1..=libc::SIGRTMAX()).contains(&signal).then_some(signal)
+}
+
+/// The most of the init's report the daemon reads: `signal <n>` and a
+/// newline fit with room to spare.
+const INIT_END_REPORT_MAX: u64 = 32;
+
+/// The name of signal `signal`, such as `SIGTERM`, else its number.
+fn signal_name(signal: i32) -> String {
+    nix::sys::signal::Signal::try_from(signal)
+        .map_or_else(|_| signal.to_string(), |s| format!("{s:?}"))
 }
 
 impl ProcessBackend for SandboxBackend {
@@ -234,7 +301,7 @@ impl ProcessBackend for SandboxBackend {
             .child
             .try_wait()
             .map_err(|e| io::Error::other(format!("wait failed: {e}")))?;
-        Ok(status.map(Self::report))
+        Ok(status.map(|status| self.report(status)))
     }
 
     fn wait(&mut self) -> io::Result<ExitReport> {
@@ -245,7 +312,7 @@ impl ProcessBackend for SandboxBackend {
             .child
             .wait()
             .map_err(|e| io::Error::other(format!("wait failed: {e}")))?;
-        Ok(Self::report(s))
+        Ok(self.report(s))
     }
 
     fn kill(&mut self) -> io::Result<()> {

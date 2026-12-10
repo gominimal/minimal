@@ -22,7 +22,8 @@ The workspace builds `min`, `mip`, `minimald`, and `minvmd`:
 | `minimald` | Session daemon: SSH server hosting sessions and task/sandbox executions | [docs/reference/cli-minimald.md](docs/reference/cli-minimald.md) |
 | `minvmd` | MicroVM host daemon: boots Linux guests via libkrun, bridges host UDS to in-VM vsock | [docs/reference/cli-minvmd.md](docs/reference/cli-minvmd.md) |
 
-The CLI reference overview is [docs/reference/cli.md](docs/reference/cli.md).
+The programs table and the command naming convention are in
+[docs/reference/cli-min.md](docs/reference/cli-min.md).
 
 ## Workspace crates
 
@@ -124,7 +125,7 @@ check prints the command that fixes it.
   and is only a "recommends" of `protobuf-compiler`). The musl cross image
   pins protoc 25.1 in [Cross.toml](Cross.toml) because its base image's apt
   protoc is too old.
-- **Linux build deps** (per [README.md](README.md)):
+- **Linux build deps** (per [CONTRIBUTING.md](CONTRIBUTING.md#building-and-testing)):
   `build-essential openssl pkg-config libssl-dev git protobuf-compiler`.
 - **VM bring-up on Linux** (`just up-kvm`, `just test-vm`, `just e2e`): a KVM
   host with durable `kvm` group membership, plus `jq`, `cpio`, and `zstd`; `cross`
@@ -259,6 +260,8 @@ proves, `nightly` ships.
 Everything `min`, `mip`, the daemons and the installer scripts print for a
 person is part of the product. Treat a message like an interface: specify it,
 test it, and review it.
+[docs/reference/cli-output.md](docs/reference/cli-output.md) gives the
+shape of that text: result lines, errors, notes, symbols and colour.
 
 **Every message passes one test.** It states the current situation in plain
 words, or it tells the user one action to take and what that action does.
