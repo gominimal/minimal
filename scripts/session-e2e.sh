@@ -7815,6 +7815,91 @@ allow = ["E2E_INHERIT_MARKER"]'
 fi
 }
 
+# gominimal/minimal#4179: a stopped box whose files match what it started
+# with, but which made a commit that no remote has, is not removed by a
+# headless `min box rm`: it exits 2, says the box has commits not pushed to
+# any remote, names the commit, and keeps the box. Two ways a commit leaves
+# no changed file: on a detached HEAD, and on a branch ahead of its remote.
+# The project is a real git repository with one commit, which the box
+# starts with and which does not count.
+proof_box_rm_refuses_commits_made_in_the_box() {
+  echo "::group::box rm: a stopped box that made commits no remote has is refused headless, naming them (#4179)"
+  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid rc listed
+  cm_seed="$(hook_mktemp /tmp/mnlcm.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "git"]\n'
+  } > "$cm_seed/minimal.toml"
+  if ! git -C "$cm_seed" init -q -b main \
+    || ! git -C "$cm_seed" add -A \
+    || ! git -C "$cm_seed" -c user.name=e2e -c user.email=e2e@example.invalid \
+      -c commit.gpgsign=false commit -qm "e2e start"; then
+    echo "::error::could not make the git repository the box starts from"
+    rm -rf "$cm_seed"
+    fail
+  fi
+  for cm_kind in detached ahead; do
+    case "$cm_kind" in
+      detached)
+        cm_subject="e2e detached work"
+        cm_cmd="git checkout -q --detach && git commit -q --allow-empty -m '$cm_subject'"
+        ;;
+      ahead)
+        cm_subject="e2e ahead work"
+        cm_cmd="git init -q --bare /tmp/e2e-remote.git && git remote add origin /tmp/e2e-remote.git \
+&& git push -q -u origin main && git commit -q --allow-empty -m '$cm_subject'"
+        ;;
+    esac
+    cm_out="$(cd "$cm_seed" && mnl session start --detach --no-input --name "e2e-rm-commits-$cm_kind" \
+      </dev/null 2>"$WORK/rm-commits-$cm_kind.start.err")" || {
+      echo "::error::'min session start' for the $cm_kind commit leg failed"
+      cat "$WORK/rm-commits-$cm_kind.start.err" 2>/dev/null || true
+      rm -rf "$cm_seed"
+      fail
+    }
+    cm_sid="$(printf '%s\n' "$cm_out" | tail -n1 | tr -d '\r')"
+    if ! mnl box exec "$cm_sid" -- sh -c "git config --global --add safe.directory '*' \
+&& export GIT_AUTHOR_NAME=e2e GIT_AUTHOR_EMAIL=e2e@example.invalid \
+GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
+      </dev/null >"$WORK/rm-commits-$cm_kind.git.out" 2>&1; then
+      echo "::error::the $cm_kind commit could not be made in box $cm_sid"
+      cat "$WORK/rm-commits-$cm_kind.git.out" 2>/dev/null || true
+      mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$cm_seed"
+      fail
+    fi
+    mnl box stop "$cm_sid" </dev/null >"$WORK/rm-commits-$cm_kind.stop.out" 2>&1 || {
+      echo "::error::'min box stop $cm_sid' failed"
+      cat "$WORK/rm-commits-$cm_kind.stop.out" 2>/dev/null || true
+      mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$cm_seed"
+      fail
+    }
+    mnl box rm "$cm_sid" </dev/null >/dev/null 2>"$WORK/rm-commits-$cm_kind.rm.err"
+    rc=$?
+    listed="$(box_ids 2>/dev/null || true)"
+    # The daemon counts the commits with git, so the leg needs git in the
+    # daemon's host on every lane, the VM guest included, and every lane
+    # names the commit.
+    if [ "$rc" -ne 2 ] \
+      || ! grep -q -- "has commits not pushed to any remote" "$WORK/rm-commits-$cm_kind.rm.err" \
+      || ! grep -Fq -- "  $cm_subject" "$WORK/rm-commits-$cm_kind.rm.err" \
+      || ! grep -q -- "--force" "$WORK/rm-commits-$cm_kind.rm.err" \
+      || ! printf '%s\n' "$listed" | grep -Fqx "$cm_sid"; then
+      echo "::error::headless 'min box rm $cm_sid' of a stopped box with a $cm_kind commit no remote has exited $rc (expected 2, a refusal that names the commit '$cm_subject' and --force, and the box kept)"
+      cat "$WORK/rm-commits-$cm_kind.rm.err" 2>/dev/null || true
+      mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$cm_seed"
+      fail
+    fi
+    mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 \
+      || { echo "::error::'min box rm --force $cm_sid' failed"; rm -rf "$cm_seed"; fail; }
+    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
+  done
+  rm -rf "$cm_seed"
+  echo "::endgroup::"
+}
+
 # Task run parity: each action form and setting of a declared task, run
 # with `min task run`, gives the exit code, stdout and stderr written here.
 # The task's command is its box's first process: stdout is the command's
@@ -34789,6 +34874,7 @@ case "${1:-}" in
     proof_own_ip_egress_declared_and_enforced
     proof_task_run
     proof_task_run_parity
+    proof_box_rm_refuses_commits_made_in_the_box
     proof_task_network_inherits_session
     proof_project_box_type_network
     proof_project_task_box_type
@@ -34916,7 +35002,7 @@ case "${1:-}" in
     # rely on the lane's daemon or the host's packet filter as it found them.
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
-  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | task_network_inherits_session | hooks \
+  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | box_rm_refuses_commits_made_in_the_box | task_network_inherits_session | hooks \
     | project_box_type_network | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
@@ -35000,7 +35086,7 @@ case "${1:-}" in
   *)
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
-    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity task_network_inherits_session hooks"
+    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity box_rm_refuses_commits_made_in_the_box task_network_inherits_session hooks"
     echo "         project_box_type_network project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"

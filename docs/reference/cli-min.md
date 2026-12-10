@@ -931,14 +931,21 @@ min box audit <BOX> [-o jsonl] [--follow]
 min box audit --parent <BOX> [-o jsonl] [--follow]
 ```
 
-Shows what the local Box Egress Proxy recorded for a box: each request the
-proxy admitted or refused, each secret minted for the box, and the box's
-revocation. Give a box or `--parent`, not both.
+Shows what the local Box Egress Proxy recorded for a box: each request that
+the proxy admitted or refused, each secret that it minted for the box, and
+the box's revocation. Give a box or `--parent`, not both.
 
-Name the box by its id or its name. An id also reads a removed box, for as
-long as the proxy keeps the log files that hold its records. A name reads
-the running box of that name, else the newest box created under it, and
-`min` prints the id it read.
+Name the box by its id or its name. An id also reads a removed box. The proxy
+keeps its log apart from the box, so `min box rm` and `min box prune` leave
+the records, for as long as the proxy keeps the log files that hold them. A
+name reads the running box of that name, else the newest box created under
+it. The command then prints the id it read on standard error.
+
+Each line gives the record's kind (`decision`, `mint` or `revocation`), the
+outcome (`admit` or `refuse`), the upstream host, the identifier, the
+resource and the permission. A record with a marker, such as `full`, adds
+it. A record with a handle adds `jti=<id>`. Under `--parent`, each line
+starts with the id of the child box it is about.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -946,37 +953,10 @@ the running box of that name, else the newest box created under it, and
 | `--output jsonl` | `-o` | Write each record as one JSON line, as the proxy wrote it |
 | `--follow` | | Show the records so far, then each new record, until you interrupt the command |
 
-Run `min box audit` on the host. Inside a box, it refuses every target. For
-`self`, the refusal has the error code `audit_self_unsupported_unenrolled`.
-
-### `box audit`
-
-```
-min box audit [-o jsonl] [--follow] <BOX>
-min box audit --parent <BOX> [-o jsonl] [--follow]
-```
-
-Shows what the local Box Egress Proxy recorded for a box. It records each
-request it admitted or refused and each secret it minted for the box. It
-also records the box's revocation. `BOX` is the box's name or id, or
-`self`. A name reads the running box of that name, else the newest box
-created under it. The command prints the id it read on standard error. The proxy keeps its log
-apart from the box, so `min box rm` and `min box prune` leave the records,
-and a removed box's records stay readable by its id. Inside a box, `self`
-needs a host enrolled with a Gatehouse. On a host that is not enrolled the
-command exits 1 with the code `audit_self_unsupported_unenrolled`.
-
-Each line gives the record's kind (`decision`, `mint` or `revocation`), the
-outcome (`admit` or `refuse`), the upstream host, the identifier, the
-resource and the permission. A record with a marker, such as `full`, adds
-it, and a record with a handle adds `jti=<id>`. Under `--parent`, each line
-starts with the id of the child box it is about.
-
-| Flag | Short | Description |
-|------|-------|-------------|
-| `--parent <BOX>` | | Show the records of every child box of this box together, each line naming its box |
-| `--output jsonl` | `-o` | Write each record as one JSON line, as the proxy wrote it |
-| `--follow` | | Show the records so far, then each new record, until you interrupt the command |
+Run `min box audit` on the host. Inside a box, it refuses every target and
+names the command to run on the host. For `self` inside a box, the refusal
+exits 1 with the error code `audit_self_unsupported_unenrolled`. On the host,
+`self` names no box, so the command refuses it.
 
 ### `box cp`
 
@@ -1043,18 +1023,33 @@ Removes a stopped or exited box: its record, its events and its files. The
 command refuses a running box. `--force` stops a running box at once and then
 removes it.
 
-Without `--force`, the command first checks the box's files for changes. In a
-git repository, a change is an uncommitted file or a commit that no remote
-has. Otherwise, it's a file that differs from when the box started. The
-command removes a box with no changes. On a terminal, it asks before it removes
-a box whose files changed or could not be checked. Off a terminal, or with
-`--no-input`, it refuses that box with exit code 2. The message lists the
-work that removing the box deletes, in the same lines a terminal shows above
-the question, and names `--force`. It lists at most 10 files and says how
-many more there are. It escapes control characters in file names. When the
-only work at risk is commits that no remote has, the message says that the
-box has commits not pushed to any remote. When the check fails, the message
-names the path it could not check and the failure.
+Without `--force`, the command first checks the box for work that removing it
+deletes. One kind of work is a file that differs from when the box started.
+In a git repository, another is a commit made in the box that no remote has.
+A commit on a branch that is not checked out or on a detached HEAD counts
+too. A file or a commit that was already there when the box started does not
+count, when the host recorded how the box started. A box with no record of
+how it started counts the uncommitted files that were already there. It also
+counts the commits that were already there and that no remote has. A box from an older
+Minimal has a record of its files but not of its commits. So it counts the
+commits that were already there and that no remote has.
+For either box, the command then asks or refuses, as for work made in the
+box. Where git cannot run, the command reads a box from an older Minimal by
+its files alone. It then does not see a commit that left the files as they
+were. A box whose submodules keep their git folders under `.git/modules`, and
+made commits, reads as one the command cannot check. So does a box whose
+submodules keep their git folders anywhere else in `.git`. A submodule with
+its own `.git` folder holds its commits in files that the command compares,
+so its commits show as changed files. The command removes a box with no such work. On a terminal, it asks
+before it removes a box that has such work, or a box it cannot check. Off a
+terminal, or with `--no-input`, it refuses that box with exit code 2. The
+message lists the work that removing the box deletes, in the same lines a
+terminal shows above the question, and names `--force`. It lists at most 10
+files and says how many more there are, and names up to 10 of the commits by
+their subject. It escapes control characters in file names and subjects. When
+the only work at risk is commits that no remote has, the message says that
+the box has commits not pushed to any remote. When the check fails, the
+message names the path it cannot check and the failure.
 
 ### `box rename`
 
