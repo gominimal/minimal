@@ -1019,17 +1019,105 @@ purge_selected_host() {
     printf '%s %s\n' "$_ps_host" "${_ps_state:-stopped}"
 }
 
+# purge_other_hosts <selected host> — the hosts of the provider `min` does
+# not select whose saved box records hold a box, one name per line as `min
+# host list` names it. On Linux `min box list` covers only the selected
+# provider's hosts, and --purge deletes the other provider's boxes too
+# (#4181). It reads the records in the state trees --purge deletes, and runs
+# nothing, so no host starts and no VM boots:
+#
+# - the native host, local0, keeps a box as sessions/<short>/record.json,
+#   <short> being 5 lowercase hex characters, unless a .deleting-<short>
+#   tombstone marks its delete as begun (BoxDir::is_retained in
+#   crates/boxes/src/store.rs);
+# - a VM host, providers/local-minvmd<N> and each named VM below it, keeps
+#   its boxes in box-registry.json and box-kept-boxes.json, less the build
+#   rows of box-build-rows.json, which are no boxes (persisted_box_names in
+#   crates/minvmd/src/box_registry.rs, the records `min box list` gives for
+#   a stopped VM). The audit-log folder is no VM: RC2 misreads it as one
+#   (#4211).
+purge_other_hosts() {
+    case "$1" in
+        local-minvmd*) _po_want=local ;;
+        local[0-9]*)   _po_want=vm ;;
+        *) return 0 ;;
+    esac
+    _po_inst="$(resolve_prefix state)"
+    _po_run="$(runtime_dir state)"
+    [ "$_po_run" != "$_po_inst" ] || _po_run=
+    _po_seen=
+    for _po_st in "$_po_inst" "$_po_run"; do
+        case "$_po_st" in
+            /*/minimal) ;;
+            *) continue ;;
+        esac
+        [ -d "$_po_st" ] || continue
+        if [ "$_po_want" = local ]; then
+            for _po_rec in "$_po_st"/sessions/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/record.json; do
+                [ -f "$_po_rec" ] || continue
+                _po_dir="${_po_rec%/record.json}"
+                [ -e "${_po_dir%/*}/.deleting-${_po_dir##*/}" ] && continue
+                _po_seen="$_po_seen local0"
+                break
+            done
+            continue
+        fi
+        for _po_h in "$_po_st"/providers/local-minvmd*; do
+            [ -d "$_po_h" ] || continue
+            _po_n="${_po_h##*/local-minvmd}"
+            case "$_po_n" in
+                ''|*[!0-9]*|0?*) continue ;;
+            esac
+            vm_dir_holds_boxes "$_po_h" && _po_seen="$_po_seen local-minvmd$_po_n"
+            for _po_v in "$_po_h"/*; do
+                [ -d "$_po_v" ] || continue
+                _po_vm="${_po_v##*/}"
+                case "$_po_vm" in
+                    default|guest|audit|audit.*|-*|*[!a-z0-9-]*) continue ;;
+                esac
+                [ "${#_po_vm}" -le 24 ] || continue
+                vm_dir_holds_boxes "$_po_v" && _po_seen="$_po_seen $_po_vm.local-minvmd$_po_n"
+            done
+        done
+    done
+    # Both state trees can hold the same host: name it once.
+    for _po_name in $_po_seen; do
+        printf '%s\n' "$_po_name"
+    done | awk '!seen[$0]++'
+}
+
+# vm_dir_holds_boxes <dir> — whether a VM's state dir has a box id in its
+# saved box records that is not a build row's. See purge_other_hosts.
+vm_dir_holds_boxes() {
+    _vh_ids="$(cat "$1/box-registry.json" "$1/box-kept-boxes.json" 2>/dev/null \
+        | grep -o '"box_id"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/')"
+    [ -n "$_vh_ids" ] || return 1
+    _vh_builds="$(grep -o '"box_id"[[:space:]]*:[[:space:]]*"[^"]*"' "$1/box-build-rows.json" 2>/dev/null \
+        | sed 's/.*"\([^"]*\)"$/\1/')"
+    printf '%s\n' "$_vh_ids" | grep -qvxF -e "$_vh_builds"
+}
+
 # confirm_purge <trees> — --purge deletes every box and its files with the
 # state tree, so it names each box the installed `min` lists, says which
 # trees go, and asks on the terminal (R8.2). <trees> is the list
 # do_uninstall deletes, one per line, so what it shows and what goes cannot
-# drift. A box listing that cannot be had is one line saying why, and the
-# trees still follow. --yes answers yes. With no terminal and no --yes it
+# drift. A box listing that cannot be had is one line saying why. A line
+# follows for each host of the other provider whose records hold boxes
+# (purge_other_hosts), then the trees. --yes answers yes. With no terminal and no --yes it
 # refuses, and the caller aborts before anything is removed. Returns
 # non-zero when the purge must not run. Nothing to delete asks nothing.
 confirm_purge() {
     _cp_trees="$1"
     [ -n "$_cp_trees" ] || return 0
+    # The hosts of the provider `min` does not select whose records hold
+    # boxes: its listing leaves them out, and --purge deletes them too.
+    _cp_sel=
+    _cp_other=
+    if [ -x "$bindir/min" ] && min_has_host_stop \
+        && _cp_sel="$(purge_selected_host)"; then
+        _cp_sel="${_cp_sel%% *}"
+        _cp_other="$(purge_other_hosts "$_cp_sel")"
+    fi
     # do_uninstall already printed the blank line that opens its output.
     if _cp_boxes="$(purge_box_rows)"; then
         if [ -n "$_cp_boxes" ]; then
@@ -1037,11 +1125,18 @@ confirm_purge() {
             printf '%s\n' "$_cp_boxes" | while IFS= read -r _cp_b; do
                 say "      $_cp_b"
             done
+        elif [ -n "$_cp_other" ]; then
+            say "--purge deletes every box and its files. There are no boxes on $_cp_sel."
         else
             say "--purge deletes every box and its files. There are no boxes."
         fi
     else
         say "--purge deletes every box and its files. $_cp_boxes"
+    fi
+    if [ -n "$_cp_other" ]; then
+        printf '%s\n' "$_cp_other" | while IFS= read -r _cp_h; do
+            say "Boxes on $_cp_h aren't listed here; --purge deletes them too."
+        done
     fi
     say "It also deletes these directories:"
     printf '%s\n' "$_cp_trees" | while IFS= read -r _cp_d; do
@@ -1050,7 +1145,7 @@ confirm_purge() {
     [ "$uninstall_yes" -eq 0 ] || return 0
     _tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
     if ! (exec <"$_tty") 2>/dev/null; then
-        say "there is no terminal to confirm on; run again with --yes to delete them."
+        say "There is no terminal to confirm on. Run it again with --yes to delete them."
         purge_no_terminal=1
         return 1
     fi

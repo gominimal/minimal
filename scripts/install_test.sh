@@ -4062,7 +4062,7 @@ case_uninstall() {
     run p1_notty "$HP1" --uninstall --purge
     check 1 "$rc" "purge: no terminal and no --yes is refused (R8.2)"
     want_ok "purge: the refusal names --yes (R8.2)" \
-        grep -qxF "there is no terminal to confirm on; run again with --yes to delete them." "$OUT"
+        grep -qxF "There is no terminal to confirm on. Run it again with --yes to delete them." "$OUT"
     want_ok "purge: the refusal says nothing was removed (R8.2)" grep -qxF "Nothing was removed." "$OUT"
     want_err "purge: the refusal words it as a no does (#4181)" grep -q "aborted" "$OUT"
     want_ok "purge: one blank line opens the output, not two (#4181)" \
@@ -4228,6 +4228,89 @@ case_uninstall() {
     want_err "purge: a selected host that does not respond is not listed (#4181)" grep -q " box$" "$HP1B/min.calls"
     rm -f "$HP1B/hostlist.rows" "$HP1B/provider.vm"
     printf '[\n]\n' >"$HP1B/boxlist.json"
+
+    # On Linux min box list covers only the selected provider's hosts, and
+    # --purge deletes the other provider's boxes too. After the boxes, one
+    # line names each other-provider host whose saved records hold a box,
+    # found on disk without starting anything (#4181).
+    _p1b_st="$HP1B/xdg-state/minimal"
+    mkdir -p "$_p1b_st/providers/local-minvmd0"
+    printf '{\n  "version": 1,\n  "boxes": [\n    {\n      "name": "vmbox",\n      "box_id": "0199e0e4-0000-7000-8000-000000000004"\n    }\n  ]\n}\n' \
+        >"$_p1b_st/providers/local-minvmd0/box-registry.json"
+    printf '[\n  {\n    "id": "b1",\n    "name": "web",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "running"\n  }\n]\n' "$HP1B" >"$HP1B/boxlist.json"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_vm "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: the boxes min lists are named (#4181)" grep -qxF "      web  running  proj" "$OUT"
+    want_ok "purge: a VM whose records hold a box gets a line (#4181)" \
+        grep -qxF "Boxes on local-minvmd0 aren't listed here; --purge deletes them too." "$OUT"
+    _p1b_web="$(grep -n "      web  running" "$OUT" | cut -d: -f1)"
+    _p1b_other="$(grep -n "^Boxes on local-minvmd0" "$OUT" | cut -d: -f1)"
+    _p1b_trees="$(grep -n "It also deletes these directories:" "$OUT" | cut -d: -f1)"
+    want_ok "purge: the other-provider line follows the listed boxes (#4181)" test "$_p1b_web" -lt "$_p1b_other"
+    want_ok "purge: the trees follow the other-provider line (#4181)" test "$_p1b_other" -lt "$_p1b_trees"
+    check 1 "$(grep -c " box$" "$HP1B/min.calls")" "purge: only the selected host's boxes are listed, once (#4181)"
+
+    # A VM whose records hold no box, or only a build row, gets no line. A
+    # box in the audit-log folder, which RC2 misreads as a VM (#4211), is
+    # no VM's.
+    printf '{"version":1,"boxes":[]}\n' >"$_p1b_st/providers/local-minvmd0/box-registry.json"
+    mkdir -p "$_p1b_st/providers/local-minvmd0/n113" "$_p1b_st/providers/local-minvmd0/audit"
+    printf '{"version":1,"boxes":[{"name":"b","box_id":"0199e0f5-0000-7000-8000-000000000005"}]}\n' \
+        >"$_p1b_st/providers/local-minvmd0/n113/box-registry.json"
+    printf '{"version":1,"build_rows":[{"box_id":"0199e0f5-0000-7000-8000-000000000005"}]}\n' \
+        >"$_p1b_st/providers/local-minvmd0/n113/box-build-rows.json"
+    printf '{"version":1,"boxes":[{"box_id":"0199e0f6-0000-7000-8000-000000000006"}]}\n' \
+        >"$_p1b_st/providers/local-minvmd0/audit/box-kept-boxes.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_vm_empty "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_err "purge: a VM whose records hold no box gets no line (#4181)" grep -q "^Boxes on " "$OUT"
+    want_ok "purge: the boxes are still listed (#4181)" grep -qxF "      web  running  proj" "$OUT"
+
+    # A named VM's box gets a line under the VM's host name.
+    rm -f "$_p1b_st/providers/local-minvmd0/n113/box-build-rows.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_named_vm "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a named VM whose records hold a box gets a line (#4181)" \
+        grep -qxF "Boxes on n113.local-minvmd0 aren't listed here; --purge deletes them too." "$OUT"
+    want_err "purge: the default VM still gets no line (#4181)" grep -q "^Boxes on local-minvmd0 " "$OUT"
+    rm -rf "$_p1b_st/providers"
+
+    # The reverse: the VM provider selected, with a native box on disk. The
+    # line names the native host. A box whose delete has begun is none.
+    : >"$HP1B/provider.vm"
+    printf 'local-minvmd0    local-minvmd   running\n' >"$HP1B/hostlist.rows"
+    mkdir -p "$_p1b_st/sessions/a1b2c"
+    printf '{}\n' >"$_p1b_st/sessions/a1b2c/record.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_native "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: with the VM selected the boxes min lists are named (#4181)" \
+        grep -qxF "      web  running  proj" "$OUT"
+    want_ok "purge: a native box on disk gets a line naming local0 (#4181)" \
+        grep -qxF "Boxes on local0 aren't listed here; --purge deletes them too." "$OUT"
+
+    # An empty listing beside another provider's boxes says which host has
+    # none, never that there are no boxes at all.
+    printf '[\n]\n' >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_native_empty "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: an empty listing beside other boxes names the selected host (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. There are no boxes on local-minvmd0." "$OUT"
+    want_ok "purge: the native line still follows (#4181)" \
+        grep -qxF "Boxes on local0 aren't listed here; --purge deletes them too." "$OUT"
+
+    : >"$_p1b_st/sessions/.deleting-a1b2c"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_native_deleting "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_err "purge: a native box whose delete has begun gets no line (#4181)" grep -q "^Boxes on " "$OUT"
+    rm -rf "$_p1b_st/sessions"
+    rm -f "$HP1B/provider.vm" "$HP1B/hostlist.rows"
 
     # An empty listing with every host up says there are no boxes.
     TTY_FILE="$root/tty-purge-n"

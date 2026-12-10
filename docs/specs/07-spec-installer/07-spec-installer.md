@@ -1299,7 +1299,14 @@ the purge lists boxes only while the host that `min` selects runs, and the
 installed `min` names that host's provider. A stopped named VM or other
 local host does not keep the boxes from being listed. When the selected
 host is not running, one line names that host. When the installed `min`
-fails to list the boxes, one line says so. The trees follow either line.
+fails to list the boxes, one line says so. On Linux, `min box list` covers
+only the hosts of the provider that `min` selects, and `--purge` deletes the
+boxes of the other provider too. So after the boxes, or the line that stands
+for them, one line names each host of the other provider whose saved box
+records hold a box, and says that `--purge` deletes its boxes too. The
+installer finds those boxes in the records under the state trees that
+`--purge` deletes, and starts no host and boots no VM to find them. A host
+whose records hold no box gets no line. The trees follow these lines.
 The purge deletes exactly the trees that it listed. It then asks on the
 terminal. `--yes` answers yes and asks nothing. With no terminal and no
 `--yes`, it refuses with exit 1 and names `--yes`, and removes nothing. A
@@ -1363,7 +1370,11 @@ when one answers, and that it cannot tell when the check does not settle it.
   the question names each box with its state and project, before the trees.
   A box without a name shows its short id. A stopped named VM beside a
   running selected host still lets the boxes be listed. A stopped selected
-  host or a failed listing gives one line, and the trees still follow. The
+  host or a failed listing gives one line, and the trees still follow. With
+  the native provider selected and a VM whose saved records hold a box, the
+  boxes that `min` lists come first, then a line that names the VM host. A
+  VM whose records hold no box gets no line. With the VM provider selected
+  and a native box on disk, the line names the native host. The
   refusal and a "no" each say that nothing was removed in the same words.
   `--purge --dry-run` asks
   nothing. A plain uninstall over live sessions says that it keeps the
