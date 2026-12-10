@@ -33575,14 +33575,14 @@ proof_ls_and_box_commands_tell_the_truth() {
   # VM is the host local-minvmd0, and a named VM is <vm>.local-minvmd0. The
   # columns are cut at the header's own offsets (a header column is the
   # text between runs of two spaces), so a cell with spaces in it
-  # (`deny-all (default)`) stays whole.
+  # (`deny-all (default)`) stays whole. The wide header starts with ID.
   lt_ls_cells() {
     printf '%s\n' "$2" | python3 -c '
 import re, sys
 name = sys.argv[1]
 lines = sys.stdin.read().splitlines()
 def is_header(l):
-    return l.lstrip().startswith("NAME ") and "NETWORK" in l
+    return l.lstrip().startswith(("ID ", "NAME ")) and "NETWORK" in l
 header = next((l for l in lines if is_header(l)), None)
 if header is None:
     sys.exit(0)
