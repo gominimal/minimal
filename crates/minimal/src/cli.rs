@@ -59,6 +59,7 @@ macro_rules! top_level_help {
             "      --provider <NAME>   One of: local, local-minvmd\n",
             "      --vm <NAME>         Use this named minvmd VM\n",
             "      --no-input          Fail instead of asking\n",
+            "  -v, --verbose           Print the detail lines of a start\n",
             "  -h, --help              Print help\n",
             "  -V, --version           Print version\n",
             "\n",
@@ -297,6 +298,212 @@ fn retired_tip(err: &clap::Error, args: &[String]) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Where the command word `arg` that the parser refused sits in `args`, for
+/// a command whose words are `path` and that takes one
+/// box before the command: the first word equal to `arg` after the path,
+/// its options and the box. `min box exec web -t web` refuses the second
+/// `web`, not the box (#4006 review).
+fn refused_command_at(args: &[String], path: &[String], arg: &str) -> Option<usize> {
+    let mut words_seen = 0;
+    let mut box_seen = false;
+    for (at, word) in args.iter().enumerate() {
+        if word.starts_with('-') {
+            continue;
+        }
+        // The command's own words, in order. A word between them is the
+        // value of a global option, such as the folder of `-C`.
+        if let Some(next) = path.get(words_seen) {
+            if word == next {
+                words_seen += 1;
+            }
+            continue;
+        }
+        if !box_seen {
+            box_seen = true;
+            continue;
+        }
+        if word == arg {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// A usage mistake that the parser refused, as one `error:` line and a
+/// next step, in place of the parser's usage block: a command that is not
+/// there, an option that is not there (`--path` gets `-C`, and a value for
+/// the box's command gets the `--` that passes it on), one argument too
+/// many, and two options that cannot go together. `None` for any other
+/// refusal, and for a retired spelling, whose tip the parser's text
+/// carries. The run still ends with exit 2.
+#[must_use]
+pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_output::Problem> {
+    use crate::human_output::Problem;
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if retired_tip(err, args).is_some() {
+        return None;
+    }
+    let (path, _) = command_path(args);
+    // A step is a command to paste: each word is quoted as the shell reads
+    // it, so a folder with a space stays one argument (#4006 review).
+    let named = |words: &[String]| {
+        std::iter::once("min".to_owned())
+            .chain(words.iter().map(|word| crate::cmd::shell_word(word)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let command = named(&path);
+    let help = (format!("{command} --help"), "show what it takes");
+    let string = |kind| match err.get(kind) {
+        Some(ContextValue::String(value)) => Some(value.clone()),
+        Some(ContextValue::Strings(values)) => values.first().cloned(),
+        _ => None,
+    };
+    let printable = |text: &str| crate::human_errors::printable(text);
+    match err.kind() {
+        ErrorKind::InvalidSubcommand => {
+            let word = printable(&string(ContextKind::InvalidSubcommand)?);
+            // The parser suggests by alias too; the person reads the name.
+            let suggested = string(ContextKind::SuggestedSubcommand).and_then(|suggested| {
+                use clap::CommandFactory as _;
+                let mut at = Cli::command();
+                for word in &path {
+                    at = at.find_subcommand(word)?.clone();
+                }
+                at.get_subcommands()
+                    .find(|sub| {
+                        sub.get_name() == suggested
+                            || sub.get_all_aliases().any(|alias| alias == suggested)
+                    })
+                    .map(|sub| sub.get_name().to_owned())
+            });
+            // At the top level the sentence is about the word; under a
+            // command it names that command.
+            let lead = if path.is_empty() {
+                format!("No command {word}.")
+            } else {
+                format!("{command} has no command {word}.")
+            };
+            let problem = match suggested {
+                Some(suggested) => Problem::new(format!("{lead} Did you mean {suggested}?")),
+                None => Problem::new(lead),
+            };
+            Some(problem.then(format!("{command} --help"), "list the commands"))
+        }
+        ErrorKind::UnknownArgument => {
+            let arg = string(ContextKind::InvalidArg)?;
+            let shown = printable(&arg);
+            // BCLI-042: the project folder is `-C`, before the command.
+            if arg == "--path" || arg.starts_with("--path=") {
+                let mut words = args.to_vec();
+                let at = words.iter().position(|word| *word == arg)?;
+                let dir = match arg.strip_prefix("--path=") {
+                    Some(dir) => {
+                        words.remove(at);
+                        dir.to_owned()
+                    }
+                    None if at + 1 < words.len() => {
+                        let dir = words.remove(at + 1);
+                        words.remove(at);
+                        dir
+                    }
+                    None => {
+                        words.remove(at);
+                        String::new()
+                    }
+                };
+                let dir = if dir.is_empty() {
+                    "<dir>".to_owned()
+                } else {
+                    crate::cmd::shell_word(&dir)
+                };
+                let rest = named(&words);
+                let rest = rest.strip_prefix("min").unwrap_or(&rest);
+                return Some(
+                    Problem::new(format!(
+                        "{command} has no --path option. -C before the command names the \
+                         project folder."
+                    ))
+                    .then(
+                        format!("min -C {dir}{rest}"),
+                        "run it in the project in that folder",
+                    ),
+                );
+            }
+            if !arg.starts_with('-') {
+                // A command that takes the box's command after `--`, such
+                // as `min box exec <box> -- <command>`: the `--` is missing.
+                if takes_last(&path)
+                    && let Some(at) = refused_command_at(args, &path, &arg)
+                {
+                    let mut words = args.to_vec();
+                    words.insert(at, "--".to_owned());
+                    return Some(
+                        Problem::new("Put -- before the command:")
+                            .with_detail([format!("    {}", named(&words))]),
+                    );
+                }
+                return Some(
+                    Problem::new(format!("{command} got one argument too many: {shown}."))
+                        .then(help.0, help.1),
+                );
+            }
+            // The parser's tip to pass a value that looks like an option:
+            // put `--` before it. Only a command that takes the box's
+            // command after `--` passes a value on that way.
+            let passes_on = takes_last(&path)
+                && matches!(
+                    err.get(ContextKind::Suggested),
+                    Some(ContextValue::StyledStrs(tips))
+                        if tips.iter().any(|tip| tip.to_string().contains("'-- "))
+                );
+            if passes_on && let Some(at) = args.iter().position(|word| *word == arg) {
+                let mut words = args.to_vec();
+                words.insert(at, "--".to_owned());
+                return Some(
+                    Problem::new(format!("{command} has no option {shown}."))
+                        .then(named(&words), format!("pass {shown} on, after --"))
+                        .then(help.0, help.1),
+                );
+            }
+            let problem = match string(ContextKind::SuggestedArg) {
+                Some(suggested) => Problem::new(format!(
+                    "{command} has no option {shown}. Did you mean {}?",
+                    printable(&suggested)
+                )),
+                None => Problem::new(format!("{command} has no option {shown}.")),
+            };
+            Some(problem.then(help.0, help.1))
+        }
+        ErrorKind::ArgumentConflict => {
+            let first = printable(&string(ContextKind::InvalidArg)?);
+            let problem = match string(ContextKind::PriorArg) {
+                Some(prior) => Problem::new(format!(
+                    "{first} and {} cannot be used together.",
+                    printable(&prior)
+                )),
+                None => Problem::new(format!("{first} cannot be used with the other options.")),
+            };
+            Some(problem.then(help.0, help.1))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the command at `path` takes its last values after `--`, as
+/// `min box exec <box> -- <command>` does.
+fn takes_last(path: &[String]) -> bool {
+    use clap::CommandFactory as _;
+    let mut at = Cli::command();
+    for word in path {
+        match at.find_subcommand(word) {
+            Some(sub) => at = sub.clone(),
+            None => return false,
+        }
+    }
+    at.get_positionals().any(clap::Arg::is_last_set)
 }
 
 /// Adds a tip naming the replacement when `err` refuses a retired verb or
@@ -1483,6 +1690,10 @@ pub enum BoxExecRefusal {
         /// The box is stopped or exited and has a terminal, so
         /// `min box resume --detach` starts it (BCLI-053).
         resumable: bool,
+        /// How a box that ended with its run ended, from its host's
+        /// listing, for the person's text. `None` when the host did not
+        /// list it.
+        finished: Option<FinishedBox>,
     },
     /// The box's spec sets `[io] exec_enabled = false`. Exit 5.
     ExecDisabled {
@@ -1519,7 +1730,49 @@ pub enum BoxExecRefusal {
     },
 }
 
+/// How a box that `min box exec` found not running ended, as its host
+/// lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinishedBox {
+    /// The code its run exited with.
+    pub exit_code: Option<i32>,
+    /// The command that runs its entry again, such as `min task run fail`.
+    pub rerun: Option<String>,
+}
+
 impl BoxExecRefusal {
+    /// The person's text ([`crate::human_errors`]) for a box that ended
+    /// with its run: that it finished and how, then its output and the
+    /// command that runs its entry again. `None` for every other refusal,
+    /// which prints its `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let Self::NotRunning {
+            target,
+            state,
+            resumable: false,
+            finished: Some(finished),
+        } = self
+        else {
+            return None;
+        };
+        if state != "exited" {
+            return None;
+        }
+        let shown = crate::human_errors::printable(target);
+        let how = match finished.exit_code {
+            Some(code) => format!("exited with code {code}"),
+            None => "exited".to_owned(),
+        };
+        let word = crate::cmd::shell_word(target);
+        let mut problem =
+            crate::human_output::Problem::new(format!("{shown} has finished ({how})."))
+                .then(format!("min box logs {word}"), "what it printed");
+        if let Some(rerun) = &finished.rerun {
+            problem = problem.then(rerun.clone(), "run the task again");
+        }
+        Some(problem)
+    }
+
     /// The exit code `min box exec` ends with on this refusal, from the
     /// architecture's exit-code table: 2 for the state, 5 for the spec.
     #[must_use]
@@ -1566,6 +1819,7 @@ impl std::fmt::Display for BoxExecRefusal {
                 target,
                 state,
                 resumable,
+                ..
             } => {
                 write!(
                     f,
@@ -1959,6 +2213,8 @@ pub enum TaskCommand {
     ///
     /// min shows the output from the moment the box started. -f keeps showing new output
     /// until the box is removed or you interrupt the command.
+    // Its completion offers task boxes only (#4006).
+    #[command(mut_arg("target", |arg| arg.add(completion::task_box_completer())))]
     Logs(BoxLogsArgs),
     // BCLI-030: `min box stop`, filtered to task boxes.
     /// Stop a running task box and keep it
@@ -2303,6 +2559,13 @@ pub struct GlobalArgs {
     /// flag when stdin or stdout is not a terminal.
     #[arg(long, global = true, default_value_t = false)]
     pub no_input: bool,
+    /// Print the detail lines of a start
+    ///
+    /// A box start then also prints the loadouts it applies, the box's
+    /// registration with the VM host and the state of the DNS service.
+    /// min box prune --dry-run lists every box it would remove.
+    #[arg(long, short = 'v', global = true, default_value_t = false)]
+    pub verbose: bool,
 }
 
 impl GlobalArgs {

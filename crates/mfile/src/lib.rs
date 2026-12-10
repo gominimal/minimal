@@ -1349,6 +1349,36 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// The line after an unknown key: a newer release may have written it.
+pub const NEWER_RELEASE_HELP: &str = "If a newer Minimal wrote this file, check min --version.";
+
+/// The warning for `keys` this release does not read, in `table` of the
+/// file `shown`, or at its top level.
+fn unknown_keys_line<S: AsRef<str>>(shown: &str, table: Option<&str>, keys: &[S]) -> String {
+    let keys: Vec<&str> = keys.iter().map(AsRef::as_ref).collect();
+    let word = if keys.len() == 1 { "key" } else { "keys" };
+    let place = table.map(|t| format!(" in {t}")).unwrap_or_default();
+    format!(
+        "{shown}: unknown {word} {}{place} (ignored).",
+        keys.join(", ")
+    )
+}
+
+/// How a command shows each diagnostic line it prints, such as with a
+/// status mark and colour. Without one, a line prints as it is.
+pub type LineStyle = fn(&str) -> String;
+
+/// The installed [`LineStyle`], if any.
+static LINE_STYLE: std::sync::OnceLock<LineStyle> = std::sync::OnceLock::new();
+
+/// Installs `style` over every diagnostic line [`print_diagnostics`]
+/// prints, for the rest of the process. The first one installed stays.
+pub fn set_line_style(style: LineStyle) {
+    if LINE_STYLE.set(style).is_err() {
+        tracing::debug!("a line style was already installed");
+    }
+}
+
 /// Prints each of `lines`, the diagnostics of the `minimal.toml` at `file`,
 /// on stderr. `content_hash` is the hash of the bytes the lines came from
 /// ([`File::content_hash`]). A line prints on its first print in this
@@ -1360,7 +1390,41 @@ impl std::fmt::Display for Refusal {
 /// the same way. Only a caller that owns stderr calls this: `min dash` puts
 /// the lines on its status line instead.
 pub fn print_diagnostics(file: Option<&Path>, content_hash: Option<u64>, lines: &[String]) {
-    write_new_diagnostics(file, content_hash, lines, &mut std::io::stderr());
+    let lines = gated_hints(file, lines);
+    write_new_diagnostics(file, content_hash, &lines, &mut std::io::stderr());
+}
+
+/// Decides whether one hint line of a file's diagnostics prints: the
+/// file's path when known, and the line. A command line installs one with
+/// [`set_hint_gate`] to print a deprecation hint once a day for a project,
+/// and never twice in one run, even after the file changed under it.
+pub type HintGate = fn(file: Option<&Path>, line: &str) -> bool;
+
+/// The installed [`HintGate`], if any. Without one, every hint prints.
+static HINT_GATE: std::sync::OnceLock<HintGate> = std::sync::OnceLock::new();
+
+/// The text each hint line of a file's diagnostics starts with.
+pub const HINT_PREFIX: &str = "hint: ";
+
+/// Installs `gate` over the hint lines [`print_diagnostics`] prints, for
+/// the rest of the process. The first gate installed stays. A line that is
+/// not a hint, such as an unknown-field warning, never reaches it.
+pub fn set_hint_gate(gate: HintGate) {
+    if HINT_GATE.set(gate).is_err() {
+        tracing::debug!("a hint gate was already installed");
+    }
+}
+
+/// `lines` without the hint lines the installed gate holds back.
+fn gated_hints(file: Option<&Path>, lines: &[String]) -> Vec<String> {
+    match HINT_GATE.get() {
+        Some(gate) => lines
+            .iter()
+            .filter(|line| !line.starts_with(HINT_PREFIX) || gate(file, line))
+            .cloned()
+            .collect(),
+        None => lines.to_vec(),
+    }
 }
 
 /// Writes to `out` each of `lines` that this process did not write yet for
@@ -1387,7 +1451,12 @@ fn write_new_diagnostics(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for line in lines {
         if printed.insert((file.clone(), content_hash, line.clone())) {
-            let _ = writeln!(out, "{line}");
+            let shown = LINE_STYLE
+                .get()
+                .map_or_else(|| line.clone(), |style| style(line));
+            if writeln!(out, "{shown}").is_err() {
+                tracing::debug!("stderr closed; a diagnostic of minimal.toml was not written");
+            }
         }
     }
 }
@@ -1688,11 +1757,25 @@ impl File {
         bytes: &[u8],
         path: Option<&Path>,
     ) -> Result<(Self, Vec<legacy::LegacyTable>), Error> {
+        Self::deserialize_var_keys_at(bytes, path, legacy::this_release())
+    }
+
+    /// [`Self::deserialize_var_keys`] as the release `release` reads the
+    /// keys, so a test can read them inside the grace window.
+    fn deserialize_var_keys_at(
+        bytes: &[u8],
+        path: Option<&Path>,
+        release: &str,
+    ) -> Result<(Self, Vec<legacy::LegacyTable>), Error> {
         let Ok(mut doc) = toml::from_slice::<toml::Table>(bytes) else {
             return Ok((Self::deserialize_bytes(bytes, path)?, Vec::new()));
         };
-        let hints = legacy::fold_var_keys(&mut doc, legacy::this_release(), path)?;
-        if hints.is_empty() {
+        // The folded document is read whenever a key was folded, with or
+        // without a hint to print: a key that also sets a name no release
+        // takes prints no hint, and its valid names still move.
+        let legacy::FoldedVarKeys { hints, folded } =
+            legacy::fold_var_keys(&mut doc, release, path)?;
+        if !folded {
             return Ok((Self::deserialize_bytes(bytes, path)?, hints));
         }
         let file = toml::Value::Table(doc).try_into().map_err(|folded| {
@@ -3091,7 +3174,7 @@ impl File {
     /// when the file writes both.
     fn session_tables(&self) -> &'static str {
         if self.session_tables.is_empty() {
-            "[session] section"
+            "[session]"
         } else {
             self.session_tables
         }
@@ -3104,10 +3187,18 @@ impl File {
         // A warning names the file it is about. A command can load a file
         // the user did not write (`min init` reads a fetched checkout), so a
         // bare `minimal.toml` would point at the wrong file.
-        let shown = self
-            .mfile_path
-            .as_ref()
-            .map_or_else(|| MFILE_NAME.to_owned(), |p| p.display().to_string());
+        // One form for every command: the absolute path, whether the
+        // command loaded the file by a relative path (`./minimal.toml`) or
+        // by its full path.
+        let shown = self.mfile_path.as_ref().map_or_else(
+            || MFILE_NAME.to_owned(),
+            |p| {
+                std::path::absolute(p)
+                    .unwrap_or_else(|_| p.clone())
+                    .display()
+                    .to_string()
+            },
+        );
 
         let mut lines: Vec<String> = Vec::new();
         let mut warn = |line: String| lines.push(format!("warning: {line}"));
@@ -3156,13 +3247,11 @@ impl File {
                     None => unknown.push(key.clone()),
                 }
             }
+            // A key this release does not know at the top level is a typo
+            // or a table out of place far more often than a key from a
+            // newer release, so it gets no upgrade hint.
             if !unknown.is_empty() {
-                warn(format!(
-                    "unknown fields in {}: {}",
-                    shown,
-                    unknown.join(",")
-                ));
-                was_unknown_fields = true;
+                warn(unknown_keys_line(&shown, None, &unknown));
             }
         }
         // BOX-048: `[defaults]` also holds box settings for every entry, and
@@ -3191,10 +3280,10 @@ impl File {
             .collect();
         unknown_defaults.sort_unstable();
         if !unknown_defaults.is_empty() {
-            warn(format!(
-                "unknown fields in [defaults] section of {}: {}",
-                shown,
-                unknown_defaults.join(",")
+            warn(unknown_keys_line(
+                &shown,
+                Some("[defaults]"),
+                &unknown_defaults,
             ));
             was_unknown_fields = true;
         }
@@ -3206,10 +3295,10 @@ impl File {
         if let Some(stack) = &self.stack
             && !stack.extra.is_empty()
         {
-            warn(format!(
-                "unknown fields in [stack] section of {}: {}",
-                shown,
-                stack.extra.keys().cloned().collect::<Vec<_>>().join(",")
+            warn(unknown_keys_line(
+                &shown,
+                Some("[stack]"),
+                &stack.extra.keys().map(String::as_str).collect::<Vec<_>>(),
             ));
             was_unknown_fields = true;
         }
@@ -3218,11 +3307,7 @@ impl File {
         {
             let mut keys: Vec<&str> = project.extra.keys().map(String::as_str).collect();
             keys.sort_unstable();
-            warn(format!(
-                "unknown fields in [project] section of {}: {}",
-                shown,
-                keys.join(",")
-            ));
+            warn(unknown_keys_line(&shown, Some("[project]"), &keys));
             was_unknown_fields = true;
         }
         if let Some(session) = &self.session
@@ -3239,11 +3324,10 @@ impl File {
                 .filter(|key| *key != boxes::core::bep::STORE_RULES_TABLE)
                 .collect();
             if !unknown.is_empty() {
-                warn(format!(
-                    "unknown fields in {} of {}: {}",
-                    self.session_tables(),
-                    shown,
-                    unknown.join(",")
+                warn(unknown_keys_line(
+                    &shown,
+                    Some(self.session_tables()),
+                    &unknown,
                 ));
                 was_unknown_fields = true;
             }
@@ -3252,10 +3336,10 @@ impl File {
         for (task_name, task) in self.iter_tasks() {
             let unknown = unknown_entry_keys(&task.extra);
             if !unknown.is_empty() {
-                warn(format!(
-                    "unknown fields in task {}: {}",
-                    task_name,
-                    unknown.join(",")
+                warn(unknown_keys_line(
+                    &shown,
+                    Some(&format!("[{}.{task_name}]", self.task_table(task_name))),
+                    &unknown,
                 ));
                 was_unknown_fields = true;
             }
@@ -3275,17 +3359,17 @@ impl File {
         }
         for (output_name, output) in &self.outputs {
             if !output.extra.is_empty() {
-                warn(format!(
-                    "unknown fields in output {}: {}",
-                    output_name,
-                    output.extra.keys().cloned().collect::<Vec<_>>().join(",")
+                warn(unknown_keys_line(
+                    &shown,
+                    Some(&format!("[outputs.{output_name}]")),
+                    &output.extra.keys().map(String::as_str).collect::<Vec<_>>(),
                 ));
                 was_unknown_fields = true;
             }
         }
 
         if was_unknown_fields {
-            lines.push("help: do you need to update to a newer version of minimal?".to_owned());
+            lines.push(format!("help: {NEWER_RELEASE_HELP}"));
         }
         for line in &lines {
             tracing::debug!(file = %shown, "{line}");
@@ -3985,6 +4069,24 @@ mod tests {
     use crate::tasks::TaskAction;
 
     use super::*;
+
+    // #4006 review: a task whose only 0.7 key sets a name no release takes
+    // beside a valid one prints no hint, and the load still reads the
+    // folded document, so the valid name stays one of its variables.
+    #[test]
+    fn a_var_key_without_a_hint_still_folds_its_valid_names() {
+        // A 0.8 release reads the key; this build's 0.9 refuses it.
+        let (file, hints) = File::deserialize_var_keys_at(
+            b"[tasks.t]\necho = 'x'\nvars_lenient = [{ name = \"A-B\", value = \"1\" }, \
+              { name = \"OK\", value = \"2\" }]\n",
+            None,
+            "0.8.0",
+        )
+        .expect("the file loads inside the grace window");
+        assert!(hints.is_empty(), "{hints:?}");
+        let task = file.tasks.get("t").expect("the task");
+        assert!(task.vars.contains_key("OK"), "{:?}", task.vars);
+    }
     use indoc::indoc;
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -5464,7 +5566,7 @@ mod tests {
             capture
                 .contents()
                 .lines()
-                .filter(|line| line.contains("WARN") && line.contains("unknown fields in"))
+                .filter(|line| line.contains("WARN") && line.contains(": unknown key"))
                 .count()
         };
 
@@ -5502,8 +5604,8 @@ mod tests {
         drop(guard);
         let log = capture.contents();
         assert!(
-            log.lines()
-                .any(|l| l.contains("WARN") && l.contains("unknown fields in task lint: colour")),
+            log.lines().any(|l| l.contains("WARN")
+                && l.contains("unknown key colour in [tasks.lint] (ignored).")),
             "{log}"
         );
     }
@@ -5626,7 +5728,7 @@ mod tests {
         assert!(
             file.diagnostics()
                 .iter()
-                .any(|line| line.contains("unknown fields in [project] section")
+                .any(|line| line.contains("unknown key nmae in [project]")
                     && line.contains("nmae")),
             "{:?}",
             file.diagnostics()
@@ -6136,8 +6238,15 @@ mod tests {
         .unwrap();
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         let out = capture.contents();
+<<<<<<< HEAD
         assert!(out.contains("unknown fields in [session] section"), "{out}");
         assert!(out.contains("bogus"), "{out}");
+=======
+        assert!(
+            out.contains("unknown key bogus in [defaults.session] (ignored)."),
+            "{out}"
+        );
+>>>>>>> b629b7b (fix(minimal): reword min's errors, start, task, remove and first-run messages (#4203))
         assert!(!out.contains("hooks_on_resume"), "{out}");
     }
 
@@ -6158,7 +6267,7 @@ mod tests {
             let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
             let out = capture.contents();
             assert_eq!(count_unknown_warnings(&capture), 0, "{body}: {out}");
-            assert!(!out.contains("update to a newer version"), "{body}: {out}");
+            assert!(!out.contains(NEWER_RELEASE_HELP), "{body}: {out}");
         }
         let dir = tempdir().unwrap();
         std::fs::write(
@@ -6169,12 +6278,11 @@ mod tests {
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         let out = capture.contents();
         assert!(
-            out.contains("unknown fields in [defaults.session] section of"),
+            out.contains("unknown key bogus in [defaults.session] (ignored)."),
             "{out}"
         );
-        assert!(out.contains("bogus"), "{out}");
         assert!(!out.contains("loadout_mode"), "{out}");
-        assert!(!out.contains("[session] section"), "{out}");
+        assert!(!out.contains("in [session]"), "{out}");
     }
 
     /// #3190: a file's diagnostics are handed out on the first ask for a
@@ -6230,12 +6338,13 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines.contains(&"warning: unknown fields in task lint: colour".to_owned()),
+            lines.iter().any(|l| l.starts_with("warning: ")
+                && l.ends_with(": unknown key colour in [tasks.lint] (ignored).")),
             "{lines:?}"
         );
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("help: do you need to update to a newer version of minimal?"),
+            Some(format!("help: {NEWER_RELEASE_HELP}").as_str()),
             "{lines:?}"
         );
         assert_eq!(second.diagnostics(), lines, "every load returns them");
@@ -6342,6 +6451,7 @@ mod tests {
         (capture.contents(), path, dir)
     }
 
+<<<<<<< HEAD
     /// #4081: on 0.8, a `profile` in any table still loads, and each one
     /// warns, naming the table that sets it and where its packages go.
     #[test]
@@ -6392,6 +6502,20 @@ profile = \"ci\"
             assert!(out.contains(line), "{line}\n{out}");
         }
         assert!(!out.contains("unknown fields"), "{out}");
+=======
+    /// #4006: an unknown key at the top level is a typo or a table out of
+    /// place, so it gets no upgrade hint. The warning names the file by its
+    /// absolute path, whatever path the command loaded it by.
+    #[test]
+    fn top_level_unknown_key_has_no_upgrade_hint_and_an_absolute_path() {
+        let (out, path, _dir) = load_warnings("bogus = 1\n");
+        assert!(
+            out.contains(&format!("{}: unknown key bogus (ignored).", path.display())),
+            "{out}"
+        );
+        assert!(!out.contains(NEWER_RELEASE_HELP), "{out}");
+        assert!(path.is_absolute());
+>>>>>>> b629b7b (fix(minimal): reword min's errors, start, task, remove and first-run messages (#4203))
     }
 
     /// #3188: the entry tables, `[box_types]`, the box settings in
@@ -6421,8 +6545,8 @@ type = \"devbox\"
 bash = \"true\"
 ";
         let (out, _path, _dir) = load_warnings(body);
-        assert!(!out.contains("unknown fields in"), "{out}");
-        assert!(!out.contains("newer version of minimal"), "{out}");
+        assert!(!out.contains(": unknown key"), "{out}");
+        assert!(!out.contains(NEWER_RELEASE_HELP), "{out}");
     }
 
     /// #3188: a key nothing reads still warns, and the warning names the
@@ -6434,17 +6558,17 @@ bash = \"true\"
         );
         let shown = path.display();
         assert!(
-            out.contains(&format!("unknown fields in {shown}: bogus")),
+            out.contains(&format!("{shown}: unknown key bogus (ignored).")),
             "{out}"
         );
         assert!(
             out.contains(&format!(
-                "unknown fields in [defaults] section of {shown}: nosuchtype,not_a_setting"
+                "{shown}: unknown keys nosuchtype, not_a_setting in [defaults] (ignored)."
             )),
             "{out}"
         );
         assert!(
-            out.contains("help: do you need to update to a newer version of minimal?"),
+            out.contains(&format!("help: {NEWER_RELEASE_HELP}")),
             "{out}"
         );
     }
@@ -6467,7 +6591,7 @@ bash = \"true\"
         capture
             .contents()
             .lines()
-            .filter(|line| line.contains("unknown fields in"))
+            .filter(|line| line.contains(": unknown key"))
             .count()
     }
 

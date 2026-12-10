@@ -1420,13 +1420,28 @@ impl Context {
         Ok(())
     }
 
-    /// Adds the specified dependencies if they arent already present.
+    /// Adds the specified dependencies if they arent already present, and
+    /// prints on stdout what it added.
     pub fn add_deps<S: PackageSelection>(
         &mut self,
         graph: &Graph,
         deps: S,
         mode: AddDepMode,
     ) -> Result<(), Error> {
+        if let Some(added) = self.add_deps_quietly(graph, deps, mode)?.line {
+            println!("{added}");
+        }
+        Ok(())
+    }
+
+    /// [`Self::add_deps`], printing nothing: the caller gets the line and
+    /// the packages it added, to print in its own words.
+    pub fn add_deps_quietly<S: PackageSelection>(
+        &mut self,
+        graph: &Graph,
+        deps: S,
+        mode: AddDepMode,
+    ) -> Result<AddedDeps, Error> {
         let mfile = self.minimal_file();
         let mfile_path = match mfile.file_path() {
             Some(p) => p.clone(),
@@ -1443,6 +1458,7 @@ impl Context {
         // built for a box keeps the edit inside the box's workspace.
         let mut did_edit = false;
         let mut added = None;
+        let resolved_names = std::cell::RefCell::new(Vec::new());
         let edit = |content: Option<&str>| -> Result<Option<String>, Error> {
             let toml = content.ok_or_else(|| {
                 Error::IO(
@@ -1460,6 +1476,7 @@ impl Context {
                 .into_iter()
                 .map(|bsr| graph.get(&bsr).unwrap().name.clone())
                 .collect();
+            resolved_names.replace(resolved.clone());
 
             let mut edited = false;
             match mode {
@@ -1541,15 +1558,27 @@ impl Context {
             None => mfile::File::edit_exclusively(&mfile_path, edit),
         }?;
 
-        // Printed only once the write has succeeded.
-        if let Some(added) = added {
-            println!("{added}");
-        }
         if did_edit {
             *self = self.cloned_reinit()?;
         }
-        Ok(())
+        // The line is the caller's to print, once the write has succeeded.
+        Ok(AddedDeps {
+            line: added,
+            packages: resolved_names.into_inner(),
+            file: mfile_path,
+        })
     }
+}
+
+/// What [`Context::add_deps_quietly`] added.
+#[derive(Debug, Clone, Default)]
+pub struct AddedDeps {
+    /// The line [`Context::add_deps`] prints.
+    pub line: Option<String>,
+    /// The packages added, by name.
+    pub packages: Vec<String>,
+    /// The `minimal.toml` they were added to.
+    pub file: std::path::PathBuf,
 }
 
 /// How to add a set of dependencies - as a build dep, a runtime dep, or a tool.

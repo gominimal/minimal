@@ -502,7 +502,7 @@ pub(crate) async fn typed_box_stop_on_hosts(
             }
             None => {
                 let mut client = gated_box_host_client(&resolved.host).await?;
-                stop_listed_box(&mut client, out, box_id, target, args.force).await?;
+                stop_named_box(&mut client, out, box_id, target, args.force).await?;
                 Ok(Some(resolved))
             }
         }
@@ -537,7 +537,7 @@ pub(crate) async fn cmd_typed_box_rm(
         match typed_box_rm_on_hosts(hosts, &args, box_type, verb, &mut prompt).await {
             Ok(removed) => removed,
             Err(e) if e.is::<RmAborted>() => {
-                writeln!(std::io::stdout().lock(), "Aborted.")?;
+                writeln!(std::io::stdout().lock(), "{RmAborted}")?;
                 return Ok(());
             }
             Err(e) => return Err(e),
