@@ -1556,6 +1556,10 @@ pub(crate) enum StartPlan {
         entry: String,
         args: ActivateArgs,
         options: ActivationOptions,
+        /// The name the box is created under when one is written:
+        /// `--name`, else the entry's `[box] name`. `None` when the host
+        /// derives the name.
+        written_name: Option<String>,
     },
 }
 
@@ -1694,6 +1698,10 @@ pub(crate) fn plan_start_with(
             quic443: other.quic443,
             vpn_network_names: other.vpn_network_names.clone(),
         },
+        written_name: start
+            .name
+            .clone()
+            .or_else(|| expanded_box_name(&entry.body)),
         entry: entry.name,
         args,
     })
@@ -1956,7 +1964,25 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
     let plan = plan_start_with(&start, &entries, has_terminal, bytes.as_deref()).inspect_err(|error| {
         tracing::info!(verb = start.verb.command(), %error, "the start was refused before it created a box");
     })?;
-    refuse_written_name(start.name.as_deref())?;
+    // The name rules and a name another box visibly has are checked before
+    // the start asks about a credential, so a refused start prints only its
+    // error (#4006). The checks read the name the box is created under:
+    // `--name`, else the entry's `[box] name`. A derived name is not
+    // checked: it keeps the rules by construction, and the host gives a
+    // taken one a number, never a refusal.
+    let StartPlan::Session { written_name, .. } = &plan;
+    refuse_written_name(written_name.as_deref())?;
+    if let Some(name) = written_name
+        && let Some(refusal) = visibly_taken_name(global, name).await
+    {
+        return Err(start_error(
+            global,
+            anyhow::Error::new(refusal),
+            start.verb,
+            plan.entry(),
+        )
+        .await);
+    }
     tracing::info!(
         verb = start.verb.command(),
         entry = %plan.entry(),
@@ -1975,6 +2001,7 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
             entry,
             args,
             options,
+            written_name: _,
         } => {
             let started = match activate_box(global, BoxCreate::session(args, options)).await {
                 Ok(active) => enter_active_box(global, active).await,
@@ -1988,10 +2015,55 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
     }
 }
 
-/// Refuses a `--name` that breaks a naming rule (BOX-007) before the start
-/// asks about a credential or names its loadouts, so a refused start prints
-/// only its error. The refusal is the one the host gives the same name,
-/// with its text and exit code 3, so the `-o json` object does not change.
+/// The refusal the host gives a create of `name` when a box on the selected
+/// host visibly has it already (BOX-221), read before the start asks about
+/// a credential (#4006). The read starts no daemon, resumes no box and
+/// waits for none: a host whose daemon is not running, or that does not
+/// answer, gives `None`. The host's create still decides, so a box that
+/// takes the name after this read is refused there, with the same error.
+pub(crate) async fn visibly_taken_name(
+    global: &GlobalArgs,
+    name: &str,
+) -> Option<minimald_rpc::HeldNameRefusal> {
+    let hosts = crate::cmd::list::local_hosts(global).ok()?;
+    let host = hosts.into_iter().find(|host| host.selected)?;
+    let records = super::address::probe_host_boxes(&host).await?;
+    let refusal = visible_holder(name, &records);
+    tracing::info!(
+        name,
+        host = %host.host,
+        taken = refusal.is_some(),
+        "read the selected host's boxes for the written name before the start"
+    );
+    refusal
+}
+
+/// The refusal for `name` when one of `records` has it, as the host words
+/// it: the holder's id, name and state. Names compare without case, as the
+/// host folds them (BOX-007).
+pub(crate) fn visible_holder(
+    name: &str,
+    records: &[minimald_rpc::BoxListingEntry],
+) -> Option<minimald_rpc::HeldNameRefusal> {
+    let holder = records.iter().find(|record| {
+        record
+            .name
+            .as_deref()
+            .is_some_and(|held| held.eq_ignore_ascii_case(name))
+    })?;
+    Some(minimald_rpc::HeldNameRefusal {
+        name: name.to_owned(),
+        holder: Some(holder.box_id),
+        holder_name: holder.name.clone(),
+        state: Some(holder.state.clone()),
+    })
+}
+
+/// Refuses a written name that breaks a naming rule (BOX-007) before the
+/// start asks about a credential or names its loadouts, so a refused start
+/// prints only its error. The refusal is the one the host gives the same
+/// name, with its text and exit code 2, so the `-o json` object does not
+/// change.
 fn refuse_written_name(name: Option<&str>) -> Result<(), anyhow::Error> {
     let Some(Err(refusal)) = name.map(boxes::box_name::check_written_name) else {
         return Ok(());

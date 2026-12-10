@@ -3687,7 +3687,9 @@ fn start_attaches_pty_box_unless_detached() {
             entry,
             args,
             options,
+            written_name,
         } = plan;
+        assert_eq!(written_name, None, "no --name and no [box] name");
         assert_eq!(entry, "default");
         assert!(
             args.attach,
@@ -3818,6 +3820,102 @@ async fn start_off_tty_exit2_names_detach() {
         listed.sessions.is_empty(),
         "the refused starts created no box"
     );
+}
+
+// #4006: a start reads the selected host's boxes for the name it writes
+// (`--name`, else the entry's `[box] name`) before it asks about a
+// credential. A name another box visibly has is refused there, with the
+// host's held-name refusal. A free name goes on to the create, and a name
+// that breaks a naming rule is refused with exit 2 whichever of the two
+// wrote it. The read starts no daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_refuses_a_visibly_taken_name_before_it_asks() {
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().join(mfile::MFILE_NAME);
+    std::fs::write(&file, b"[sessions.dev]\n").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let global = GlobalArgs {
+        repo_dir: Some(project.path().to_path_buf()),
+        minimal_dir: Some(state.path().to_path_buf()),
+        no_input: true,
+        ..Default::default()
+    };
+    // No daemon runs: the read gives nothing and starts none.
+    assert_eq!(visibly_taken_name(&global, "web").await, None);
+    let sock = state.path().join("providers/local-minimald0/ssh.sock");
+    assert!(!sock.exists(), "the read started no daemon");
+
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let server = minimald::test_harness::TestServer::new().await;
+    server.listen_on_uds(&sock).await;
+    let start = |name: Option<&str>| SessionStartArgs {
+        entry: None,
+        name: name.map(str::to_owned),
+        detach: true,
+        overrides: StartOverrideArgs::default(),
+    };
+    cmd_session_start(&global, start(Some("web")))
+        .await
+        .expect("a free name goes on to the create");
+    async fn listed(server: &minimald::test_harness::TestServer) -> usize {
+        server
+            .connect()
+            .await
+            .call::<minimald_rpc::ListSessions>(&())
+            .await
+            .sessions
+            .len()
+    }
+    assert_eq!(listed(&server).await, 1);
+
+    let holder = visibly_taken_name(&global, "WEB")
+        .await
+        .expect("the host lists a box named web");
+    assert_eq!(holder.name, "WEB");
+    assert_eq!(holder.holder_name.as_deref(), Some("web"));
+    assert!(
+        holder.holder.is_some() && holder.state.is_some(),
+        "{holder:?}"
+    );
+    assert_eq!(visibly_taken_name(&global, "free").await, None);
+
+    // `--name web`: the held-name refusal, before the create.
+    let error = cmd_session_start(&global, start(Some("web")))
+        .await
+        .expect_err("web is taken");
+    let held = error
+        .downcast_ref::<StartNameHeld>()
+        .unwrap_or_else(|| panic!("the held-name refusal: {error:#}"));
+    assert_eq!(held.refusal.holder_name.as_deref(), Some("web"));
+    assert_eq!(listed(&server).await, 1, "the refused start created no box");
+
+    // The entry's `[box] name` is the name the box is created under: the
+    // same refusal, and the naming rules apply to it as to `--name`.
+    std::fs::write(&file, b"[sessions.dev.box]\nname = \"web\"\n").unwrap();
+    let error = cmd_session_start(&global, start(None))
+        .await
+        .expect_err("the entry's name web is taken");
+    assert!(error.downcast_ref::<StartNameHeld>().is_some(), "{error:#}");
+    std::fs::write(&file, b"[sessions.dev.box]\nname = \"Bad_Name\"\n").unwrap();
+    let error = cmd_session_start(&global, start(None))
+        .await
+        .expect_err("Bad_Name breaks a naming rule");
+    let refusal = error
+        .downcast_ref::<DaemonCreateRefusal>()
+        .unwrap_or_else(|| panic!("the name-rule refusal: {error:#}"));
+    assert_eq!(refusal.exit_code, minimald_rpc::NAME_RULE_EXIT_CODE);
+    assert_eq!(
+        listed(&server).await,
+        1,
+        "the refused starts created no box"
+    );
+
+    // The check runs before the activation, which asks about credentials.
+    let source = include_str!("cmd/boxes/create.rs");
+    let body = &source[source.find("pub async fn start_entry(").unwrap()..];
+    let check = body.find("visibly_taken_name(global").unwrap();
+    let activate = body.find("activate_box(global").unwrap();
+    assert!(check < activate, "the name is read before the activation");
 }
 
 // BCLI-029, BCLI-070: a start for a path that already has a box creates
@@ -26534,6 +26632,7 @@ async fn start_attach_resume_end_to_end() {
             entry,
             args,
             options,
+            ..
         }) = plan
         else {
             panic!("the entry default is a session: {plan:?}\n{ran}");

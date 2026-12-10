@@ -690,6 +690,22 @@ pub(crate) async fn read_host_boxes(
     })
 }
 
+/// Every box record `host` keeps, read only from a daemon that is already
+/// running: no daemon is started and no box resumed, and the read waits no
+/// longer than a probe. `None` when the host is not running or does not
+/// answer, so a caller that only advises goes on.
+pub(crate) async fn probe_host_boxes(
+    host: &crate::cmd::list::LocalHost,
+) -> Option<Vec<minimald_rpc::BoxListingEntry>> {
+    tokio::time::timeout(client::PROBE_TIMEOUT, async {
+        let mut client = client::Client::probe(&host.sock).await.ok()?;
+        list_box_records(&mut client, None).await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// What [`read_host`] read from one host.
 enum HostRead {
     /// The host's box records, or why the host did not answer.
