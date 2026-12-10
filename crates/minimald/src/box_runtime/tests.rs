@@ -8271,10 +8271,17 @@ fn a_launch_runs_a_command_on_the_terminal_when_the_spec_has_one() {
     assert!(on_pipes.runs_on_pipes(&entrypoint));
     assert_eq!(on_pipes.unstarted_program_code(&entrypoint), Some(125));
 
-    // The program on the terminal starts without the box's prompt and
-    // banner; a run's program on pipes and the login shell keep them.
+    // The program on the terminal starts without the box's default prompt
+    // and banner, the daemon's values only; a run's program on pipes and the
+    // login shell keep them.
     let withheld = super::launcher::withheld_vars;
-    assert_eq!(withheld(&entrypoint, false), ["PS1", "PROMPT_COMMAND"]);
+    assert_eq!(
+        withheld(&entrypoint, false),
+        [
+            ("PS1", sandbox::SESSION_PS1),
+            ("PROMPT_COMMAND", super::launcher::BASELINE_PROMPT_COMMAND),
+        ]
+    );
     assert!(withheld(&entrypoint, true).is_empty());
     assert!(withheld(&LaunchEntrypoint::Shell, false).is_empty());
 }

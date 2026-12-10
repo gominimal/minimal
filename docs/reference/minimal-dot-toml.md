@@ -350,8 +350,10 @@ prints, also from a command that prints and exits at once. When
 `min box exec` starts it, no terminal is connected yet: what it prints
 before an attach goes to the box's output log, which `min box logs` shows.
 It keeps the `TERM` it starts with, because the shell's per-attach refresh
-of `TERM` does not reach it. It starts without the box's `PS1` and
-`PROMPT_COMMAND`, so a shell it runs shows its own prompt and no banner.
+of `TERM` does not reach it. It starts without the box's default `PS1`
+and the `PROMPT_COMMAND` that prints the box's banner, so a shell it runs
+shows its own prompt and no banner. A `PS1` or `PROMPT_COMMAND` that
+`env_vars` set reaches it.
 A stop sends it SIGTERM. If it is still running 500 ms later, the stop
 sends SIGHUP, as it does to the login shell, and if it is still running
 after the grace period, SIGKILL. `SHELL` does not change the command. A

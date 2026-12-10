@@ -84,6 +84,14 @@ pub const SESSION_DEFAULT_WD: &str = "workbench";
 /// [`Config::with_session_dirs`]: config::Config::with_session_dirs
 pub const SESSION_HOME: &str = "home";
 
+/// The prompt a session sandbox's commands start with when the composed
+/// `env_vars` set no `PS1` of their own: the layout default of
+/// [`config::Config::command_env`], which says the shell is in a box.
+///
+/// Exported so a caller that starts a program without the box's prompt
+/// ([`Container::withhold_env`]) withholds this value and no other.
+pub const SESSION_PS1: &str = r"minimal:\w\$ ";
+
 /// An initialized sandbox.
 ///
 /// Sandboxes can have a [`Channel`] wired to the outside world for interactive operations and mutations
@@ -477,9 +485,9 @@ pub struct Container {
     /// init as the PID namespace's first process (#4174). Set by
     /// [`Container::run_program_under_init`].
     pid1_init: bool,
-    /// The variables a command from this container starts without, whatever
-    /// sets them. Set by [`Container::withhold_env`].
-    withheld_env: &'static [&'static str],
+    /// The variables a command from this container starts without while
+    /// they hold the paired value. Set by [`Container::withhold_env`].
+    withheld_env: &'static [(&'static str, &'static str)],
 }
 
 /// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
@@ -560,13 +568,18 @@ impl Drop for StartGate {
 }
 
 #[cfg(target_os = "linux")]
-/// `env` without the variables `names`, as [`Container::withhold_env`]
-/// starts a command.
-fn without_names(
+/// `env` without each variable of `defaults` that holds its paired value,
+/// as [`Container::withhold_env`] starts a command. A variable of the same
+/// name with any other value stays.
+fn without_defaults(
     mut env: std::collections::BTreeMap<String, String>,
-    names: &[&str],
+    defaults: &[(&str, &str)],
 ) -> std::collections::BTreeMap<String, String> {
-    env.retain(|key, _| !names.contains(&key.as_str()));
+    env.retain(|key, value| {
+        !defaults
+            .iter()
+            .any(|(name, default)| key == name && value == default)
+    });
     env
 }
 
@@ -617,12 +630,13 @@ impl Container {
         self.pid1_init = true;
     }
 
-    /// Starts each command from this container without the variables
-    /// `names`, whether the layout's defaults or the configured
-    /// `env_vars` set them. A variable a
-    /// command is given itself still reaches it.
-    pub fn withhold_env(&mut self, names: &'static [&'static str]) {
-        self.withheld_env = names;
+    /// Starts each command from this container without each variable of
+    /// `defaults` while it holds its paired value, the default the daemon
+    /// sets. A value the configured `env_vars` give the same name differs
+    /// from the default and still reaches the command, as does a variable a
+    /// command is given itself.
+    pub fn withhold_env(&mut self, defaults: &'static [(&'static str, &'static str)]) {
+        self.withheld_env = defaults;
     }
 
     /// Holds the program of every command this container spawns at a start
@@ -671,7 +685,7 @@ impl Container {
         // reproduce the same working directory and environment without a second
         // definition of them drifting from this one.
         command.current_dir(sandbox.config.command_cwd()?);
-        command.envs(without_names(
+        command.envs(without_defaults(
             sandbox.config.command_env(),
             self.withheld_env,
         ));
@@ -5035,25 +5049,37 @@ pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
 #[cfg(test)]
 mod tests {
     /// A container's withheld variables leave the environment its commands
-    /// start with, whatever value they have, and every other variable stays.
+    /// start with while they hold the daemon's default, and every other
+    /// variable stays. A value the person configured under the same name,
+    /// such as their own `PS1`, is not the default and stays too.
+    /// Negative control: matching on the name alone drops the configured
+    /// `PS1`.
     #[cfg(target_os = "linux")]
     #[test]
     fn withheld_names_leave_the_command_environment() {
+        const MOTD: &str = "eval \"$MINIMAL_MOTD\"";
+        let defaults = [("PS1", super::SESSION_PS1), ("PROMPT_COMMAND", MOTD)];
         let env = std::collections::BTreeMap::from([
-            ("PS1".to_string(), r"minimal:\w\$ ".to_string()),
-            (
-                "PROMPT_COMMAND".to_string(),
-                "eval \"$MINIMAL_MOTD\"".to_string(),
-            ),
+            ("PS1".to_string(), super::SESSION_PS1.to_string()),
+            ("PROMPT_COMMAND".to_string(), MOTD.to_string()),
             ("TERM".to_string(), "xterm-256color".to_string()),
             ("HOME".to_string(), "/home/u".to_string()),
         ]);
-        let kept = super::without_names(env.clone(), &["PS1", "PROMPT_COMMAND"]);
+        let kept = super::without_defaults(env.clone(), &defaults);
         assert_eq!(
             kept.keys().map(String::as_str).collect::<Vec<_>>(),
             ["HOME", "TERM"]
         );
-        assert_eq!(super::without_names(env.clone(), &[]), env);
+        assert_eq!(super::without_defaults(env.clone(), &[]), env);
+
+        let mut configured = env.clone();
+        configured.insert("PS1".to_string(), "dev> ".to_string());
+        configured.insert("PROMPT_COMMAND".to_string(), "history -a".to_string());
+        assert_eq!(
+            super::without_defaults(configured.clone(), &defaults),
+            configured,
+            "a configured PS1 and PROMPT_COMMAND reach the command"
+        );
     }
 
     /// Two layers ship one path with different bytes: the record names the

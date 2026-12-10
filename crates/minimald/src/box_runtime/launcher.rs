@@ -840,21 +840,28 @@ pub(crate) const ATTACH_ENV_FISH: &str =
 pub(crate) const ATTACH_ENV_JSON: &str =
     constcat::concat!(SESSION_HOME_ROOT, "/", ATTACH_ENV_JSON_REL);
 
-/// The variables of the login shell's prompt and banner: the box's `PS1`
-/// and the [`BASELINE_PROMPT_COMMAND`] that prints the banner. A program the
-/// entry names on the box's terminal starts without them, so a shell it
-/// runs shows its own prompt (BOX-245).
-pub(super) const PROMPT_VARS: &[&str] = &["PS1", "PROMPT_COMMAND"];
+/// The variables of the login shell's prompt and banner, each with the
+/// value the daemon gives it: the layout's default `PS1`
+/// ([`sandbox::SESSION_PS1`]) and the [`BASELINE_PROMPT_COMMAND`] that
+/// prints the banner. A program the entry names on the box's terminal
+/// starts without these values, so a shell it runs shows its own prompt
+/// (BOX-245). A `PS1` or `PROMPT_COMMAND` the configured `env_vars` set
+/// is not the daemon's and reaches the program.
+pub(super) const PROMPT_VARS: &[(&str, &str)] = &[
+    ("PS1", sandbox::SESSION_PS1),
+    ("PROMPT_COMMAND", BASELINE_PROMPT_COMMAND),
+];
 
-/// The variables a launch of `entrypoint` starts it without. A program the
-/// entry names on the box's terminal (BOX-160) brings its own prompt, such
-/// as `bash --noprofile -l`: the box's prompt and banner are the login
-/// shell's, so it starts without [`PROMPT_VARS`]. The login shell and a
-/// run's program on pipes start with every variable.
+/// The variables a launch of `entrypoint` starts it without while they
+/// hold the daemon's value. A program the entry names on the box's terminal
+/// (BOX-160) brings its own prompt, such as `bash --noprofile -l`: the
+/// box's default prompt and banner are the login shell's, so it starts
+/// without [`PROMPT_VARS`]. The login shell and a run's program on pipes
+/// start with every variable.
 pub(super) fn withheld_vars(
     entrypoint: &LaunchEntrypoint,
     on_pipes: bool,
-) -> &'static [&'static str] {
+) -> &'static [(&'static str, &'static str)] {
     match entrypoint {
         LaunchEntrypoint::Argv { .. } if !on_pipes => PROMPT_VARS,
         LaunchEntrypoint::Argv { .. } | LaunchEntrypoint::Shell => &[],

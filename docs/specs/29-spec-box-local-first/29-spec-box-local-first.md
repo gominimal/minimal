@@ -739,7 +739,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHEN the command a box runs on its terminal exits THE SYSTEM SHALL end the box as it ends a box whose login shell exits (BOX-038), recording the command's exit code. No task run SHALL relay such a box, and no launch of it SHALL mount a task's `patch` table.
     tier:   T0
     verify: cargo nextest run -p minimald a_command_on_a_terminal_is_no_task_entrypoint
-  - WHEN the box host launches the command a box runs on its terminal THE SYSTEM SHALL start it without the box's `PS1` and `PROMPT_COMMAND`, the login shell's prompt and banner, and with every other variable the login shell gets.
+  - WHEN the box host launches the command a box runs on its terminal THE SYSTEM SHALL start it without the default `PS1` and the banner's `PROMPT_COMMAND` that the box host gives the login shell, and with every other variable the login shell gets, a `PS1` or `PROMPT_COMMAND` that `env_vars` set included.
     tier:   T0
     verify: cargo nextest run -p minimald a_launch_runs_a_command_on_the_terminal_when_the_spec_has_one
     verify: cargo nextest run -p sandbox withheld_names_leave_the_command_environment
