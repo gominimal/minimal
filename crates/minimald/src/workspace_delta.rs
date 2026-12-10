@@ -93,6 +93,16 @@ impl DeltaSource {
     /// in time — change detection is then disabled for the session's lifetime
     /// rather than misreporting or stalling activation.
     pub(crate) async fn arm(root: PathBuf) -> Option<Arc<Self>> {
+        let tips_root = root.clone();
+        Self::arm_with_tips(root, async move { start_tips(&tips_root).await }).await
+    }
+
+    /// [`Self::arm`], with `tips` as the read of the start tips, the one
+    /// part that needs git.
+    async fn arm_with_tips(
+        root: PathBuf,
+        tips: impl std::future::Future<Output = Option<Vec<String>>>,
+    ) -> Option<Arc<Self>> {
         let walk_root = root.clone();
         let walk = crate::traced::spawn_blocking(move || snapshot(&walk_root));
         let baseline = tokio::time::timeout(WALK_TIMEOUT, walk)
@@ -100,19 +110,22 @@ impl DeltaSource {
             .ok()?
             .ok()?
             .ok()?;
-        // The git state, under one deadline for all of it, so a git that
-        // hangs never stalls the activation for more than the walk's bound.
-        // A part that runs out is left unrecorded, which errs toward a
-        // refusal at removal.
-        let (start_tips, start_refs, start_modules) = tokio::time::timeout(WALK_TIMEOUT, async {
-            (
-                start_tips(&root).await,
-                ref_digest_of(&root).await,
-                modules_digest_of(&root).await,
-            )
-        })
-        .await
-        .unwrap_or((None, None, None));
+        // The three reads run together, each bounded by the walk's bound, so
+        // the activation waits at most one bound for all of them. The tips
+        // need git, and a git that does not answer in time leaves them
+        // unrecorded. The two digests are read without git, so they are
+        // recorded even then: they are what tells, at removal, that a box
+        // whose git cannot answer has moved its refs.
+        let (start_tips, start_refs, start_modules) = tokio::join!(
+            async {
+                tokio::time::timeout(WALK_TIMEOUT, tips)
+                    .await
+                    .ok()
+                    .flatten()
+            },
+            ref_digest_of(&root),
+            modules_digest_of(&root),
+        );
         Some(Arc::new(Self {
             root,
             baseline,
@@ -2344,6 +2357,44 @@ mod tests {
             commits_only(&["initial"]),
             "a missing tip is skipped, not an error"
         );
+    }
+
+    /// A git that overruns the bound at the start loses only the tips: the
+    /// ref digest, read without git, is still recorded, so a box whose git
+    /// cannot answer at removal either and whose refs moved, by a commit
+    /// with no file change, is not read as clean (#4179).
+    #[tokio::test(start_paused = true)]
+    async fn a_git_that_overruns_at_the_start_keeps_the_ref_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Refs that git does not read (no objects), so git fails at removal.
+        write(&root, ".git/HEAD", "ref: refs/heads/main\n");
+        write(
+            &root,
+            ".git/refs/heads/main",
+            &format!("{}\n", "a".repeat(40)),
+        );
+        write(&root, "tracked.txt", "v1");
+        // A tips read that never answers: the bound runs out.
+        let delta = DeltaSource::arm_with_tips(root.clone(), std::future::pending())
+            .await
+            .expect("a baseline");
+        assert_eq!(delta.start_tips, None, "the tips ran out");
+        assert!(
+            delta.start_refs.is_some(),
+            "the ref digest is still recorded"
+        );
+
+        // A commit: the ref moves, no file changes.
+        write(
+            &root,
+            ".git/refs/heads/main",
+            &format!("{}\n", "b".repeat(40)),
+        );
+        assert!(matches!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::Unchecked { .. }
+        ));
     }
 
     /// Where git cannot answer, the refs are read as files: a box whose refs
