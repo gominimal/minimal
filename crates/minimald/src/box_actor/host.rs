@@ -1210,6 +1210,9 @@ impl BoxActor {
         // channel, as an exec's, opens it below as before.
         let releases_at_attach =
             progress.is_some() && !for_hooks && self.starts_command_on_terminal().await;
+        // This launch's host replaces the slot's, so no earlier hold stands:
+        // it is set again below when this host is the one held.
+        self.program_held_for_attach = false;
         let record = self.record.record().await.unwrap();
         let paths = self.paths().await;
         // Kept before the launcher consumes `attach_env`: the launch folds
@@ -1508,8 +1511,11 @@ impl BoxActor {
         // written: the program it runs can connect now (#4184). A host that
         // is already gone took the gate with it, and there is no program to
         // start. A command on the terminal that an attach starts is released
-        // by that attach, once its binding is in place.
-        if !releases_at_attach {
+        // by that attach, once its binding is in place
+        // (`Self::release_held_program`).
+        if releases_at_attach {
+            self.program_held_for_attach = true;
+        } else {
             let _ = host.release_program().await;
         }
         Ok((channel, (host, task)))
@@ -1864,6 +1870,10 @@ impl BoxActor {
                 // interactive attach would respawn it — killing a command
                 // that is still running.
                 self.host_origin = HostOrigin::Exec;
+                // BOX-245: a command on the terminal still held for an attach
+                // whose binding never came (the attach was refused busy)
+                // starts at this exec, as the first exec starts one.
+                self.release_held_program(&host).await;
                 return Ok(host);
             }
         }
@@ -2156,6 +2166,34 @@ impl BoxActor {
         )
     }
 
+    /// BOX-245: opens the program gate of the slot's host `host` when its
+    /// launch held it for an attach ([`Self::program_held_for_attach`]),
+    /// once. Every other host opened its gate at its launch and is sent
+    /// nothing, so an ordinary attach or exec, a box on pipes and a hook
+    /// shell make no extra round trip to their host. The send is bounded by
+    /// [`HOST_PROBE_TIMEOUT`]: a host whose mailbox stays full keeps its
+    /// hold for the next attach or exec to try again. A host whose loop has
+    /// ended answers at once with an error (its mailbox is closed), and its
+    /// gate went with it.
+    pub(super) async fn release_held_program(&mut self, host: &box_runtime::HostHandle) {
+        if !std::mem::take(&mut self.program_held_for_attach) {
+            return;
+        }
+        #[cfg(test)]
+        crate::box_actor::held_release_seam::note(*self.record.id());
+        if tokio::time::timeout(HOST_PROBE_TIMEOUT, host.release_program())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                box_id = %self.record.id(),
+                "the box's host did not take the release of its held command in time; \
+                 the next attach or exec releases it"
+            );
+            self.program_held_for_attach = true;
+        }
+    }
+
     /// Whether a launch of this box that is not for hooks starts a command
     /// on the box's terminal (BOX-160): the spec names an argv entrypoint
     /// and sets `io.pty_enabled`, as a start's box of an entry with a run
@@ -2218,10 +2256,10 @@ impl BoxActor {
             // BOX-245: the binding is in place, so a command on the terminal
             // that the launch held for it starts now, and the client reads
             // everything it prints. The host takes the release after the
-            // attach, in the order it was sent. For any other launch the gate
-            // is open already and this does nothing.
+            // attach, in the order it was sent. Any other launch opened its
+            // gate itself, and its host is sent nothing.
             Ok(()) => {
-                let _ = launched.0.release_program().await;
+                self.release_held_program(&launched.0).await;
                 Ok(())
             }
             // The host's loop ended before the attach could be delivered.

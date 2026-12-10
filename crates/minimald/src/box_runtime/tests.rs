@@ -2386,9 +2386,10 @@ async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
 
 /// A launcher whose program runs on the box's terminal, waits at a shut
 /// program gate at `gate` as the real launcher's program does (#4184), then
-/// prints `GATED-MARK` and exits at once.
+/// runs `body` (a shell command) and exits at once.
 struct GatedTerminalLauncher {
     gate: std::path::PathBuf,
+    body: &'static str,
 }
 
 impl BoxLauncher for GatedTerminalLauncher {
@@ -2441,11 +2442,12 @@ impl BoxLauncher for GatedTerminalLauncher {
 }
 
 impl GatedTerminalLauncher {
-    /// Waits while the gate's FIFO is there, then prints and exits.
+    /// Waits while the gate's FIFO is there, then runs `body` and exits.
     fn script(&self) -> String {
         format!(
-            "while [ -e '{}' ]; do sleep 0.01; done; printf 'GATED-MARK\\n'; exit 0",
-            self.gate.display()
+            "while [ -e '{}' ]; do sleep 0.01; done; {}; exit 0",
+            self.gate.display(),
+            self.body
         )
     }
 }
@@ -2460,7 +2462,10 @@ async fn a_terminal_program_released_after_the_attach_reaches_the_client() {
     let stored = StoredBox::new();
     let gate = stored._tmp.path().join("program-gate");
     let (host, handle) = Host::build(
-        GatedTerminalLauncher { gate: gate.clone() },
+        GatedTerminalLauncher {
+            gate: gate.clone(),
+            body: "printf 'GATED-MARK\\n'",
+        },
         stored.params(),
     )
     .await
@@ -2496,7 +2501,7 @@ async fn a_terminal_program_released_after_the_attach_reaches_the_client() {
 /// loop first reads the terminal keeps its output: the loop reads what the
 /// terminal's master holds before it reports the end, so the bytes reach the
 /// box's log (and an attached binding, by the same path). Negative control:
-/// without `Host::drain_terminal_output` the loop's first poll reaps the
+/// without `Host::read_terminal_rest` the loop's first poll reaps the
 /// process and ends, and the log stays empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_terminal_program_that_exits_before_the_loop_reads_keeps_its_output() {
@@ -2530,6 +2535,130 @@ async fn a_terminal_program_that_exits_before_the_loop_reads_keeps_its_output() 
         "the box's log keeps what the program printed before the reap: {:?}",
         stored.log()
     );
+}
+
+/// BOX-245: at the reap the host waits for the binding's mailbox instead of
+/// shedding a binding that is only behind. The mailbox has the production
+/// size (four messages) and is full when the program, which prints 40 KiB
+/// (more than four of the host's 8 KiB reads) and exits, is reaped; nothing
+/// reads the mailbox until after the reap. What was queued, then every byte
+/// the program printed, then the end reach it, in that order. Negative
+/// control: with the reap's sends made `try_send` again, the first finds the
+/// mailbox full, the binding is shed, and neither the bytes nor the end
+/// arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reap_hands_a_full_binding_every_byte_then_the_end() {
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+
+    const PRINTED: usize = 40 * 1024;
+    let stored = StoredBox::new();
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+    spec.pty_enabled = true;
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!("head -c {PRINTED} /dev/zero | tr '\\0' x; exit 0"),
+    ]);
+    let launcher = MockLauncher::default().and_spec(LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    });
+    let (mut host, _handle) = Host::build(launcher, stored.params())
+        .await
+        .expect("failed to build host");
+    let (tx, mut rx) = mpsc::channel(4);
+    for _ in 0..4 {
+        tx.try_send(BindingMsg::Stdin(b"QUEUED".to_vec()))
+            .expect("the mailbox has room for four");
+    }
+    host.remote = Some((tx, crate::traced::spawn(async {}), CancellationToken::new()));
+    // The program prints and exits before the loop runs, and the full
+    // mailbox keeps the loop from reading the terminal meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let task = crate::traced::spawn(host.mainloop());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut queued = 0;
+    let mut printed = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                BindingMsg::Stdin(b) if b == b"QUEUED" && printed.is_empty() => queued += 1,
+                BindingMsg::Stdin(b) => printed.extend_from_slice(&b),
+                BindingMsg::TeardownDueToProcessExit { .. } => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .expect("the binding's mailbox is handed everything within the bound");
+    assert!(ended, "the end reaches the binding, after the bytes");
+    assert_eq!(
+        queued, 4,
+        "what was queued before the reap still comes first"
+    );
+    assert_eq!(
+        printed.iter().filter(|&&b| b == b'x').count(),
+        PRINTED,
+        "every byte the program printed comes before the end"
+    );
+    let code = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends with its program")
+        .expect("the host task does not panic")
+        .expect("the loop ends cleanly");
+    assert_eq!(code, 0, "the program's own exit code");
+    assert!(
+        stored.log().matches('x').count() >= PRINTED,
+        "the box's log has every byte too"
+    );
+}
+
+/// BOX-245: the attached client reads every byte a released program printed
+/// before it reads the program's end. The program prints 40 KiB, more than
+/// the binding's four-message mailbox holds in the host's 8 KiB reads, and
+/// exits at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end() {
+    let stored = StoredBox::new();
+    let gate = stored._tmp.path().join("program-gate");
+    let (host, handle) = Host::build(
+        GatedTerminalLauncher {
+            gate: gate.clone(),
+            body: "head -c 40960 /dev/zero | tr '\\0' x",
+        },
+        stored.params(),
+    )
+    .await
+    .expect("failed to build host");
+    let task = crate::traced::spawn(host.mainloop());
+    let (mut channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    let mut xs = 0;
+    let mut at_end = None;
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    xs += data.iter().filter(|&&b| b == b'x').count();
+                }
+                Some(russh::ChannelMsg::ExitStatus { .. } | russh::ChannelMsg::Eof) => {
+                    if at_end.is_none() {
+                        at_end = Some(xs);
+                    }
+                }
+                Some(russh::ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        at_end,
+        Some(40960),
+        "the client reads all 40 KiB, then the end; it read {xs} bytes in all"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
 }
 
 /// The seal a lifecycle hook is injected with follows the session's own.

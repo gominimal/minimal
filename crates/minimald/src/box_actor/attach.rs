@@ -462,10 +462,11 @@ impl BoxActor {
                 {
                     // BOX-245: a command on the terminal whose minting attach
                     // timed out before its binding was in place is still held
-                    // at its gate; this attach's binding opens it. For every
-                    // other host the gate is open already and this does nothing.
+                    // at its gate; this attach's binding opens it. Every other
+                    // host opened its gate at its launch and is sent nothing.
                     Ok(()) => {
-                        let _ = h.release_program().await;
+                        let h = h.clone();
+                        self.release_held_program(&h).await;
                         Ok(())
                     }
                     Err(box_runtime::HostAttachError::Closed(channel, sz)) => {

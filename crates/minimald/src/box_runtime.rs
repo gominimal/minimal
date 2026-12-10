@@ -457,7 +457,7 @@ pub(crate) fn placed_injection_command(
 const REAP_AFTER_EIO_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The most the host reads from a terminal's master once its process is
-/// reaped ([`Host::drain_terminal_output`]). The reaped process wrote no
+/// reaped ([`Host::read_terminal_rest`]). The reaped process wrote no
 /// more than the terminal buffers, so this bounds only a writer that outlived
 /// it in the box, which must not hold the loop's exit.
 const TERMINAL_DRAIN_LIMIT: usize = 1 << 20;
@@ -1674,7 +1674,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     // What the process wrote to its terminal before this
                     // reap and the loop has not read: a program that prints
                     // and exits at once leaves all of its output there.
-                    self.drain_terminal_output();
+                    let rest = self.read_terminal_rest();
                     tracing::info!(
                         session_id = %self.session_id,
                         session = %self.session_name,
@@ -1696,10 +1696,14 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     // every slave fd, so the `EIO` normally lands before this
                     // poll comes round again — which makes this the safety net
                     // rather than the common path.
-                    self.notify_remote_teardown(TeardownCause {
-                        pty_err: None,
-                        exit: exit.clone(),
-                    });
+                    self.hand_over_at_reap(
+                        rest,
+                        TeardownCause {
+                            pty_err: None,
+                            exit: exit.clone(),
+                        },
+                    )
+                    .await;
                     break Ok(HostExit {
                         code: exit_code,
                         reason: exit,
@@ -1998,6 +2002,22 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         self.pending_pty_err = Some((op, e));
     }
 
+    /// The message that tells the attached binding why it goes away: the
+    /// stop or removal recorded in [`Self::box_end`], else the process's
+    /// exit. Read off the screen here: the binding has no view of this
+    /// host's parser, so the codes that undo whatever input modes the
+    /// process left behind have to travel with the message.
+    fn teardown_msg(&self, cause: TeardownCause) -> BindingMsg {
+        let unwind_codes = self.unwind_codes();
+        match self.box_end {
+            Some(end) => BindingMsg::TeardownDueToBoxEnd(end, unwind_codes),
+            None => BindingMsg::TeardownDueToProcessExit {
+                cause,
+                unwind_codes,
+            },
+        }
+    }
+
     /// Notifies the attached binding that the session is going away, so it
     /// tears down and closes the client's channel. No prompt follows: the box
     /// ends from the daemon whether or not a client is attached (BOX-038).
@@ -2020,17 +2040,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// process exit as the cause: the process ended because the daemon
     /// signalled it, and the binding raises no shell-exit prompt (BCLI-068).
     fn notify_remote_teardown(&mut self, cause: TeardownCause) {
-        // Read off the screen before the binding slot is borrowed: the binding
-        // has no view of this host's parser, so the codes that undo whatever
-        // input modes the process left behind have to travel with the message.
-        let unwind_codes = self.unwind_codes();
-        let msg = match self.box_end {
-            Some(end) => BindingMsg::TeardownDueToBoxEnd(end, unwind_codes),
-            None => BindingMsg::TeardownDueToProcessExit {
-                cause,
-                unwind_codes,
-            },
-        };
+        let msg = self.teardown_msg(cause);
         match self.remote.as_mut() {
             Some((tx, ..)) => match tx.try_send(msg) {
                 Ok(()) => tracing::debug!(
@@ -2073,33 +2083,84 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     }
 
     /// Reads what the terminal's master still holds after the process was
-    /// reaped, and hands it on as the master read in the loop does: to the
-    /// box's log, the screen and the attached binding, in that order, before
-    /// the binding is told the process ended. Without it the reap ends the
-    /// loop and the bytes the loop had not read yet are lost to the log and
-    /// to the client, which is all the output of a program that prints and
-    /// exits at once. Stops at the first read that returns nothing more:
-    /// `WouldBlock`, end of file, or the `EIO` a master gives once its
-    /// slave side is closed and empty. A box on pipes drains its own way.
-    fn drain_terminal_output(&mut self) {
+    /// reaped and writes it to the box's log and the screen, as the master
+    /// read in the loop does, and returns it for the attached binding
+    /// ([`Self::hand_over_at_reap`]). Without it the reap ends the loop and
+    /// the bytes the loop had not read yet are lost to the log and to the
+    /// client, which is all the output of a program that prints and exits at
+    /// once. The master is non-blocking (set where the host is built), so no
+    /// read here waits: the loop stops at the first read that returns nothing
+    /// more (`WouldBlock`, end of file, or the `EIO` a master gives once
+    /// its slave side is closed and empty) and retries a read a signal
+    /// interrupted. [`TERMINAL_DRAIN_LIMIT`] bounds a writer that outlived
+    /// the process in the box. A box on pipes drains its own way.
+    fn read_terminal_rest(&mut self) -> Vec<u8> {
+        let mut rest = Vec::new();
         if self.pipes.is_some() {
-            return;
+            return rest;
         }
-        let mut left = TERMINAL_DRAIN_LIMIT;
-        while left > 0 {
-            let n = match self.master.get_ref().read(&mut self.stdout_buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            left = left.saturating_sub(n);
-            let b = &self.stdout_buf[..n];
+        while rest.len() < TERMINAL_DRAIN_LIMIT {
+            match self.master.get_ref().read(&mut self.stdout_buf) {
+                Ok(0) => break,
+                Ok(n) => rest.extend_from_slice(&self.stdout_buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if !rest.is_empty() {
             self.attrs.stdout_last = Some(SystemTime::now());
-            self.output_log.write(b);
-            self.parser.process(b);
-            if let Some((tx, ..)) = self.remote.as_ref()
-                && let Err(e) = tx.try_send(BindingMsg::Stdin(b.to_vec()))
-            {
-                tracing::warn!("shedding binding on stdout=>remote send after the reap: {e}");
+            self.output_log.write(&rest);
+            self.parser.process(&rest);
+        }
+        rest
+    }
+
+    /// Hands the attached binding what the terminal still held at the reap
+    /// (`rest`, from [`Self::read_terminal_rest`]) and then the end, in
+    /// that order, waiting for the binding's mailbox to take each. At the
+    /// reap the process is gone and nothing else needs this loop, so it
+    /// waits instead of shedding a binding that is only behind: a
+    /// `try_send` into the binding's four-message mailbox, with earlier
+    /// output still queued there, dropped the tail and the end of a program
+    /// that printed more than the free slots hold. The wait is bounded by
+    /// [`HOST_PROBE_TIMEOUT`](crate::box_actor::HOST_PROBE_TIMEOUT), the
+    /// bound [`retire_binding`] gives a departing binding; one that has not
+    /// taken both by then is shed, which still closes its channel. The
+    /// binding forwards its mailbox in order, so its client reads every byte
+    /// before the end.
+    async fn hand_over_at_reap(&mut self, rest: Vec<u8>, cause: TeardownCause) {
+        let msg = self.teardown_msg(cause);
+        let Some((tx, ..)) = self.remote.as_ref() else {
+            tracing::debug!(
+                session_id = %self.session_id,
+                "session process exited with no binding attached",
+            );
+            return;
+        };
+        let tx = tx.clone();
+        let orderly = async move {
+            if !rest.is_empty() && tx.send(BindingMsg::Stdin(rest)).await.is_err() {
+                return false;
+            }
+            tx.send(msg).await.is_ok()
+        };
+        match tokio::time::timeout(crate::box_actor::HOST_PROBE_TIMEOUT, orderly).await {
+            Ok(true) => tracing::debug!(
+                session_id = %self.session_id,
+                "handed the rest of the output and the teardown cause to the attached binding",
+            ),
+            // The binding's task ended first: nothing reads its mailbox, and
+            // its client was told why when it ended.
+            Ok(false) => tracing::debug!(
+                session_id = %self.session_id,
+                "the binding ended before the teardown reached it",
+            ),
+            Err(_) => {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    "the binding did not take the rest of the output and the teardown in time; \
+                     shedding it",
+                );
                 self.shed_binding();
             }
         }

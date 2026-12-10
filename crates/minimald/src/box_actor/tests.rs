@@ -18815,6 +18815,116 @@ async fn a_plain_exec_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_it
     );
 }
 
+/// Waits until `channel` shows its first output: the attach that opened it
+/// reached its host, and the box's actor is past that attach's launch, so a
+/// request sent to the box now is handled after the attach.
+async fn first_output(channel: &mut russh::Channel<russh::client::Msg>) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { .. }) | None => break,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("the attach shows the box's terminal");
+}
+
+// BOX-245: a command on the terminal that an attach launches is held at its
+// gate for that attach, which sends its host one release once its binding
+// is in place. An exec on the same host afterwards sends none: the gate is
+// open. Negative control: a release sent whatever the hold says counts two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_releases_the_command_it_launched_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, _) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
+
+    let _channel = client.open_shell_with_term(id, "xterm-256color").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while crate::box_actor::held_release_seam::sent(id) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(id),
+        1,
+        "the attach released the command it launched"
+    );
+    let manager = server.state.sessions_manager().await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    let _host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an exec takes the command's host");
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(id),
+        1,
+        "an exec on the released host sends no second release"
+    );
+}
+
+// BOX-245: a host no attach holds at its gate gets no release from an attach
+// or an exec: a login shell, and a task box's command on pipes. Each opened
+// its gate at its launch, so the attach and the exec take the path they took
+// before the hold existed, with no extra round trip to the host. Negative
+// control: a release sent whatever the hold says makes both counts non-zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_not_held_for_an_attach_get_no_release() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let manager = server.state.sessions_manager().await;
+
+    let shell = create_session(&mut client).await;
+    let mut channel = client.open_shell(shell).await;
+    first_output(&mut channel).await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(shell))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    // Handled after the attach, whose release step it waits behind.
+    let _host = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an exec takes the shell's host");
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(shell),
+        0,
+        "a login shell's attach and exec send no release"
+    );
+
+    let task = create_task_box(&mut client, &["/bin/sleep", "600"]).await;
+    let handle = manager
+        .get_session(crate::box_manager::BoxKeyPredicate::Id(task))
+        .await
+        .unwrap()
+        .expect("the box resolves");
+    let first = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an exec launches the task box");
+    let again = handle
+        .ensure_host("tester".to_string())
+        .await
+        .expect("a second exec takes the same host");
+    assert!(again.same_host(&first), "the second exec reuses the host");
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(task),
+        0,
+        "a task box's command on pipes gets no release from an exec"
+    );
+}
+
 // BOX-038, T43: the entrypoint of an `until_complete` box returns, and its
 // host's mailbox closes, but the loop's exit does not come within the
 // settle wait. An exec queued beside it is refused as a box in the wrong

@@ -732,6 +732,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHEN the box host reaps a process that runs on a terminal THE SYSTEM SHALL first read what the terminal still holds into the box's output log and to the attached client, before it tells the client the process ended.
     tier:   T0
     verify: cargo nextest run -p minimald a_terminal_program_that_exits_before_the_loop_reads_keeps_its_output
+  - WHEN the box host reaps a process that runs on a terminal while a client is attached THE SYSTEM SHALL hand the client what the terminal held and then the end of the process, in that order, waiting for a client that is behind for up to the host's probe bound (2 seconds) before it drops that client.
+    tier:   T0
+    verify: cargo nextest run -p minimald a_reap_hands_a_full_binding_every_byte_then_the_end
+    <!-- event-driven; the client's mailbox holds four messages, and a send that did not wait dropped a client with earlier output still queued, and with it the tail and the end of a program that printed more than the free slots hold. At the reap the process is gone, so the host loop has nothing else to serve while it waits -->
   - WHEN the command a box runs on its terminal exits THE SYSTEM SHALL end the box as it ends a box whose login shell exits (BOX-038), recording the command's exit code. No task run SHALL relay such a box, and no launch of it SHALL mount a task's `patch` table.
     tier:   T0
     verify: cargo nextest run -p minimald a_command_on_a_terminal_is_no_task_entrypoint
