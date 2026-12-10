@@ -1213,7 +1213,8 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
         resp,
         SessionDeltaResponse::Vcs {
             uncommitted: vec![],
-            unpushed_commits: 0
+            unpushed_commits: 0,
+            commits: vec![]
         },
     );
 
@@ -1231,7 +1232,8 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
         resp,
         SessionDeltaResponse::Vcs {
             uncommitted: vec!["M tracked.txt".to_string(), "A wip.txt".to_string()],
-            unpushed_commits: 0
+            unpushed_commits: 0,
+            commits: vec![]
         },
     );
 }
