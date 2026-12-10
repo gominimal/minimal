@@ -1456,7 +1456,12 @@ where
 /// command as its first process, relay that process's output and exit
 /// code, and let the box end when the process returns.
 pub async fn cmd_task_run(global: &GlobalArgs, args: TaskRunArgs) -> Result<(), anyhow::Error> {
-    crate::human_errors::note_task_run(&args.task, global.use_minvmd());
+    // macOS resolves no provider and always runs boxes on a VM host, so
+    // the host kind decides, not the flag alone.
+    crate::human_errors::note_task_run(
+        &args.task,
+        crate::client::client_host_kind(global.use_minvmd()) == paths::HostKind::Minvmd,
+    );
     run_entry(global, args.into()).await.map(drop)
 }
 

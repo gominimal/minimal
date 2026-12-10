@@ -14164,7 +14164,10 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
         code: 0,
         notice: None,
     };
+    // A task box whose command exited on its own: no line. A session's
+    // shell exit has its own line (below, #4006).
     let mut exited = ending_entry("exited");
+    exited.box_type = Some("task".to_owned());
     exited.reason = Some("exit".to_owned());
     exited.exit_code = Some(0);
     for after in [
@@ -14314,23 +14317,26 @@ async fn attach_ended_from_other_side_notice_exit254() {
             notice: Some("Detached: web ran out of memory and ended.".to_owned())
         }
     );
-    // #4006: a box that a shell exit stopped, and the person kept, says so
-    // with the command that starts it again.
-    let mut kept = ending_entry("stopped");
-    kept.reason = Some("exit".to_owned());
-    kept.exit_code = Some(0);
-    let ending = attach_ending(&target, 0, &BoxAfterAttach::Listed(kept))
-        .expect("an ending")
-        .notice
-        .expect("a line");
-    assert!(
-        ending.starts_with("web stopped (the shell exited). Its files are kept.\n"),
-        "{ending}"
-    );
-    assert!(ending.contains("→ min box attach web    "), "{ending}");
+    // #4006: a session whose shell exited, which ended the box (BOX-038),
+    // says so with the command that starts it again, and exits with the
+    // shell's code.
+    for shell_code in [0, 3] {
+        let mut kept = ending_entry("exited");
+        kept.reason = Some("exit".to_owned());
+        kept.exit_code = Some(shell_code);
+        let ending =
+            attach_ending(&target, shell_code, &BoxAfterAttach::Listed(kept)).expect("an ending");
+        assert_eq!(ending.code, shell_code);
+        let notice = ending.notice.expect("a line");
+        assert!(
+            notice.starts_with("web exited with its shell. Its files are kept.\n"),
+            "{notice}"
+        );
+        assert!(notice.contains("→ min box attach web    "), "{notice}");
+    }
     assert_eq!(
         crate::cmd::shell_exited_lines(crate::human_output::Style::plain(), "ux-proj"),
-        "ux-proj stopped (the shell exited). Its files are kept.\n\
+        "ux-proj exited with its shell. Its files are kept.\n\
          \x20 → min box attach ux-proj    start it again"
     );
     // A stop whose entrypoint exited on its SIGTERM records the
@@ -35209,28 +35215,6 @@ fn prune_lines(tally: &PruneTally) -> Vec<u8> {
         .collect()
 }
 
-// #4006 review: `start <folder>` names `min -C <folder>`, quoted as the
-// shell reads it, so a folder with a space pastes as one argument.
-#[test]
-fn start_of_a_folder_quotes_the_folder_in_its_step() {
-    let dir = tempfile::tempdir().unwrap();
-    let folder = dir.path().join("my project");
-    std::fs::create_dir_all(&folder).unwrap();
-    let entry = folder.display().to_string();
-    let text = StartEntryRefusal::Unknown {
-        verb: StartVerb::Box,
-        entry: entry.clone(),
-        entries: vec!["web".to_owned()],
-    }
-    .problem()
-    .expect("a folder gets the person's text")
-    .render(crate::human_output::Style::plain());
-    assert!(
-        text.contains(&format!("→ min -C '{entry}' box start")),
-        "{text}"
-    );
-}
-
 // Karl, #4006: the steps of a `box wait` that ran out name the box by its
 // name, or by its id when its name is ambiguous across the local hosts,
 // since `min box wait <name>` would then be refused. The sentence names
@@ -35360,5 +35344,26 @@ fn run_numbered_note_names_the_verb_and_prune() {
         "web-check is in use by an exited box, so this one is web-check-1.\n\
          \x20 → min box logs web-check    for what the first one printed\n\
          \x20 → min box prune             to remove stopped boxes\n"
+    );
+}
+
+// #4006: a start given a folder names the default entry and `-C` with a
+// placeholder: the folder was read from the process's directory, not from
+// `-C`, so filling it in could name the wrong one.
+#[test]
+fn start_of_a_folder_names_a_placeholder_for_c() {
+    let refusal = refused_start(StartVerb::Session, "[sessions.default]\n", ".");
+    let text = refusal
+        .problem()
+        .expect("a folder gets its own text")
+        .render(crate::human_output::Style::plain());
+    assert!(
+        text.starts_with("error: start takes an entry name, not a folder.\n"),
+        "{text}"
+    );
+    assert!(text.contains("→ min session start "), "{text}");
+    assert!(
+        text.contains("→ min -C <folder> session start    start a box for another folder"),
+        "{text}"
     );
 }

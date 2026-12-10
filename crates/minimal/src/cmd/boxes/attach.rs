@@ -1285,6 +1285,27 @@ pub async fn cmd_session_attach(
     attach_command(global, AttachVerb::SessionAttach, target).await
 }
 
+/// The refusal of an attach with no box named when the project has
+/// several boxes it could attach to, read without starting a daemon or
+/// resuming a box. `None` for anything else, the failed reads included:
+/// the attach then refuses for its missing terminal.
+async fn ambiguous_without_terminal(
+    global: &GlobalArgs,
+    verb: AttachVerb,
+) -> Option<anyhow::Error> {
+    let cwd = crate::attach::cwd_host_path(global).ok()?;
+    let scope = box_list_scope_quiet(cwd.as_ref()).ok()?;
+    let hosts = crate::cmd::list::local_hosts(global).ok()?;
+    let error = attach_target(verb, hosts, None, Some(&scope), Some(&scope))
+        .await
+        .err()?;
+    matches!(
+        error.downcast_ref::<BoxAttachRefusal>(),
+        Some(BoxAttachRefusal::Ambiguous { .. } | BoxAttachRefusal::AmbiguousSessions { .. })
+    )
+    .then_some(error)
+}
+
 /// The attach of `verb` to the box `target` names, else to the current
 /// project's box with a terminal. A stopped or exited box resumes.
 async fn attach_command(
@@ -1304,6 +1325,16 @@ async fn attach_command(
         let hosts = named_attach_hosts(global, hosts, verb, address).await?;
         let here = super::command_project_root(global);
         attach_target(verb, hosts, Some(address), None, here.as_ref()).await?;
+    }
+    // An attach with no box named and no terminal says first that the
+    // project has several boxes to choose from: a terminal alone would
+    // not let it attach (#4006). The lookup only reads, so the box is not
+    // resumed (BCLI-068).
+    if !stdin_is_tty
+        && target.is_none()
+        && let Some(refusal) = ambiguous_without_terminal(global, verb).await
+    {
+        return Err(refusal);
     }
     ensure_box_attach_tty(stdin_is_tty)?;
     let scope = match target {
@@ -2608,15 +2639,21 @@ pub(crate) fn attach_ending(
                 target.host.host
             ))
         }
-        (0, BoxAfterAttach::Listed(entry))
-            if stopped(entry) && entry.reason.as_deref() == Some("exit") =>
+        (_, BoxAfterAttach::Listed(entry))
+            if entry.state == "exited"
+                && entry.reason.as_deref() == Some("exit")
+                && entry.type_root.as_deref().or(entry.box_type.as_deref()) == Some("session") =>
         {
-            // The attach ended by itself and the box is stopped by its own
-            // exit: its shell exited, and the person kept the box.
-            ended(shell_exited_lines(
-                crate::human_output::Style::for_stderr(),
-                label,
-            ))
+            // The attach ended with the session's shell, which ended the
+            // box (BOX-038). The code is the shell's. The box keeps its
+            // files, and an attach starts it again (BCLI-007).
+            Ok(AttachEnding {
+                code,
+                notice: Some(shell_exited_lines(
+                    crate::human_output::Style::for_stderr(),
+                    label,
+                )),
+            })
         }
         (0, BoxAfterAttach::Listed(entry)) if stopped(entry) => {
             ended(format!("Detached: {label} was stopped."))
@@ -2625,12 +2662,12 @@ pub(crate) fn attach_ending(
     }
 }
 
-/// The lines after a box shell exited and so stopped its box: what
+/// The lines after a session's shell exited and so ended its box: what
 /// happened, then the command that starts it again. No newline at the end.
 pub(crate) fn shell_exited_lines(style: crate::human_output::Style, label: &str) -> String {
     let shown = crate::human_errors::printable(label);
     format!(
-        "{shown} stopped (the shell exited). Its files are kept.\n{}",
+        "{shown} exited with its shell. Its files are kept.\n{}",
         style.next_step(
             &format!("min box attach {}", super::show::shell_word(label)),
             "start it again"

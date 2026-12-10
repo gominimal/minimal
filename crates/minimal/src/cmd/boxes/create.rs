@@ -671,11 +671,12 @@ impl StartEntryRefusal {
                     verb_word = verb_words.split(' ').next_back().unwrap_or("start"),
                 ))
                 .then(verb.command(), "start this project's default entry")
-                // A step is a command to paste, so the folder is quoted as
-                // the shell reads it (#4006 review).
+                // The folder the person typed is read from the process's
+                // directory, not from `-C`, so the step names a placeholder
+                // (#4006 review).
                 .then(
-                    format!("min -C {} {verb_words}", shell_word(entry)),
-                    "start a box for that folder",
+                    format!("min -C <folder> {verb_words}"),
+                    "start a box for another folder",
                 ),
             );
         }

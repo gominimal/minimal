@@ -358,9 +358,13 @@ session name. An exact session name wins over an id prefix. A prefix that
 matches more than one session fails with an error that names the candidates.
 When `SESSION` is omitted, `min session attach` resolves a session from the
 current working directory (or the only existing session). When more than one
-session can match, the command lists them and exits with code 2.
+session can match, the command lists them and exits with code 2, with or
+without a terminal.
 
-`min session attach` exits 0 when you detach or the session's shell exits.
+`min session attach` exits 0 when you detach. When the session's shell exits,
+the box ends and keeps its files. The command says so, names
+`min box attach <name>`, which starts the box again, and exits with the
+shell's exit code.
 It prints a one-line notice and exits 254 when the daemon ends the attach.
 That happens when someone destroys the session, another connection attaches
 to it, or the daemon shuts down. It exits 255 when the connection fails, or
@@ -694,7 +698,8 @@ min box stop --exec <EXEC_ID> <BOX>
 ```
 
 Stops a running box and keeps it. Its record, its events and its files stay
-until `min box rm` removes them.
+until `min box rm` removes them. A box that is already stopped stays as it
+is, and the command says so.
 
 | Flag | Description |
 |------|-------------|

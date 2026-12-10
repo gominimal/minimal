@@ -502,7 +502,7 @@ pub(crate) async fn typed_box_stop_on_hosts(
             }
             None => {
                 let mut client = gated_box_host_client(&resolved.host).await?;
-                stop_listed_box(&mut client, out, box_id, target, args.force).await?;
+                stop_named_box(&mut client, out, box_id, target, args.force).await?;
                 Ok(Some(resolved))
             }
         }

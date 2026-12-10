@@ -599,8 +599,31 @@ pub(crate) async fn stop_box_on_hosts(
 ) -> Result<ResolvedBox, anyhow::Error> {
     let resolved = resolve_box_on_hosts(hosts, target, "box stop").await?;
     let mut client = gated_box_host_client(&resolved.host).await?;
-    stop_listed_box(&mut client, out, resolved.box_id, target, force).await?;
+    stop_named_box(&mut client, out, resolved.box_id, target, force).await?;
     Ok(resolved)
+}
+
+/// [`stop_listed_box`] for a box the person named: a box that is already
+/// stopped is not stopped again, and its line says so (#4006). The host's
+/// stop answers an earlier stop as its own, so the state is read first. A
+/// read that fails leaves the stop to decide.
+pub(crate) async fn stop_named_box(
+    client: &mut client::Client,
+    out: &mut impl std::io::Write,
+    id: boxes::SessionId,
+    target: &str,
+    force: bool,
+) -> Result<bool, anyhow::Error> {
+    use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
+    if let Ok(Errorable::Ok(shown)) = client.oneshot_rpc::<ShowBox>(ShowBoxRequest { id }).await
+        && shown.record.state == "stopped"
+    {
+        crate::output::record_box_id(&id.to_string());
+        tracing::info!(r#box = target, "the box was already stopped");
+        writeln!(out, "{target} was already stopped.")?;
+        return Ok(false);
+    }
+    stop_listed_box(client, out, id, target, force).await
 }
 
 /// The control socket of the VM host daemon that serves `host`, for the
@@ -1947,6 +1970,18 @@ mod tests {
         assert_eq!(
             listed_state(&mut client, "api").await.as_deref(),
             Some("stopped")
+        );
+
+        // #4006: a stop of a box the person names that is already stopped
+        // says so, and sends no second stop.
+        let mut out = Vec::new();
+        let again = stop_named_box(&mut client, &mut out, web, "web", false)
+            .await
+            .expect("the second stop succeeds");
+        assert!(!again);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "web was already stopped.\n"
         );
 
         // The daemon served a graceful stop of `web` and a forced stop of
