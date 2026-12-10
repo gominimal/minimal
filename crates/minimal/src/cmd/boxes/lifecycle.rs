@@ -1418,8 +1418,9 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
         older_than: args.older_than,
         parent: args.parent.as_deref(),
     };
-    let mut out = std::io::stdout().lock();
-    let mut err = std::io::stderr().lock();
+    // stdout and stderr are locked only after the last await: a lock held
+    // across a host operation can block a worker that logs to stderr
+    // (#4006 review).
     if gate == PruneGate::Confirm {
         // N70: ask only once something matches. A prune that would remove
         // nothing says so, and asks nothing (#4006).
@@ -1432,16 +1433,23 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
         .await?;
         if matched.reaped == 0 && matched.failed_hosts.is_empty() {
             tracing::info!(verb = "box prune", outcome = "nothing matched");
-            return finish_prune(&PruneTally::default(), selectors, &mut out, &mut err);
+            return finish_prune(
+                &PruneTally::default(),
+                selectors,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            );
         }
         let question = prune_question(args.older_than, args.parent.as_deref());
         if !confirm(&question, false)? {
             tracing::info!(verb = "box prune", outcome = "declined");
-            writeln!(out, "Nothing was removed.")?;
+            writeln!(std::io::stdout().lock(), "Nothing was removed.")?;
             return Ok(());
         }
     }
     let tally = prune_hosts(hosts, parent.is_some(), request, mode).await?;
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
     for line in &tally.lines {
         writeln!(out, "{line}")?;
     }
