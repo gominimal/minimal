@@ -2384,6 +2384,154 @@ async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
     assert!(!killed.exists(), "a host that ended took its gate with it");
 }
 
+/// A launcher whose program runs on the box's terminal, waits at a shut
+/// program gate at `gate` as the real launcher's program does (#4184), then
+/// prints `GATED-MARK` and exits at once.
+struct GatedTerminalLauncher {
+    gate: std::path::PathBuf,
+}
+
+impl BoxLauncher for GatedTerminalLauncher {
+    type Process = MockProcess;
+    type Guard = ();
+
+    fn entrypoint(&self) -> io::Result<LaunchEntrypoint> {
+        Ok(LaunchEntrypoint::Argv {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), self.script()],
+        })
+    }
+
+    async fn launch(
+        self,
+        _guest: bool,
+        _session_id: boxes::SessionId,
+        _name: String,
+        _username: String,
+        _paths: BoxPaths,
+        sz: WinSize,
+    ) -> io::Result<Launched<MockProcess, ()>> {
+        let program_gate =
+            Some(sandbox::StartGate::create(self.gate.clone()).map_err(io::Error::other)?);
+        let pty = Pty::open(sz)?;
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(self.script());
+        command.stdin(std::process::Stdio::from(pty.dup_slave_fd()?));
+        command.stdout(std::process::Stdio::from(pty.dup_slave_fd()?));
+        let tty_path = pty.slave_path().to_path_buf();
+        let (master, slave) = pty.into_fds();
+        command.stderr(std::process::Stdio::from(slave));
+        let process = command.spawn()?;
+        drop(command);
+        Ok(Launched {
+            master,
+            process: MockProcess::new(MockBackend { child: process }),
+            guard: (),
+            net_guard: None,
+            tty_path,
+            seal_injection: false,
+            leaf: None,
+            host_ip_enforcement: None,
+            listen_plan: None,
+            start_gate: None,
+            program_gate,
+            pipes: None,
+        })
+    }
+}
+
+impl GatedTerminalLauncher {
+    /// Waits while the gate's FIFO is there, then prints and exits.
+    fn script(&self) -> String {
+        format!(
+            "while [ -e '{}' ]; do sleep 0.01; done; printf 'GATED-MARK\\n'; exit 0",
+            self.gate.display()
+        )
+    }
+}
+
+/// BOX-245: a command on the terminal that an attach starts is released
+/// after the attach's binding is in place, as the box actor releases it
+/// (`mint_session_host`). A program that prints and exits at once then
+/// reaches the attached client: the release is taken after the attach, and
+/// the host reads the terminal before it reports the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_program_released_after_the_attach_reaches_the_client() {
+    let stored = StoredBox::new();
+    let gate = stored._tmp.path().join("program-gate");
+    let (host, handle) = Host::build(
+        GatedTerminalLauncher { gate: gate.clone() },
+        stored.params(),
+    )
+    .await
+    .expect("failed to build host");
+    let task = crate::traced::spawn(host.mainloop());
+    let (mut channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    let mut seen = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while !String::from_utf8_lossy(&seen).contains("GATED-MARK") {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => seen.extend_from_slice(&data),
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    assert!(
+        String::from_utf8_lossy(&seen).contains("GATED-MARK"),
+        "the attached client reads what the program printed before it exited: {:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(
+        stored.log().contains("GATED-MARK"),
+        "the box's log has it too: {:?}",
+        stored.log()
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+}
+
+/// A program on the box's terminal that prints and exits before the host
+/// loop first reads the terminal keeps its output: the loop reads what the
+/// terminal's master holds before it reports the end, so the bytes reach the
+/// box's log (and an attached binding, by the same path). Negative control:
+/// without `Host::drain_terminal_output` the loop's first poll reaps the
+/// process and ends, and the log stays empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_program_that_exits_before_the_loop_reads_keeps_its_output() {
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+
+    let stored = StoredBox::new();
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+    spec.pty_enabled = true;
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "printf 'FAST-EXIT-MARK\\n'; exit 0".to_string(),
+    ]);
+    let launcher = MockLauncher::default().and_spec(LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    });
+    let (host, _handle) = Host::build(launcher, stored.params())
+        .await
+        .expect("failed to build host");
+    // The program prints and exits before the loop runs at all, so the
+    // loop's first poll reaps it before any read of the terminal.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let code = tokio::time::timeout(Duration::from_secs(10), host.mainloop())
+        .await
+        .expect("the host ends with its program")
+        .expect("the loop ends cleanly");
+    assert_eq!(code, 0, "the program's own exit code");
+    assert!(
+        stored.log().contains("FAST-EXIT-MARK"),
+        "the box's log keeps what the program printed before the reap: {:?}",
+        stored.log()
+    );
+}
+
 /// The seal a lifecycle hook is injected with follows the session's own.
 /// `hook_plan` is the one place the daemon decides what a hook runs in, so it
 /// is where the none-box socket-family seal has to arrive: a hook joins the

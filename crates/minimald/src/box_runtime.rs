@@ -456,6 +456,12 @@ pub(crate) fn placed_injection_command(
 /// This line is then the stuck host's only record above debug.
 const REAP_AFTER_EIO_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The most the host reads from a terminal's master once its process is
+/// reaped ([`Host::drain_terminal_output`]). The reaped process wrote no
+/// more than the terminal buffers, so this bounds only a writer that outlived
+/// it in the box, which must not hold the loop's exit.
+const TERMINAL_DRAIN_LIMIT: usize = 1 << 20;
+
 /// Runs `reap` on the calling thread and, from a watcher thread, calls
 /// `on_slow` once if `reap` has not returned after `notice`. Nothing else
 /// changes: `reap` runs to its end however long it takes. Returns after the
@@ -1665,6 +1671,10 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     // `step` takes it. The daemon asked for the end, so the
                     // entrypoint's own return does not end the box (BOX-038).
                     let requested = self.kill_queued();
+                    // What the process wrote to its terminal before this
+                    // reap and the loop has not read: a program that prints
+                    // and exits at once leaves all of its output there.
+                    self.drain_terminal_output();
                     tracing::info!(
                         session_id = %self.session_id,
                         session = %self.session_name,
@@ -2060,6 +2070,39 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             reason = "a caller that went away needs no answer"
         )]
         let _ = reply.send(());
+    }
+
+    /// Reads what the terminal's master still holds after the process was
+    /// reaped, and hands it on as the master read in the loop does: to the
+    /// box's log, the screen and the attached binding, in that order, before
+    /// the binding is told the process ended. Without it the reap ends the
+    /// loop and the bytes the loop had not read yet are lost to the log and
+    /// to the client, which is all the output of a program that prints and
+    /// exits at once. Stops at the first read that returns nothing more:
+    /// `WouldBlock`, end of file, or the `EIO` a master gives once its
+    /// slave side is closed and empty. A box on pipes drains its own way.
+    fn drain_terminal_output(&mut self) {
+        if self.pipes.is_some() {
+            return;
+        }
+        let mut left = TERMINAL_DRAIN_LIMIT;
+        while left > 0 {
+            let n = match self.master.get_ref().read(&mut self.stdout_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            left = left.saturating_sub(n);
+            let b = &self.stdout_buf[..n];
+            self.attrs.stdout_last = Some(SystemTime::now());
+            self.output_log.write(b);
+            self.parser.process(b);
+            if let Some((tx, ..)) = self.remote.as_ref()
+                && let Err(e) = tx.try_send(BindingMsg::Stdin(b.to_vec()))
+            {
+                tracing::warn!("shedding binding on stdout=>remote send after the reap: {e}");
+                self.shed_binding();
+            }
+        }
     }
 
     /// Snapshots the visible terminal screen into the structured

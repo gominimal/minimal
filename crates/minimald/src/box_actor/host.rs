@@ -1203,6 +1203,13 @@ impl BoxActor {
         // Taken first, so a confirmation never outlives the launch it was
         // read for, whichever way that launch ends.
         let rejoins_row = std::mem::take(&mut self.relaunch_row_confirmed) && !for_hooks;
+        // BOX-245: a command on the terminal that an attach starts waits for
+        // that attach's binding as well as for the switch, so nothing it
+        // prints goes out before a client is there to read it. The attach
+        // opens its gate (`Self::mint_session_host`); a launch with no
+        // channel, as an exec's, opens it below as before.
+        let releases_at_attach =
+            progress.is_some() && !for_hooks && self.starts_command_on_terminal().await;
         let record = self.record.record().await.unwrap();
         let paths = self.paths().await;
         // Kept before the launcher consumes `attach_env`: the launch folds
@@ -1500,8 +1507,11 @@ impl BoxActor {
         // The box's lane is admitted, its cohort joined and its record
         // written: the program it runs can connect now (#4184). A host that
         // is already gone took the gate with it, and there is no program to
-        // start.
-        let _ = host.release_program().await;
+        // start. A command on the terminal that an attach starts is released
+        // by that attach, once its binding is in place.
+        if !releases_at_attach {
+            let _ = host.release_program().await;
+        }
         Ok((channel, (host, task)))
     }
 
@@ -2205,7 +2215,15 @@ impl BoxActor {
             .attach(channel, sz, box_runtime::ConnectionEnv::new(), session_keys)
             .await
         {
-            Ok(()) => Ok(()),
+            // BOX-245: the binding is in place, so a command on the terminal
+            // that the launch held for it starts now, and the client reads
+            // everything it prints. The host takes the release after the
+            // attach, in the order it was sent. For any other launch the gate
+            // is open already and this does nothing.
+            Ok(()) => {
+                let _ = launched.0.release_program().await;
+                Ok(())
+            }
             // The host's loop ended before the attach could be delivered.
             Err(box_runtime::HostAttachError::Closed(..)) => {
                 return Err(AttachError::SpawnFailed(spawn_failed_error(

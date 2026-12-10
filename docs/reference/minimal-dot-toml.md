@@ -344,7 +344,11 @@ exec = "bash --noprofile -l"
 ```
 
 The command starts at the first attach or the first `min box exec`, after
-the `on_activate` hooks end.
+the `on_activate` hooks end. When an attach starts it, the command starts
+once that attach's terminal is connected, so the attach shows everything it
+prints, also from a command that prints and exits at once. When
+`min box exec` starts it, no terminal is connected yet: what it prints
+before an attach goes to the box's output log, which `min box logs` shows.
 It keeps the `TERM` it starts with, because the shell's per-attach refresh
 of `TERM` does not reach it. It starts without the box's `PS1` and
 `PROMPT_COMMAND`, so a shell it runs shows its own prompt and no banner.
