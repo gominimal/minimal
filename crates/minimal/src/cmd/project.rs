@@ -624,11 +624,25 @@ pub(crate) fn run_init_flow(
 ) -> Result<InitOutcome, anyhow::Error> {
     use op::ProjectOp as _;
     let mut env = mctx::ProjectSetup::for_init(config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The refusal comes before the plan, which can clone the packages
+    // repository and load its graph: a run that cannot be answered pays
+    // for neither (#4006). The check after the plan covers a file whose
+    // path the plan reads differently.
+    refuse_init_question_off_terminal(&init_toml_path(&env), skip_confirm, force, can_ask)?;
     let plan = op::InitProject
         .run(&mut env)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     refuse_init_question_off_terminal(&plan.toml_path, skip_confirm, force, can_ask)?;
     write_init_plan(plan, skip_confirm, force)
+}
+
+/// The `minimal.toml` that `min init` writes in `env`, read before the
+/// plan: the project's file when it has one, else `minimal.toml` in the
+/// project folder.
+pub(crate) fn init_toml_path(env: &impl op::ProjectEnv) -> std::path::PathBuf {
+    env.minimal_file()
+        .and_then(|file| file.file_path().cloned())
+        .unwrap_or_else(|| env.repo_dir().join(mfile::MFILE_NAME))
 }
 
 /// Rule 6 of the output guide: `min init` asks before it writes, and

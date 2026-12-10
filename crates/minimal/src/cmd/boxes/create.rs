@@ -2023,6 +2023,13 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
     }
 }
 
+/// The project a daily note is kept for: the root of the project that
+/// `dir` is in, the folder of its `minimal.toml`, or `dir` itself when no
+/// root is found.
+pub(crate) fn note_project_root(dir: &camino::Utf8Path) -> camino::Utf8PathBuf {
+    crate::resolve_upload_root_quiet(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
 /// The refusal the host gives a create of `name` when a box on the selected
 /// host visibly has it already (BOX-221), read before the start asks about
 /// a credential (#4006). The read starts no daemon, resumes no box and
@@ -7712,14 +7719,16 @@ pub(crate) fn check_project_with(
         // At a terminal the shell's first paint would hide the lines, and
         // the person has just answered, so they go to the log.
         // Off a terminal it prints once a day for the project (rule 2), and
-        // never before a box shell.
+        // never before a box shell. The note is kept by the project's root,
+        // the folder of its `minimal.toml`, so a start from a subfolder of
+        // the same project counts as the same project.
         let shown = !can_ask_approval
             && prompts == ProjectPrompts::Terminal
             && !args.attach
             && crate::human_output::DailyNotes::for_run(global).is_none_or(|notes| {
                 notes.first_today(
                     GITHUB_TOKEN_NOTE,
-                    project.as_std_path(),
+                    note_project_root(project).as_std_path(),
                     crate::human_output::today(),
                 )
             });

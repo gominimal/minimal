@@ -13281,6 +13281,7 @@ fn ending_target(host: &str) -> BoxAttachTarget {
         box_id: boxes::SessionId::parse_str("0199f000-0000-7000-8000-000000000001").unwrap(),
         name: Some("web".to_owned()),
         label: "web".to_owned(),
+        name_ambiguous: false,
     }
 }
 
@@ -13327,7 +13328,10 @@ async fn box_attach_reattaches_pty_box() {
             ending,
             AttachEnding {
                 code: 0,
-                notice: Some(detached_running_line(&target.ended_label()))
+                notice: Some(detached_running_line(
+                    &target.ended_label(),
+                    &target.step_label()
+                ))
             },
             "{address}: a detach ends with 0"
         );
@@ -14482,10 +14486,44 @@ async fn attach_ended_from_other_side_notice_exit254() {
         assert!(notice.contains("→ min box attach web    "), "{notice}");
     }
     assert_eq!(
-        crate::cmd::shell_exited_lines(crate::human_output::Style::plain(), "ux-proj"),
+        crate::cmd::shell_exited_lines(crate::human_output::Style::plain(), "ux-proj", "ux-proj"),
         "ux-proj exited with its shell. Its files are kept.\n\
          \x20 → min box attach ux-proj    start it again"
     );
+    // CodeRabbit on #4203: an attach that went by the id, to a box whose
+    // name boxes on two hosts have, names the box by its name and keeps
+    // the id in the command, as `min box wait`'s steps do.
+    let id = "0199f000-0000-7000-8000-000000000001";
+    let by_id = BoxAttachTarget {
+        label: id.to_owned(),
+        name_ambiguous: true,
+        ..ending_target("alpha")
+    };
+    assert_eq!(by_id.ended_label(), "web");
+    assert_eq!(by_id.step_label(), id);
+    let mut kept = ending_entry("exited");
+    kept.reason = Some("exit".to_owned());
+    kept.exit_code = Some(0);
+    let ending = attach_ending(&by_id, 0, &BoxAfterAttach::Listed(kept))
+        .expect("an ending")
+        .notice
+        .expect("a line");
+    assert!(
+        ending.starts_with("web exited with its shell.")
+            && ending.contains(&format!("→ min box attach {id}    ")),
+        "{ending}"
+    );
+    assert_eq!(
+        detached_running_line(&by_id.ended_label(), &by_id.step_label()),
+        format!(
+            "Detached from web, which is still running. Run min box attach {id} to go back into it."
+        )
+    );
+    let unique = BoxAttachTarget {
+        name_ambiguous: false,
+        ..by_id
+    };
+    assert_eq!(unique.step_label(), "web");
     // A stop whose entrypoint exited on its SIGTERM records the
     // entrypoint's own code. The daemon reports 0 for it, and it is still
     // a stop.
@@ -14752,7 +14790,10 @@ fn attach_ended_by_restart_names_restart_exit254() {
             box_attach_ending(&target, 0, &running, restarted),
             Ok(AttachEnding {
                 code: 0,
-                notice: Some(detached_running_line(&target.ended_label()))
+                notice: Some(detached_running_line(
+                    &target.ended_label(),
+                    &target.step_label()
+                ))
             })
         );
     }
@@ -17951,6 +17992,59 @@ fn box_wait_result_line_names_how_the_box_ended() {
         Err(BoxTimedOut::ended("web")),
     );
     assert_eq!(wait_result_line(tty, &timed_out, "web"), None);
+}
+
+// CodeRabbit on #4203: the GitHub-token note is kept once a day for the
+// project's root, so a start from a subfolder of the same project does not
+// print it a second time that day.
+#[test]
+fn daily_note_is_kept_by_the_project_root() {
+    let project = tempfile::tempdir().unwrap();
+    let root = camino::Utf8PathBuf::from_path_buf(project.path().canonicalize().unwrap()).unwrap();
+    std::fs::write(root.join(mfile::MFILE_NAME), b"[sessions.dev]\n").unwrap();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    assert_eq!(crate::cmd::note_project_root(&sub), root);
+    assert_eq!(crate::cmd::note_project_root(&root), root);
+
+    let state = tempfile::tempdir().unwrap();
+    let notes = crate::human_output::DailyNotes::in_dir(state.path());
+    let today = crate::human_output::today();
+    assert!(notes.first_today(
+        "github-token",
+        crate::cmd::note_project_root(&root).as_std_path(),
+        today
+    ));
+    assert!(
+        !notes.first_today(
+            "github-token",
+            crate::cmd::note_project_root(&sub).as_std_path(),
+            today
+        ),
+        "the subfolder is the same project"
+    );
+}
+
+// CodeRabbit on #4203: `min box logs -f` says each end of the followed
+// box, and a box that starts again and ends between two reads gets a line
+// for that end too. The count comes from the box's `exited` events.
+#[test]
+fn logs_follow_says_every_end_between_two_reads() {
+    let reasons = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    // The first read says the current end, when the record has ended.
+    assert_eq!(
+        crate::cmd::ends_to_say(None, &reasons(&["exit"]), Some("exited")),
+        ["exited"]
+    );
+    assert!(crate::cmd::ends_to_say(None, &reasons(&["exit"]), Some("running")).is_empty());
+    // A stop, then a start and an exit between two reads: both are said.
+    assert_eq!(
+        crate::cmd::ends_to_say(Some(1), &reasons(&["exit", "stopped", "exit"]), None),
+        ["stopped", "exited"]
+    );
+    // No new end, and a count the host lowered, say nothing.
+    assert!(crate::cmd::ends_to_say(Some(2), &reasons(&["exit", "exit"]), None).is_empty());
+    assert!(crate::cmd::ends_to_say(Some(3), &reasons(&["exit"]), None).is_empty());
 }
 
 // #4006: `min box logs -f` says when the followed box has ended. A
@@ -35357,6 +35451,55 @@ fn prune_dry_run_groups_by_project() {
             "\x1b[2m-v lists every box\x1b[0m",
         ]
     );
+}
+
+// CodeRabbit on #4203: `min init` off a terminal refuses before it plans,
+// so a run that cannot be answered clones no packages repository and loads
+// no graph. The refusal is exit 2 and names `--yes`.
+#[test]
+fn init_off_a_terminal_refuses_before_it_plans() {
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let global = GlobalArgs {
+        repo_dir: Some(project.path().to_path_buf()),
+        minimal_dir: Some(state.path().to_path_buf()),
+        no_input: true,
+        ..Default::default()
+    };
+    let config = cmd::build_config(&global).expect("the config builds");
+    let Err(error) = cmd::run_init_flow(config, false, false, false) else {
+        panic!("nothing can answer the question");
+    };
+    let refusal = error
+        .downcast_ref::<cmd::InitRefusal>()
+        .unwrap_or_else(|| panic!("the usage refusal: {error:#}"));
+    assert_eq!(refusal.code, 2);
+    assert!(refusal.message.contains("min init --yes"), "{refusal}");
+    // A clone writes a git repository, with its `HEAD`, under the state
+    // folder.
+    fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    files_under(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
+    }
+    let written = files_under(state.path());
+    assert!(
+        !written
+            .iter()
+            .any(|path| path.file_name().is_some_and(|name| name == "HEAD")),
+        "no checkout was made: {written:?}"
+    );
+    assert!(!project.path().join(mfile::MFILE_NAME).exists());
 }
 
 // #4006, rule 6: `min init` without a terminal, or with `--no-input`, does
