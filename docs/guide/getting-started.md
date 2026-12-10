@@ -25,7 +25,7 @@ You need two things:
 ## Install Minimal
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview/docs | sh
 ```
 
 The installer puts `min` on your PATH. Run `min --version` in a new shell to
