@@ -12497,13 +12497,13 @@ mod tests {
         let project = RunProject::new(
             "[tasks.build]\nexec = [\"make\"]\nnetwork = { mode = \"host_ip\" }\n\n\
              [tasks.build.secrets.GH_TOKEN]\nsource = \"broker\"\n\
-             scopes = [\"github:contents:read\"]\n",
+             scopes = [\"github:repo:acme/app:contents:ro\"]\n",
         );
         std::fs::write(
             project.config.path().join("minimal/user_policy.toml"),
             format!(
                 "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
-                 \"broker\", mode = \"user\", scopes = [\"github:contents:read\"] }}, \
+                 \"broker\", mode = \"user\", scopes = [\"github:repo:acme/app:contents:ro\"] }}, \
                  action = \"allow\" }}]\n",
                 project.root
             ),

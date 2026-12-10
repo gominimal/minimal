@@ -379,6 +379,7 @@ fn every_daemon_connection_is_classified() {
             // Not a product path, and not the daemon: the mint tests' own
             // connections to a test Box Egress Proxy's control socket.
             "tests.rs::a_failed_box_reply_forgets_the_box_again = ungated",
+            "tests.rs::a_narrowed_grant_seals_a_narrow_member = ungated",
             "tests.rs::a_refused_client_key_forgets_the_box_again = ungated",
             // The stale-socket test connects to a proxy control socket that
             // nothing serves, to read the refusal the mint gives for it.
@@ -23702,7 +23703,7 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     // A broker grant is a credentialed upstream: the proxy rows follow.
     let (_project, global) = spec_project(
         "[sessions.default.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
+         [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n",
     );
     let json = box_spec_text(
         &global,
@@ -23754,7 +23755,7 @@ async fn box_spec_path_form_renders_bep_rows() {
 
     let (_project, global) = spec_project(
         "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n",
     );
     // A `host_ip` box with no egress reaches every host. An `own_ip` box
     // with no egress is refused, as the start refuses it (BEP-008).
@@ -23836,7 +23837,7 @@ async fn box_spec_keeps_earlier_network_egress_beside_entry_egress() {
                 ] } }\n\n\
                 [sessions.default.secrets.GH_TOKEN]\n\
                 source = \"broker\"\n\
-                scopes = [\"github:full\"]\n";
+                scopes = [\"github:user-token\"]\n";
     let (project, global) = spec_project(file);
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
 
@@ -24190,7 +24191,7 @@ async fn box_spec_bare_reads_defaults_network_bep() {
     let (_project, global) = spec_project(
         "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
          [sessions.default]\npackages = [\"git\"]\n\n\
-         [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
+         [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n",
     );
     let bare = box_spec_text(&global, &["min", "box", "spec", "--network", "host_ip"])
         .await
@@ -24212,7 +24213,7 @@ async fn box_spec_bare_reads_defaults_network_bep() {
 async fn box_spec_bare_reads_defaults_network_bep_undecided_entry() {
     let (_project, global) = spec_project(
         "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n\n\
          [sessions.one]\npackages = [\"git\"]\n\n\
          [sessions.two]\npackages = [\"git\"]\n",
     );
@@ -24230,7 +24231,7 @@ async fn box_spec_bare_reads_defaults_network_bep_undecided_entry() {
 async fn box_spec_bare_reads_defaults_network_bep_top_level_undecided_entry() {
     let (_project, global) = spec_project(
         "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n\n\
          [sessions.one]\npackages = [\"git\"]\n\n\
          [sessions.two]\npackages = [\"git\"]\n",
     );
@@ -24250,7 +24251,7 @@ async fn box_spec_bare_reads_defaults_network_bep_top_level_undecided_entry() {
 async fn box_spec_bare_reads_defaults_network_bep_matches_start_projection() {
     let (project, global) = spec_project(
         "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n\n\
          [box_types.dev]\nextends = \"session\"\n\n\
          [box_types.dev.defaults.network.bep]\nsteering = \"dns\"\n\n\
          [sessions.one]\n\n\
@@ -24285,7 +24286,7 @@ async fn box_spec_bare_reads_defaults_network_bep_undecided_entry_own_ip_egress(
         "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
          [defaults.network.egress]\nallow_dns_hosts = [\"github.com\", \"api.github.com\", \
          \"uploads.github.com\", \"codeload.github.com\"]\n\n\
-         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:user-token\"]\n\n\
          [sessions.one]\npackages = [\"git\"]\n\n\
          [sessions.two]\npackages = [\"git\"]\n",
     );
@@ -30240,7 +30241,7 @@ fn run_spec(project: &std::path::Path, argv: &[&str]) -> serde_json_lenient::Val
 
 /// A task with one brokered secret, as #3650 reports it.
 const BROKER_TASK_FILE: &str = "[tasks.ci]\nexec = [\"true\"]\n\n\
-    [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:contents:read\"]\n";
+    [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:repo:acme/app:contents:ro\"]\n";
 
 // #3650, BOX-071: the spec of `min task run ci` carries the task's
 // expanded `[secrets]`, and its client digest equals the daemon's digest of
@@ -30255,7 +30256,7 @@ fn task_spec_carries_expanded_secrets() {
     assert_eq!(wire["secrets"]["GH_TOKEN"]["source"], "broker", "{wire}");
     assert_eq!(
         wire["secrets"]["GH_TOKEN"]["scopes"],
-        serde_json_lenient::json!(["github:contents:read"]),
+        serde_json_lenient::json!(["github:repo:acme/app:contents:ro"]),
         "{wire}"
     );
     let daemon =
@@ -30324,7 +30325,7 @@ fn task_run_create_requests_are_pinned() {
                 "io": { "pty_enabled": false },
                 "network": { "egress": null, "ingress": null, "mode": "host_ip" },
                 "secrets": {
-                    "GH_TOKEN": { "scopes": ["github:contents:read"], "source": "broker" }
+                    "GH_TOKEN": { "scopes": ["github:repo:acme/app:contents:ro"], "source": "broker" }
                 },
                 "v": 0
             }),
@@ -30759,7 +30760,7 @@ async fn task_run_with_another_lifetime_creates_no_box() {
 fn credentialed_task_setting(name: &str) -> String {
     format!(
         "[tasks.ci]\nexec = [\"true\"]\nenv_vars = {{ {name} = \"from-the-task\" }}\n\n\
-         [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:contents:read\"]\n"
+         [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:repo:acme/app:contents:ro\"]\n"
     )
 }
 
