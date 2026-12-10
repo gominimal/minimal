@@ -936,7 +936,7 @@ The closing card's status marks follow the CLI's output rules
 terminal and the glyph axis is on. The marks are a green `✓`, a red `✗` and a
 yellow `!`. The colour of a mark needs the attribute axis too. So `NO_COLOR`
 and `TERM=dumb` keep the mark and drop the colour. A piped or redirected card
-keeps the same words and drops the mark. Each line therefore says on its own
+keeps the same words and drops the mark. So each line says on its own
 what holds. Apart from the marks, the installer uses attributes only, like the CLI's
 prompt theme (`crates/minimal/src/theme.rs`) and the website.
 
@@ -945,12 +945,12 @@ per component. A row holds the component name in a fixed column, a verb
 (`downloading`, `installed`, `current`, `linked`, `kept`, `removed`, …), and
 an optional detail (a size, a `$HOME`-relative path). The target line prints
 above the table, and the path of the install record prints below it. On a
-terminal the installer writes the in-progress row over itself. A slow
-download thus narrates itself and still leaves one line behind. Elsewhere the
+terminal the installer writes the in-progress row over itself. So a slow
+download narrates itself and still leaves one line behind. Elsewhere the
 two halves are consecutive lines, which suit a log. Without `-v`, a terminal
 with the attribute axis on shows one progress line. The installer writes it
 over itself for each component and clears it when the loop ends. A pipe or a
-file gets no line for each component. Either way the first line of the
+file skips the lines for each component. Either way the first line of the
 closing card (R10.4) sums up the run. Output while a row or the progress line
 is open closes that line first, so no message lands mid-line. That output is a
 warning, the R5.5 prompt or a fatal error. Uninstall prints the same table,
@@ -973,9 +973,9 @@ advisory). An installer that ends on a filesystem path leaves a new user
 without a next step. The card names the version it installed. Under the
 version, each line prints only when its fact holds:
 
-- the time the run took, with the count of changed and current files;
-- the rc file that the run added a line to or updated (R9.2);
-- the shell completions (R9.3);
+- the time the run took, with the count of changed and current files
+- the rc file that the run added a line to or updated (R9.2)
+- the shell completions (R9.3)
 - each part of the host that `min finalize-install` still has to set up,
   and the offer to run it.
 
@@ -985,8 +985,8 @@ effect only in new shells. Those commands fail to resolve in this one, so the
 advisory belongs to the next step. A first install names `min init` and
 `min`. Any other run names `min ls` and `min`. The card ends with the update
 check's disclosure (R6.1b). The disclosure states only what the check of the
-installed version does. A failed install prints no card, and uninstall mode
-prints none either.
+installed version does. Only a successful install prints the card. A failed
+install and uninstall mode end without one.
 
 **R10.5**, **The card after an upgrade from 0.7.** When R5.7 finds a 0.7
 `min` on disk, the closing card shall also say that Minimal keeps the boxes
@@ -1008,10 +1008,10 @@ prints with `--skip-state-archive` too, without a copy. Only an upgrade from
 - **Test** (R10.5, `case_state_archive_on_upgrade_from_0_7`): an upgrade from
   0.7.3 says the boxes stay, with the place of the copy. It names `min ls`
   in place of `min init`, and the card is still the last block. An upgrade
-  within 0.8 prints no line about kept boxes.
+  within 0.8 leaves out the line about kept boxes.
 - **Test** (R10.2, R10.4, `case_install`): without `-v`, a fresh install
   prints the summary line of the card in place of the component rows and
-  the record path. A pipe gets no status mark. `-v` prints the table, the
+  the record path. A pipe gets the same lines without status marks. `-v` prints the table, the
   target and the record path, and the card still closes the run.
 - **Test** (R2.1a, `case_help_and_usage_errors`): `--help` and `-h` print
   the usage on stdout and exit 0 in either mode, with no fetch. An unknown
@@ -1020,7 +1020,7 @@ prints with `--skip-state-archive` too, without a copy. Only an upgrade from
 - **Not automated**: the harness always redirects its output, so it never
   sees the terminal-only behaviors. These are the attributes, the status
   marks and their colour, the progress line, the in-place row rewrite, and
-  the mark (R10.1–R10.3). A person checks them against a mock bucket before
+  the mark (R10.1 to R10.3). A person checks them against a mock bucket before
   release.
 
 ## Non-Goals
@@ -1292,8 +1292,8 @@ installed `min` lists, with its state and its project. A box without a name
 shows its short id. It then lists each tree that exists. The box list comes
 from `min box list --all`. That command starts the daemon of the host it
 selects, and on the VM provider that boots a VM. So the purge lists boxes
-only while every local host runs. When a host is stopped, one line names
-that host. When the installed `min` fails to list the boxes, one line says
+only while every local host runs. When a local host has stopped, one line
+names that host. When the installed `min` fails to list the boxes, one line says
 so. The trees follow either line. The purge deletes exactly the trees that
 it listed. It then asks on the terminal. `--yes` answers yes and asks
 nothing. With no terminal and no `--yes`, it refuses with exit 1 and names
