@@ -335,10 +335,11 @@ pub(crate) async fn assess_baseline_first(
             // counted, so the box is not read as clean (#4201).
             Err(VcsDecline::NoRepository)
                 if root.join(".git").exists()
-                    && delta
+                    && (delta
                         .start_tips
                         .as_ref()
-                        .is_some_and(|tips| !tips.is_empty()) =>
+                        .is_some_and(|tips| !tips.is_empty())
+                        || delta.start_refs.is_some()) =>
             {
                 Unread {
                     path: root.join(".git"),
@@ -472,9 +473,24 @@ async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> 
 /// [`vcs_at_risk`], with the reason when the VCS mode gives no answer.
 async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
     git_repository_at(root).await?;
-    let status = run_git(root, &["status", "--porcelain=v1", "-unormal"])
-        .await
-        .map_err(VcsDecline::GitFailed)?;
+    // `git status` hashes a changed file through its filter driver, a
+    // program the box's config names (#4201). Every driver the config
+    // defines is set to nothing for this command, and submodules, whose own
+    // config could name more, are not read.
+    let overrides = filters_off(root).await.map_err(VcsDecline::GitFailed)?;
+    let status = run_git_overriding(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-unormal",
+            "--ignore-submodules=all",
+        ],
+        None,
+        &overrides,
+    )
+    .await
+    .map_err(VcsDecline::GitFailed)?;
     let commits = unpushed_commits(root, &[]).await?;
     Ok(minimald_rpc::SessionDeltaResponse::Vcs {
         uncommitted: parse_porcelain(&status),
@@ -489,7 +505,8 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
 /// `None` when `root` has no `.git` directory, or reading it failed.
 fn ref_digest(root: &Path) -> Option<blake3::Hash> {
     let git_dir = root.join(".git");
-    if !git_dir.is_dir() {
+    // A `.git` folder with no `HEAD` is a marker, not a repository.
+    if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
         return None;
     }
     let mut files = vec![git_dir.join("HEAD"), git_dir.join("packed-refs")];
@@ -505,8 +522,13 @@ fn ref_digest(root: &Path) -> Option<blake3::Hash> {
     files.sort();
     let mut hasher = blake3::Hasher::new();
     for file in files {
-        let Ok(contents) = std::fs::read(&file) else {
-            continue;
+        let contents = match std::fs::read(&file) {
+            Ok(contents) => contents,
+            // `packed-refs` is often absent, and that is no failure.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // A ref that cannot be read cannot be compared: the refs count
+            // as moved (`refs_moved`).
+            Err(_) => return None,
         };
         let rel = file.strip_prefix(&git_dir).unwrap_or(&file);
         hasher.update(rel.as_os_str().as_encoded_bytes());
@@ -532,6 +554,48 @@ async fn refs_moved(root: &Path, start: Option<blake3::Hash>) -> bool {
         Some(start) => ref_digest_of(root).await != Some(start),
         None => false,
     }
+}
+
+/// Config that turns off every filter driver the repository at `root`
+/// defines, its includes read too: an empty `clean`, `smudge` and `process`
+/// for each, and `required` off, so git runs none of them. Reading the
+/// config starts no program.
+async fn filters_off(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let keys = match run_git(
+        root,
+        &[
+            "config",
+            "--name-only",
+            "--null",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process|required)$",
+        ],
+    )
+    .await
+    {
+        Ok(keys) => keys,
+        // Exit 1 with nothing on stderr: no key matched.
+        Err(why) if why == "git config failed" => String::new(),
+        Err(why) => return Err(why),
+    };
+    let mut drivers: Vec<&str> = keys
+        .split('\0')
+        .filter_map(|key| key.strip_prefix("filter.")?.rsplit_once('.'))
+        .map(|(driver, _)| driver)
+        .collect();
+    drivers.sort_unstable();
+    drivers.dedup();
+    Ok(drivers
+        .into_iter()
+        .flat_map(|driver| {
+            [
+                (format!("filter.{driver}.clean"), String::new()),
+                (format!("filter.{driver}.smudge"), String::new()),
+                (format!("filter.{driver}.process"), String::new()),
+                (format!("filter.{driver}.required"), "false".to_owned()),
+            ]
+        })
+        .collect())
 }
 
 /// The most commit subjects a report names; the count covers the rest.
@@ -685,6 +749,19 @@ async fn run_git_with_input(
     args: &[&str],
     input: Option<Vec<u8>>,
 ) -> Result<String, String> {
+    run_git_overriding(root, args, input, &[]).await
+}
+
+/// [`run_git_with_input`], with each of `overrides` set as config for this
+/// one command. They go in the environment (`GIT_CONFIG_COUNT`), where a
+/// key with any character in it reaches git as it is, and they outrank the
+/// repository's own config.
+async fn run_git_overriding(
+    root: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+    overrides: &[(String, String)],
+) -> Result<String, String> {
     let sub = args.first().copied().unwrap_or_default();
     let mut cmd = std::process::Command::new("git");
     cmd.args([
@@ -705,11 +782,16 @@ async fn run_git_with_input(
     .args(args)
     .env("GIT_NO_LAZY_FETCH", "1")
     .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_COUNT", overrides.len().to_string())
     .stdin(if input.is_some() {
         std::process::Stdio::piped()
     } else {
         std::process::Stdio::null()
     });
+    for (n, (key, value)) in overrides.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{n}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{n}"), value);
+    }
     let task = crate::traced::spawn_blocking(move || {
         let mut child = cmd
             .stdout(std::process::Stdio::piped())
@@ -1559,6 +1641,93 @@ mod tests {
         assert!(!fetched.exists(), "git ran the promisor remote's command");
     }
 
+    /// A filter driver the box's config names, through `.gitattributes` and
+    /// through a config file the repository includes, never runs when git
+    /// reads the status of a changed file (#4201).
+    #[tokio::test]
+    async fn git_status_runs_no_filter_driver_the_box_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let marks = tempfile::tempdir().unwrap();
+        let script = marks.path().join("filter.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch {}/ran-$1\ncat\n", marks.path().display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = script.to_str().unwrap();
+        write(
+            &root,
+            ".gitattributes",
+            "tracked.txt filter=x\nother.txt filter=y\n",
+        );
+        write(&root, "other.txt", "o1");
+        assert!(git_in(&root, &["add", "-A"]));
+        assert!(git_in(&root, &["commit", "-qm", "attributes"]));
+        assert!(git_in(
+            &root,
+            &["config", "filter.x.clean", &format!("{script} x-clean")]
+        ));
+        assert!(git_in(
+            &root,
+            &["config", "filter.x.process", &format!("{script} x-process")]
+        ));
+        // A driver that only an included config file defines.
+        let included = marks.path().join("included.cfg");
+        std::fs::write(
+            &included,
+            format!("[filter \"y\"]\n\tclean = {script} y-clean\n"),
+        )
+        .unwrap();
+        assert!(git_in(
+            &root,
+            &["config", "include.path", included.to_str().unwrap()]
+        ));
+        // Changed files, so git hashes them through the filter.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        write(&root, "tracked.txt", "v2");
+        write(&root, "other.txt", "o2");
+        assert!(vcs_at_risk(&root).await.is_some(), "git answers");
+        let ran: Vec<_> = std::fs::read_dir(marks.path())
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("ran-"))
+            .collect();
+        assert_eq!(ran, Vec::<String>::new(), "a filter driver ran");
+    }
+
+    /// A ref file that cannot be read gives no digest, so the refs count as
+    /// moved rather than as the same.
+    #[test]
+    fn an_unreadable_ref_gives_no_digest() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path();
+        assert!(ref_digest(root).is_some());
+        let main = root.join(".git/refs/heads/main");
+        std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read(&main).is_ok();
+        let digest = ref_digest(root);
+        std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if readable {
+            eprintln!("skipping: this user reads a file with no permissions");
+            return;
+        }
+        assert_eq!(digest, None);
+        // A `.git` with no HEAD is a marker, with no digest either.
+        let marker = tempfile::tempdir().unwrap();
+        std::fs::create_dir(marker.path().join(".git")).unwrap();
+        assert_eq!(ref_digest(marker.path()), None);
+    }
+
     /// A box that breaks its `.git` inside an enclosing repository: git
     /// answers for the enclosing one, and the box's commits cannot be
     /// counted, so the box is not read as clean (#4201).
@@ -1588,6 +1757,19 @@ mod tests {
             panic!("a broken .git is not clean");
         };
         assert_eq!(Path::new(&path), root.join(".git"));
+
+        // A box that started with a repository with no commit yet, so no
+        // tips: once its `.git` breaks, it is not clean either.
+        let empty = outer.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(git_in(&empty, &["init", "-q", "-b", "main"]));
+        let delta = DeltaSource::arm(empty.clone()).await.expect("a baseline");
+        assert_eq!(delta.start_tips.as_deref(), Some(&[][..]));
+        write(&empty, ".git/HEAD", "not a ref\n");
+        assert!(matches!(
+            assess_baseline_first(empty.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::Unchecked { .. }
+        ));
     }
 
     /// A baseline with no recorded tips (saved before they were recorded)
