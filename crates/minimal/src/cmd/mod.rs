@@ -38,7 +38,7 @@ pub mod types;
 // The Ctrl-C cleanup (`arm_activation_interrupt`) withdraws the row the
 // activation registered with the VM host daemon; the withdrawal lives with
 // the session commands, as does the host-kind rule its gate keys on.
-pub(crate) use box_verbs::{daemon_host_kind, vm_host_control_sock, withdraw_box_row};
+pub(crate) use box_verbs::{daemon_host_kind, shell_word, vm_host_control_sock, withdraw_box_row};
 // The `min box spec` render, for the in-process daemon tests.
 #[cfg(test)]
 pub(crate) use box_spec::box_spec_to;
@@ -89,6 +89,13 @@ pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
             .then(|| hosts::native_boxes_notice(cli.global_args.minimal_dir.as_deref()))
             .flatten()
     });
+    // Rule 2 of the output guide: a deprecation hint of `minimal.toml`
+    // prints once a day for a project, at most once a run, and never on a
+    // listing.
+    crate::human_output::install_hint_gate(
+        crate::human_output::DailyNotes::for_run(&cli.global_args),
+        is_listing(cli.command.as_ref()),
+    );
     // The verb and the outcome go on the root span (BCLI-033
     // observability), so one span tells what ran. `box_id` stays empty
     // until a command records the id it resolved, through
@@ -213,6 +220,13 @@ fn is_debug_helper(command: Option<&Command>) -> bool {
 #[cfg(not(debug_assertions))]
 fn is_debug_helper(_command: Option<&Command>) -> bool {
     false
+}
+
+/// Whether the run lists boxes, types, hosts or other things, where a
+/// deprecation hint of `minimal.toml` never prints.
+fn is_listing(command: Option<&Command>) -> bool {
+    let verb = command_verb(command);
+    verb == "ls" || verb.ends_with(" list")
 }
 
 /// The verb a run dispatches, as the user typed it (`box show`,
@@ -632,10 +646,10 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
         }),
         Some(Command::Add(args)) => cmd_add(&cli.global_args, args)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}")),
+            .map_err(crate::human_errors::from_mctx),
         Some(Command::Update(args)) => cmd_update(&cli.global_args, args)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}")),
+            .map_err(crate::human_errors::from_mctx),
         Some(Command::CompleteSessionStr(args)) => {
             completion::cmd_complete_session_str(&cli.global_args, args).await
         }

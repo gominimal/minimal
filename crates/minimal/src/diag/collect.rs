@@ -2019,6 +2019,7 @@ mod tests {
             provider: None,
             no_input: true,
             vm: None,
+            verbose: false,
         };
         let args = crate::diag::BugArgs {
             output: Some(PathBuf::from(out)),

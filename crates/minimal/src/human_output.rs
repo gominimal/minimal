@@ -172,17 +172,91 @@ impl Style {
         self.status(Status::Warning, text)
     }
 
-    /// Secondary text, dim where colour is on, plain otherwise.
+    /// The line a command prints as it starts a step that prints its own
+    /// output after it, such as a task: `▸ lint` on a terminal. Piped, the
+    /// mark becomes the word `Running`, so the line still says what it is.
     #[must_use]
-    pub fn dim(self, text: &str) -> String {
-        self.paint(DIM, text)
+    pub fn step(self, text: &str) -> String {
+        let text = escape_controls(text);
+        if self.symbols {
+            self.paint(DIM, &format!("▸ {text}"))
+        } else {
+            format!("Running {text}")
+        }
     }
 
-    /// A name a line is about, such as a project or a box, bold where
-    /// colour is on.
+    /// Secondary text, dim where colour is on, plain otherwise. Its
+    /// control characters are escaped, as in every line this module
+    /// renders.
+    #[must_use]
+    pub fn dim(self, text: &str) -> String {
+        self.paint(DIM, &escape_controls(text))
+    }
+
+    /// A name a result line is about, such as the box a start made: bold
+    /// where colour is on, plain otherwise.
     #[must_use]
     pub fn bold(self, text: &str) -> String {
-        self.paint(BOLD, text)
+        self.paint(BOLD, &escape_controls(text))
+    }
+
+    /// Text in the colour of `status`, with no symbol: the `!` of a
+    /// warning that a caller writes itself, or a word such as `nowhere
+    /// yet` that carries the state.
+    #[must_use]
+    pub fn tint(self, status: Status, text: &str) -> String {
+        self.paint(status.colour(), &escape_controls(text))
+    }
+
+    /// A status line whose symbol and words both take the status colour,
+    /// as a task's result does: `✗ fail exited with code 3`, red. Piped,
+    /// the words alone.
+    #[must_use]
+    pub fn status_line(self, status: Status, text: &str) -> String {
+        let text = escape_controls(text);
+        if self.symbols {
+            self.paint(status.colour(), &format!("{} {text}", status.symbol()))
+        } else {
+            text
+        }
+    }
+
+    /// A result line about one box (rule 1): the status symbol, `text`,
+    /// the box's name in bold, and `detail` dim after two spaces, such as
+    /// `✓ Started web  session · web.min.internal`. Every part is escaped.
+    #[must_use]
+    pub fn result(self, status: Status, text: &str, name: &str, detail: &str) -> String {
+        let mut line = if self.symbols {
+            format!(
+                "{} {} {}",
+                self.paint(status.colour(), status.symbol()),
+                escape_controls(text),
+                self.bold(name)
+            )
+        } else {
+            format!("{} {}", escape_controls(text), escape_controls(name))
+        };
+        if !detail.is_empty() {
+            line.push_str("  ");
+            line.push_str(&self.dim(detail));
+        }
+        line
+    }
+
+    /// Next steps after a result or a notice, each on its own line and
+    /// ending in a newline, the commands padded to one width.
+    #[must_use]
+    pub fn next_steps(self, steps: &[(String, String)]) -> String {
+        render_steps(self, steps)
+    }
+
+    /// One next step on its own line, after a result or a notice: `  →
+    /// <command>    <what it does>`, the description dim.
+    #[must_use]
+    pub fn next_step(self, command: &str, does: &str) -> String {
+        render_steps(self, &[(command.to_owned(), does.to_owned())])
+            .trim_end_matches('\n')
+            .to_owned()
     }
 
     /// A state that is well, such as a running box, green where colour is
@@ -288,8 +362,48 @@ pub fn marked(text: &str) -> String {
     out
 }
 
+/// The indent of a next step, a detail line of a problem and a line under
+/// a result.
+pub const INDENT: &str = "  ";
+
+/// The space between a next step's command and what it does.
+const STEP_GAP: &str = "    ";
+
+/// Next-step lines, each `  → <command>    <what it does>` and ending in a
+/// newline, the commands padded to one width so the descriptions line up.
+fn render_steps(style: Style, steps: &[(String, String)]) -> String {
+    let steps: Vec<(String, String)> = steps
+        .iter()
+        .map(|(command, does)| (escape_controls(command), escape_controls(does)))
+        .collect();
+    let width = steps
+        .iter()
+        .map(|(command, _)| command.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut text = String::new();
+    for (command, does) in &steps {
+        if does.is_empty() {
+            text.push_str(&format!("{INDENT}→ {command}\n"));
+        } else {
+            let pad = width.saturating_sub(command.chars().count());
+            text.push_str(&format!(
+                "{INDENT}→ {command}{}{STEP_GAP}{}\n",
+                " ".repeat(pad),
+                style.paint(DIM, does)
+            ));
+        }
+    }
+    text
+}
+
 /// The most next-step lines a [`Problem`] prints (rule 4).
 pub const MAX_NEXT_STEPS: usize = 2;
+
+/// The most next-step lines of a refusal whose remedies the architecture
+/// fixes, such as the held-name refusal: the verb back into the box that
+/// has the name, `min box rm` and `--name` (rule 4).
+pub const MAX_FIXED_STEPS: usize = 3;
 
 /// One next step: a command the person can paste, and what it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +419,14 @@ pub struct NextStep {
 pub struct Problem {
     message: String,
     next: Vec<NextStep>,
+    /// How many next steps it takes: [`MAX_NEXT_STEPS`], or
+    /// [`MAX_FIXED_STEPS`] for a refusal whose remedies the architecture
+    /// fixes ([`Problem::with_fixed_remedies`]).
+    limit: usize,
+    /// Lines that print as they are after the `error:` line, such as the
+    /// excerpt and caret of a TOML syntax error. Each is escaped on its
+    /// own, so the layout stays.
+    detail: Vec<String>,
 }
 
 impl Problem {
@@ -314,18 +436,38 @@ impl Problem {
         Self {
             message: message.into(),
             next: Vec::new(),
+            limit: MAX_NEXT_STEPS,
+            detail: Vec::new(),
         }
     }
 
-    /// Add a next step. The guide allows two: a third and later one is
-    /// left out, and debug builds stop on it so a test finds the call.
+    /// Lines that print after the `error:` line and before the next steps,
+    /// each on its own line with its control characters escaped.
+    #[must_use]
+    pub fn with_detail(mut self, lines: impl IntoIterator<Item = String>) -> Self {
+        self.detail.extend(lines);
+        self
+    }
+
+    /// A refusal whose remedies the architecture fixes, which may give
+    /// [`MAX_FIXED_STEPS`] next steps instead of [`MAX_NEXT_STEPS`].
+    #[must_use]
+    pub fn with_fixed_remedies(mut self) -> Self {
+        self.limit = MAX_FIXED_STEPS;
+        self
+    }
+
+    /// Add a next step. The guide allows two, or three for a refusal whose
+    /// remedies the architecture fixes: a step past the limit is left out,
+    /// and debug builds stop on it so a test finds the call.
     #[must_use]
     pub fn then(mut self, command: impl Into<String>, does: impl Into<String>) -> Self {
         debug_assert!(
-            self.next.len() < MAX_NEXT_STEPS,
-            "a problem gives at most {MAX_NEXT_STEPS} next steps"
+            self.next.len() < self.limit,
+            "a problem gives at most {} next steps",
+            self.limit
         );
-        if self.next.len() < MAX_NEXT_STEPS {
+        if self.next.len() < self.limit {
             self.next.push(NextStep {
                 command: command.into(),
                 does: does.into(),
@@ -344,29 +486,34 @@ impl Problem {
             style.paint(RED, "error:"),
             escape_controls(&self.message)
         );
+        for line in &self.detail {
+            text.push_str(&escape_controls(line));
+            text.push('\n');
+        }
         let steps: Vec<(String, String)> = self
             .next
             .iter()
-            .map(|step| (escape_controls(&step.command), escape_controls(&step.does)))
+            .map(|step| (step.command.clone(), step.does.clone()))
             .collect();
-        let width = steps
-            .iter()
-            .map(|(command, _)| command.chars().count())
-            .max()
-            .unwrap_or(0);
-        for (command, does) in &steps {
-            if does.is_empty() {
-                text.push_str(&format!("→ {command}\n"));
-            } else {
-                let pad = width.saturating_sub(command.chars().count());
-                text.push_str(&format!(
-                    "→ {command}{}  {}\n",
-                    " ".repeat(pad),
-                    style.dim(does)
-                ));
-            }
-        }
+        text.push_str(&render_steps(style, &steps));
         text
+    }
+}
+
+/// A path as a person reads it: under the home folder, `~/` and the rest,
+/// else the whole path.
+#[must_use]
+pub fn shown_path(path: &Path) -> String {
+    shown_path_under(path, std::env::home_dir().as_deref())
+}
+
+/// [`shown_path`] with `home` as the home folder.
+#[must_use]
+pub fn shown_path_under(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }
 
@@ -461,6 +608,116 @@ impl DailyNotes {
     }
 }
 
+/// What this run does with the deprecation hints of a `minimal.toml`
+/// (rule 2): print each at most once a run, and once a day for a project,
+/// or hold them all back.
+#[derive(Debug, Default)]
+struct HintState {
+    /// Where the days a hint printed are kept. `None`: no state directory,
+    /// so a hint prints on every run, still once a run.
+    notes: Option<DailyNotes>,
+    /// True on a listing and before an interactive shell: no hint prints,
+    /// and none is marked shown.
+    held: bool,
+    /// The hints this run already printed.
+    printed: std::collections::HashSet<String>,
+}
+
+static HINTS: std::sync::LazyLock<std::sync::Mutex<HintState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HintState::default()));
+
+/// Installs this run's gate over the hints of `minimal.toml`. `notes` keeps
+/// the days each hint printed. `held` holds every hint back for the whole
+/// run, as a listing does.
+pub fn install_hint_gate(notes: Option<DailyNotes>, held: bool) {
+    {
+        let mut state = HINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.notes = notes;
+        state.held = held;
+    }
+    mfile::set_hint_gate(hint_gate);
+    mfile::set_line_style(diagnostic_line);
+}
+
+/// Holds every hint back for the rest of the run: the command is about to
+/// hand the terminal to a box shell, whose first paint wipes the lines
+/// before it. A held hint is not marked shown, so a later command prints it.
+pub fn hold_hints() {
+    HINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .held = true;
+}
+
+/// How a `min` run shows a diagnostic line of `minimal.toml` on stderr
+/// (rule 7): a hint or a warning as a `!` line with the file under the
+/// home folder as `~`, and the `help:` line indented under it.
+fn diagnostic_line(line: &str) -> String {
+    diagnostic_line_in(Style::for_stderr(), std::env::home_dir().as_deref(), line)
+}
+
+/// [`diagnostic_line`] in `style`, with `home` as the home folder.
+pub(crate) fn diagnostic_line_in(style: Style, home: Option<&Path>, line: &str) -> String {
+    if let Some(help) = line.strip_prefix("help: ") {
+        return format!("{INDENT}{}", escape_controls(help));
+    }
+    let Some(rest) = line
+        .strip_prefix("warning: ")
+        .or_else(|| line.strip_prefix(mfile::HINT_PREFIX))
+    else {
+        return escape_controls(line);
+    };
+    if rest == mfile::legacy::LegacyTable::Session.hint() {
+        let (major, minor, patch) = mfile::legacy::REFUSING_RELEASE;
+        return style.warning(&format!(
+            "{} uses [session]; rename it to [defaults.session] before {major}.{minor}.{patch}.",
+            mfile::MFILE_NAME
+        ));
+    }
+    // A warning that opens with the file's path shows it under `~`.
+    let shown = match home {
+        Some(home) => {
+            let prefix = format!("{}/", home.display());
+            rest.strip_prefix(&prefix)
+                .map_or_else(|| rest.to_owned(), |tail| format!("~/{tail}"))
+        }
+        None => rest.to_owned(),
+    };
+    style.warning(&shown)
+}
+
+/// The [`mfile::HintGate`] of a `min` run.
+fn hint_gate(file: Option<&Path>, line: &str) -> bool {
+    let mut state = HINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let project = file
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let today = today();
+    hint_decision(&mut state, &project, line, today)
+}
+
+/// Whether `line` prints for `project` on `today`, and the marks that
+/// decision leaves.
+fn hint_decision(state: &mut HintState, project: &Path, line: &str, today: NaiveDate) -> bool {
+    if state.held {
+        tracing::info!(hint = line, "a minimal.toml hint was held back on this run");
+        return false;
+    }
+    if !state.printed.insert(line.to_owned()) {
+        return false;
+    }
+    match &state.notes {
+        Some(notes) => notes.first_today(line, project, today),
+        None => true,
+    }
+}
+
 /// `text` with each control character written as its escape (`\u{1b}`,
 /// `\n`), and every other character as it is. Every line this module
 /// renders goes through it, because a box name, a path or a project folder
@@ -515,7 +772,7 @@ mod tests {
         assert_eq!(
             rendered,
             "error: no box named web\\u{1b}[2J\\nfake\n\
-             → min box rm web\\u{1b}[2J\\nfake  remove\\nit\n"
+             \x20 → min box rm web\\u{1b}[2J\\nfake    remove\\nit\n"
         );
         assert!(!rendered.contains('\u{1b}'));
         assert_eq!(rendered.lines().count(), 2);
@@ -529,7 +786,14 @@ mod tests {
     fn temp_files_left(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .unwrap()
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            // An entry the listing cannot read fails the test: it could be
+            // a temp file left behind.
+            .map(|e| {
+                e.expect("a readable directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .filter(|n| n.starts_with(&format!(".{DAILY_NOTES_FILE}.")))
             .collect()
     }
@@ -615,20 +879,23 @@ mod tests {
 
     #[test]
     fn output_problem_has_one_error_line_and_at_most_two_next_steps() {
-        let bare = Problem::new("no minimal.toml in /home/dev/proj");
+        let bare = Problem::new("No minimal.toml in ~/proj or any folder above it.");
         assert_eq!(
             bare.render(Style::plain()),
-            "error: no minimal.toml in /home/dev/proj\n"
+            "error: No minimal.toml in ~/proj or any folder above it.\n"
         );
 
-        let problem = Problem::new("no minimal.toml in /home/dev/notes or a folder above it")
-            .then("min init", "create a minimal.toml here")
-            .then("min -C <dir> <args>", "use the project in <dir>");
+        let problem = Problem::new("The name web is taken by a stopped box.")
+            .then("min box attach web", "go back into it")
+            .then(
+                "min session start --name <new>",
+                "start another under a new name",
+            );
         assert_eq!(
             problem.render(Style::plain()),
-            "error: no minimal.toml in /home/dev/notes or a folder above it\n\
-             → min init             create a minimal.toml here\n\
-             → min -C <dir> <args>  use the project in <dir>\n"
+            "error: The name web is taken by a stopped box.\n\
+             \x20 → min box attach web                go back into it\n\
+             \x20 → min session start --name <new>    start another under a new name\n"
         );
         // NO_COLOR keeps the same bytes as piped.
         assert_eq!(
@@ -640,9 +907,127 @@ mod tests {
         let coloured = problem.render(Style::detect(true, env(&[])));
         assert_eq!(
             coloured,
-            "\x1b[31merror:\x1b[0m no minimal.toml in /home/dev/notes or a folder above it\n\
-             → min init             \x1b[2mcreate a minimal.toml here\x1b[0m\n\
-             → min -C <dir> <args>  \x1b[2muse the project in <dir>\x1b[0m\n"
+            "\x1b[31merror:\x1b[0m The name web is taken by a stopped box.\n\
+             \x20 → min box attach web                \x1b[2mgo back into it\x1b[0m\n\
+             \x20 → min session start --name <new>    \x1b[2mstart another under a new name\x1b[0m\n"
+        );
+    }
+
+    // #4006, rule 7: each mark and style renders its SGR code on a colour
+    // terminal: green 32, red 31, yellow 33, dim 2, bold 1. NO_COLOR keeps
+    // the marks with no SGR, and a pipe keeps neither.
+    #[test]
+    fn output_sgr_codes_on_a_terminal_marks_only_with_no_color_neither_piped() {
+        let tty = Style::detect(true, env(&[("TERM", "xterm-256color")]));
+        let result = tty.result(
+            Status::Success,
+            "Started",
+            "web",
+            "session · web.min.internal",
+        );
+        assert_eq!(
+            result,
+            "\x1b[32m✓\x1b[0m Started \x1b[1mweb\x1b[0m  \x1b[2msession · web.min.internal\x1b[0m"
+        );
+        assert_eq!(
+            tty.status_line(Status::Failure, "fail exited with code 3"),
+            "\x1b[31m✗ fail exited with code 3\x1b[0m"
+        );
+        assert_eq!(
+            tty.status_line(Status::Success, "w1 exited (code 0)"),
+            "\x1b[32m✓ w1 exited (code 0)\x1b[0m"
+        );
+        assert_eq!(tty.warning("a note"), "\x1b[33m!\x1b[0m a note");
+        assert_eq!(tty.step("fail"), "\x1b[2m▸ fail\x1b[0m");
+        assert_eq!(tty.bold("web"), "\x1b[1mweb\x1b[0m");
+        assert_eq!(
+            tty.next_step("min box attach web", "to go back"),
+            "  → min box attach web    \x1b[2mto go back\x1b[0m"
+        );
+
+        let no_colour = Style::detect(true, env(&[("NO_COLOR", "1")]));
+        let lines = [
+            no_colour.result(
+                Status::Success,
+                "Started",
+                "web",
+                "session · web.min.internal",
+            ),
+            no_colour.status_line(Status::Failure, "fail exited with code 3"),
+            no_colour.warning("a note"),
+            no_colour.step("fail"),
+            no_colour.next_step("min box attach web", "to go back"),
+        ];
+        assert_eq!(
+            lines,
+            [
+                "✓ Started web  session · web.min.internal",
+                "✗ fail exited with code 3",
+                "! a note",
+                "▸ fail",
+                "  → min box attach web    to go back",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.contains('\x1b')));
+
+        let piped = Style::detect(false, env(&[("TERM", "xterm-256color")]));
+        let lines = [
+            piped.result(
+                Status::Success,
+                "Started",
+                "web",
+                "session · web.min.internal",
+            ),
+            piped.status_line(Status::Failure, "fail exited with code 3"),
+            piped.warning("a note"),
+            piped.step("fail"),
+        ];
+        assert_eq!(
+            lines,
+            [
+                "Started web  session · web.min.internal",
+                "fail exited with code 3",
+                "a note",
+                "Running fail",
+            ]
+        );
+        for line in &lines {
+            assert!(!line.contains('\x1b'), "{line:?}");
+            for mark in ["✓", "✗", "!", "▸"] {
+                assert!(!line.contains(mark), "{line:?}");
+            }
+        }
+    }
+
+    // #4006: a diagnostic of minimal.toml prints as a `!` line, its path
+    // under `~`, and the help line indented under it.
+    #[test]
+    fn output_diagnostic_lines_are_warnings_with_the_home_as_tilde() {
+        let home = Path::new("/home/dev");
+        let tty = Style::detect(true, env(&[]));
+        assert_eq!(
+            diagnostic_line_in(
+                tty,
+                Some(home),
+                "warning: /home/dev/ux-proj/minimal.toml: unknown key mode (ignored)."
+            ),
+            "\x1b[33m!\x1b[0m ~/ux-proj/minimal.toml: unknown key mode (ignored)."
+        );
+        assert_eq!(
+            diagnostic_line_in(
+                tty,
+                Some(home),
+                &format!("help: {}", mfile::NEWER_RELEASE_HELP)
+            ),
+            "  If a newer Minimal wrote this file, check min --version."
+        );
+        assert_eq!(
+            diagnostic_line_in(
+                Style::plain(),
+                Some(home),
+                &format!("hint: {}", mfile::legacy::LegacyTable::Session.hint())
+            ),
+            "minimal.toml uses [session]; rename it to [defaults.session] before 0.9.0."
         );
     }
 
@@ -654,6 +1039,45 @@ mod tests {
             .then("b", "2")
             .then("c", "3");
         assert_eq!(problem.render(Style::plain()).matches('→').count(), 2);
+    }
+
+    #[test]
+    fn output_problem_detail_keeps_its_lines_and_escapes_each() {
+        let problem = Problem::new("minimal.toml: TOML parse error at line 2, column 5")
+            .with_detail([
+                "  |".to_owned(),
+                "2 | a = \u{1b}[2J".to_owned(),
+                "  |     ^".to_owned(),
+            ]);
+        assert_eq!(
+            problem.render(Style::plain()),
+            "error: minimal.toml: TOML parse error at line 2, column 5\n  |\n2 | a = \\u{1b}[2J\n  |     ^\n"
+        );
+    }
+
+    #[test]
+    fn output_problem_with_fixed_remedies_takes_a_third_step() {
+        let problem = Problem::new("The name web is taken by a running box.")
+            .with_fixed_remedies()
+            .then("min box attach web", "go back into it")
+            .then("min box rm --force web", "remove it and free the name")
+            .then(
+                "min box start web --name <name>",
+                "start it under another name",
+            );
+        assert_eq!(problem.render(Style::plain()).matches('→').count(), 3);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "at most 3 next steps")]
+    fn output_problem_with_fixed_remedies_refuses_a_fourth_step_in_debug() {
+        let _problem = Problem::new("x")
+            .with_fixed_remedies()
+            .then("a", "1")
+            .then("b", "2")
+            .then("c", "3")
+            .then("d", "4");
     }
 
     #[test]
@@ -687,6 +1111,65 @@ mod tests {
         let text = std::fs::read_to_string(notes.path()).unwrap();
         assert!(!text.contains("2026-12-09"), "{text}");
         assert!(text.contains("2026-12-10"), "{text}");
+    }
+
+    #[test]
+    fn output_dim_escapes_control_characters() {
+        for style in [Style::plain(), Style::detect(true, env(&[]))] {
+            let line = style.dim("\u{1b}[2J\n");
+            assert!(line.contains("\\u{1b}[2J\\n"), "{line:?}");
+            assert!(!line.contains('\n'), "{line:?}");
+            assert!(!line.contains("\u{1b}[2J"), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn output_hint_prints_once_a_run_and_once_a_day_and_never_when_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let web = Path::new("/home/dev/web");
+        let hint = "hint: Rename `[session]` to `[defaults.session]` in minimal.toml.";
+        let mut run = HintState {
+            notes: Some(DailyNotes::in_dir(dir.path())),
+            ..HintState::default()
+        };
+        assert!(hint_decision(&mut run, web, hint, day(9)));
+        // A second read of the file in the same run, even after a write
+        // changed it, prints nothing.
+        assert!(!hint_decision(&mut run, web, hint, day(9)));
+        // The next run on the same day prints nothing either.
+        let mut next = HintState {
+            notes: Some(DailyNotes::in_dir(dir.path())),
+            ..HintState::default()
+        };
+        assert!(!hint_decision(&mut next, web, hint, day(9)));
+        // A listing, or a start that attaches a shell, holds it back and
+        // does not mark it shown: the next day's first command prints it.
+        let mut held = HintState {
+            notes: Some(DailyNotes::in_dir(dir.path())),
+            held: true,
+            ..HintState::default()
+        };
+        assert!(!hint_decision(&mut held, web, hint, day(10)));
+        let mut later = HintState {
+            notes: Some(DailyNotes::in_dir(dir.path())),
+            ..HintState::default()
+        };
+        assert!(hint_decision(&mut later, web, hint, day(10)));
+        // With no state directory, a hint still prints once a run.
+        let mut stateless = HintState::default();
+        assert!(hint_decision(&mut stateless, web, hint, day(9)));
+        assert!(!hint_decision(&mut stateless, web, hint, day(9)));
+    }
+
+    #[test]
+    fn output_step_line_marks_the_step_on_a_terminal_only() {
+        let tty = Style::detect(true, env(&[("NO_COLOR", "1")]));
+        assert_eq!(tty.step("lint"), "▸ lint");
+        assert_eq!(
+            Style::detect(true, env(&[])).step("lint"),
+            "\x1b[2m▸ lint\x1b[0m"
+        );
+        assert_eq!(Style::plain().step("lint"), "Running lint");
     }
 
     #[test]

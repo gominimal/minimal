@@ -529,15 +529,15 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal create_request_carries_project_name_and_entry
 
-- **BCLI-081** WHERE a create verb does not attach this terminal to the box, WHEN the Box Host reports that the box took a number (BOX-221) THE SYSTEM SHALL print one line on stderr. The line SHALL name the name the box took and the name it did not get. Where a box on the host has that name and the caller holds Gatehouse `BoxRead` on it, the line SHALL say so, and name that box, its state and the verb that fits it: `min box attach <name>` for a box whose spec sets `pty_enabled`, `min box restart <name>` for one whose spec sets `lifetime = "until_stopped"`, else `min box logs <name>`. It SHALL also name `min box prune`, which removes stopped boxes.
-  <!-- optional-feature; the architecture's naming rule (gominimal/arch#186) announces a numbered box on stderr, and gominimal/arch#195 point 2 keeps that line off an interactive start (BCLI-082) -->
+- **BCLI-081** WHERE `min box start`, `min session start`, `min task run` or `min box run` does not attach this terminal to the box, WHEN the Box Host reports that the box took a number (BOX-221) THE SYSTEM SHALL say so on stderr: a start in its result line and the next-step lines under it, a run in a line and its next-step lines before the run's own lines. It SHALL name the name the box took and the name it did not get. Where a box on the host has that name and the caller holds Gatehouse `BoxRead` on it, it SHALL say so, and name that box's state and the verb that fits it: `min box attach <name>` for a box whose spec sets `pty_enabled`, `min box restart <name>` for one whose spec sets `lifetime = "until_stopped"`, else `min box logs <name>`. Where a box on the host has that name, it SHALL also name `min box prune`, which removes stopped boxes.
+  <!-- optional-feature; the architecture's naming rule (gominimal/arch#186, architecture.md line 412) announces a numbered box on stderr with `min box prune`, and line 414 makes `run` and `start` differ only in how the caller is connected. gominimal/arch#195 point 2 keeps that line off an interactive start (BCLI-082). The CLI output pass (#4006) folds a start's announcement into its result line. A reserved name and a name in the form of a box id belong to no box, so they name no `min box prune` -->
   tier:     T0
   verify:   cargo nextest run -p minimal unattached_create_numbered_prints_one_stderr_line
   - IF the derived name that the box did not get is one the form rule excludes THEN THE SYSTEM SHALL say so in the line, and name no box.
     <!-- unwanted; the architecture's naming rule: a reserved label or the form of a box id counts as taken, so the box of a project in a directory named `self` is `self-1` -->
     tier:   T0
     verify: cargo nextest run -p minimal unattached_create_numbered_excluded_name_names_no_box
-  - IF a numbered box's derived name is taken and the caller does not hold Gatehouse `BoxRead` on the box that has it THEN THE SYSTEM SHALL say in the line that the box took a number because the name is taken. The line SHALL still name the name the box took and `min box prune`, and name no other box, no state and no verb for the box that has the name.
+  - IF a numbered box's derived name is taken and the caller does not hold Gatehouse `BoxRead` on the box that has it THEN THE SYSTEM SHALL say in the line that the box took a number because the name is taken. The line SHALL still name the name the box took, and `min box prune` for the case that a stopped box has the name, and name no other box, no state and no verb for the box that has the name.
     <!-- unwanted; the architecture's shared-host rule, as for BCLI-069's refusal -->
     tier:   T0
     verify: cargo nextest run -p minimal unattached_create_numbered_without_box_read_names_no_box
@@ -617,7 +617,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p mfile boxes_task_entries_read_as_tasks
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
     verify: cargo nextest run -p minimal task_type_entry_default_without_action_is_refused_as_a_task
-    <!-- unwanted; `min init <entry> --type task` appends a `[boxes.<entry>]` entry with no action for the person to fill in, so the entry cannot fail the file's load -->
+    <!-- unwanted; an entry with no action, such as one written by hand, cannot fail the file's load. `min init <entry> --type task` appends a placeholder `echo` action for the person to replace (#4006) -->
 
 - **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to the boxes whose type is that type or a type whose built-in root is that type (BOX-059), `min session attach` included (BCLI-032).
   tier:     T0
@@ -770,7 +770,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal box_wait_exec_returns_exec_code
 
-- **BCLI-058** WHEN `min box rename <box> <name>` runs THE SYSTEM SHALL rename the box as BOX-010 defines. It SHALL report BOX-010's refusals in BOX-010's order: exit 3 when the new name breaks a rule of BOX-007, tested first, then exit 2 when a box on the host has the new name, in any state, naming that box where the caller holds Gatehouse `BoxRead` on it.
+- **BCLI-058** WHEN `min box rename <box> <name>` runs THE SYSTEM SHALL rename the box as BOX-010 defines. It SHALL report BOX-010's refusals in BOX-010's order: exit 2 when the new name breaks a rule of BOX-007, tested first, then exit 2 when a box on the host has the new name, in any state, naming that box where the caller holds Gatehouse `BoxRead` on it.
   tier:     T0
   verify:   cargo nextest run -p minimal box_rename_renames_as_box_010
   - IF `min box rename` is refused because the new name is taken and the caller does not hold Gatehouse `BoxRead` on the box that has it THEN THE SYSTEM SHALL say in the refusal only that the name is taken, and name no box, no state and no verb that goes back into it.

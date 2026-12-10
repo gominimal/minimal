@@ -943,6 +943,15 @@ pub(crate) fn named_host<'a>(hosts: &'a [LocalHost], name: &str) -> anyhow::Resu
     Err(LocalHostNotFound { message: msg }.into())
 }
 
+/// [`named_host`], for the `min` binary's tests of the error it gives.
+#[doc(hidden)]
+pub fn named_host_for_tests<'a>(
+    hosts: &'a [LocalHost],
+    name: &str,
+) -> anyhow::Result<&'a LocalHost> {
+    named_host(hosts, name)
+}
+
 /// `min host start` or `min host stop` of a name that no local host has.
 /// The run ends with exit 4 (`main.rs`), the architecture's code for a
 /// thing not found.
