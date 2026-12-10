@@ -352,7 +352,7 @@ pub(crate) async fn assess_baseline_first(
         // since the start, or that has no record of them, is not checked
         // rather than clean (#4179).
         if git_repository_at(&root).await.is_ok()
-            && has_submodules(&root).await
+            && submodules_in_use(&root).await
             && (delta.start_modules.is_none()
                 || modules_digest_of(&root).await != delta.start_modules)
         {
@@ -519,7 +519,7 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
     // program either. That leaves their work unseen, so a repository with a
     // submodule is not one this check can read: the box is not checked,
     // rather than clean (#4179).
-    if has_submodules(root).await {
+    if submodules_in_use(root).await {
         return Err(VcsDecline::GitFailed(
             "it has git submodules, which this check does not read".to_owned(),
         ));
@@ -550,6 +550,42 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
     })
 }
 
+/// The most bytes of one ref file the digests read: far above any real
+/// `packed-refs`, and a bound on a file the box made endless.
+const REF_FILE_MAX: u64 = 256 * 1024 * 1024;
+
+/// The bytes of the ref file at `path`, read as untrusted input: the box
+/// wrote it. `Ok(None)` when nothing is there. `Err` when it is not a
+/// regular file (a link, a FIFO, a device), is larger than
+/// [`REF_FILE_MAX`], or cannot be read: such a file cannot be compared.
+/// The open does not follow a link and does not wait on a FIFO.
+fn read_ref_file(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+        Ok(meta) if !meta.file_type().is_file() => return Err(()),
+        Ok(_) => {}
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| ())?;
+    if !file.metadata().map_err(|_| ())?.file_type().is_file() {
+        return Err(());
+    }
+    let mut contents = Vec::new();
+    file.take(REF_FILE_MAX + 1)
+        .read_to_end(&mut contents)
+        .map_err(|_| ())?;
+    if contents.len() as u64 > REF_FILE_MAX {
+        return Err(());
+    }
+    Ok(Some(contents))
+}
+
 /// A digest of the ref files of the repository at `root`, read without
 /// git: `.git/HEAD`, `.git/packed-refs` and every file under `.git/refs`,
 /// each with its path. A commit, a new branch or a moved HEAD changes it.
@@ -573,13 +609,11 @@ fn ref_digest(root: &Path) -> Option<blake3::Hash> {
     files.sort();
     let mut hasher = blake3::Hasher::new();
     for file in files {
-        let contents = match std::fs::read(&file) {
-            Ok(contents) => contents,
-            // `packed-refs` is often absent, and that is no failure.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            // A ref that cannot be read cannot be compared: the refs count
-            // as moved (`refs_moved`).
-            Err(_) => return None,
+        // `packed-refs` is often absent, and that is no failure. A ref that
+        // cannot be read safely cannot be compared: the refs count as moved
+        // (`refs_moved`).
+        let Some(contents) = read_ref_file(&file).ok()? else {
+            continue;
         };
         let rel = file.strip_prefix(&git_dir).unwrap_or(&file);
         hasher.update(rel.as_os_str().as_encoded_bytes());
@@ -592,12 +626,18 @@ fn ref_digest(root: &Path) -> Option<blake3::Hash> {
 
 /// A digest of the ref files of the submodules' git folders under
 /// `root/.git/modules`, read without git: each `HEAD`, `packed-refs` and
-/// file under a `refs` folder, with its path. `None` when there is no such
-/// folder, or reading it failed.
+/// file under a `refs` folder, with its path. With no such folder, as in
+/// a clone whose submodules were never initialised, it is the digest of no
+/// file, so an absent folder compares equal to an absent one. `None` when
+/// reading it failed.
 fn modules_digest(root: &Path) -> Option<blake3::Hash> {
     let modules = root.join(".git").join("modules");
-    if !modules.is_dir() {
-        return None;
+    match std::fs::symlink_metadata(&modules) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(blake3::Hasher::new().finalize());
+        }
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return None,
     }
     let mut files = Vec::new();
     for entry in WalkDir::new(&modules).follow_links(false) {
@@ -617,7 +657,7 @@ fn modules_digest(root: &Path) -> Option<blake3::Hash> {
     files.sort();
     let mut hasher = blake3::Hasher::new();
     for rel in files {
-        let contents = std::fs::read(modules.join(&rel)).ok()?;
+        let contents = read_ref_file(&modules.join(&rel)).ok()??;
         hasher.update(rel.as_os_str().as_encoded_bytes());
         hasher.update(&[0]);
         hasher.update(&(contents.len() as u64).to_le_bytes());
@@ -641,6 +681,28 @@ async fn has_submodules(root: &Path) -> bool {
     run_git(root, &["ls-files", "--format=%(objectmode)"])
         .await
         .map_or(true, |modes| modes.lines().any(|mode| mode == "160000"))
+}
+
+/// Whether a submodule of the repository at `root` has a repository of its
+/// own to hold work: `.git/modules` exists, or a submodule's path holds a
+/// `.git`. A submodule listed in the index but never initialised has none,
+/// and the status reads the rest as before. When git cannot list them, one
+/// is assumed, which errs toward a refusal.
+async fn submodules_in_use(root: &Path) -> bool {
+    if !has_submodules(root).await {
+        return false;
+    }
+    if std::fs::symlink_metadata(root.join(".git").join("modules")).is_ok() {
+        return true;
+    }
+    match run_git(root, &["ls-files", "-z", "--format=%(objectmode) %(path)"]).await {
+        Ok(entries) => entries.split('\0').any(|entry| {
+            entry
+                .strip_prefix("160000 ")
+                .is_some_and(|path| std::fs::symlink_metadata(root.join(path).join(".git")).is_ok())
+        }),
+        Err(_) => true,
+    }
 }
 
 /// [`ref_digest`] on the blocking pool, bounded by [`WALK_TIMEOUT`].
@@ -1986,6 +2048,117 @@ mod tests {
             panic!("a commit in a submodule is not clean");
         };
         assert_eq!(Path::new(&path), root.join(".git/modules"));
+    }
+
+    /// A submodule listed in the index but never initialised holds no work:
+    /// with a baseline it reads by the baseline, and with none the VCS
+    /// check answers, as for a repository with no submodule (#4179).
+    #[tokio::test]
+    async fn an_uninitialised_submodule_is_read_as_before() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let Some(sub) = repo() else { return };
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(sub.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout;
+        let head = String::from_utf8(head).unwrap();
+        // A gitlink in the index, as a clone without
+        // `--recurse-submodules` leaves it: no `.git/modules`, no `sub/.git`.
+        assert!(git_in(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},sub", head.trim())
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "gitlink"]));
+        assert!(has_submodules(&root).await);
+        assert!(!submodules_in_use(&root).await);
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() }
+        );
+        assert!(vcs_at_risk(&root).await.is_some(), "the VCS check answers");
+
+        // A submodule with a repository of its own in `sub/.git`, which the
+        // file walk reads, and no `.git/modules`: it is in use, its
+        // absent module folder compares equal to the start's, and
+        // untouched it reads by the baseline.
+        let Some(nested) = repo() else { return };
+        let root = nested.path().to_path_buf();
+        let inner = root.join("sub");
+        std::fs::create_dir(&inner).unwrap();
+        assert!(git_in(&inner, &["init", "-q", "-b", "main"]));
+        assert!(git_in(
+            &inner,
+            &["commit", "-q", "--allow-empty", "-m", "inner"]
+        ));
+        let inner_head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&inner)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout;
+        let inner_head = String::from_utf8(inner_head).unwrap();
+        assert!(git_in(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},sub", inner_head.trim())
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "gitlink"]));
+        assert!(submodules_in_use(&root).await);
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "an untouched submodule outside .git/modules reads by the baseline"
+        );
+    }
+
+    /// The ref files are the box's: a `packed-refs` that is a link to an
+    /// endless device or a FIFO is not read, and gives no digest, so the
+    /// refs count as moved (#4179).
+    #[test]
+    fn a_planted_ref_file_is_not_read() {
+        for plant in ["/dev/zero", "fifo"] {
+            let Some(dir) = repo() else {
+                eprintln!("skipping: git is not available");
+                return;
+            };
+            let root = dir.path();
+            assert!(ref_digest(root).is_some());
+            let packed = root.join(".git/packed-refs");
+            if plant == "fifo" {
+                nix::unistd::mkfifo(&packed, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            } else {
+                std::os::unix::fs::symlink(plant, &packed).unwrap();
+            }
+            let (done, read) = std::sync::mpsc::channel();
+            let at = root.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = done.send(ref_digest(&at));
+            });
+            assert_eq!(
+                read.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(None),
+                "{plant}: not read, and no digest"
+            );
+        }
     }
 
     /// A tracked file whose name is not UTF-8 does not stop the check: the
