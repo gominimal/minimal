@@ -91,8 +91,12 @@ enum ConfigAction {
         /// Number of virtual CPUs.
         #[arg(long)]
         vcpus: Option<u8>,
-        /// Guest RAM in MiB.
-        #[arg(long)]
+        /// Guest RAM as a whole number of GB or MB, such as 32GB or 512MB.
+        /// GB is 1024 MB and MB is 1024 * 1024 bytes.
+        #[arg(long, value_name = "SIZE", value_parser = minvmd::cmd::config::parse_ram_size)]
+        ram: Option<u32>,
+        /// Guest RAM in MiB: the older spelling of `--ram`, kept for scripts.
+        #[arg(long, hide = true, conflicts_with = "ram")]
         ram_mib: Option<u32>,
         /// Most connections one box can hold open to the Box Egress Proxy at once
         /// (1 to 1024).
@@ -189,9 +193,10 @@ fn dispatch(command: Command, root: tracing::Span) -> Result<i32> {
             ConfigAction::Show { json } => minvmd::cmd::config::run_show(json).map(|()| 0),
             ConfigAction::Set {
                 vcpus,
+                ram,
                 ram_mib,
                 bep_per_box_cap,
-            } => minvmd::cmd::config::run_set(vcpus, ram_mib, bep_per_box_cap).map(|()| 0),
+            } => minvmd::cmd::config::run_set(vcpus, ram.or(ram_mib), bep_per_box_cap).map(|()| 0),
         },
         Command::Stop => {
             // No stop line here (NET-055): the one-per-stop line belongs to

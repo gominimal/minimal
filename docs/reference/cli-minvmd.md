@@ -76,7 +76,7 @@ source. `--json` prints it as a JSON object.
 ### `config set`
 
 ```
-minvmd config set [--vcpus <N>] [--ram-mib <N>]
+minvmd config set [--vcpus <N>] [--ram <SIZE>]
 ```
 
 Checks and persists resource parameters, applied on the next boot.
@@ -84,7 +84,7 @@ Checks and persists resource parameters, applied on the next boot.
 | Flag | Description |
 |------|-------------|
 | `--vcpus <N>` | Number of virtual CPUs |
-| `--ram-mib <N>` | Guest RAM in MiB |
+| `--ram <SIZE>` | Guest RAM as a whole number with a `GB` or `MB` unit, such as `32GB` or `512MB`. `GB` is 1024 MB and `MB` is 1024 × 1024 bytes. |
 
 ### `stop`
 

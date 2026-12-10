@@ -5,7 +5,7 @@
 # harnesses do not cover.
 #
 # Also proves the #747 resource surface end-to-end against a real VM:
-# a persisted `config set --ram-mib` is consumed at boot (the running VM
+# a persisted `config set --ram` is consumed at boot (the running VM
 # reports that RAM, R2.5/R2.6), and `status --json` on a live VM carries
 # host-visible resource metrics (R9.1) — neither of which a unit test can
 # exercise, since they need a booted VMM process.
@@ -40,7 +40,7 @@ trap teardown EXIT
 # running is unambiguous proof the persisted config reached the VMM child at
 # boot rather than an env override or the default.
 echo "::group::config set + show (persist ram_mib for next boot)"
-minvmd config set --ram-mib 3072
+minvmd config set --ram 3GB
 minvmd config show --json > "$WORK/config.json"
 cat "$WORK/config.json"
 jq -e '.ram_mib == 3072 and .ram_mib_source == "config"' "$WORK/config.json"
