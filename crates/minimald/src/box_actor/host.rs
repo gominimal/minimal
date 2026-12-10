@@ -550,6 +550,62 @@ impl EntrypointBehindHookShell {
     }
 }
 
+/// Why an attach or an exec cannot start the command a box runs on its
+/// terminal (BOX-160) when the box has its own network address and holds a
+/// shell for its activate hooks. The attach prints it after the line that
+/// says it cannot attach, and the exec after the line that says its command
+/// did not start. It prints only when the VM host daemon does not confirm
+/// that the box's host-side row stands. A host that cannot be asked reads as
+/// no row, so a later attach or exec gets the same answer: no command
+/// changes it, and the text states the situation and stops, as
+/// [`ENTRYPOINT_BEHIND_HOOK_SHELL`] does.
+pub(crate) const COMMAND_BEHIND_HOOK_SHELL: &str = "The box has its own network address. \
+     The box's command must replace the shell that ran the project's activate hooks. \
+     The box's host did not confirm that the box keeps the address when that shell ends.";
+
+/// The refusal of an attach or an exec whose box's command on its terminal
+/// cannot replace the hook shell, as [`BoxActor::attach`] and
+/// [`BoxActor::ensure_host`] return it inside [`AttachError::SpawnFailed`].
+/// The attach and the exec find it by type and print
+/// [`COMMAND_BEHIND_HOOK_SHELL`] without the spawn-failure prefix. The
+/// attach fails closed, as a task run does ([`EntrypointBehindHookShell`]).
+#[derive(Debug)]
+pub(crate) struct CommandBehindHookShell;
+
+impl std::fmt::Display for CommandBehindHookShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(COMMAND_BEHIND_HOOK_SHELL)
+    }
+}
+
+impl std::error::Error for CommandBehindHookShell {}
+
+impl CommandBehindHookShell {
+    /// Whether `error` is this refusal.
+    pub(crate) fn is(error: &AttachError) -> bool {
+        matches!(error, AttachError::SpawnFailed(e) if Self::is_io(e))
+    }
+
+    /// Whether `error`, as [`exec_start_error`] hands it to an exec, is
+    /// this refusal.
+    pub(crate) fn is_io(error: &std::io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<CommandBehindHookShell>())
+    }
+}
+
+/// The error an exec that needed the box's host gets for a refused
+/// [`BoxActor::ensure_host`]. A [`CommandBehindHookShell`] keeps its type,
+/// so the exec finds it ([`CommandBehindHookShell::is_io`]) and its text
+/// carries no spawn-failure prefix. Any other refusal is its text.
+pub(crate) fn exec_start_error(error: AttachError) -> std::io::Error {
+    if CommandBehindHookShell::is(&error) {
+        return std::io::Error::other(CommandBehindHookShell);
+    }
+    std::io::Error::other(format!("{error}"))
+}
+
 /// Why a restart cannot start the command of a box that has its own
 /// network address and holds a shell for its activate hooks. The restart
 /// prints it after the line that says the box did not start again. A
@@ -599,11 +655,17 @@ pub(super) fn ends_with_entrypoint(spec: Option<&mfile::spec::BoxSpec>) -> bool 
 }
 
 /// The entry a box runs as its entrypoint and ends with (T43): the spec
-/// sets `lifetime = "until_complete"` and names an argv entrypoint. A task
-/// run relays such a box's entrypoint, and the daemon log names the entry
-/// when it returns. The settings decide it, never the Box Type's name.
+/// sets `lifetime = "until_complete"`, names an argv entrypoint and has no
+/// terminal, so the entrypoint runs on pipes. A task run relays such a
+/// box's entrypoint, and the daemon log names the entry when it returns.
+/// The settings decide it, never the Box Type's name.
+///
+/// A box whose argv runs on its terminal (BOX-160, a start's) is not one:
+/// no run relays it, it mounts no task patch, its failed setup keeps the
+/// sandbox's own status, and it ends as a shell's box ends.
 pub(crate) fn entry_run_as_entrypoint(spec: &mfile::spec::BoxSpec) -> Option<&str> {
     let runs = spec.lifetime == mfile::spec::Lifetime::UntilComplete
+        && !spec.pty_enabled
         && matches!(spec.entrypoint, mfile::spec::Entrypoint::Exec(_));
     runs.then_some(spec.entry.as_str())
 }
@@ -1176,6 +1238,16 @@ impl BoxActor {
         // Taken first, so a confirmation never outlives the launch it was
         // read for, whichever way that launch ends.
         let rejoins_row = std::mem::take(&mut self.relaunch_row_confirmed) && !for_hooks;
+        // BOX-245: a command on the terminal that an attach starts waits for
+        // that attach's binding as well as for the switch, so nothing it
+        // prints goes out before a client is there to read it. The attach
+        // opens its gate (`Self::mint_session_host`); a launch with no
+        // channel, as an exec's, opens it below as before.
+        let releases_at_attach =
+            progress.is_some() && !for_hooks && self.starts_command_on_terminal().await;
+        // This launch's host replaces the slot's, so no earlier hold stands:
+        // it is set again below when this host is the one held.
+        self.program_held_for_attach = false;
         let record = self.record.record().await.unwrap();
         let paths = self.paths().await;
         // Kept before the launcher consumes `attach_env`: the launch folds
@@ -1473,8 +1545,14 @@ impl BoxActor {
         // The box's lane is admitted, its cohort joined and its record
         // written: the program it runs can connect now (#4184). A host that
         // is already gone took the gate with it, and there is no program to
-        // start.
-        let _ = host.release_program().await;
+        // start. A command on the terminal that an attach starts is released
+        // by that attach, once its binding is in place
+        // (`Self::release_held_program`).
+        if releases_at_attach {
+            self.program_held_for_attach = true;
+        } else {
+            let _ = host.release_program().await;
+        }
         Ok((channel, (host, task)))
     }
 
@@ -1758,8 +1836,17 @@ impl BoxActor {
             // stands. That is asked before the hook shell ends: a row the
             // daemon does not confirm keeps the shell, and the run is
             // refused, so the box is never left rowless.
-            let replace =
-                entrypoint_run && self.host_origin == HostOrigin::Hooks && self.starts_argv().await;
+            //
+            // A box that runs a command on its terminal (BOX-160) replaces
+            // the hook shell for any caller, as an attach does: the command
+            // is the box's own first process, not a run's, and a kept shell
+            // would later start in its place.
+            let replace = self.host_origin == HostOrigin::Hooks
+                && if entrypoint_run {
+                    self.starts_argv().await
+                } else {
+                    self.starts_command_on_terminal().await
+                };
             let rejoins_row = replace && holds_host_row && {
                 let record = self
                     .record
@@ -1789,6 +1876,21 @@ impl BoxActor {
                 self.slot_holds_row = false;
                 self.relaunch_row_confirmed = rejoins_row;
             } else {
+                if replace && !entrypoint_run {
+                    // BOX-245: no run exists here. An exec (or a forward)
+                    // needed the box's host, and the box's command on its
+                    // terminal must replace the hook shell first.
+                    tracing::warn!(
+                        box_id = %self.record.id(),
+                        "refused the exec: the box runs a command on its terminal, which must \
+                         replace the hook-launched shell, and the VM host daemon did not \
+                         confirm the box's host-side row stands, so replacing the shell would \
+                         leave the box rowless"
+                    );
+                    return Err(AttachError::SpawnFailed(std::io::Error::other(
+                        CommandBehindHookShell,
+                    )));
+                }
                 if replace {
                     // The hook shell never exits (BOX-015), so a run that
                     // relayed it would wait for a task that never starts.
@@ -1813,6 +1915,10 @@ impl BoxActor {
                 // interactive attach would respawn it — killing a command
                 // that is still running.
                 self.host_origin = HostOrigin::Exec;
+                // BOX-245: a command on the terminal still held for an attach
+                // whose binding never came (the attach was refused busy)
+                // starts at this exec, as the first exec starts one.
+                self.release_held_program(&host).await;
                 return Ok(host);
             }
         }
@@ -2105,6 +2211,47 @@ impl BoxActor {
         )
     }
 
+    /// BOX-245: opens the program gate of the slot's host `host` when its
+    /// launch held it for an attach ([`Self::program_held_for_attach`]),
+    /// once. Every other host opened its gate at its launch and is sent
+    /// nothing, so an ordinary attach or exec, a box on pipes and a hook
+    /// shell make no extra round trip to their host. The send is bounded by
+    /// [`HOST_PROBE_TIMEOUT`]: a host whose mailbox stays full keeps its
+    /// hold for the next attach or exec to try again. A host whose loop has
+    /// ended answers at once with an error (its mailbox is closed), and its
+    /// gate went with it.
+    pub(super) async fn release_held_program(&mut self, host: &box_runtime::HostHandle) {
+        if !std::mem::take(&mut self.program_held_for_attach) {
+            return;
+        }
+        #[cfg(test)]
+        crate::box_actor::held_release_seam::note(*self.record.id());
+        if tokio::time::timeout(HOST_PROBE_TIMEOUT, host.release_program())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                box_id = %self.record.id(),
+                "the box's host did not take the release of its held command in time; \
+                 the next attach or exec releases it"
+            );
+            self.program_held_for_attach = true;
+        }
+    }
+
+    /// Whether a launch of this box that is not for hooks starts a command
+    /// on the box's terminal (BOX-160): the spec names an argv entrypoint
+    /// and sets `io.pty_enabled`, as a start's box of an entry with a run
+    /// command does. A task box's argv runs on pipes and is not one. A spec
+    /// that cannot be read says no.
+    pub(super) async fn starts_command_on_terminal(&mut self) -> bool {
+        let on_terminal = match self.held_spec().await {
+            Ok(Some(spec)) => spec.pty_enabled,
+            Ok(None) | Err(_) => false,
+        };
+        on_terminal && self.starts_argv().await
+    }
+
     pub(super) async fn mint_session_host(
         &mut self,
         session_hnd: BoxHandle,
@@ -2151,7 +2298,15 @@ impl BoxActor {
             .attach(channel, sz, box_runtime::ConnectionEnv::new(), session_keys)
             .await
         {
-            Ok(()) => Ok(()),
+            // BOX-245: the binding is in place, so a command on the terminal
+            // that the launch held for it starts now, and the client reads
+            // everything it prints. The host takes the release after the
+            // attach, in the order it was sent. Any other launch opened its
+            // gate itself, and its host is sent nothing.
+            Ok(()) => {
+                self.release_held_program(&launched.0).await;
+                Ok(())
+            }
             // The host's loop ended before the attach could be delivered.
             Err(box_runtime::HostAttachError::Closed(..)) => {
                 return Err(AttachError::SpawnFailed(spawn_failed_error(
@@ -2386,19 +2541,27 @@ const SHELL_HUP_AFTER: std::time::Duration = std::time::Duration::from_millis(50
 /// uses it too. gominimal/minimal#3741 removes the step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntrypointKind {
-    /// The box's login shell, a session's entrypoint.
+    /// The box's login shell, a session's entrypoint, or a program the entry
+    /// names on the box's terminal (BOX-160), which may be a shell itself.
     Shell,
-    /// A program the spec names, such as a task box's relay.
+    /// A program the spec names on pipes, such as a task box's relay.
     Program,
 }
 
 impl EntrypointKind {
     /// The kind of entrypoint a launch of `spec` starts. A box with no
-    /// stored spec starts its shell, as the launch does.
+    /// stored spec starts its shell, as the launch does. An argv on the
+    /// box's terminal stops as the shell does: it may be an interactive
+    /// shell, such as `bash --noprofile -l`, which ignores SIGTERM and ends
+    /// on SIGHUP, as when its terminal hangs up.
     pub(crate) fn of_spec(spec: Option<&mfile::spec::BoxSpec>) -> Self {
-        match spec.map(|spec| &spec.entrypoint) {
-            None | Some(mfile::spec::Entrypoint::Shell) => Self::Shell,
-            Some(mfile::spec::Entrypoint::Exec(_) | mfile::spec::Entrypoint::Unstartable) => {
+        let Some(spec) = spec else {
+            return Self::Shell;
+        };
+        match spec.entrypoint {
+            mfile::spec::Entrypoint::Shell => Self::Shell,
+            mfile::spec::Entrypoint::Exec(_) if spec.pty_enabled => Self::Shell,
+            mfile::spec::Entrypoint::Exec(_) | mfile::spec::Entrypoint::Unstartable => {
                 Self::Program
             }
         }
