@@ -259,7 +259,7 @@ fn command_verb(command: Option<&Command>) -> &'static str {
             BoxCommand::Logs(_) => "box logs",
         },
         Some(Command::Host(HostArgs { command })) => match command {
-            HostCommand::List => "host list",
+            HostCommand::List(_) => "host list",
             HostCommand::Show(_) => "host show",
             HostCommand::Stop(_) => "host stop",
         },
@@ -553,8 +553,8 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             },
         },
         Some(Command::Host(HostArgs { command })) => match command {
-            HostCommand::List => {
-                hosts::cmd_host_list(&cli.global_args, &mut std::io::stdout()).await
+            HostCommand::List(args) => {
+                hosts::cmd_host_list(&cli.global_args, &args, &mut std::io::stdout()).await
             }
             HostCommand::Show(args) => {
                 hosts::cmd_host_show(&cli.global_args, &args, &mut std::io::stdout()).await

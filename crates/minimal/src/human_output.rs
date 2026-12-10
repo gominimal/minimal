@@ -69,6 +69,7 @@ const GREEN: &str = "32";
 const RED: &str = "31";
 const YELLOW: &str = "33";
 const DIM: &str = "2";
+const BOLD: &str = "1";
 
 /// How the lines for one stream look: with or without the status symbols,
 /// with or without colour.
@@ -92,6 +93,15 @@ impl Style {
     #[must_use]
     pub fn for_stderr() -> Self {
         Self::detect(std::io::stderr().is_terminal(), |name| {
+            std::env::var_os(name)
+        })
+    }
+
+    /// The style for stdout, for the few result lines a command prints
+    /// there.
+    #[must_use]
+    pub fn for_stdout() -> Self {
+        Self::detect(std::io::stdout().is_terminal(), |name| {
             std::env::var_os(name)
         })
     }
@@ -167,6 +177,115 @@ impl Style {
     pub fn dim(self, text: &str) -> String {
         self.paint(DIM, text)
     }
+
+    /// A name a line is about, such as a project or a box, bold where
+    /// colour is on.
+    #[must_use]
+    pub fn bold(self, text: &str) -> String {
+        self.paint(BOLD, text)
+    }
+
+    /// A state that is well, such as a running box, green where colour is
+    /// on.
+    #[must_use]
+    pub fn good(self, text: &str) -> String {
+        self.paint(GREEN, text)
+    }
+
+    /// A state that failed, such as a non-zero exit, red where colour is
+    /// on.
+    #[must_use]
+    pub fn bad(self, text: &str) -> String {
+        self.paint(RED, text)
+    }
+
+    /// A state to look at, such as a secret sent nowhere yet, yellow where
+    /// colour is on.
+    #[must_use]
+    pub fn notice(self, text: &str) -> String {
+        self.paint(YELLOW, text)
+    }
+
+    /// `text` after a state mark: `● running` or `○ stopped` with symbols,
+    /// the words alone without them. The mark is `●` for a box or host
+    /// that runs and `○` for one that does not.
+    #[must_use]
+    pub fn marked(self, running: bool, text: &str) -> String {
+        if self.symbols {
+            format!("{} {text}", if running { "●" } else { "○" })
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// `text`, a cell already padded to its column, in `tone`.
+    #[must_use]
+    pub fn tone(self, tone: Tone, text: &str) -> String {
+        match tone {
+            Tone::Plain => text.to_owned(),
+            Tone::Good => self.good(text),
+            Tone::Bad => self.bad(text),
+            Tone::Notice => self.notice(text),
+            Tone::Dim => self.dim(text),
+        }
+    }
+}
+
+/// How a state or a value reads at a glance (rule 7): the colour it takes
+/// where colour is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// No colour.
+    Plain,
+    /// Green: running, or done well.
+    Good,
+    /// Red: failed.
+    Bad,
+    /// Yellow: something to look at.
+    Notice,
+    /// Dim: at rest, or secondary.
+    Dim,
+}
+
+impl Style {
+    /// A style with the given symbols and colour, for tests that render a
+    /// terminal, a `NO_COLOR` terminal or a pipe.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn forced(symbols: bool, colour: bool) -> Self {
+        Self { symbols, colour }
+    }
+}
+
+/// `text` with each SGR sequence the proposal's way, `{green}…{/green}`.
+#[cfg(test)]
+#[must_use]
+pub fn marked(text: &str) -> String {
+    let mut out = String::new();
+    let mut open: Vec<&str> = Vec::new();
+    let mut parts = text.split("\x1b[");
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let (code, rest) = part.split_once('m').expect("an SGR ends in m");
+        if code == "0" {
+            let name = open.pop().expect("a reset closes a colour");
+            out.push_str(&format!("{{/{name}}}"));
+        } else {
+            let name = match code {
+                "32" => "green",
+                "31" => "red",
+                "33" => "yellow",
+                "2" => "dim",
+                "1" => "bold",
+                other => panic!("an SGR code the guide does not use: {other}"),
+            };
+            open.push(name);
+            out.push_str(&format!("{{{name}}}"));
+        }
+        out.push_str(rest);
+    }
+    assert!(open.is_empty(), "every colour is reset: {text:?}");
+    out
 }
 
 /// The most next-step lines a [`Problem`] prints (rule 4).
