@@ -1510,9 +1510,11 @@ fi_picked_up="Running boxes pick this up on their next start."
 fi_needs_login="KVM group membership starts at your next login: log out and back in, or restart the daemon from a new login."
 
 # The harness bindir is never on the installer's PATH unless BIN_ON_PATH says
-# so, so every printed command names the installed `min` by its quoted path:
-# fi_min <home> is that spelling, fi_pointer <home> the file route built on it.
-fi_min()     { printf '"%s/bin/min"' "$1"; }
+# so, so every printed command names the installed `min` by its path (the
+# harness paths hold no character a shell reads, so min_word leaves them
+# unquoted): fi_min <home> is that spelling, fi_pointer <home> the file
+# route built on it.
+fi_min()     { printf '%s/bin/min' "$1"; }
 # shellcheck disable=SC2016 # the line is printed for the user to run, not expanded here
 fi_pointer() { printf '    f=$(mktemp) && %s finalize-install --show --script > "$f" && sudo sh "$f"' "$(fi_min "$1")"; }
 # fi_preview <home>: the line before the question that says how to read the
@@ -1660,6 +1662,34 @@ case_installer_prints_the_pointer_when_declined_or_without_tty() {
     # shellcheck disable=SC2016 # the line is printed for the user to run, not expanded here
     want_ok "with the bin dir on PATH the file route names min bare" \
         grep -qxF '    f=$(mktemp) && min finalize-install --show --script > "$f" && sudo sh "$f"' "$OUT"
+
+    # Another `min` earlier on PATH than the bin dir: a bare `min` in the
+    # card would preview that binary's root script while a yes runs the
+    # installed one. Every command the card shows for the step names the
+    # installed `min` by path: the preview, the question, the later line and
+    # the file route. The decoy never runs.
+    decoy="$root/decoy-bin"; mkdir -p "$decoy"
+    printf '#!/bin/sh\necho decoy-min-ran >>"%s/decoy.calls"\n' "$root" >"$decoy/min"
+    chmod +x "$decoy/min"
+    HF6D="$root/hf6d"; mkdir -p "$HF6D"
+    fi_summary "$HF6D"
+    EXTRA_BIN="$decoy"; BIN_ON_PATH=1; TTY_FILE="$root/tty-n"
+    run fi_decoy_declined "$HF6D"
+    TTY_FILE=
+    check 0 "$rc" "an install with a decoy min earlier on PATH exits 0"
+    want_ok "with a decoy min, the preview names the installed min" \
+        grep -qxF "$(fi_preview "$HF6D")" "$OUT"
+    want_ok "with a decoy min, the question names the installed min" \
+        grep -qF "  Run $(fi_min "$HF6D") $fi_prompt" "$OUT"
+    want_ok "with a decoy min, the later line names the installed min" \
+        grep -qF "$(fi_later "$HF6D")" "$OUT"
+    want_err "with a decoy min, no card command names min bare" \
+        grep -qE "(first: | run: |Run )min finalize-install" "$OUT"
+    run fi_decoy_notty "$HF6D"
+    EXTRA_BIN=; BIN_ON_PATH=
+    want_ok "with a decoy min, the file route names the installed min" \
+        grep -qxF "$(fi_pointer "$HF6D")" "$OUT"
+    want_err "the decoy min never runs" test -e "$root/decoy.calls"
 }
 
 case_installer_does_not_prompt_on_a_finished_host() {

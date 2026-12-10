@@ -3175,10 +3175,11 @@ offer_finalize_install() {
     "$bindir/min" finalize-install --show --script </dev/null \
         >"$_fi_script" 2>"$_fi_summary" || return 0
     grep -q '✗' "$_fi_summary" || return 0
-    case ":${PATH:-}:" in
-        *":$bindir:"*) _fi_min=min ;;
-        *)             _fi_min="\"$bindir/min\"" ;;
-    esac
+    # Every command the card shows for the step names the binary a yes runs,
+    # $bindir/min: bare `min` only when PATH resolves `min` to it (min_word).
+    # Another `min` earlier on PATH would otherwise preview its own root
+    # script, not the one that runs.
+    _fi_min="$(min_word)"
     # An upgrade that ships a new minzoned leaves the installed DNS service
     # on the old copy. The card calls that an update only when the probe's
     # script copies this release's minzoned, so the run the question offers
