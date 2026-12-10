@@ -302,25 +302,71 @@ fn check_dests_against(
     None
 }
 
-/// Checks that each of `srcs` in the box leads to a path in the box's copy
-/// of the project after links (BOX-196). `Some` is why the export is not
-/// copied.
-async fn check_sources<S: ExportSource>(source: &mut S, srcs: &[String]) -> Option<NotCopied> {
-    for src in srcs {
-        match source.resolve(src).await {
-            Ok(real) if in_box_project(&real) => {}
-            Ok(real) => {
-                tracing::info!(
-                    src = %src,
-                    resolved = %real,
-                    "a file export source leads outside /workbench"
-                );
-                return Some(NotCopied::LeadsOutsideBox);
-            }
+/// Whether the resolved path `real` in the box is at or below a folder
+/// whose name BOX-234 reads as `.git`, in the box's copy of the project.
+fn in_box_git_dir(real: &str) -> bool {
+    real.strip_prefix(BOX_PROJECT_DIR)
+        .unwrap_or(real)
+        .split('/')
+        .any(mfile::expand::is_git_dir_name)
+}
+
+/// Whether the resolved path `real` is `dir` or below it.
+fn at_or_below(real: &str, dir: &str) -> bool {
+    real == dir
+        || real
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Checks where each of `srcs` in the box leads after links, `root`, the
+/// export's own path, among them. Each leads to a path in the box's copy
+/// of the project (BOX-196) and never into a `.git` folder there. `root`
+/// does not lead to a folder that holds it, and every other source leads
+/// to `root`'s folder or below it, so a link is followed only inside the
+/// export's own tree (#4198). `Some` is why the export is not copied.
+async fn check_sources<S: ExportSource>(
+    source: &mut S,
+    root: &str,
+    srcs: &[String],
+) -> Option<NotCopied> {
+    let mut real_root = None;
+    for src in std::iter::once(root).chain(srcs.iter().map(String::as_str)) {
+        let real = match source.resolve(src).await {
+            Ok(real) => real,
             Err(ExportReadError::NotFound) => {
                 return Some(NotCopied::Failed(format!("{src} is no longer in the box")));
             }
             Err(ExportReadError::Failed(reason)) => return Some(NotCopied::Failed(reason)),
+        };
+        if !in_box_project(&real) {
+            tracing::info!(src = %src, resolved = %real, "a file export source leads outside /workbench");
+            return Some(NotCopied::LeadsOutsideBox);
+        }
+        if in_box_git_dir(&real) {
+            tracing::info!(src = %src, resolved = %real, "a file export source leads into a .git folder");
+            return Some(NotCopied::LeadsIntoGitDir);
+        }
+        match &real_root {
+            None => {
+                // The export's own path: a link in it may lead elsewhere in
+                // the project, but never to a folder that holds the path.
+                if real == BOX_PROJECT_DIR || at_or_below(root, &real) && real != root {
+                    tracing::info!(src = %src, resolved = %real, "a file export leads to a folder that holds it");
+                    return Some(NotCopied::LeadsAboveItself);
+                }
+                real_root = Some(real);
+            }
+            Some(real_root) if at_or_below(&real, real_root) => {}
+            Some(real_root) => {
+                tracing::info!(
+                    src = %src,
+                    resolved = %real,
+                    root = %real_root,
+                    "a file export source leads out of the export's own folder"
+                );
+                return Some(NotCopied::LeadsOutOfExport);
+            }
         }
     }
     None
@@ -485,9 +531,17 @@ async fn read_tree<S: ExportSource>(
                         );
                         continue;
                     }
+                    tree.dirs.push(child.clone());
+                    // A folder that a link places outside the export's own
+                    // tree, or in a `.git` folder, is not read: the check of
+                    // the sources refuses the export at it (#4198), and a
+                    // link to `/` would otherwise walk the whole box first.
+                    let root_real = ancestors.first().map(String::as_str).unwrap_or(root);
+                    if !at_or_below(&id, root_real) || in_box_git_dir(&id) {
+                        continue;
+                    }
                     let mut path = ancestors.clone();
                     path.push(id);
-                    tree.dirs.push(child.clone());
                     pending.push_back((child, path));
                 }
             }
@@ -761,6 +815,12 @@ enum NotCopied {
     /// A source in the box leads through a link outside `/workbench`
     /// (BOX-196).
     LeadsOutsideBox,
+    /// A file or folder inside a folder export leads through a link out of
+    /// the export's own folder (#4198).
+    LeadsOutOfExport,
+    /// The export's path leads through a link to a folder that holds it,
+    /// such as a link to `..` (#4198).
+    LeadsAboveItself,
     /// The box has nothing at the path.
     NotFound,
     /// A read or a write failed, with the reason.
@@ -782,6 +842,8 @@ impl NotCopied {
             }
             NotCopied::LeadsIntoGitDir => "it leads into a git folder",
             NotCopied::LeadsOutsideBox => "it leads outside the box's copy of the project",
+            NotCopied::LeadsOutOfExport => "a link in it leads outside it",
+            NotCopied::LeadsAboveItself => "it leads to a folder that holds it",
             NotCopied::NotFound => "it was not found in the box",
             NotCopied::Failed(reason) => reason.as_str(),
         };
@@ -831,7 +893,7 @@ async fn copy_one<S: ExportSource>(
     };
     match kind {
         ExportKind::File => {
-            if let Some(refused) = check_sources(source, std::slice::from_ref(&src)).await {
+            if let Some(refused) = check_sources(source, &src, &[]).await {
                 return Some(refused);
             }
             if let Some(refused) = check_dests(project_root, std::slice::from_ref(&dest)) {
@@ -877,11 +939,13 @@ async fn copy_one<S: ExportSource>(
             };
             // Every source and every destination is checked before the
             // first write, so a refused export writes nothing.
-            let srcs: Vec<String> = std::iter::once(src.clone())
-                .chain(tree.dirs.iter().map(|dir| format!("{src}/{dir}")))
+            let srcs: Vec<String> = tree
+                .dirs
+                .iter()
+                .map(|dir| format!("{src}/{dir}"))
                 .chain(tree.files.iter().map(|file| format!("{src}/{file}")))
                 .collect();
-            if let Some(refused) = check_sources(source, &srcs).await {
+            if let Some(refused) = check_sources(source, &src, &srcs).await {
                 return Some(refused);
             }
             let dests: Vec<std::path::PathBuf> = std::iter::once(dest.clone())
