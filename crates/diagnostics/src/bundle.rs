@@ -197,8 +197,7 @@ impl<W: BundleSink> BundleWriter<W> {
     /// [`add_file_tail`](Self::add_file_tail) for a telemetry spool file:
     /// each line goes through [`crate::redact::scrub_spool_line`] with
     /// `header_values` before the log scrub, so neither an exporter header
-    /// value nor a secret-shaped attribute's value reaches the bundle
-    /// (spec 25 TEL-044).
+    /// value nor a secret-shaped attribute's value reaches the bundle.
     pub async fn add_spool_tail(
         &mut self,
         path: &str,

@@ -242,7 +242,7 @@ impl Switches {
         // one, per-signal plain ones included: the plain names are ambient
         // (often another program's collector), so a plain
         // `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` must not take Minimal's
-        // traces away from `MINIMAL_OTEL_EXPORTER_OTLP_ENDPOINT` (TEL-004).
+        // traces away from `MINIMAL_OTEL_EXPORTER_OTLP_ENDPOINT`.
         // Within one family, the signal's own endpoint beats the base.
         let signal = |s: SignalSwitches| {
             let export = if !self.enabled() || s.off {
@@ -548,7 +548,7 @@ mod kani_proofs {
     /// A present `MINIMAL_`-prefixed endpoint is the one used, and a plain
     /// one only when no prefixed one is present for the signal, base or
     /// per-signal: a plain per-signal endpoint never beats a `MINIMAL_`
-    /// base (TEL-004).
+    /// base.
     #[kani::proof]
     fn a_prefixed_endpoint_wins() {
         let s: Switches = kani::any();

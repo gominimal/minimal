@@ -1,4 +1,4 @@
-//! The name a front-end puts on a create (BOX-163). A front-end invents no
+//! The name a front-end puts on a create. A front-end invents no
 //! name: the daemon names the box with its spec's `[box] name`, else its
 //! entry's name. The request carries a name only when the person typed one
 //! (`min session activate --name`, or the `min dash` form). Shared by the
@@ -13,8 +13,8 @@ pub fn request_name(typed: Option<&str>) -> Option<String> {
     typed.map(str::to_string)
 }
 
-/// The refusal of a create whose name another box has, in any state
-/// (BOX-007, BOX-163). It names the holder only when the daemon showed it.
+/// The refusal of a create whose name another box has, in any state.
+/// It names the holder only when the daemon showed it.
 pub fn held_name_refusal(error: &str) -> Option<HeldNameRefusal> {
     HeldNameRefusal::from_error(error)
 }

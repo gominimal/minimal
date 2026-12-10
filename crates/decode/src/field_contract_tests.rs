@@ -1,6 +1,6 @@
 //! `BuildSpec` declares `attrs | Attrs` and `needs | Needs` in
 //! `minimal.ncl`. These tests pin that both contracts hold however a
-//! package writes the field (inbox#1268): through `Layer::new_for_test` and
+//! package writes the field: through `Layer::new_for_test` and
 //! from a layer directory through `Layer::new`, with and without the
 //! package applying the contract itself. Each case loads a good value
 //! first, so a load error for another reason cannot pass for a refusal.

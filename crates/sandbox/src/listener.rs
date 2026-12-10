@@ -228,7 +228,7 @@ mod tests {
         (channel.0, channel.1, logged)
     }
 
-    // BCLI-010 (T62): a `run` request carries the caller's environment, so
+    // BCLI-010: a `run` request carries the caller's environment, so
     // the listener's trace log must not repeat it.
     #[test]
     fn listener_trace_leaves_out_the_run_environment() {
@@ -243,14 +243,14 @@ mod tests {
         assert!(!logged.contains("API_TOKEN"), "the trace leaked: {logged}");
     }
 
-    // BCLI-010 (T62): one non-UTF-8 byte in the request must not drop it.
+    // BCLI-010: one non-UTF-8 byte in the request must not drop it.
     #[test]
     fn listener_serves_a_request_with_a_non_utf8_value() {
         let (lines, _) = serve(b"run%/workbench\x1elint\x1eNAME=caf\xe9\r\n");
         assert_eq!(lines, ["run%/workbench\x1elint\x1eNAME=caf\u{fffd}"]);
     }
 
-    // BCLI-010 (T62): the channel learns which bytes were not valid UTF-8,
+    // BCLI-010: the channel learns which bytes were not valid UTF-8,
     // so it can refuse a declared `inherit` value or an argument that held
     // one. A valid line carries no raw bytes.
     #[test]

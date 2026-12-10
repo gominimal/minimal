@@ -25,7 +25,7 @@ pub use config::{
     Config, ConfigBuilder, ConfigError, DEFAULT_REMOTE_CACHE_BUCKET, TaskPatchPolicy,
 };
 mod env;
-// The hook a task run by name has its `[patches]` judged through (inbox#1128).
+// The hook a task run by name has its `[patches]` judged through.
 mod patch_hook;
 use graph::Error as GraphError;
 use graph::{BinProvider, BuildSpecRef, Graph, MaskingBinProvider, Transitives};
@@ -275,7 +275,7 @@ pub struct DaemonContext {
 pub struct Context {
     pub(crate) daemon: Arc<DaemonContext>,
     pub(crate) mfile: mfile::File,
-    /// The build boxes of the box this context builds for, if any (NET-155).
+    /// The build boxes of the box this context builds for, if any.
     /// Every package build the context starts runs in one of them. `None`
     /// for a context that builds outside any box.
     pub(crate) build_boxes: Option<Arc<dyn op::BuildBoxes>>,
@@ -285,12 +285,12 @@ pub struct Context {
     /// builds take their box from `build_boxes`, never from this leaf.
     pub(crate) classifier_leaf: Option<sandbox::config::ClassifierLeaf>,
     /// The workspace a box's `minimal.toml` edits and re-reads must stay
-    /// inside, for a context the daemon builds for a box (inbox#1245).
+    /// inside, for a context the daemon builds for a box.
     /// `None` for a context whose caller chose the project itself, as the
     /// host CLI does.
     pub(crate) mfile_edit_root: Option<PathBuf>,
     /// The project directory a task's durable state is keyed on, if not the
-    /// directory the mfile was read from (gominimal/minimal#1373). `None`
+    /// directory the mfile was read from. `None`
     /// keys it on the mfile's own directory.
     pub(crate) state_root: Option<PathBuf>,
 }
@@ -501,7 +501,7 @@ impl Context {
     }
 
     /// Runs every package build this context starts in one of `boxes`, the
-    /// build boxes of the box the builds run for (NET-155).
+    /// build boxes of the box the builds run for.
     #[must_use]
     pub fn with_build_boxes(mut self, boxes: Arc<dyn op::BuildBoxes>) -> Self {
         self.build_boxes = Some(boxes);
@@ -528,8 +528,8 @@ impl Context {
 
     /// Confines every edit this context makes to its `minimal.toml`, and
     /// every re-read of it ([`Self::cloned_reinit`]), to the directory
-    /// `root`, the workspace of the box the daemon built it for
-    /// (inbox#1245). The box controls that directory, so a link there must
+    /// `root`, the workspace of the box the daemon built it for.
+    /// The box controls that directory, so a link there must
     /// not carry the edit or the read to a file outside it; see
     /// [`mfile::File::edit_exclusively_within`] and
     /// [`mfile::File::from_dir_within`]. Build the context itself with
@@ -539,7 +539,7 @@ impl Context {
     }
 
     /// Keys every task's durable state on `dir` rather than on the
-    /// directory the mfile was read from (gominimal/minimal#1373). For a
+    /// directory the mfile was read from. For a
     /// daemon that parses every box's mfile from a tree laid out afresh
     /// each session, native or VM, and so has a stable host path to key on
     /// and no stable mfile directory.
@@ -914,7 +914,7 @@ impl Context {
     }
 
     /// The orchestrator this context builds `graph` with. It carries the
-    /// context's build boxes (NET-155), so every spec build it schedules for a
+    /// context's build boxes, so every spec build it schedules for a
     /// box runs in its own build box.
     async fn local_orchestrator(
         &self,
@@ -954,7 +954,7 @@ impl Context {
         };
 
         // Specs the remote index lists but whose artifact the store no longer
-        // has (a dangling hit, inbox#535). The planner trusts the index, so
+        // has (a dangling hit). The planner trusts the index, so
         // such a spec is planned as a cache fill with no build behind it; the
         // fill reports the miss and the graph is planned again with the spec
         // masked out of every cache, which makes it a build like any other
@@ -1285,9 +1285,9 @@ impl Context {
 
     /// `args` placed in this context's classifier leaf, if it has one. A task
     /// env made for a host-address box then runs in the leaf of its box, so
-    /// the box's egress verdict decides the task's connections (NET-079). The
+    /// the box's egress verdict decides the task's connections. The
     /// package builds the context starts run in build boxes, outside the
-    /// leaf (NET-155).
+    /// leaf.
     pub(crate) fn task_env_args<'a>(&self, args: EnvArgs<'a>) -> EnvArgs<'a> {
         EnvArgs {
             classifier_leaf: self.classifier_leaf.clone(),
@@ -1605,7 +1605,7 @@ fn same_value(a: &Value, b: &Value) -> bool {
 }
 
 /// Moves a top-level `[session]` table to `[defaults.session]`, with its
-/// keys and its inline form (BOX-050). Where `[defaults.session]` already
+/// keys and its inline form. Where `[defaults.session]` already
 /// exists, the keys merge as the reader merges them: an array takes the
 /// legacy items first, and any other key keeps the `[defaults.session]`
 /// value. Returns whether the document changed.
@@ -1845,7 +1845,7 @@ mod tests {
         ));
     }
 
-    /// gominimal/minimal#1373: a state root keys a task's durable state on
+    /// A state root keys a task's durable state on
     /// the project, not on where this daemon's copy of the mfile sits.
     /// Without one, the key stays the mfile's own directory.
     #[test]
@@ -2459,7 +2459,7 @@ mod tests {
         );
     }
 
-    /// inbox#1245: a context confined to a box's workspace refuses to edit a
+    /// A context confined to a box's workspace refuses to edit a
     /// `minimal.toml` that links out of it, and leaves both files as they
     /// were.
     #[test]

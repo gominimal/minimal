@@ -1211,7 +1211,7 @@ impl GraphBasedChecker for StandaloneTestCheck {
             let span = tracing::info_span!(parent: None, "check.standalone_tests", pkg = %pkg);
             span.follows_from(tracing::Span::current().id());
             // A root takes its own sampling decision: under an opted-out
-            // request it must record nothing, as the request does (TEL-045).
+            // request it must record nothing, as the request does.
             mlog::otel::inherit_opt_out(&span);
             result = tokio::task::spawn(tracing::Instrument::instrument(
                 async move {

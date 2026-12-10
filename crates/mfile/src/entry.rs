@@ -1,16 +1,16 @@
 //! Box entries: the named tables of `minimal.toml` that a box is created
 //! from.
 //!
-//! `[boxes.<name>]` is the general form. Each type-noun table is sugar for it
-//! (BOX-046): `[sessions.<name>]`, `[tasks.<name>]`, `[agents.<name>]` and
+//! `[boxes.<name>]` is the general form. Each type-noun table is sugar for it:
+//! `[sessions.<name>]`, `[tasks.<name>]`, `[agents.<name>]` and
 //! `[services.<name>]` read as `[boxes.<name>]` with `type` set to the
 //! noun's type. A sugar table can repeat that `type`, and any other `type`
 //! in it fails with exit 3. A `type` that is not a string fails with exit 3
 //! in every table. The entry keeps the table it came from, so a later step
-//! can refuse `[agents.*]` and `[services.*]` per entry (BOX-063).
+//! can refuse `[agents.*]` and `[services.*]` per entry.
 //!
 //! Every entry name must be DNS-safe, unique across the file, and not
-//! `self` (BOX-007, BOX-046). An entry that breaks a rule fails with
+//! `self`. An entry that breaks a rule fails with
 //! [`Error::InvalidEntryName`], which exits 3 and names the entry.
 
 use std::collections::BTreeMap;
@@ -91,9 +91,9 @@ pub struct BoxEntry {
     /// [`BoxEntry::box_type`] when it is known.
     pub body: toml::Table,
     /// Whether the file does not declare the entry: the implicit default
-    /// session entry (BOX-165) that [`implicit_default_entry`] gives.
+    /// session entry that [`implicit_default_entry`] gives.
     pub implicit: bool,
-    /// The built-in root of the entry's type (BOX-059): the type itself for
+    /// The built-in root of the entry's type: the type itself for
     /// a built-in type, else the built-in type that a project type reaches
     /// through the `extends` chain of the file's `[box_types]`. `None` when
     /// the type does not resolve, and [`BoxEntry::type_error`] then says
@@ -119,7 +119,7 @@ impl BoxEntry {
             .find(|key| self.body.contains_key(*key))
     }
 
-    /// Whether the entry's own table sets a run command (BOX-160).
+    /// Whether the entry's own table sets a run command.
     #[must_use]
     pub fn sets_run_command(&self) -> bool {
         self.run_command_key().is_some()
@@ -130,7 +130,7 @@ impl BoxEntry {
 pub const DEFAULT_ENTRY_NAME: &str = "default";
 
 /// The implicit `[sessions.default]` entry of a project, when the project
-/// needs one (BOX-165).
+/// needs one.
 ///
 /// A project needs one when none of `entries` has the type `session` or a
 /// type whose built-in root is `session`, and no entry is named `default`.
@@ -210,7 +210,7 @@ pub fn read_entries(bytes: &[u8]) -> Result<Vec<BoxEntry>, Error> {
     // Each entry's built-in root, or why it has none. A broken
     // `[box_types]` fails every entry of a type that is not built in with
     // its first error. The read never refuses for it: a start of such an
-    // entry refuses with that error (BOX-059).
+    // entry refuses with that error.
     let doc: toml::Table = toml::from_slice(bytes).map_err(Error::Format)?;
     let roots = crate::box_types::EntryRoots::from_file(&doc);
     let mut seen: BTreeMap<String, EntryTable> = BTreeMap::new();
@@ -458,7 +458,7 @@ mod tests {
 
     // BOX-059: each entry carries its type's built-in root, a project Box
     // Type's through its `extends` chain, so a start can pick the verb's
-    // entries by root (gominimal/minimal#3990).
+    // entries by root.
     #[test]
     fn read_entries_resolves_each_entry_root() {
         let entries = read_entries(

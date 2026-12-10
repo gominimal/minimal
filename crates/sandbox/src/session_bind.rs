@@ -1,5 +1,5 @@
 //! Patches in a session's home and workbench, bound through handles that no
-//! later rename or link swap can redirect (inbox#1152).
+//! later rename or link swap can redirect.
 //!
 //! A box owns its session home and its workbench (the session's two trees),
 //! so code it runs can turn any path in them into a symbolic link at any
@@ -1143,7 +1143,7 @@ mod tests {
         );
     }
 
-    /// The race itself (inbox#1152): the box swaps the patch path for a link
+    /// The race itself: the box swaps the patch path for a link
     /// out of the home after the resolve and before the bind. The handle
     /// still holds the directory that was there, so the bind made from it
     /// cannot reach the link's target.

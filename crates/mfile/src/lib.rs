@@ -347,7 +347,7 @@ impl EnvPatches {
     /// not necessarily the running process's: `minimald` is pid 1 inside the
     /// guest with `HOME=/`, and expanding against that put package-declared
     /// files such as `~/.claude.json` at the root of a read-only rootfs,
-    /// where creating them fails with `EROFS` (#1204). A `~/` path with no
+    /// where creating them fails with `EROFS`. A `~/` path with no
     /// usable home is an error here rather than a write into `/`.
     ///
     /// Mappings come back in a deterministic order — directories then files,
@@ -408,7 +408,7 @@ impl EnvPatches {
     /// string. `/`, `//` and `/.` all denote the filesystem root, so a
     /// string-exact `home != "/"` check passes the latter two straight
     /// through and reconstitutes the very `/.claude.json` this guard exists
-    /// to prevent (#1204). Normalizing also collapses duplicate separators
+    /// to prevent. Normalizing also collapses duplicate separators
     /// and trailing `/` and `/.` segments, so `/home/dev/`, `/home//dev` and
     /// `/home/dev/.` all expand identically.
     fn usable_home(home: &Path) -> Option<PathBuf> {
@@ -430,7 +430,7 @@ pub struct Defaults {
     #[serde(default)]
     pub profile: Option<String>,
     /// The project-wide `state_key` of `[defaults]`: every box that sets
-    /// no key of its own, in no more specific layer, takes it (BOX-051).
+    /// no key of its own, in no more specific layer, takes it.
     #[serde(default)]
     pub state_key: Option<String>,
     /// The `state_key` of `[defaults.task]`, which a task takes over
@@ -511,12 +511,12 @@ impl Eq for Stack {}
 /// on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&1 || true" }
 /// ```
 ///
-/// The variables are one `env_vars` table (BOX-205). A name in it that is
+/// The variables are one `env_vars` table. A name in it that is
 /// strict POSIX (`[A-Z_][A-Z0-9_]*`) reads into [`Session::vars`], and any
 /// other name the kernel accepts into [`Session::vars_lenient`]. The
-/// expansion refuses a name that is not POSIX-shaped (BOX-207), so reading
+/// expansion refuses a name that is not POSIX-shaped, so reading
 /// one here does not fail the file. A `vars` or `vars_lenient` key stays
-/// in [`Session::extra`], where the expansion refuses it (BOX-206).
+/// in [`Session::extra`], where the expansion refuses it.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(from = "SessionTable", into = "SessionTable")]
 pub struct Session {
@@ -539,7 +539,7 @@ pub struct Session {
     /// variable each one lands in. A project cannot set
     /// `acknowledge_full_breadth_unenrolled` here: the reader ignores it with
     /// a warning, because only the client configuration accepts full
-    /// breadth (BEP-057).
+    /// breadth.
     pub secrets: boxes::core::bep::SecretGrants,
 
     /// Any fields which are not understood by this version of minimal.
@@ -584,7 +584,7 @@ impl From<SessionTable> for Session {
                 }
                 Err(_) => match LenientVarEntry::try_new(name.as_str(), value) {
                     Ok(entry) => vars_lenient.push(entry),
-                    // The expansion refuses the name (BOX-207). The session
+                    // The expansion refuses the name. The session
                     // has no place to keep it.
                     Err(_) => tracing::debug!(
                         rule = "BOX-207",
@@ -1067,7 +1067,7 @@ pub struct File {
     #[serde(default)]
     pub tasks: BTreeMap<String, Task>,
     /// The task entries the file declares as `[boxes.<name>]`: each entry
-    /// whose type's built-in root is `task` (BOX-059, BOX-063), read as a
+    /// whose type's built-in root is `task`, read as a
     /// task. A project Box Type that extends `task` is one such type.
     /// [`File::task`] and [`File::iter_tasks`] read them beside
     /// [`File::tasks`]. They stay out of that map, so a serialized file
@@ -1136,7 +1136,7 @@ pub struct File {
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Project {
     /// `[project] name`: the project name a box with no name of its own is
-    /// named from (BOX-214). It must be a DNS label (BOX-216).
+    /// named from. It must be a DNS label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Keys of `[project]` that this version does not know, such as a
@@ -1149,8 +1149,8 @@ pub struct Project {
 /// An entry's unknown fields, in key order, less the ones a box spec reads.
 ///
 /// `[session]`, `[defaults.session]` and a task keep every spec key they
-/// do not model among their unknown fields, and the expansion reads them
-/// (BOX-049, BOX-076), so none is reported as unknown. A key that is not
+/// do not model among their unknown fields, and the expansion reads them,
+/// so none is reported as unknown. A key that is not
 /// a spec key is.
 ///
 /// An entry's `network` table is read by the minimal crate's task reader.
@@ -1159,7 +1159,7 @@ pub struct Project {
 /// (`quic443`, `bep`, `ingress`, …), which a task box does not apply. The
 /// sub-keys are not checked here: which ones a box reads differs per box
 /// type, and the minimal crate owns that knowledge. That refusal is
-/// interim (#3671): it goes when a task box applies those sub-keys.
+/// interim: it goes when a task box applies those sub-keys.
 fn unknown_entry_keys(extra: &HashMap<String, toml::Value>) -> Vec<&str> {
     let mut keys: Vec<&str> = extra
         .keys()
@@ -1407,7 +1407,7 @@ fn refuse_state_key(entry: String, key: &str) -> Result<(), Error> {
     })
 }
 
-/// Whether a load refuses a task that sets `interactive = true` (BOX-054),
+/// Whether a load refuses a task that sets `interactive = true`,
 /// a `state_key` that is not one directory name, and a task that sets
 /// `cmdcmd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1473,10 +1473,10 @@ impl Reader<'_> {
 }
 
 /// The task entries of a `minimal.toml` declared as `[boxes.<name>]`: each
-/// entry whose type's built-in root is `task` (BOX-059), a project Box Type
-/// that extends `task` included, read as a task (BOX-063), and each entry
-/// whose root is `box` and that sets an action key (BOX-160). A
-/// `[tasks.<name>]` entry is sugar for `type = "task"` (BOX-046), and the
+/// entry whose type's built-in root is `task`, a project Box Type
+/// that extends `task` included, read as a task, and each entry
+/// whose root is `box` and that sets an action key. A
+/// `[tasks.<name>]` entry is sugar for `type = "task"`, and the
 /// file's own [`File::tasks`] holds it.
 ///
 /// Why a `[boxes.<name>]` entry whose type's built-in root is `task` is no
@@ -1541,7 +1541,7 @@ fn without_removed_tasks(bytes: &[u8]) -> Option<String> {
     toml::to_string(&doc).ok()
 }
 
-/// Refuses a project file that declares `[box_types.box]` (BOX-046). `box`
+/// Refuses a project file that declares `[box_types.box]`. `box`
 /// is the reserved name of the type of every `[boxes.<name>]` entry that
 /// sets no `type`, so the table would change what `type = "box"` means. A
 /// file that is not TOML passes here, for the parse to refuse it.
@@ -1647,7 +1647,7 @@ impl File {
     /// link table must set and where the bad table is, instead of quoting
     /// serde's internal enum name.
     ///
-    /// It then reads the legacy tables (BOX-050, BOX-052) and
+    /// It then reads the legacy tables and
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
     /// With [`TaskCheck::Refuse`] it refuses a `[tasks.<name>]` table that
     /// sets `cmdcmd`. The package graph never runs a layer's tasks, so a
@@ -1679,8 +1679,8 @@ impl File {
     }
 
     /// Deserializes `minimal.toml` bytes with each layer's 0.7 `vars` and
-    /// `vars_lenient` read as its `env_vars`, and returns one hint for each
-    /// (BOX-206). A file that sets neither deserializes as it is, so its
+    /// `vars_lenient` read as its `env_vars`, and returns one hint for each.
+    /// A file that sets neither deserializes as it is, so its
     /// errors keep their place in the file. A file that sets one and does
     /// not deserialize gets the error of its own bytes, so a bad link table
     /// keeps its line and table ([`Error::LinkConfig`]).
@@ -1948,8 +1948,8 @@ impl File {
     }
 
     /// Loads the minimal file from `dir` as the package graph reads a
-    /// layer: [`Self::from_dir`] without the interactive-task refusal
-    /// (BOX-054), the refusal of a `state_key` that is not one directory
+    /// layer: [`Self::from_dir`] without the interactive-task refusal,
+    /// the refusal of a `state_key` that is not one directory
     /// name, and the refusal of a task that sets `cmdcmd`. The graph reads
     /// only a layer's `[upstream]`, `[params]` and `[stdlib]`, and never runs
     /// its tasks. An upstream package repository can still declare such
@@ -3107,7 +3107,7 @@ impl File {
         }
         // BOX-048: `[defaults]` also holds box settings for every entry, and
         // a `[defaults.<type>]` table for a built-in or project Box Type.
-        // Expansion reads both and refuses a bad one (BOX-066).
+        // Expansion reads both and refuses a bad one.
         let project_types: HashSet<&str> = self
             .extra
             .get(BOX_TYPES_TABLE)
@@ -3226,14 +3226,14 @@ impl File {
         lines
     }
 
-    /// The project name (BOX-214): `[project] name` where the file declares
+    /// The project name: `[project] name` where the file declares
     /// it, else the name of the project root directory converted as
     /// BOX-215 states, else `box` for a file not loaded from disk.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidProjectName`] when `[project] name` is not a
-    /// DNS label (BOX-216). The declared name is never converted.
+    /// DNS label. The declared name is never converted.
     pub fn project_name(&self) -> Result<String, Error> {
         if let Some(name) = self.declared_project_name()? {
             return Ok(name.to_string());
@@ -3250,7 +3250,7 @@ impl File {
     }
 
     /// `[project] name` when the file declares it, refused when it is not a
-    /// DNS label (BOX-216).
+    /// DNS label.
     fn declared_project_name(&self) -> Result<Option<&str>, Error> {
         let Some(name) = self.project.as_ref().and_then(|p| p.name.as_deref()) else {
             return Ok(None);
@@ -3333,7 +3333,7 @@ impl File {
 
     /// Whether `name` is a `[boxes.<name>]` entry of the type `box` that
     /// sets an action key. Its box runs through `min box run`, never `min
-    /// task run` (BOX-160).
+    /// task run`.
     #[must_use]
     pub fn runs_as_box(&self, name: &str) -> bool {
         self.box_runs.contains(name)
@@ -5871,7 +5871,7 @@ mod tests {
         assert!(!out.contains("unknown fields"), "{out}");
     }
 
-    /// #3650: a task's `[tasks.<name>.secrets]` table reaches the box's
+    /// A task's `[tasks.<name>.secrets]` table reaches the box's
     /// spec through the entry expansion, so the load does not report it as
     /// an unknown field.
     #[test]
@@ -6101,7 +6101,7 @@ mod tests {
         assert!(!out.contains("hooks_on_resume"), "{out}");
     }
 
-    /// #3427: the spec keys `[defaults.session]` and a task set, which
+    /// The spec keys `[defaults.session]` and a task set, which
     /// expansion reads, print no unknown-fields warning, and a key that is
     /// not a spec key is named under the table the file wrote.
     #[test]
@@ -6137,7 +6137,7 @@ mod tests {
         assert!(!out.contains("[session] section"), "{out}");
     }
 
-    /// #3190: a file's diagnostics are handed out on the first ask for a
+    /// A file's diagnostics are handed out on the first ask for a
     /// given (path, content) in this process, not on every ask. An edit
     /// hands them out again, and a file with no path always does.
     #[test]
@@ -6157,7 +6157,7 @@ mod tests {
         assert!(diagnostics_due(None, old), "every time");
     }
 
-    /// #3529: a parse keeps the legacy-table hints and the unknown-field
+    /// A parse keeps the legacy-table hints and the unknown-field
     /// warnings on the `File` and prints nothing, so a caller that owns the
     /// screen (the `min dash` TUI) can put them on its own surface. Every
     /// load returns them. The CLI's print dedups on the file path, its
@@ -6312,7 +6312,7 @@ mod tests {
         (capture.contents(), path, dir)
     }
 
-    /// #3188: the entry tables, `[box_types]`, the box settings in
+    /// The entry tables, `[box_types]`, the box settings in
     /// `[defaults]` and a `[defaults.<type>]` table are read by `entry` and
     /// `expand`, so no unknown-field warning names them.
     #[test]
@@ -6343,7 +6343,7 @@ bash = \"true\"
         assert!(!out.contains("newer version of minimal"), "{out}");
     }
 
-    /// #3188: a key nothing reads still warns, and the warning names the
+    /// A key nothing reads still warns, and the warning names the
     /// file's path rather than a bare `minimal.toml`.
     #[test]
     fn unknown_keys_still_warn_and_name_the_files_path() {
@@ -6559,7 +6559,7 @@ bash = \"true\"
         assert!(!msg.contains("untagged"), "message: {msg}");
     }
 
-    /// #3971: a file that sets a 0.7 `vars` key and a link table with no
+    /// A file that sets a 0.7 `vars` key and a link table with no
     /// `repo` or `dir` gets the same mapped error, with its line and table,
     /// as the same file without the `vars` key.
     #[test]

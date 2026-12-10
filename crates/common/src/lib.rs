@@ -407,7 +407,7 @@ fn hardlink_layer_contents(
                         ),
                         // A recording caller names both layers from the
                         // record; this line, which knows the loser alone,
-                        // stays at debug for it (gominimal/inbox#1226).
+                        // stays at debug for it.
                         LinkCollision::Differs(why) if counts.recording => tracing::debug!(
                             "Not linking {} => {}, already exists ({why}; the first-linked file stays)",
                             path.display(),
@@ -1131,7 +1131,7 @@ mod tests {
         assert_eq!(counts.total(), 6);
         // Each differing path is on record with the layer that lost and the
         // reason, relative to the layer's root, so the caller can name the
-        // winner beside it (gominimal/inbox#1226).
+        // winner beside it.
         let mut differing: Vec<(String, &str)> = counts
             .differing
             .iter()

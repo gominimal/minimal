@@ -24,14 +24,14 @@ pub struct Task {
     pub packages: Vec<String>,
     /// Environment variables to set on the process this task launches.
     ///
-    /// Ordered, like the patch tables next to it (#1319): these are
+    /// Ordered, like the patch tables next to it: these are
     /// iterated to build a sandbox environment and to report the first
     /// unresolvable `inherit`, so hash order would let the same
     /// declaration name a different variable in its error from run to
     /// run. Var names are `Ord`, so ordering by them costs nothing.
     ///
-    /// Read from `env_vars` only (BOX-205). A `vars` key stays in
-    /// [`Task::extra`], where the expansion refuses it (BOX-206).
+    /// Read from `env_vars` only. A `vars` key stays in
+    /// [`Task::extra`], where the expansion refuses it.
     #[serde(default, rename = "env_vars")]
     pub vars: BTreeMap<String, EnvVarValue>,
     /// Files/directories to be patched into the sandbox this task executes in.
@@ -58,7 +58,7 @@ pub struct Task {
 
 impl Task {
     /// Refuses a task that sets `interactive = true`: interactive work is a
-    /// session's (BOX-054).
+    /// session's.
     ///
     /// # Errors
     ///

@@ -57,7 +57,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 ///
 /// Without it a bundle is a pile of host state: two bundles taken on one
 /// machine from two checkouts read identically, so a report gets filed
-/// against whichever project the reader guesses (#1211). Scope is what makes
+/// against whichever project the reader guesses. Scope is what makes
 /// a bundle attributable, which is why it sits in the manifest — the first
 /// file a reader opens — rather than only in a collector's output.
 ///

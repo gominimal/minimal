@@ -3,11 +3,11 @@
 //! Before Box Specs, a file wrote two things in places that the Box Spec
 //! layout moves:
 //!
-//! - a top-level `[session]` table, now `[defaults.session]` (BOX-050);
-//! - a top-level `[params]` parameter schema, now `[args]` (BOX-052).
+//! - a top-level `[session]` table, now `[defaults.session]`;
+//! - a top-level `[params]` parameter schema, now `[args]`.
 //!
 //! `state_key` under top-level `[defaults]` is not one of them: it is the
-//! project-wide key that every box takes (BOX-051).
+//! project-wide key that every box takes.
 //!
 //! Releases before [`REFUSING_RELEASE`] read each one as its new location and
 //! give one hint each time they read it. From [`REFUSING_RELEASE`] on, each one
@@ -21,7 +21,7 @@
 //!
 //! 0.7 set variables with a `vars` table and a `vars_lenient` array, in a
 //! layer of `minimal.toml` and at the top level of a loadout file. 0.8 sets
-//! them in one `env_vars` table (BOX-205). In the same window, 0.8 reads
+//! them in one `env_vars` table. In the same window, 0.8 reads
 //! each of the old keys as `env_vars` and gives one hint each time it reads
 //! one, which names the file and the table (BOX-206, owner ruling
 //! 2026-12-03, gominimal/minimal#3971). [`fold_var_keys`] does that for a
@@ -48,12 +48,12 @@ pub fn this_release() -> &'static str {
 /// One legacy table or key set that a file carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyTable {
-    /// A top-level `[session]` table (BOX-050).
+    /// A top-level `[session]` table.
     Session,
-    /// A top-level `[params]` parameter schema (BOX-052).
+    /// A top-level `[params]` parameter schema.
     Params,
     /// `vars` or `vars_lenient`, the variable keys of 0.7, in a layer of
-    /// `minimal.toml` or at the top level of a loadout file (BOX-206).
+    /// `minimal.toml` or at the top level of a loadout file.
     /// Carries the key, the table that sets it (`None` for a loadout file)
     /// and the file, as a message names them.
     VarKey {
@@ -174,7 +174,7 @@ fn admit(found: &[LegacyTable], release: &str, path: Option<&Path>) -> Result<()
     }
 }
 
-/// Merges `old` under `new` with the defaults merge rule (BOX-048): a list
+/// Merges `old` under `new` with the defaults merge rule: a list
 /// in both is `old`'s items then `new`'s, each item once, any other value
 /// of `new` replaces `old`'s, and `old` supplies the keys `new` does not
 /// set. A file can carry both spellings: one from 0.7, or from a release
@@ -202,8 +202,8 @@ fn merge_under(old: toml::Table, new: &mut toml::Table) {
 /// Rewrites a raw `minimal.toml` document to the Box Spec layout, for the
 /// entry expansion: `[session]` becomes `[defaults.session]`, and `[params]`
 /// becomes `[args]`. A `state_key` under `[defaults]` stays there, the
-/// broadest layer of every entry (BOX-051). A `profile` under `[defaults]`
-/// stays there too, where the expansion refuses it with a hint (#4038). A
+/// broadest layer of every entry. A `profile` under `[defaults]`
+/// stays there too, where the expansion refuses it with a hint. A
 /// task entry's own `args` is not touched.
 ///
 /// Returns one [`LegacyTable`] for each legacy table it read. The caller
@@ -279,8 +279,8 @@ pub(crate) fn settle(
         found.push(LegacyTable::Session);
     }
     // A `profile` under `[defaults]` is not a legacy spelling: the
-    // expansion refuses it with a hint (#4038), and a load warns of it.
-    // Nor is a `state_key` there: it is the project-wide key (BOX-051).
+    // expansion refuses it with a hint, and a load warns of it.
+    // Nor is a `state_key` there: it is the project-wide key.
     if file.params.is_some() {
         found.push(LegacyTable::Params);
     }
@@ -330,7 +330,7 @@ pub(crate) fn settle(
 
 /// Reads the 0.7 variable keys of a loaded loadout, `vars` and
 /// `vars_lenient`, into its `env_vars`, as [`fold_var_keys`] reads them in
-/// `minimal.toml` (BOX-206, gominimal/minimal#3971).
+/// `minimal.toml`.
 ///
 /// Returns one [`LegacyTable`] for each key it read. Each one's hint names
 /// the loadout file. The caller prints each one, on every read.
@@ -413,7 +413,7 @@ fn project_types(doc: &toml::Table) -> Vec<String> {
 }
 
 /// The tables of a raw `minimal.toml` that are layers of an expansion and
-/// can carry `vars` or `vars_lenient` (BOX-206): a legacy `[session]`,
+/// can carry `vars` or `vars_lenient`: a legacy `[session]`,
 /// `[defaults]`, `[defaults.<type>]`, the `defaults` of each
 /// `[box_types.<name>]`, and each entry. Each comes with its path in the
 /// document and its label, as a message names it.
@@ -476,7 +476,7 @@ fn table_at_mut<'a>(doc: &'a mut toml::Table, path: &[String]) -> Option<&'a mut
 }
 
 /// Reads `vars` and `vars_lenient` in each layer of a raw `minimal.toml`
-/// document as that layer's `env_vars` (BOX-206, gominimal/minimal#3971).
+/// document as that layer's `env_vars`.
 /// `path` is the file's path, when the caller knows it, for a refusal.
 ///
 /// Returns one [`LegacyTable`] for each key it read. The caller prints
@@ -1042,7 +1042,7 @@ mod tests {
     }
 
     /// A 0.7 loadout file, as 0.7 wrote it: a `[vars]` table, the shape of
-    /// the loadouts that broke on upgrade (#3876), and a `[[vars_lenient]]`
+    /// the loadouts that broke on upgrade, and a `[[vars_lenient]]`
     /// entry.
     const SEVEN: &str = "description = \"my models\"\n\n\
                          [vars]\n\
@@ -1124,7 +1124,7 @@ mod tests {
     }
 
     // BOX-206, #3971: from 0.9 a 0.7 loadout key fails with exit 3 and the
-    // same hint, as a legacy table of minimal.toml does (BOX-050). The
+    // same hint, as a legacy table of minimal.toml does. The
     // refusal is not in the project's minimal.toml.
     #[test]
     fn legacy_loadout_var_keys_exit3_after_grace_release() {

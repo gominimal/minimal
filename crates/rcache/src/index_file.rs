@@ -253,7 +253,7 @@ mod tests {
 }
 
 /// Kani proof harnesses for the untrusted-bytes record codec
-/// (gominimal/minimal#1109, harness set 1).
+/// (harness set 1).
 ///
 /// `index.shisha` bytes come from storage the signed-index design (#86)
 /// exists *because* we don't trust — bucket, CDN, or mirror. These

@@ -457,13 +457,13 @@ impl crate::GraphBasedChecker for MissingRuntimeDeps {
     }
 }
 
-/// `libdetbuild.so` (gominimal/pkgs#884) is the `LD_PRELOAD` shim that makes
+/// `libdetbuild.so` is the `LD_PRELOAD` shim that makes
 /// a build's entropy a fixed-seed stream and pins `uname`. Anything that
 /// captures the preload into what it ships (a libtool wrapper, `config.status`,
 /// a `.pc` or cmake file, a script that re-execs with the build's environment)
 /// carries it to users, whose processes would then draw guessable keys. So no
 /// output may mention it, by the byte string `libdetbuild`. The `detbuild`
-/// package, which ships the library itself, is the one exemption (#2489).
+/// package, which ships the library itself, is the one exemption.
 pub(crate) struct OutputsFreeOfDetbuild;
 
 /// The name this check reports under, and the one `skip_checkers` takes.
@@ -858,7 +858,7 @@ mod tests {
         ))
     }
 
-    /// #2489: outputs that name `libdetbuild` (here a libtool-style wrapper
+    /// Outputs that name `libdetbuild` (here a libtool-style wrapper
     /// that recorded the build's `LD_PRELOAD`, and a libtool `.la`) fail the
     /// check: one short line names each file, then one explanation follows.
     #[tokio::test]

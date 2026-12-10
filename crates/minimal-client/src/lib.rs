@@ -69,7 +69,7 @@ pub fn init_trace_context(ctx: minimald_rpc::trace::TraceContext) {
 static VM_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Set the process-wide VM name (`--vm <NAME>`) so every host dir this
-/// process resolves names the same VM (NET-052). First call wins; must be
+/// process resolves names the same VM. First call wins; must be
 /// called at command dispatch, before any path resolution. A name outside
 /// the allowlist is rejected here rather than resolved to a directory outside
 /// the host dir.
@@ -454,7 +454,7 @@ impl Client {
         // target itself, so the originator address has no meaning for it:
         // this process's trace context rides there instead (the daemon's
         // `forward` span adopts it, so the relay and the session's
-        // TrackForward join this command's trace; TEL-028). An OpenSSH
+        // TrackForward join this command's trace). An OpenSSH
         // client's real address in that field parses as nothing there. With
         // telemetry off the field carries the opt-out instead
         // (`MINIMAL_OTEL=off`), as `send_trace_context` does on a channel.
@@ -611,7 +611,7 @@ impl Client {
         if let Err(e) = &result {
             // A failed or timed-out RPC marks its span, so a daemon-side
             // "rpc failed" has a failed client-side span to match, and the
-            // status says what failed (gominimal/minimal#3223), without the
+            // status says what failed, without the
             // reply's bytes when the reply did not decode.
             let span = tracing::Span::current();
             span.record("otel.status_code", "ERROR");
@@ -1148,7 +1148,7 @@ impl Client {
         })
     }
 
-    /// Reads the events of the box `box_id` (BOX-162): every retained
+    /// Reads the events of the box `box_id`: every retained
     /// event, then, with `follow`, each new one until the box is reaped.
     /// Each line of the reply is one JSON [`minimald_rpc::ReadEventsUpdate`].
     pub async fn read_box_events(
@@ -1164,7 +1164,7 @@ impl Client {
 
     /// Opens the file at `path` in the box `box_id` for reading, over the
     /// box's `sftp` subsystem. A stopped or exited box is served from its
-    /// retained files (BOX-017). A relative `path` is below the box's home.
+    /// retained files. A relative `path` is below the box's home.
     ///
     /// The returned file streams its contents, so a large file is never
     /// held in memory. It keeps the sftp conversation open until it drops.
@@ -1467,7 +1467,7 @@ fn daemon_refused(body: &[u8]) -> bool {
 /// not match any variant". So when a CLI meets a daemon of another build —
 /// the skew a `deny_unknown_fields` response type exists to catch — the error
 /// says only that nothing matched, and a bug report can't say which field
-/// tripped the guard (#1251). Quoting the reply makes that diagnosable
+/// tripped the guard. Quoting the reply makes that diagnosable
 /// without a live repro.
 fn decode_context(rpc: &str, body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
@@ -1554,7 +1554,7 @@ impl std::error::Error for UndecodedReply {
 /// as `{:#}` prints it, except that a daemon reply that did not decode is
 /// named by its RPC, size and fault position and never quoted, nor is the
 /// decoder's error under it. A reply can carry user content, and a status
-/// description is exported as is (gominimal/minimal#3223). The error itself,
+/// description is exported as is. The error itself,
 /// what `min` prints, keeps the quote.
 #[must_use]
 pub fn span_status_description(error: &anyhow::Error) -> String {
@@ -1637,7 +1637,7 @@ pub fn version_assertion() -> Option<String> {
 /// load-bearing). A skewed pair therefore doesn't fail at connect time — it
 /// fails *mid-activation*, at `FinalizeSession`, after the session already
 /// exists on the daemon, and the activation's own cleanup then destroys it. To
-/// the operator every session is created and vanishes at once (#1251).
+/// the operator every session is created and vanishes at once.
 ///
 /// `daemon` is `None` when the reply carried no version at all, which means a
 /// daemon older than the field — a skew by construction, reported as
@@ -1747,9 +1747,9 @@ pub fn resolve_host_dir(
 }
 
 /// [`resolve_host_dir`] for an explicit VM. A named VM nests under its own
-/// subdirectory of the host dir (NET-052/NET-054):
+/// subdirectory of the host dir:
 /// `<state dir>/providers/local-minvmd0/<name>`; the default VM keeps the
-/// host dir itself (NET-053). The native `minimald` backend hosts no VMs,
+/// host dir itself. The native `minimald` backend hosts no VMs,
 /// so a named VM is an error there rather than a silent fall-back to the base
 /// host dir — a `--vm` that resolves to the default daemon's directory
 /// would mean a different VM than the one asked for.
@@ -1809,7 +1809,7 @@ pub fn resolve_socket_path_named(
 
 /// One VM's daemon socket with the name that selects it: the pair a client
 /// needs to reach one VM's daemon in particular — `--vm` selects it, and a
-/// listing (NET-057) or a box-name resolution (NET-058) spans every entry.
+/// listing or a box-name resolution spans every entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmSocket {
     /// The VM's name: [`paths::DEFAULT_VM_NAME`] for the default VM, the
@@ -2058,7 +2058,7 @@ mod tests {
     /// A daemon of another build answering `FinalizeSession` in a shape this
     /// CLI's wire types reject must produce an error that names the offending
     /// field. `Errorable` is untagged, so serde alone only says "no variant
-    /// matched" — the reply itself is what makes the skew diagnosable (#1251).
+    /// matched" — the reply itself is what makes the skew diagnosable.
     #[test]
     fn decode_errors_quote_the_daemon_reply() {
         use anyhow::Context as _;
@@ -2081,7 +2081,7 @@ mod tests {
     /// but a span's status description names only the RPC, the reply's size
     /// and where the decode failed, under any context added above it: the
     /// reply, here a terminal line, can be user content, and the decoder's
-    /// own error quotes the value it rejected (gominimal/minimal#3223).
+    /// own error quotes the value it rejected.
     #[test]
     fn a_span_status_never_quotes_an_undecodable_reply() {
         use anyhow::Context as _;
@@ -2146,7 +2146,7 @@ mod tests {
     }
 
     /// A named VM must resolve to its own host dir and socket under a
-    /// per-name subdirectory (NET-052/NET-054).
+    /// per-name subdirectory.
     #[test]
     fn named_vm_gets_its_own_dir_and_socket() {
         let dir =
@@ -2167,7 +2167,7 @@ mod tests {
     }
 
     /// The default VM's paths must be byte-for-byte unchanged, whether the name
-    /// is spelled `default` or left unset (NET-053).
+    /// is spelled `default` or left unset.
     #[test]
     fn default_vm_paths_are_unchanged() {
         let base = Path::new("/tmp/minimal-test/providers/local-minvmd0");
@@ -2247,7 +2247,7 @@ mod tests {
     }
 
     /// `--vm` published at dispatch must steer every default-arg resolve this
-    /// process makes (NET-052). The global is process-wide and first-call-wins,
+    /// process makes. The global is process-wide and first-call-wins,
     /// so the assertion runs in a spawned copy of this test binary: under
     /// plain `cargo test` the crate's tests share one process, and a global
     /// set in this test would leak into the default-VM tests above (nextest
@@ -3136,7 +3136,7 @@ mod rpc_status_tests {
     /// A `client.rpc` span carries the ERROR status when the daemon refuses
     /// the call (`Errorable::Err` or a `SubmitVerdict` fault), when the
     /// reply does not decode, and when the call times out, and its status
-    /// description says which (gominimal/minimal#3223): a refusal says the
+    /// description says which: a refusal says the
     /// daemon refused, a failure carries the error the caller gets. A
     /// successful reply sets neither.
     #[tokio::test(flavor = "current_thread")]

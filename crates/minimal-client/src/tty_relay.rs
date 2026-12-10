@@ -3,7 +3,7 @@
 //! `min session attach` (interactive) used to wait on ssh with the user's
 //! terminal handed over wholesale: ssh owned the tty, put it in its own raw
 //! mode and restored it on exit. That works until the client needs the
-//! terminal *during* the attach. The dynamic-ingress `ask` prompt (NET-045)
+//! terminal *during* the attach. The dynamic-ingress `ask` prompt
 //! has to interrupt the session output and borrow the real tty to ask the
 //! attached human something, and nothing can do that from outside ssh.
 //!

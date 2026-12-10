@@ -1,5 +1,5 @@
 //! The small init a box's program runs under when that program is the first
-//! process of the box's PID namespace (#4174).
+//! process of the box's PID namespace.
 //!
 //! The kernel delivers a signal sent from outside a PID namespace to the
 //! namespace's first process only when that process has a handler for it. A

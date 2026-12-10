@@ -177,7 +177,7 @@ impl<C: Channel> Sandbox<C> {
 
     /// Where, on the daemon's side, the init a program runs under
     /// ([`Container::run_program_under_init`]) reports that a signal ended
-    /// the program (#4174): `signal <n>` and a newline, or nothing when the
+    /// the program: `signal <n>` and a newline, or nothing when the
     /// program exited by itself. It is in the box's `/run`, which the box
     /// and the daemon share. Each launch truncates it.
     #[must_use]
@@ -466,7 +466,7 @@ pub struct Container {
     new_session: bool,
     /// The patches whose mount point is in the session's home or workbench,
     /// bound by a command's pre-exec closure through handles rather than by
-    /// hakoniwa by path, sorted by where they land (inbox#1152; see the
+    /// hakoniwa by path, sorted by where they land (see the
     /// `session_bind` module).
     session_binds: Vec<session_bind::SessionBind>,
     /// The status a command from this container exits with when a setup
@@ -474,7 +474,7 @@ pub struct Container {
     /// Set by [`Container::set_unstarted_program_code`].
     unstarted_code: i32,
     /// Whether a command from this container runs its program under a small
-    /// init as the PID namespace's first process (#4174). Set by
+    /// init as the PID namespace's first process. Set by
     /// [`Container::run_program_under_init`].
     pid1_init: bool,
 }
@@ -590,7 +590,7 @@ impl Container {
     }
 
     /// Runs the program of each command from this container under a small
-    /// init (#4174), for a program that is the first process of the box's
+    /// init, for a program that is the first process of the box's
     /// PID namespace. The kernel delivers a signal from outside the
     /// namespace to that first process only when it has a handler for it,
     /// so a program with none, such as a shell running a script, would
@@ -779,7 +779,7 @@ pub mod classifier {
 
     /// The leaf the daemon itself runs in: a **sibling** of every box leaf,
     /// never the tree root (spike finding F), so the daemon's own fetches are
-    /// decided as node-plane traffic (NET-080) and a controller enabled on
+    /// decided as node-plane traffic and a controller enabled on
     /// the root can never make the box leaves unusable.
     pub const DAEMON_LEAF: &str = "daemon";
 
@@ -788,7 +788,7 @@ pub mod classifier {
     pub const BOXES_DIR: &str = "boxes";
 
     /// The presence marker of the packet-filter table the privileged step
-    /// installs (NET-079): a cgroup directory under the tree root — on real
+    /// installs: a cgroup directory under the tree root — on real
     /// cgroupfs a plain file cannot exist, so the marker is a cgroup that
     /// holds no process, and on the stand-in trees a test rehearses against
     /// it is a directory. The step writes it *after* the one `nft -f`
@@ -858,8 +858,8 @@ pub mod classifier {
     /// The leaf for `box_id` under `root`, in the cohort subtree `verdict`
     /// picks — `<root>/boxes/<deny|allow>/<box-id>`, never
     /// `<root>/boxes/<box-id>`: both subtrees share one depth, so the
-    /// cohort's source-identity match (NET-078) covers a leaf in either
-    /// subtree at the same level, and the deny-all refusal (NET-079) matches
+    /// cohort's source-identity match covers a leaf in either
+    /// subtree at the same level, and the deny-all refusal matches
     /// the `deny` subtree alone — a leaf directly under the cohort would be
     /// decided by no rule at all, which is why none may sit there. A
     /// directory in the daemon's own namespaces, resolved before any of the
@@ -1027,7 +1027,7 @@ pub mod classifier {
     /// error; it is the host with no tree at all.
     ///
     /// Sweeps *both* subtrees and nothing else: a box's leaf is always under
-    /// one of them (NET-079), so the cohort's own direct children — the two
+    /// one of them, so the cohort's own direct children — the two
     /// subtrees the step installs — are not the sweep's to test. A leaf left
     /// directly under the cohort by a daemon predating the subtrees is not
     /// swept either: `rmdir` on a direct child would remove the subtrees
@@ -1218,8 +1218,8 @@ pub mod classifier {
     }
 
     /// The command a person runs on this host to give this daemon a
-    /// classifier tree: the installed CLI's own verb, `min finalize-install`
-    /// (NET-122), which carries the privileged step itself and installs it
+    /// classifier tree: the installed CLI's own verb, `min finalize-install`,
+    /// which carries the privileged step itself and installs it
     /// for the account this daemon runs as. The hint spells the whole
     /// command: no placeholder — an un-enrolled host has no source identity
     /// to be told (NET-078: its two identities are the classifier's own
@@ -1250,7 +1250,7 @@ pub mod classifier {
     }
 
     /// Moves this process into `root`'s [`DAEMON_LEAF`], as the daemon does at
-    /// startup: its own traffic then leaves from a leaf of its own (NET-080),
+    /// startup: its own traffic then leaves from a leaf of its own,
     /// never classed with a box's, and the daemon sits in a *sibling* of every
     /// box leaf — never above them, where a controller it enabled for its own
     /// benefit could make the box leaves `domain invalid` (spike finding F).
@@ -1708,7 +1708,7 @@ fn exec_box_program(
     // else the box is given: each source and each mount point is opened once
     // beneath its tree, refusing a path out of it, and the bind goes through
     // those handles, so a link the box swaps in after any check cannot
-    // redirect it (inbox#1152). The box's user namespace still holds
+    // redirect it. The box's user namespace still holds
     // CAP_SYS_ADMIN over this mount namespace here. A patch that cannot be
     // bound so ends the box: it must not run with a patch missing or
     // misplaced.
@@ -1762,7 +1762,7 @@ fn exec_box_program(
     } else {
         String::new()
     };
-    // The box's classifier leaf (NET-079), taken in the order the
+    // The box's classifier leaf, taken in the order the
     // confinement rests on: join first, *then* unshare the cgroup namespace,
     // so its root is the leaf the process just entered — the box's own view
     // of the hierarchy starts at the one cgroup its verdict is decided on.
@@ -1927,7 +1927,7 @@ fn exec_box_program(
     // the box uid cannot open. Waited on only after the seal is in, the last
     // step before the exec.
     let start_gate = start_gate.and_then(open_start_gate);
-    // The init's report (#4174), opened here, while the box still holds its
+    // The init's report, opened here, while the box still holds its
     // user namespace's root. Close-on-exec, so the program never holds it.
     // The program can still replace the file in `/run`, so the daemon reads
     // it as untrusted input. A box that cannot open it still runs, and its
@@ -1974,7 +1974,7 @@ fn exec_box_program(
         );
     }
     // A program that must not be the PID namespace's first process runs
-    // under the init (#4174): the child goes on to the exec below, and this
+    // under the init: the child goes on to the exec below, and this
     // process stays the namespace's first process until the program ends.
     if pid1_init {
         // SAFETY: this child is single-threaded and the init is
@@ -2028,7 +2028,7 @@ pub const PROGRAM_NOT_EXECUTABLE_CODE: i32 = 126;
 pub const FIRST_UNHANDED_FD: libc::c_int = 3;
 
 /// Marks every descriptor from `first` up close-on-exec, so the exec that
-/// follows hands the program none of them (inbox#1341).
+/// follows hands the program none of them.
 ///
 /// A process forked from the daemon holds a copy of every descriptor the
 /// daemon had open at the fork, and the exec keeps each one that is not
@@ -2770,7 +2770,7 @@ impl<C: Channel> Sandbox<C> {
             container.unshare(hakoniwa::Namespace::Cgroup);
         }
 
-        // Every box's launch posture (NET-083), applied by the pre-exec
+        // Every box's launch posture, applied by the pre-exec
         // closure on every command spawned from this container: exec as the
         // unprivileged box uid with no_new_privs set — so the kernel clears
         // every capability set at exec and ignores any file capability or
@@ -2787,7 +2787,7 @@ impl<C: Channel> Sandbox<C> {
             "sandbox launch: box execs as the box uid with no capability a box may not hold"
         );
 
-        // The box's classifier leaf (NET-079): the cgroup its egress verdict
+        // The box's classifier leaf: the cgroup its egress verdict
         // is decided on, and the one every process of the box must stay in.
         // The tree the leaf belongs to is bound at the conventional cgroup
         // mountpoint, so the box's own pre-exec closure can write its way
@@ -2882,8 +2882,8 @@ impl<C: Channel> Sandbox<C> {
         // unshare fails), and AF_UNIX alone otherwise, so a none box never
         // holds inet sockets in a namespace that is not its own
         // (`SocketSeal::in_netns`).  Every other plan's seal adds
-        // AF_PACKET (refused by the missing CAP_NET_RAW no box holds, per
-        // NET-083, not by this filter).  A family that reaches past the
+        // AF_PACKET (refused by the missing CAP_NET_RAW no box holds, not by this filter).
+        // A family that reaches past the
         // namespace is refused in every box.  The filter is installed in the
         // child after hakoniwa has set up namespaces and credentials but
         // before exec, using `prctl` + `seccomp` via libc only.  A caller on
@@ -2993,7 +2993,7 @@ impl<C: Channel> Sandbox<C> {
 
         // Read-only host paths: a build box's fetch process runs the daemon's
         // own program, so it needs that program's libraries and the trust
-        // roots (NET-155). A path that a bind fills is no symlink's to fill.
+        // roots. A path that a bind fills is no symlink's to fill.
         let bound_host_path = |path: &str| {
             self.config
                 .read_only_host_paths
@@ -3112,7 +3112,7 @@ impl<C: Channel> Sandbox<C> {
         // workbench is not given to hakoniwa by that path: the box owns those
         // trees and can swap any path in them for a link between a check and
         // a bind made by path. The command's pre-exec closure binds it through
-        // handles instead (inbox#1152; see [`session_bind`]), after every
+        // handles instead (see [`session_bind`]), after every
         // mount here; one from outside the trees is bound here onto a stage
         // the closure moves it from. hakoniwa makes no mount in a tree, so
         // the order of the closure's binds among themselves is the whole of
@@ -3177,7 +3177,7 @@ impl<C: Channel> Sandbox<C> {
         // A box's leaf is the one cgroup its processes may sit in, and a
         // weight's scope would move the first of them out of the daemon's
         // tree before the closure joins the leaf, which the kernel then
-        // refuses (gominimal/inbox#1219). See `Config::hakoniwa_cpu_weight`.
+        // refuses. See `Config::hakoniwa_cpu_weight`.
         // Without systemd no weight is ever applied, so there is nothing to
         // drop and nothing to log.
         if let Some(weight) = self.config.cpu_weight
@@ -4127,8 +4127,8 @@ fn shell_word(path: &str) -> String {
 /// a false `None` surfaces later as the spawn error it always was, never as
 /// a loss of isolation.
 ///
-/// A `Some` is not advisory: `minimald` gates every session create on it
-/// (NET-143), refusing the create with this cause and its remedy, so a false
+/// A `Some` is not advisory: `minimald` gates every session create on it,
+/// refusing the create with this cause and its remedy, so a false
 /// `Some` — a host whose kernel would in fact allow the unshare — refuses
 /// every session on that host. Three facts are read, each live from `/proc`
 /// on every call, so a remedy applied to a running host takes effect at the
@@ -4409,7 +4409,7 @@ const COMPAT_SYS_SOCKETPAIR: u32 = 288; // __NR_socketpair, arm EABI
 /// sees its family.  The filter refuses the ring itself with `ENOSYS` (the
 /// answer of a kernel built without io_uring, which libuv, tokio, and glibc
 /// users already fall back on), so no box can open a socket the seal would
-/// refuse through it (NET-137).  425 on every architecture's table,
+/// refuse through it.  425 on every architecture's table,
 /// the compat ones included (the unified numbering new syscalls share).
 #[cfg(target_os = "linux")]
 const SYS_IO_URING_SETUP: i64 = libc::SYS_io_uring_setup;
@@ -4438,8 +4438,8 @@ const SOCKETCALL_SOCKETPAIR: u32 = 8;
 /// allowlists.  The `none` seal admits the families its own network
 /// namespace confines — `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK` —
 /// so the box can use its own loopback; the confined-families seal adds
-/// `AF_PACKET` (refused by the missing `CAP_NET_RAW` no box holds, per
-/// NET-083, not by this filter).  Within the netlink family only the
+/// `AF_PACKET` (refused by the missing `CAP_NET_RAW` no box holds, not by this filter).
+/// Within the netlink family only the
 /// `NETLINK_ROUTE` protocol is admitted — the protocols a box needs to
 /// configure its own namespace's interfaces — and every other netlink
 /// protocol is refused with `EPROTONOSUPPORT`, the kernel's own answer for
@@ -4455,7 +4455,7 @@ const SOCKETCALL_SOCKETPAIR: u32 = 8;
 /// The address families `seal` admits, in the order the verdict tail
 /// compares them. No seal lists `AF_VSOCK`: the family reaches the host
 /// whatever network namespace the caller sits in, so the VM host's vsock
-/// doors (the guest daemon's telemetry port among them, spec 25 TEL-034)
+/// doors (the guest daemon's telemetry port among them)
 /// are the guest daemon's alone.
 #[cfg(target_os = "linux")]
 const fn admitted_families(seal: network::SocketSeal) -> &'static [u32] {
@@ -4507,8 +4507,7 @@ fn build_socket_family_filter(seal: network::SocketSeal) -> SocketFamilyFilter {
     // them.  The `none` seal admits the families its own network namespace
     // confines — unix, inet, inet6, netlink (route protocol only) — so the
     // box can use its own loopback; the confined-families seal adds
-    // `AF_PACKET` (refused by the missing `CAP_NET_RAW` no box holds, per
-    // NET-083, not by this filter).
+    // `AF_PACKET` (refused by the missing `CAP_NET_RAW` no box holds, not by this filter).
     let admitted = admitted_families(seal);
 
     // Offsets into struct seccomp_data in bytes:
@@ -5010,7 +5009,7 @@ pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
 mod tests {
     /// Two layers ship one path with different bytes: the record names the
     /// loser, and the winner is the layer whose inode the assembled path
-    /// carries, found in link order (gominimal/inbox#1226).
+    /// carries, found in link order.
     #[test]
     fn collision_winner_is_the_layer_whose_inode_the_rootfs_carries() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5162,7 +5161,7 @@ mod tests {
 
     use super::*;
 
-    /// gominimal/inbox#1219: a refused join of a box's leaf says why on the
+    /// A refused join of a box's leaf says why on the
     /// line the launch fails with; any other failure keeps its plain line.
     #[test]
     fn a_refused_leaf_join_carries_a_hint_and_other_errors_do_not() {
@@ -5267,8 +5266,7 @@ mod tests {
 
     /// The daemon's AppArmor remedy names the install step for the
     /// installed daemon and, on its own line, the loader with `--path` for
-    /// this daemon's own path, so a source-built daemon is covered too
-    /// (NET-143).
+    /// this daemon's own path, so a source-built daemon is covered too.
     #[test]
     fn daemon_apparmor_remedy_names_finalize_install_and_this_binary() {
         let remedy = UsernsRestriction::ApparmorUnconfined.remedy(RemedyTarget::Daemon {
@@ -5294,7 +5292,7 @@ mod tests {
 
     /// The mip AppArmor remedy is a command the operator pastes, so a data
     /// dir or binary path with a space stays one shell word, while a plain
-    /// path is shown bare (NET-143).
+    /// path is shown bare.
     #[test]
     fn mip_apparmor_remedy_quotes_paths_with_spaces() {
         let remedy = UsernsRestriction::ApparmorUnconfined.remedy(RemedyTarget::Mip {
@@ -6910,7 +6908,7 @@ int main(void) {
 
     /// No seal admits `AF_VSOCK`: a box, in any network mode, cannot open
     /// a vsock socket, so the VM host's guest-to-host doors (the guest
-    /// daemon's telemetry port, spec 25 TEL-034) hear from the guest daemon
+    /// daemon's telemetry port) hear from the guest daemon
     /// alone.
     #[cfg(target_os = "linux")]
     #[test]
@@ -6933,7 +6931,7 @@ int main(void) {
     /// answers `socket(AF_VSOCK, ..)` with `EAFNOSUPPORT`, the
     /// `ConfinedFamilies` seal the isolated and host plans run under as well
     /// as the `none` plan's. The guest telemetry door in `minvmd` trusts a
-    /// vsock connection as the guest daemon's on this (spec 25 TEL-034).
+    /// vsock connection as the guest daemon's on this.
     #[cfg(target_os = "linux")]
     #[test]
     fn every_seal_refuses_a_vsock_socket() {
@@ -7249,7 +7247,7 @@ int main(void) {
     /// namespace confines (`AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK`
     /// with `NETLINK_ROUTE` only);
     /// the confined-families seal adds `AF_PACKET` (refused by the missing
-    /// `CAP_NET_RAW` no box holds, per NET-083, not by this filter).  Both
+    /// `CAP_NET_RAW` no box holds, not by this filter).  Both
     /// refuse `AF_VSOCK` — the family that reaches the host whatever
     /// namespace the caller sits in — along with every other family outside
     /// their lists, without needing any of them named: the simulated
@@ -8467,7 +8465,7 @@ int main(int argc, char **argv) {
         held.report().await
     }
 
-    /// The start gate (#2118): a command whose container holds its start
+    /// The start gate: a command whose container holds its start
     /// builds its box and then waits, before it execs its program, until the
     /// gate is released. While the gate is held the box's process is alive
     /// and the program has done nothing; released, the program runs to
@@ -10015,7 +10013,7 @@ mod unstarted_program_tests {
 mod inherited_fd_tests {
     //! What a program started after [`mark_fds_cloexec_from`] holds: its
     //! standard streams, and none of the descriptors its parent held without
-    //! close-on-exec (inbox#1341).
+    //! close-on-exec.
 
     use super::*;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};

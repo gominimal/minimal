@@ -310,7 +310,7 @@ fn newest_modified(
 ///   `last_touched` time is [`FOREIGN_OWNER_IDLE`] or more before `now`: gone.
 ///   Every daemon gets a fresh id, so a restart leaves the old one's finished
 ///   sandboxes stamped with an id nobody will clear; left alone, they piled
-///   up without bound (gominimal/minimal#1373). No file says whether another
+///   up without bound. No file says whether another
 ///   daemon id is still running, so the newest time anywhere in the sandbox
 ///   stands in: a live build writes inside it. `last_touched` is asked only
 ///   here, as it may walk the whole sandbox; it answers `None` for a
@@ -641,7 +641,7 @@ mod tests {
 
     /// A sandbox stamped with another daemon's id goes once it has sat
     /// untouched past `FOREIGN_OWNER_IDLE`: a dead daemon's stamp never
-    /// changes again (gominimal/minimal#1373). The same sandbox fresh stays,
+    /// changes again. The same sandbox fresh stays,
     /// and so does our own, however old.
     #[cfg(target_os = "linux")]
     #[test]

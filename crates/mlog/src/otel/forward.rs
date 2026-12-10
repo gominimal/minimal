@@ -1,4 +1,4 @@
-//! The guest daemon's forward path (spec 25 TEL-034): inside a microVM the
+//! The guest daemon's forward path: inside a microVM the
 //! daemon has no network for telemetry, so each finished span and log record
 //! is handed, as the spool's OTLP-JSON line, to a sender the daemon runs
 //! (`minimald::telemetry_forward`), which ships it to the VM host over vsock. The host's
@@ -9,7 +9,7 @@
 //! Bounded and lossy by design: the queue holds at most [`QUEUE_LINES`]
 //! lines, a full queue drops the newest record and counts it, and nothing on
 //! the daemon's request paths waits on the host. The spool is written by its
-//! own processors first and is never affected (TEL-014, TEL-015).
+//! own processors first and is never affected.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};

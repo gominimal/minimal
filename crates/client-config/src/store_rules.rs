@@ -1,5 +1,5 @@
 //! The client's `[secret-store-rules]`: each rule, the deny set it is checked
-//! against (BEP-034), and the consent its action asks for (BEP-035).
+//! against, and the consent its action asks for.
 //!
 //! `min` mints under these rules and `bep serve` redeems under them, so both
 //! read them through this crate.
@@ -9,7 +9,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// The injection headers no rule can name (BEP-034), lower case. A header
+/// The injection headers no rule can name, lower case. A header
 /// that starts with `proxy-` is refused too.
 pub const DENIED_HEADERS: [&str; 6] = [
     "host",
@@ -296,7 +296,7 @@ fn store_rule_refusal(
 }
 
 /// Splits `rules`, read from `file`, into the rules that pass and the rules
-/// refused (BEP-034). Logs one debug line per refused rule, naming the rule
+/// refused. Logs one debug line per refused rule, naming the rule
 /// and why. The caller prints each refusal for the person.
 #[must_use]
 pub fn check_store_rules(
@@ -343,7 +343,7 @@ pub enum StoreConsent {
 }
 
 /// The consent for a reference that matches `rule`. `tty` says whether the
-/// client has a terminal. With no terminal, an `ask` rule denies (BEP-035).
+/// client has a terminal. With no terminal, an `ask` rule denies.
 #[must_use]
 pub fn store_consent(rule: &StoreRuleConfig, tty: bool) -> StoreConsent {
     match rule.action {

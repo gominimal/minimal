@@ -1,5 +1,5 @@
 //! The client's `[host-exposures]` table: the ports on the host's loopback
-//! that boxes can reach at `host.min.internal` (NET-159, NET-161).
+//! that boxes can reach at `host.min.internal`.
 //!
 //! Each entry names one exposure, in either TOML spelling of a table:
 //!

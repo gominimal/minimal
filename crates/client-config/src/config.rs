@@ -45,7 +45,7 @@ pub struct Config {
     pub secrets: SecretsConfig,
     /// `[secret-store-rules]` section: the operator's store rules, by item
     /// identifier. A reader that does not use them still parses the file.
-    /// The client checks them against the deny set (BEP-034) before use.
+    /// The client checks them against the deny set before use.
     #[serde(
         default,
         rename = "secret-store-rules",
@@ -53,7 +53,7 @@ pub struct Config {
     )]
     pub secret_store_rules: StoreRules,
     /// `[credential-rules]` section: the approval of a credential for a
-    /// project (BEP-106). Only the organization configuration's table is
+    /// project. Only the organization configuration's table is
     /// read from here. A user's is in the user policy file.
     #[serde(
         default,
@@ -61,8 +61,8 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub credential_rules: Option<crate::credential_rules::CredentialRules>,
-    /// `[telemetry]` section: the daily update check's switch
-    /// (gominimal/inbox#589), `enabled` alone. The export keys of spec 25
+    /// `[telemetry]` section: the daily update check's switch,
+    /// `enabled` alone. The export keys of spec 25
     /// get a typed table when gominimal/arch#101 defines them; until then
     /// any other key is refused, as everywhere in this file. Read from the
     /// user file and from the organization's, either turning the check off.
@@ -191,7 +191,7 @@ impl HostExposuresTable {
 pub struct SecretsConfig {
     /// When true, a GitHub grant that declares scopes narrower than
     /// `full` is accepted on an un-enrolled host, which mints it
-    /// `full` (BEP-057). Read from the user and organization
+    /// `full`. Read from the user and organization
     /// configuration only, never from a project.
     #[serde(default)]
     pub acknowledge_full_breadth_unenrolled: bool,
@@ -310,7 +310,7 @@ pub enum ConfigError {
         source: ValidationError,
     },
     /// A rule in the user configuration sets `action`, which only the
-    /// organization configuration supports (BEP-094).
+    /// organization configuration supports.
     #[error("{}", user_action_text(.path, .item, *.action))]
     UserAction {
         /// The user configuration file.
@@ -349,7 +349,7 @@ pub fn read_config_file(path: &Path) -> Result<Config, ConfigError> {
 /// What the refusal of `action` in a user rule tells the person. An `allow`
 /// asks nothing and no project-less `allow` rule exists, so its only remedy
 /// is to remove the key. An `ask` or a `deny` moves to the user policy file,
-/// where it applies when a box is created (BEP-094).
+/// where it applies when a box is created.
 fn user_action_text(path: &Path, item: &str, action: StoreAction) -> String {
     let path = path.display();
     match action {
@@ -370,8 +370,8 @@ fn user_action_text(path: &Path, item: &str, action: StoreAction) -> String {
 
 /// Parse the user configuration at `path`, or return [`Config::default`] when
 /// the file doesn't exist. Any other read or parse failure
-/// propagates as [`ConfigError`]. A rule that sets `action` is refused
-/// (BEP-094): a user's consent is a `[credential-rules]` rule in the user
+/// propagates as [`ConfigError`]. A rule that sets `action` is refused:
+/// a user's consent is a `[credential-rules]` rule in the user
 /// policy file, and only the organization configuration keeps `action`.
 ///
 /// # Errors
@@ -453,7 +453,7 @@ pub const ORGANIZATION_CONFIG_PATH: &str = "/etc/minimal/config.toml";
 /// # Errors
 ///
 /// See [`ConfigError`]: a file that exists but is not read, does not parse
-/// or is not valid, or a rule that sets `action` (BEP-094).
+/// or is not valid, or a rule that sets `action`.
 pub fn read_config_parts(path: &Path) -> Result<(Config, StoreRules), ConfigError> {
     let mut config = read_config_or_default(path)?;
     let rules = std::mem::take(&mut config.secret_store_rules);
@@ -494,7 +494,7 @@ pub struct ClientStoreRules {
 /// client configuration, and merge them into the one set that `min` mints
 /// under and `bep` redeems under.
 ///
-/// Each file's rules are checked against `deny` (BEP-034). A user rule
+/// Each file's rules are checked against `deny`. A user rule
 /// replaces the fields of an organization rule for the same item, but keeps
 /// the stricter of the two actions, as [`merge_store_rules`] says. A rule
 /// that the deny set refuses still sets that floor. An item that has only
@@ -818,7 +818,7 @@ mod tests {
     }
 
     /// A file with both `[loadouts]` and `[secrets]` parses, and the
-    /// full-breadth acknowledgement round-trips (BEP-057).
+    /// full-breadth acknowledgement round-trips.
     #[test]
     fn read_config_file_loadouts_and_secrets() {
         let dir = TempDir::new().unwrap();

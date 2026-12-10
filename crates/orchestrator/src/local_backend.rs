@@ -137,7 +137,7 @@ pub struct LocalBackend<SF: SourceFetcher + 'static> {
     pub(crate) log_sink: Option<mpsc::UnboundedSender<BuildEvent>>,
     pub(crate) ot: Option<OpTracker>,
     pub(crate) cancel: tokio_util::sync::CancellationToken,
-    /// The build boxes of the box these builds run for, if any (NET-155).
+    /// The build boxes of the box these builds run for, if any.
     /// Every spec build this backend schedules runs in one of them.
     pub(crate) build_boxes: Option<std::sync::Arc<dyn op::BuildBoxes>>,
 }
@@ -452,7 +452,7 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
     }
 
     /// The build boxes every spec build of this backend runs in, if the
-    /// builds run for a box (NET-155).
+    /// builds run for a box.
     pub fn build_boxes(&self) -> Option<&std::sync::Arc<dyn op::BuildBoxes>> {
         self.build_boxes.as_ref()
     }

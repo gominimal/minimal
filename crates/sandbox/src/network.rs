@@ -415,7 +415,7 @@ pub trait NetGuard: Send {
 }
 
 /// The static name the host answers by, for boxes that share its network
-/// namespace (NET-003). The host's own resolver has no `min.internal.` zone, so
+/// namespace. The host's own resolver has no `min.internal.` zone, so
 /// a native host-address box resolves the host by name through this
 /// `/etc/hosts` entry at the host's loopback.
 pub const HOST_MIN_INTERNAL: &str = "host.min.internal";

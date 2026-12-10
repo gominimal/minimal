@@ -1,4 +1,4 @@
-//! The one shape of a refused connection's answer (NET-014, NET-081).
+//! The one shape of a refused connection's answer.
 //!
 //! Three callers refuse connections — the daemon's switch relay, whose
 //! native and in-guest attach legs hold the same per-session gate, and the
@@ -386,15 +386,14 @@ pub fn refused_tcp_reset(frame: &[u8], segment: &Segment) -> Option<Vec<u8>> {
 }
 
 /// Rule text for a segment to a port the target's declaration does not
-/// publish (NET-014): no listener is mapped to the port.
+/// publish: no listener is mapped to the port.
 pub const NO_INGRESS_MAPPING_RULE: &str = "no ingress mapping";
 
-/// Rule text for a segment to a port whose published ingress was revoked
-/// (NET-121).
+/// Rule text for a segment to a port whose published ingress was revoked.
 pub const REVOKED_INGRESS_PORT_RULE: &str = "revoked ingress port";
 
 /// Rule text for the box egress proxy's pre-screen refusing a connection from
-/// a source no registered row holds (NET-134): no row, no share, no socket.
+/// a source no registered row holds: no row, no share, no socket.
 pub const NO_REGISTERED_ROW_RULE: &str = "no registered row";
 
 /// Rule text for the box egress proxy's pre-screen refusing a connection
@@ -407,7 +406,7 @@ pub const FOREIGN_SOURCE_MAC_RULE: &str = "foreign source mac";
 pub const SHARE_SPENT_RULE: &str = "per-source share spent";
 
 /// Rule text for the box egress proxy's pool aborting an accepted
-/// connection from a source whose box holds no attachment (NET-133): no
+/// connection from a source whose box holds no attachment: no
 /// attachment, no delivery.
 pub const NO_ATTACHMENT_RULE: &str = "no box attachment";
 
@@ -429,7 +428,7 @@ pub const UNPUBLISHED_PORT: Class = Class {
     reason: "no listener is published for the port",
 };
 
-/// A connection to a port whose published ingress was revoked (NET-121).
+/// A connection to a port whose published ingress was revoked.
 pub const REVOKED_PORT: Class = Class {
     rule: REVOKED_INGRESS_PORT_RULE,
     reason: "the port's published ingress was revoked",
@@ -457,7 +456,7 @@ pub const SHARE_SPENT: Class = Class {
 };
 
 /// An accepted connection the box egress proxy's pool aborted because its
-/// source's box holds no attachment (NET-133): the row bought the share the
+/// source's box holds no attachment: the row bought the share the
 /// connection took, but nothing names the box to attribute a delivery to,
 /// so nothing is presented from it.
 pub const NO_ATTACHMENT: Class = Class {
