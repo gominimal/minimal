@@ -940,9 +940,10 @@ fail  task · exited with code 3
 ```
 
 On a terminal the name is bold, a running box green, a box that failed red,
-and any other ended box dim. An exit code above 128 names the signal it
-stands for, such as `exited with code 129 (hangup)` or
-`exited with code 143 (terminated)`. `Disk` is the disk a stopped or exited
+and any other ended box dim. An exit code of 128 plus the number of a
+common signal names that signal: hangup, interrupted, quit, aborted,
+killed, broken pipe or terminated, such as `exited with code 129 (hangup)`
+or `exited with code 143 (terminated)`. Any other code prints as its number. `Disk` is the disk a stopped or exited
 box frees when `min box rm` removes it. `Network` reads as `NETWORK` in
 [`box list`](#box-list), and names the default too. A line prints only when
 the box has its value. `Ports` lists the ports the box declared, then the
@@ -1435,7 +1436,9 @@ host reads `● running` in green, and a stopped one `○ stopped`, dim. Each
 VM that you start with `--vm <NAME>` is its own host, such as
 `dev.local-minvmd0`.
 `-o json` writes one JSON array of `min/v1/host` objects, each with the
-host's `name`, `provider` and `state`.
+host's `name`, `provider` and `state`. The JSON `state` is `running`,
+`stopped` or `unreachable`: `unreachable` is the host the text calls
+`not responding`.
 
 ### `host show`
 
@@ -1615,7 +1618,7 @@ value:
 NAME       SENT TO       AS                ASKS FIRST
 ux-dummy   example.com   header X-Ux-Test  no
 ux-dummy2  nowhere yet   -                 no
-Stored in the macOS keychain. -v shows the store details.
+-v shows where each secret is stored.
 ```
 
 `SENT TO` is the hosts in the secret's rule, its `authorities`, and

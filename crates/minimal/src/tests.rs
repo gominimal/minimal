@@ -16784,6 +16784,7 @@ fn fake_follow(
             crate::output::OutputMode::Jsonl,
             None,
             &mut task_out,
+            &mut std::io::sink(),
         )
         .await
     });
@@ -16796,6 +16797,69 @@ fn boxes_in(out: &SharedOut) -> Vec<String> {
         .iter()
         .map(|line| line["box"].as_str().unwrap().to_owned())
         .collect()
+}
+
+// gominimal/minimal#4211: a child renamed during `--parent --follow` is
+// named by its new name on every later line, as a fresh read names it.
+// The line that says the follow waits goes to the command's own stderr.
+#[tokio::test(start_paused = true)]
+async fn events_parent_follow_names_a_renamed_child_by_its_new_name() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (host, parent, child) = fake_family();
+            let (lines, child_tx) = FakeLines::new();
+            let watch = ChildWatch::new(host.clone(), parent, "lead".to_owned(), [child]);
+            let (out, err) = (SharedOut::default(), SharedOut::default());
+            let (mut task_out, mut task_err) = (out.clone(), err.clone());
+            let task = tokio::task::spawn_local(async move {
+                let mut text = EventText::new(
+                    "lead".to_owned(),
+                    std::collections::HashSet::new(),
+                    crate::human_output::Style::plain(),
+                );
+                text.waiting = true;
+                follow_events(
+                    vec![("web".to_owned(), lines)],
+                    Some(watch),
+                    crate::output::OutputMode::Text,
+                    Some(text),
+                    &mut task_out,
+                    &mut task_err,
+                )
+                .await
+            });
+            let mut data = boxes::events::EventData::default();
+            data.insert("new_name".to_owned(), "api".into());
+            let renamed = serde_json_lenient::to_string(&minimald_rpc::ReadEventsUpdate::Event {
+                event: boxes::events::BoxEvent {
+                    box_id: child,
+                    parent: Some(parent),
+                    ts: 1,
+                    kind: boxes::events::BoxEventType::Renamed,
+                    data,
+                },
+            })
+            .unwrap();
+            child_tx.send(Ok(Some(renamed))).unwrap();
+            child_tx.send(Ok(Some(fake_event_line(child)))).unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            let words: Vec<Vec<&str>> = text
+                .lines()
+                .skip(1)
+                .map(|line| line.split_whitespace().skip(1).collect())
+                .collect();
+            assert_eq!(
+                words,
+                [vec!["web", "renamed", "to", "api"], vec!["api", "created"]],
+                "{text}"
+            );
+            let err = String::from_utf8(err.0.lock().unwrap().clone()).unwrap();
+            assert!(err.contains("waiting for new events"), "{err:?}");
+            task.abort();
+        })
+        .await;
 }
 
 /// A host with the parent and its first child, as the follow starts.

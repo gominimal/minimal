@@ -404,11 +404,11 @@ pub(crate) async fn typed_box_list_on_hosts(
     .apply(listed);
     tracing::info!(verb, outcome = "ok", boxes = listed.len());
     let mut out = out;
-    let wide = if project_root.is_some() {
-        format!("min {box_type} list -o wide")
-    } else {
-        format!("min {box_type} list --all -o wide")
-    };
+    let wide = typed_wide_command(
+        box_type,
+        project_root.is_some(),
+        parent.as_ref().map(|(_, box_id)| *box_id),
+    );
     match output {
         Some(BoxListOutputFormat::Json) => render_box_list_json(&mut out, &listed)?,
         _ if listed.is_empty() && parent.is_some() => {
@@ -456,6 +456,22 @@ pub(crate) async fn typed_box_list_on_hosts(
         )?,
     }
     Ok(())
+}
+
+/// The command a typed listing's footer names for its wide view: the same
+/// listing, scoped to the project when `scoped`, and with `--parent` and the
+/// resolved id when the listing keeps one box's children, so it lists the
+/// same boxes.
+pub(crate) fn typed_wide_command(
+    box_type: &str,
+    scoped: bool,
+    parent: Option<boxes::SessionId>,
+) -> String {
+    let all = if scoped { "" } else { " --all" };
+    let parent = parent
+        .map(|box_id| format!(" --parent {box_id}"))
+        .unwrap_or_default();
+    format!("min {box_type} list{all}{parent} -o wide")
 }
 
 /// The line a typed listing prints when no box of `box_type` matches: for
@@ -609,6 +625,25 @@ pub(crate) async fn typed_box_rm_on_hosts(
 #[cfg(test)]
 mod tests {
     use super::activate_refusal;
+
+    /// The wide command a typed listing's footer names keeps `--parent`
+    /// with the resolved id, so it lists the same boxes.
+    #[test]
+    fn task_list_footer_keeps_the_parent() {
+        let id = boxes::SessionId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        assert_eq!(
+            super::typed_wide_command("task", false, Some(id)),
+            format!("min task list --all --parent {id} -o wide")
+        );
+        assert_eq!(
+            super::typed_wide_command("task", true, None),
+            "min task list -o wide"
+        );
+        assert_eq!(
+            super::typed_wide_command("session", false, None),
+            "min session list --all -o wide"
+        );
+    }
 
     /// BOX-210: `min session list` and `min task list` show boxes of their
     /// type only, so a session's running build boxes are not rows there.

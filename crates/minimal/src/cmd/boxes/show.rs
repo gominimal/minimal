@@ -72,7 +72,22 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
             bail!("{error}")
         }
     };
-    let details = show_details(&mut client, id).await;
+    let mut details = show_details(&mut client, id).await;
+    if args.output.is_none()
+        && let Some(name) = shown.record.name.as_deref()
+    {
+        details.name_shared = match super::list::list_box_records(&mut client, None).await {
+            Ok(listing) => listing
+                .iter()
+                .any(|entry| entry.box_id != id && entry.name.as_deref() == Some(name)),
+            // Unknown, so the id, which always reaches this box.
+            Err(error) => {
+                tracing::debug!(verb = "box show", box_id = %id, "the records were not listed: {error:#}");
+                true
+            }
+        };
+        details.entry_named_alike = crate::cmd::box_spec::spec_name_reaches_no_box(global, name);
+    }
     tracing::info!(verb = "box show", box_id = %id, outcome = "ok", host = %host.host);
     let home = super::list::home();
     let mut out = std::io::stdout().lock();
@@ -123,6 +138,12 @@ pub(crate) struct ShowDetails {
     /// Whether the host stores the spec the box was created with. `None`
     /// when the host did not answer.
     pub(crate) spec_stored: Option<bool>,
+    /// Another box on the host has this box's name, so the next-step
+    /// commands name the box by its id, which reaches only this box.
+    pub(crate) name_shared: bool,
+    /// An entry of the project here has the box's name, so `min box spec`
+    /// names the box by its id: given the name, it shows the entry.
+    pub(crate) entry_named_alike: bool,
 }
 
 /// One port of a box as `min box show` shows it: the host side, the port
@@ -230,6 +251,7 @@ async fn show_details(client: &mut client::Client, id: boxes::SessionId) -> Show
         declared_unread,
         runtime_unread,
         spec_stored,
+        ..ShowDetails::default()
     }
 }
 
@@ -945,15 +967,24 @@ pub(crate) fn render_box_show_in(
     }
     // What to read next: a terminal for a running box that has one, its
     // output otherwise, and the spec it runs with when the host stores it.
+    // Each names the box by its id where the name could reach another box,
+    // or an entry for `min box spec`.
+    let id = record.box_id.to_string();
+    let named = if details.name_shared { &id } else { &address };
     let mut next: Vec<(String, &str)> = Vec::new();
     if record.state == "running" && record.pty_enabled {
-        next.push((format!("min box attach {address}"), "open a terminal in it"));
+        next.push((format!("min box attach {named}"), "open a terminal in it"));
     } else {
-        next.push((format!("min box logs {address}"), "what it printed"));
+        next.push((format!("min box logs {named}"), "what it printed"));
     }
     if !shown.created_before_0_8 && details.spec_stored != Some(false) {
+        let spec = if details.entry_named_alike {
+            &id
+        } else {
+            named
+        };
         next.push((
-            format!("min box spec {address}"),
+            format!("min box spec {spec}"),
             if ended {
                 "the settings it ran with"
             } else {
@@ -1241,6 +1272,7 @@ mod build_box_tests {
             declared_unread: false,
             runtime_unread: false,
             spec_stored: Some(true),
+            ..ShowDetails::default()
         };
         let render = |details: &ShowDetails| {
             let mut out = Vec::new();
@@ -1269,6 +1301,41 @@ mod build_box_tests {
         ] {
             assert!(has_words(&text, &line), "{line:?} in:\n{text}");
         }
+        // A name that could reach another box, or an entry for
+        // `min box spec`, gives way to the id in the commands.
+        let id = shown.record.box_id.to_string();
+        let text = render(&ShowDetails {
+            entry_named_alike: true,
+            ..details.clone()
+        });
+        let commands = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.trim_start().strip_prefix("→ "))
+                .map(|line| {
+                    line.split_whitespace()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        };
+        assert!(
+            commands(&text).contains(&format!("min box spec {id}")),
+            "{text}"
+        );
+        assert!(
+            !commands(&text).contains(&"min box spec web".to_owned()),
+            "{text}"
+        );
+        let text = render(&ShowDetails {
+            name_shared: true,
+            ..details.clone()
+        });
+        let named = commands(&text);
+        assert!(!named.is_empty(), "{text}");
+        for command in named {
+            assert!(command.ends_with(&id), "{command} in:\n{text}");
+        }
         // A box with no ports has no Ports line, and one whose spec the
         // host does not store names no `min box spec`.
         let text = render(&ShowDetails {
@@ -1276,6 +1343,7 @@ mod build_box_tests {
             declared_unread: false,
             runtime_unread: false,
             spec_stored: Some(false),
+            ..ShowDetails::default()
         });
         assert!(!text.contains("Ports"), "{text}");
         assert!(!text.contains("min box spec"), "{text}");
@@ -1286,6 +1354,7 @@ mod build_box_tests {
             declared_unread: false,
             runtime_unread: true,
             spec_stored: None,
+            ..ShowDetails::default()
         });
         assert!(
             has_words(
@@ -1301,6 +1370,7 @@ mod build_box_tests {
             declared_unread: true,
             runtime_unread: false,
             spec_stored: Some(true),
+            ..ShowDetails::default()
         };
         let text = render(&declared_failed);
         assert!(
@@ -1329,6 +1399,7 @@ mod build_box_tests {
             declared_unread: true,
             runtime_unread: true,
             spec_stored: Some(true),
+            ..ShowDetails::default()
         };
         assert!(
             has_words(
@@ -1346,6 +1417,7 @@ mod build_box_tests {
             declared_unread: true,
             runtime_unread: false,
             spec_stored: Some(true),
+            ..ShowDetails::default()
         };
         assert!(
             has_words(

@@ -144,6 +144,16 @@ impl EventText {
             && !self.started.insert(label.to_owned());
         let shell = self.shells.contains(label);
         let line = event_line(event, labelled.then_some(label), shell, again);
+        // A follow labels a renamed child's later events with its new name,
+        // so what this text knows of the child moves to that name.
+        if let Some(new_name) = renamed_to(event) {
+            if self.shells.remove(label) {
+                self.shells.insert(new_name.to_owned());
+            }
+            if self.started.remove(label) {
+                self.started.insert(new_name.to_owned());
+            }
+        }
         writeln!(out, "{line}")
     }
 
@@ -508,7 +518,7 @@ pub(crate) async fn box_events_on_hosts_in(
                 ids.iter().map(|(id, _)| *id),
             )
         });
-        follow_events(reads, watch, mode, text, out).await
+        follow_events(reads, watch, mode, text, out, err).await
     } else {
         replay_events(reads, mode, labelled, text, out).await
     };
@@ -881,6 +891,7 @@ pub(crate) async fn follow_events<S: ChildSource>(
     mode: OutputMode,
     mut text: Option<EventText>,
     out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
 ) -> Result<(), anyhow::Error> {
     let labelled = watch.is_some();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Next>(64);
@@ -904,10 +915,15 @@ pub(crate) async fn follow_events<S: ChildSource>(
                 Ok(next) => next,
                 Err(_) => {
                     waits = false;
-                    crate::human_output::to_stderr(&format!(
-                        "{}\n",
+                    // The line is advisory, so a closed stderr does not
+                    // end the follow.
+                    if let Err(error) = writeln!(
+                        err,
+                        "{}",
                         EventText::waiting(crate::human_output::Style::for_stderr())
-                    ));
+                    ) {
+                        tracing::debug!("stderr closed: {error}");
+                    }
                     continue;
                 }
             }
@@ -926,6 +942,17 @@ pub(crate) async fn follow_events<S: ChildSource>(
     Ok(())
 }
 
+/// The name a `renamed` event gives its box, or `None` for any other event.
+fn renamed_to(event: &boxes::events::BoxEvent) -> Option<&str> {
+    if event.kind != boxes::events::BoxEventType::Renamed {
+        return None;
+    }
+    event
+        .data
+        .get("new_name")
+        .and_then(serde_json_lenient::Value::as_str)
+}
+
 /// How long a follow's stream is quiet before the follow says it waits.
 const CAUGHT_UP: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -940,7 +967,7 @@ type FirstUpdate = tokio::sync::mpsc::UnboundedSender<(boxes::BoxId, Result<(), 
 /// the read ends. With `first`, the read is of a new child: an error before
 /// its first event goes to the watch on `first`, not to the output.
 async fn read_stream<L: EventLines>(
-    label: String,
+    mut label: String,
     mut lines: L,
     tx: tokio::sync::mpsc::Sender<Next>,
     mut first: Option<(boxes::BoxId, FirstUpdate)>,
@@ -955,9 +982,18 @@ async fn read_stream<L: EventLines>(
             let _ = watch.send((id, Ok(())));
         }
         let end = !matches!(next, Ok(Some(_)));
+        // The rename's own line keeps the old name, and every later line
+        // names the box by its new one, as a fresh read would.
+        let renamed = match &next {
+            Ok(Some(event)) => renamed_to(event).map(str::to_owned),
+            _ => None,
+        };
         let next = next.map(|event| event.map(|event| (label.clone(), event)));
         if tx.send(next).await.is_err() || end {
             return;
+        }
+        if let Some(new_name) = renamed {
+            label = new_name;
         }
     }
 }

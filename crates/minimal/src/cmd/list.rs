@@ -2065,6 +2065,63 @@ mod host_show_tests {
         );
     }
 
+    /// An answerer that says it is starting claims no port, even when the
+    /// listing still records one. An older daemon's proxy failure, carried
+    /// in the answerer state with no sibling, still prints its Proxy line.
+    #[test]
+    fn host_show_trusts_the_answerer_reply() {
+        use crate::cmd::hosts::host_name_facts;
+        use minimald_rpc::{AnswererStatusReply, ProxyDown, ProxyDownCause, ZoneAnswererStatus};
+        let mut listing = facts().listing.unwrap();
+        listing.zone_answerer_port = Some(7656);
+        listing.answerer_bound = true;
+        listing.hostname_proxy_port = None;
+        let reply = |answerer, proxy_down| AnswererStatusReply {
+            answerer,
+            proxy_down,
+        };
+        // No reply: the listing's bound port.
+        assert_eq!(
+            host_name_facts(Some(&listing), None).0.as_deref(),
+            Some("<box>.min.internal, answered on 127.0.0.1:7656")
+        );
+        // A reply that says Starting: no line.
+        let starting = reply(ZoneAnswererStatus::Starting, None);
+        assert_eq!(host_name_facts(Some(&listing), Some(&starting)).0, None);
+        // The legacy shape keeps its proxy failure.
+        let legacy = reply(
+            ZoneAnswererStatus::ProxyNotServing {
+                port: 7654,
+                cause: ProxyDownCause::RedrawsRanOut,
+            },
+            None,
+        );
+        let down = ProxyDown {
+            port: 7654,
+            cause: ProxyDownCause::RedrawsRanOut,
+        };
+        assert_eq!(
+            host_name_facts(Some(&listing), Some(&legacy)).1,
+            Some(crate::resolver::proxy_down_line(&down))
+        );
+        // The sibling comes first when both are there.
+        let sibling = ProxyDown {
+            port: 7655,
+            cause: ProxyDownCause::RedrawsRanOut,
+        };
+        let both = reply(
+            ZoneAnswererStatus::ProxyNotServing {
+                port: 7654,
+                cause: ProxyDownCause::RedrawsRanOut,
+            },
+            Some(sibling.clone()),
+        );
+        assert_eq!(
+            host_name_facts(Some(&listing), Some(&both)).1,
+            Some(crate::resolver::proxy_down_line(&sibling))
+        );
+    }
+
     /// The footer of `min ls -o wide` names where each host answers box
     /// names and serves its proxy, labelled as the pools are.
     #[test]

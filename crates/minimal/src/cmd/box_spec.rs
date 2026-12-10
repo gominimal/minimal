@@ -292,6 +292,30 @@ impl std::fmt::Display for SpecFileInvalid {
 
 impl std::error::Error for SpecFileInvalid {}
 
+/// Whether `min box spec <name>`, run here, would not read the stored spec
+/// of the box named `name`: an entry of the project here has that name, so
+/// the command shows the entry (BCLI-022), or the project file here does not
+/// load, so a name refuses. A box id reaches the box in either case.
+pub(crate) fn spec_name_reaches_no_box(global: &GlobalArgs, name: &str) -> bool {
+    let project = global
+        .repo_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    let entries = project_file_bytes(&project).and_then(|bytes| match bytes {
+        Some((_, bytes)) => mfile::entry::read_entries(&bytes)
+            .map_err(|error| crate::ProjectFileInvalid { error }.into()),
+        None => Ok(Vec::new()),
+    });
+    match entries {
+        Ok(entries) => {
+            entries.iter().any(|entry| entry.name == name)
+                || (name == mfile::entry::DEFAULT_ENTRY_NAME
+                    && super::box_verbs::pick_box_start_entry(&entries, Some(name)).is_ok())
+        }
+        Err(_) => true,
+    }
+}
+
 /// [`box_spec_to`] before its project file error says the spec.
 async fn box_spec_render(
     global: &GlobalArgs,

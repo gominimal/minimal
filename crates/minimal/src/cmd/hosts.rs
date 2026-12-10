@@ -813,12 +813,28 @@ pub(crate) fn host_name_facts(
         Some(ZoneAnswererStatus::PortHeldNoChannel { port }) => Some(format!(
             "not answered: another program holds 127.0.0.1:{port} (UDP)"
         )),
+        // The answerer is starting, and the port the listing still records
+        // may be free, so no line claims it.
+        Some(ZoneAnswererStatus::Starting) => None,
+        // No reply, or an older daemon's proxy state, which names no fact
+        // of the answerer: the listing's port, when it is bound.
         _ => listing
             .filter(|listing| listing.answerer_bound)
             .and_then(|listing| listing.zone_answerer_port)
             .map(|port| format!("{names}, answered on 127.0.0.1:{port}")),
     };
-    let proxy = match answerer.and_then(|reply| reply.proxy_down.as_ref()) {
+    // An older daemon carries the proxy's failure in the answerer state
+    // itself, with no sibling. The sibling comes first when both are there.
+    let proxy_down = answerer.and_then(|reply| {
+        reply.proxy_down.clone().or(match &reply.answerer {
+            ZoneAnswererStatus::ProxyNotServing { port, cause } => Some(minimald_rpc::ProxyDown {
+                port: *port,
+                cause: cause.clone(),
+            }),
+            _ => None,
+        })
+    });
+    let proxy = match proxy_down.as_ref() {
         Some(down) => Some(crate::resolver::proxy_down_line(down)),
         None => match listing {
             Some(listing) => match (

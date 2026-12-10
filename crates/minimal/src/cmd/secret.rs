@@ -1230,13 +1230,13 @@ pub(crate) fn run_list(
         }
         writeln!(out, "{line}")?;
     }
+    // The store answering now need not hold every listed secret: on Linux
+    // one can stay in the encrypted file after Secret Service comes up, so
+    // the footer names no store, and `-v` names each secret's own.
     writeln!(
         out,
         "{}",
-        style.dim(&format!(
-            "Stored in {}. -v shows the store details.",
-            store.place()
-        ))
+        style.dim("-v shows where each secret is stored.")
     )?;
     Ok(())
 }
@@ -2460,7 +2460,7 @@ mod tests {
 ux-ask     api.example.com  header Authorization  yes
 ux-dummy   example.com      header X-Ux-Test      no
 ux-dummy2  nowhere yet      -                     no
-Stored in the keychain store. -v shows the store details.
+-v shows where each secret is stored.
 "
         );
         let terminal = render(crate::human_output::Style::forced(true, true));
@@ -2470,7 +2470,7 @@ Stored in the keychain store. -v shows the store details.
 ux-ask     api.example.com  header Authorization  yes
 ux-dummy   example.com      header X-Ux-Test      no
 ux-dummy2  {yellow}nowhere yet{/yellow}      -                     no
-{dim}Stored in the keychain store. -v shows the store details.{/dim}
+{dim}-v shows where each secret is stored.{/dim}
 "
         );
         assert_eq!(
