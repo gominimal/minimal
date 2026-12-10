@@ -320,6 +320,93 @@ pub fn record_box_id(id: &str) {
     }
 }
 
+/// The golden files that pin the bytes of the machine modes (gominimal/minimal#4006).
+///
+/// Each file under `crates/minimal/tests/fixtures/json/` holds what one
+/// `-o json` or `-o jsonl` rendering writes for a fixed input, byte for byte.
+/// A change to human text never touches them, so a test that fails here
+/// means a change reached the machine output. To pin another rendering, add
+/// a test that renders it from a fixed input and calls [`assert_fixture`]
+/// with a new file name, then run it once with `MIN_BLESS_JSON_FIXTURES=1`
+/// to write the file. The variable writes a missing file only. A file that
+/// exists is never rewritten by a test run: changing one is a schema change,
+/// made by hand and reviewed on its own.
+///
+/// It is public, and hidden, so the `min` binary's own tests use the same
+/// check.
+#[doc(hidden)]
+pub mod json_fixtures {
+    use std::path::PathBuf;
+
+    /// The variable that writes a missing fixture instead of failing. It
+    /// never rewrites a fixture that exists.
+    pub const BLESS_VAR: &str = "MIN_BLESS_JSON_FIXTURES";
+
+    /// The path of the fixture `name`.
+    #[must_use]
+    pub fn path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/json")
+            .join(name)
+    }
+
+    /// Assert that `actual` is byte-identical to the fixture `name`.
+    ///
+    /// # Panics
+    ///
+    /// When it is not, or the fixture is missing and the variable is unset.
+    pub fn assert_fixture(name: &str, actual: &[u8]) {
+        let bless = std::env::var_os(BLESS_VAR).is_some_and(|v| !v.is_empty());
+        if let Err(e) = check_fixture(&path(name), actual, bless) {
+            panic!("{e}");
+        }
+    }
+
+    /// Compare `actual` with the file at `path`. With `bless`, a missing file
+    /// is written; a file that exists is still compared, never rewritten.
+    ///
+    /// # Errors
+    ///
+    /// The difference, or why the file could not be read or written.
+    pub fn check_fixture(path: &std::path::Path, actual: &[u8], bless: bool) -> Result<(), String> {
+        if bless && !path.exists() {
+            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            return std::fs::write(path, actual).map_err(|e| e.to_string());
+        }
+        let expected = std::fs::read(path).map_err(|e| {
+            format!(
+                "{}: {e}. Run the test with {BLESS_VAR}=1 to write a new fixture.",
+                path.display()
+            )
+        })?;
+        if expected == actual {
+            return Ok(());
+        }
+        Err(format!(
+            "the machine output changed; {} no longer matches. {BLESS_VAR} never \
+             rewrites an existing fixture: a change to it is made by hand.\n\
+             --- expected\n{}\n--- actual\n{}",
+            path.display(),
+            String::from_utf8_lossy(&expected),
+            String::from_utf8_lossy(actual),
+        ))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn json_fixture_bless_writes_only_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.json");
+        check_fixture(&path, b"{}", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        // An existing fixture is compared even with the variable set.
+        assert!(check_fixture(&path, b"{\"x\":1}", true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        check_fixture(&path, b"{}", false).unwrap();
+        assert!(check_fixture(&dir.path().join("absent.json"), b"{}", false).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +563,22 @@ mod tests {
             assert_eq!(value["hint"], hint);
             assert_eq!(error_line(&failure).unwrap(), text.trim_end());
         }
+    }
+
+    /// gominimal/minimal#4006: the `min/v1/error` line of a failed
+    /// machine-mode run, byte for byte, with and without a hint.
+    #[test]
+    fn json_output_fixture_error_object() {
+        let mut err = Vec::new();
+        for hint in ["Run min box list --all to list every box.", ""] {
+            let failure = crate::MachineModeFailure::new(
+                "not_found",
+                "No box named web.".into(),
+                hint.into(),
+            );
+            write_error(&mut err, &failure).unwrap();
+        }
+        json_fixtures::assert_fixture("error.jsonl", &err);
     }
 
     /// A grant renders as its reference, never its source's value.

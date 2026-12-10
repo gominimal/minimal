@@ -260,6 +260,7 @@ impl BoxLauncher for MockLauncher {
             // The mock's process is a plain host child with no pre-exec
             // closure to hold it.
             start_gate: None,
+            program_gate: None,
             pipes,
         })
     }

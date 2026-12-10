@@ -34,7 +34,7 @@ Runs the minimald server in the foreground.
 | `--instance-num <N>` | The instance number of this daemon. It sets the client paths under `<minimal_state_dir>/providers/local-minimald<N>`, where the SSH socket is `ssh.sock`. Default: `0` |
 | `--vsock` | Serve the SSH socket over vsock, not a Unix domain socket. The vsock port is the default port base plus `--instance-num` |
 | `--hostname-proxy-port <PORT>` | The port for the host-side hostname proxy, which clients set `HTTP(S)_PROXY` to. With the flag unset, the daemon tries 7654. When 7654 is busy, it asks the OS for a free port and reports that port to clients. `min ls` prints it, and a second daemon on the host gets a port of its own. When a port that you set is busy, the daemon does not start the proxy on another port |
-| `--zone-answerer-port <PORT>` | The UDP port for `*.min.internal` that the daemon holds as the single-operator interim. The default is 7656. The interim runs only while the host has no `minzoned` answerer service installed. With the service installed, the daemon sends its box names to the service and does not hold the port. When the port is busy, the daemon reports an error and does not move to another port |
+| `--zone-answerer-port <PORT>` | The UDP port where the daemon answers `*.min.internal` names itself while the host has no `minzoned` service. The default is 7656. With the service installed, the daemon sends its box names to the service and does not hold the port. When the port is busy, the daemon reports an error and does not move to another port |
 | `--detach` | Start minimald in a new session (`setsid`) and return when clients can connect to the SSH socket. After 14 seconds without that, it exits with an error. `min` uses it to start a native daemon on Linux. The daemon refuses `--detach` with `--vsock` |
 | `--gvproxy-bin <PATH>` | The path to the gvproxy ("gvisor-tap-vsock") binary for own-address networking. The default is the installed binary: the user-local `bin/gvproxy-min` that the installer writes, else the system install path. Set it to a local build to use own-address boxes without an install |
 | `--egress-deny-all-opt-out` | Keep allow-all egress for a box that declares no `egress` section. Without the flag, an own-address box with no egress declaration cannot reach any external address, and the `EGRESS` column of `min ls` shows `deny-all (default)`. A box that declares its own egress section keeps it either way. The daemon reads the flag when it starts, so restart the daemon to change it |
@@ -67,7 +67,7 @@ When the daemon runs the interim answerer, it logs a line with
 `component=zone-answerer` and `status=serving`. The line names the `port`,
 the `listener` address and the `channel` path.
 
-`min ls` prints a `HOSTNAME PROXY` line with the proxy's port. It also
+`min ls -o wide` prints a `HOSTNAME PROXY` line with the proxy's port. It also
 prints a `DNS SERVICE` line, marked `(UDP)`, for the answerer that serves
 the box names of this daemon. That is the port of the `minzoned` service,
 or the interim's port. It is the port for the host's resolver, not a value
@@ -87,5 +87,5 @@ Prints a shell tab-completion script for `minimald`. The shells are `bash`,
 
 - `minimald` accepts the hidden `--stdlib-dir` flag but does not use it.
 - With `--zone-answerer-port 0`, the interim answerer listens on a port that
-  the OS chooses, but the `DNS SERVICE` line of `min ls` shows port `0`.
+  the OS chooses, but the `DNS SERVICE` line of `min ls -o wide` shows port `0`.
   Set a port other than `0` for the host's resolver to use.

@@ -210,6 +210,9 @@ pub enum Error {
         name: String,
         table: Option<String>,
         file: String,
+        /// The key that sets it: `env_vars`, or a 0.7 `vars` or
+        /// `vars_lenient` that a release in the grace window reads (N186).
+        key: &'static str,
         /// Whether `file` is the project's `minimal.toml`.
         in_project_file: bool,
     },
@@ -396,6 +399,14 @@ impl Error {
             | Error::TrustedCaRefused { .. } => Some(3),
             _ => None,
         }
+    }
+
+    /// Whether the error refuses one entry of a file that loads: an entry
+    /// of a type this release creates no box of (BOX-063). The file's other
+    /// entries stay usable, so a caller does not say that it does not load.
+    #[must_use]
+    pub fn refuses_one_entry(&self) -> bool {
+        matches!(self, Error::BoxType(e) if matches!(**e, crate::box_types::BoxTypeError::Unsupported { .. }))
     }
 
     /// Whether the error is in the project's `minimal.toml`. A refusal
@@ -597,10 +608,14 @@ impl fmt::Display for Error {
                     (None, Some(file)) => write!(f, "{}: ", sentence_start(file))?,
                     (None, None) => write!(f, "minimal.toml: ")?,
                 }
+                // The refusal's own sentence says the release does not read
+                // the old spelling, so the hint gives only the change to
+                // make (BOX-050).
                 write!(
                     f,
-                    "this release no longer reads {}.\n{legacy}",
-                    legacy.what()
+                    "this release no longer reads {}.\nhint: {}",
+                    legacy.what(),
+                    legacy.change()
                 )
             }
             Error::InteractiveTask { table, name } => write!(
@@ -824,16 +839,20 @@ impl fmt::Display for Error {
                 }
             }
             Error::InvalidVarName {
-                name, table, file, ..
+                name,
+                table,
+                file,
+                key,
+                ..
             } => {
                 match table {
                     Some(table) => write!(f, "{table} in {file} sets ")?,
                     None => write!(f, "{file} sets ")?,
                 }
                 if name.is_empty() {
-                    write!(f, "a variable with an empty name in `env_vars`.")?;
+                    write!(f, "a variable with an empty name in `{key}`.")?;
                 } else {
-                    write!(f, "the variable `{name}` in `env_vars`.")?;
+                    write!(f, "the variable `{name}` in `{key}`.")?;
                 }
                 write!(
                     f,

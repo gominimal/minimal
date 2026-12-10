@@ -105,7 +105,8 @@ pub const PINNED_CHANNEL: &str = "pinned";
 pub const INSTALLER_VAR: &str = "MINIMAL_UNDER_INSTALLER";
 
 /// The state directory: `--minimal-dir`, else `$XDG_STATE_HOME/minimal`.
-fn state_dir(global: &GlobalArgs) -> Option<PathBuf> {
+/// [`crate::human_output::DailyNotes`] keeps its file here too.
+pub(crate) fn state_dir(global: &GlobalArgs) -> Option<PathBuf> {
     global
         .minimal_dir
         .clone()

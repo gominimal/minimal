@@ -172,10 +172,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p boxes unqualified_name_on_two_hosts_refused_exit2_lists_candidates
 
-- **BOX-007** IF a written box name is not a DNS label of 1 to 63 ASCII letters, digits and `-` with no `-` at either end, is `self` or another label that the local zone reserves (networking design §7.1), or has the form of a box id, THEN THE SYSTEM SHALL refuse the creation with exit 3 and a message that quotes the name and says which of these rules it breaks, and SHALL never convert the name.
+- **BOX-007** IF a written box name is not a DNS label of 1 to 63 ASCII letters, digits and `-` with no `-` at either end, is `self` or another label that the local zone reserves (networking design §7.1), or has the form of a box id, THEN THE SYSTEM SHALL refuse the creation with exit 2 and a message that quotes the name and says which of these rules it breaks, and SHALL never convert the name.
   tier:     T0
   verify:   cargo nextest run -p mfile written_name_not_label_reserved_or_id_form_exit3
-  <!-- A written name from `--name` is refused with exit 3 as one from `[box] name` is (Karl, 2026-11-23). An entry named `self` stays refused by BOX-046's sub-bullet. -->
+  <!-- A written name from `--name` is refused as one from `[box] name` is (Karl, 2026-11-23). Both exit 2, the architecture's code for a usage error (Karl, 2026-12-09, #4006). An entry named `self` stays refused by BOX-046's sub-bullet. -->
   - WHEN a creation reaches `minimald` with a requested name THE SYSTEM SHALL apply this requirement's rules to the name in `minimald`, whatever client sent the creation, and refuse a name that breaks one with exit 3 before it assigns any name (BOX-220).
     tier:   T0
     verify: cargo nextest run -p minimald daemon_refuses_requested_name_breaking_box007_exit3
@@ -187,7 +187,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF the new name is one that another box on the same host has, in any state, THEN THE SYSTEM SHALL refuse the rename with exit 2 and a message that names that box and gives its state only where the caller may read that box (Gatehouse `BoxRead`) and otherwise says only that the name is taken, and SHALL leave the box, its name and its events unchanged.
     tier:   T0
     verify: cargo nextest run -p boxes rename_to_taken_name_refused_exit2_holder_only_with_box_read
-  - IF the new name breaks a rule of BOX-007 THEN THE SYSTEM SHALL refuse the rename with exit 3 and a message that quotes the name and says which rule it breaks, as BOX-007 does for a creation, before it tests the name against the host's other boxes, and SHALL leave the box, its name and its events unchanged.
+  - IF the new name breaks a rule of BOX-007 THEN THE SYSTEM SHALL refuse the rename with exit 2 and a message that quotes the name and says which rule it breaks, as BOX-007 does for a creation, before it tests the name against the host's other boxes, and SHALL leave the box, its name and its events unchanged.
     tier:   T0
     verify: cargo nextest run -p boxes rename_to_name_breaking_box007_refused_exit3
 
@@ -417,9 +417,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
 - **BOX-050** WHERE a file carries a top-level `[session]` table THE SYSTEM SHALL read it as `[defaults.session]` for one release and print one hint each time the legacy table is read.
   tier:     T0
   verify:   cargo nextest run -p mfile legacy_session_table_reads_as_defaults_session_with_hint
-  - IF a legacy table from BOX-050 or BOX-052, a legacy `[network] mode` spelling from BOX-079, or a flat `[network]` egress key from BOX-157, is present after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the same hint.
+  - IF a legacy table from BOX-050 or BOX-052, a legacy `[network] mode` spelling from BOX-079, or a flat `[network]` egress key from BOX-157, is present after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the hint's change to make, without the hint's sentence that names the release that refuses the old spelling.
     tier:   T0
     verify: cargo nextest run -p mfile legacy_tables_exit3_after_grace_release
+    <!-- unwanted; the refusal already says that this release does not read the old spelling, so a sentence about a release that will refuse it reads as redundant and contradictory (Karl, 2026-12-10, on #4203) -->
 
 - **BOX-165** WHERE a project declares no entry whose type, or whose type's built-in root, is `session`, and no entry named `default`, THE SYSTEM SHALL expand an implicit `[sessions.default]` entry from the project's other layers in BOX-064's order, with no entry layer of its own, including for a project with no `minimal.toml`.
   tier:     T0
@@ -510,13 +511,14 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile pty_enabled_against_built_in_root_exit3
     verify: cargo nextest run -p minimal pty_enabled_against_built_in_root_refused_by_start_and_box_spec
-  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry setting a run command or no `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. `min box spec` SHALL check an entry against the verb its run command selects: a run where the entry sets one, else a start.
+  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry setting a run command or no `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. `min box spec` SHALL NOT apply this check: it renders the spec of the verb the entry's run command selects, a run where the entry sets one, else a start, whether or not that verb would admit the entry.
     tier:   T0
     verify: cargo nextest run -p minimal start_refuses_entry_with_run_command_exit2_hints_box_run
     verify: cargo nextest run -p minimal start_refuses_entry_without_terminal_exit2
     verify: cargo nextest run -p minimal run_refuses_entry_without_run_command_exit2
     verify: cargo nextest run -p minimal run_refuses_until_stopped_entry_exit2
-    verify: cargo nextest run -p minimal box_spec_refuses_what_the_entry_verb_refuses
+    verify: cargo nextest run -p minimal box_spec_renders_an_entry_its_verb_would_refuse
+    <!-- Karl, 2026-12-09 (#4175): a spec shows what a box would be, so it never refuses with a verb's admission; an unshipped type still gets BOX-063's refusal, as from min box start -->
     verify: cargo nextest run -p minimal dashboard_create_refuses_an_entry_with_a_run_command
 
 - **BOX-062** THE SYSTEM SHALL never let a type constraint add a package, a port, or an egress entry.
@@ -600,7 +602,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF one layer sets one variable name to two different values across its `env_vars`, `vars` and `vars_lenient` THEN THE SYSTEM SHALL fail with exit 3, and the error SHALL name the file, the table and the variable.
     tier:   T0
     verify: cargo nextest run -p mfile legacy_loadout_var_keys_read_as_env_vars_with_hint
-  - IF a layer sets `vars` or `vars_lenient` after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the same hint.
+  - IF a layer sets `vars` or `vars_lenient` after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the hint's change to make, as BOX-050's refusal does.
     tier:   T0
     verify: cargo nextest run -p mfile legacy_loadout_var_keys_exit3_after_grace_release
 
@@ -1030,12 +1032,12 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimal git_dir_named_by_a_link_or_a_spaced_path_is_covered
 
-- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
+- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196, BOX-236, BOX-237, BOX-246 or BOX-247 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
   <!-- unwanted; gominimal/arch#180 ruling 4: exit 1 was rejected, because a caller cannot tell it from an entrypoint that exited 1; the architecture's table gives 125 to a failure on `min`'s side of a run-style command, so no new code is added -->
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_exit125_when_task_succeeded
 
-- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
+- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196, BOX-236, BOX-237, BOX-246 or BOX-247 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_keeps_failed_task_exit_code
 
@@ -1049,6 +1051,16 @@ After this ships, a developer on a stock install with no identity plane runs ses
   <!-- unwanted; the source-side half of BOX-192: a task, possibly agent-run, must not copy files from outside its project into the project; `min box cp` reads through the box's file server, which already refuses a path that leaves the served directories -->
   tier:     T0
   verify:   cargo nextest run -p minimal export_source_symlink_out_of_workbench_writes_nothing
+
+- **BOX-246** IF an export's path in the box, or any file or directory inside a directory export, resolves through a symlink to a path at or below a directory in the box's `/workbench` whose name BOX-234 reads as `.git` THEN THE SYSTEM SHALL write nothing for that export, checking every source of the export before it writes any file, print on stderr one line that names the export's path and says it leads into a git folder, and still copy the other exports.
+  <!-- unwanted; gominimal/minimal#4198: BOX-235 leaves out an entry named `.git`, but a link with another name led into the box's `.git` and the native copy wrote its hooks and config onto the host. Checked on the source side, so it holds whether or not the host's copy of the project has the link -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal export_follows_links_only_inside_its_tree_and_never_into_git
+
+- **BOX-247** IF a file or directory inside a directory export resolves through a symlink to a path outside the export's own directory, after links, or an export's path resolves to a directory that holds that path THEN THE SYSTEM SHALL write nothing for that export, checking every source of the export before it writes any file, print on stderr one line that names the export's path and says where the link leads, and still copy the other exports.
+  <!-- unwanted; gominimal/minimal#4198: a link to `..` copied the project into the export. BOX-187 still follows a link that stays inside the export's own directory -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal export_follows_links_only_inside_its_tree_and_never_into_git
 
 
 - **BOX-197** WHEN BOX-193 or BOX-194 sets the exit code of the command that copied THE SYSTEM SHALL keep the entrypoint's own exit code on the box's record, so that a later `min box wait` returns that code.

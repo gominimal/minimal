@@ -278,7 +278,7 @@ impl std::fmt::Display for SpecFileInvalid {
         // printer's `{:#}` shows it once. A refusal that a loadout causes
         // names the loadout, so it does not say that the project's file
         // does not load.
-        if !self.error.is_in_project_file() {
+        if !self.error.is_in_project_file() || self.error.refuses_one_entry() {
             return write!(f, "Cannot show the spec: {}", self.error);
         }
         write!(
@@ -291,6 +291,41 @@ impl std::fmt::Display for SpecFileInvalid {
 }
 
 impl std::error::Error for SpecFileInvalid {}
+
+/// [`spec_name_reaches_no_box`] on a blocking thread, so reading the
+/// project file does not block the async executor. A lookup that does not
+/// finish counts as yes, so the command names the box by its id.
+pub(crate) async fn spec_name_reaches_no_box_off_executor(global: &GlobalArgs, name: &str) -> bool {
+    let global = global.clone();
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || spec_name_reaches_no_box(&global, &name))
+        .await
+        .unwrap_or(true)
+}
+
+/// Whether `min box spec <name>`, run here, would not read the stored spec
+/// of the box named `name`: an entry of the project here has that name, so
+/// the command shows the entry (BCLI-022), or the project file here does not
+/// load, so a name refuses. A box id reaches the box in either case.
+pub(crate) fn spec_name_reaches_no_box(global: &GlobalArgs, name: &str) -> bool {
+    let project = global
+        .repo_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    let entries = project_file_bytes(&project).and_then(|bytes| match bytes {
+        Some((_, bytes)) => mfile::entry::read_entries(&bytes)
+            .map_err(|error| crate::ProjectFileInvalid { error }.into()),
+        None => Ok(Vec::new()),
+    });
+    match entries {
+        Ok(entries) => {
+            entries.iter().any(|entry| entry.name == name)
+                || (name == mfile::entry::DEFAULT_ENTRY_NAME
+                    && super::box_verbs::pick_box_start_entry(&entries, Some(name)).is_ok())
+        }
+        Err(_) => true,
+    }
+}
 
 /// [`box_spec_to`] before its project file error says the spec.
 async fn box_spec_render(
@@ -450,11 +485,17 @@ fn project_rows(global: &GlobalArgs, args: &BoxSpecArgs, out: &mut Vec<u8>) -> a
     // message. The expansion below loads the file again.
     match mfile::File::from_dir_recursive(&project) {
         Ok(file) => file.print_diagnostics(),
-        Err(mfile::Error::NotFound) => anyhow::bail!(
-            "No {} found in {} or its parent directories.",
-            mfile::MFILE_NAME,
-            project.display()
-        ),
+        Err(mfile::Error::NotFound) => {
+            return Err(crate::human_errors::NoProjectFile {
+                message: format!(
+                    "No {} found in {} or its parent directories.",
+                    mfile::MFILE_NAME,
+                    project.display()
+                ),
+                dir: project,
+            }
+            .into());
+        }
         Err(error) => {
             return Err(crate::ProjectFileInvalid { error }.into());
         }
@@ -1158,11 +1199,15 @@ fn expand_entry(
 ) -> anyhow::Result<EntrySpec> {
     let invalid = |error| crate::ProjectFileInvalid { error };
     let Some((root, bytes)) = project_file_bytes(project)? else {
-        anyhow::bail!(
-            "No {} found in {} or its parent directories.",
-            mfile::MFILE_NAME,
-            project.display()
-        );
+        return Err(crate::human_errors::NoProjectFile {
+            message: format!(
+                "No {} found in {} or its parent directories.",
+                mfile::MFILE_NAME,
+                project.display()
+            ),
+            dir: project.to_path_buf(),
+        }
+        .into());
     };
     let root = camino::Utf8PathBuf::from_path_buf(root)
         .map_err(|_| anyhow::anyhow!("Project path is not valid UTF-8"))?;
@@ -1190,18 +1235,12 @@ fn expand_entry(
         .unwrap_or_else(|| boxes::SESSION_BOX_TYPE.to_owned());
     // The entry's run command picks the run path, never its type's name
     // (BOX-160, BCLI-090): the spec is the one the verb its run command
-    // selects creates, and it refuses what that verb refuses.
+    // selects creates. A spec shows that spec whether or not the verb would
+    // admit the entry (#4175): it is how a person sees why a start or a run
+    // refuses, so it never refuses with the verb's admission itself. An
+    // entry of a type this release creates no box of is still refused, by
+    // the expansion, with the text `min box start` gives it (BOX-063).
     let task_rooted = entry.sets_run_command();
-    let (verb, command) = if task_rooted {
-        (mfile::spec::CreateVerb::Run, "min box run")
-    } else {
-        (mfile::spec::CreateVerb::Start, "min box start")
-    };
-    if task_rooted {
-        crate::refuse_entry_run(&root, &bytes, entry, command)?;
-    } else {
-        crate::refuse_entry_verb(Some(&bytes), entry, verb, command)?;
-    }
     let overrides = &args.overrides;
     if task_rooted {
         // The run path takes neither flag, so the spec refuses them.
@@ -2877,5 +2916,24 @@ mod tests {
                 .unwrap()
                 .ends_with("# Infrastructure CAs: none.\n")
         );
+    }
+
+    /// gominimal/minimal#4006: the lookup runs off the async executor. An
+    /// entry of the project with the box's name, or a project file that
+    /// does not load, sends `min box show` to the id. Any other name
+    /// reaches the box.
+    #[tokio::test]
+    async fn spec_name_lookup_runs_off_the_executor() {
+        let project = tempfile::tempdir().expect("tempdir");
+        std::fs::write(project.path().join(mfile::MFILE_NAME), b"[sessions.web]\n")
+            .expect("writes");
+        let global = GlobalArgs {
+            repo_dir: Some(project.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(spec_name_reaches_no_box_off_executor(&global, "web").await);
+        assert!(!spec_name_reaches_no_box_off_executor(&global, "api").await);
+        std::fs::write(project.path().join(mfile::MFILE_NAME), b"[sessions.web\n").expect("writes");
+        assert!(spec_name_reaches_no_box_off_executor(&global, "api").await);
     }
 }

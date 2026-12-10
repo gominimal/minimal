@@ -1967,7 +1967,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         if status.code().is_some() {
             eprintln!(
                 "minvmd: the VM exited abnormally (code {code}); if a build was killed for lack \
-                 of resources, raise them with `minvmd config set --ram-mib <MiB>` / `--vcpus <n>`."
+                 of resources, raise them with `minvmd config set --ram <size>` (such as \
+                 `--ram 8GB`) / `--vcpus <n>`."
             );
         }
         bail!("VMM child exited with code {code}");

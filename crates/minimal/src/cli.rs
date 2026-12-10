@@ -17,8 +17,10 @@ use crate::diag;
 /// once, and it names no other command:
 /// `top_level_help_names_every_visible_command` in `tests.rs` holds it to
 /// that. `$computer` is the indented list under "This computer:", the one
-/// part that changes with the `remote-access` feature. `{options}` renders
-/// the short option help for `-h` and the long help for `--help`.
+/// part that changes with the `remote-access` feature. The options are
+/// written out too, one line each, because clap's `{options}` prints the
+/// long help for `--help` and the global options carry long help for the
+/// subcommands. The same test holds the lines to the visible options.
 macro_rules! top_level_help {
     ($computer:literal) => {
         concat!(
@@ -34,11 +36,11 @@ macro_rules! top_level_help {
             "  auth       Sign in to GitHub for your boxes\n",
             "  secret     Store the secrets that boxes use by name\n",
             "  init       Write minimal.toml for this project\n",
-            "  session    Start, attach to and stop session boxes\n",
             "\n",
             "Work with boxes:\n",
             "  ls         List the boxes of every project\n",
             "  box        Create, inspect, stop and remove any box\n",
+            "  session    Start, attach to and stop session boxes\n",
             "  task       Run the project's tasks, each in a box\n",
             "  loadout    List the loadouts that add your tools\n",
             "  net        Forward a box's ports to this computer\n",
@@ -53,12 +55,18 @@ macro_rules! top_level_help {
             $computer,
             "\n",
             "Options:\n",
-            "{options}\n",
+            "  -C, --repo-dir <DIR>    Use DIR as the project\n",
+            "      --provider <NAME>   One of: local, local-minvmd\n",
+            "      --vm <NAME>         Use this named minvmd VM\n",
+            "      --no-input          Fail instead of asking\n",
+            "  -v, --verbose           Print the detail lines of a start\n",
+            "  -h, --help              Print help\n",
+            "  -V, --version           Print version\n",
             "\n",
             "Examples:\n",
             "  min auth login\n",
-            "  min init\n",
-            "  min session start\n",
+            "  min\n",
+            "  min ls\n",
             "\n",
             "Docs: https://minimal.dev/docs",
         )
@@ -77,11 +85,83 @@ pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
     "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions,\n  mesh\n"
 );
 
+/// One group of verbs in a noun's help (gominimal/minimal#4006): its
+/// heading, whether each verb gets a line with its one-line help or the
+/// verbs share one line, and the verbs.
+pub(crate) type VerbGroup = (&'static str, bool, &'static [&'static str]);
+
+/// The verbs of `min box`, in the groups its help lists them under
+/// (gominimal/minimal#4006). A test holds the groups to the visible verbs.
+pub(crate) const BOX_VERB_GROUPS: &[VerbGroup] = &[
+    ("Create and use", true, &["start", "attach", "exec", "run"]),
+    (
+        "Look",
+        false,
+        &["list", "show", "logs", "events", "spec", "audit", "wait"],
+    ),
+    (
+        "Change",
+        false,
+        &["stop", "resume", "restart", "rename", "cp"],
+    ),
+    ("Clean up", false, &["rm", "prune"]),
+];
+
+/// The verbs of `min session`, in the groups its help lists them under.
+pub(crate) const SESSION_VERB_GROUPS: &[VerbGroup] = &[
+    ("Create and use", true, &["start", "attach"]),
+    ("Look", false, &["list", "logs"]),
+    ("Change", false, &["stop"]),
+    ("Clean up", false, &["rm"]),
+];
+
+/// `min box --help` and `min session --help` list their verbs in groups
+/// (gominimal/minimal#4006): the verbs that make and enter a box each
+/// with its own one-line help, so the lines cannot drift from the verbs'
+/// help, and the rest of each group on one line. Every other command
+/// keeps clap's layout.
+fn grouped_verb_help(cmd: clap::Command) -> clap::Command {
+    let groups = match cmd.get_name() {
+        "box" => BOX_VERB_GROUPS,
+        "session" => SESSION_VERB_GROUPS,
+        _ => return cmd,
+    };
+    let width = groups
+        .iter()
+        .filter(|(_, detailed, _)| *detailed)
+        .flat_map(|(_, _, verbs)| verbs.iter())
+        .map(|verb| verb.len())
+        .max()
+        .unwrap_or(0);
+    let mut verbs = String::new();
+    for (heading, detailed, names) in groups {
+        verbs.push_str(&format!("{heading}:\n"));
+        if *detailed {
+            for name in *names {
+                let about = cmd
+                    .find_subcommand(name)
+                    .and_then(clap::Command::get_about)
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                verbs.push_str(&format!("  {name:<width$}  {about}\n"));
+            }
+        } else {
+            verbs.push_str(&format!("  {}\n", names.join("  ")));
+        }
+    }
+    // `{all-args}` would list the verbs a second time, so the options come
+    // from `{options}`, which lists the global options with -h.
+    cmd.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{verbs}\nOptions:\n{{options}}{{after-help}}"
+    ))
+}
+
 #[derive(Parser)]
 #[command(name = "min", version = version::VERSION, long_version = version::LONG_VERSION)]
 #[command(about = "min runs your coding agent in a box on this computer.")]
 #[command(help_template = TOP_LEVEL_HELP)]
-#[command(subcommand_required = false)]
+#[command(subcommand_required = false, max_term_width = 100)]
+#[command(mut_subcommands(grouped_verb_help))]
 pub struct Cli {
     // Optional: a bare `min` (no subcommand) routes into a session in a
     // terminal, and prints a read-only state report otherwise — see
@@ -292,6 +372,212 @@ fn retired_tip(err: &clap::Error, args: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Where the command word `arg` that the parser refused sits in `args`, for
+/// a command whose words are `path` and that takes one
+/// box before the command: the first word equal to `arg` after the path,
+/// its options and the box. `min box exec web -t web` refuses the second
+/// `web`, not the box (#4006 review).
+fn refused_command_at(args: &[String], path: &[String], arg: &str) -> Option<usize> {
+    let mut words_seen = 0;
+    let mut box_seen = false;
+    for (at, word) in args.iter().enumerate() {
+        if word.starts_with('-') {
+            continue;
+        }
+        // The command's own words, in order. A word between them is the
+        // value of a global option, such as the folder of `-C`.
+        if let Some(next) = path.get(words_seen) {
+            if word == next {
+                words_seen += 1;
+            }
+            continue;
+        }
+        if !box_seen {
+            box_seen = true;
+            continue;
+        }
+        if word == arg {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// A usage mistake that the parser refused, as one `error:` line and a
+/// next step, in place of the parser's usage block: a command that is not
+/// there, an option that is not there (`--path` gets `-C`, and a value for
+/// the box's command gets the `--` that passes it on), one argument too
+/// many, and two options that cannot go together. `None` for any other
+/// refusal, and for a retired spelling, whose tip the parser's text
+/// carries. The run still ends with exit 2.
+#[must_use]
+pub fn usage_problem(err: &clap::Error, args: &[String]) -> Option<crate::human_output::Problem> {
+    use crate::human_output::Problem;
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if retired_tip(err, args).is_some() {
+        return None;
+    }
+    let (path, _) = command_path(args);
+    // A step is a command to paste: each word is quoted as the shell reads
+    // it, so a folder with a space stays one argument (#4006 review).
+    let named = |words: &[String]| {
+        std::iter::once("min".to_owned())
+            .chain(words.iter().map(|word| crate::cmd::shell_word(word)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let command = named(&path);
+    let help = (format!("{command} --help"), "show what it takes");
+    let string = |kind| match err.get(kind) {
+        Some(ContextValue::String(value)) => Some(value.clone()),
+        Some(ContextValue::Strings(values)) => values.first().cloned(),
+        _ => None,
+    };
+    let printable = |text: &str| crate::human_errors::printable(text);
+    match err.kind() {
+        ErrorKind::InvalidSubcommand => {
+            let word = printable(&string(ContextKind::InvalidSubcommand)?);
+            // The parser suggests by alias too; the person reads the name.
+            let suggested = string(ContextKind::SuggestedSubcommand).and_then(|suggested| {
+                use clap::CommandFactory as _;
+                let mut at = Cli::command();
+                for word in &path {
+                    at = at.find_subcommand(word)?.clone();
+                }
+                at.get_subcommands()
+                    .find(|sub| {
+                        sub.get_name() == suggested
+                            || sub.get_all_aliases().any(|alias| alias == suggested)
+                    })
+                    .map(|sub| sub.get_name().to_owned())
+            });
+            // At the top level the sentence is about the word; under a
+            // command it names that command.
+            let lead = if path.is_empty() {
+                format!("No command {word}.")
+            } else {
+                format!("{command} has no command {word}.")
+            };
+            let problem = match suggested {
+                Some(suggested) => Problem::new(format!("{lead} Did you mean {suggested}?")),
+                None => Problem::new(lead),
+            };
+            Some(problem.then(format!("{command} --help"), "list the commands"))
+        }
+        ErrorKind::UnknownArgument => {
+            let arg = string(ContextKind::InvalidArg)?;
+            let shown = printable(&arg);
+            // BCLI-042: the project folder is `-C`, before the command.
+            if arg == "--path" || arg.starts_with("--path=") {
+                let mut words = args.to_vec();
+                let at = words.iter().position(|word| *word == arg)?;
+                let dir = match arg.strip_prefix("--path=") {
+                    Some(dir) => {
+                        words.remove(at);
+                        dir.to_owned()
+                    }
+                    None if at + 1 < words.len() => {
+                        let dir = words.remove(at + 1);
+                        words.remove(at);
+                        dir
+                    }
+                    None => {
+                        words.remove(at);
+                        String::new()
+                    }
+                };
+                let dir = if dir.is_empty() {
+                    "<dir>".to_owned()
+                } else {
+                    crate::cmd::shell_word(&dir)
+                };
+                let rest = named(&words);
+                let rest = rest.strip_prefix("min").unwrap_or(&rest);
+                return Some(
+                    Problem::new(format!(
+                        "{command} has no --path option. -C before the command names the \
+                         project folder."
+                    ))
+                    .then(
+                        format!("min -C {dir}{rest}"),
+                        "run it in the project in that folder",
+                    ),
+                );
+            }
+            if !arg.starts_with('-') {
+                // A command that takes the box's command after `--`, such
+                // as `min box exec <box> -- <command>`: the `--` is missing.
+                if takes_last(&path)
+                    && let Some(at) = refused_command_at(args, &path, &arg)
+                {
+                    let mut words = args.to_vec();
+                    words.insert(at, "--".to_owned());
+                    return Some(
+                        Problem::new("Put -- before the command:")
+                            .with_detail([format!("    {}", named(&words))]),
+                    );
+                }
+                return Some(
+                    Problem::new(format!("{command} got one argument too many: {shown}."))
+                        .then(help.0, help.1),
+                );
+            }
+            // The parser's tip to pass a value that looks like an option:
+            // put `--` before it. Only a command that takes the box's
+            // command after `--` passes a value on that way.
+            let passes_on = takes_last(&path)
+                && matches!(
+                    err.get(ContextKind::Suggested),
+                    Some(ContextValue::StyledStrs(tips))
+                        if tips.iter().any(|tip| tip.to_string().contains("'-- "))
+                );
+            if passes_on && let Some(at) = args.iter().position(|word| *word == arg) {
+                let mut words = args.to_vec();
+                words.insert(at, "--".to_owned());
+                return Some(
+                    Problem::new(format!("{command} has no option {shown}."))
+                        .then(named(&words), format!("pass {shown} on, after --"))
+                        .then(help.0, help.1),
+                );
+            }
+            let problem = match string(ContextKind::SuggestedArg) {
+                Some(suggested) => Problem::new(format!(
+                    "{command} has no option {shown}. Did you mean {}?",
+                    printable(&suggested)
+                )),
+                None => Problem::new(format!("{command} has no option {shown}.")),
+            };
+            Some(problem.then(help.0, help.1))
+        }
+        ErrorKind::ArgumentConflict => {
+            let first = printable(&string(ContextKind::InvalidArg)?);
+            let problem = match string(ContextKind::PriorArg) {
+                Some(prior) => Problem::new(format!(
+                    "{first} and {} cannot be used together.",
+                    printable(&prior)
+                )),
+                None => Problem::new(format!("{first} cannot be used with the other options.")),
+            };
+            Some(problem.then(help.0, help.1))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the command at `path` takes its last values after `--`, as
+/// `min box exec <box> -- <command>` does.
+fn takes_last(path: &[String]) -> bool {
+    use clap::CommandFactory as _;
+    let mut at = Cli::command();
+    for word in path {
+        match at.find_subcommand(word) {
+            Some(sub) => at = sub.clone(),
+            None => return false,
+        }
+    }
+    at.get_positionals().any(clap::Arg::is_last_set)
+}
+
 /// Adds a tip naming the replacement when `err` refuses a retired verb or
 /// flag in `args`, the command line without the program name. The parser
 /// still refuses the spelling, with its usage and exit code 2; the tip says
@@ -311,11 +597,12 @@ pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap:
 pub enum Command {
     /// List the boxes of every project
     ///
-    /// min ls is the shortcut for min box list --all. It prints a row for
-    /// each box of every project, and the rows of this computer's hosts.
+    /// min ls is the shortcut for min box list --all. It prints the boxes
+    /// of every project, the current project's first. -o wide adds more
+    /// columns, and the hostname proxy and DNS rows of this computer's hosts.
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
-    // docs/reference/cli.md): `min ls` — the highest-traffic command in the
+    // docs/reference/cli-min.md): `min ls` — the highest-traffic command in the
     // CLI — keeps this bare top-level form, as the daily shortcut for
     // `min box list --all`. It is not an alias of
     // `min session list`, which is `min box list` filtered to session boxes
@@ -396,8 +683,18 @@ pub enum Command {
     /// A provider is a kind of host. On Linux, the local provider runs the
     /// daemon on this computer. The local-minvmd provider runs the daemon in
     /// a VM. On macOS, local-minvmd is the only provider. Inside a box, min
-    /// also has the local-box provider. The --provider option picks the
-    /// provider for one command.
+    /// also has the local-box provider.
+    ///
+    /// The --provider option picks the provider for one command. Without
+    /// it, min uses MIN_PROVIDER, then the provider key in config.toml.
+    /// After those, it uses local-minvmd where /dev/kvm opens for you, and
+    /// local where it does not. On macOS, --provider changes nothing.
+    ///
+    /// The --vm option names the minvmd VM to use instead of the default
+    /// one. A named VM keeps its own state directory, socket and in-VM
+    /// daemon, so several VMs can run side by side on this computer. It
+    /// needs the local-minvmd provider. The local provider runs no VMs, so
+    /// it refuses --vm. The name default, or no name, means the default VM.
     #[command(
         visible_alias = "providers",
         after_long_help = "Examples:\n  min provider list\n  min provider list --all"
@@ -429,8 +726,21 @@ pub enum Command {
     ///
     /// min dirs prints the config, state and cache paths, such as
     /// config.toml, the loadouts directory and the daemon logs. It marks
-    /// each path that exists. --config-dir moves the config paths, and
-    /// --minimal-dir moves the state paths.
+    /// each path that exists.
+    ///
+    /// Every min command takes two options that move these directories.
+    ///
+    /// --config-dir <DIR> moves the config paths. min reads config.toml,
+    /// your loadouts and its other settings from the minimal directory
+    /// inside DIR. The default is $XDG_CONFIG_HOME when it is an absolute
+    /// path, else $HOME/.config. macOS uses the same rule, not
+    /// ~/Library/Application Support.
+    ///
+    /// --minimal-dir <DIR> moves the state paths. The box records, the
+    /// provider instances and the rest of min's state live in DIR. The
+    /// default is $XDG_STATE_HOME/minimal when XDG_STATE_HOME is an
+    /// absolute path, else $HOME/.local/state/minimal. Linux and macOS use
+    /// the same rule.
     #[command(after_long_help = "Examples:\n  min dirs\n  min --config-dir ~/minimal-test dirs")]
     Dirs,
     /// Check that no record of the egress audit log was changed
@@ -523,7 +833,7 @@ pub enum Command {
     #[command(hide = true)]
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
-    // `<noun> <verb>` convention (documented in docs/reference/cli.md): they
+    // `<noun> <verb>` convention (documented in docs/reference/cli-min.md): they
     // share their names with the project-configuration commands in `mip`,
     // and keeping the command names identical across the two CLIs is worth
     // more than the hierarchy. Do not move them under a noun. The flags can
@@ -841,23 +1151,27 @@ pub enum BoxCommand {
     Audit(BoxAuditArgs),
     /// List this project's boxes
     ///
-    /// The list has boxes in any state. The table shows each box's id,
-    /// type, name, entry, state, address, egress and project. The state of
-    /// a stopped or exited box says how it ended. -o wide adds the parent,
-    /// provider, host and last activity. --all lists the boxes of every
+    /// The list has boxes in any state, the current project's first. The
+    /// table shows each box's name, type, entry and state, then its project
+    /// and the project's folder. The state of a stopped or exited box says
+    /// how it ended.
+    /// -o wide puts the id first, and adds every box's network, address,
+    /// parent, provider, host and last activity. --all lists the boxes of every
     /// project.
     List(BoxListArgs),
     /// Show the details of one box
     ///
-    /// The details are the box's id, name, type, parent, project and
-    /// state, how it ended, when it was created, its last activity and
-    /// title, its address, egress and ports, whether its spec is stored,
-    /// the identity it runs under, and its provider and host. --network
-    /// shows the box's network policy in their place.
+    /// The first line gives the box's name, type and state, and how an
+    /// ended box ended. The lines below give its project and entry, when it
+    /// was created, the disk an ended box uses, its network and ports, its
+    /// parent and title, where its name came from, its identity and its id.
+    /// A detail the box does not have is left out. The commands that read
+    /// the box next follow. --network shows the box's network policy in
+    /// their place.
     ///
-    /// Name origin says where the box's name came from: written for a name
-    /// given with --name or the spec's [box] name, and derived for a name
-    /// Minimal made from the project's name and the entry's.
+    /// Name says where the box's name came from: written for a name given
+    /// with --name or the spec's [box] name, and derived for a name Minimal
+    /// made from the project's name and the entry's.
     ///
     /// Identity is the per-box identity the box runs under. The value none
     /// means the box has no identity, because this host is not enrolled
@@ -884,7 +1198,7 @@ pub enum BoxCommand {
     /// that runs to completion cannot restart. Run it again with min box
     /// run.
     Restart(BoxRestartArgs),
-    /// Attach this terminal to a box
+    /// Open a terminal in a box
     ///
     /// With no box named, min attaches to this project's running box that
     /// has a terminal. When none runs, it attaches to the project's only
@@ -907,7 +1221,7 @@ pub enum BoxCommand {
     /// you give --detach. Any other box starts with no input, and min prints
     /// its id and returns.
     Start(BoxStartArgs),
-    /// Run a task entry in a new box and exit with its exit code
+    /// Run a task entry and exit with its code
     ///
     /// The box runs without a terminal. This command's stdin, stdout and
     /// stderr are the box's. --detach starts the box, prints its id and
@@ -919,7 +1233,7 @@ pub enum BoxCommand {
     /// a network or egress flag after an entry argument. An entry argument
     /// that has a flag's name goes after --.
     Run(BoxRunArgs),
-    /// Run a command in a running box
+    /// Run one command in a running box
     ///
     /// min box exec exits with the command's exit code. -t gives the command
     /// a terminal. --detach starts the command and prints its exec id.
@@ -1062,7 +1376,7 @@ pub enum HostCommand {
     /// The state is running, stopped or not responding. Each named VM that
     /// you start with --vm is a host of its own, such as dev.local-minvmd0.
     #[command(visible_alias = "ls")]
-    List,
+    List(HostListArgs),
     /// Show a host's provider, state, socket and daemon version
     ///
     /// The socket is the one that min connects to for this host.
@@ -1073,6 +1387,22 @@ pub enum HostCommand {
     /// with the daemon. A host that is not running stays as it is, and min
     /// exits 0.
     Stop(HostStopArgs),
+}
+
+// BCLI-047: `min host list`.
+#[derive(Debug, Args)]
+pub struct HostListArgs {
+    /// The format to write the hosts in (default: a table)
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<HostListOutputFormat>,
+}
+
+/// The rendering `min host list` writes, beside the table default.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum HostListOutputFormat {
+    /// One JSON array of `min/v1/host` objects, each with the host's name,
+    /// provider and state
+    Json,
 }
 
 // BCLI-048: `min host show <host>`.
@@ -1148,6 +1478,9 @@ pub enum TypeCommand {
     /// The list has the built-in types and each type in the [box_types]
     /// table of minimal.toml. Each row shows where the type comes from and
     /// the type it extends.
+    ///
+    /// To define a type, add a [box_types.<name>] table to minimal.toml,
+    /// with extends set to the type it builds on.
     #[command(visible_alias = "ls")]
     List(TypeListArgs),
     /// Show the defaults and constraints of one Box Type
@@ -1259,8 +1592,8 @@ impl TypedBoxListArgs {
 pub enum BoxListOutputFormat {
     /// A JSON array with one object for each box, and nothing else
     Json,
-    /// The table with the PARENT, PROVIDER, HOST and LAST ACTIVITY columns
-    /// added
+    /// The table with the ID, ADDRESS, PARENT, PROVIDER, HOST and LAST
+    /// ACTIVITY columns added, and every box's egress posture
     Wide,
 }
 
@@ -1453,6 +1786,10 @@ pub enum BoxExecRefusal {
         /// The box is stopped or exited and has a terminal, so
         /// `min box resume --detach` starts it (BCLI-053).
         resumable: bool,
+        /// How a box that ended with its run ended, from its host's
+        /// listing, for the person's text. `None` when the host did not
+        /// list it.
+        finished: Option<FinishedBox>,
     },
     /// The box's spec sets `[io] exec_enabled = false`. Exit 5.
     ExecDisabled {
@@ -1489,7 +1826,49 @@ pub enum BoxExecRefusal {
     },
 }
 
+/// How a box that `min box exec` found not running ended, as its host
+/// lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinishedBox {
+    /// The code its run exited with.
+    pub exit_code: Option<i32>,
+    /// The command that runs its entry again, such as `min task run fail`.
+    pub rerun: Option<String>,
+}
+
 impl BoxExecRefusal {
+    /// The person's text ([`crate::human_errors`]) for a box that ended
+    /// with its run: that it finished and how, then its output and the
+    /// command that runs its entry again. `None` for every other refusal,
+    /// which prints its `Display`.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        let Self::NotRunning {
+            target,
+            state,
+            resumable: false,
+            finished: Some(finished),
+        } = self
+        else {
+            return None;
+        };
+        if state != "exited" {
+            return None;
+        }
+        let shown = crate::human_errors::printable(target);
+        let how = match finished.exit_code {
+            Some(code) => format!("exited with code {code}"),
+            None => "exited".to_owned(),
+        };
+        let word = crate::cmd::shell_word(target);
+        let mut problem =
+            crate::human_output::Problem::new(format!("{shown} has finished ({how})."))
+                .then(format!("min box logs {word}"), "what it printed");
+        if let Some(rerun) = &finished.rerun {
+            problem = problem.then(rerun.clone(), "run the task again");
+        }
+        Some(problem)
+    }
+
     /// The exit code `min box exec` ends with on this refusal, from the
     /// architecture's exit-code table: 2 for the state, 5 for the spec.
     #[must_use]
@@ -1536,6 +1915,7 @@ impl std::fmt::Display for BoxExecRefusal {
                 target,
                 state,
                 resumable,
+                ..
             } => {
                 write!(
                     f,
@@ -1929,6 +2309,8 @@ pub enum TaskCommand {
     ///
     /// min shows the output from the moment the box started. -f keeps showing new output
     /// until the box is removed or you interrupt the command.
+    // Its completion offers task boxes only (#4006).
+    #[command(mut_arg("target", |arg| arg.add(completion::task_box_completer())))]
     Logs(BoxLogsArgs),
     // BCLI-030: `min box stop`, filtered to task boxes.
     /// Stop a running task box and keep it
@@ -2230,42 +2612,42 @@ pub struct MeshJoinArgs {
 // comment into the parent command's long_about, which would replace the
 // top-level `min --help` description with this text.
 #[derive(Debug, Default, Clone, Args)]
+#[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
-    /// Use this directory as the project, not the current directory
+    /// Use DIR as the project
     ///
     /// min takes this directory as the project root and does not look in
     /// the directories above it. Without the flag, min looks for the
     /// project from the current directory up.
-    #[arg(long, short = 'C', global = true)]
+    #[arg(long, short = 'C', global = true, value_name = "DIR")]
     pub repo_dir: Option<PathBuf>,
-    /// Keep min's state in this directory
-    ///
-    /// The box records, the provider instances and the rest of min's state
-    /// live in this directory. The default is $XDG_STATE_HOME/minimal when
-    /// XDG_STATE_HOME is an absolute path, else $HOME/.local/state/minimal.
-    /// Linux and macOS use the same rule.
-    #[arg(long, global = true, hide_short_help = true)]
+    // Left out of every help, as min dirs --help documents it, but not
+    // hidden: clap_complete offers a hidden option only to a typed prefix.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        hide_short_help = true,
+        hide_long_help = true
+    )]
     pub minimal_dir: Option<PathBuf>,
-    /// Read your settings from this directory
-    ///
-    /// min reads config.toml, your loadouts and its other settings from the
-    /// minimal directory inside this one. The default is $XDG_CONFIG_HOME
-    /// when it is an absolute path, else $HOME/.config. macOS uses the same
-    /// rule, not ~/Library/Application Support.
-    #[arg(long, global = true, hide_short_help = true)]
+    // Left out of every help, as min dirs --help documents it, but not
+    // hidden: clap_complete offers a hidden option only to a typed prefix.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        hide_short_help = true,
+        hide_long_help = true
+    )]
     pub config_dir: Option<PathBuf>,
-    /// Choose the provider that runs your boxes
-    ///
-    /// On Linux, local runs minimald on this computer, and local-minvmd runs
-    /// it in the minvmd microVM. Without this flag, min uses MIN_PROVIDER,
-    /// then the provider key in config.toml. After those, it uses
-    /// local-minvmd where /dev/kvm opens for you, and local where it does
-    /// not. On macOS minvmd is the only provider, so the flag changes
-    /// nothing there. min provider list --all lists the providers on this
-    /// computer.
-    #[arg(long, global = true, value_name = "PROVIDER")]
+    /// One of: local, local-minvmd
+    #[arg(long, global = true, value_name = "NAME", hide_possible_values = true)]
     pub provider: Option<Provider>,
-    /// Fail with the choices instead of asking you to pick
+    /// Use this named minvmd VM
+    #[arg(long, global = true, value_name = "NAME")]
+    pub vm: Option<String>,
+    /// Fail instead of asking
     ///
     /// When a command needs you to pick, it prints the choices and fails
     /// instead of opening a picker. min session attach does this when you
@@ -2273,15 +2655,13 @@ pub struct GlobalArgs {
     /// flag when stdin or stdout is not a terminal.
     #[arg(long, global = true, default_value_t = false)]
     pub no_input: bool,
-    /// Use this named minvmd VM, not the default one
+    /// Print the detail lines of a start
     ///
-    /// A named VM keeps its own state directory, socket and in-VM daemon,
-    /// so several VMs can run side by side on this computer. It needs the
-    /// local-minvmd provider. The local provider runs no VMs, so it refuses
-    /// this flag. The name default, or no name, means the default
-    /// VM.
-    #[arg(long, global = true, value_name = "NAME")]
-    pub vm: Option<String>,
+    /// A box start then also prints the loadouts it applies, the box's
+    /// registration with the VM host and the state of the DNS service.
+    /// min box prune --dry-run lists every box it would remove.
+    #[arg(long, short = 'v', global = true, default_value_t = false)]
+    pub verbose: bool,
 }
 
 impl GlobalArgs {
@@ -2887,9 +3267,9 @@ pub struct LsArgs {
     /// does. The same as `-o json`
     #[arg(long, conflicts_with = "output")]
     pub json: bool,
-    /// `json` writes the boxes as one JSON array; `wide` adds the PARENT,
-    /// PROVIDER, HOST and LAST ACTIVITY columns, as `min box list -o wide`
-    /// does
+    /// `json` writes the boxes as one JSON array; `wide` adds the ID,
+    /// ADDRESS, PARENT, PROVIDER, HOST and LAST ACTIVITY columns, as
+    /// `min box list -o wide` does, and the rows of this computer's hosts
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }
@@ -3269,6 +3649,10 @@ pub struct SecretListArgs {
     /// The one store, and the default, is keychain.
     #[arg(long)]
     pub store: Option<String>,
+    /// Show each secret's store and whole rule, and whether the Box Egress
+    /// Proxy reads it without a prompt
+    #[arg(short, long)]
+    pub verbose: bool,
 }
 
 #[derive(Debug, Args)]

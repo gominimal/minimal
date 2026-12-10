@@ -129,65 +129,76 @@ pub(crate) async fn cmd_bare_non_tty(global: &GlobalArgs) -> Result<(), anyhow::
     }
 }
 
-/// The first line of the non-TTY state report.
-pub(crate) fn bare_status_header(cwd_display: &str) -> String {
-    format!("No terminal: not attaching. State for {cwd_display}:")
+/// The first sentence of the non-TTY state report.
+pub(crate) fn bare_status_header(_cwd_display: &str) -> String {
+    "min needs a terminal to attach.".to_owned()
 }
 
-/// Render the bare-`min` non-TTY state report: header, the cwd's session and
-/// blueprint state, and the exact next commands. Pure, so the unit tests can
-/// assert the lines verbatim.
+/// Render the bare-`min` non-TTY state report: that `min` needs a
+/// terminal, what the folder has (a `minimal.toml`, its boxes, and how many
+/// boxes other projects have), then the commands that go on without a
+/// terminal. Pure, so the unit tests can assert the lines verbatim.
 pub(crate) fn render_bare_status(
     cwd_display: &str,
     entries: &[minimald_rpc::ListSessionsEntry],
     cwd: &paths::HostAbsPath,
     has_mfile: bool,
 ) -> String {
+    let style = crate::human_output::Style::for_stderr();
     let cwd_matches: Vec<&minimald_rpc::ListSessionsEntry> = entries
         .iter()
         .filter(|e| e.project_path.as_ref() == Some(cwd))
         .collect();
-
-    let sessions = if entries.is_empty() {
-        "none".to_string()
-    } else if cwd_matches.is_empty() {
-        format!("0 here ({} elsewhere)", entries.len())
+    let elsewhere = entries.len() - cwd_matches.len();
+    let file = if has_mfile {
+        format!("has {}", mfile::MFILE_NAME)
     } else {
-        /// Cap on the cwd sessions listed by name; the rest are counted.
+        format!("has no {}", mfile::MFILE_NAME)
+    };
+    let boxes = if cwd_matches.is_empty() {
+        "no boxes".to_owned()
+    } else {
+        /// Cap on the folder's boxes listed by name; the rest are counted.
         const LISTED: usize = 2;
         let listed: Vec<String> = cwd_matches
             .iter()
             .take(LISTED)
-            .map(|e| format!("({}, {})", entry_handle(e), status_label(e.status)))
+            .map(|e| format!("{} ({})", entry_handle(e), status_label(e.status)))
             .collect();
-        let mut line = format!("{} {}", cwd_matches.len(), listed.join(", "));
+        let mut line = format!(
+            "{} {}: {}",
+            cwd_matches.len(),
+            if cwd_matches.len() == 1 {
+                "box"
+            } else {
+                "boxes"
+            },
+            listed.join(", ")
+        );
         if cwd_matches.len() > LISTED {
             line.push_str(&format!(" and {} more", cwd_matches.len() - LISTED));
         }
-        let elsewhere = entries.len() - cwd_matches.len();
-        if elsewhere > 0 {
-            line.push_str(&format!(" ({elsewhere} elsewhere)"));
-        }
         line
     };
-
-    let blueprint = if has_mfile {
-        format!("{} present", mfile::MFILE_NAME)
+    let others = if elsewhere > 0 {
+        format!(" ({elsewhere} in other projects)")
     } else {
-        "none (min init to create one)".to_string()
+        String::new()
     };
-
-    let mut out = String::new();
-    out.push_str(&bare_status_header(cwd_display));
-    out.push('\n');
-    out.push_str(&format!("  sessions: {sessions}\n"));
-    out.push_str(&format!("  blueprint: {blueprint}\n"));
-    out.push_str("Next:\n");
-    match cwd_matches.first() {
-        Some(_) => out.push_str("  min task run <task>\n"),
-        None => out.push_str("  min session start\n"),
+    let mut out = format!(
+        "{} {} {file} and {boxes}{others}.\n",
+        bare_status_header(cwd_display),
+        crate::human_errors::printable(cwd_display),
+    );
+    let mut steps: Vec<(String, String)> = Vec::new();
+    let mut step = |command: &str, does: &str| steps.push((command.to_owned(), does.to_owned()));
+    if !has_mfile {
+        step("min init", "create one here");
+    } else if cwd_matches.is_empty() {
+        step("min session start --detach", "start one without attaching");
     }
-    out.push_str("  min ls --json\n");
+    step("min ls", "list every box");
+    out.push_str(&style.next_steps(&steps));
     out
 }
 
@@ -641,6 +652,59 @@ pub async fn ls_on(
         return Ok(());
     }
 
+    // gominimal/minimal#4006: host state (the resource pool, the hostname
+    // proxy and the DNS service) is not box state, so the default table
+    // leaves it out. `-o wide` prints it above the table, as before.
+    if crate::cmd::BoxListView::of(output) == crate::cmd::BoxListView::Default {
+        // The listings carry the ports a box yields (NET-129), which print
+        // after the table.
+        let listings = ls_listings(global).await?;
+        // Karl's ruling on gominimal/minimal#4211: a host whose own status
+        // says box names will not resolve or open gets one line above the
+        // list. The rows themselves are `-o wide`'s.
+        let answerers = host_answerers(&listings).await;
+        let service = crate::resolver::dns_service_state_on_this_host(
+            answerers.iter().flatten().map(|reply| &reply.answerer),
+        )
+        .await;
+        let warnings = host_warnings(&listings, &answerers, service);
+        let style = crate::human_output::Style::for_stderr();
+        for warning in &warnings {
+            if let Err(error) = write!(err, "{}", warning.render(style)) {
+                tracing::debug!("stderr closed: {error}");
+                break;
+            }
+        }
+        let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
+        crate::cmd::render_box_list_in(
+            out,
+            &listed,
+            false,
+            crate::cmd::BoxListView::Default,
+            crate::cmd::home().as_deref(),
+            &crate::cmd::ListLook {
+                pools: pool_figures(
+                    &listings,
+                    matches!(
+                        client::client_host_kind(global.use_minvmd()),
+                        paths::HostKind::Minvmd
+                    ),
+                ),
+                ..crate::cmd::stdout_look("min ls -o wide", crate::cmd::current_project(global))
+            },
+        )?;
+        // NET-129: a port a box yields is about the boxes, so it prints in
+        // either view. The note is advisory, so a closed stderr does not
+        // fail the listing.
+        for line in shared_port_collision_lines(&listings) {
+            if let Err(error) = writeln!(err, "{line}") {
+                tracing::debug!("stderr closed: {error}");
+                break;
+            }
+        }
+        return Ok(());
+    }
+
     let listings = ls_listings(global).await?;
 
     // NET-018's verdict — which surface a box name resolves through on
@@ -785,12 +849,24 @@ pub async fn ls_on(
     // NET-147, NET-152). A host that does not answer is named once, on
     // stderr, by the box listing; the host rows above only log it.
     let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
-    crate::cmd::render_box_list(
+    // Karl's ruling on gominimal/minimal#4211: the default footer names
+    // each host's pool. The wide footer counts the boxes only, because the
+    // host rows above already state the pool and the names (Karl,
+    // 2026-12-10).
+    let vm_host = matches!(
+        client::client_host_kind(global.use_minvmd()),
+        paths::HostKind::Minvmd
+    );
+    crate::cmd::render_box_list_in(
         out,
         &listed,
         false,
         crate::cmd::BoxListView::of(output),
         crate::cmd::home().as_deref(),
+        &crate::cmd::ListLook {
+            pools: pool_figures(&listings, vm_host),
+            ..crate::cmd::stdout_look("min ls -o wide", crate::cmd::current_project(global))
+        },
     )?;
     // NET-129: after the table, one stderr line per port a box yields at a
     // shared address. The note is advisory, so a closed stderr does not fail
@@ -899,7 +975,7 @@ pub fn shared_port_collision_lines(listings: &[VmListing]) -> Vec<String> {
 pub fn hostname_routing_cause_row(reason: &str) -> String {
     format!(
         "the hostname proxy is not serving: {reason}. Minimal retries on its \
-         own. Run `min ls` again to check."
+         own. Run `min ls -o wide` again to check."
     )
 }
 
@@ -1423,6 +1499,164 @@ pub(crate) fn status_label(status: boxes::BoxState) -> &'static str {
     }
 }
 
+/// The answerer status each listing's control socket gives, in the order
+/// of `listings`, as the wide view reads it (NET-138). `None` for a listing
+/// with no control socket, or one that did not answer.
+pub(crate) async fn host_answerers(
+    listings: &[VmListing],
+) -> Vec<Option<minimald_rpc::AnswererStatusReply>> {
+    let mut read = Vec::with_capacity(listings.len());
+    for listing in listings {
+        read.push(if listing.running {
+            crate::cmd::session::vm_host_answerer_status_at(listing.control_sock.clone()).await
+        } else {
+            None
+        });
+    }
+    read
+}
+
+/// A host fact that keeps box names from resolving or opening, which
+/// `min ls` says above its list (Karl's ruling on gominimal/minimal#4211).
+/// Each comes from the host's own status, the one the wide view's rows and
+/// the session start print from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostWarning {
+    /// Minimal's DNS service holds the answerer's port and is not
+    /// running. `reinstall` is whether `min finalize-install` offers to
+    /// reinstall it.
+    DnsServiceNotRunning { reinstall: bool },
+    /// Another program holds the answerer's port.
+    AnswererPortHeld { port: u16 },
+    /// The VM host daemon's cause for a hostname proxy that is not serving,
+    /// in its own words.
+    ProxyDown(String),
+    /// The native daemon's cause for a hostname proxy that is not serving.
+    ProxyNotServing(String),
+}
+
+impl HostWarning {
+    /// The line, `! ` first on a terminal, with the step that fixes it on
+    /// the next line when there is one.
+    pub(crate) fn render(&self, style: crate::human_output::Style) -> String {
+        let (line, step) = match self {
+            Self::DnsServiceNotRunning { reinstall } => (
+                "Box names don't resolve on this machine: Minimal's DNS service isn't answering."
+                    .to_owned(),
+                reinstall.then_some(("min finalize-install", "fix it")),
+            ),
+            Self::AnswererPortHeld { port } => (
+                format!(
+                    "Box names don't resolve on this machine: another program holds \
+                     127.0.0.1:{port} (UDP)."
+                ),
+                None,
+            ),
+            Self::ProxyDown(cause) => (
+                format!("Box names may not open through the hostname proxy: {cause}."),
+                None,
+            ),
+            Self::ProxyNotServing(reason) => (
+                format!(
+                    "Box names may not open through the hostname proxy: it isn't serving: \
+                     {reason}. Minimal retries on its own."
+                ),
+                None,
+            ),
+        };
+        let mut text = format!("{}\n", style.warning(&line));
+        if let Some((command, does)) = step {
+            text.push_str(&format!("  → {command}    {}\n", style.dim(does)));
+        }
+        text
+    }
+}
+
+/// The [`HostWarning`]s of `listings`, from each one's `answerers` status
+/// and the DNS `service` state read beside them. A listing whose daemon is
+/// not running gives none: the list shows its boxes stopped. A healthy
+/// host gives none. Each warning prints once.
+pub(crate) fn host_warnings(
+    listings: &[VmListing],
+    answerers: &[Option<minimald_rpc::AnswererStatusReply>],
+    service: crate::resolver::DnsServiceState,
+) -> Vec<HostWarning> {
+    use minimald_rpc::ZoneAnswererStatus;
+    let mut warnings = Vec::new();
+    let mut push = |warning: HostWarning| {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    };
+    for (index, listing) in listings.iter().enumerate() {
+        if !listing.running {
+            continue;
+        }
+        let reply = answerers.get(index).and_then(Option::as_ref);
+        if let Some(reply) = reply {
+            if let ZoneAnswererStatus::PortHeldNoChannel { port } = reply.answerer {
+                if crate::resolver::port_held_by_service_job(&reply.answerer)
+                    && service.job == crate::resolver::AnswererJob::NotRunning
+                {
+                    push(HostWarning::DnsServiceNotRunning {
+                        reinstall: service.reinstall_offered,
+                    });
+                } else {
+                    push(HostWarning::AnswererPortHeld { port });
+                }
+            }
+            if let Some(down) = &reply.proxy_down {
+                push(HostWarning::ProxyDown(crate::resolver::proxy_down_line(
+                    down,
+                )));
+            } else if let ZoneAnswererStatus::ProxyNotServing { port, cause } = &reply.answerer {
+                push(HostWarning::ProxyDown(crate::resolver::proxy_down_line(
+                    &minimald_rpc::ProxyDown {
+                        port: *port,
+                        cause: cause.clone(),
+                    },
+                )));
+            }
+        }
+        if reply.is_none_or(|reply| reply.proxy_down.is_none())
+            && let Some(reason) = listing.resp.hostname_routing_unavailable.as_deref()
+        {
+            push(HostWarning::ProxyNotServing(reason.to_owned()));
+        }
+    }
+    warnings
+}
+
+/// The resource pool of each listing that reports one, as `min ls`'s
+/// footer names it (Karl's ruling on gominimal/minimal#4211): `VM` on a VM
+/// host, `VM <name>` when several VMs report a pool, and `host` for the
+/// native daemon. The memory goes through [`format_memory`], as the
+/// `RESOURCE POOL` row's does.
+pub(crate) fn pool_figures(listings: &[VmListing], vm_host: bool) -> Vec<crate::cmd::PoolFigures> {
+    let reporting: Vec<&VmListing> = listings
+        .iter()
+        .filter(|listing| listing.resp.resource_pool.is_some())
+        .collect();
+    let several = reporting.len() > 1;
+    reporting
+        .into_iter()
+        .filter_map(|listing| {
+            let pool = listing.resp.resource_pool.as_ref()?;
+            let label = match (vm_host, several) {
+                (false, _) => "host".to_owned(),
+                (true, false) => "VM".to_owned(),
+                (true, true) => format!("VM {}", listing.vm),
+            };
+            Some(crate::cmd::PoolFigures {
+                label,
+                cpus: pool.cpu_cores,
+                memory: format_memory(pool.memory_bytes),
+                boxes: listing.resp.sessions.len(),
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn format_memory(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -1442,6 +1676,13 @@ pub(crate) fn format_memory(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::status_label;
+
+    // A VM booted with 32768 MiB reports exactly that, and the pool line
+    // shows it as a whole number of GiB.
+    #[test]
+    fn a_32768_mib_vm_pool_shows_32_gib() {
+        assert_eq!(super::format_memory(32768 * 1024 * 1024), "32 GiB");
+    }
 
     // BCLI-051: the walk over the local hosts names the provider and the
     // host of each one, so `min box list` prints the host of every box.
@@ -1591,5 +1832,299 @@ mod tests {
                  so a host_ip box cannot open it here."
             ]
         );
+    }
+}
+
+/// Karl's ruling on gominimal/minimal#4211: `min ls` says above its list
+/// when the host's own status says box names will not resolve or open,
+/// with the step that fixes it where one does, and says nothing on a
+/// healthy host.
+#[cfg(test)]
+mod host_warning_tests {
+    use super::{HostWarning, VmListing, host_warnings};
+    use crate::human_output::{Style, marked};
+    use crate::resolver::{AnswererJob, DnsServiceState};
+    use minimald_rpc::{AnswererStatusReply, ProxyDown, ProxyDownCause, ZoneAnswererStatus};
+
+    fn listing(running: bool) -> VmListing {
+        VmListing {
+            vm: "default".to_owned(),
+            resp: minimald_rpc::ListSessionsResponse {
+                resource_pool: None,
+                sessions: Vec::new(),
+                daemon_version: None,
+                daemon_epoch: None,
+                hostname_routing_unavailable: None,
+                hostname_proxy_port: Some(7654),
+                zone_answerer_port: None,
+                answerer_bound: false,
+                box_networks: Default::default(),
+            },
+            control_sock: None,
+            running,
+        }
+    }
+
+    fn reply(answerer: ZoneAnswererStatus, proxy_down: Option<ProxyDown>) -> AnswererStatusReply {
+        AnswererStatusReply {
+            answerer,
+            proxy_down,
+        }
+    }
+
+    const PORT: u16 = minvmd::net::answerer::DEFAULT_ANSWERER_PORT;
+
+    #[test]
+    fn healthy_host_warns_of_nothing() {
+        let healthy = reply(ZoneAnswererStatus::Holder { port: PORT }, None);
+        assert_eq!(
+            host_warnings(
+                &[listing(true)],
+                &[Some(healthy)],
+                DnsServiceState::default()
+            ),
+            []
+        );
+        // No status read at all claims nothing either.
+        assert_eq!(
+            host_warnings(&[listing(true)], &[None], DnsServiceState::default()),
+            []
+        );
+    }
+
+    #[test]
+    fn a_stopped_daemon_gets_no_line() {
+        let mut stopped = listing(false);
+        stopped.resp.hostname_routing_unavailable = Some("port held".to_owned());
+        let held = reply(ZoneAnswererStatus::PortHeldNoChannel { port: PORT }, None);
+        assert_eq!(
+            host_warnings(&[stopped], &[Some(held)], DnsServiceState::default()),
+            []
+        );
+    }
+
+    #[test]
+    fn a_dns_service_that_is_not_running_names_finalize_install() {
+        let held = reply(ZoneAnswererStatus::PortHeldNoChannel { port: PORT }, None);
+        let service = DnsServiceState {
+            job: AnswererJob::NotRunning,
+            reinstall_offered: true,
+        };
+        let warnings = host_warnings(&[listing(true)], &[Some(held.clone())], service);
+        assert_eq!(
+            warnings,
+            [HostWarning::DnsServiceNotRunning { reinstall: true }]
+        );
+        assert_eq!(
+            marked(&warnings[0].render(Style::forced(true, true))),
+            "{yellow}!{/yellow} Box names don't resolve on this machine: Minimal's DNS service \
+             isn't answering.\n  → min finalize-install    {dim}fix it{/dim}\n"
+        );
+        // Piped: the same words, without the mark.
+        assert_eq!(
+            warnings[0].render(Style::plain()),
+            "Box names don't resolve on this machine: Minimal's DNS service isn't answering.\n  \
+             → min finalize-install    fix it\n"
+        );
+        // When `min finalize-install` offers no reinstall, the line names no
+        // step.
+        let service = DnsServiceState {
+            job: AnswererJob::NotRunning,
+            reinstall_offered: false,
+        };
+        let warnings = host_warnings(&[listing(true)], &[Some(held)], service);
+        assert!(!warnings[0].render(Style::plain()).contains('→'));
+    }
+
+    #[test]
+    fn another_program_on_the_answer_port_names_no_step() {
+        let held = reply(ZoneAnswererStatus::PortHeldNoChannel { port: 5353 }, None);
+        let warnings = host_warnings(&[listing(true)], &[Some(held)], DnsServiceState::default());
+        assert_eq!(warnings, [HostWarning::AnswererPortHeld { port: 5353 }]);
+        assert_eq!(
+            warnings[0].render(Style::plain()),
+            "Box names don't resolve on this machine: another program holds 127.0.0.1:5353 \
+             (UDP).\n"
+        );
+    }
+
+    #[test]
+    fn a_proxy_that_is_down_says_its_cause() {
+        let down = reply(
+            ZoneAnswererStatus::Holder { port: PORT },
+            Some(ProxyDown {
+                port: 7654,
+                cause: ProxyDownCause::RedrawsRanOut,
+            }),
+        );
+        let warnings = host_warnings(&[listing(true)], &[Some(down)], DnsServiceState::default());
+        assert_eq!(
+            warnings[0].render(Style::plain()),
+            "Box names may not open through the hostname proxy: the hostname proxy is not \
+             serving: every port Minimal tried for it was already taken; the last was \
+             127.0.0.1:7654.\n"
+        );
+        let mut native = listing(true);
+        native.resp.hostname_routing_unavailable = Some("address in use".to_owned());
+        let warnings = host_warnings(&[native], &[None], DnsServiceState::default());
+        assert_eq!(
+            warnings[0].render(Style::plain()),
+            "Box names may not open through the hostname proxy: it isn't serving: address in \
+             use. Minimal retries on its own.\n"
+        );
+        assert_eq!(
+            marked(&warnings[0].render(Style::forced(true, true))),
+            format!(
+                "{{yellow}}!{{/yellow}} {}",
+                warnings[0].render(Style::plain())
+            )
+        );
+    }
+}
+
+/// Karl's ruling on gominimal/minimal#4211: `min host show`'s new look.
+#[cfg(test)]
+mod host_show_tests {
+    use crate::cmd::hosts::{HostDetail, HostFacts, HostState, host_show_text};
+    use crate::human_output::{Style, marked};
+
+    fn detail(state: HostState, version: Option<&str>) -> HostDetail {
+        HostDetail {
+            name: "local-minvmd0".to_owned(),
+            provider: "local-minvmd",
+            state,
+            socket: std::path::PathBuf::from("/state/local-minvmd0/ssh.sock"),
+            daemon_version: version.map(str::to_owned),
+            hostname_proxy_port: None,
+        }
+    }
+
+    fn facts() -> HostFacts {
+        HostFacts {
+            listing: Some(minimald_rpc::ListSessionsResponse {
+                resource_pool: Some(minimald_rpc::ResourcePool {
+                    cpu_cores: 2,
+                    memory_bytes: 32 * 1024 * 1024 * 1024,
+                }),
+                sessions: Vec::new(),
+                daemon_version: Some("0.8.0-rc2".to_owned()),
+                daemon_epoch: None,
+                hostname_routing_unavailable: None,
+                hostname_proxy_port: Some(7654),
+                zone_answerer_port: None,
+                answerer_bound: false,
+                box_networks: Default::default(),
+            }),
+            answerer: Some(minimald_rpc::AnswererStatusReply {
+                answerer: minimald_rpc::ZoneAnswererStatus::Holder { port: 7656 },
+                proxy_down: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn host_show_matches_the_ruling() {
+        let running = detail(HostState::Running, Some("0.8.0-rc2"));
+        assert_eq!(
+            marked(&host_show_text(
+                &running,
+                &facts(),
+                Style::forced(true, true)
+            )),
+            "{bold}local-minvmd0{/bold}  local-minvmd · {green}● running{/green} · daemon 0.8.0-rc2
+  Box names   <box>.min.internal, answered on 127.0.0.1:7656
+  Proxy       127.0.0.1:7654 opens <box>.min.internal in a browser
+  Resources   2 CPUs, 32 GiB shared by 0 boxes
+  Socket      /state/local-minvmd0/ssh.sock
+"
+        );
+        let piped = host_show_text(&running, &facts(), Style::plain());
+        assert!(!piped.contains('\x1b') && !piped.contains('●'), "{piped}");
+        assert!(piped.starts_with("local-minvmd0  local-minvmd · running · daemon 0.8.0-rc2\n"));
+        let no_color = host_show_text(&running, &facts(), Style::forced(true, false));
+        assert!(
+            !no_color.contains('\x1b') && no_color.contains("● running"),
+            "{no_color}"
+        );
+        let stopped = detail(HostState::Stopped, None);
+        assert_eq!(
+            marked(&host_show_text(
+                &stopped,
+                &HostFacts::default(),
+                Style::forced(true, true)
+            )),
+            "{bold}local-minvmd0{/bold}  local-minvmd · {dim}○ stopped{/dim} · daemon not running
+  Socket      /state/local-minvmd0/ssh.sock
+"
+        );
+    }
+
+    /// An answerer that says it is starting claims no port, even when the
+    /// listing still records one. An older daemon's proxy failure, carried
+    /// in the answerer state with no sibling, still prints its Proxy line.
+    #[test]
+    fn host_show_trusts_the_answerer_reply() {
+        use crate::cmd::hosts::host_name_facts;
+        use minimald_rpc::{AnswererStatusReply, ProxyDown, ProxyDownCause, ZoneAnswererStatus};
+        let mut listing = facts().listing.unwrap();
+        listing.zone_answerer_port = Some(7656);
+        listing.answerer_bound = true;
+        listing.hostname_proxy_port = None;
+        let reply = |answerer, proxy_down| AnswererStatusReply {
+            answerer,
+            proxy_down,
+        };
+        // No reply: the listing's bound port.
+        assert_eq!(
+            host_name_facts(Some(&listing), None).0.as_deref(),
+            Some("<box>.min.internal, answered on 127.0.0.1:7656")
+        );
+        // A reply that says Starting: no line.
+        let starting = reply(ZoneAnswererStatus::Starting, None);
+        assert_eq!(host_name_facts(Some(&listing), Some(&starting)).0, None);
+        // The legacy shape keeps its proxy failure.
+        let legacy = reply(
+            ZoneAnswererStatus::ProxyNotServing {
+                port: 7654,
+                cause: ProxyDownCause::RedrawsRanOut,
+            },
+            None,
+        );
+        let down = ProxyDown {
+            port: 7654,
+            cause: ProxyDownCause::RedrawsRanOut,
+        };
+        assert_eq!(
+            host_name_facts(Some(&listing), Some(&legacy)).1,
+            Some(crate::resolver::proxy_down_line(&down))
+        );
+        // The sibling comes first when both are there.
+        let sibling = ProxyDown {
+            port: 7655,
+            cause: ProxyDownCause::RedrawsRanOut,
+        };
+        let both = reply(
+            ZoneAnswererStatus::ProxyNotServing {
+                port: 7654,
+                cause: ProxyDownCause::RedrawsRanOut,
+            },
+            Some(sibling.clone()),
+        );
+        assert_eq!(
+            host_name_facts(Some(&listing), Some(&both)).1,
+            Some(crate::resolver::proxy_down_line(&sibling))
+        );
+    }
+
+    /// `min host show -o json`, byte for byte: the text's new look leaves
+    /// the `min/v1/host` object as it was.
+    #[test]
+    fn json_output_fixture_host_show() {
+        let mut running = detail(HostState::Running, Some("0.8.0-rc2"));
+        running.hostname_proxy_port = Some(7654);
+        let mut out = Vec::new();
+        crate::cmd::output::write_object(&mut out, crate::cmd::output::OutputMode::Json, &running)
+            .unwrap();
+        crate::cmd::output::json_fixtures::assert_fixture("host-show.json", &out);
     }
 }

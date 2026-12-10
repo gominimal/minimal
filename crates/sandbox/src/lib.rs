@@ -38,6 +38,8 @@ pub use error::Error;
 #[cfg(target_os = "linux")]
 pub use hakoniwa::Command;
 
+#[cfg(target_os = "linux")]
+mod init;
 mod listener;
 #[cfg(target_os = "linux")]
 mod session_bind;
@@ -171,6 +173,16 @@ impl<C: Channel> Sandbox<C> {
             .map(classifier::closure_report_name)
             .unwrap_or_else(|| classifier::closure_report_name("unnamed-leaf"));
         self.base_dir.join("run").join(name)
+    }
+
+    /// Where, on the daemon's side, the init a program runs under
+    /// ([`Container::run_program_under_init`]) reports that a signal ended
+    /// the program (#4174): `signal <n>` and a newline, or nothing when the
+    /// program exited by itself. It is in the box's `/run`, which the box
+    /// and the daemon share. Each launch truncates it.
+    #[must_use]
+    pub fn init_end_report_path(&self) -> PathBuf {
+        self.base_dir.join("run").join(INIT_END_NAME)
     }
 
     /// Holds the program of every command `container` spawns at a start gate:
@@ -461,11 +473,20 @@ pub struct Container {
     /// step of its pre-exec closure fails, so its program never started.
     /// Set by [`Container::set_unstarted_program_code`].
     unstarted_code: i32,
+    /// Whether a command from this container runs its program under a small
+    /// init as the PID namespace's first process (#4174). Set by
+    /// [`Container::run_program_under_init`].
+    pid1_init: bool,
 }
 
 /// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
 /// its own number. See [`Sandbox::hold_start`].
 pub const START_GATE_NAME: &str = "minimal-start-gate";
+
+/// The name, in the box's `/run`, of the file where the init a program runs
+/// under reports the signal that ended the program. See
+/// [`Sandbox::init_end_report_path`].
+pub const INIT_END_NAME: &str = "minimal-init-end";
 
 /// The daemon's half of a box's start gate: the one writer of the FIFO the
 /// box's first process waits on, just before it execs its program. The
@@ -483,6 +504,48 @@ pub struct StartGate {
 }
 
 impl StartGate {
+    /// Makes a gate at `path`: a new FIFO, held open as its one writer. A
+    /// process that opens `path` for reading and reads waits until the gate
+    /// is released or dropped. [`Container::hold_start`] makes one in the
+    /// box's `/run`.
+    #[cfg(target_os = "linux")]
+    pub fn create(path: PathBuf) -> Result<Self, Error> {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
+            Error::IO(
+                "naming the start gate",
+                path.clone(),
+                std::io::Error::other(e),
+            )
+        })?;
+        // SAFETY: `mkfifo(3)` with a NUL-terminated path and a mode.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            return Err(Error::IO(
+                "creating the start gate",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
+        // `fifo(7)`), and makes this the writer whose close releases the box.
+        // SAFETY: `open(2)` with a NUL-terminated path.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(Error::IO(
+                "opening the start gate",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(Self {
+            // SAFETY: `fd` is a fresh descriptor nothing else owns.
+            _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            path,
+        })
+    }
+
     /// Lets the gated program exec.
     pub fn release(self) {}
 }
@@ -526,15 +589,26 @@ impl Container {
         self.unstarted_code = code;
     }
 
+    /// Runs the program of each command from this container under a small
+    /// init (#4174), for a program that is the first process of the box's
+    /// PID namespace. The kernel delivers a signal from outside the
+    /// namespace to that first process only when it has a handler for it,
+    /// so a program with none, such as a shell running a script, would
+    /// ignore a stop's SIGTERM. Under the init the program is not the first
+    /// process: SIGTERM ends it as it ends any process. The init forwards
+    /// the signals a stop or a timeout sends, reaps orphaned children, and
+    /// exits with the program's status, `128 + n` for a program that signal
+    /// `n` ended.
+    pub fn run_program_under_init(&mut self) {
+        self.pid1_init = true;
+    }
+
     /// Holds the program of every command this container spawns at a start
     /// gate, as [`Sandbox::hold_start`] does. For a caller that has the
     /// container but not its sandbox: the task launch, whose sandbox
     /// `mctx::Env` keeps.
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn hold_start(&mut self) -> Result<StartGate, Error> {
-        use std::os::fd::FromRawFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
-
         static NEXT_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = format!(
             "{START_GATE_NAME}-{}",
@@ -548,38 +622,9 @@ impl Container {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::IO("removing a stale start gate", path, e)),
         }
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
-            Error::IO(
-                "naming the start gate",
-                path.clone(),
-                std::io::Error::other(e),
-            )
-        })?;
-        // SAFETY: `mkfifo(3)` with a NUL-terminated path and a mode.
-        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
-            return Err(Error::IO(
-                "creating the start gate",
-                path,
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
-        // `fifo(7)`), and makes this the writer whose close releases the box.
-        // SAFETY: `open(2)` with a NUL-terminated path.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(Error::IO(
-                "opening the start gate",
-                path,
-                std::io::Error::last_os_error(),
-            ));
-        }
+        let gate = StartGate::create(path)?;
         self.start_gate = Some(Path::new("/run").join(&name));
-        Ok(StartGate {
-            // SAFETY: `fd` is a fresh descriptor nothing else owns.
-            _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
-            path,
-        })
+        Ok(gate)
     }
 
     fn command_inner<C, I, IE, ArgS, EnvK, EnvV>(
@@ -630,6 +675,7 @@ impl Container {
             self.new_session,
             self.session_binds.clone(),
             self.unstarted_code,
+            self.pid1_init,
         )?;
 
         Ok(command)
@@ -1413,6 +1459,7 @@ fn install_box_credentials(
     new_session: bool,
     session_binds: Vec<session_bind::SessionBind>,
     unstarted_code: i32,
+    pid1_init: bool,
 ) -> Result<(), Error> {
     let program = command.get_program().to_string();
     let args = command.get_args();
@@ -1465,6 +1512,7 @@ fn install_box_credentials(
                 new_session,
                 &session_binds,
                 unstarted_code,
+                pid1_init,
             )
         })
     };
@@ -1650,6 +1698,7 @@ fn exec_box_program(
     new_session: bool,
     session_binds: &[session_bind::SessionBind],
     unstarted_code: i32,
+    pid1_init: bool,
 ) -> ! {
     let exit = ChildExit {
         report: closure_report,
@@ -1878,6 +1927,16 @@ fn exec_box_program(
     // the box uid cannot open. Waited on only after the seal is in, the last
     // step before the exec.
     let start_gate = start_gate.and_then(open_start_gate);
+    // The init's report (#4174), opened here, while the box still holds its
+    // user namespace's root. Close-on-exec, so the program never holds it.
+    // The program can still replace the file in `/run`, so the daemon reads
+    // it as untrusted input. A box that cannot open it still runs, and its
+    // stop records the init's exit code, as without the report.
+    let init_end = if pid1_init {
+        open_init_end_report()
+    } else {
+        None
+    };
     // SAFETY: `assume_box_credentials` is async-signal-safe; this is the
     // pre-exec moment it is for, with the namespace built and CAP_SETPCAP in
     // it still held.
@@ -1913,6 +1972,15 @@ fn exec_box_program(
             cloexec_walk_refusal_hint(&e),
             &exit,
         );
+    }
+    // A program that must not be the PID namespace's first process runs
+    // under the init (#4174): the child goes on to the exec below, and this
+    // process stays the namespace's first process until the program ends.
+    if pid1_init {
+        // SAFETY: this child is single-threaded and the init is
+        // async-signal-safe: it forks, then only calls `sigaction`, `kill`,
+        // `waitpid` and `_exit`.
+        unsafe { init::fork_into_init(init_end.as_ref()) };
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
@@ -2384,6 +2452,22 @@ fn execv_in_child(program: &str, args: &[String]) -> std::io::Error {
     unsafe { libc::execv(argv_c[0].as_ptr(), argv_ptrs.as_ptr()) };
     // execv returns only on failure.
     std::io::Error::last_os_error()
+}
+
+/// Opens the box's init report in its `/run` for writing, created and
+/// emptied, close-on-exec. `None` when it cannot be opened.
+#[cfg(target_os = "linux")]
+fn open_init_end_report() -> Option<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(Path::new("/run").join(INIT_END_NAME))
+        .ok()
+        .map(std::os::fd::OwnedFd::from)
 }
 
 /// Opens the box's end of its start gate, read-only. Non-blocking for the
@@ -3129,6 +3213,7 @@ impl<C: Channel> Sandbox<C> {
             new_session: false,
             session_binds,
             unstarted_code: UNSTARTED_PROGRAM_CODE,
+            pid1_init: false,
         })
     }
 

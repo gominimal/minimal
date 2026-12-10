@@ -4470,7 +4470,7 @@ async fn create_with_name_held_by_running_box_refused_exit2_names_holder() {
 }
 
 /// BOX-007: a requested name that is not one DNS label, is reserved, or
-/// has the form of a box id refuses the create with exit 3, before any
+/// has the form of a box id refuses the create with exit 2, before any
 /// name is assigned, and files nothing. A fresh instance of a name that
 /// is not one DNS label is refused the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4516,8 +4516,8 @@ async fn create_refuses_a_bad_requested_name_with_exit_3() {
             );
             assert_eq!(
                 crate::box_manager::admission_refusal(&err),
-                Some(3),
-                "{bad}: the reply carries exit 3"
+                Some(2),
+                "{bad}: the reply carries exit 2"
             );
         }
     }
@@ -4530,7 +4530,7 @@ async fn create_refuses_a_bad_requested_name_with_exit_3() {
 /// BOX-007, BOX-163: a fresh instance's name is `<base>-<n>`, which
 /// nobody wrote, so a reserved or box-id-form base takes a number, as
 /// `min task run` of an interactive task named `local` needs. A base that
-/// is not one DNS label is still refused with exit 3.
+/// is not one DNS label is still refused with exit 2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_instance_numbers_a_reserved_base_and_refuses_a_bad_label() {
     let (_state, _cache, mngr) = manager().await;
@@ -4559,7 +4559,7 @@ async fn fresh_instance_numbers_a_reserved_base_and_refuses_a_bad_label() {
             .is_some_and(|refusal| refusal.rule == boxes::box_name::NameRule::NotDnsLabel),
         "{err}"
     );
-    assert_eq!(crate::box_manager::admission_refusal(&err), Some(3));
+    assert_eq!(crate::box_manager::admission_refusal(&err), Some(2));
     assert_eq!(mngr.list_boxes(None).await.unwrap().len(), 3);
 }
 
@@ -4644,7 +4644,7 @@ async fn create_refusal_names_the_holder_only_to_its_reader() {
 /// BOX-007, BOX-010: a rename to the name of a stopped box of another
 /// user is refused with exit 2, and the reply says only that the name is
 /// taken. The creator of that box reads the holder and its state. A
-/// rename to a name that breaks a naming rule is refused with exit 3
+/// rename to a name that breaks a naming rule is refused with exit 2
 /// before any other box is read. The renamed box keeps its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rename_to_a_name_a_stopped_box_has_is_refused() {
@@ -4712,7 +4712,7 @@ async fn rename_to_a_name_a_stopped_box_has_is_refused() {
         let text = crate::rpc::rename_error_text(&mngr, &err, Some("bob")).await;
         assert_eq!(
             minimald_rpc::rename_refusal_exit_code(&text),
-            Some(3),
+            Some(2),
             "{bad}: {text}"
         );
     }

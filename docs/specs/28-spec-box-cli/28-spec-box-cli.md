@@ -34,8 +34,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 ### Verbs that read and drive the box record and spec
 
-- **BCLI-001** WHEN `min box list` runs THE SYSTEM SHALL print the id, type, name, entry, state, address, egress posture and project of each box BOX-158 lists, in that order, with the project as its name and its root. With `-o wide` it SHALL also print the parent, provider, host and last activity of each box, before the project. It SHALL scope the list to the current project unless the caller passes `--all`. Under `-o json` it SHALL write exactly the `"schema": "min/v1/box"` objects to stdout, and nothing else.
-  <!-- the architecture's "The project name": a listing shows the project name as the box's project. Karl's ruling 2026-12-02 (gominimal/minimal#3937): the columns `min ls` showed join this table, and `min ls` delegates to `min box list --all`. TYPE follows ID. The project is the last column and reads `<name> (<root>)`, with the home directory written as `~`, so the path `min ls` showed stays. Parent, provider and host move to `-o wide`, which also shows the last activity, when the box's terminal last wrote output or else read input (ruling E). The title and the last activity come from the live attributes `min ls` read; they are not in the record. The address and the posture are NET-147's and NET-146's. The list shows no name origin, for space -->
+- **BCLI-001** WHEN `min box list` runs THE SYSTEM SHALL print the boxes BOX-158 lists in one table, the current project's boxes first and each project's boxes together in the order they were created, with the name, type, entry, state and project of each box, in that order, the project as its name and its root. With `-o wide` it SHALL print each box's id first, and also its egress posture, address, parent, provider, host and last activity. It SHALL scope the list to the current project unless the caller passes `--all`. Under `-o json` it SHALL write exactly the `"schema": "min/v1/box"` objects to stdout, and nothing else.
+  <!-- the architecture's "The project name": a listing shows the project name as the box's project, and every row shows the box's project and entry (architecture.md, line 519). Karl's ruling 2026-12-02 (gominimal/minimal#3937): `min ls` delegates to `min box list --all`. Karl's rulings on gominimal/minimal#4211 (RC3 output pass, gominimal/minimal#4006): one header row and no project groups, the project the last column as `<name> (<root>)`, the root written from `~` under the home directory and dim on a terminal, so a long root widens no other column and the default table fits 80 columns otherwise. The other projects follow in the order of their oldest box, and the boxes whose record names no project come last. The network, the id, the address, the parent, the provider, the host and the last activity, when the box's terminal last wrote output or else read input (ruling E), are `-o wide`'s, with the id first and every box's egress posture as the network. The last activity comes from the live attributes `min ls` read, not from the record. The address and the posture are NET-147's and NET-146's. The list shows no name origin, for space. The wide view keeps the provider before the host, as the first slice renders it. A footer counts the boxes and names the resources each host's boxes share. -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_list_prints_columns_and_schema
   - WHEN `min box list` or `min box show` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` as the host reports them for the box, and `null` for each one the host does not report.
@@ -257,8 +257,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal init_noun_flags_exclusive_exit2_appends_nothing
 
-- **BCLI-019** WHEN `min type list` runs THE SYSTEM SHALL show the built-in types `session`, `task` and `box` and each type the project defines. Each row SHALL name its source, `builtin`, `project` or `org`. It SHALL name each type as BOX-161 names the type that supplies a value.
-  <!-- `org` is reserved now, in the text and the `-o json` source enum, so organization types (gominimal/inbox#579, a BOX non-goal) need no schema change; no type carries it until then -->
+- **BCLI-019** WHEN `min type list` runs THE SYSTEM SHALL show the built-in types `session`, `task` and `box` and each type the project defines. Each row SHALL name its source: a built-in type, the project, or an organization. It SHALL name each type as BOX-161 names the type that supplies a value.
+  <!-- gominimal/minimal#4006: the table writes `built in`, and `-o json` keeps `builtin`. `org` is reserved now, in the text and the `-o json` source enum, so organization types (gominimal/inbox#579, a BOX non-goal) need no schema change; no type carries it until then -->
   tier:     T0
   verify:   cargo nextest run -p minimal type_list_shows_builtin_and_project_types_with_source
   <!-- Owner ruling, Karl, 2026-12-07: the built-in types this release creates no box of (`agent`, `service`, `build`, `container-build`) are not shown, as his 2026-12-04 rule leaves out what is not implemented. They stay defined, and `min` still makes `build` boxes for package builds. -->
@@ -529,15 +529,15 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal create_request_carries_project_name_and_entry
 
-- **BCLI-081** WHERE a create verb does not attach this terminal to the box, WHEN the Box Host reports that the box took a number (BOX-221) THE SYSTEM SHALL print one line on stderr. The line SHALL name the name the box took and the name it did not get. Where a box on the host has that name and the caller holds Gatehouse `BoxRead` on it, the line SHALL say so, and name that box, its state and the verb that fits it: `min box attach <name>` for a box whose spec sets `pty_enabled`, `min box restart <name>` for one whose spec sets `lifetime = "until_stopped"`, else `min box logs <name>`. It SHALL also name `min box prune`, which removes stopped boxes.
-  <!-- optional-feature; the architecture's naming rule (gominimal/arch#186) announces a numbered box on stderr, and gominimal/arch#195 point 2 keeps that line off an interactive start (BCLI-082) -->
+- **BCLI-081** WHERE `min box start`, `min session start`, `min task run` or `min box run` does not attach this terminal to the box, WHEN the Box Host reports that the box took a number (BOX-221) THE SYSTEM SHALL say so on stderr: a start in its result line and the next-step lines under it, a run in a line and its next-step lines before the run's own lines. It SHALL name the name the box took and the name it did not get. Where a box on the host has that name and the caller holds Gatehouse `BoxRead` on it, it SHALL say so, and name that box's state and the verb that fits it: `min box attach <name>` for a box whose spec sets `pty_enabled`, `min box restart <name>` for one whose spec sets `lifetime = "until_stopped"`, else `min box logs <name>`. Where a box on the host has that name, it SHALL also name `min box prune`, which removes stopped boxes.
+  <!-- optional-feature; the architecture's naming rule (gominimal/arch#186, architecture.md line 412) announces a numbered box on stderr with `min box prune`, and line 414 makes `run` and `start` differ only in how the caller is connected. gominimal/arch#195 point 2 keeps that line off an interactive start (BCLI-082). The CLI output pass (#4006) folds a start's announcement into its result line. A reserved name and a name in the form of a box id belong to no box, so they name no `min box prune` -->
   tier:     T0
   verify:   cargo nextest run -p minimal unattached_create_numbered_prints_one_stderr_line
   - IF the derived name that the box did not get is one the form rule excludes THEN THE SYSTEM SHALL say so in the line, and name no box.
     <!-- unwanted; the architecture's naming rule: a reserved label or the form of a box id counts as taken, so the box of a project in a directory named `self` is `self-1` -->
     tier:   T0
     verify: cargo nextest run -p minimal unattached_create_numbered_excluded_name_names_no_box
-  - IF a numbered box's derived name is taken and the caller does not hold Gatehouse `BoxRead` on the box that has it THEN THE SYSTEM SHALL say in the line that the box took a number because the name is taken. The line SHALL still name the name the box took and `min box prune`, and name no other box, no state and no verb for the box that has the name.
+  - IF a numbered box's derived name is taken and the caller does not hold Gatehouse `BoxRead` on the box that has it THEN THE SYSTEM SHALL say in the line that the box took a number because the name is taken. The line SHALL still name the name the box took, and `min box prune` for the case that a stopped box has the name, and name no other box, no state and no verb for the box that has the name.
     <!-- unwanted; the architecture's shared-host rule, as for BCLI-069's refusal -->
     tier:   T0
     verify: cargo nextest run -p minimal unattached_create_numbered_without_box_read_names_no_box
@@ -617,7 +617,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p mfile boxes_task_entries_read_as_tasks
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
     verify: cargo nextest run -p minimal task_type_entry_default_without_action_is_refused_as_a_task
-    <!-- unwanted; `min init <entry> --type task` appends a `[boxes.<entry>]` entry with no action for the person to fill in, so the entry cannot fail the file's load -->
+    <!-- unwanted; an entry with no action, such as one written by hand, cannot fail the file's load. `min init <entry> --type task` appends a placeholder `echo` action for the person to replace (#4006) -->
 
 - **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to the boxes whose type is that type or a type whose built-in root is that type (BOX-059), `min session attach` included (BCLI-032).
   tier:     T0
@@ -770,7 +770,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal box_wait_exec_returns_exec_code
 
-- **BCLI-058** WHEN `min box rename <box> <name>` runs THE SYSTEM SHALL rename the box as BOX-010 defines. It SHALL report BOX-010's refusals in BOX-010's order: exit 3 when the new name breaks a rule of BOX-007, tested first, then exit 2 when a box on the host has the new name, in any state, naming that box where the caller holds Gatehouse `BoxRead` on it.
+- **BCLI-058** WHEN `min box rename <box> <name>` runs THE SYSTEM SHALL rename the box as BOX-010 defines. It SHALL report BOX-010's refusals in BOX-010's order: exit 2 when the new name breaks a rule of BOX-007, tested first, then exit 2 when a box on the host has the new name, in any state, naming that box where the caller holds Gatehouse `BoxRead` on it.
   tier:     T0
   verify:   cargo nextest run -p minimal box_rename_renames_as_box_010
   - IF `min box rename` is refused because the new name is taken and the caller does not hold Gatehouse `BoxRead` on the box that has it THEN THE SYSTEM SHALL say in the refusal only that the name is taken, and name no box, no state and no verb that goes back into it.
@@ -801,7 +801,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF a command line uses one of these spellings THEN THE SYSTEM SHALL add a tip to the parser's refusal that names the command that replaced the spelling, and SHALL still exit 2 and run nothing.
     tier:   T0
     verify: cargo nextest run -p minimal removed_spellings_name_their_replacement
-    <!-- Owner ruling, Karl, 2026-12-02: the refusal names the replacement, and only names it; it never runs the new command, so the 2026-11-09 ruling against aliases and shims stands. The replacements are the ones the "Old command names" note in docs/concepts/sessions.md lists. -->
+    <!-- Owner ruling, Karl, 2026-12-02: the refusal names the replacement, and only names it; it never runs the new command, so the 2026-11-09 ruling against aliases and shims stands. The replacements are the ones the "Old command names" note in docs/concepts/domain-model.md lists. -->
 
 - **BCLI-043** THE SYSTEM SHALL keep `session setup-zed` hidden and unchanged.
   tier:     T0

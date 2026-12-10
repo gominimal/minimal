@@ -17,12 +17,12 @@ shorter way to write a [`[boxes.<name>]` entry](./minimal-dot-toml.md#entries)
 with `type = "task"`. A task can also set the entry settings, such as
 [`timeout`](./minimal-dot-toml.md#timeout).
 
-### `packages` - Packages to be installed in the runtime environment
+### `packages` - Packages the task's box installs
 
 _Optional_
 
-`packages` lists additional [packages](../concepts/packages.md) which will be installed in the tasks'
-runtime environment. Packages listed here are in addition to any installed due to the stack.
+`packages` lists the [packages](../concepts/supply-chain-and-sandboxing.md#packages) that `min`
+installs in the task's box, beside the packages of the stack.
 
 ```toml
 [tasks.my_task]
@@ -31,8 +31,7 @@ packages = ["python"] # Additionally install python
 
 ### `exec` or `bash` - What the task should do
 
-`exec` describes a command or invocation that should run when the task is launched. `exec` can be
-defined either as an argv string:
+`exec` is the command that the task runs. Write it as one string:
 
 ```toml
 [tasks.my_task]
@@ -46,11 +45,11 @@ or as a program and its list of arguments:
 exec = ["pnpm", "build"]
 ```
 
-When `exec` names a command without an absolute path (or a `./` prefix), the
-command is resolved to `/bin/<command>` inside the sandbox; in the examples
-above, `pnpm` runs as `/bin/pnpm`.
+When `exec` names a command without an absolute path or a `./` prefix, `min`
+runs `/bin/<command>` inside the sandbox. In the examples above, `pnpm` runs
+as `/bin/pnpm`.
 
-`bash` describes a bash command that should run when the task is launched.
+`bash` is a bash command that the task runs.
 
 ```toml
 [tasks.my_task]
@@ -58,11 +57,12 @@ bash = "echo \"hello\" > hello.txt"
 ```
 
 A third action, `echo`, prints a fixed string, such as a pointer or a
-reminder. `min task run`, `min run` inside a session and `mip run` run it as
+reminder. `min task run`, `min run` inside a box and `mip run` run it as
 `/bin/echo`. The command runs with the task's packages, as any other task
-does. Under `min task run` it is the first process of the task's box. Only `min run` inside a `mip run` sandbox prints the string
-without a sandbox or packages. It does this only for a task that
-`minimal.toml` declares, not for a task that a stack provides.
+does. Under `min task run` it is the first process of the task's box. Only
+`min run` inside a `mip run` sandbox prints the string without a sandbox or
+packages. It does this only for a task that `minimal.toml` declares, not for
+a task that a stack provides.
 
 ```toml
 [tasks.docs]
@@ -72,12 +72,12 @@ echo = "Docs live at https://docs.minimal.dev"
 Each task sets exactly one action. If a task sets two, such as `exec` and
 `bash`, the file fails to load with an error that names the task and both keys.
 
-Earlier releases also took a `cmdcmd` action. A task that sets `cmdcmd` fails
-to load with exit code 3, and the error says to set the task's command in
+A task that sets `cmdcmd` fails to load. `min task run` then exits with code 3
+before it creates a box, and the error says to set the task's command in
 `exec` or `bash`.
 
-When [args](#args) are set on the task, arguments can be substituted into the invocation using
-Nickel's string interpolation [syntax](https://nickel-lang.org/user-manual/syntax/#strings):
+A command reads the task's [args](#args) with Nickel's string interpolation
+[syntax](https://nickel-lang.org/user-manual/syntax/#strings):
 
 ```toml
 [tasks.greet]
@@ -85,10 +85,10 @@ args.name = "string"
 bash = "echo \"Hello %{name}!\""
 ```
 
-Command strings are always evaluated as Nickel strings, whether or not the task
-defines any args, so `%{` is significant even in a command that references no
-argument. A shell format specifier containing `%{` — most commonly curl's
-`-w "%{http_code}"` — is otherwise read as interpolation of an undefined
+Minimal evaluates every command string as a Nickel string, whether or not the
+task defines any args, so `%{` is significant even in a command that references no
+argument. A shell format specifier that holds `%{`, such as curl's
+`-w "%{http_code}"`, is otherwise read as interpolation of an undefined
 variable and fails with `nickel eval failed for string`. To pass a literal `%{`
 through, escape it as `%{"%"}{`:
 
@@ -194,8 +194,7 @@ of its own.
 
 Under `min task run`, the key backs `/state` for the task's box, and the
 state outlives the box. A box with no key gets its own `/state`, which
-`min task rm` removes with the box. An older box host that `min` reaches
-under a version-skew override does not back `/state` with the key.
+`min task rm` removes with the box.
 
 Every box of the project that names the same key shares that one `/state`,
 sessions included, while the boxes run concurrently. The state
@@ -203,13 +202,13 @@ directories of the box's packages are in it too. Each of those boxes can read
 and write it, and no box is its only writer. So one box can change what
 another box reads from `/state`.
 
-`min task run`, and `min run` inside a session, run the task in the session
-layout. The working directory is the project tree at `/workbench`, and `$HOME`
-is the session home at `/home`. There, `state_key` backs only `XDG_CACHE_HOME`
+`min task run`, and `min run` inside a box, run the task in the box layout.
+The working directory is the project tree at `/workbench`, and `$HOME` is the
+box's home at `/home`. There, `state_key` backs only `XDG_CACHE_HOME`
 (`/state/cache`). `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME`
-point into the shared session home: `/home/.config`, `/home/.local/share` and
+point into the box's home: `/home/.config`, `/home/.local/share` and
 `/home/.local/state`. `PATH` adds `/home/.local/bin`. The locale is
-`LANG=en_US.UTF-8` with no `LC_ALL`, as in the interactive session. `mip run` keeps
+`LANG=en_US.UTF-8` with no `LC_ALL`, as in an interactive box. `mip run` keeps
 the host working directory, the `/state`-backed `XDG_*` directories and
 `LANG`/`LC_ALL=en_US.utf8`.
 
@@ -221,10 +220,9 @@ _Optional_
 `env_vars` sets environment variables in the tasks' runtime environment. Variables
 set here take precedence over any inherited from the stack.
 
-`env_vars` is the key that sets a task's variables. Release 0.8 reads a
-task's 0.7 `vars` as its `env_vars`, and prints a hint that names the task's
-table and the change. Release 0.9.0 and later refuse `vars` with exit code 3.
-See [Legacy tables](./minimal-dot-toml.md#legacy). A name
+`env_vars` is the key that sets a task's variables. `min` reads a task's older
+`vars` key as its `env_vars`, and prints a hint that names the task's table
+and the change. See [Legacy tables](./minimal-dot-toml.md#legacy). A name
 holds only ASCII letters, digits and `_`, and does not start with a digit.
 
 A task takes its `env_vars` from its own table:
@@ -245,8 +243,8 @@ env_vars.TOKEN = { inherit = true }
 
 The parent process is the shell that you run `min task run` in. `min task
 run` reads the value on your machine when you invoke the task. It carries the
-value to the task's box. `[defaults.session.env_vars]` resolves at activation
-in the same way. So you only have to export the variable in your shell. The
+value to the task's box. `[defaults.session.env_vars]` resolves in the same
+way when a session starts. So you only have to export the variable in your shell. The
 daemon's own environment never gives a value.
 
 A variable declared `inherit` but not set in that shell is an error.
@@ -264,8 +262,8 @@ This applies to `min task run`. It reads the task's declaration from the
 project's `minimal.toml` on your machine. A `minimal.toml` on your machine
 that does not parse refuses the run before the task's box is created.
 
-`min run <task>`, from inside a session, takes each `inherit` value from the
-shell in the session that runs the command. The daemon's environment never
+`min run <task>`, from inside a box, takes each `inherit` value from the
+shell in the box that runs the command. The daemon's environment never
 gives a value. A declared variable that this shell does not set refuses
 the run.
 
@@ -273,18 +271,19 @@ the run.
 
 Resolving on the client means reading *your* shell. A project's
 `minimal.toml` naming `env_vars.AWS_SECRET_ACCESS_KEY = { inherit = true }` is
-that project asking for your credential, so every name a task declares —
-inherited or literal — is checked against the `[vars]` section of your
-`user_policy.toml` **before its value is read**:
+that project asking for your credential. So `min` checks every name a task
+declares, inherited or literal, against the `[vars]` section of your
+`user_policy.toml` before it reads the value:
 
-- a name matching **`deny`** fails the run, naming the rule's file.
-- a name matching **`ignore`** is dropped and the task runs without it. The
-  name is removed from the task's declarations outright, so this holds for a
-  literal value as much as an inherited one, and an ignored variable does not
+- When a name matches `deny`, the run fails, and the error names the rule's
+  file.
+- When a name matches `ignore`, `min` drops it and the task runs without it.
+  `min` removes the name from the task's declarations, so this holds for a
+  literal value as much as an inherited one. An ignored variable does not
   have to be set.
-- a name matching **`allow`** is carried.
-- anything else is **not carried**. On a terminal you are asked, once per
-  name, and can record the answer as a rule. Without a terminal, or with
+- When a name matches `allow`, `min` carries it to the box.
+- `min` carries no other name. At a terminal, `min` asks you once per name,
+  and you can record the answer as a rule. Without a terminal, or with
   `--no-input`, the run stops and prints the rules to add.
 
 `[defaults.session.env_vars]` passes through the same gate, with the same
@@ -292,9 +291,12 @@ order: `deny`, then `ignore`, then `allow`. A name must match `allow` so that
 a project that you did not read cannot name a variable and get its value.
 
 An `echo` task skips this gate on your machine. `min task run` reads none
-of its `env_vars` from your shell, so it never prompts for one. The task
-still runs as `/bin/echo` in its box. There, an `inherit` variable that the
-box does not set refuses the run.
+of its `env_vars` from your shell, so it never prompts for one. For an
+`echo` task that `minimal.toml` declares, neither `min task run` nor a
+box's `min run` reads its `env_vars`, so an `inherit` variable that is not
+set does not refuse the run. `mip run` still resolves the `env_vars` of the
+task before it runs `/bin/echo`, so an `inherit` variable that is not set
+refuses that run.
 
 ```toml
 # user_policy.toml
@@ -340,7 +342,7 @@ instead, and start it with `min box start <name>`.
 
 _Optional. `patches` is an alias of the canonical `patch` key; both parse_
 
-`patches` configures files and directories to be mapped into the tasks' runtime environment.
+`patches` maps files and directories into the task's box.
 
 ```toml
 [tasks.my_task]
@@ -348,17 +350,16 @@ patches.dir."~/.claude" = "read-write"
 patches.file."~/.claude.json" = "read-write"
 ```
 
-`patches` is a structure with two optional fields, `dir` & `file`, each of which contains a mapping
-of file paths to be mapped in, and the corresponding map mode. The map mode may only be the
-string "read-only" / "ro" for read-only mappings, or the string "read-write" / "rw" for writeable
-mappings.
+`patches` has two optional tables, `dir` and `file`. Each one maps a path to its mode. The mode is
+`"read-only"` or `"ro"` for a read-only mapping, or `"read-write"` or `"rw"` for a writable
+mapping.
 
 If a mapped file or directory does not exist on the host, a read-write mapping creates an empty
 file or directory. A read-only mapping never creates its source: the path must already exist, and a
 missing read-only source is an error naming the task and the patch declaration.
 
-Mapped paths must be absolute or start with `~/`, in which case the tilde is expanded to the user's
-home directory. A task the daemon runs takes only `~/` paths (see below).
+A mapped path is absolute or starts with `~/`. `min` expands the `~` to the user's home
+directory. A task the daemon runs takes only `~/` paths (see below).
 
 `mip run <task>` checks each entry against the `[patches]` section of your
 [user policy](./user-policy.md) before it builds the sandbox, and so does a `min run <task>` from
@@ -368,33 +369,33 @@ refuses the run and prints the `[patches] allow` snippet that would approve it, 
 prompt.
 
 A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
-patch in only paths under `~/`, which expands to the session's home. The daemon reads the task from
+patch in only paths under `~/`, which expands to the box's home. The daemon reads the task from
 the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
 policy, so it does not mount host paths for a task. The daemon refuses a task that declares any
 other entry, such as an absolute path, with exit 3. Its message names the task and the entry. The
 daemon mounts none of that task's patches. For `min task run <task>` on the host, the box exists
 first. The daemon refuses when the box starts the task's command, and the box stays, stopped:
 `min box rm <box>` removes it.
-A [loadout](./loadouts.md) copies host files in at activation, where your `[patches]` policy judges
-them: the session gets a copy taken then, not a live mount, so it does not stand in for a socket, a
-read-write host directory or a file that changes later.
+A [loadout](./loadouts.md) copies host files in when the box starts, and your `[patches]` policy
+judges them then. The box gets a copy, not a live mount, so a loadout does not stand in for a
+socket, a read-write host directory or a file that changes later.
 
-Inside a session, the in-sandbox `min run <task>` helper can run a task from a nested task
+Inside a box, the in-sandbox `min run <task>` helper can run a task from a nested task
 sandbox. Such a task cannot declare patches, because `~/` there names another home than the
-session's. Its refusal suggests `min task run <task>` only when every entry is under `~/`. A
+box's. Its refusal suggests `min task run <task>` only when every entry is under `~/`. A
 `min run <task>` from the command of a task that `min task run` started follows the `~/` rule
 above.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
-under `/home` or `/workbench`. It mounts the mapping on top of the read-write session mounts, so a
+under `/home` or `/workbench`. It mounts the mapping on top of the box's read-write mounts, so a
 read-only mapping stays read-only.
 
 ### `inherit_cwd` - Use parent working directory instead of repository root
 
 _Optional, Default `false`_
 
-`inherit_cwd` configures minimal to setup the task in the current working directory, instead
-of the repository root.
+`inherit_cwd = true` starts the task in the current working directory, not at the repository
+root.
 
 ```toml
 [tasks.my_task]
@@ -409,8 +410,8 @@ task starts at `/workbench` and prints a one-line notice on stderr.
 
 _Optional_
 
-`args` configures named arguments and their datatype, which can be substituted into the command
-being executed by the task.
+`args` declares named arguments and their types. The task's command reads an argument as
+`%{name}`.
 
 ```toml
 [tasks.greeter]
@@ -419,8 +420,8 @@ args.greeting = "string"
 exec = "echo %{greeting} %{name}"
 ```
 
-Arguments without a default become mandatory for invoking the task. In the example above, running
-the task `greeter` without its two arguments will trigger an error:
+An argument without a default is required. In the example above, `greeter` fails without its two
+arguments:
 
 ```shell
 $> mip run greeter
@@ -453,9 +454,9 @@ Each argument's datatype may be:
 An array argument takes one value per flag. Give the flag once for each
 element: `--file a.txt --file b.txt`.
 
-Instead of a bare datatype string, an argument can be declared as a table with a
-`type` field plus optional `help` (a human-readable description) and `default`
-(making the argument optional):
+You can also declare an argument as a table, not a bare type string. The table
+has a `type` field. Its optional `help` field describes the argument, and its
+optional `default` field makes the argument optional:
 
 ```toml
 [tasks.greeter]
@@ -474,8 +475,8 @@ Where the task runs sets its network mode:
 - `min task run` runs the task in a box of its own. The box takes the mode
   from [`--network`](./cli-min.md#task-run), else from the task's
   `network.mode`, else `host_ip`. The command also takes the egress flags.
-- `min run <task>` inside a session runs the task beside the session's box.
-  The task takes that session's mode.
+- `min run <task>` inside a box runs the task beside that box. The task takes
+  that box's mode.
 
 ```toml
 [tasks.offline_check]
@@ -483,18 +484,24 @@ exec = ["cargo", "test", "--offline"]
 network.mode = "none"
 ```
 
-A task box gets the credentials of the services in its `network.uses`, as
-any box does. This includes the `uses = ["github"]` that `min init` writes
-under `[defaults.network]`. At a terminal, `min task run` asks about such a
-credential once for the project. A task's box ends with its run, so min
-keeps a yes as a rule in your `user_policy.toml`. "Yes, and remember" does
-the same for a session. Later runs of the project then ask nothing, with or
-without a terminal. A run with no terminal, or with `--no-input`, cannot
-ask. Until a rule decides the credential, such a run starts the box without
-a credential that only `network.uses` or a loadout gives, and prints a note.
-The box keeps the service's hosts. The note names the lines that approve the
-credential for the project. A credential that the task declares in `secrets`
-refuses such a run with exit 2.
+A task box asks for the credentials of the services in its `network.uses`, as
+any box does. This includes `uses = ["github"]`, which `min init` writes
+under `[defaults.network]` when the project's `origin` remote is on
+github.com. At a terminal, `min task run` asks whether to give the box such
+a credential. A task's box ends with its run, so min keeps a yes as a rule
+in your `user_policy.toml`. "Yes, for every box in
+<project>" does the same for a session.
+After a yes, later runs of the project ask nothing, with or without a
+terminal. A plain no is not kept, so the next run asks again. A run with no
+terminal, or with `--no-input`, cannot ask. When the credential rules give
+`ask`, or no rule or `action_for_unspecified` speaks for the credential, such
+a run leaves out a credential that only `network.uses` or a loadout gives. The box starts without it and keeps the service's hosts.
+The run prints a note that names the lines that approve the credential for
+the project. A credential that a `secrets` table of the project file
+declares refuses such a run with exit 2. A rule or an `action_for_unspecified`
+that denies a credential refuses the run with exit 5. When only a selected
+loadout names the `github` service, a deny of your GitHub sign-in leaves the
+token out instead, and the box starts without it.
 
 `host_ip` (the default) shares the host's network namespace. The task
 reaches everything the host reaches. This includes the host-side hostname
@@ -513,16 +520,15 @@ at that address. The VM helper assigns the proxy port there, so read it from
 network namespace. `127.0.0.1` inside the task is the task's own loopback,
 so a connection to it does not reach the hostname proxy on the host.
 Outbound traffic goes through the switch, so a task that fetches from the
-network does not need the proxy. A task that runs inside an `own_ip` session
-follows the session's egress policy. When the session cannot reach a
-destination, the task cannot reach it either. The task gets none of the
-session's ingress.
+network does not need the proxy. A task that runs inside an `own_ip` box
+follows the box's egress policy. When the box cannot reach a destination,
+the task cannot reach it either. The task gets none of the box's ingress.
 
 On a VM-backed host, which includes every macOS host, `min task run` refuses
-`own_ip`. A task that runs inside an `own_ip` session there takes one of the
-task addresses that the VM host keeps for the session's box.
+`own_ip`. A task that runs inside an `own_ip` box there takes one of the
+task addresses that the VM host keeps for that box.
 
 `none` gives the task no network. Every connection to a destination outside
 the task fails. When a task needs the network, set a mode that has one in
 the task's `network.mode`, or pass one to `min task run --network`. A task
-that `min run` starts inside a session takes the session's mode.
+that `min run` starts inside a box takes that box's mode.
