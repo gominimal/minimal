@@ -1206,25 +1206,26 @@ pub(crate) fn run_list(
             *width = (*width).max(cell.chars().count());
         }
     }
-    let pad = |cell: &str, width: usize| " ".repeat(width - cell.chars().count() + 2);
+    let pad = |cell: &str, width: &usize| " ".repeat(width - cell.chars().count() + 2);
+    let last = header.len().saturating_sub(1);
     let mut line = String::new();
-    for (index, cell) in header.iter().enumerate() {
+    for (index, (cell, width)) in header.iter().zip(&widths).enumerate() {
         line.push_str(cell);
-        if index + 1 < header.len() {
-            line.push_str(&pad(cell, widths[index]));
+        if index < last {
+            line.push_str(&pad(cell, width));
         }
     }
     writeln!(out, "{line}")?;
     for (cells, nowhere) in &rows {
         let mut line = String::new();
-        for (index, cell) in cells.iter().enumerate() {
+        for (index, (cell, width)) in cells.iter().zip(&widths).enumerate() {
             if index == 1 && *nowhere {
                 line.push_str(&style.notice(cell));
             } else {
                 line.push_str(cell);
             }
-            if index + 1 < cells.len() {
-                line.push_str(&pad(cell, widths[index]));
+            if index < last {
+                line.push_str(&pad(cell, width));
             }
         }
         writeln!(out, "{line}")?;

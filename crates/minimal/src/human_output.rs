@@ -263,30 +263,27 @@ impl Style {
 pub fn marked(text: &str) -> String {
     let mut out = String::new();
     let mut open: Vec<&str> = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("\x1b[") {
-        out.push_str(&rest[..at]);
-        let end = rest[at..].find('m').expect("an SGR ends in m") + at;
-        let code = &rest[at + 2..end];
-        let name = match code {
-            "32" => "green",
-            "31" => "red",
-            "33" => "yellow",
-            "2" => "dim",
-            "1" => "bold",
-            "0" => {
-                let name = open.pop().expect("a reset closes a colour");
-                out.push_str(&format!("{{/{name}}}"));
-                rest = &rest[end + 1..];
-                continue;
-            }
-            other => panic!("an SGR code the guide does not use: {other}"),
-        };
-        open.push(name);
-        out.push_str(&format!("{{{name}}}"));
-        rest = &rest[end + 1..];
+    let mut parts = text.split("\x1b[");
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let (code, rest) = part.split_once('m').expect("an SGR ends in m");
+        if code == "0" {
+            let name = open.pop().expect("a reset closes a colour");
+            out.push_str(&format!("{{/{name}}}"));
+        } else {
+            let name = match code {
+                "32" => "green",
+                "31" => "red",
+                "33" => "yellow",
+                "2" => "dim",
+                "1" => "bold",
+                other => panic!("an SGR code the guide does not use: {other}"),
+            };
+            open.push(name);
+            out.push_str(&format!("{{{name}}}"));
+        }
+        out.push_str(rest);
     }
-    out.push_str(rest);
     assert!(open.is_empty(), "every colour is reset: {text:?}");
     out
 }

@@ -972,14 +972,14 @@ pub(crate) fn render_box_rows_in(
         text
     };
     // The projects in the order of their first row, each with its rows.
-    let mut groups: Vec<(&ProjectLine, Vec<usize>)> = Vec::new();
-    for (index, row) in cells.iter().enumerate() {
+    let mut groups: Vec<(&ProjectLine, Vec<(&RowCells, &[String])>)> = Vec::new();
+    for (row, text) in cells.iter().zip(&texts) {
         match groups
             .iter_mut()
             .find(|(project, _)| **project == row.project)
         {
-            Some((_, members)) => members.push(index),
-            None => groups.push((&row.project, vec![index])),
+            Some((_, members)) => members.push((row, text)),
+            None => groups.push((&row.project, vec![(row, text)])),
         }
     }
     for (group, (project, members)) in groups.iter().enumerate() {
@@ -990,12 +990,8 @@ pub(crate) fn render_box_rows_in(
         if group == 0 {
             writeln!(out, "{}", line(&header, None))?;
         }
-        for &index in members {
-            writeln!(
-                out,
-                "{}",
-                line(&texts[index], Some(cells[index].state.tone))
-            )?;
+        for (row, text) in members {
+            writeln!(out, "{}", line(text, Some(row.state.tone)))?;
         }
     }
     let running = cells.iter().filter(|row| row.state.running).count();

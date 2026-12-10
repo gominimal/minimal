@@ -34849,11 +34849,14 @@ fn box_and_session_help_group_their_verbs() {
 #[test]
 fn box_help_matches_the_proposal() {
     let help = rendered_help(&["box"]);
-    let start = help.find("Create and use:").expect("the groups");
-    let end = help.find("\nOptions:").expect("the options");
+    let groups = help
+        .split_once("Create and use:")
+        .and_then(|(_, rest)| rest.split_once("\nOptions:"))
+        .map(|(groups, _)| format!("Create and use:{groups}"))
+        .expect("the groups, then the options");
     let start_about = "Create a box from an entry of minimal.toml";
     assert_eq!(
-        &help[start..end],
+        groups,
         format!(
             "Create and use:\n\
              \x20 start   {start_about}\n\
