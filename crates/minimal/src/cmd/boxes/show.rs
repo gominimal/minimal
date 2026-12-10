@@ -80,18 +80,29 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
             bail!("{error}")
         }
     };
-    let details = show_details(&mut client, id).await;
+    let mut details = show_details(&mut client, id).await;
+    if args.output.is_none()
+        && let Some(name) = shown.record.name.as_deref()
+    {
+        // A name that another box on any local host holds, or that a host
+        // that does not answer could hold, refuses as ambiguous, so the
+        // commands name the box by its id. Unknown counts as shared.
+        details.name_shared = name_reaches_another_box_on_local_hosts(global, id, name).await;
+        details.entry_named_alike =
+            crate::cmd::box_spec::spec_name_reaches_no_box_off_executor(global, name).await;
+    }
     tracing::info!(verb = "box show", box_id = %id, outcome = "ok", host = %host.host);
     let home = super::list::home();
     let mut out = std::io::stdout().lock();
     match args.output {
-        None => render_box_show_with(
+        None => render_box_show_in(
             &mut out,
             &shown,
             &details,
             host.provider,
             &host.host,
             home.as_deref(),
+            crate::human_output::Style::for_stdout(),
         )?,
         Some(format) => render_box_show_doc_as(
             &mut out,
@@ -130,6 +141,13 @@ pub(crate) struct ShowDetails {
     /// Whether the host stores the spec the box was created with. `None`
     /// when the host did not answer.
     pub(crate) spec_stored: Option<bool>,
+    /// Another box on a local host has this box's name, or a host did not
+    /// answer, so the next-step commands name the box by its id, which
+    /// reaches only this box.
+    pub(crate) name_shared: bool,
+    /// An entry of the project here has the box's name, so `min box spec`
+    /// names the box by its id: given the name, it shows the entry.
+    pub(crate) entry_named_alike: bool,
 }
 
 /// One port of a box as `min box show` shows it: the host side, the port
@@ -237,6 +255,7 @@ async fn show_details(client: &mut client::Client, id: boxes::SessionId) -> Show
         declared_unread,
         runtime_unread,
         spec_stored,
+        ..ShowDetails::default()
     }
 }
 
@@ -773,12 +792,8 @@ pub(crate) fn not_found_remedy(host: &str, several_hosts: bool) -> String {
 /// Minimal 0.8, which has no stored spec.
 pub(crate) const SPEC_NOT_STORED: &str = "not stored (created before Minimal 0.8)";
 
-/// Writes one box record as `Label: value` lines, with the `provider`
-/// and `host` it came from. A value the record does not carry prints as
-/// `-`. A box created before Minimal 0.8 also gets a `Spec:` line that
-/// says it has no stored spec. A `Live execs:` block follows when the box
-/// runs execs, with one row for each: its exec id, `tty`, `detached` or
-/// `attached`, and its command.
+/// Writes one box record as [`render_box_show_in`] describes, in plain
+/// words, with nothing read beside the record.
 #[cfg(test)]
 pub(crate) fn render_box_show(
     out: &mut impl std::io::Write,
@@ -789,8 +804,10 @@ pub(crate) fn render_box_show(
     render_box_show_with(out, shown, &ShowDetails::default(), provider, host, None)
 }
 
+#[cfg(test)]
 /// [`render_box_show`] with the `details` read beside the record, and the
-/// project root under `home` written from `~` (gominimal/minimal#3937).
+/// project root under `home` written from `~` (gominimal/minimal#3937), in
+/// plain words.
 pub(crate) fn render_box_show_with(
     out: &mut impl std::io::Write,
     shown: &minimald_rpc::ShowBoxResponse,
@@ -799,111 +816,212 @@ pub(crate) fn render_box_show_with(
     host: &str,
     home: Option<&camino::Utf8Path>,
 ) -> std::io::Result<()> {
-    let record = &shown.record;
-    let or_none = |value: Option<String>| value.unwrap_or_else(|| NO_VALUE.to_string());
-    let identity = identity_word(&shown.identity);
-    let mut lines = vec![
-        ("ID", record.box_id.to_string()),
-        ("Name", or_none(record.name.clone())),
-        ("Name origin", record.name_origin.to_string()),
-        ("Entry", or_none(record.entry.clone())),
-        ("Type", or_none(record.box_type.clone())),
-        (
-            "Parent",
-            or_none(record.parent.map(|parent| parent.to_string())),
-        ),
-        // gominimal/minimal#3937: the project as the listing shows it.
-        ("Project", super::list::project_cell(record, home)),
-        ("State", record.state.clone()),
-    ];
-    if matches!(record.state.as_str(), "stopped" | "exited") {
-        lines.push(("Reason", or_none(record.reason.clone())));
-        lines.push((
-            "Exit code",
-            or_none(record.exit_code.map(|c| c.to_string())),
-        ));
-        lines.push(("Signal", or_none(record.signal.map(|s| s.to_string()))));
-        // BCLI-006: the disk a reap of the box frees. The daemon gives it
-        // only for a stopped or exited box, and `-` means it did not.
-        lines.push(("Disk", or_none(shown.disk_bytes.map(format_disk))));
+    render_box_show_in(
+        out,
+        shown,
+        details,
+        provider,
+        host,
+        home,
+        crate::human_output::Style::plain(),
+    )
+}
+
+/// The state line of `min box show` (gominimal/minimal#4006): `running`,
+/// `exited with code 3`, `exited with code 129 (hangup)`, `stopped
+/// (terminated)`, `timed out` or `ran out of memory`, with the colour
+/// [`super::list::box_state_words`] gives the same state.
+pub(crate) fn box_state_sentence(record: &minimald_rpc::BoxListingEntry) -> String {
+    let short = super::list::box_state_words(record).words;
+    match (record.state.as_str(), record.reason.as_deref()) {
+        ("exited", Some("timeout")) => "timed out".to_owned(),
+        ("exited", Some("oom")) => "ran out of memory".to_owned(),
+        ("exited", _) => match short.strip_prefix("exited ") {
+            Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+                format!("exited with code {rest}")
+            }
+            _ => short,
+        },
+        _ => short,
     }
-    // gominimal/minimal#3937 (ruling E): when the box was created, from
-    // its id, and its terminal's last activity and title, in local time as
-    // `min box list -o wide` shows the activity.
-    lines.push((
-        "Created",
-        or_none(box_created(record.box_id).map(super::list::last_activity_cell)),
-    ));
-    lines.push((
-        "Last activity",
-        or_none(record.last_activity.map(super::list::last_activity_cell)),
-    ));
-    // A program in the box sets the title, so its control characters are
-    // escaped before they reach this terminal.
-    lines.push((
-        "Title",
-        or_none(
-            record
-                .title
-                .as_deref()
-                .map(|title| crate::cmd::box_audit::printable(title).into_owned()),
+}
+
+/// When a box was created, as `min box show` prints it: `Dec 9 10:11` in
+/// local time, with the year when it is not this year's.
+pub(crate) fn created_words(at: chrono::DateTime<chrono::Utc>) -> String {
+    let local = at.with_timezone(&chrono::Local);
+    if chrono::Datelike::year(&local) == chrono::Datelike::year(&chrono::Local::now()) {
+        local.format("%b %-d %H:%M").to_string()
+    } else {
+        local.format("%b %-d %Y %H:%M").to_string()
+    }
+}
+
+/// [`render_box_show_with`] in `style` (gominimal/minimal#4006): the box's
+/// name in bold with its type and state, the state green running, red for
+/// a failure and dim otherwise, then aligned `Project`, `Created`, `Disk`,
+/// `Network` and `ID` lines, and the commands that read the box next. A
+/// line the record has no value for is left out. A parent, ports, a
+/// terminal title, live execs and build boxes print when the box has them.
+pub(crate) fn render_box_show_in(
+    out: &mut impl std::io::Write,
+    shown: &minimald_rpc::ShowBoxResponse,
+    details: &ShowDetails,
+    _provider: &str,
+    _host: &str,
+    home: Option<&camino::Utf8Path>,
+    style: crate::human_output::Style,
+) -> std::io::Result<()> {
+    let record = &shown.record;
+    let printable = |value: &str| crate::cmd::box_audit::printable(value).into_owned();
+    let address = record
+        .name
+        .as_deref()
+        .map_or_else(|| record.box_id.to_string(), printable);
+    let state = super::list::box_state_words(record);
+    let mut first = style.bold(&address);
+    let sentence = style.tone(state.tone, &box_state_sentence(record));
+    match record.box_type.as_deref() {
+        Some(box_type) => first.push_str(&format!("  {} · {sentence}", printable(box_type))),
+        None => first.push_str(&format!("  {sentence}")),
+    }
+    writeln!(out, "{first}")?;
+
+    // `ux-proj  ~/ux-proj  (entry fail)`, the root dim.
+    let project = {
+        let name = record.project_name.as_deref().map(printable);
+        let root = record.project_root.as_ref().map(|root| {
+            printable(&crate::cmd::list::display_with_home_tilde(
+                camino::Utf8Path::new(&root.to_string()),
+                home,
+            ))
+        });
+        let mut words: Vec<String> = name.into_iter().collect();
+        words.extend(root.map(|root| style.dim(&root)));
+        if let Some(entry) = record.entry.as_deref() {
+            words.push(format!("(entry {})", printable(entry)));
+        }
+        (!words.is_empty()).then(|| words.join("  "))
+    };
+    let ended = matches!(record.state.as_str(), "stopped" | "exited");
+    let network = super::list::network_words(record);
+    let ports = ports_line(details);
+    let lines = [
+        ("Project", project),
+        ("Created", box_created(record.box_id).map(created_words)),
+        // BCLI-006: the disk a reap of the box frees. The daemon gives it
+        // only for a stopped or exited box.
+        (
+            "Disk",
+            ended.then_some(shown.disk_bytes).flatten().map(format_disk),
         ),
-    ));
-    // gominimal/minimal#3937: where the box answers, what it may reach,
-    // its ports, and whether `min box spec` can show its stored spec.
-    let network = record.network.as_ref();
-    lines.push((
-        "Address",
-        or_none(
-            network
-                .and_then(|network| network.loopback_address)
-                .map(|address| address.to_string()),
+        ("Network", (!network.is_empty()).then_some(network)),
+        (
+            "Ports",
+            (ports != NO_VALUE && ports != "none").then_some(ports),
         ),
-    ));
-    lines.push((
-        "Egress",
-        super::policy::egress_posture_cell(
-            network.and_then(|network| network.egress_posture),
-            record.host_ip_enforcement,
-        ),
-    ));
-    lines.push(("Ports", ports_line(details)));
-    lines.push((
-        "Spec",
+        ("Parent", record.parent.map(|parent| parent.to_string())),
+        // A program in the box sets the title, so its control characters
+        // are escaped before they reach this terminal.
+        ("Title", record.title.as_deref().map(printable)),
         // #3936: a box that a release before 0.8 created has no stored
         // spec, and the line says why.
-        match details.spec_stored {
-            _ if shown.created_before_0_8 => SPEC_NOT_STORED.to_string(),
-            Some(true) => format!("stored; run `min box spec {}` to see it", record.box_id),
-            Some(false) => "none stored".to_string(),
-            None => NO_VALUE.to_string(),
-        },
-    ));
-    lines.push(("Identity", identity.to_string()));
-    lines.push(("Provider", provider.to_string()));
-    lines.push(("Host", host.to_string()));
-    // The values line up after the longest label and its colon.
+        (
+            "Spec",
+            shown.created_before_0_8.then(|| SPEC_NOT_STORED.to_owned()),
+        ),
+        // BCLI-003: whether a person wrote the name or Minimal derived it,
+        // and the identity the box runs under (BOX-140).
+        (
+            "Name",
+            record
+                .name
+                .is_some()
+                .then(|| record.name_origin.to_string()),
+        ),
+        ("Identity", Some(identity_word(&shown.identity).to_owned())),
+        ("ID", Some(record.box_id.to_string())),
+    ];
     let width = lines
         .iter()
+        .filter(|(_, value)| value.is_some())
         .map(|(label, _)| label.len())
         .max()
-        .unwrap_or(0)
-        + 1;
+        .unwrap_or(0);
+    writeln!(out)?;
     for (label, value) in lines {
-        let label = format!("{label}:");
-        writeln!(out, "{label:<width$} {value}")?;
+        if let Some(value) = value {
+            writeln!(out, "  {label:<width$}  {value}")?;
+        }
     }
     // BCLI-067: one row for each live exec, with its id, whether it holds a
     // terminal, and its command.
     if !shown.live_execs.is_empty() {
-        writeln!(out, "Live execs:")?;
+        writeln!(out)?;
+        writeln!(out, "  Live execs")?;
         for exec in &shown.live_execs {
             let mode = exec_mode_word(&exec.mode);
             let command: Vec<String> = exec.argv.iter().map(|word| shell_word(word)).collect();
-            writeln!(out, "  {}  {mode:<8}  {}", exec.id, command.join(" "))?;
+            writeln!(out, "    {}  {mode:<8}  {}", exec.id, command.join(" "))?;
         }
     }
-    write_build_boxes(out, &record.build_boxes)
+    if !record.build_boxes.is_empty() {
+        writeln!(out)?;
+        write_build_boxes(out, &record.build_boxes)?;
+    }
+    // What to read next: a terminal for a running box that has one, its
+    // output otherwise, and the spec it runs with when the host stores it.
+    // Each names the box by its id where the name could reach another box,
+    // or an entry for `min box spec`.
+    let id = record.box_id.to_string();
+    let named = if details.name_shared { &id } else { &address };
+    let mut next: Vec<(String, &str)> = Vec::new();
+    if record.state == "running" && record.pty_enabled {
+        next.push((format!("min box attach {named}"), "open a terminal in it"));
+    } else {
+        next.push((format!("min box logs {named}"), "what it printed"));
+    }
+    if !shown.created_before_0_8 && details.spec_stored != Some(false) {
+        let spec = if details.entry_named_alike {
+            &id
+        } else {
+            named
+        };
+        next.push((
+            format!("min box spec {spec}"),
+            if ended {
+                "the settings it ran with"
+            } else {
+                "the settings it runs with"
+            },
+        ));
+    }
+    let command_width = next
+        .iter()
+        .map(|(command, _)| command.chars().count())
+        .max()
+        .unwrap_or(0);
+    writeln!(out)?;
+    for (command, does) in next {
+        writeln!(out, "  → {command:<command_width$}    {}", style.dim(does))?;
+    }
+    Ok(())
+}
+
+/// What the signal numbered `signal` means, in a word, for the signals
+/// that end a box most often. These numbers are the same on Linux and
+/// macOS.
+pub(crate) fn signal_word(signal: u8) -> Option<&'static str> {
+    Some(match signal {
+        1 => "hangup",
+        2 => "interrupted",
+        3 => "quit",
+        6 => "aborted",
+        9 => "killed",
+        13 => "broken pipe",
+        15 => "terminated",
+        _ => return None,
+    })
 }
 
 /// The `Ports` line of `min box show`: each declared port, then each port
@@ -1109,6 +1227,14 @@ mod build_box_tests {
     /// gominimal/minimal#3937: `min box show` names the box's address,
     /// egress and ports, and whether its spec is stored, and its Project line
     /// reads as the listing's.
+    /// Whether a line of `text` holds the words of `line`, whatever the
+    /// spaces between them.
+    fn has_words(text: &str, line: &str) -> bool {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        text.lines()
+            .any(|candidate| candidate.split_whitespace().collect::<Vec<_>>() == words)
+    }
+
     #[test]
     fn box_show_names_address_egress_ports_and_spec() {
         let mut record: minimald_rpc::BoxListingEntry =
@@ -1150,6 +1276,7 @@ mod build_box_tests {
             declared_unread: false,
             runtime_unread: false,
             spec_stored: Some(true),
+            ..ShowDetails::default()
         };
         let render = |details: &ShowDetails| {
             let mut out = Vec::new();
@@ -1165,50 +1292,83 @@ mod build_box_tests {
             String::from_utf8(out).unwrap()
         };
         let text = render(&details);
+        // gominimal/minimal#4006: the aligned lines of the proposal. The
+        // address and the last activity are `min box list -o wide`'s.
+        let _ = active;
         for line in [
-            "Project:       webapp (~/src/webapp)\n".to_string(),
-            format!(
-                "Created:       {}\n",
-                super::super::list::last_activity_cell(created)
-            ),
-            format!(
-                "Last activity: {}\n",
-                super::super::list::last_activity_cell(active)
-            ),
-            "Title:         vim notes.md\n".to_string(),
-            "Address:       127.0.64.2\n".to_string(),
-            "Egress:        declared rules\n".to_string(),
-            "Ports:         tcp :3000 → :3000, tcp 127.0.64.2:8080 → :8080 (runtime)\n"
-                .to_string(),
-            "Spec:          stored; run `min box spec 0199e0a0-0000-7000-8000-000000000001` to see it\n"
-                .to_string(),
+            "Project webapp ~/src/webapp".to_string(),
+            format!("Created {}", created_words(created)),
+            "Title vim notes.md".to_string(),
+            // An address of its own with no enforcement reported: own IP,
+            // even though the address is no fallback.
+            "Network own IP · allow list".to_string(),
+            "Ports tcp :3000 → :3000, tcp 127.0.64.2:8080 → :8080 (runtime)".to_string(),
+            "→ min box spec web the settings it runs with".to_string(),
         ] {
-            assert!(text.contains(line.as_str()), "{line:?} in:\n{text}");
+            assert!(has_words(&text, &line), "{line:?} in:\n{text}");
         }
-        // A box with no ports says none, and one whose runtime ports could
-        // not be read says so after the declared ones. A host that gave no
-        // policy or no spec answer shows `-`.
+        // A name that could reach another box, or an entry for
+        // `min box spec`, gives way to the id in the commands.
+        let id = shown.record.box_id.to_string();
+        let text = render(&ShowDetails {
+            entry_named_alike: true,
+            ..details.clone()
+        });
+        let commands = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.trim_start().strip_prefix("→ "))
+                .map(|line| {
+                    line.split_whitespace()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        };
+        assert!(
+            commands(&text).contains(&format!("min box spec {id}")),
+            "{text}"
+        );
+        assert!(
+            !commands(&text).contains(&"min box spec web".to_owned()),
+            "{text}"
+        );
+        let text = render(&ShowDetails {
+            name_shared: true,
+            ..details.clone()
+        });
+        let named = commands(&text);
+        assert!(!named.is_empty(), "{text}");
+        for command in named {
+            assert!(command.ends_with(&id), "{command} in:\n{text}");
+        }
+        // A box with no ports has no Ports line, and one whose spec the
+        // host does not store names no `min box spec`.
         let text = render(&ShowDetails {
             ports: Some(Vec::new()),
             declared_unread: false,
             runtime_unread: false,
             spec_stored: Some(false),
+            ..ShowDetails::default()
         });
-        assert!(text.contains("Ports:         none\n"), "{text}");
-        assert!(text.contains("Spec:          none stored\n"), "{text}");
+        assert!(!text.contains("Ports"), "{text}");
+        assert!(!text.contains("min box spec"), "{text}");
+        // One whose runtime ports could not be read says so after the
+        // declared ones.
         let text = render(&ShowDetails {
             ports: Some(vec![port(":3000", 3000, false)]),
             declared_unread: false,
             runtime_unread: true,
             spec_stored: None,
+            ..ShowDetails::default()
         });
         assert!(
-            text.contains(
-                "Ports:         tcp :3000 → :3000 (the ports published at runtime could not be read)\n"
+            has_words(
+                &text,
+                "Ports tcp :3000 → :3000 (the ports published at runtime could not be read)"
             ),
             "{text}"
         );
-        assert!(text.contains("Spec:          -\n"), "{text}");
         // A failed policy read keeps the runtime ports and says which read
         // failed, in the text and in the document.
         let declared_failed = ShowDetails {
@@ -1216,11 +1376,13 @@ mod build_box_tests {
             declared_unread: true,
             runtime_unread: false,
             spec_stored: Some(true),
+            ..ShowDetails::default()
         };
         let text = render(&declared_failed);
         assert!(
-            text.contains(
-                "Ports:         tcp 127.0.64.2:8080 → :8080 (runtime) (the declared ports could not be read)\n"
+            has_words(
+                &text,
+                "Ports tcp 127.0.64.2:8080 → :8080 (runtime) (the declared ports could not be read)"
             ),
             "{text}"
         );
@@ -1234,18 +1396,22 @@ mod build_box_tests {
         assert_eq!(doc["ports"][0]["host"], "127.0.64.2:8080");
         assert_eq!(doc["declared_ports_unread"], true);
         assert_eq!(doc["runtime_ports_unread"], false);
-        assert!(render(&ShowDetails::default()).contains("Ports:         -\n"));
+        // gominimal/minimal#4006: with neither read, nothing is known, so
+        // the line is left out.
+        assert!(!render(&ShowDetails::default()).contains("Ports"));
         // Both reads failed: the line keeps both notes after `-`.
         let both_failed = ShowDetails {
             ports: None,
             declared_unread: true,
             runtime_unread: true,
             spec_stored: Some(true),
+            ..ShowDetails::default()
         };
         assert!(
-            render(&both_failed).contains(
-                "Ports:         - (the declared ports could not be read) (the ports published at \
-                 runtime could not be read)\n"
+            has_words(
+                &render(&both_failed),
+                "Ports - (the declared ports could not be read) (the ports published at \
+                 runtime could not be read)"
             ),
             "{}",
             render(&both_failed)
@@ -1257,10 +1423,13 @@ mod build_box_tests {
             declared_unread: true,
             runtime_unread: false,
             spec_stored: Some(true),
+            ..ShowDetails::default()
         };
         assert!(
-            render(&nothing_known)
-                .contains("Ports:         - (the declared ports could not be read)\n"),
+            has_words(
+                &render(&nothing_known),
+                "Ports - (the declared ports could not be read)"
+            ),
             "{}",
             render(&nothing_known)
         );
@@ -1290,7 +1459,17 @@ mod build_box_tests {
         render_box_show_with(&mut out, &hostile, &details, "local", "local0", None).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains('\u{1b}'), "{text:?}");
-        assert!(text.contains("Title:         vim\\u{1b}[2J"), "{text}");
+        assert!(
+            text.contains("Title") && text.contains("vim\\u{1b}[2J"),
+            "{text}"
+        );
+        // N187: a tab in the title prints as its escape, not as a tab.
+        let mut tabbed = shown.clone();
+        tabbed.record.title = Some("make\tbuild".to_string());
+        let mut out = Vec::new();
+        render_box_show_with(&mut out, &tabbed, &details, "local", "local0", None).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("make\\tbuild"), "{text:?}");
     }
 }
 
@@ -1306,5 +1485,119 @@ mod shell_word_tests {
         assert_eq!(shell_word("a\nb"), r"$'a\nb'");
         assert_eq!(shell_word("\u{1b}[2J"), r"$'\x1b[2J'");
         assert_eq!(shell_word("x\\'\u{7f}"), r"$'x\\\'\x7f'");
+    }
+}
+
+#[cfg(test)]
+mod ending_tests {
+    use super::super::list::box_state_words;
+    use super::box_state_sentence;
+    use crate::human_output::Tone;
+
+    fn record(
+        state: &str,
+        reason: Option<&str>,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    ) -> minimald_rpc::BoxListingEntry {
+        minimald_rpc::BoxListingEntry {
+            box_id: boxes::SessionId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap(),
+            name: None,
+            box_type: None,
+            type_root: None,
+            parent: None,
+            project_root: None,
+            project_name: None,
+            entry: None,
+            name_origin: boxes::NameOrigin::default(),
+            state: state.to_owned(),
+            reason: reason.map(str::to_owned),
+            exit_code,
+            signal,
+            pty_enabled: false,
+            lifetime: None,
+            build_boxes: Vec::new(),
+            network: None,
+            host_ip_enforcement: None,
+            title: None,
+            last_activity: None,
+        }
+    }
+
+    /// N140 (gominimal/minimal#4006): an exit code above 128 names the
+    /// signal it stands for, so 129 is a hangup, 137 killed and 143
+    /// terminated, and a plain exit says only its code. The list's STATE
+    /// cell and `min box show`'s state line say the same ending.
+    #[test]
+    fn box_state_names_the_signal_behind_an_exit_code() {
+        let cases = [
+            (
+                record("running", None, None, None),
+                "running",
+                "running",
+                Tone::Good,
+            ),
+            (
+                record("exited", Some("exit"), Some(0), None),
+                "exited 0",
+                "exited with code 0",
+                Tone::Dim,
+            ),
+            (
+                record("exited", Some("exit"), Some(3), None),
+                "exited 3",
+                "exited with code 3",
+                Tone::Bad,
+            ),
+            (
+                record("exited", Some("exit"), Some(129), None),
+                "exited 129 (hangup)",
+                "exited with code 129 (hangup)",
+                Tone::Bad,
+            ),
+            (
+                record("exited", Some("exit"), Some(143), None),
+                "exited 143 (terminated)",
+                "exited with code 143 (terminated)",
+                Tone::Bad,
+            ),
+            (
+                record("stopped", Some("stopped"), None, Some(9)),
+                "stopped (killed)",
+                "stopped (killed)",
+                Tone::Dim,
+            ),
+            (
+                record("stopped", Some("stopped"), Some(129), None),
+                "stopped (hangup)",
+                "stopped (hangup)",
+                Tone::Dim,
+            ),
+            (
+                record("exited", Some("oom"), Some(137), None),
+                "exited (out of memory)",
+                "ran out of memory",
+                Tone::Bad,
+            ),
+            (
+                record("exited", Some("timeout"), Some(124), None),
+                "exited (timeout)",
+                "timed out",
+                Tone::Bad,
+            ),
+            (
+                record("stopped", None, None, None),
+                "stopped",
+                "stopped",
+                Tone::Dim,
+            ),
+        ];
+        for (record, cell, sentence, tone) in cases {
+            let words = box_state_words(&record);
+            assert_eq!(words.words, cell);
+            assert_eq!(words.tone, tone, "{cell}");
+            assert_eq!(words.running, record.state == "running", "{cell}");
+            assert_eq!(box_state_sentence(&record), sentence);
+        }
     }
 }

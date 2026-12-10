@@ -554,40 +554,7 @@ pub(crate) async fn resolve_box_over(
     if let BoxAddress::Qualified { provider, host, .. } = parse_box_address(address) {
         hosts.retain(|h| h.provider == provider && h.host == host);
     }
-    let mut listings = Vec::with_capacity(hosts.len());
-    // Every type's records, for a typed verb that finds no box of its type:
-    // the box of another type that has the address is named to the person.
-    let mut every_type = Vec::new();
-    // The stopped VMs' hosts, each with the VM's name.
-    let mut stopped: Vec<(String, String)> = Vec::new();
-    for host in hosts {
-        let read = read_host(&host).await.inspect_err(|err| {
-            tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
-        })?;
-        if let (Some(_), HostRead::Answered(Ok(records))) = (box_type, &read) {
-            every_type.push(HostListing {
-                host: host.clone(),
-                boxes: Ok(records.clone()),
-            });
-        }
-        let boxes = match read {
-            HostRead::Answered(boxes) => boxes.map(|records| match box_type {
-                Some(box_type) => records
-                    .into_iter()
-                    .filter(|entry| entry.is_of_type_noun(box_type))
-                    .collect(),
-                None => records,
-            }),
-            HostRead::NotRunning => match stopped_vm_of(&host) {
-                Some(vm) => {
-                    stopped.push((host.host.clone(), vm.vm.clone()));
-                    Ok(stopped_vm_entries(&vm))
-                }
-                None => Ok(Vec::new()),
-            },
-        };
-        listings.push(HostListing { host, boxes });
-    }
+    let (listings, every_type, stopped) = host_listings(hosts, box_type, verb).await?;
     let resolution = resolve_box_address(address, &listings)
         .map_err(|refusal| match (refusal, box_type) {
             (BoxAddressRefusal::NotFound { address }, Some(wanted)) => {
@@ -654,6 +621,90 @@ fn other_type_at(address: &str, listings: &[HostListing]) -> Option<String> {
         .flatten()
         .find(|e| e.box_id == resolved.box_id)
         .and_then(|e| e.box_type.clone().or_else(|| e.type_root.clone()))
+}
+
+/// What each of `hosts` answered, as the resolver reads it, with the
+/// stopped VMs' hosts, each with the VM's name. With `box_type`, a running
+/// host's records that the noun does not cover are dropped, and every
+/// type's records are returned apart, so a typed verb that finds no box of
+/// its type can name the box of another type that has the address. A host
+/// that is not running, and that a VM serves, lists the boxes its VM keeps
+/// on disk.
+async fn host_listings(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    box_type: Option<&str>,
+    verb: &'static str,
+) -> Result<(Vec<HostListing>, Vec<HostListing>, Vec<(String, String)>), anyhow::Error> {
+    let mut listings = Vec::with_capacity(hosts.len());
+    // Every type's records, for a typed verb that finds no box of its type:
+    // the box of another type that has the address is named to the person.
+    let mut every_type = Vec::new();
+    // The stopped VMs' hosts, each with the VM's name.
+    let mut stopped: Vec<(String, String)> = Vec::new();
+    for host in hosts {
+        let read = read_host(&host).await.inspect_err(|err| {
+            tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
+        })?;
+        if let (Some(_), HostRead::Answered(Ok(records))) = (box_type, &read) {
+            every_type.push(HostListing {
+                host: host.clone(),
+                boxes: Ok(records.clone()),
+            });
+        }
+        let boxes = match read {
+            HostRead::Answered(boxes) => boxes.map(|records| match box_type {
+                Some(box_type) => records
+                    .into_iter()
+                    .filter(|entry| entry.is_of_type_noun(box_type))
+                    .collect(),
+                None => records,
+            }),
+            HostRead::NotRunning => match stopped_vm_of(&host) {
+                Some(vm) => {
+                    stopped.push((host.host.clone(), vm.vm.clone()));
+                    Ok(stopped_vm_entries(&vm))
+                }
+                None => Ok(Vec::new()),
+            },
+        };
+        listings.push(HostListing { host, boxes });
+    }
+    Ok((listings, every_type, stopped))
+}
+
+/// Whether a bare `name` can reach a box other than `id` over every local
+/// host: another box on any host holds the name, or a host did not answer,
+/// so the name chooses no box (BCLI-002). A read that fails counts as yes.
+pub(crate) async fn name_reaches_another_box_on_local_hosts(
+    global: &GlobalArgs,
+    id: boxes::SessionId,
+    name: &str,
+) -> bool {
+    let listings = match crate::cmd::list::local_hosts(global) {
+        Ok(hosts) => host_listings(hosts, None, "box show").await,
+        Err(error) => Err(error),
+    };
+    match listings {
+        Ok((listings, _, _)) => name_reaches_another_box(&listings, id, name),
+        Err(error) => {
+            tracing::debug!(box_id = %id, "the hosts were not listed: {error:#}");
+            true
+        }
+    }
+}
+
+/// [`name_reaches_another_box_on_local_hosts`] over the `listings` read.
+pub(crate) fn name_reaches_another_box(
+    listings: &[HostListing],
+    id: boxes::SessionId,
+    name: &str,
+) -> bool {
+    listings.iter().any(|listing| match &listing.boxes {
+        Ok(boxes) => boxes
+            .iter()
+            .any(|entry| entry.box_id != id && holds_name(entry, name)),
+        Err(_) => true,
+    })
 }
 
 /// The VM that serves `host`, when a VM does: its name and its socket. The
