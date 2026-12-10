@@ -127,11 +127,21 @@ min ls [--json | -o json|wide]
 ```
 
 The shortcut for `min box list --all`. It prints the boxes of every
-project in the [`box list`](#box-list) tables, grouped by project, with the
+project in the [`box list`](#box-list) table, grouped by project, with the
 same columns. `-o wide` adds the same columns that it adds to
-`min box list`, and prints this machine's host rows above the tables.
+`min box list`, and prints this machine's host rows above the table.
 `--json`, the same as `-o json`, writes the JSON array that
 `min box list --all -o json` writes, and no host rows.
+
+The footer names the CPU cores and memory that each host's boxes share,
+such as `VM: 2 CPUs, 32 GiB shared`, or `host:` on a native host. When the
+footer would pass 80 columns, or more than one VM runs, each host's
+resources take a line of their own.
+
+When the host's own status says that box names do not resolve or open,
+one line on standard error says why, above the list. It names
+`min finalize-install` when that command can fix the cause. A healthy host
+prints no such line. [`host show`](#host-show) gives the details of a host.
 
 The host rows print with `-o wide` only. When more than one VM runs, each
 row names its VM.
@@ -593,36 +603,46 @@ no `type`, shows only here and in `min ls`. `min session list` and
 started in the current folder.
 
 The boxes print in groups, one for each project. Each group starts with a
-line that names the project and its root folder, such as
-`webapp (~/src/webapp)`. Boxes whose record names no project, such as the
-boxes of a stopped VM, are in the group `No project recorded`. The table
-fits in 80 columns:
+line that names the project and its root folder. One header row prints
+above the first group, and a blank line separates the groups. Boxes whose
+record names no project, such as the boxes of a stopped VM, are in the
+group `No project recorded`. A footer counts the boxes and the running
+ones, and names the `-o wide` command. The table fits in 80 columns:
 
 ```text
-webapp (~/src/webapp)
-  NAME    ENTRY    TYPE     STATE            NETWORK
-  web     default  session  running
-  tests   test     task     exited (exit 0)  deny-all
+webapp  ~/src/webapp
+  NAME    ENTRY    TYPE     STATE       NETWORK
+  web     default  session  ● running
+  tests   test     task     ○ exited 0  own IP · allow list
+  fail    fail     task     ○ exited 3
+
+2 boxes · 1 running · min box list -o wide for ids and addresses
 ```
+
+On a terminal, the project name is bold and its folder dim. A running box
+is green, a stopped box or one that exited 0 is dim, and a box that failed
+is red. Piped, the same words print with no `●` or `○` and no colour.
+`NO_COLOR` keeps the marks and drops the colour.
 
 | Column | Shows |
 |--------|-------|
 | `NAME` | The box's name |
 | `ENTRY` | The entry of `minimal.toml` the box came from |
 | `TYPE` | The box's type, such as `session` or `task` |
-| `STATE` | The box's state, and how a stopped or exited box ended |
-| `NETWORK` | The egress posture the box declared, or nothing when it declared none. The column is left out when no box in the list declared one |
+| `STATE` | The box's state, and how a stopped or exited box ended: `exited 3`, `stopped (hangup)`, `exited (timeout)` |
+| `NETWORK` | The box's network when it is not the host's default: `none` for a box with no network, `own IP` and what it may reach for a box with an address of its own, or the rules a host-address box declared |
 
-With `-o wide`, `NETWORK` shows every box's egress posture, and the table
-also shows `ID`, the box's id, `ADDRESS`, the host loopback address where
-the box's ports answer, `PARENT`, the box that created this one, `PROVIDER`
-and `HOST`, where the box runs, and `LAST ACTIVITY`, when the box's terminal
-last wrote output, or else last read input, in local time. A value the box
-does not have shows `-`.
+`NETWORK` names what a box may reach as `all hosts`, `no hosts` or
+`allow list`. A host-address box on a host that cannot decide egress per
+box adds `· per-box enforcement none`.
 
-`NETWORK` is the box's egress posture, in the words
-`min box show <BOX> --network` uses. The default table leaves out the two
-postures marked `(default)`:
+With `-o wide`, the table also shows `ID`, the box's id, `ADDRESS`, the host
+loopback address where the box's ports answer, `PARENT`, the box that
+created this one, `PROVIDER` and `HOST`, where the box runs, and
+`LAST ACTIVITY`, when the box's terminal last wrote output, or else last
+read input, in local time. A value the box does not have shows `-`.
+`NETWORK` then shows every box's egress posture, in the words
+`min box show <BOX> --network` uses:
 
 | `NETWORK` | `egress_posture` in `-o json` | Meaning |
 |---|---|---|
@@ -633,9 +653,8 @@ postures marked `(default)`:
 | `no network` | `no_network` | A `--network none` box. It has no network, so no egress posture applies |
 
 A host-address box on a host that cannot decide egress per box adds
-`; per-box enforcement none` to the posture. The default table adds it to a
-posture the box declared, and `-o wide` to every posture. With `-o wide`,
-the column shows `-` when the daemon does not report a posture.
+`; per-box enforcement none` to the posture. The column shows `-` when the
+daemon does not report a posture.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -759,13 +778,23 @@ Shows what happened to a box: each event that the daemon recorded for it,
 such as its creation, each start and stop, and each exec and its exit, oldest
 first. A stopped or exited box keeps its events until `min box rm` removes it.
 
-Each line gives the time in local time, the event, and its details:
+The first line names the box, in bold on a terminal, and the day. Each
+event follows on a line of its own, with its time in local time and what
+happened in words. A new day repeats the first line with that day:
 
 ```text
-2026-12-09 14:03:12  created
-2026-12-09 14:03:13  started
-2026-12-09 14:05:40  exited         reason exit, exit code 0
+web  Dec 9
+  10:04:06  created
+  10:04:07  started
+  10:04:37  detached
+  10:05:04  shell exited (code 0)
+  10:05:04  started again
+  10:05:21  stopped
 ```
+
+With `--follow`, once the recorded events are shown, a dim line on
+standard error says the command waits for new ones:
+`waiting for new events (ctrl-c to stop)…`.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -891,25 +920,43 @@ min box show [-o <json|yaml>] <BOX>
 min box show --network [-o json] <BOX>
 ```
 
-Shows one box. The first line is its name, or its id when it has none. The
-rest prints in groups. `Box` gives its type, entry, project, parent, id and
-name origin. `State` gives its state, how it ended, the disk it uses, when it
-was created, its last activity and its title. `Network` gives its address,
-egress and ports. `Host` gives its provider and host, the identity it runs
-under, and whether the host stores its spec. A value the box does not have
-is left out. `Project` reads as in [`box list`](#box-list). `Ended` gives
-the reason, the exit code and the signal. An exit code above 128 names the
-signal it stands for, such as `exit code 129 (hangup)` or
-`exit code 143 (terminated)`. `Ports` lists the ports the box declared, then the
-ports it published at runtime, marked `(runtime)`. `Spec` names
-`min box spec <BOX>` when the host stores the spec. `Name origin` is
-`written` for a name given with `--name` or the spec's `[box] name`, and
-`derived` for a name Minimal made from the project's name and the entry's.
-`Identity` is `none` when the host is not enrolled with a Gatehouse, so the
-box has no per-box identity. It also lists the
-box's running commands, each with its exec id, its argv, and whether it has
-a terminal (`tty`), is connected without one (`attached`) or runs on its own
-(`detached`).
+Shows one box. The first line gives its name, or its id when it has none,
+its type and its state. Aligned lines follow, then the commands that read
+the box next:
+
+```text
+fail  task · exited with code 3
+
+  Project  webapp  ~/src/webapp  (entry fail)
+  Created  Dec 9 10:11
+  Disk     176.0 KiB
+  Network  all hosts (the default)
+  ID       01a25c01-3d8d-7dd0-bf5a-bc13a802cc0c
+
+  → min box logs fail    what it printed
+  → min box spec fail    the settings it ran with
+```
+
+On a terminal the name is bold, a running box green, a box that failed red,
+and any other ended box dim. An exit code above 128 names the signal it
+stands for, such as `exited with code 129 (hangup)` or
+`exited with code 143 (terminated)`. `Disk` is the disk a stopped or exited
+box frees when it is removed. `Network` reads as `NETWORK` in
+[`box list`](#box-list), and names the default too. A line the box has no
+value for is left out. `Ports` lists the ports the box declared, then the
+ports it published at runtime, marked `(runtime)`. `Parent` names the box
+that created this one, and `Title` the title its terminal set. A box created
+before Minimal 0.8 gets a `Spec` line that says it has no stored spec. The
+box's running commands follow under `Live execs`, each with its exec id,
+whether it has a terminal (`tty`), is connected without one (`attached`) or
+runs on its own (`detached`), and its argv. A running box with a terminal
+names `min box attach` as its first next step.
+
+`-o json` and `-o yaml` also give the box's provider and host, the identity
+it runs under (`none` when the host is not enrolled with a Gatehouse), and
+its name origin: `written` for a name given with `--name` or the spec's
+`[box] name`, and `derived` for a name Minimal made from the project's name
+and the entry's.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -1101,11 +1148,12 @@ min type show <NAME> [-o json|yaml|toml]
 built-in types `session`, `task` and `box`, and each type of the project's
 `[box_types]` in `minimal.toml`. `box` is the type of a `[boxes.<name>]` entry
 that sets no `type`, and `min type show box` lists no default and no
-constraint. Each row shows the type's source, `built-in` or `project`, the
-type it extends, and the built-in type at the end of its chain. A built-in
-type extends nothing, so its `EXTENDS` cell is empty. `-o json` writes the
-source as `builtin`. Outside a project, the list holds the built-in types
-only, and a line on standard error says so.
+constraint. The table has two columns, `NAME` and `FROM`. `FROM` reads
+`built in` for a built-in type, and `project, extends <type>` for a type
+of the project. `-o json` writes the source as `builtin` or `project`, the
+type it extends, and the built-in type at the end of its chain. Outside a
+project, the list holds the built-in types only, and a line on standard
+error says so.
 
 `min type show <NAME>` shows one type. It shows the type that it extends,
 and the chain of types from the built-in type to this type. It lists each
@@ -1379,7 +1427,8 @@ min host list [-o json]
 ```
 
 Lists the hosts on this computer, with each host's provider and state. The
-state is `running`, `stopped` or `not responding`. Each named VM that you
+state is `running`, `stopped` or `not responding`. On a terminal a running
+host reads `● running` in green, and a stopped one `○ stopped`, dim. Each named VM that you
 start with `--vm` is a host of its own, such as `dev.local-minvmd0`.
 `-o json` writes one JSON array of `min/v1/host` objects, each with the
 host's `name`, `provider` and `state`.
@@ -1390,9 +1439,24 @@ host's `name`, `provider` and `state`.
 min host show [-o json] <HOST>
 ```
 
-Shows one local host: its name, provider and state, the socket that `min`
-reaches its daemon on, and the daemon's version. `-o json` writes one JSON
-object with the same fields, and `hostname_proxy_port`, the port that the
+Shows one local host. The first line gives its name, its provider, its
+state and the daemon's version. Aligned lines follow for a running host:
+
+```text
+local-minvmd0  local-minvmd · ● running · daemon 0.8.0
+  Box names   <box>.min.internal, answered on 127.0.0.1:7656
+  Proxy       127.0.0.1:7654 opens <box>.min.internal in a browser
+  Resources   2 CPUs, 32 GiB shared by 8 boxes
+  Socket      ~/.local/state/minimal/providers/local-minvmd0/ssh.sock
+```
+
+`Box names` says where `<box>.min.internal` names are answered, or why they
+are not. `Proxy` names the hostname proxy's address, or why it is not
+serving. `Resources` gives the CPU cores and memory the host's boxes share.
+`Socket` is the socket that `min` reaches the daemon on. A line the host
+gave no value for is left out. `-o json` writes one JSON object with the
+name, provider, state, socket and daemon version, and
+`hostname_proxy_port`, the port that the
 host's daemon serves its hostname proxy on for its boxes. A script that sends
 requests through the proxy reads the port there. It is `null` when the daemon
 is not running, does not answer, or reports no port.
@@ -1462,7 +1526,7 @@ the store that holds the key.
 ```
 min secret set <ID>
 min secret set <ID> --authority <HOST[:PORT]>... (--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>) [--yes]
-min secret list
+min secret list [-v]
 min secret rm <ID> [--yes]
 ```
 
@@ -1539,14 +1603,28 @@ current and the new fields and replaces the rule only when you answer yes.
 `--yes` replaces it without asking. Without a terminal, and without `--yes`,
 the command refuses and changes nothing.
 
-`min secret list` prints each stored secret and its store. It shows the
-secret's rule: `sent to`, the hosts in the rule's `authorities`, `sent as`,
-how the proxy adds the value to a request, and `action`, the rule's
-`action`. `proxy access` says whether the Box Egress Proxy reads the secret
-without a prompt. It never
-prints a value. A secret named for a stored-secret service gets a `service:`
-row. The row says whether the rule sends the value only to the service's
-hosts, in the service's form.
+`min secret list` prints a table of the stored secrets. It never prints a
+value:
+
+```text
+NAME       SENT TO       AS                ASKS FIRST
+ux-dummy   example.com   header X-Ux-Test  no
+ux-dummy2  nowhere yet   -                 no
+Stored in the macOS keychain. -v shows the store details.
+```
+
+`SENT TO` is the hosts in the secret's rule, its `authorities`, and
+`nowhere yet`, yellow on a terminal, when no rule names the secret. `AS` is
+how the proxy adds the value to a request. `ASKS FIRST` is `yes` when the
+rule's `action` is `ask`, `no` for `allow` or no action, and `never sent`
+for `deny`.
+
+`min secret list -v` prints each secret with its store and its whole rule:
+`sent to`, `sent as`, and `action`, the rule's `action`. `proxy access` says
+whether the Box Egress Proxy reads the secret without a prompt. A secret
+named for a stored-secret service gets a `service:` row. The row says
+whether the rule sends the value only to the service's hosts, in the
+service's form.
 
 `min secret rm` removes the secret. When your `config.toml` holds its rule,
 `rm` shows the rule and asks before it removes the secret and the rule. The
@@ -1559,7 +1637,7 @@ On Linux the host keychain is Secret Service. In a session with no Secret
 Service keyring, `min secret set` keeps the value in the
 [encrypted file store](#the-encrypted-file-store-on-linux). It then prints one
 line on standard error that says so, names the directory and says how the
-store's key is held. `min secret list` shows a `kept in` row for each secret
+store's key is held. `min secret list -v` shows a `kept in` row for each secret
 that is in the encrypted file store. `min secret rm` names the store that it
 removed the secret from.
 

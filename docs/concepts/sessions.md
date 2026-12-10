@@ -194,11 +194,11 @@ $ min ls
 
 `min ls` is the shortcut for `min box list --all`. It prints the
 `min box list` table, grouped by project: each box's name, entry, type and
-state, and the egress posture a box declared. `-o wide` adds the id,
-address, parent, provider, host and last activity, and prints this
-machine's host rows first, such as `RESOURCE POOL:` with the CPU cores and
-memory the boxes share. `-o json` writes the boxes as one JSON array for
-scripts.
+state, and its network when it is not the host's default. A footer counts
+the boxes and names the CPU cores and memory they share. `-o wide` adds the
+id, address, parent, provider, host and last activity, and prints this
+machine's host rows first. `min host show <HOST>` gives a host's details.
+`-o json` writes the boxes as one JSON array for scripts.
 
 Rename a session:
 

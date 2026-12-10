@@ -1746,7 +1746,7 @@ box_row_end_record() {
 # Exiting a box's shell ends the box (BOX-038): no prompt asks to keep or
 # delete it, and the box stays listed as `exited`, with the shell's exit
 # code. Asserts that for box $1 (an id or a name): it is listed, and
-# `min box show` reads `State: exited` and `Ended: exit code $2`. $3 names the
+# `min box show -o json` reads state `exited` and exit_code $2. $3 names the
 # leg for the error. The attach returns when the shell exits, and the
 # daemon writes the record as it ends the box, so this polls for a moment.
 # $4, when set, is the wrapper that reaches the box's daemon, in place of
@@ -1758,9 +1758,9 @@ assert_box_exited() {
 box_exited_check() {
   local box="$1" want="$2" leg="$3" via="${4:-mnl}" shown="" state="" code="" i
   for i in $(seq 1 20); do
-    shown="$("$via" box show "$box" </dev/null 2>&1)" || shown=""
-    state="$(printf '%s\n' "$shown" | sed -n 's/^ *State: *//p' | tr -d '\r')"
-    code="$(printf '%s\n' "$shown" | sed -n 's/^ *Ended:.*exit code \([0-9][0-9]*\).*/\1/p' | tr -d '\r')"
+    shown="$("$via" box show "$box" -o json </dev/null 2>&1)" || shown=""
+    state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
+    code="$(printf '%s\n' "$shown" | jq -r '.exit_code // empty' 2>/dev/null || true)"
     if [ "$state" = exited ] && [ "$code" = "$want" ]; then
       echo "$leg: the box ended with its shell, listed as exited with exit code $code (BOX-038)"
       return 0
@@ -2389,8 +2389,8 @@ if [ $((t1 - t0)) -ge 10000 ]; then
 fi
 echo "min box stop: an idle session box stopped after $((t1 - t0))ms"
 for i in $(seq 1 20); do
-  shown="$(mnl box show "$stop_sid" </dev/null 2>&1)" || shown=""
-  state="$(printf '%s\n' "$shown" | sed -n 's/^ *State: *//p' | tr -d '\r')"
+  shown="$(mnl box show "$stop_sid" -o json </dev/null 2>&1)" || shown=""
+  state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
   [ "$state" = stopped ] && break
   sleep 0.5
 done
@@ -2492,12 +2492,12 @@ if [ $((t1 - t0)) -ge 10000 ]; then
 fi
 echo "min box stop: a detached box with no shell stopped after $((t1 - t0))ms"
 for i in $(seq 1 20); do
-  shown="$(mnl box show "$idle_sid" </dev/null 2>&1)" || shown=""
-  state="$(printf '%s\n' "$shown" | sed -n 's/^ *State: *//p' | tr -d '\r')"
+  shown="$(mnl box show "$idle_sid" -o json </dev/null 2>&1)" || shown=""
+  state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
   [ "$state" = stopped ] && break
   sleep 0.5
 done
-signal="$(printf '%s\n' "$shown" | sed -n 's/^ *Ended:.*signal \([0-9][0-9]*\).*/\1/p' | tr -d '\r')"
+signal="$(printf '%s\n' "$shown" | jq -r '.signal // empty' 2>/dev/null || true)"
 if [ "$state" != stopped ] || [ -n "$signal" ]; then
   echo "::error::box $idle_sid is '${state:-<none>}' with signal '${signal:-<none>}' after 'min box stop' (expected stopped with no signal: the box had no shell to signal)"
   echo "--- min box show $idle_sid ---"; printf '%s\n' "$shown"
@@ -7565,9 +7565,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   # `min ls` prints only the state; `min box show` prints the exit code the
   # record keeps.
-  ts_shown="$(mnl box show "$ts_name" </dev/null 2>&1)" || ts_shown=""
-  ts_state="$(printf '%s\n' "$ts_shown" | sed -n 's/^ *State: *//p' | tr -d '\r')"
-  ts_code="$(printf '%s\n' "$ts_shown" | sed -n 's/^ *Ended:.*exit code \([0-9][0-9]*\).*/\1/p' | tr -d '\r')"
+  ts_shown="$(mnl box show "$ts_name" -o json </dev/null 2>&1)" || ts_shown=""
+  ts_state="$(printf '%s\n' "$ts_shown" | jq -r '.state // empty' 2>/dev/null || true)"
+  ts_code="$(printf '%s\n' "$ts_shown" | jq -r '.exit_code // empty' 2>/dev/null || true)"
   if [ "$ts_state" != stopped ] || [ "$ts_code" != 0 ]; then
     echo "::error::stopped task box $ts_name is recorded as state '${ts_state:-<none>}', exit code '${ts_code:-<none>}' (expected stopped, 0)"
     echo "--- min box show $ts_name ---"; printf '%s\n' "$ts_shown"
@@ -15998,7 +15998,8 @@ proof_bep_store_reference_end_to_end() {
     echo "::error::'min secret list' printed the stored value"
     sr_fail
   fi
-  if ! printf '%s\n' "$sr_out" | grep -F -A3 -- "$sr_id" | grep -qE -- "^ +sent to: +$sr_host\$"; then
+  # The table's row: NAME, then SENT TO (#4006).
+  if ! printf '%s\n' "$sr_out" | awk -v id="$sr_id" -v host="$sr_host" '$1 == id && $2 == host { found = 1 } END { exit !found }'; then
     echo "::error::'min secret list' has no row for $sr_id with the authority $sr_host"
     echo "--- min secret list ---"; printf '%s\n' "$sr_out"
     sr_fail
@@ -17971,8 +17972,8 @@ proof_bep_host_ip_grant_box_reaches_the_proxy_lane() {
   bep_hi_activate e2e-bep-hostip-lane || bep_hi_fail
   hl_sid="$BEP_HI_ID"
   rm -rf "${GRANT_SEED_DIR:?}"; GRANT_SEED_DIR=""
-  hl_shown="$(mnl box show e2e-bep-hostip-lane </dev/null 2>&1)" || hl_shown=""
-  hl_id="$(printf '%s\n' "$hl_shown" | sed -n 's/^ *ID: *//p' | tr -d '\r' | head -n1)"
+  hl_shown="$(mnl box show e2e-bep-hostip-lane -o json </dev/null 2>&1)" || hl_shown=""
+  hl_id="$(printf '%s\n' "$hl_shown" | jq -r '.id // empty' 2>/dev/null || true)"
   if [ -z "$hl_id" ]; then
     echo "::error::'min box show e2e-bep-hostip-lane' shows no box id for the host_ip grant box"
     printf '%s\n' "$hl_shown"
@@ -25616,8 +25617,8 @@ arm=running verdict=$hrf_verdict source_port=$hrf_port"
     cat "$WORK/hrf-stop.out" "$WORK/hrf-stop.err" 2>/dev/null || true
     hrf_fail
   fi
-  hrf_shown="$(mnl box show "$hrf_name" </dev/null 2>&1)" || hrf_shown=""
-  hrf_state="$(printf '%s\n' "$hrf_shown" | sed -n 's/^ *State: *//p' | tr -d '\r')"
+  hrf_shown="$(mnl box show "$hrf_name" -o json </dev/null 2>&1)" || hrf_shown=""
+  hrf_state="$(printf '%s\n' "$hrf_shown" | jq -r '.state // empty' 2>/dev/null || true)"
   echo "min box stop $hrf_name -> state '${hrf_state:-<none>}'"
   HRF_EXPECTED="the same probe dropped within 30 s of 'min box stop $hrf_name' (the reconcile timer), with ${hrf_bound} s allowed for the read and the probe"
   if ! hrf_probe_until dropped; then
@@ -25646,8 +25647,8 @@ arm=stopped verdict=$hrf_verdict source_port=$hrf_port after=${hrf_elapsed}s"
   fi
   hrf_state=""
   for _ in $(seq 1 20); do
-    hrf_shown="$(mnl box show "$hrf_name" </dev/null 2>&1)" || hrf_shown=""
-    hrf_state="$(printf '%s\n' "$hrf_shown" | sed -n 's/^ *State: *//p' | tr -d '\r')"
+    hrf_shown="$(mnl box show "$hrf_name" -o json </dev/null 2>&1)" || hrf_shown=""
+    hrf_state="$(printf '%s\n' "$hrf_shown" | jq -r '.state // empty' 2>/dev/null || true)"
     [ "$hrf_state" = running ] && break
     sleep 0.5
   done
@@ -28046,7 +28047,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     # The box ends when its command exits, and keeps its record (BOX-038):
     # NET-131's "end the box" is the box leaving `running`, not leaving the
     # listing. So the wait reads the box's state the way `box_exited_check`
-    # does — the `State:` and `Ended:` lines of `min box show` — and
+    # does — the state and exit_code of `min box show -o json` — and
     # passes on an ended state (`exited`, or `stopped`), never while the box
     # is still `running`. The task is `echo; sleep 5`, and the daemon keeps
     # the entrypoint alive through the client's death, so its exit code is 0.
@@ -28064,9 +28065,9 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
       # the last listing that did answer for the failure arm.
       if [ -n "$po_task_ls_now" ]; then
         po_task_ls="$po_task_ls_now"
-        po_task_show="$(mnl box show "$po_task_box" </dev/null 2>&1)" || po_task_show=""
-        po_task_state="$(printf '%s\n' "$po_task_show" | sed -n 's/^ *State: *//p' | tr -d '\r')"
-        po_task_code="$(printf '%s\n' "$po_task_show" | sed -n 's/^ *Ended:.*exit code \([0-9][0-9]*\).*/\1/p' | tr -d '\r')"
+        po_task_show="$(mnl box show "$po_task_box" -o json </dev/null 2>&1)" || po_task_show=""
+        po_task_state="$(printf '%s\n' "$po_task_show" | jq -r '.state // empty' 2>/dev/null || true)"
+        po_task_code="$(printf '%s\n' "$po_task_show" | jq -r '.exit_code // empty' 2>/dev/null || true)"
         case "$po_task_state" in
           exited|stopped)
             po_box_ended=1
@@ -29460,9 +29461,9 @@ exit" \
   fi
   local shown="" state="" shown_id=""
   for _ in $(seq 1 20); do
-    shown="$(mnl box show "$name" </dev/null 2>&1)" || shown=""
-    state="$(printf '%s\n' "$shown" | sed -n 's/^ *State: *//p' | tr -d '\r')"
-    shown_id="$(printf '%s\n' "$shown" | sed -n 's/^ *ID: *//p' | tr -d '\r')"
+    shown="$(mnl box show "$name" -o json </dev/null 2>&1)" || shown=""
+    state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
+    shown_id="$(printf '%s\n' "$shown" | jq -r '.id // empty' 2>/dev/null || true)"
     [ "$state" = running ] && [ "$shown_id" = "$sid" ] && break
     sleep 0.5
   done
@@ -34600,14 +34601,14 @@ proof_host_stop_stops_boxes_then_daemon_and_vm() {
   # The stop kept each record: the next command boots the VM again, and
   # each box is listed as stopped.
   for hs_box in "$hs_a" "$hs_b"; do
-    hs_state="$(mnl box show "$hs_box" </dev/null 2>"$hs_dir/show-$hs_box.err" \
-      | sed -n 's/^ *State: *//p' | tr -d '\r')"
+    hs_state="$(mnl box show "$hs_box" -o json </dev/null 2>"$hs_dir/show-$hs_box.err" \
+      | jq -r '.state // empty' 2>/dev/null || true)"
     if [ "$hs_state" != stopped ]; then
       echo "::error::box $hs_box is not listed as stopped after the host stop (state '${hs_state:-<none>}')"
       cat "$hs_dir/show-$hs_box.err" 2>/dev/null || true
       fail
     fi
-    echo "check: $hs_box: State: stopped"
+    echo "check: $hs_box: state stopped"
   done
 
   mnl box rm --force "$hs_a" >/dev/null 2>&1 || true
