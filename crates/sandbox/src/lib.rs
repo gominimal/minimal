@@ -477,6 +477,9 @@ pub struct Container {
     /// init as the PID namespace's first process (#4174). Set by
     /// [`Container::run_program_under_init`].
     pid1_init: bool,
+    /// The variables a command from this container starts without, whatever
+    /// sets them. Set by [`Container::withhold_env`].
+    withheld_env: &'static [&'static str],
 }
 
 /// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
@@ -557,6 +560,16 @@ impl Drop for StartGate {
 }
 
 #[cfg(target_os = "linux")]
+/// `env` without the variables `names`, as [`Container::withhold_env`]
+/// starts a command.
+fn without_names(
+    mut env: std::collections::BTreeMap<String, String>,
+    names: &[&str],
+) -> std::collections::BTreeMap<String, String> {
+    env.retain(|key, _| !names.contains(&key.as_str()));
+    env
+}
+
 impl AsRef<hakoniwa::Container> for Container {
     fn as_ref(&self) -> &hakoniwa::Container {
         &self.container
@@ -601,6 +614,14 @@ impl Container {
     /// `n` ended.
     pub fn run_program_under_init(&mut self) {
         self.pid1_init = true;
+    }
+
+    /// Starts each command from this container without the variables
+    /// `names`, whether the layout's defaults or the configured
+    /// `env_vars` set them. A variable a
+    /// command is given itself still reaches it.
+    pub fn withhold_env(&mut self, names: &'static [&'static str]) {
+        self.withheld_env = names;
     }
 
     /// Holds the program of every command this container spawns at a start
@@ -649,7 +670,10 @@ impl Container {
         // reproduce the same working directory and environment without a second
         // definition of them drifting from this one.
         command.current_dir(sandbox.config.command_cwd()?);
-        command.envs(sandbox.config.command_env());
+        command.envs(without_names(
+            sandbox.config.command_env(),
+            self.withheld_env,
+        ));
         for (k, v) in envs.into_iter() {
             command.env(k.as_ref(), v.as_ref());
         }
@@ -3214,6 +3238,7 @@ impl<C: Channel> Sandbox<C> {
             session_binds,
             unstarted_code: UNSTARTED_PROGRAM_CODE,
             pid1_init: false,
+            withheld_env: &[],
         })
     }
 
@@ -5008,6 +5033,27 @@ pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A container's withheld variables leave the environment its commands
+    /// start with, whatever value they have, and every other variable stays.
+    #[test]
+    fn withheld_names_leave_the_command_environment() {
+        let env = std::collections::BTreeMap::from([
+            ("PS1".to_string(), r"minimal:\w\$ ".to_string()),
+            (
+                "PROMPT_COMMAND".to_string(),
+                "eval \"$MINIMAL_MOTD\"".to_string(),
+            ),
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("HOME".to_string(), "/home/u".to_string()),
+        ]);
+        let kept = super::without_names(env.clone(), &["PS1", "PROMPT_COMMAND"]);
+        assert_eq!(
+            kept.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["HOME", "TERM"]
+        );
+        assert_eq!(super::without_names(env.clone(), &[]), env);
+    }
+
     /// Two layers ship one path with different bytes: the record names the
     /// loser, and the winner is the layer whose inode the assembled path
     /// carries, found in link order (gominimal/inbox#1226).

@@ -2440,19 +2440,27 @@ const SHELL_HUP_AFTER: std::time::Duration = std::time::Duration::from_millis(50
 /// uses it too. gominimal/minimal#3741 removes the step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntrypointKind {
-    /// The box's login shell, a session's entrypoint.
+    /// The box's login shell, a session's entrypoint, or a program the entry
+    /// names on the box's terminal (BOX-160), which may be a shell itself.
     Shell,
-    /// A program the spec names, such as a task box's relay.
+    /// A program the spec names on pipes, such as a task box's relay.
     Program,
 }
 
 impl EntrypointKind {
     /// The kind of entrypoint a launch of `spec` starts. A box with no
-    /// stored spec starts its shell, as the launch does.
+    /// stored spec starts its shell, as the launch does. An argv on the
+    /// box's terminal stops as the shell does: it may be an interactive
+    /// shell, such as `bash --noprofile -l`, which ignores SIGTERM and ends
+    /// on SIGHUP, as when its terminal hangs up.
     pub(crate) fn of_spec(spec: Option<&mfile::spec::BoxSpec>) -> Self {
-        match spec.map(|spec| &spec.entrypoint) {
-            None | Some(mfile::spec::Entrypoint::Shell) => Self::Shell,
-            Some(mfile::spec::Entrypoint::Exec(_) | mfile::spec::Entrypoint::Unstartable) => {
+        let Some(spec) = spec else {
+            return Self::Shell;
+        };
+        match spec.entrypoint {
+            mfile::spec::Entrypoint::Shell => Self::Shell,
+            mfile::spec::Entrypoint::Exec(_) if spec.pty_enabled => Self::Shell,
+            mfile::spec::Entrypoint::Exec(_) | mfile::spec::Entrypoint::Unstartable => {
                 Self::Program
             }
         }

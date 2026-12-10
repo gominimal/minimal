@@ -17994,8 +17994,15 @@ fn a_command_on_a_terminal_is_no_task_entrypoint() {
     );
     assert!(!crate::exec::runs_task_as_entrypoint(&on_terminal, "check"));
     assert!(super::host::ends_with_entrypoint(Some(&on_terminal)));
+    // A stop gives the argv on the terminal the shell's SIGHUP step: it may
+    // be an interactive shell, which ignores SIGTERM. The argv on pipes gets
+    // the design's SIGTERM, grace period, SIGKILL.
     assert_eq!(
         super::EntrypointKind::of_spec(Some(&on_terminal)),
+        super::EntrypointKind::Shell
+    );
+    assert_eq!(
+        super::EntrypointKind::of_spec(Some(&on_pipes)),
         super::EntrypointKind::Program
     );
 }

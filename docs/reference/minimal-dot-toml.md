@@ -396,7 +396,10 @@ exec = "bash --noprofile -l"
 
 The command starts at the first attach, after the `on_activate` hooks end.
 It keeps the `TERM` it starts with, because the shell's per-attach refresh
-of `TERM` does not reach it. `SHELL` does not change the command. A
+of `TERM` does not reach it. It starts without the box's `PS1` and
+`PROMPT_COMMAND`, so a shell it runs shows its own prompt and no banner.
+A stop sends it SIGTERM, then SIGHUP, as it does the login shell, and
+SIGKILL after the grace period. `SHELL` does not change the command. A
 session ignores the other keys that only a [task](./tasks.md) reads, and
 `min task run` refuses the entry, because it has a terminal.
 
