@@ -733,10 +733,10 @@ jobs:
                   fi
                   # A newer promotion cancels a waiting publish after promote
                   # has moved the channel, so the post has to say how to finish.
-                  # A rollback's release is already public, so this does not
-                  # apply to it.
-                  if [ "$ROLLBACK" != "true" ] && [ "$outcome" = cancelled ] && [ "$detail" = publish ]; then
-                    detail="publish; the channel moved but the release is still a draft, so use Re-run failed jobs on this run, which also re-runs cancelled jobs"
+                  # The release can be a draft or already public, so the text
+                  # names neither.
+                  if [ "$outcome" = cancelled ] && [ "$detail" = publish ]; then
+                    detail="publish; the channel moved, publish was cancelled and the jobs after it were skipped, so use Re-run failed jobs on this run, which also re-runs cancelled jobs"
                   fi
                   event=promote
                   if [ "$ROLLBACK" = "true" ]; then
