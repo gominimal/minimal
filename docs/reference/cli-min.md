@@ -1446,11 +1446,18 @@ one that `min host stop` leaves behind too.
 `install.sh --uninstall` points at `min finalize-install --undo` while any of
 these host files remain.
 
-When the installer finishes on a terminal and the host lacks a step, it shows
-the summary and asks `Finish setup now? This runs one sudo command. [Y/n]`.
-The default is yes. It does not ask on a host that needs nothing. If you
-decline, or there is no terminal, it prints
-``run `min finalize-install` when you're ready``.
+When the installer finishes on a terminal and the host lacks a step, its
+closing card lists the missing parts. Then it offers to run
+`min finalize-install`, with yes as the default. Before that question, it
+names `min finalize-install --show --script`. That command prints the script
+that the step runs as root. Read the script there before sudo asks for your
+password. A host that needs nothing skips the question. If you answer no, the
+card names `min finalize-install` as the way to finish later. Without a
+terminal, the card prints the one line that runs the script with sudo, in
+place of the question. On a fresh install, box names wait for the first
+`min`, and the step has no script to run yet. Then the card prints no
+question and no sudo line. It names `min finalize-install` as the step to run
+after your first `min`.
 
 ### `host list` (alias: `ls`)
 
