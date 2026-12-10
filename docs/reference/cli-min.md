@@ -1311,7 +1311,10 @@ that the step runs as root. Read the script there before sudo asks for your
 password. A host that needs nothing skips the question. If you answer no, the
 card names `min finalize-install` as the way to finish later. Without a
 terminal, the card prints the one line that runs the script with sudo, in
-place of the question.
+place of the question. On a fresh install, box names wait for the first
+`min`, and the step has no script to run yet. Then the card prints no
+question and no sudo line. It names `min finalize-install` as the step to run
+after your first `min`.
 
 ### `host show`
 

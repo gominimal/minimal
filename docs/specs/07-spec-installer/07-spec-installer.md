@@ -123,7 +123,8 @@ removed the same way, together with its value. The script also removes
 
 **R2.1a**, **Help and usage errors.** `-h` or `--help` prints the options of
 both modes on stdout and exits 0. It works in either mode and in any place
-among the arguments, and the script fetches nothing first. Any other argument
+among the arguments, and the script fetches nothing first. It comes before
+every other check of the arguments. Any other argument
 that starts with `-` is a usage error when the mode lacks that option. The
 script then names the option and `--help`, fetches nothing, and exits 2. A
 `--uninstall` after another argument is a usage error too. Its message says
@@ -1014,7 +1015,8 @@ prints with `--skip-state-archive` too, without a copy. Only an upgrade from
   the record path. A pipe gets the same lines without status marks. `-v` prints the table, the
   target and the record path, and the card still closes the run.
 - **Test** (R2.1a, `case_help_and_usage_errors`): `--help` and `-h` print
-  the usage on stdout and exit 0 in either mode, with no fetch. An unknown
+  the usage on stdout and exit 0 in either mode, with no fetch. They win
+  after an unknown option and after `--version` too. An unknown
   option in either mode exits 2 with no fetch. A misplaced `--uninstall`
   does the same.
 - **Not automated**: the harness always redirects its output, so it never

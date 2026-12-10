@@ -1912,6 +1912,15 @@ case_help_and_usage_errors() {
     check 0 "$rc" "--help after a target exits 0"
     want_ok "--help after a target fetches nothing" test ! -s "$urllog"
 
+    # --help wins wherever it sits, before any other check (R2.1a).
+    for _hw in "--bogus --help" "--version --help" "--uninstall --bogus -h" "--force-stop --uninstall --help"; do
+        # shellcheck disable=SC2086 # the words are separate arguments on purpose
+        run help_wins "$HU" $_hw
+        check 0 "$rc" "--help wins in: $_hw"
+        want_ok "--help prints the usage in: $_hw" grep -q "^Usage:" "$OUT"
+    done
+    want_ok "--help after other arguments fetches nothing" test ! -s "$urllog"
+
     run bogus "$HU" --bogus
     check 2 "$rc" "an unknown option exits 2"
     want_ok "an unknown option is named" grep -qxF "install: the installer has no option --bogus." "$OUT"

@@ -383,6 +383,15 @@ skip_state_archive=0
 if [ -n "${MINIMAL_INSTALL_SKIP_STATE_ARCHIVE:-}" ]; then
     skip_state_archive=1
 fi
+# -h or --help anywhere among the arguments prints the usage, before any
+# mode's own checks: `--bogus --help`, `--version --help` and
+# `--uninstall --bogus --help` print it too (R2.1a).
+for _ha in "$@"; do
+    case "$_ha" in
+        -h|--help) usage; exit 0 ;;
+    esac
+done
+
 # -v lists each component, the shell completion setup and the install record,
 # as the installer did before the closing card summed the run up.
 verbose=0
