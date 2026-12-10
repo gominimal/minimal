@@ -27757,6 +27757,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
         line(PruneSelectors {
             older_than: Some(std::time::Duration::from_secs(7 * 86_400)),
             parent: Some("web"),
+            hosts: None,
         }),
         "Nothing to remove: no stopped child box of web is older than 7 days.\n"
     );
@@ -27764,6 +27765,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
         line(PruneSelectors {
             older_than: Some(std::time::Duration::from_secs(90 * 60)),
             parent: None,
+            hosts: None,
         }),
         "Nothing to remove: no stopped box is older than 90 minutes.\n"
     );
@@ -35439,11 +35441,35 @@ fn prune_dry_run_groups_by_project() {
     let selectors = PruneSelectors {
         older_than: Some(std::time::Duration::from_secs(7 * 86_400)),
         parent: None,
+        hosts: None,
     };
     let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, selectors, false, Style::plain());
     assert_eq!(
         lines[2],
         "  → min box prune --yes --older-than 7d    remove them"
+    );
+    // CodeRabbit on #4203: the step repeats the global flags that chose
+    // the hosts, so it removes only from the hosts the dry run read.
+    let global = GlobalArgs {
+        provider: Some(crate::cli::Provider::LocalMinvmd),
+        vm: Some("work".to_owned()),
+        minimal_dir: Some(std::path::PathBuf::from("/tmp/my state")),
+        ..Default::default()
+    };
+    let host_flags = crate::cmd::prune_host_flags(&global);
+    assert_eq!(
+        host_flags.as_deref(),
+        Some("--provider local-minvmd --vm work --minimal-dir '/tmp/my state'")
+    );
+    assert_eq!(crate::cmd::prune_host_flags(&GlobalArgs::default()), None);
+    let selectors = PruneSelectors {
+        hosts: Some("--vm work"),
+        ..selectors
+    };
+    let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, selectors, false, Style::plain());
+    assert_eq!(
+        lines[2],
+        "  → min --vm work box prune --yes --older-than 7d    remove them"
     );
     // On a colour terminal the step's words and the -v line are dim.
     let lines = crate::cmd::dry_run_lines(

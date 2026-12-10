@@ -1393,6 +1393,35 @@ pub(crate) struct PruneSelectors<'a> {
     pub older_than: Option<std::time::Duration>,
     /// The `--parent` box as the person wrote it.
     pub parent: Option<&'a str>,
+    /// The global flags that chose the hosts the prune read, as
+    /// [`prune_host_flags`] renders them, such as `--vm work`. The command
+    /// a dry run suggests repeats them, so it removes only from the hosts
+    /// the dry run read.
+    pub hosts: Option<&'a str>,
+}
+
+/// The global flags of `global` that choose which hosts a prune reads:
+/// `--provider`, `--vm` and `--minimal-dir`, each with its value quoted for
+/// a shell, as they go after `min`. `None` when none was passed.
+pub(crate) fn prune_host_flags(global: &GlobalArgs) -> Option<String> {
+    let mut flags = Vec::new();
+    if let Some(provider) = global.provider {
+        let name = match provider {
+            crate::cli::Provider::Local | crate::cli::Provider::LocalMinimald => "local",
+            crate::cli::Provider::LocalMinvmd => "local-minvmd",
+        };
+        flags.push(format!("--provider {name}"));
+    }
+    if let Some(vm) = global.vm.as_deref() {
+        flags.push(format!("--vm {}", shell_word(vm)));
+    }
+    if let Some(dir) = global.minimal_dir.as_deref() {
+        flags.push(format!(
+            "--minimal-dir {}",
+            shell_word(&dir.to_string_lossy())
+        ));
+    }
+    (!flags.is_empty()).then(|| flags.join(" "))
 }
 
 impl PruneSelectors<'_> {
@@ -1437,9 +1466,11 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
         None => (hosts, None),
     };
     let request = box_prune_request(args.older_than, parent);
+    let host_flags = prune_host_flags(global);
     let selectors = PruneSelectors {
         older_than: args.older_than,
         parent: args.parent.as_deref(),
+        hosts: host_flags.as_deref(),
     };
     // stdout and stderr are locked only after the last await: a lock held
     // across a host operation can block a worker that logs to stderr
@@ -1774,7 +1805,12 @@ pub(crate) fn dry_run_lines(
             count = boxes.len(),
         ));
     }
-    let mut command = "min box prune --yes".to_owned();
+    let mut command = "min ".to_owned();
+    if let Some(hosts) = selectors.hosts {
+        command.push_str(hosts);
+        command.push(' ');
+    }
+    command.push_str("box prune --yes");
     if let Some(flags) = selectors.flags() {
         command.push(' ');
         command.push_str(&flags.replace(" and ", " "));
