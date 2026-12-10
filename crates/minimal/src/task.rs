@@ -1630,14 +1630,19 @@ pub(crate) async fn run_entry_with(
         name,
         mut client,
         control_sock,
-        // A rerun of a task takes a number each time, so a run prints no
-        // numbered-name line: its result and kept-box lines name the box
-        // (#4006).
-        numbered_line: _,
+        numbered_line,
         project_root: upload_root,
         timeout: timeout_secs,
         ..
     } = active;
+    // A box that took a number is announced on stderr, on an attached run
+    // and on `--detach` (BCLI-081, the architecture's naming rule).
+    if let Some(numbered) = &numbered_line {
+        crate::human_output::to_stderr(&crate::cmd::numbered_note_lines(
+            crate::human_output::Style::for_stderr(),
+            numbered,
+        ));
+    }
     // A box whose name cannot be read back goes by its id.
     let session_name = name.unwrap_or_else(|| id.to_string());
     let run_guard = arm_task_run_interrupt(global, id, session_name.clone());

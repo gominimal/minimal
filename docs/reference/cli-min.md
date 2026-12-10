@@ -444,8 +444,8 @@ as on [`box start`](#box-start). It also names `min box rm <name>`, or
 frees the name. Every refusal names `min task run <TASK> --name <name>`, which
 starts a box from the task under another name.
 
-When the box takes a number, the command says nothing about it: each rerun
-takes the next number, and the command's own lines name the box.
+When the box takes a number, the command says so on stderr before its own
+lines, with the same steps as a [`box start`](#box-start) result.
 
 | Flag | Description |
 |------|-------------|
@@ -534,9 +534,9 @@ When the command does not attach this terminal, its result line says so. The
 line names the name that the box took and the name that it did not get.
 When you can read the box that has that name, the line names that box, its
 state, and `min box attach`, `min box restart` or `min box logs` for it. A
-reserved name, or a name in the form of a box id, is named as such. The line
-names `min box prune`, which removes stopped boxes, when a stopped or exited
-box has the name, or when you cannot read the box that has it.
+reserved name, or a name in the form of a box id, is named as such. When a
+box has the name, the line also names `min box prune`, which removes stopped
+boxes.
 
 ### `box run`
 
@@ -565,8 +565,8 @@ as on [`box start`](#box-start). It also names `min box rm <name>`, or
 frees the name. Every refusal names `min box run <ENTRY> --name <name>`, which
 starts a box from the entry under another name.
 
-When the box takes a number, the command says nothing about it: each rerun
-takes the next number, and the command's own lines name the box.
+When the box takes a number, the command says so on stderr before its own
+lines, with the same steps as a [`box start`](#box-start) result.
 
 | Flag | Description |
 |------|-------------|

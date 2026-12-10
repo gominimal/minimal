@@ -1279,7 +1279,10 @@ impl StartNameHeld {
         let holder = shell_word(holder_name);
         let state_word = state.as_deref().map(printable);
         let taken = match state_word.as_deref() {
-            Some(state) => format!("The name {name} is taken by a {state} box."),
+            Some(state) => format!(
+                "The name {name} is taken by {} {state} box.",
+                article_for(state)
+            ),
             None => format!("The name {name} is taken by a box."),
         };
         let back = match self.verb {
@@ -1373,13 +1376,21 @@ pub(crate) struct NumberedName {
     pub steps: Vec<(String, String)>,
 }
 
-/// Why a start's box took the number `took` (BCLI-081): the name it did
-/// not get and why. To a caller who may read the box that has that name,
-/// it names that box's state, and a step with the verb that fits it. It
-/// names `min box prune` only where that command can free the name: when
-/// the box that has it is stopped or exited, or when the caller may not
-/// read that box. A running holder, a reserved name and a name in the form
-/// of a box id get no `min box prune`.
+/// The article before a box state word: `an exited box`, `a running box`.
+fn article_for(state: &str) -> &'static str {
+    if state.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
+/// Why a box took the number `took` (BCLI-081): the name it did not get
+/// and why. To a caller who may read the box that has that name, it names
+/// that box's state, and a step with the verb that fits it. Where a box
+/// has the name, whatever its state, the steps also name `min box prune`.
+/// A reserved name and a name in the form of a box id, which no box has,
+/// get no `min box prune`.
 #[must_use]
 pub(crate) fn numbered_name(
     took: &str,
@@ -1416,10 +1427,14 @@ pub(crate) fn numbered_name(
                     "for what the first one printed".to_owned(),
                 ),
             });
-            if matches!(holder.state.as_str(), "stopped" | "exited") {
-                steps.push(prune());
-            }
-            format!("{wanted} is in use by a {state} box, so this one is {took}")
+            // The architecture names `min box prune` in every
+            // announcement, whatever the state of the box that has the
+            // name (gominimal/arch, the naming rule).
+            steps.push(prune());
+            format!(
+                "{wanted} is in use by {} {state} box, so this one is {took}",
+                article_for(&state)
+            )
         }
         NameTakenReason::Held { holder: None } => {
             steps.push((
@@ -1434,6 +1449,19 @@ pub(crate) fn numbered_name(
         }
     };
     NumberedName { why, steps }
+}
+
+/// The lines that announce a box that took a number on a run, which
+/// prints no `Started` line (BCLI-081): why, then its steps. Each line ends
+/// in a newline.
+#[must_use]
+pub(crate) fn numbered_note_lines(
+    style: crate::human_output::Style,
+    numbered: &NumberedName,
+) -> String {
+    let mut text = format!("{}.\n", crate::human_output::escape_controls(&numbered.why));
+    text.push_str(&style.next_steps(&numbered.steps));
+    text
 }
 
 /// Why a start's box took a number, or `None` (BCLI-081, BCLI-082).

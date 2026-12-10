@@ -3945,12 +3945,13 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
                 "{verb:?} round {round}: the start prints only its result line: {stderr:?}"
             );
         } else {
-            // The box that has the name runs, so no step names prune.
+            // The box that has the name runs. The steps name the verb back
+            // and `min box prune` (architecture.md line 412).
             assert!(
                 stderr.starts_with("Started ")
                     && stderr.contains(" is in use by a running box, so this one is ")
-                    && !stderr.contains("prune")
-                    && stderr.matches('\n').count() == 2,
+                    && stderr.contains("→ min box prune")
+                    && stderr.matches('\n').count() == 3,
                 "{verb:?} round {round}: the start prints only the numbered line: {stderr:?}"
             );
         }
@@ -5005,7 +5006,7 @@ fn numbered_result(
 // BCLI-081: an unattached start whose box took a number says so in its
 // result: the name the box took, the name it did not get, the state of the
 // box that has that name, and on the lines under it the verb that fits and
-// `min box prune` where a stopped box has the name.
+// `min box prune`.
 #[test]
 fn unattached_create_numbered_prints_one_stderr_line() {
     let cases = [
@@ -5040,8 +5041,8 @@ fn unattached_create_numbered_prints_one_stderr_line() {
     }
 
     // A running box that runs until stopped still gets the restart
-    // step: the verb follows the stored spec, not the state. A prune
-    // would not free a running box's name, so no step names it.
+    // step: the verb follows the stored spec, not the state. Every
+    // announcement names `min box prune` (architecture.md line 412).
     let running = numbered_reply(
         "dev-1",
         minimald_rpc::NameNotTaken {
@@ -5052,7 +5053,8 @@ fn unattached_create_numbered_prints_one_stderr_line() {
     assert_eq!(
         numbered_result(&running, Some(HolderVerb::Restart)),
         "Started dev-1  session · dev is in use by a running box, so this one is dev-1\n\
-         \x20 → min box restart dev    to restart the first one\n"
+         \x20 → min box restart dev    to restart the first one\n\
+         \x20 → min box prune          to remove stopped boxes\n"
     );
 
     // A box that took the name it derived gets no numbered note.
@@ -35338,5 +35340,25 @@ fn proposal_refusals_read_as_the_proposal() {
         .expect("text")
         .render(Style::plain()),
         "error: No box named nosuch.\n  → min ls    list the boxes of every project\n"
+    );
+}
+
+// BCLI-081 (arch C2): a run whose box took a number announces it before
+// its own lines, with the same steps a start gives.
+#[test]
+fn run_numbered_note_names_the_verb_and_prune() {
+    let reply = numbered_reply(
+        "web-check-1",
+        minimald_rpc::NameNotTaken {
+            name: "web-check".to_string(),
+            reason: held_by("web-check", "exited"),
+        },
+    );
+    let numbered = numbered_line_for_start(false, &reply, None).expect("the box took a number");
+    assert_eq!(
+        crate::cmd::numbered_note_lines(crate::human_output::Style::plain(), &numbered),
+        "web-check is in use by an exited box, so this one is web-check-1.\n\
+         \x20 → min box logs web-check    for what the first one printed\n\
+         \x20 → min box prune             to remove stopped boxes\n"
     );
 }
