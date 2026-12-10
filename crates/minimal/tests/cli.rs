@@ -1363,14 +1363,16 @@ async fn box_spec_entry_prints_legacy_session_hint_on_stderr() {
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let hint = "hint: Rename `[session]` to `[defaults.session]` in minimal.toml.";
+    // On 0.8 the legacy table still loads, and #4203 words its warning as
+    // the proposal's `!` line; 0.9 refuses it with the old `hint:` text.
+    let hint = "minimal.toml uses [session]; rename it to [defaults.session] before 0.9.0.";
     assert_eq!(
         stderr.matches(hint).count(),
         1,
         "the legacy hint must print once on stderr: stdout={stdout} stderr={stderr}"
     );
     assert!(
-        !stdout.contains("hint:"),
+        !stdout.contains("rename it to"),
         "the hint must not reach stdout: {stdout}"
     );
 }
