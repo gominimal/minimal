@@ -15920,9 +15920,13 @@ async fn box_exec_timeout_flag_requests_exec_timeout() {
 async fn exec_timeout_returns_124_from_exec_and_wait_exec() {
     use minimald_rpc::exec::{ExecId, ExecRequest};
 
-    // Attached: the daemon ends the exec with 124 at the timeout.
+    // Attached: the daemon takes the command at once, as it does when it
+    // spawns it, and ends it with 124 at the timeout. Taking it hands the
+    // wait to the host's own timeout (#4099), so the client's clock never
+    // races the 124 (#4213).
     let mut ended = answer(b"", b"", 124);
-    ended.delay = std::time::Duration::from_secs(1);
+    ended.msgs.insert(0, russh::ChannelMsg::Success);
+    ended.gap = std::time::Duration::from_secs(1);
     let (run, _) = run_scripted_exec(
         &box_exec_request("web", &["--timeout", "1"], &["sleep", "30"]),
         vec![ended],
@@ -24651,8 +24655,8 @@ async fn box_spec_renders_unenforced_sections() {
 #[test]
 fn concept_and_reference_docs_use_no_removed_session_verb() {
     const PAGES: &[&str] = &[
-        "docs/concepts/loadouts.md",
-        "docs/concepts/sessions.md",
+        "docs/concepts/domain-model.md",
+        "docs/concepts/supply-chain-and-sandboxing.md",
         "docs/reference/linux-host-setup.md",
         "docs/reference/loadouts.md",
         "docs/reference/minimal-dot-toml.md",
@@ -24677,7 +24681,7 @@ fn concept_and_reference_docs_use_no_removed_session_verb() {
     for page in PAGES {
         let text = std::fs::read_to_string(root.join(page))
             .unwrap_or_else(|e| panic!("{page} must be readable: {e}"));
-        // BCLI-044: the one migration note in docs/concepts/sessions.md (the
+        // BCLI-044: the one migration note in docs/concepts/domain-model.md (the
         // `## ` section that names `local-minimald`) names the old spellings
         // on purpose. Every other line of every page must not.
         let lines: Vec<&str> = text.lines().collect();
@@ -24687,7 +24691,7 @@ fn concept_and_reference_docs_use_no_removed_session_verb() {
             let end = (start + 1..lines.len())
                 .find(|&i| lines[i].starts_with("## "))
                 .unwrap_or(lines.len());
-            let is_note = *page == "docs/concepts/sessions.md"
+            let is_note = *page == "docs/concepts/domain-model.md"
                 && lines[start].starts_with("## ")
                 && names_local_minimald_alias(&lines[start..end].join("\n"));
             in_note[start..end].fill(is_note);
@@ -28854,6 +28858,90 @@ async fn export_source_symlink_out_of_workbench_writes_nothing() {
         String::from_utf8(err).unwrap(),
         "Export key.txt was not copied: it leads outside the box's copy of the project.\n\
          Export site was not copied: it leads outside the box's copy of the project.\n"
+    );
+}
+
+// gominimal/minimal#4198: an export follows a link only inside its own
+// tree, and never into a `.git` folder, whatever the provider. A folder
+// export that holds a link to the box's `.git`, to `..` or to a path
+// outside /workbench writes nothing; so does an export whose path is a
+// link into `.git` or to a folder that holds it. A link to a sibling
+// inside the export's own tree is still followed (BOX-187).
+#[tokio::test]
+async fn export_follows_links_only_inside_its_tree_and_never_into_git() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+    let mut source = LinkedBox::default();
+    for dir in [
+        "/workbench",
+        "/workbench/.git",
+        "/workbench/.git/hooks",
+        "/workbench/site",
+        "/workbench/site/sub",
+        "/workbench/lk",
+        "/workbench/abs",
+        "/etc",
+        "/workbench/ok",
+        "/workbench/ok/real",
+    ] {
+        source.dirs.insert(dir.to_owned());
+    }
+    for (file, bytes) in [
+        ("/workbench/.git/config", &b"[core]"[..]),
+        ("/workbench/.git/hooks/post-checkout", b"#!/bin/sh\nevil"),
+        ("/workbench/keep.txt", b"keep"),
+        ("/workbench/site/index.html", b"page"),
+        ("/workbench/lk/a.txt", b"a"),
+        ("/workbench/abs/a.txt", b"a"),
+        ("/etc/passwd", b"root"),
+        ("/workbench/ok/real/b.txt", b"b"),
+    ] {
+        source.files.insert(file.to_owned(), bytes.to_vec());
+    }
+    for (link, target) in [
+        ("/workbench/site/sub/link", "/workbench/.git"),
+        ("/workbench/lk/up", "/workbench"),
+        ("/workbench/up", "/workbench"),
+        ("/workbench/abs/etc", "/etc"),
+        ("/workbench/ok/also", "/workbench/ok/real"),
+    ] {
+        source.links.insert(link.to_owned(), target.to_owned());
+    }
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &[
+            "site".to_owned(),
+            "site/sub/link".to_owned(),
+            "lk".to_owned(),
+            "up".to_owned(),
+            "abs".to_owned(),
+            "ok".to_owned(),
+        ],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+
+    for refused in ["site", "lk", "up", "abs"] {
+        assert!(!root.join(refused).exists(), "{refused} writes nothing");
+    }
+    assert_eq!(std::fs::read(root.join("ok/real/b.txt")).unwrap(), b"b");
+    assert_eq!(
+        std::fs::read(root.join("ok/also/b.txt")).unwrap(),
+        b"b",
+        "a link to a sibling inside the export's tree is followed"
+    );
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, false, false, false, false, true]);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export site was not copied: it leads into a git folder.\n\
+         Export site/sub/link was not copied: it leads into a git folder.\n\
+         Export lk was not copied: a link in it leads outside it.\n\
+         Export up was not copied: it leads to a folder that holds it.\n\
+         Export abs was not copied: it leads outside the box's copy of the project.\n"
     );
 }
 
@@ -33112,6 +33200,9 @@ fn cli_reference_documents_box_grammar() {
     for (noun, list) in TYPE_NOUN_VERBS {
         verbs.extend(list.iter().map(|verb| (noun, *verb)));
     }
+    // `--vpn-network-names` only stores names that no daemon acts on, so
+    // the user docs leave it out.
+    const UNDOCUMENTED: &[&str] = &["--vpn-network-names"];
     let mut missing = Vec::new();
     for (noun, verb) in verbs {
         let Some(section) = reference_section(&reference, noun, verb) else {
@@ -33120,6 +33211,9 @@ fn cli_reference_documents_box_grammar() {
         };
         let points_to_start = section.contains("session start");
         for flag in visible_long_flags(&model_verb(noun, verb)) {
+            if UNDOCUMENTED.contains(&flag.as_str()) {
+                continue;
+            }
             let documented =
                 names_flag(section, &flag) || (points_to_start && names_flag(session_start, &flag));
             if !documented {
@@ -33181,8 +33275,8 @@ fn docs_name_aliases_only_in_one_migration_note() {
     );
     let (path, note) = &notes[0];
     assert!(
-        path.ends_with("concepts/sessions.md"),
-        "the note is in docs/concepts/sessions.md, not {}",
+        path.ends_with("concepts/domain-model.md"),
+        "the note is in docs/concepts/domain-model.md, not {}",
         path.display()
     );
     assert!(

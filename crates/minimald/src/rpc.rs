@@ -377,9 +377,16 @@ fn detect_resource_pool() -> Option<ResourcePool> {
         .get()
         .try_into()
         .ok()?;
-    let mut system = sysinfo::System::new().ok()?;
-    system.refresh_memory();
-    let memory_bytes = system.total_memory();
+    // On a microVM the pool is the RAM the VM booted with; the guest
+    // kernel's total is that less what the kernel reserves for itself.
+    let memory_bytes = match crate::guest::booted_ram_bytes() {
+        Some(bytes) => bytes,
+        None => {
+            let mut system = sysinfo::System::new().ok()?;
+            system.refresh_memory();
+            system.total_memory()
+        }
+    };
 
     (memory_bytes > 0).then_some(ResourcePool {
         cpu_cores,

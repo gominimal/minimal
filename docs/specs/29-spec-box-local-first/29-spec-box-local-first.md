@@ -1055,12 +1055,12 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimal git_dir_named_by_a_link_or_a_spaced_path_is_covered
 
-- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
+- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196, BOX-236, BOX-237, BOX-246 or BOX-247 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
   <!-- unwanted; gominimal/arch#180 ruling 4: exit 1 was rejected, because a caller cannot tell it from an entrypoint that exited 1; the architecture's table gives 125 to a failure on `min`'s side of a run-style command, so no new code is added -->
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_exit125_when_task_succeeded
 
-- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
+- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196, BOX-236, BOX-237, BOX-246 or BOX-247 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_keeps_failed_task_exit_code
 
@@ -1074,6 +1074,16 @@ After this ships, a developer on a stock install with no identity plane runs ses
   <!-- unwanted; the source-side half of BOX-192: a task, possibly agent-run, must not copy files from outside its project into the project; `min box cp` reads through the box's file server, which already refuses a path that leaves the served directories -->
   tier:     T0
   verify:   cargo nextest run -p minimal export_source_symlink_out_of_workbench_writes_nothing
+
+- **BOX-246** IF an export's path in the box, or any file or directory inside a directory export, resolves through a symlink to a path at or below a directory in the box's `/workbench` whose name BOX-234 reads as `.git` THEN THE SYSTEM SHALL write nothing for that export, checking every source of the export before it writes any file, print on stderr one line that names the export's path and says it leads into a git folder, and still copy the other exports.
+  <!-- unwanted; gominimal/minimal#4198: BOX-235 leaves out an entry named `.git`, but a link with another name led into the box's `.git` and the native copy wrote its hooks and config onto the host. Checked on the source side, so it holds whether or not the host's copy of the project has the link -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal export_follows_links_only_inside_its_tree_and_never_into_git
+
+- **BOX-247** IF a file or directory inside a directory export resolves through a symlink to a path outside the export's own directory, after links, or an export's path resolves to a directory that holds that path THEN THE SYSTEM SHALL write nothing for that export, checking every source of the export before it writes any file, print on stderr one line that names the export's path and says where the link leads, and still copy the other exports.
+  <!-- unwanted; gominimal/minimal#4198: a link to `..` copied the project into the export. BOX-187 still follows a link that stays inside the export's own directory -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal export_follows_links_only_inside_its_tree_and_never_into_git
 
 
 - **BOX-197** WHEN BOX-193 or BOX-194 sets the exit code of the command that copied THE SYSTEM SHALL keep the entrypoint's own exit code on the box's record, so that a later `min box wait` returns that code.

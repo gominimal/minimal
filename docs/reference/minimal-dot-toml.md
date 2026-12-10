@@ -5,13 +5,13 @@ description: "Schema reference for the minimal.toml configuration file: upstream
 
 # `minimal.toml`
 
-The `minimal.toml` file defines the configuration for Minimal in a codebase.
+`minimal.toml` configures Minimal for a project.
 
-This file must be present at the base of the repository (i.e. `./minimal.toml`), or
-in a `.minimal` directory at the base of the repository.
+The file sits at the root of the repository, as `./minimal.toml`, or in a
+`.minimal` directory at the root.
 
-Unless [`-C`](./cli-mip.md#global-flags) is specified, the [mip CLI](./cli-mip.md) searches the directory tree backwards from
-the current directory till a `minimal.toml` file is found. This behavior allows minimal to be invoked in project directories.
+Without [`-C`](./cli-mip.md#global-flags), [`mip`](./cli-mip.md) looks for `minimal.toml` in the current directory
+and then in each parent directory, so you can run it anywhere in the project.
 
 ## Example
 
@@ -50,8 +50,8 @@ every error in the file.
 
 ### `[upstream]` - Where software comes from {#upstream}
 
-The `[upstream]` section defines the precise source of packages & stacks. This represents the
-preceding link in the [software supply chain](../concepts/software-supply-chain.md).
+`[upstream]` names the repository that the project's packages and stacks come from. It is the
+layer below the project in the [software supply chain](../concepts/supply-chain-and-sandboxing.md).
 
 ```toml
 [upstream]
@@ -73,10 +73,11 @@ does not print a message about it.
 
 #### `[[upstream.sideload]]` - Additional software sideloaded into your supply chain {#sideload}
 
-Sideload entries let you load in additional packages or stacks from a separate repository, but those packages
-are built using the version of packages from your upstream.
+A sideload adds the packages and stacks of another repository. Minimal builds them with the
+package versions of your upstream.
 
-Each sideload entry is loaded in order from the specified repository, and follows the same schema as `[upstream]` (the canonical table name is `sideloads`; `sideload` is an accepted alias):
+Minimal loads the sideload entries in order. Each entry has the same keys as `[upstream]`. The
+table's name is `sideloads`, and Minimal reads `sideload` as the same table:
 
 ```toml
 [[upstream.sideload]]
@@ -85,8 +86,8 @@ branch = "<branch>"
 locked_commit = "<commit hash>" # Updated via `mip update`
 ```
 
-Sideload repositories have the same layout as an upstream: that is having a `minimal.toml` file, and `packages/` / `stacks/`
-directories as needed.
+A sideload repository has the same layout as an upstream: a `minimal.toml` file, and `packages/` and `stacks/`
+directories as it needs them.
 
 ### `[stack]` - How to build code in your repo {#stack}
 
@@ -97,14 +98,14 @@ build_packages = ["<additional build package>"]     # optional
 runtime_packages = ["<additional runtime package>"] # optional
 ```
 
-The `[stack]` section configures the [stack](../concepts/stacks.md) to use for building code, if any.
+The `[stack]` section configures the [stack](../concepts/supply-chain-and-sandboxing.md#stacks) to use for building code, if any.
 See [stack specs](./stack-specs.md) for how stacks themselves are defined.
 
 `use` is an accepted alias for the canonical `name` key, and both parse.
 A file with a `[harness]` section fails to load, and the error tells you to
 rename the section to `[stack]`.
 
-The environment variables and packages configured on a stack are inherited on all tasks in this repository.
+Every task of the project gets the packages and environment variables of the stack.
 
 `build_packages` and `runtime_packages` are optional fields that allow you to declare
 additional package dependencies for build time or run time respectively.
@@ -141,72 +142,14 @@ A task takes its `env_vars` from its own entry table, as
 [tasks](./tasks.md) says.
 
 `env_vars` is the key that sets variables, in `minimal.toml` and in a
-loadout file. Release 0.8 reads the 0.7 keys `vars` and `vars_lenient` as
+loadout file. Minimal reads the older keys `vars` and `vars_lenient` as
 `env_vars`, with a hint. See [Legacy tables](#legacy). A name in
 `env_vars` holds only ASCII letters,
 digits and `_`, and does not start with a digit. Any other name fails with
 exit code 3 in the same way.
 
-The `network` table is the other exception, and it merges by key. A place
-that sets a key under `network`, such as `mode`, `egress`, `ingress` or
-`bep`, replaces the value of that key. Each key that it does not set keeps
-the value of a less specific place. Inside a key nothing merges, so an
-entry's `egress` replaces the `egress` of `[defaults]`. The flat keys
-`egress_allow_dns`, `egress_allow_subnets` and `egress_deny_subnets` count
-as `egress` here. A place that sets any of them replaces all of `egress`.
-
-A place that sets `mode = "none"` clears the `egress` and `ingress` that it
-inherits, because a box with no network cannot use them. An `egress` with
-`mode = "none"` fails with exit code 3, whether one place sets both or the
-`egress` comes after an inherited `mode = "none"`. To add `egress` below an
-inherited `mode = "none"`, set a `mode` in the same place. The start flag
-`--network none` also clears the `egress` and `ingress` of every place.
-`min` refuses an egress flag, such as `--allow-dns-hosts` or
-`--deny-all-egress`, on the same command as `--network none`.
-
-```toml
-[defaults.network]
-mode = "none"
-
-[sessions.web.network]
-mode = "host_ip"   # without this mode, the egress below fails with exit code 3
-egress = { allow_dns_hosts = ["registry.npmjs.org"] }
-```
-
-`network.uses` names services of the Service Library, such as
-`uses = ["github", "claude-code"]`. The table under `min secret set` in the
-[`min` reference](cli-min.md) lists the services and their hosts. `uses`
-merges like the other `network` keys: a place that sets it replaces the list
-it inherits, and `uses = []` drops that list. After every place and every
-start flag apply, `min` adds each host of each service in the list to
-`egress.allow_dns_hosts`, unless the list already holds it. A `host_ip` box
-with no `egress` already reaches every name, so `uses` adds nothing to it. A
-`host_ip` box with an `egress` gets the hosts as if you listed them.
-`--deny-all-egress` and `--network none` leave out the hosts of every
-service. A name that is not a service fails with exit code 3, and the error
-lists the services. The box's spec never holds `uses`. `min box spec` shows
-each host a service added and names the service.
-
-A service that has a secret also gives the box that secret, as a
-`[secrets]` entry under the service's variable. For a GitHub sign-in it is
-a broker grant. For a token you store with `min secret set`, it is a
-reference to the item named for the service in your system's secret store.
-The `github` service, in the box's own `uses` or a loadout's, adds the GitHub
-token to a box you create after `min auth login`. A Box Egress Proxy must
-serve the box, as one does on a VM-backed host with `host_ip` egress. A task
-box's command then gets the token. Without it, the box still gets GitHub's hosts
-and starts. When git in it then needs a GitHub credential, git says how a new box
-gets one. A `[secrets]` grant you declare still needs the sign-in.
-A `broker` or `store` entry for that variable in `[secrets]` takes the
-place of the one the service gives. A `client_env` entry for that variable
-fails with exit code 3, and so does an `env_vars` value for it.
-`min box spec` shows the entry and names the service that added it.
-
-```toml
-[sessions.agent.network]
-mode = "own_ip"
-uses = ["claude-code", "github"]
-```
+The `network` table also merges by key, not as one value.
+[`network`](#network) gives its rules.
 
 ```toml
 [defaults]
@@ -230,7 +173,7 @@ another box reads from `/state`. A box that sets `state_key = ""` gets a
 
 ### `[defaults.session]` - What every contributor's session gets {#session}
 
-Contributes to [sessions](../concepts/sessions.md) started
+Contributes to [sessions](../guide/glossary.md#session) started
 on this project (`min session start`). It carries the same primitives as a
 [loadout](./loadouts.md) (packages, environment variables, patches, lifecycle hooks), scoped to
 the project rather than the developer: where a loadout says "what this
@@ -256,20 +199,20 @@ CARGO_TERM_COLOR = "always"
 # Inherit from the developer's environment if set, else the default.
 DATABASE_URL     = { inherit = true, default = "postgres://localhost/dev" }
 # Inherit with no fallback: a developer who has not set this cannot
-# activate a session on this project.
-GITHUB_TOKEN     = { inherit = true }
+# start a session on this project.
+AWS_PROFILE      = { inherit = true }
 
 # Declared to warm the compile cache when a session comes up.
 [[defaults.session.lifecycle_hooks]]
 on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&1 || true" }
 ```
 
-- **`packages`**: Packages brought into every session on this project,
-  alongside whatever the developer's loadouts contribute.
-- **`env_vars`**: Environment variables. A string sets a fixed value;
-  `{ inherit = true }` passes the developer's own value through. Here that
-  inheritance is **required**: if the developer's environment does not have
-  the variable set, activation fails rather than proceeding without it.
+- `packages` lists the packages that every session of the project gets,
+  beside those of the developer's loadouts.
+- `env_vars` sets environment variables. A string sets a fixed value.
+  `{ inherit = true }` passes the developer's own value through. Here the
+  variable is required: if the developer's environment does not have
+  the variable set, `min session start` fails and creates no box.
 
   ```console
   $ min session start
@@ -277,32 +220,36 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   environment from that directory's project configuration failed, so no
   session was activated. ...
 
-  cause: could not resolve pending var `GITHUB_TOKEN`: environment variable
+  cause: could not resolve pending var `AWS_PROFILE`: environment variable
   not found
   ```
 
   Adding `default = "..."` supplies a fallback and makes the variable
   optional. A loadout spells the bare form the same way but treats it
-  as optional — see
+  as optional. See
   [Where `{ inherit = true }` differs](#inherit-divergence).
+
+  Do not pass a token through `env_vars`, because the
+  [Box Spec](../guide/glossary.md#box-spec) stores an `env_vars` value as written. Name the token's service in
+  [`network.uses`](#uses), or declare it in [`secrets`](#secrets).
 
   One name is read specially: setting `SHELL` to a supported, installed
   shell makes the session's attach shell that shell instead of bash. See
-  [`SHELL` — Which shell an attach starts](./loadouts.md#session-shell) for
+  [`SHELL` in the loadout reference](./loadouts.md#session-shell) for
   the supported shells and the fallback behavior.
-- **`patches`**: `{ source, dest }` rows copying files into the session.
+- `patches` lists `{ source, dest }` rows that copy files into the session.
   `dest` is relative to the session user's home directory; `source` resolves
   on the host, typically inside the repo. The one expansion a loadout has
   and a project does not is `$LOADOUT_ROOT`, which names a loadout's own
-  directory; referencing it here fails the activation.
-- **`lifecycle_hooks`**: Scripts declared for session transition points
+  directory. A project that names it makes `min session start` fail.
+- `lifecycle_hooks` lists scripts for session transition points
   (`on_activate`, `on_destroy`, `on_attach`, `on_detach`), run inside the
-  session under POSIX `sh` — or under whatever a leading shebang names, for
-  a hook you would rather write in fish or Python. A project's hooks require
-  the developer to allow-list the project in their
-  [user policy](./user-policy.md) before they will run — a hook is arbitrary
-  code, so the developer must opt in.
-- **`hooks_on_resume`**: Set `hooks_on_resume = true` to run the
+  session under POSIX `sh`, or under the interpreter that a leading shebang
+  names, such as fish or Python. A project's hooks run only after the
+  developer allow-lists the project in their
+  [user policy](./user-policy.md). A hook is arbitrary code, so the
+  developer must opt in.
+- Set `hooks_on_resume = true` to run the
   `on_activate` hooks again each time a stopped or exited session resumes.
   They run before the `on_attach` hooks of the attach that resumes it. If an
   `on_activate` hook fails, the session does not resume and stays stopped or
@@ -312,7 +259,7 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
 The field shapes and composition semantics (conflicts, policy gating) are the
 same as loadouts; see the [loadout reference](./loadouts.md) for the exact
 rules. Variable *resolution* is the exception: a bare `{ inherit = true }`
-that the host has not set fails activation here, where a loadout drops it
+that the host has not set fails `min session start` here, where a loadout drops it
 with a warning, so the loadout page's rule for that one case does not carry
 over.
 
@@ -324,14 +271,14 @@ disagree about everything else:
 
 | Surface | Host variable unset | `default = "..."` |
 |---|---|---|
-| This file's `env_vars`, such as `[defaults.session.env_vars]` | Activation fails: `could not resolve pending var <NAME>` | Supported; the default is used |
-| A loadout's [`[env_vars]`](./loadouts.md#env_vars) | Dropped, with a warning on the terminal; activation continues | Supported; the default is used |
-| A task's [`env_vars`](./tasks.md#env_vars) | The run fails before the session is built | Rejected when the file is parsed — a task's `inherit` takes no `default` |
+| This file's `env_vars`, such as `[defaults.session.env_vars]` | `min session start` fails: `could not resolve pending var <NAME>` | Supported; the default is used |
+| A loadout's [`[env_vars]`](./loadouts.md#env_vars) | Dropped, with a warning on the terminal; the box still starts | Supported; the default is used |
+| A task's [`env_vars`](./tasks.md#env_vars) | The run fails before `min` creates the box | The file fails to load, because a task's `inherit` takes no `default` |
 
 Two things narrow the task row. An `echo` task never builds an environment,
-so it never reads — or fails over — an `env_vars` declaration. And
-`min run <task>` from inside a session takes each `inherit` value from the
-shell in the session that runs the command. The daemon's environment never
+so it never reads an `env_vars` declaration or fails over one. And
+`min run <task>` from inside a box takes each `inherit` value from the
+shell in the box that runs the command. The daemon's environment never
 gives a value. `min task run` takes it from your shell.
 [Tasks](./tasks.md#env_vars) covers both.
 
@@ -341,8 +288,8 @@ gives a value. `min task run` takes it from your shell.
 
 A `[sessions.<name>]` entry declares a session: a long-lived box with a
 terminal that you attach to. `min session start <name>` and
-`min box start <name>` start it, and bare `min` attaches to the project's
-session box or starts one. A project with no session entry has an implicit
+`min box start <name>` start it. Bare `min` attaches to a session box or
+starts one, as [`min`](./cli-min.md) describes. A project with no session entry has an implicit
 `default` entry. `[defaults]` and [`[defaults.session]`](#session) apply to
 every session entry, and the entry's own keys apply after them.
 
@@ -381,7 +328,7 @@ A session entry applies these keys:
 | `secrets` | Variables whose sealed values come from the credential broker or your secret store. See [`min secret`](./cli-min.md#secret-set-secret-list-and-secret-rm) |
 | `exec_enabled` | `false` stops `min box exec` from running a command in the box. It can also go under `[io]` |
 | `state_key` | One directory name, such as `dev`. Its durable directory backs the box's `/state` and outlives the box. Boxes of the project that name the same key share one `/state` directory, as [tasks](./tasks.md#state_key) do. Sessions share it too, and so do the state directories of each box's packages. Each of those boxes can write to it. No box is its only writer, so one box can change what another reads from it. A key that is not one directory name stops the box from starting |
-| `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
+| `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project. Minimal follows a link in the box only inside the export's own folder and never into a `.git` folder, and copies nothing for an export with any other link |
 
 A session box always has a terminal, and its first process is its login
 shell, unless the entry sets an action key of a task: `exec`, `bash` or
@@ -432,14 +379,14 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 An entry starts or runs by its settings:
 
 - `min box start` and `min session start` need an entry whose
-  `pty_enabled` is `true`, without an action key such as `exec` or
-  `bash`.
+  `pty_enabled` is `true`. When the entry also sets an action key, such as
+  `exec` or `bash`, the box runs that command on its terminal.
 - `min box run` and `min task run` need an entry that sets an action key,
   whose `pty_enabled` is `false`, and whose `lifetime` is `until_complete`.
 
 The command refuses an entry that does not fit it with exit code 2, before
-any box exists. The error names the setting and the table that set it, and
-names the other command where that one fits.
+any box exists. The error names the setting and the table that set it.
+Where the other command fits the entry, the error names that command.
 
 A `[boxes.<name>]` entry without `type` has the built-in type `box`. That
 type has no constraints, and its one default is `loadout_mode = "open"`, so
@@ -455,26 +402,30 @@ bash = "make report"
 ```
 
 `min box start shell` starts the first, and `min box run report` runs the
-second. The type `box` sets `loadout_mode = "open"`, as a session does, so
-an entry of the type `box` applies your loadouts. Set
-`loadout_mode = "sealed"` on the entry to apply none. `min init <name> --type box` appends an entry like the first, with
-`pty_enabled = true`, so `min box start <name>` starts it as written. `min task run` refuses an entry of the type `box` with exit code 4,
-and `min session start` does too. Only `min box` and `min ls` show a box of
-the type `box`. An entry named `default` takes the name of the session that
-a project without session entries gets. So a `[boxes.default]` entry of the
-type `box` leaves the project without that session. An entry of the type
-`box` with another name leaves that session in place. When a project has no
+second. An entry of the type `box` applies your loadouts, as a session
+does. Set `loadout_mode = "sealed"` on the entry to apply none.
+`min init <name> --type box` appends a `[boxes.<name>]` entry with
+`type = "box"` and `pty_enabled = true`, so `min box start <name>` starts
+it as written. `min task run` and `min session start` refuse an entry of
+the type `box` with exit code 4. Only `min box` and `min ls` show a box of
+the type `box`.
+
+An entry named `default` takes the name of the session that a project
+without session entries gets. So a `[boxes.default]` entry of the type
+`box` leaves the project without that session. An entry of the type `box`
+with another name leaves that session in place. When a project has no
 session entry and only one entry that `min box start` can start, a bare
 `min`, and `min session start` or `min box start` without an entry name,
-start that entry. `min dash` picks it in its create form too. With two such
-entries, those commands start the session `default`.
-`min box start <name>` starts any entry by name.
+start that entry. `min dash` picks it in its create form too. With two
+such entries, those commands start the session `default`. `min box start
+<name>` starts any entry by name.
 
 The type `box` gives a GitHub grant no `mode`. So a `[secrets]` grant with
-a `github:` scope on an entry of the type `box` sets `mode` itself. Without
-it, the command fails with exit code 3 and names the grant and its table.
-The grant that `network.uses = ["github"]` derives has `mode = "user"` on
-every entry, so an entry of the type `box` can use the service as it is.
+a `github:` scope on an entry of the type `box` sets `mode` itself, such as
+`mode = "user"`. Without it, the command fails with exit code 3 and names
+the grant and its table. The grant that `network.uses = ["github"]` derives
+has `mode = "user"` on every entry, so an entry of the type `box` can use
+the service as it is.
 
 An entry of a `[box_types]` type takes the type's `defaults`, its `network`
 among them. So `min session start` starts an entry whose type extends
@@ -489,19 +440,18 @@ run when a more specific table sets `mode = "none"`, or when the run uses
 [`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
 the task expands from, `[defaults]` included, and the task's own table wins.
 A `lifetime` other than `until_complete` in any of those layers refuses the
-task's run with exit code 2, before any box exists. To start the entry with
-`min box start <entry>` instead, which runs its command on the box's
-terminal, set `pty_enabled = true` in its own table, where its type allows a
-terminal. To run it, set
+task's run with exit code 2, before any box exists. To run the task, set
 `lifetime = "until_complete"` in the task's own table, or remove `lifetime`
-from each layer that sets another value.
-`min box start` refuses an entry of another built-in type, or of a type
-that extends one, with exit code 3. An entry whose type does not resolve is
-invalid configuration: a start refuses it with exit code 3. A `[box_types]`
-type that does not resolve also refuses the start of an entry of any other
-`[box_types]` type with exit code 3. An entry of a built-in type still
-starts when the start names it. A start that names no entry and has to count
-the entries refuses on the broken one.
+from each layer that sets another value. To start the entry with
+`min box start <entry>` instead, which runs its command on the box's
+terminal, set `pty_enabled = true` in its own table, where its type allows
+a terminal.
+An entry whose type does not resolve is invalid configuration: a start
+refuses it with exit code 3. A `[box_types]` type that does not resolve also
+refuses the start of an entry of any other `[box_types]` type with exit code
+3. An entry of a built-in type still starts when the start names it. A
+start that names no entry and has to count the entries refuses on the
+broken one.
 A `[boxes.<name>]` entry whose type is `task`, or extends `task`, is a task
 in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
 `exec` or `bash`. A run of such an entry that sets no action key, or that
@@ -532,7 +482,10 @@ whose type is `task`, or a type that extends `task`, can set only
 table writes the key flat or under `[io]`. The error names the key, the
 table that set it and the entry's built-in type. `min box spec <name>`
 refuses the entry with the same error. An entry of the type `box` can set
-either value. A start needs `true`, and a run needs `false`.
+either value. An entry of the type `box` that does not set it has
+`pty_enabled = false`. A start needs `true`, and a run needs `false`. A
+`pty_enabled` that is not a boolean fails with exit code 3, and the error
+names the key.
 
 #### `timeout` - How long a box runs {#timeout}
 
@@ -583,8 +536,8 @@ Each item names one source, as a string:
   macOS it is the certificate that Keychain Access shows under that name, in
   your keychains or in the System keychain. On Linux it is the Secret
   Service item whose `service` is `dev.minimal.certificate` and whose `id`
-  is the name. Its value is the certificate as PEM. `min secret` items are
-  never read here. To store one:
+  is the name. Its value is the certificate as PEM. `min` never reads a
+  `min secret` item here. To store one:
   `secret-tool store --label="Corp Root" service dev.minimal.certificate id "Corp Root" < corp-ca.pem`.
 - `file = "<path>"` is a file of PEM certificates, or one DER certificate. A
   relative path starts at the directory of the file that names it, and `~`
@@ -654,10 +607,200 @@ proxy's root does not get one.
 
 
 
+### `network` - Mode, egress and services {#network}
+
+`network` is a key of an [entry](#entries) and of each
+[`[defaults]`](#defaults) table. It sets what the box can reach and which of
+its ports the host publishes.
+[What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
+explains the model.
+
+| Key | Value |
+|---|---|
+| `mode` | `"none"`, `"host_ip"` or `"own_ip"`. A `none` box has no network. A `host_ip` box shares the network of its host, and this is the default. An `own_ip` box has an address of its own and reaches only what `egress` and `uses` allow. On a host whose operator opts out of the deny-all default, an `own_ip` box with no `egress` has allow-all egress. With the opt-out, an `egress` table without `allow_subnets` also lets the box reach every address. [The `min` reference](cli-min.md#egress-flags) describes the opt-out. |
+| `egress` | A table of the outbound connections the box can make. Its keys are `allow_dns_hosts`, `allow_subnets`, `deny_subnets` and `allow_protocols`. |
+| `ingress` | A list of the ports the box publishes, such as `[{ proto = "tcp", port = 8080 }]`. |
+| `uses` | A list of [service](../guide/glossary.md#service) names from the [Service Library](../guide/glossary.md#service-library). |
+| `bep` | A table of settings for the [Box Egress Proxy](../guide/glossary.md#box-egress-proxy). `steering` says how the box's requests reach the proxy, and its default is `"dns"`. `proxy_env = true` points the proxy environment variables of the box, such as `HTTPS_PROXY`, at the proxy. `no_proxy` lists extra `NO_PROXY` entries. A box with a [grant](../guide/glossary.md#grant) works without this table. |
+
+The `network` table merges by key across the places that set it. A place
+that sets a key under `network`, such as `mode`, `egress`, `ingress`, `uses`
+or `bep`, replaces the value of that key. Each key that it does not set keeps
+the value of a less specific place. Inside a key nothing merges, so an
+entry's `egress` replaces the `egress` of `[defaults]`. The flat keys
+`egress_allow_dns`, `egress_allow_subnets` and `egress_deny_subnets` count
+as `egress` here. A place that sets any of them replaces all of `egress`.
+
+A place that sets `mode = "none"` clears the `egress` and `ingress` that it
+inherits, because a box with no network cannot use them. An `egress` with
+`mode = "none"` fails with exit code 3, whether one place sets both or the
+`egress` comes after an inherited `mode = "none"`. To add `egress` below an
+inherited `mode = "none"`, set a `mode` in the same place. The start flag
+`--network none` also clears the `egress` and `ingress` of every place.
+`min` refuses an egress flag, such as `--allow-dns-hosts` or
+`--deny-all-egress`, on the same command as `--network none`.
+
+```toml
+[defaults.network]
+mode = "none"
+
+[sessions.web.network]
+mode = "own_ip"    # without this mode, the egress below fails with exit code 3
+egress = { allow_dns_hosts = ["registry.npmjs.org"] }
+```
+
+#### `uses` - Services the box reaches {#uses}
+
+`network.uses` names services of the
+[Service Library](../guide/glossary.md#service-library). The table under
+`min secret set` in the
+[`min` reference](./cli-min.md#secret-set-secret-list-and-secret-rm) lists
+the services and their hosts.
+
+```toml
+[sessions.default]
+network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
+```
+
+This entry names three services:
+
+- `github` gives the box GitHub access through your GitHub sign-in.
+- `claude-code` opens the hosts that Claude Code calls.
+- `claude-code-oauth-token` delivers your stored Claude token as
+  `CLAUDE_CODE_OAUTH_TOKEN`.
+
+`uses` merges like the other `network` keys. A place that sets it replaces
+the list it inherits, and `uses = []` drops that list. `min` first applies
+every place and every start flag. It then adds each host of each service in
+`uses` to `egress.allow_dns_hosts`, unless `egress.allow_dns_hosts` already
+holds that host. A `host_ip` box with no `egress` already reaches every
+host, so `uses` adds no host to it. A `host_ip` box with an `egress` gets
+the hosts as if you listed them.
+`--deny-all-egress` and `--network none` leave out the hosts of every
+service. A name that is not a service fails with exit code 3, and the error
+lists the services. The [Box Spec](../guide/glossary.md#box-spec) never holds `uses`.
+`min box spec` shows each host a service added. It names the service and
+the table that lists it in `uses`.
+
+A task entry takes `uses` as a session entry does. Its box gets the hosts
+of each service and the secret of each service that holds one. At a
+terminal, `min task run` asks you to approve that secret for the project,
+as `min session start` does. A run that cannot ask, with no terminal or with
+`--no-input`, leaves out a service's secret that no rule allows or denies
+for the project, and prints a note. It keeps the service's hosts. A rule
+that denies the secret fails the run. The start flag
+`--allow-service <NAME>` adds the hosts of one service to a single box,
+as `--allow-dns-hosts` would with each host written out. It adds no secret.
+
+`claude-ai-connectors` gives the host through which Claude Code reaches the
+connectors of your claude.ai account, such as Google Drive, Slack or Notion.
+A box that names it can reach that data, so name it only for a box that
+needs it.
+
+For a service that holds a secret, `min` also derives the
+[grant](../guide/glossary.md#grant). The box then uses that secret under the
+service's variable, as if a [`secrets`](#secrets) table declared it.
+`min box spec` lists that secret and names the service that added it. A
+service such as `claude-code` holds no secret and gives hosts only.
+
+The `github` service, in the box's own `uses` or in a loadout's, adds the
+GitHub token to a box that you create after `min auth login`. A Box Egress
+Proxy must serve the box, as one does on a VM-backed host with `host_ip`
+egress. A task box's command then gets the token too, once a rule or your
+answer at the terminal approves the sign-in for the project. Without the
+sign-in or the proxy, the box still gets GitHub's hosts and starts. When
+git in the box then needs a GitHub credential, git says how a new box gets
+one. A grant that you declare in [`secrets`](#secrets) still needs the
+sign-in. A rule that denies the sign-in fails the start, with exit code 5,
+unless only a loadout names `github`. In that case the box starts without
+the token, as the [default loadout](./loadouts.md#default-loadout) describes.
+
+A box with a grant needs a VM-backed host, because only that host has the
+[Box Egress Proxy](../guide/glossary.md#box-egress-proxy). That is the
+`local-minvmd` provider. It is the only provider on macOS. On Linux it needs
+`/dev/kvm` to open for your user, and it is not the provider when you select
+`local`, with `--provider local`, `MIN_PROVIDER=local` or `provider = "local"`.
+On any other host, `min` refuses to create the box.
+
+### `secrets` - Credentials by reference {#secrets}
+
+`secrets` is a key of an [entry](#entries) and of a
+[`[defaults]`](#defaults) table such as `[defaults.session]`. Each table
+under it declares one [grant](../guide/glossary.md#grant). The table's name
+is the environment variable that the box gets. The variable holds a
+[sealed secret](../guide/glossary.md#sealed-secret), not the value. The table holds a
+reference to the value. The [Box Egress Proxy](../guide/glossary.md#box-egress-proxy) runs
+outside the box and replaces the sealed secret with the value in a request,
+as
+[Where secrets stay](../concepts/supply-chain-and-sandboxing.md#where-secrets-stay)
+explains.
+
+`source` says where the value comes from:
+
+| `source` | Value | Other keys |
+|---|---|---|
+| `"store"` | A secret that `min secret set` stored in the host keychain. | `store = "keychain"`, and `id`, the identifier you gave `min secret set`. A store reference takes no `scopes`. |
+| `"broker"` | Your GitHub sign-in, which `min auth login` stores. | `scopes`, a list in which every scope starts with `github:`. |
+
+This table is a [store reference](../guide/glossary.md#store-reference):
+
+```toml
+[sessions.default.secrets.MY_TOKEN]
+source = "store"
+store = "keychain"
+id = "my-token"
+```
+
+The [secret rule](../guide/glossary.md#secret-rule) in your `config.toml` names the hosts
+the proxy sends `my-token` to. [`min secret set`](./cli-min.md#secret-set-secret-list-and-secret-rm)
+writes that rule.
+
+This table grants the GitHub sign-in to every session of the project:
+
+```toml
+[defaults.session.secrets.GH_TOKEN]
+source = "broker"
+scopes = ["github:user-token"]
+```
+
+Write `github:user-token`, which grants the whole sign-in. A `github:repo:`
+scope asks to limit the sign-in to fewer repositories. `min` refuses every
+`github:repo:` scope except `github:repo:full` with exit code 3, and the
+error says that the host is not enrolled. To accept the whole sign-in for
+such a grant, set `acknowledge_full_breadth_unenrolled = true` under
+`[secrets]` in your `config.toml`. `min` warns about that key in `minimal.toml` and ignores it
+there.
+
+These rules apply to every `secrets` table:
+
+- `min` does not read a top-level `[secrets]` table. It warns that the
+  field is unknown, and no box gets a grant from it. Write the table under
+  an entry or under `[defaults]`.
+- `secrets` does not merge by name. The most specific place that sets
+  `secrets` gives the whole table.
+- A `broker` or `store` entry that a `secrets` table declares wins over a
+  grant that [`uses`](#uses) derives for the same variable. The service
+  still adds its hosts.
+- An entry with `source = "client_env"` copies the variable from your
+  environment. When a service in `uses` derives a grant for the same
+  variable, the box fails with exit code 3.
+- When `env_vars` also sets a variable that a `secrets` table declares or
+  that a service in `uses` derives, the box fails with exit code 3.
+- A box with `mode = "none"` and a grant fails with exit code 3, because
+  a box with no network sends no request that can carry the secret.
+- The box's egress must allow each host that the proxy sends a secret to.
+  For a store reference those are the hosts of its rule. For a GitHub grant they
+  are the GitHub hosts. On an `own_ip` box, list them in
+  `network.egress.allow_dns_hosts` or name the service in `uses`.
+  Otherwise the box fails with exit code 3, and the error lists the
+  missing hosts. A `host_ip` box with no `egress` reaches every host, so
+  it passes this check.
+- A box with a grant needs a VM-backed host, as [`uses`](#uses) says.
+
 ### `[box_types.<name>]` - Define your own box types {#box-types}
 
-A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session`, `task` and `box`, the type of a `[boxes.<name>]` entry that sets no `type`. A project defines its own types in
-`[box_types.<name>]`. [Box types](../guide/box-types.md) walks through one.
+A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session`, `task` and `box`. A project defines its own types in
+`[box_types.<name>]`. [Box types](../how-to/box-types.md) walks through one.
 
 ```toml
 [box_types.ci]
@@ -736,8 +879,8 @@ type's built-in root decides which type noun reaches it:
 
 ### `[outputs.*]` - Artifacts produced by `mip materialize` {#outputs}
 
-Each `[outputs.<name>]` section defines an artifact that can be produced with
-[`mip materialize <name> -o <path>`](./cli-mip.md#materialize).
+Each `[outputs.<name>]` section defines an artifact that
+[`mip materialize <name> -o <path>`](./cli-mip.md#materialize) builds.
 
 ```toml
 [outputs.<name>]
@@ -759,15 +902,15 @@ env_vars = { KEY = "value" }    # oci-image only
 
 #### Fields
 
-- **`type`**: The output kind, either `oci-image` or `raw-file`. Defaults to `oci-image` when omitted.
-- **`packages`**: Packages to include in the materialized output. When omitted or empty, defaults to `["base"]`.
-- **`arch`**: The target architecture of either output type. Common values are `amd64` and `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides it. With neither, Minimal uses the host architecture.
-- **`path`**: _(`raw-file` only)_ Path, relative to the package file tree, of the single file to extract. Required for `raw-file` outputs; supplying it on an `oci-image` output is an error.
-- **`entrypoint`**: _(`oci-image` only)_ OCI image entrypoint. May be a string (`"/app/server"`) or a list (`["/bin/sh", "-c"]`).
-- **`cmd`**: _(`oci-image` only)_ OCI image default command. Same string-or-list shape as `entrypoint`.
-- **`env_vars`**: _(`oci-image` only)_ Environment variables baked into the image as a `KEY = "value"` table.
+- `type` is the output kind, either `oci-image` or `raw-file`. Without it, the output is an `oci-image`.
+- `packages` lists the packages that the output holds. When it is missing or empty, the output holds `["base"]`.
+- `arch` is the target architecture of either output type. Common values are `amd64` and `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides it. With neither, Minimal uses the host architecture.
+- `path` names the one file that a `raw-file` output extracts, relative to the package file tree. A `raw-file` output needs it.
+- `entrypoint` is the entrypoint of an `oci-image` output. It is a string (`"/app/server"`) or a list (`["/bin/sh", "-c"]`).
+- `cmd` is the default command of an `oci-image` output, a string or a list as for `entrypoint`.
+- `env_vars` is a `KEY = "value"` table of environment variables that an `oci-image` output holds.
 
-Setting an `oci-image`-only field (`entrypoint`, `cmd`, `env_vars`) on a `raw-file` output, or setting `path` on an `oci-image` output, is rejected when the `minimal.toml` is parsed.
+`mip` refuses an `oci-image` field (`entrypoint`, `cmd`, `env_vars`) on a `raw-file` output, and `path` on an `oci-image` output, when it reads `minimal.toml`.
 
 #### Examples
 
@@ -803,8 +946,8 @@ Override the architecture at the command line:
 mip materialize app --arch amd64 -o ./app-amd64.tar
 ```
 
-A `raw-file` output extracts a single file from a package. Here the kernel
-`Image` is pulled out of the `virtio-kernel-raw` package:
+A `raw-file` output extracts a single file from a package. This one extracts
+the kernel `Image` from the `virtio-kernel-raw` package:
 
 ```toml
 [outputs.virtio-kernel]
@@ -839,7 +982,7 @@ bash = "echo %{greeting}"  # `hi`, or `bye` with `--greeting bye`
 
 ```toml
 [cache]
-index_source = "auto"  # optional: "auto" (default), "pinned", or "root"
+index_source = "auto"  # optional: "auto" (default), "pinned", "root", or "closure"
 fetch_retries = 2      # optional: retry count for remote fetches
 ```
 
@@ -855,14 +998,13 @@ Minimal holds is older than `minimum_version`.
 
 ### Legacy tables {#legacy}
 
-Release 0.8 reads these older spellings, each as its new place. Each
-time Minimal reads one, it prints a hint that names the change to make.
-Release 0.9.0 and later refuse each of them with exit code 3 and the same
-hint.
+Minimal reads these older spellings, each as its new place. Each time
+Minimal reads one, it prints a hint that names the change to make.
 
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
+| `profile` under `[defaults]` | no `profile`: list its packages in `packages`, as the paragraph below this table says |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
@@ -879,7 +1021,7 @@ such as `A-B`, fails as the same name in `env_vars` fails. Rename the
 variable to a POSIX-shaped name, such as `A_B`. Then update each script
 and file that reads the old name.
 
-Profiles were removed. A start or `min box spec` of an entry fails with
-exit code 3 when a table that the entry takes its settings from sets
-`profile`. List the packages a box needs in `packages` instead.
+`profile` is deprecated. A box still starts from a table that sets
+`profile`, and loading the file prints a warning that names the table. List
+the packages a box needs in `packages` instead.
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.
