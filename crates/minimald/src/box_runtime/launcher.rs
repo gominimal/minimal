@@ -840,6 +840,34 @@ pub(crate) const ATTACH_ENV_FISH: &str =
 pub(crate) const ATTACH_ENV_JSON: &str =
     constcat::concat!(SESSION_HOME_ROOT, "/", ATTACH_ENV_JSON_REL);
 
+/// The variables of the login shell's prompt and banner, each with the
+/// value the daemon gives it: the layout's default `PS1`
+/// ([`sandbox::SESSION_PS1`]) and the [`BASELINE_PROMPT_COMMAND`] that
+/// prints the banner. A program the entry names on the box's terminal
+/// starts without these values, so a shell it runs shows its own prompt
+/// (BOX-245). A `PS1` or `PROMPT_COMMAND` the configured `env_vars` set
+/// is not the daemon's and reaches the program.
+pub(super) const PROMPT_VARS: &[(&str, &str)] = &[
+    ("PS1", sandbox::SESSION_PS1),
+    ("PROMPT_COMMAND", BASELINE_PROMPT_COMMAND),
+];
+
+/// The variables a launch of `entrypoint` starts it without while they
+/// hold the daemon's value. A program the entry names on the box's terminal
+/// (BOX-160) brings its own prompt, such as `bash --noprofile -l`: the
+/// box's default prompt and banner are the login shell's, so it starts
+/// without [`PROMPT_VARS`]. The login shell and a run's program on pipes
+/// start with every variable.
+pub(super) fn withheld_vars(
+    entrypoint: &LaunchEntrypoint,
+    on_pipes: bool,
+) -> &'static [(&'static str, &'static str)] {
+    match entrypoint {
+        LaunchEntrypoint::Argv { .. } if !on_pipes => PROMPT_VARS,
+        LaunchEntrypoint::Argv { .. } | LaunchEntrypoint::Shell => &[],
+    }
+}
+
 /// The baseline shell's per-prompt wiring, in two halves.
 ///
 /// Trigger half of the launcher-baseline orientation banner: evaluates the
@@ -1979,6 +2007,7 @@ impl BoxLauncher for SandboxLauncher {
             if matches!(entrypoint, LaunchEntrypoint::Argv { .. }) {
                 container.run_program_under_init();
             }
+            container.withhold_env(withheld_vars(&entrypoint, on_pipes));
             // A launch minted only for hooks holds its shell at the gate: the
             // hooks need the box, not the shell, and the shell's startup —
             // the user's rc files and prompt commands — must not run ahead of
@@ -2096,9 +2125,10 @@ impl BoxLauncher for SandboxLauncher {
                 }
                     command
                 }
-                // The argv runs in the same environment the shell gets.
-                // `SHELL` and `PS1` stay as composed: no shell of the
-                // daemon's choosing runs here for them to describe.
+                // The argv runs in the same environment the shell gets,
+                // but for [`PROMPT_VARS`] on a terminal. `SHELL` stays as
+                // composed: no shell of the daemon's choosing runs here for
+                // it to describe.
                 LaunchEntrypoint::Argv { program, args } => {
                     let mut command = env
                         .command(&container, program, args.iter().map(String::as_str))

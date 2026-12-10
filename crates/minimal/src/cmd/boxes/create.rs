@@ -869,26 +869,20 @@ impl std::fmt::Display for EntryVerbRefusal {
                 let key = self.facts.run_key.unwrap_or_default();
                 write!(
                     f,
-                    "Cannot start {entry}. `{table}` in {file} sets `{key}`, a run command. \
-                     {command} starts only an entry with no run command."
+                    "Cannot start {entry}. `{table}` in {file} sets `{key}`, a run command, \
+                     and no terminal. {command} starts an entry with a run command only with \
+                     `pty_enabled = true`, and runs the command on the terminal."
                 )?;
-                // A start needs `pty_enabled = true` too, so the remedy names
-                // that edit when the entry lacks it, and none when a type
-                // of the chain fixes it.
-                match (&self.facts.pty_type, self.facts.attributes.pty_enabled) {
+                // The remedy is the run when a run admits the entry, else the
+                // terminal, unless a type of the chain fixes `pty_enabled`.
+                match &self.facts.pty_type {
                     _ if self.other_fits => write!(f, " Run min box run {entry} to run it."),
-                    (_, Some(true)) => write!(f, " Remove `{key}` from `{table}`."),
-                    (Some(box_type), _) => write!(
+                    Some(box_type) => write!(
                         f,
-                        " Its type `{box_type}` allows only `pty_enabled = false`. \
-                         {command} starts only an entry with `pty_enabled = true`.",
+                        " Its type `{box_type}` allows only `pty_enabled = false`.",
                         box_type = printable(box_type),
                     ),
-                    (None, _) => write!(
-                        f,
-                        " Remove `{key}` from `{table}`, and set `pty_enabled = true` in \
-                         `{table}`."
-                    ),
+                    None => write!(f, " Set `pty_enabled = true` in `{table}`."),
                 }
             }
             VerbMismatch::NoTerminal => {
@@ -3063,19 +3057,20 @@ fn project_egress_from(
         Err(_) if !declares_network(&file, &entries) => return Ok(ProjectEgress::default()),
         Err(undecided) => return Err(undecided),
     };
-    entry_egress_refusing_task_keys(&file, entry, network)
+    entry_egress_refusing_task_keys(bytes, &file, entry, network)
 }
 
 /// [`entry_egress`], after the refusals of the keys a task box does not
-/// apply, for an entry that sets a run command. This read is interim
-/// (BCLI-090): it goes with [`refuse_unapplied_task_network`] and
-/// [`refuse_task_type_env`].
+/// apply, for an entry that runs its command on pipes, as a task box does
+/// ([`runs_command_on_pipes`]). This read is interim (BCLI-090): it goes
+/// with [`refuse_unapplied_task_network`] and [`refuse_task_type_env`].
 fn entry_egress_refusing_task_keys(
+    bytes: &[u8],
     file: &toml::Table,
     entry: mfile::entry::BoxEntry,
     network: Option<crate::CliNetworkMode>,
 ) -> anyhow::Result<ProjectEgress> {
-    if entry.sets_run_command() {
+    if runs_command_on_pipes(bytes, &entry) {
         refuse_unapplied_task_network(file, &entry, network)?;
         refuse_task_type_env(file, &entry)?;
     }
@@ -3225,6 +3220,7 @@ pub(crate) fn refuse_run_lifetime(
                 type_chain: &expanded.type_chain,
             },
             run: Some(Vec::new()),
+            terminal: false,
         },
         mfile::spec::SpecFlags::default(),
     );
@@ -3319,10 +3315,10 @@ pub(crate) fn refuse_run_lifetime(
         let except = (*table_name == layer).then_some(key);
         !writes_other_lifetime(table, except)
     });
-    // A start admits an entry with no run command and `pty_enabled = true`
-    // (BOX-160). The run command is the entry's own action key, and its own
-    // table ranks above every other layer, so the two edits there admit a
-    // start, unless a type of the chain fixes `pty_enabled`.
+    // A start admits an entry with `pty_enabled = true`, and runs its run
+    // command on the terminal (BOX-160). The entry's own table ranks above
+    // every other layer, so that edit there admits a start, unless a type of
+    // the chain fixes `pty_enabled`.
     let start_hint = entry.run_command_key().filter(|_| {
         crate::loadouts::entry_verb_facts(Some(&bytes), &entry)
             .is_ok_and(|facts| facts.pty_type.is_none())
@@ -3357,11 +3353,30 @@ pub(crate) fn refuse_run_lifetime(
 const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
 
 /// Whether a box of `entry` applies the `network.bep` its layers set. An
-/// entry that sets a run command does not: [`TASK_NETWORK_KEYS`] leaves `bep` out. A
-/// refusal about the proxy settings then names no table to set them in.
-/// Interim, as that list is.
-pub(crate) fn applies_network_bep(entry: &mfile::entry::BoxEntry) -> bool {
-    !entry.sets_run_command()
+/// entry that runs its command on pipes does not ([`runs_command_on_pipes`]):
+/// [`TASK_NETWORK_KEYS`] leaves `bep` out. A refusal about the proxy
+/// settings then names no table to set them in. Interim, as that list is.
+pub(crate) fn applies_network_bep(bytes: &[u8], entry: &mfile::entry::BoxEntry) -> bool {
+    !runs_command_on_pipes(bytes, entry)
+}
+
+/// Whether a box of `entry`, in the `minimal.toml` whose bytes are `bytes`,
+/// runs its run command on pipes, as a run's box does: the entry's own table
+/// sets a run command, and the entry has no terminal (BOX-160). An entry
+/// with a run command and `pty_enabled = true` is a start's: its box runs
+/// the command on its terminal, and takes a session box's settings. An entry
+/// whose terminal cannot be read is taken to have none, as a run reads it.
+pub(crate) fn runs_command_on_pipes(bytes: &[u8], entry: &mfile::entry::BoxEntry) -> bool {
+    entry.sets_run_command() && !runs_command_on_terminal(bytes, entry)
+}
+
+/// Whether a box of `entry` runs its run command on its terminal: the
+/// entry's own table sets a run command and the entry has
+/// `pty_enabled = true` (BOX-160). A start creates such a box.
+pub(crate) fn runs_command_on_terminal(bytes: &[u8], entry: &mfile::entry::BoxEntry) -> bool {
+    entry.sets_run_command()
+        && crate::loadouts::entry_verb_facts(Some(bytes), entry)
+            .is_ok_and(|facts| facts.attributes.pty_enabled == Some(true))
 }
 
 /// A `network` key that a task's own layers declare and that a task box
@@ -4178,15 +4193,16 @@ pub(crate) fn box_entry(
             .transpose()
             .map_err(format_error)?;
     }
-    // A task-rooted entry, and an entry that sets a run command, send no
-    // `env_vars` or `patches`: the run stages the task's own variables for
+    // A task-rooted entry, and an entry that runs its command on pipes
+    // ([`runs_command_on_pipes`]), send no `env_vars` or `patches`: the run
+    // stages the task's own variables for
     // the box's first process, and the box host mounts the task's own
     // `patch` table, read from its entry table, for that process. Sending
     // the expansion's too would apply the entry's twice. The values of
     // `[defaults]` and `[defaults.task]` do not reach the task box, which
     // gominimal/minimal#3266 tracks. A project type's are refused at the run
     // (`refuse_task_type_env`).
-    if entry.root != Some(boxes::TASK_BOX_TYPE) && !entry.sets_run_command() {
+    if entry.root != Some(boxes::TASK_BOX_TYPE) && !runs_command_on_pipes(bytes, &entry) {
         wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
         wire.patches = list(spec, "patches").map_err(format_error)?;
     }
@@ -4203,7 +4219,7 @@ pub(crate) fn box_entry(
         .map(|(box_type, _)| box_type.clone())
         .collect();
     let secrets_table = secrets_table(&full.report, &entry, bytes);
-    let network_bep_table = applies_network_bep(&entry).then(|| {
+    let network_bep_table = applies_network_bep(bytes, &entry).then(|| {
         crate::cmd::box_spec::setting_table(&full.report, &entry, "network.bep", "network.bep")
     });
     Ok(BoxEntryExpansion {
@@ -6443,6 +6459,7 @@ pub(crate) fn task_box_spec_from(
             entry: task,
             settings,
             run: Some(command.argv.clone()),
+            terminal: false,
         },
         flags,
     );
@@ -6588,6 +6605,54 @@ fn until_stopped_run_refusal(
     .into()
 }
 
+/// The command a start's box of the entry `name`, in the project at `dir`,
+/// runs on its terminal as its first process (BOX-160): the argv of the
+/// run command the entry's own table sets, resolved as a run resolves a
+/// task's with no arguments, when the entry has a terminal
+/// ([`runs_command_on_terminal`]). `None` for an entry with no run command
+/// or no terminal, and when the project has no `minimal.toml` or declares
+/// no entry `name`: the box then runs its login shell.
+///
+/// # Errors
+///
+/// An invalid `minimal.toml` (exit 3), and the refusals of a run command
+/// that does not resolve ([`crate::task::entry_run_command`]).
+fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(bytes) = project_file_bytes(dir)? else {
+        return Ok(None);
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
+        return Ok(None);
+    };
+    if !runs_command_on_terminal(&bytes, &entry) {
+        return Ok(None);
+    }
+    // Only the action keys are read as a task's: a session entry's other
+    // keys, such as its `patches` list, are not a task's settings.
+    let action: toml::Table = entry
+        .body
+        .iter()
+        .filter(|(key, _)| mfile::TaskAction::KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let declared: mfile::Task =
+        toml::Value::Table(action)
+            .try_into()
+            .map_err(|error: toml::de::Error| ProjectFileInvalid {
+                error: mfile::Error::Format(error),
+            })?;
+    let command = crate::task::entry_run_command(name, &declared)?;
+    tracing::info!(
+        entry = name,
+        program = command.argv.first().map_or("", String::as_str),
+        arg_count = command.argv.len().saturating_sub(1),
+        "the start's box runs the entry's run command on its terminal"
+    );
+    Ok(Some(command.argv))
+}
+
 /// [`stamp_session_spec_as`] over the loadouts the create selected, so the
 /// stored spec is the whole expansion, the loadout layer included
 /// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
@@ -6631,6 +6696,12 @@ pub(crate) fn stamp_session_spec_with(
             request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
         }
     } else {
+        // BOX-160: a start's entry that sets a run command has a terminal,
+        // and its box runs the command on that terminal as its first process.
+        let terminal_run = match &expanded {
+            Some(expanded) => terminal_run_command(dir, &expanded.wire.name)?,
+            None => None,
+        };
         let mut spec = match &expanded {
             Some(expanded) => mfile::spec::BoxSpec::from_entry(
                 mfile::spec::EntrySource {
@@ -6640,6 +6711,8 @@ pub(crate) fn stamp_session_spec_with(
                         report: &expanded.report,
                         type_chain: &expanded.type_chain,
                     },
+                    terminal: terminal_run.is_some(),
+                    run: terminal_run,
                     ..mfile::spec::EntrySource::default()
                 },
                 flags,
