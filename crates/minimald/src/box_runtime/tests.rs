@@ -2539,18 +2539,19 @@ async fn a_terminal_program_that_exits_before_the_loop_reads_keeps_its_output() 
 
 /// BOX-245: at the reap the host waits for the binding's mailbox instead of
 /// shedding a binding that is only behind. The mailbox has the production
-/// size (four messages) and is full when the program, which prints 40 KiB
-/// (more than four of the host's 8 KiB reads) and exits, is reaped; nothing
-/// reads the mailbox until after the reap. What was queued, then every byte
-/// the program printed, then the end reach it, in that order. Negative
-/// control: with the reap's sends made `try_send` again, the first finds the
-/// mailbox full, the binding is shed, and neither the bytes nor the end
-/// arrive.
+/// size (four messages) and is full when the program, which prints 12 KiB
+/// (more than one of the host's 8 KiB reads, and less than a pty holds
+/// unread, about 17 KiB on Linux 7.3, so the program exits before the loop
+/// reads) and exits, is reaped; nothing reads the mailbox until after the
+/// reap. What was queued, then every byte the program printed, then the end
+/// reach it, in that order. Negative control: with the reap's sends made
+/// `try_send` again, the first finds the mailbox full, and neither the bytes
+/// nor the end arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reap_hands_a_full_binding_every_byte_then_the_end() {
     use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
 
-    const PRINTED: usize = 40 * 1024;
+    const PRINTED: usize = 12 * 1024;
     let stored = StoredBox::new();
     let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
     spec.pty_enabled = true;
