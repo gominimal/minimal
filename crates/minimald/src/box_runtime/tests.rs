@@ -9796,13 +9796,18 @@ fn on_pipes_launcher(script: &str) -> MockLauncher {
 /// [`pipes::FIRST_RELAY_WAIT`] on a loaded machine. They do not use up the
 /// run's hold: it counts from the program's release, so the run that takes
 /// the streams right after the release gets every byte and the exit code.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_slow_launch_leaves_the_run_its_hold_from_the_program_s_release() {
     let stored = StoredBox::new();
-    let launcher = on_pipes_launcher("echo late-out; echo late-err >&2; exit 3");
-    let (host, handle) = Host::build(launcher, stored.params())
+    let mark = stored._tmp.path().join("done");
+    let script = format!(
+        "echo late-out; echo late-err >&2; : > '{}'; exit 3",
+        mark.display()
+    );
+    let (host, handle) = Host::build(on_pipes_launcher(&script), stored.params())
         .await
         .expect("failed to build host");
+    await_entrypoint_gone(&mark);
     let task = crate::traced::spawn(host.run());
 
     // The launch is still at its records and its cohort.
@@ -9850,13 +9855,18 @@ async fn a_slow_launch_leaves_the_run_its_hold_from_the_program_s_release() {
 /// longer than [`pipes::FIRST_RELAY_WAIT`] too. The launch's word that its
 /// run takes the streams next holds the output until the run does, so the
 /// run gets every byte and the exit code however long the writes took.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn the_run_s_ask_holds_the_output_past_the_launch_s_last_writes() {
     let stored = StoredBox::new();
-    let launcher = on_pipes_launcher("echo ask-out; echo ask-err >&2; exit 4");
-    let (host, handle) = Host::build(launcher, stored.params())
+    let mark = stored._tmp.path().join("done");
+    let script = format!(
+        "echo ask-out; echo ask-err >&2; : > '{}'; exit 4",
+        mark.display()
+    );
+    let (host, handle) = Host::build(on_pipes_launcher(&script), stored.params())
         .await
         .expect("failed to build host");
+    await_entrypoint_gone(&mark);
     let task = crate::traced::spawn(host.run());
 
     handle
@@ -9900,6 +9910,50 @@ async fn the_run_s_ask_holds_the_output_past_the_launch_s_last_writes() {
     assert_eq!(exit.code, 4, "the entrypoint's own exit code");
 }
 
+/// Captures this thread's log from the moment it is called, as a daemon
+/// log keeps it, so a test can read the hold's lines. On the paused clock
+/// the host's loop runs on this thread.
+fn capture_log() -> (LogCapture, tracing::subscriber::DefaultGuard) {
+    let log = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (log, guard)
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    /// The captured lines that say the hold ran out.
+    fn hold_lapses(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains("before the hold ended"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
 /// Blocks, in real time, until the entrypoint touched `mark` as its last
 /// step before it exits, and a little longer, so a test on the paused clock
 /// starts the host loop with the entrypoint already gone: the clock jumps
@@ -9923,6 +9977,7 @@ fn await_entrypoint_gone(mark: &std::path::Path) {
 #[tokio::test(start_paused = true)]
 async fn a_host_no_launch_releases_lets_go_of_its_output_at_the_release_bound() {
     let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
     let mark = stored._tmp.path().join("done");
     let script = format!("echo unclaimed; : > '{}'; exit 0", mark.display());
     let built = tokio::time::Instant::now();
@@ -9944,6 +9999,14 @@ async fn a_host_no_launch_releases_lets_go_of_its_output_at_the_release_bound() 
     );
     assert_eq!(exit.code, 0, "the entrypoint's own exit code");
     stored.await_log("unclaimed").await;
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1
+            && lapses[0].contains("WARN")
+            && lapses[0].contains("the build")
+            && lapses[0].contains("since_build_secs=60"),
+        "one warning says the hold ran out 60 s after the build: {lapses:?}"
+    );
     assert!(
         matches!(
             handle.take_entrypoint_io().await,
@@ -9999,6 +10062,7 @@ async fn a_released_host_no_run_takes_lets_go_after_the_first_relay_wait() {
 #[tokio::test(start_paused = true)]
 async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
     let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
     let mark = stored._tmp.path().join("done");
     let script = format!("echo unrun; : > '{}'; exit 0", mark.display());
     let (host, handle) = Host::build(on_pipes_launcher(&script), stored.params())
@@ -10028,6 +10092,11 @@ async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
     );
     assert_eq!(exit.code, 0, "the entrypoint's own exit code");
     stored.await_log("unrun").await;
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1 && lapses[0].contains("WARN") && lapses[0].contains("the run's ask"),
+        "one warning says the hold ran out counting from the run's ask: {lapses:?}"
+    );
 }
 
 /// BOX-155: the box's output is in its log from the start, with no client

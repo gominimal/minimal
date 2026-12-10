@@ -98,6 +98,15 @@ pub(super) struct HostPipes {
     relay: Option<PipeRelay>,
     /// Until when the host holds the output for the first run.
     pub(super) first_relay_deadline: Option<tokio::time::Instant>,
+    /// When the hold started (the build), and when the launch released the
+    /// program and said its run comes, for the line that says which of
+    /// them the hold ran out after.
+    built: tokio::time::Instant,
+    released: Option<tokio::time::Instant>,
+    asked: Option<tokio::time::Instant>,
+    /// Whether a run took the streams, and whether the hold ran out.
+    taken: bool,
+    missed: bool,
 }
 
 impl HostPipes {
@@ -118,6 +127,11 @@ impl HostPipes {
             stdout_eof: false,
             relay: None,
             first_relay_deadline: Some(tokio::time::Instant::now() + RELEASE_WAIT),
+            built: tokio::time::Instant::now(),
+            released: None,
+            asked: None,
+            taken: false,
+            missed: false,
         })
     }
 
@@ -156,6 +170,7 @@ impl HostPipes {
     /// [`FIRST_RELAY_WAIT`] from now. A hold that already ended stays
     /// ended.
     pub(super) fn restart_hold(&mut self) {
+        self.released = Some(tokio::time::Instant::now());
         if let Some(deadline) = self.first_relay_deadline.as_mut() {
             *deadline = tokio::time::Instant::now() + FIRST_RELAY_WAIT;
         }
@@ -165,6 +180,7 @@ impl HostPipes {
     /// next: the hold lasts until it does, at most [`RUN_WAIT`] from now. A
     /// hold that already ended stays ended.
     pub(super) fn hold_for_run(&mut self) {
+        self.asked = Some(tokio::time::Instant::now());
         if let Some(deadline) = self.first_relay_deadline.as_mut() {
             *deadline = tokio::time::Instant::now() + RUN_WAIT;
         }
@@ -175,12 +191,50 @@ impl HostPipes {
     /// can write now.
     pub(super) fn first_relay_missed(&mut self, session: &str) {
         self.first_relay_deadline = None;
+        self.missed = true;
         if self.relay.is_none() {
             self.stdin = None;
-            tracing::info!(
+            // At warn, so a daemon log that keeps only warnings still says
+            // which point of the launch the hold counted from.
+            tracing::warn!(
                 session,
-                "no task run took the entrypoint's streams; its output goes to the box log only"
+                hold_from = self.hold_from(),
+                since_build_secs = secs_since(self.built),
+                since_release_secs = ?self.released.map(secs_since),
+                since_ask_secs = ?self.asked.map(secs_since),
+                "no task run took the entrypoint's streams before the hold ended; its output \
+                 goes to the box log only"
             );
+        }
+    }
+
+    /// Says, once the host ends, that it ends with its output still held
+    /// and no run took the streams, so the hold did not run out: a kill
+    /// ended it, or the process ended while the launch had not released
+    /// it. A run that asks for the streams after this finds the host gone.
+    pub(super) fn note_end_untaken(&self, session: &str, requested: bool) {
+        if self.taken || self.missed {
+            return;
+        }
+        tracing::warn!(
+            session,
+            requested,
+            hold_from = self.hold_from(),
+            since_build_secs = secs_since(self.built),
+            since_release_secs = ?self.released.map(secs_since),
+            since_ask_secs = ?self.asked.map(secs_since),
+            "the box's host ends before any task run took the entrypoint's streams"
+        );
+    }
+
+    /// The point of the launch the hold counts from now.
+    fn hold_from(&self) -> &'static str {
+        if self.asked.is_some() {
+            "the run's ask"
+        } else if self.released.is_some() {
+            "the program's release"
+        } else {
+            "the build"
         }
     }
 
@@ -203,6 +257,7 @@ impl HostPipes {
             stderr: stderr_tx,
         });
         self.first_relay_deadline = None;
+        self.taken = true;
         EntrypointIoTake::Taken(EntrypointIo {
             stdin: self.stdin.take(),
             stdout,
@@ -272,6 +327,11 @@ impl HostPipes {
         self.relay = None;
         self.stdin = None;
     }
+}
+
+/// Seconds since `then`, for the hold's log lines.
+fn secs_since(then: tokio::time::Instant) -> f64 {
+    then.elapsed().as_secs_f64()
 }
 
 /// Waits until `fd` is readable and reads one chunk from it. `Ok` with no

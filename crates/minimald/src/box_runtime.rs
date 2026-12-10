@@ -1848,6 +1848,10 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         if matches!(&result, Ok(exit) if !exit.requested) {
             self.hold_output_after_exit().await;
         }
+        if let Some(pipes) = self.pipes.as_ref() {
+            let requested = result.as_ref().is_ok_and(|exit| exit.requested);
+            pipes.note_end_untaken(&self.session_name, requested);
+        }
 
         // What the entrypoint wrote before it ended and the host did not
         // read yet, to the log and to the run. Then the run's streams end.
