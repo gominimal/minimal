@@ -2,7 +2,7 @@
 //! shape with its next steps, dim secondary text, and the note that prints
 //! at most once a day for a project.
 //!
-//! The rules are the style guide's, `docs/internal/cli-output.md`. This
+//! The rules are the style guide's, `docs/reference/cli-output.md`. This
 //! module is human text only. It never writes stdout, so a value a command
 //! prints there for a script stays as it is, and the `-o json`, `-o jsonl`
 //! and `-o yaml` paths never call it: their objects and their error object
