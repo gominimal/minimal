@@ -192,7 +192,7 @@ large sparse file. The copy commands below keep it sparse.
 4. Run the install command for your platform, with `--skip-state-archive`:
 
    ```shell
-   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --skip-state-archive
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview | sh -s -- --skip-state-archive
    ```
 
 ## Go back to 0.7
@@ -248,7 +248,7 @@ lost when you go back.
    0.7 release that you had:
 
    ```shell
-   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <0.7.x>
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview | sh -s -- --version <0.7.x>
    ```
 
    When the state directory holds state from 0.8 or later, the installer
@@ -260,10 +260,10 @@ lost when you go back.
    command in step 3. When more than one copy is there, the installer says
    how many others there are.
 
-   Only an installer from 0.8.0 on makes this check. The `stable` and
+   Only an installer from 0.8.0 on makes this check. The `preview` and
    `unstable` URLs are channels, and each channel serves the installer of
    the release that is on it. When you ran a development build, use
-   `unstable` in place of `stable` in the command above.
+   `unstable` in place of `preview` in the command above.
 
    An install or an uninstall by an installer from 0.8.0 on leaves a file
    named `state-version` in the state directory. That file says that 0.8 or
@@ -308,10 +308,11 @@ them again. Do not create or remove a box on 0.7 before you do these steps.
    When you know your version, pass it with `--version`:
 
    ```shell
-   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <version>
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview | sh -s -- --version <version>
    ```
 
-   For a development build, use `unstable` in place of `stable`.
+   For an install from `stable`, use `stable` in place of `preview`. For a
+   development build, use `unstable`.
 
 4. Replace the DNS service that 0.7 installed:
 

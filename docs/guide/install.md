@@ -7,6 +7,11 @@ description: Install Minimal on Linux with an x86_64 or aarch64 processor, or on
 After the install, run `min auth login`, then run `min` in a project directory.
 [Get started](./getting-started.md) has the steps.
 
+The commands on this page install from the `preview` channel, which has the
+newest release line. The `stable` channel has the line before it and gets
+only fixes. To install from `stable`, use `go.minimal.dev/stable/docs` in
+place of `go.minimal.dev/preview/docs`.
+
 ## Linux
 
 ### Requirements
@@ -19,7 +24,7 @@ After the install, run `min auth login`, then run `min` in a project directory.
 ### Install
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview/docs | sh
 ```
 
 ### Check the install
@@ -45,7 +50,7 @@ Hypervisor.framework.
 ### Install
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview/docs | sh
 ```
 
 ### Check the install
@@ -81,7 +86,7 @@ A scripted upgrade can skip the question. Set `MINIMAL_INSTALL_FORCE_STOP=1`,
 or give the installer the flag:
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --force-stop
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview | sh -s -- --force-stop
 ```
 
 The installer ends on a short summary of what it did. To see each file it
@@ -102,11 +107,11 @@ how to go back to 0.7 with your boxes.
 
 Run the uninstall from the channel that you installed from. Each channel
 serves the installer of the release that is on it, and an installer from 0.7
-cannot stop a daemon from 0.8 or later. For a development build, use
-`unstable` in place of `stable`.
+cannot stop a daemon from 0.8 or later. For an install from `stable`, use
+`stable` in place of `preview`. For a development build, use `unstable`.
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --uninstall
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview | sh -s -- --uninstall
 ```
 
 This removes every file a previous install placed, including the shell
