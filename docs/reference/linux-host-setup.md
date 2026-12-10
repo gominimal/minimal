@@ -1,6 +1,6 @@
 ---
 title: Linux host setup
-description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, and the sysctls and AppArmor profile that grant it on Ubuntu 24.04+."
+description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, the sysctls and AppArmor profile that grant it on Ubuntu 24.04+, and the open-file limit a box needs."
 ---
 
 # Linux host setup
@@ -115,3 +115,31 @@ namespaces enabled. Debian-derived kernels that carry
 `kernel.unprivileged_userns_clone` need it set to `1` too. The daemon
 does not check that key. The create succeeds, and the box then fails
 at attach with the `uid_map` error above.
+
+## Hard open-file limit above 1048576
+
+A box does not start when the daemon's hard open-file limit is above
+1048576 and the sandbox has to mark open descriptors close-on-exec one
+number at a time. The sandbox does that only when the kernel refuses
+`close_range` and `/proc/self/fd` cannot be read, so most hosts never
+reach this check. A service manager that starts the daemon with
+`LimitNOFILE=infinity` gives it a hard limit near 2^30.
+
+The box's first process exits with status 127 and writes this line to
+stderr. `<message>` is the C library's text for `EOVERFLOW`:
+
+```
+minimal: sandbox: marking inherited descriptors close-on-exec failed: <message> (os error 75): the daemon's hard open-file limit is above 1048576. On this host, a box starts only when that limit is at most 1048576. Stop the daemon with `min host stop <host>`, which stops each running box first. `min host list` names the host. Then lower both limits in the shell you run min from: ulimit -Sn 1048576 && ulimit -Hn 1048576. The next min command starts the daemon with them. A daemon that a service unit starts takes LimitNOFILE=1048576 in that unit instead.
+```
+
+A running daemon keeps the limits it started with, so stop it before you
+lower them. Lower the soft limit first, because a shell refuses a hard
+limit below its soft limit:
+
+```console
+$ min host stop <host>
+$ ulimit -Sn 1048576 && ulimit -Hn 1048576
+```
+
+For a daemon that a service unit starts, set `LimitNOFILE=1048576` in that
+unit.

@@ -93,16 +93,22 @@ The installer ends on a short summary of what it did. To see each file it
 installed and where it keeps its install record, give it `-v`. `--help`
 lists every option.
 
-To upgrade a 0.7 install to 0.8, read
-[Upgrade from 0.7](./upgrade-from-0-7.md) first. 0.7 cannot read the box
-state that 0.8 writes. That page says how to go back to 0.7 with your boxes.
+An upgrade from 0.8 needs only the install command. 0.8 read some older
+spellings with a hint: `[session]`, `[params]`, `vars`, `vars_lenient` and
+`profile`. 0.9 refuses each of them with exit code 3, and the error names the
+change to make.
+[Legacy tables](../reference/minimal-dot-toml.md#legacy) lists them.
+
+To upgrade a 0.7 install, read [Upgrade from 0.7](./upgrade-from-0-7.md)
+first. 0.7 cannot read the box state that 0.8 and later write. That page says
+how to go back to 0.7 with your boxes.
 
 ## Uninstall
 
 Run the uninstall from the channel that you installed from. Each channel
 serves the installer of the release that is on it, and an installer from 0.7
-cannot stop a 0.8 daemon. For an install from `stable`, use `stable` in
-place of `preview`. For a development build, use `unstable`.
+cannot stop a daemon from 0.8 or later. For an install from `stable`, use
+`stable` in place of `preview`. For a development build, use `unstable`.
 
 ```shell
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview | sh -s -- --uninstall

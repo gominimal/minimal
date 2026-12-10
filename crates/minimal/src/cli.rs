@@ -2901,8 +2901,8 @@ pub enum Provider {
     /// /dev/kvm opens).
     LocalMinvmd,
     /// The old name of `local`.
-    // BCLI-046: read as `local` for one release, with a hint on stderr
-    // after the command ends.
+    // BCLI-046: read as `local`, with a hint on stderr after the command
+    // ends.
     #[value(hide = true)]
     LocalMinimald,
 }
