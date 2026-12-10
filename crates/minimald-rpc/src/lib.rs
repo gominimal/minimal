@@ -2658,7 +2658,7 @@ pub struct HeldNameRefusal {
 /// requested name or a rename's new name for a naming rule (BOX-007):
 /// not one DNS label, reserved, or of box-id form. The reply's text is
 /// [`boxes::box_name::NameRuleRefusal`]'s.
-pub const NAME_RULE_EXIT_CODE: u8 = 3;
+pub const NAME_RULE_EXIT_CODE: u8 = 2;
 
 /// The exit code of a [`RenameSession`] refusal, read from the reply's
 /// error: [`NAME_RULE_EXIT_CODE`] for a name that breaks a naming rule,

@@ -5,12 +5,11 @@ name: docs-hotfix
 # correction live between releases.
 #
 # Mechanism: the webapp's deploy-time sync (gominimal/webapp
-# deploy-cloudrun.yml, restored in gominimal/webapp#489) resolves the docs sha
-# in priority order MINIMAL_DOCS_SHA -> stable channel -> unstable channel ->
-# main. A `reference-docs-promoted` repository_dispatch sets MINIMAL_DOCS_SHA
-# from client_payload.sha, so this workflow pins that deploy to the given sha
-# and syncs the allow-listed doc sections (reference/, concepts/, guide->start/)
-# at it.
+# deploy-cloudrun.yml) builds the docs of each channel from that channel's
+# pointer. A `reference-docs-promoted` repository_dispatch with
+# client_payload.pin set pins the docs of the channel in
+# client_payload.channel to client_payload.sha for that one deploy. A
+# promotion sends no pin, so it only triggers a rebuild from the pointers.
 #
 # Scope / durability: this triggers ONE webapp deploy at the chosen sha. A later
 # webapp deploy that is not driven by this dispatch falls back to the channel
@@ -25,6 +24,14 @@ on:
                 required: false
                 type: string
                 default: ""
+            channel:
+                description: "Channel whose docs to pin to the sha"
+                required: true
+                default: "preview"
+                type: choice
+                options:
+                    - preview
+                    - stable
 
 permissions:
     contents: read
@@ -85,9 +92,12 @@ jobs:
               env:
                   GH_TOKEN: ${{ steps.webapp-token.outputs.token }}
                   SHA: ${{ steps.resolve.outputs.sha }}
+                  CHANNEL: ${{ inputs.channel }}
               run: |
                   set -euo pipefail
                   gh api repos/gominimal/webapp/dispatches \
                     -f event_type=reference-docs-promoted \
-                    -F "client_payload[sha]=${SHA}"
-                  echo "Dispatched reference-docs-promoted to gominimal/webapp for ${SHA}"
+                    -F "client_payload[sha]=${SHA}" \
+                    -f "client_payload[channel]=${CHANNEL}" \
+                    -F "client_payload[pin]=true"
+                  echo "Dispatched reference-docs-promoted to gominimal/webapp for the ${CHANNEL} docs at ${SHA}"

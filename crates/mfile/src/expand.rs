@@ -2749,6 +2749,26 @@ fn check_layer_vars(
     layer: &toml::Table,
     place: impl Fn() -> (Option<String>, String),
 ) -> Result<(), Error> {
+    // N186: a 0.7 key that a release in the grace window folds keeps the
+    // names it cannot move, and the refusal names that key, where the
+    // person wrote the name ([`crate::legacy::fold_var_keys`]).
+    if let Some((key, name)) = crate::legacy::invalid_legacy_var(layer) {
+        let (table, file) = place();
+        tracing::debug!(
+            rule = "BOX-207",
+            variable = name,
+            key = key,
+            file = %file,
+            "a 0.7 variable key sets a name that is not POSIX-shaped"
+        );
+        return Err(Error::InvalidVarName {
+            name,
+            table,
+            file,
+            key,
+            in_project_file: in_project_file(Some(origin)),
+        });
+    }
     if let Some(key) = RETIRED_VAR_KEYS.iter().find(|k| layer.contains_key(**k)) {
         let (table, file) = place();
         tracing::debug!(
@@ -2780,6 +2800,7 @@ fn check_layer_vars(
             name: name.to_owned(),
             table,
             file,
+            key: ENV_VARS_KEY,
             in_project_file: in_project_file(Some(origin)),
         });
     }
