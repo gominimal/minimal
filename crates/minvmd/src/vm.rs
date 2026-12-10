@@ -70,6 +70,13 @@ pub(crate) const EGRESS_DENY_ALL_OPT_OUT_ENV: &str = "MINVMD_EGRESS_DENY_ALL_OPT
 /// two in step.
 const EGRESS_DENY_ALL_OPT_OUT_TOKEN: &str = "MINIMALD_EGRESS_DENY_ALL_OPT_OUT";
 
+/// The boot token the guest RAM rides to the guest on: the same
+/// [`VmConfig::ram_mib`] handed to libkrun, so the guest daemon reports the
+/// RAM the VM booted with instead of the guest kernel's `MemTotal`, which is
+/// that RAM less what the kernel reserves. Mirrors minimald's
+/// `HANDED_VM_RAM_MIB_TOKEN` — keep the two in step.
+const VM_RAM_MIB_TOKEN: &str = "MINIMALD_VM_RAM_MIB";
+
 /// Kernel command line every microVM boots with: the console the guest's
 /// stdout/stderr reaches the host boot log through, and IPv6 disabled (the v1
 /// network posture is IPv4-only — design §4.2 keeps IPv6 ULA dual-stack as a
@@ -349,11 +356,14 @@ impl VmConfig {
                 .as_deref(),
         );
         let cmdline = with_guest_env(
-            kernel_cmdline(
-                rust_log.as_deref(),
-                node_proxy_port,
-                publish_generation,
-                egress_deny_all_opt_out,
+            with_ram_token(
+                kernel_cmdline(
+                    rust_log.as_deref(),
+                    node_proxy_port,
+                    publish_generation,
+                    egress_deny_all_opt_out,
+                ),
+                self.ram_mib,
             ),
             &guest_env,
         );
@@ -856,6 +866,31 @@ pub(crate) fn egress_deny_all_opt_out_from_env() -> bool {
     )
 }
 
+/// Append the [`VM_RAM_MIB_TOKEN`] carrying `ram_mib` to `base`. A line with
+/// no room for it boots without it, and the guest daemon then reports its
+/// kernel's `MemTotal` instead.
+#[cfg_attr(
+    all(not(minvmd_libkrun), not(test)),
+    expect(
+        dead_code,
+        reason = "used only by the libkrun build; the tests cover it on every target"
+    )
+)]
+fn with_ram_token(base: Cow<'static, str>, ram_mib: u32) -> Cow<'static, str> {
+    match append_tokens(&base, &[format!("{VM_RAM_MIB_TOKEN}={ram_mib}")]) {
+        Ok(line) => Cow::Owned(line),
+        Err(total) => {
+            tracing::warn!(
+                total,
+                budget = BOOT_LINE_BUDGET,
+                "not handing the guest its RAM size: the boot line would pass the budget that \
+                 keeps libkrun's suffix inside the kernel's COMMAND_LINE_SIZE",
+            );
+            base
+        }
+    }
+}
+
 /// Append `tokens` (`KEY=VALUE` boot tokens from [`crate::telemetry::guest_env`],
 /// each built by [`boot_token`]) to `base`, all of them or none: if they
 /// would push the line past [`BOOT_LINE_BUDGET`], the guest boots with
@@ -1241,6 +1276,20 @@ mod tests {
                 "expected an `ipv6.disable=1` boot token, got: {line}"
             );
         }
+    }
+
+    #[test]
+    fn ram_token_hands_the_guest_the_booted_ram() {
+        assert_eq!(
+            with_ram_token(kernel_cmdline(None, None, None, false), 32768),
+            "console=hvc0 ipv6.disable=1 MINIMALD_VM_RAM_MIB=32768"
+        );
+    }
+
+    #[test]
+    fn ram_token_that_would_overflow_the_boot_line_is_dropped() {
+        let base = "d".repeat(BOOT_LINE_BUDGET - 3);
+        assert_eq!(with_ram_token(Cow::Owned(base.clone()), 32768), base);
     }
 
     #[test]
