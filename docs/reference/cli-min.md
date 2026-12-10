@@ -134,9 +134,9 @@ same columns. `-o wide` adds the same columns that it adds to
 `min box list --all -o json` writes, and no host rows.
 
 The footer names the CPU cores and memory that each host's boxes share,
-such as `VM: 2 CPUs, 32 GiB shared`, or `host:` on a native host. A footer
-longer than 80 columns puts each host's resources on a line of their own,
-and so does a listing with more than one VM.
+such as `VM: 2 CPUs, 32 GiB shared`. A native host says `host:`. A footer
+longer than 80 columns puts each host's resources on a line of their own.
+So does a listing with more than one VM.
 
 When the host's own status says that box names do not resolve or open,
 one line on standard error says why, above the list. It names
@@ -606,7 +606,7 @@ started in the current folder.
 The boxes print in groups, one for each project. Each group starts with a
 line that names the project and its root folder. One header row prints
 above the first group, and a blank line separates the groups. The group
-`No project recorded` holds the boxes whose record names no project, such
+`No project recorded` holds the boxes whose record lacks a project, such
 as the boxes of a stopped VM. A footer counts the boxes and the running
 ones, and names the `-o wide` command. The table fits in 80 columns:
 
@@ -621,8 +621,8 @@ webapp  ~/src/webapp
 ```
 
 On a terminal, the project name is bold and its folder dim. A running box
-is green, a stopped box or one that exited 0 is dim, and a box that failed
-is red. Piped, the same words print without the marks and the colour.
+shows green, a stopped box or one that exited 0 shows dim, and a box that
+failed shows red. Piped, the same words print without the marks and the colour.
 `NO_COLOR` keeps the marks and drops the colour.
 
 | Column | Shows |
@@ -813,9 +813,8 @@ min box audit --parent <BOX> [-o jsonl] [--follow]
 Shows what the local Box Egress Proxy recorded for a box. It records each
 request it admitted or refused and each secret it minted for the box. It
 also records the box's revocation. `BOX` is the box's name or id, or
-`self`. A name reads the
-running box of that name, else the newest box created under it, and the
-command prints the id it read on standard error. The proxy keeps its log
+`self`. A name reads the running box of that name, else the newest box
+created under it. The command prints the id it read on standard error. The proxy keeps its log
 apart from the box, so `min box rm` and `min box prune` leave the records,
 and a removed box's records stay readable by its id. Inside a box, `self`
 needs a host enrolled with a Gatehouse. On a host that is not enrolled the
@@ -1458,9 +1457,10 @@ local-minvmd0  local-minvmd · ● running · daemon 0.8.0
 why nothing answers them. `Proxy` names the hostname proxy's address, or
 why it is not serving. `Resources` gives the CPU cores and memory the
 host's boxes share. `Socket` is the socket that `min` reaches the daemon
-on. A line prints only when the host gave its value. `-o json` writes one JSON object with the
-name, provider, state, socket and daemon version, and
-`hostname_proxy_port`, the port that the
+on. A line prints only when the host gave its value.
+
+`-o json` writes one JSON object. It holds the name, provider, state, socket
+and daemon version. It also holds `hostname_proxy_port`, the port that the
 host's daemon serves its hostname proxy on for its boxes. A script that sends
 requests through the proxy reads the port there. It is `null` when the daemon
 is not running, does not answer, or reports no port.
@@ -1640,8 +1640,8 @@ so. A rule in the organization's `/etc/minimal/config.toml` stays.
 On Linux the host keychain is Secret Service. In a session with no Secret
 Service keyring, `min secret set` keeps the value in the
 [encrypted file store](#the-encrypted-file-store-on-linux). It then prints one
-line on standard error that says so, names the directory and says how the
-store's key is held. For a secret in the encrypted file store,
+line on standard error that says so, names the directory and says where the
+store keeps its key. For a secret in the encrypted file store,
 `min secret list -v` shows a `kept in` row. `min secret rm` names the store that it
 removed the secret from.
 
