@@ -6172,7 +6172,7 @@ fn until_stopped_run_refusal(
 /// # Errors
 ///
 /// An invalid `minimal.toml` (exit 3), and the refusals of a run command
-/// that does not resolve ([`crate::task::run_command`]).
+/// that does not resolve ([`crate::task::entry_run_command`]).
 fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Option<Vec<String>>> {
     let Some(bytes) = project_file_bytes(dir)? else {
         return Ok(None);
@@ -6199,7 +6199,7 @@ fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Op
             .map_err(|error: toml::de::Error| ProjectFileInvalid {
                 error: mfile::Error::Format(error),
             })?;
-    let command = crate::task::run_command("the start", name, &declared, &[])?;
+    let command = crate::task::entry_run_command(name, &declared)?;
     tracing::info!(
         entry = name,
         program = command.argv.first().map_or("", String::as_str),

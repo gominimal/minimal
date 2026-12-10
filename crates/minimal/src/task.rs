@@ -387,6 +387,9 @@ pub struct TaskCommandRefused {
     task: String,
     verb: &'static str,
     reason: NoRunCommand,
+    /// Whether the refused command is a start's entry's (BOX-160), which
+    /// the text names as an entry, with no command the person did not type.
+    entry: bool,
 }
 
 impl TaskCommandRefused {
@@ -396,7 +399,15 @@ impl TaskCommandRefused {
 
 impl std::fmt::Display for TaskCommandRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { task, verb, reason } = self;
+        let Self {
+            task,
+            verb,
+            reason,
+            entry,
+        } = self;
+        if *entry {
+            return fmt_entry_command_refused(f, task, reason);
+        }
         match reason {
             NoRunCommand::Steps => write!(
                 f,
@@ -426,6 +437,39 @@ impl std::fmt::Display for TaskCommandRefused {
 }
 
 impl std::error::Error for TaskCommandRefused {}
+
+/// The text of a [`TaskCommandRefused`] for the run command of a start's
+/// entry `entry` (BOX-160): the box runs it on its terminal, and no run
+/// verb is involved, so the text names the entry and what its box lacks.
+fn fmt_entry_command_refused(
+    f: &mut std::fmt::Formatter<'_>,
+    entry: &str,
+    reason: &NoRunCommand,
+) -> std::fmt::Result {
+    match reason {
+        NoRunCommand::Steps => write!(
+            f,
+            "Entry {entry} sets `cmdcmd`, which its box does not run on its terminal. Set \
+             `exec` or `bash` for {entry} in minimal.toml."
+        ),
+        NoRunCommand::Empty => write!(
+            f,
+            "Entry {entry} has an empty `exec`, so its box has no command to run on its \
+             terminal. Set `exec` or `bash` for {entry} in minimal.toml."
+        ),
+        NoRunCommand::Evaluation(error) => write!(
+            f,
+            "Entry {entry} cannot start: {}.",
+            error.trim_end_matches('.')
+        ),
+        NoRunCommand::ArgVar(name) => write!(
+            f,
+            "Entry {entry} sets `{name}` in `env_vars`, and its run command sets `{name}` \
+             from its arguments. Rename `{name}` in the `env_vars` of entry {entry} in \
+             minimal.toml."
+        ),
+    }
+}
 
 /// The refusal of a run whose task's expanded `lifetime` is not
 /// `until_complete` (BCLI-010): the box host ends a box with its command
@@ -526,10 +570,37 @@ pub(crate) fn run_command(
     declared: &mfile::Task,
     args: &[String],
 ) -> Result<mctx::RunCommand, anyhow::Error> {
+    resolve_run_command(verb, task, declared, args, false)
+}
+
+/// The command the box of a start's entry `entry` runs on its terminal
+/// (BOX-160): its run command resolved as [`run_command`] resolves a
+/// task's with no arguments. A start passes its entry no arguments, and the
+/// entry's `args` are not read, so no usage refusal names a command.
+///
+/// # Errors
+///
+/// [`TaskCommandRefused`] worded for the entry, when the command does not
+/// resolve.
+pub(crate) fn entry_run_command(
+    entry: &str,
+    declared: &mfile::Task,
+) -> Result<mctx::RunCommand, anyhow::Error> {
+    resolve_run_command("min session start", entry, declared, &[], true)
+}
+
+fn resolve_run_command(
+    verb: &'static str,
+    task: &str,
+    declared: &mfile::Task,
+    args: &[String],
+    entry: bool,
+) -> Result<mctx::RunCommand, anyhow::Error> {
     let refused = |reason| TaskCommandRefused {
         task: task.to_string(),
         verb,
         reason,
+        entry,
     };
     mctx::task_run_command(declared, verb, task, args).map_err(|error| match error {
         mctx::RunCommandError::Usage { plain, ansi } => TaskArgsRefused { plain, ansi }.into(),
@@ -563,6 +634,7 @@ pub(crate) fn join_run_command_env(
             task: task.to_string(),
             verb,
             reason: NoRunCommand::ArgVar(name.clone()),
+            entry: false,
         });
     }
     task_env

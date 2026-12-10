@@ -30257,6 +30257,49 @@ async fn task_run_refuses_a_task_whose_command_does_not_evaluate() {
     assert!(!created, "the refused run created no box");
 }
 
+// BOX-160: a start of a session entry whose run command does not resolve
+// is refused, with exit 3, before any spec is stored. The refusal names the
+// entry as an entry, and no command the person did not type: an empty
+// `exec`, and a string that does not evaluate. Negative control: the run's
+// wording reads "Task dev" and names the verb it was given.
+#[test]
+fn a_start_refuses_an_entry_whose_run_command_does_not_resolve() {
+    let reserved = '\u{E000}';
+    let cases = [
+        (
+            "[sessions.dev]\nexec = \"\"\n".to_string(),
+            "Entry dev has an empty `exec`, so its box has no command to run on its terminal. \
+             Set `exec` or `bash` for dev in minimal.toml."
+                .to_string(),
+        ),
+        (
+            "[sessions.dev]\nexec = \"echo \\uE000\"\n".to_string(),
+            format!(
+                "Entry dev cannot start: exec string contains a reserved character (U+E000 or \
+                 U+E001): echo {reserved}."
+            ),
+        ),
+    ];
+    for (file, expected) in cases {
+        let project = tempfile::tempdir().expect("a temp project dir");
+        std::fs::write(project.path().join(mfile::MFILE_NAME), &file).unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_owned()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let error = crate::stamp_session_spec_as(&mut request, root, Some("dev"), None, None)
+            .expect_err("the start refuses the entry");
+        let refused = error
+            .downcast_ref::<task::TaskCommandRefused>()
+            .unwrap_or_else(|| panic!("{file}: the command refusal: {error:#}"));
+        assert_eq!(refused.to_string(), expected, "{file}");
+        assert!(request.spec.is_none(), "{file}: no spec was stored");
+    }
+}
+
 // A `bash` task's argument reaches its command as `MIN_ARG_<NAME>`, staged
 // with the task's own variables. A task variable of the same name is
 // refused with exit 3.
