@@ -6,13 +6,13 @@ description: "Commands of the min helper inside a box or a mip run sandbox, for 
 # `min` commands
 
 Inside a sandbox, `/usr/bin/min` is a helper, not the
-[`min` session CLI](./cli-min.md) that you run on the host. The session CLI
+[`min` CLI](./cli-min.md) that you run on the host. The host CLI
 is not available inside a sandbox. The helper comes in these forms:
 
 - **The box helper**, in every box that `minimald` hosts: session boxes and
-  the boxes of `min task run`. Its `min run` serves tasks started inside the
-  box. A `min task run` on the host makes the task's command its box's first
-  process and does not go through the helper.
+  the boxes of `min task run`. Its `min task run` runs tasks started inside
+  the box. A `min task run` on the host makes the task's command its box's
+  first process and does not go through the helper.
 - **The `mip run` helper**, in the sandbox of a task that
   [`mip run`](./cli-mip.md#run) runs, on Linux only. It has fewer commands.
 
@@ -47,7 +47,7 @@ command.
 | Flag | Description |
 |------|-------------|
 | `--box` | Box helper only. Also add the packages to the `packages` list of `[defaults.session]` |
-| `--session` | In a box, the 0.8 name of `--box`. In a `mip run` sandbox, install the packages without a record |
+| `--session` | In a box, the same as `--box`. In a `mip run` sandbox, install the packages without a record |
 | `--runtime` | Also add the packages to `stack.runtime_packages` |
 | `--build` | Also add the packages to `stack.build_packages` |
 | `--task` | `mip run` helper only. Also add the packages to the packages of the task that is running |
@@ -62,10 +62,9 @@ With no flag, the two helpers do different things:
   sandbox only and leaves `minimal.toml` unchanged. It prints a line that
   says so.
 
-In a box, `min add --session <pkg>` still works in 0.8 and does what
-`min add --box <pkg>` does. It first prints a line on stderr that names
-`min add --box` with the same packages. 0.9 removes `--session` from the
-box helper.
+In a box, `min add --session <pkg>` does what `min add --box <pkg>` does.
+It first prints a line on stderr that names `min add --box` with the same
+packages.
 
 A package that sets environment variables prints an `export` line. Run it
 to apply the variables in your current shell.
@@ -165,7 +164,6 @@ current directory.
 
 Box helper only. Publishes `<PORT>` at the box's published address, so that
 the host can reach it. Minimal decides the request against the stance that
-`network.dynamic_ingress` sets in the box's entry, or that
 `--dynamic-ingress` sets when the box starts, as
 [`min session start`](./cli-min.md#session-start) describes.
 
