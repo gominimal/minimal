@@ -570,6 +570,7 @@ fn without_names(
     env
 }
 
+#[cfg(target_os = "linux")]
 impl AsRef<hakoniwa::Container> for Container {
     fn as_ref(&self) -> &hakoniwa::Container {
         &self.container
@@ -5035,6 +5036,7 @@ pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
 mod tests {
     /// A container's withheld variables leave the environment its commands
     /// start with, whatever value they have, and every other variable stays.
+    #[cfg(target_os = "linux")]
     #[test]
     fn withheld_names_leave_the_command_environment() {
         let env = std::collections::BTreeMap::from([
