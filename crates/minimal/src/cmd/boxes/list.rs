@@ -738,6 +738,9 @@ struct RowCells {
     project: ProjectLine,
 }
 
+/// One project's group: its line, and each row with its rendered cells.
+type ProjectGroup<'a> = (&'a ProjectLine, Vec<(&'a RowCells, &'a [String])>);
+
 /// The line that names a group's project: its name and its root, the root
 /// written from `~` when it is under the home directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -972,7 +975,7 @@ pub(crate) fn render_box_rows_in(
         text
     };
     // The projects in the order of their first row, each with its rows.
-    let mut groups: Vec<(&ProjectLine, Vec<(&RowCells, &[String])>)> = Vec::new();
+    let mut groups: Vec<ProjectGroup<'_>> = Vec::new();
     for (row, text) in cells.iter().zip(&texts) {
         match groups
             .iter_mut()
