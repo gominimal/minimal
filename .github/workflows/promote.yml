@@ -529,8 +529,8 @@ jobs:
         # One publish across all channels at a time, so a stable and a preview
         # promotion cannot both read the old Latest release and then both set
         # the badge. A third publish that arrives while one waits cancels the
-        # waiting one; rerun that run's publish job, and GitHub reruns the jobs
-        # that need it. `queue: max` would keep every waiting run, but the
+        # waiting one, and notify's post for that run says to use Re-run
+        # failed jobs on it. `queue: max` would keep every waiting run, but the
         # actionlint that CI pins (1.7.12) rejects the key.
         concurrency:
             group: promote-cli-publish
@@ -730,6 +730,11 @@ jobs:
                         cancelled) outcome=cancelled; detail="${job%%:*}"; break ;;
                       esac
                     done
+                  fi
+                  # A newer promotion cancels a waiting publish after promote
+                  # has moved the channel, so the post has to say how to finish.
+                  if [ "$outcome" = cancelled ] && [ "$detail" = publish ]; then
+                    detail="publish; the channel moved but the release is still a draft, so use Re-run failed jobs on this run, which also re-runs cancelled jobs"
                   fi
                   event=promote
                   if [ "$ROLLBACK" = "true" ]; then

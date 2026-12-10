@@ -1010,9 +1010,10 @@ The `publish` job runs one at a time across `stable` and `preview`, so two
 promotions cannot both read the old Latest release and both set the badge.
 GitHub keeps one waiting `publish` job, and a third promotion cancels it. That
 run then shows `publish` cancelled and `bump-line` and `report-release`
-skipped, and `#releases` gets a cancelled promotion. The channel has moved,
-but the release is still a draft. Re-run the cancelled `publish` job. GitHub
-reruns the jobs that need it too, and the rerun publishes the draft.
+skipped, and `#releases` gets a cancelled promotion that says how to finish it.
+The channel has moved, but the release is still a draft. Use **Re-run failed
+jobs** on that run: it re-runs the cancelled `publish` job and the jobs that
+need it, and the rerun publishes the draft.
 
 **Report to release-ops.** After a real `stable` or `preview` promotion, the
 `report-release` job sends a `release-promoted` `repository_dispatch` to
