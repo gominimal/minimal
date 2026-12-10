@@ -15995,9 +15995,13 @@ async fn box_exec_timeout_flag_requests_exec_timeout() {
 async fn exec_timeout_returns_124_from_exec_and_wait_exec() {
     use minimald_rpc::exec::{ExecId, ExecRequest};
 
-    // Attached: the daemon ends the exec with 124 at the timeout.
+    // Attached: the daemon takes the command at once, as it does when it
+    // spawns it, and ends it with 124 at the timeout. Taking it hands the
+    // wait to the host's own timeout (#4099), so the client's clock never
+    // races the 124 (#4213).
     let mut ended = answer(b"", b"", 124);
-    ended.delay = std::time::Duration::from_secs(1);
+    ended.msgs.insert(0, russh::ChannelMsg::Success);
+    ended.gap = std::time::Duration::from_secs(1);
     let (run, _) = run_scripted_exec(
         &box_exec_request("web", &["--timeout", "1"], &["sleep", "30"]),
         vec![ended],
