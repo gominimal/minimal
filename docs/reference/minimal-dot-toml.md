@@ -333,8 +333,10 @@ A session entry applies these keys:
 A session box always has a terminal, and its first process is its login
 shell, unless the entry sets an action key of a task: `exec`, `bash` or
 `echo`. The box then runs that command on its terminal as its first
-process, in place of the shell, and ends when the command exits, as it ends
-when the shell exits:
+process, in place of the shell. With the default
+`lifetime = "until_complete"`, the box ends when the command exits, as it
+ends when the shell exits. With `lifetime = "until_stopped"`, the box stays
+after the command exits, until `min box stop` stops it:
 
 ```toml
 [sessions.dev]
@@ -346,8 +348,9 @@ the `on_activate` hooks end.
 It keeps the `TERM` it starts with, because the shell's per-attach refresh
 of `TERM` does not reach it. It starts without the box's `PS1` and
 `PROMPT_COMMAND`, so a shell it runs shows its own prompt and no banner.
-A stop sends it SIGTERM, then SIGHUP, as it does the login shell, and
-SIGKILL after the grace period. `SHELL` does not change the command. A
+A stop sends it SIGTERM. If it is still running 500 ms later, the stop
+sends SIGHUP, as it does to the login shell, and if it is still running
+after the grace period, SIGKILL. `SHELL` does not change the command. A
 session ignores the other keys that only a [task](./tasks.md) reads, and
 `min task run` refuses the entry, because it has a terminal.
 
