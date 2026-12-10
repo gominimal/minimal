@@ -291,9 +291,9 @@ impl TestServer {
     }
 
     /// [`Self::new_in`] on a daemon that opted out of the deny-all egress
-    /// default (NET-077): the same server, but one whose boxes with no
+    /// default: the same server, but one whose boxes with no
     /// `egress` section keep the earlier allow-all. Every other harness
-    /// server runs the default this build ships — in force (NET-074), so its
+    /// server runs the default this build ships — in force, so its
     /// own-address boxes with no `egress` section reach nothing outside
     /// themselves.
     pub async fn new_opted_out_in(temp: TempDir) -> Self {
@@ -402,7 +402,7 @@ impl TestServer {
     }
 
     /// Lists an exec of id `exec_id` as running in the box `box_id`, as the
-    /// daemon lists an exec it started (BOX-159), with no process behind
+    /// daemon lists an exec it started, with no process behind
     /// it. A read of the box returns it until [`ListedExec::end`].
     #[must_use]
     pub fn list_running_exec(
@@ -477,7 +477,7 @@ impl TestServer {
 /// The harness's `Config` for `temp`: every field where a test server
 /// follows a real daemon's start path — ephemeral host key, the tempdir's
 /// state and cache, a switch /24 derived from the instance id. The one
-/// field a test chooses is `deny_all_opt_out` (NET-077): whether this
+/// field a test chooses is `deny_all_opt_out`: whether this
 /// server opts out of the deny-all egress default. `false` — what every
 /// harness server but an opted-out one runs — is what a daemon started
 /// without the flag gets.

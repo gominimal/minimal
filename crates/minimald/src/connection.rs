@@ -129,7 +129,7 @@ pub struct Connection {
     /// that holds its name hostage. Finalized (`Active`) sessions are
     /// long-lived and outlive the connection, so they are never reaped
     /// here. Each with the trace context of the request that created it,
-    /// for the reap to join (TEL-022).
+    /// for the reap to join.
     created_sessions: Vec<(SessionId, crate::traced::Caller)>,
 
     /// Held while this connection is live; every session created over it
@@ -516,7 +516,7 @@ impl russh::server::Handler for ConnectionHandler {
                 // Every refusal ends the client's attach with an exit status,
                 // never ssh's 255: the client reads 255 as a dropped
                 // connection and its blind unwind can move the cursor back
-                // over the line above. A refused resume (BOX-025) carries
+                // over the line above. A refused resume carries
                 // its own status.
                 let _ = hnd.exit_status_request(id, code).await;
                 let _ = hnd.close(id).await;
@@ -568,8 +568,8 @@ impl russh::server::Handler for ConnectionHandler {
     /// The connection attempt times out after 10 seconds; a failure rejects the
     /// channel so the SSH client receives a clean error rather than hanging.
     ///
-    /// Served in every build: the `ssh-forward` feature gate is retired
-    /// (NET-110), so a release build forwards ports too.
+    /// Served in every build: the `ssh-forward` feature gate is retired,
+    /// so a release build forwards ports too.
     async fn channel_open_direct_tcpip(
         &mut self,
         channel: RuChannel<Msg>,
@@ -586,7 +586,7 @@ impl russh::server::Handler for ConnectionHandler {
         // itself, so the field has no other use here (see
         // `minimal_client::Client::open_direct_tcpip`). The forward's span
         // adopts it, so the relay and the session's `TrackForward` join the
-        // CLI's trace (TEL-028). Any other
+        // CLI's trace. Any other
         // originator — OpenSSH sends an address — mints a fresh context, as
         // every forward did before.
         let span = forward_span(host_to_connect, port_to_connect, originator_address);
@@ -764,7 +764,7 @@ impl ConnectionHandler {
 
         reply.accept().await;
 
-        // One info line per served channel open (NET-110): the daemon log —
+        // One info line per served channel open: the daemon log —
         // and the diagnostics bundle's tail of it — names every direct-tcpip
         // channel that relays, with the session it forwarded for and the box
         // port it reached, and where the dial ran.
@@ -1196,12 +1196,12 @@ where
 }
 
 /// What the attach channel carries for a refused attach: the line the
-/// client's terminal shows (BCLI-068), and the exit status its ssh ends with.
+/// client's terminal shows, and the exit status its ssh ends with.
 fn attach_refusal(error: &crate::box_actor::AttachError) -> (String, u32) {
     (attach_refusal_line(error), error.exit_code())
 }
 
-/// The line a refused attach writes to the client's terminal (BCLI-068).
+/// The line a refused attach writes to the client's terminal.
 fn attach_refusal_line(cause: &impl std::fmt::Display) -> String {
     format!("Cannot attach to the box: {cause}\r\n")
 }
@@ -1516,7 +1516,7 @@ mod tests {
     }
 
     /// An interactive attach adopts the `TRACEPARENT` the CLI sends in the
-    /// channel env (TEL-029): the `attach` span is in the CLI's
+    /// channel env: the `attach` span is in the CLI's
     /// trace, and the session's `Attach` message, sent from inside it,
     /// carries the attach span's ids. Without one, the attach mints a trace.
     #[test]
@@ -1707,7 +1707,7 @@ mod tests {
 
     /// A `direct-tcpip` channel to a box port relays bytes in the default,
     /// featureless build — the configuration a release build ships — because
-    /// nothing about the handler is behind a feature anymore (NET-110). The
+    /// nothing about the handler is behind a feature anymore. The
     /// open logs one info line naming the session it forwarded for and the
     /// port it reached.
     #[tokio::test]
@@ -1760,7 +1760,7 @@ mod tests {
         channel.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"ping", "the box port must echo the relayed bytes");
 
-        // Observability (NET-110): the open's info line names the session and
+        // Observability: the open's info line names the session and
         // the box port it reached.
         let logged = log.contents();
         let line = logged

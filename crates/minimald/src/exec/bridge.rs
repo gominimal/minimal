@@ -39,7 +39,7 @@ impl<S: Exec> ExecTask<S> {
         // to a bare `AsyncRead`, which only surfaces `ChannelMsg::Data` and
         // `ChannelMsg::Eof`; a lost client then looks like a normal stdin
         // EOF, and a silent child (sleep, quiet build) keeps running
-        // indefinitely (gominimal/inbox#813).
+        // indefinitely.
         // An in-memory pipe: unlike pipe(2) it cannot fail (no fds to run
         // out of), and dropping the pump's half still gives the bridge EOF.
         let held = HeldInput::new(HeldInputLimits::for_daemon());
@@ -298,7 +298,7 @@ where
 }
 
 /// How much of an exec's input the daemon holds for a command that is not
-/// reading it, before the exec is ended instead (gominimal/inbox#1089, the
+/// reading it, before the exec is ended instead (the
 /// second half of #866; Eugeny/russh#730).
 ///
 /// russh grants the client's send window on receipt and gives the server
@@ -358,13 +358,13 @@ pub(super) static EXEC_INPUT_PROGRESS: tokio::sync::Notify = tokio::sync::Notify
 /// window for the window to restart: a share, not a byte. A real reader
 /// clears it by orders of magnitude; a command that reads one byte per
 /// window used to keep an exec at its cap alive forever, holding its share
-/// of the daemon's budget from every other exec (#2238). An exec that holds
+/// of the daemon's budget from every other exec. An exec that holds
 /// less than this must read everything it holds.
 pub(super) const EXEC_INPUT_DRAIN_QUANTUM: usize = EXEC_INPUT_HELD_MAX / 64;
 
 /// Every live exec's held input with the handle that ends it, so a pump
 /// starved at the daemon bound can end the holder that is not draining
-/// rather than itself (#2238). Entries are weak: a gone exec is skipped on
+/// rather than itself. Entries are weak: a gone exec is skipped on
 /// the next walk, and each pump removes its own entry when it returns.
 pub(super) type ExecRegistry = std::sync::Mutex<Vec<RegisteredExec>>;
 
@@ -408,7 +408,7 @@ impl ExecEnd {
     /// of an exec whose command is still starting, [`bridge_until_end`]).
     ///
     /// A client that closed its channel left on purpose, and its command
-    /// ending with it is the contract (gominimal/inbox#813), so that is info.
+    /// ending with it is the contract, so that is info.
     /// A connection that ended with no close, and an input bound that ran
     /// out, are warnings.
     pub(super) fn log_level(self) -> tracing::Level {
@@ -814,7 +814,7 @@ impl Drop for HeldInputReader {
 /// each packet by awaiting a bounded per-channel queue, and a session loop
 /// parked on that queue delivers nothing to *any* channel, including this
 /// command's own output, whose draining is what lets the command read its
-/// stdin again (gominimal/inbox#1089, Eugeny/russh#730). So `Data` is
+/// stdin again (Eugeny/russh#730). So `Data` is
 /// queued, bounded per exec and for the daemon as a whole
 /// ([`HeldInputLimits`]): past either, the queue is cleared (its bytes
 /// released at once), the command sees EOF, and `end` carries the bound so
@@ -1305,7 +1305,7 @@ where
 /// Drives one [`Process`] to completion: pumps `r → child stdin` and
 /// `child stdout/stderr → w/e` concurrently, and returns the
 /// SSH-encoded exit code once **the child exits** — not once its pipes
-/// close (gominimal/inbox#566).
+/// close.
 ///
 /// The two are usually the same event: when the child exits the kernel
 /// closes its stdio fds and our read side sees EOF. They come apart
@@ -1580,7 +1580,7 @@ where
 
             // The SSH client disconnected (channel close or sender
             // drop). Kill the child and stop — same path as a failed
-            // SSH write (gominimal/inbox#813).
+            // SSH write.
             res = client_lost.changed(), if client_watch_open => {
                 if res.is_err() {
                     client_watch_open = false;
@@ -2132,7 +2132,7 @@ where
     });
 }
 
-/// Why an exec ended (BOX-149), as its `exec_exited` event spells it.
+/// Why an exec ended, as its `exec_exited` event spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecExitReason {
     /// The command exited on its own, or a signal from outside ended it.
@@ -2151,7 +2151,7 @@ impl ExecExitReason {
 }
 
 /// The exit status of an exec that its own timeout ended, as `timeout(1)`
-/// gives it (BOX-149).
+/// gives it.
 pub(crate) const TIMEOUT_STATUS: i32 = 124;
 
 /// How an exec ended.
@@ -2221,7 +2221,7 @@ impl ExecTerminal {
     }
 }
 
-/// One exec the daemon started under an id (BOX-149), for a wait, an
+/// One exec the daemon started under an id, for a wait, an
 /// output read or an attach by that id.
 #[derive(Debug)]
 pub(crate) struct ExecEntry {
@@ -2230,7 +2230,7 @@ pub(crate) struct ExecEntry {
     pub(crate) box_id: SessionId,
     pub(crate) mode: ExecMode,
     /// The exec's argv as the client sent it, the same argv its
-    /// `exec_started` event records (BOX-152). A box read lists it (BOX-159).
+    /// `exec_started` event records. A box read lists it.
     pub(crate) argv: Vec<String>,
     /// Where the exec's output is captured, beside the box's record.
     pub(crate) transcript: camino::Utf8PathBuf,
@@ -2561,7 +2561,7 @@ pub(crate) fn register_exec(entry: Arc<ExecEntry>) {
 }
 
 /// Each exec of the box `box_id` that this daemon started and that has not
-/// ended, in id order, for a read of the box's record (BOX-159). An exec
+/// ended, in id order, for a read of the box's record. An exec
 /// leaves the list when it ends.
 pub(crate) fn live_execs(box_id: SessionId) -> Vec<minimald_rpc::LiveExec> {
     EXECS
@@ -2696,7 +2696,7 @@ where
 /// state machine as a box's own terminal: the leader is swallowed, the
 /// detach key ends the attach as [`AttachEnd::Detached`], and the forward
 /// key sends one leader byte to the terminal. The exec keeps running after
-/// a detach (BCLI-068). Without `keys`, every byte goes to the terminal.
+/// a detach. Without `keys`, every byte goes to the terminal.
 pub(crate) async fn relay_terminal_keyed<M, W>(
     entry: &ExecEntry,
     mut msgs: M,
@@ -2854,7 +2854,7 @@ pub(super) async fn write_answer<W, E>(
 }
 
 /// The exit status of a refusal to run a command in a box that is not
-/// running (BOX-149).
+/// running.
 pub(crate) const NOT_RUNNING_STATUS: u32 = 2;
 
 /// The state word `min ls` prints for a box in `status`.
@@ -3049,7 +3049,7 @@ where
 
 /// Serves `min://exec/attach`: resumes a tty exec's terminal on the channel.
 /// `keys` are the session keys the channel negotiated. Their detach key ends
-/// the channel with status 0 and leaves the exec running (BCLI-068).
+/// the channel with status 0 and leaves the exec running.
 pub(crate) async fn serve_exec_attach(
     channel: Channel<Msg>,
     session: BoxHandle,

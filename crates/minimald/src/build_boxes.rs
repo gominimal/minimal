@@ -1,7 +1,7 @@
-//! The build boxes of a box (NET-155, NET-169): where its package builds run.
+//! The build boxes of a box: where its package builds run.
 //!
 //! A build for a box runs in a build box. When it needs the network it asks
-//! the host side by spec hash alone (NET-165). The host side answers from the
+//! the host side by spec hash alone. The host side answers from the
 //! table `min` filed at the box's creation, and a hash the table does not hold
 //! follows the requesting box's own rules: a build box on one of the box's
 //! task addresses, or no network at all when those rules admit nothing.
@@ -28,7 +28,7 @@ type RunningEntry = (minimald_rpc::RunningBuildBox, usize);
 static NEXT_LISTING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The build boxes running now, by requesting box id then build. A build
-/// box keeps no record (BOX-210), so this is all that lists it (NET-171).
+/// box keeps no record, so this is all that lists it.
 static RUNNING: LazyLock<std::sync::Mutex<HashMap<String, BTreeMap<RunningKey, RunningEntry>>>> =
     LazyLock::new(Default::default);
 
@@ -188,7 +188,7 @@ impl Shared {
         )
     }
 
-    /// The network of a build on the box's own rules (NET-169). `None` when
+    /// The network of a build on the box's own rules. `None` when
     /// those rules admit no destination: a `none` box, a deny-all box, and
     /// so a build that needs the network is refused before any packet.
     fn requester_network(&self) -> Option<op::BuildNetwork> {
@@ -229,7 +229,7 @@ impl Shared {
             .clone()
     }
 
-    /// Asks the host side about `spec_hash` (NET-165): the VM host daemon, or
+    /// Asks the host side about `spec_hash`: the VM host daemon, or
     /// on a host with no VM the table this daemon holds.
     async fn ask_host(&self, spec_hash: &str) -> Option<(Granted, Vec<std::net::Ipv4Addr>)> {
         let control = crate::box_actor::switch_control_of(&self.switch).await;
@@ -319,7 +319,7 @@ impl op::BuildReach for BoxReach {
     fn open(&self) -> op::ReachFuture<'_, Option<op::BuildNetwork>> {
         Box::pin(async move {
             // A `none` box's builds get no network, grant or not, so its
-            // builds never ask the host side (NET-165, NET-169).
+            // builds never ask the host side.
             let answer = match &self.spec_hash {
                 Some(spec_hash) if !self.has_no_network() => self.shared.ask_host(spec_hash).await,
                 _ => None,
@@ -396,7 +396,7 @@ impl BoxReach {
     }
 }
 
-/// Shows the reach a running build box was granted (NET-171).
+/// Shows the reach a running build box was granted.
 fn note_reach(box_id: &str, build: &RunningKey, granted: &Granted) {
     let mut all = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((running, _)) = all.get_mut(box_id).and_then(|boxes| boxes.get_mut(build)) {
@@ -405,7 +405,7 @@ fn note_reach(box_id: &str, build: &RunningKey, granted: &Granted) {
     }
 }
 
-/// Shows that a running build box has no network from here on (NET-171): its
+/// Shows that a running build box has no network from here on: its
 /// steps run with no address.
 fn note_no_network(box_id: &str, build: &RunningKey) {
     let mut all = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -478,7 +478,7 @@ impl op::BuildBoxes for BoxBuildBoxes {
 }
 
 /// The refusal of a network build in the host-address box `box_name` on a
-/// VM-backed host when the box has no build row (NET-169): a box created
+/// VM-backed host when the box has no build row: a box created
 /// before its builds had addresses of their own, or one whose build row was
 /// not registered at its start. `min box attach` asks the VM host daemon to
 /// register them for a box with a terminal, and the box can be running. The
@@ -493,7 +493,7 @@ fn no_build_row_refusal(box_name: &str) -> String {
 }
 
 /// Refuses a build of the host-address box `record` on its own rules when
-/// the VM host daemon cannot confirm its build row (NET-169): its task
+/// the VM host daemon cannot confirm its build row: its task
 /// addresses are that row's, which `min` registered for it, so the build
 /// never attaches at addresses no row of this box holds. A host that cannot
 /// be asked reads as no row. A box with no task addresses, or one with a
@@ -535,7 +535,7 @@ enum MissingStack {
     Switch,
 }
 
-/// The refusal of a build box's network on a host with no VM (NET-155): the
+/// The refusal of a build box's network on a host with no VM: the
 /// build box's network is its own, and on this host the daemon makes it with
 /// `/dev/net/tun` and its own network switch. A build never falls back to the
 /// host's network, so what is missing is named here, with the next step.

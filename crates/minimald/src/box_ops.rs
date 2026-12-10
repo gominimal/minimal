@@ -443,7 +443,7 @@ impl SideOp {
     /// to whoever requested the build so it can render progress.
     ///
     /// `box_name` is the box's name, as `min ls` shows it, which a refused
-    /// build names (NET-155).
+    /// build names.
     ///
     /// Should only be called from the session actor.
     pub(crate) async fn spawn_build(
@@ -736,7 +736,7 @@ impl SideOp {
     /// errors to the caller rather than through a channel it has yet to be
     /// handed. The cancel token stops the package build only: assembly is not
     /// interruptible. `box_name` is the box's name, which a refused build
-    /// names (NET-155).
+    /// names.
     async fn new_materialize(
         session: WeakBoxHandle,
         box_name: String,

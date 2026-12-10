@@ -226,7 +226,7 @@ async fn a_task_takes_the_network_of_its_session() {
     let mut record = record_with(boxes::NetworkMode::OwnIp);
     record.name = Some("web".to_string());
     record.policy.ingress = Some(boxes::IngressPolicy::default());
-    // A VM host's switch draws nothing (NET-138): the task attaches at a
+    // A VM host's switch draws nothing: the task attaches at a
     // task address its box's registration filed.
     record.task_addresses = vec![std::net::Ipv4Addr::new(100, 64, 128, 2)];
     let own_ip = super::task_network(&record, &switch, boxes::EGRESS_DEFAULT_PHASE, false);
@@ -237,7 +237,7 @@ async fn a_task_takes_the_network_of_its_session() {
     );
     assert!(matches!(plan.resolver(), sandbox::Resolver::Nameservers(_)));
     // Its own identity on the switch, and the session's *effective*
-    // egress (NET-074) — resolved under the phase this build ships, so
+    // egress — resolved under the phase this build ships, so
     // the same rules the session's own gate enforces, whatever the
     // rollout leaves in force — but none of its ingress, because the
     // session's PTask is attached at the same time. The gate exists only
@@ -267,8 +267,7 @@ async fn a_task_takes_the_network_of_its_session() {
     assert!(format!("{unnamed:?}").contains(&boxes::SessionId::nil().to_string()));
 }
 
-/// A VM host's switch, which hands every address and draws none
-/// (NET-138).
+/// A VM host's switch, which hands every address and draws none.
 #[cfg(target_os = "linux")]
 fn vm_host_switch() -> std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>> {
     std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -428,8 +427,8 @@ async fn a_task_gate_follows_the_egress_default() {
     // session's gate did — the declaration, not the deny-all section and
     // not nothing — under either phase. In force, the default also
     // decides the destination list the declaration left absent
-    // (`allow_dns_hosts`): present and empty, granting nothing
-    // (NET-074); announced, the section is carried as declared.
+    // (`allow_dns_hosts`): present and empty, granting nothing;
+    // announced, the section is carried as declared.
     let section = boxes::EgressPolicy {
         allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
         ..boxes::EgressPolicy::default()
@@ -1368,7 +1367,7 @@ async fn exec_client_loss_ends_exec_keeps_box() {
     assert!(!alive, "the SIGKILL ends an exec that ignores SIGTERM");
 }
 
-/// gominimal/inbox#813: a lost client on the *read* side — the SSH
+/// A lost client on the *read* side — the SSH
 /// channel closes or its sender drops while the child is silent —
 /// must still kill the child. `make_reader()` used to reduce the
 /// read half to a bare `AsyncRead`, which only surfaces `Data` and
@@ -1434,7 +1433,7 @@ async fn bridge_kills_silent_child_when_client_disconnects() {
     );
 }
 
-/// gominimal/inbox#813: stdin EOF alone — the client closing its
+/// Stdin EOF alone — the client closing its
 /// input but keeping the channel open — must NOT kill a silent
 /// child. EOF is a normal close, not a disconnect; the child keeps
 /// running and the bridge returns the child's own exit code.
@@ -1662,7 +1661,7 @@ impl tokio::io::AsyncWrite for WatchedChannel {
     }
 }
 
-/// gominimal/inbox#1302: a client lost while the bridge's write of the
+/// A client lost while the bridge's write of the
 /// command's output waits on it ends the command, as a loss between writes
 /// does. A russh writer at zero window waits for a window grant that a dead
 /// session never sends; here the channel has one byte of room and a client
@@ -2484,7 +2483,7 @@ async fn pump_signals_client_loss_after_stdin_eof() {
     assert_eq!(*end_rx.borrow(), Some(super::ExecEnd::ClientClosed));
 }
 
-/// The deadlock's shape (gominimal/inbox#1089): the command reads
+/// The deadlock's shape: the command reads
 /// nothing, and the channel must still be taken as it arrives, because
 /// a pump waiting on the command parks russh's session loop and with it
 /// the command's own output. A 1-slot message channel proves each
@@ -2853,7 +2852,7 @@ async fn an_exec_starved_at_the_daemon_bound_ends_after_the_ceiling() {
     );
 }
 
-/// #2238: a command at its cap that reads one byte per window is not
+/// A command at its cap that reads one byte per window is not
 /// reading; the window restarts on a quantum, so it is ended within one
 /// window like a command that reads nothing.
 #[tokio::test]
@@ -3470,7 +3469,7 @@ fn a_closed_channel_ends_the_exec_at_info_and_a_lost_one_warns() {
 /// open past the child's own exit — `sh -c 'sleep 20 & echo
 /// STARTED'`. The bridge must return on the *child's* exit, relay
 /// what the child wrote before exiting, and keep reading the orphan's
-/// pipe rather than dropping it (gominimal/inbox#566).
+/// pipe rather than dropping it.
 ///
 /// Every other test here drops the stdout writer *before* signalling
 /// exit, which is why none of them caught this: holding it is the
@@ -3710,7 +3709,7 @@ async fn bridge_runs_sequence_to_completion_and_concatenates_stdout() {
     assert_eq!(out, b"AAABBB");
 }
 
-/// Execs the daemon starts under an id (BOX-149), run against a box record
+/// Execs the daemon starts under an id, run against a box record
 /// in a temp store. The harness has no box sandbox to join, so `command` is
 /// the argv itself, spawned on this host; the box host's join is pinned
 /// separately, in `exec_runs_argv_unshelled_in_box_namespaces_and_cgroup`.
@@ -5544,7 +5543,7 @@ mod end_to_end {
     /// This is the contract that replaced prefix-sniffing: the daemon used
     /// to claim every command starting with `min ` and refuse the ones it
     /// did not recognise, which made a session's own `min` binary
-    /// unreachable through exec (gominimal/inbox#558). Now only the
+    /// unreachable through exec. Now only the
     /// `min://` scheme addresses the daemon, so `min checkx` is just a
     /// command — routed to the session, and never run on the daemon's own
     /// filesystem.
@@ -6021,8 +6020,8 @@ impl super::Process for FailedSandbox {
 }
 
 /// A task whose sandbox failed ends with hakoniwa's 125 and nothing of its
-/// own on stdout or stderr; the reason reaches the client's stderr
-/// (inbox#1129). The process goes through [`bridge_noting_reason`], which
+/// own on stdout or stderr; the reason reaches the client's stderr.
+/// The process goes through [`bridge_noting_reason`], which
 /// wraps it in `StoppedOnDestroy` as production does, so the wrapper must
 /// pass the notice on.
 #[tokio::test]
@@ -6148,7 +6147,7 @@ async fn close_while_a_write_waits<F: std::future::Future>(
         .expect("a client lost while a write waits on it must end the work")
 }
 
-/// gominimal/inbox#1302: a client lost while a line of a build's or a
+/// A client lost while a line of a build's or a
 /// check's output waits on it ends the relay of the side-op's updates, as a
 /// failed write does, so the exec answers and the update receiver is let go.
 /// The channel has one byte of room and a client that reads nothing, so the
@@ -6199,7 +6198,7 @@ async fn a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it() {
     }
 }
 
-/// gominimal/inbox#1302: a client lost while the answer to its request waits
+/// A client lost while the answer to its request waits
 /// on it ends the answer, so the status and the close follow. One byte of
 /// room and a client that reads nothing, as in
 /// [`a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it`]; an answer
@@ -6239,7 +6238,7 @@ async fn a_lost_client_ends_an_answer_whose_write_waits_on_it() {
     }
 }
 
-/// gominimal/inbox#1302: a client lost while a chunk of an exec's output
+/// A client lost while a chunk of an exec's output
 /// (`min://exec/output`) waits on it ends the read of the transcript. One
 /// byte of room and a client that reads nothing, as in
 /// [`a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it`]; a copy

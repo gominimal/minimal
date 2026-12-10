@@ -1,5 +1,4 @@
-//! The rule the daemon applies to a task's `patch.dir` / `patch.file` entries
-//! (inbox#602).
+//! The rule the daemon applies to a task's `patch.dir` / `patch.file` entries.
 //!
 //! A task's entries come from the project's `minimal.toml`, and the copy the
 //! daemon reads is the one in the box's working tree, which anything in the box

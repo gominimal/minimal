@@ -5,7 +5,7 @@
 use super::*;
 
 /// An [`Exec`] that relays the run of a task box's command, its
-/// entrypoint (T43).
+/// entrypoint.
 #[derive(Debug, Clone)]
 pub struct TaskExec {
     pub task: String,
@@ -61,7 +61,7 @@ impl Exec for TaskExec {
     const ENDED_BY_BOX_DESTROY: bool = false;
 
     fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
-        // T43: a task box runs its task as its entrypoint, and the run
+        // A task box runs its task as its entrypoint, and the run
         // relays that entrypoint. Only a `min` of an older build asks to
         // run a task in a box whose entrypoint is not that task.
         stream::once(async move {
@@ -96,7 +96,7 @@ impl Exec for TaskExec {
 }
 
 /// The network a task gets: the provider for its session's mode (017-005),
-/// carrying the session's *effective* egress (NET-074) — a task in an
+/// carrying the session's *effective* egress — a task in an
 /// own-address session runs under whatever the session's own gate enforces:
 /// the deny-all default in force, allow-all behind the opt-out — and none of
 /// its ingress. A task started from inside the session
@@ -110,7 +110,7 @@ impl Exec for TaskExec {
 /// reported for it. `phase` is the rollout phase to resolve the egress under
 /// — the in-box run passes [`boxes::EGRESS_DEFAULT_PHASE`], the phase this
 /// build ships, while the tests pass the phase by name so each arm's posture
-/// stays proven — and `deny_all_opt_out` is the daemon's opt-out (NET-077),
+/// stays proven — and `deny_all_opt_out` is the daemon's opt-out,
 /// read through the session handle so a task resolves its egress exactly as
 /// the launcher did.
 ///
@@ -136,7 +136,7 @@ pub(crate) fn task_network(
 }
 
 /// [`task_network`] for a task that runs in `box_leaf`, the classifier leaf
-/// of its box (NET-079). A host-address task joins the existing leaf of its
+/// of its box. A host-address task joins the existing leaf of its
 /// box, so its plan follows the verdict of that leaf, not the plan of a task
 /// with no leaf. The leaf names the verdict the box launch decided. A deny
 /// leaf also gives the decision the launch planned over, with the carve-out
@@ -168,11 +168,11 @@ pub(crate) fn task_network_in_box_leaf(
         switch,
         &format!("{session}-task"),
         egress.map(|section| boxes::BoxPolicy::new(Some(section), None)),
-        // Never the record's handed box addresses (T66): the task's sandbox
+        // Never the record's handed box addresses: the task's sandbox
         // is not the box the registration named — attaching it at the
         // session box's address would key its frames to the session's row.
         // A task attaches at one of the task addresses the same
-        // registration filed with the box (NET-138), each a host-side row
+        // registration filed with the box, each a host-side row
         // carrying the box's id and egress, so no daemon-side draw happens
         // once a control socket exists. A native daemon, whose record holds
         // none, draws from its reserve (`crate::net::self_allocation_run`);
@@ -184,7 +184,7 @@ pub(crate) fn task_network_in_box_leaf(
 }
 
 /// Refuses a task run of a registered box whose host-side row is not its
-/// own any more (NET-138): a task attaches at one of the task addresses
+/// own any more: a task attaches at one of the task addresses
 /// filed with the box's row, and those task rows stand exactly as long as
 /// the box's row, so the run asks the VM host daemon whether the row of
 /// the box's id still stands at its switch address before it attaches. A
@@ -265,7 +265,7 @@ impl Process for TaskProcess {
     }
 }
 
-/// A task box whose entrypoint a task run relays (T43), as
+/// A task box whose entrypoint a task run relays, as
 /// [`task_entrypoint_box`] finds it.
 pub(super) struct TaskEntrypointBox {
     record: boxes::Record,
@@ -350,7 +350,7 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
 /// A patch entry of the task that is not under `~/` is refused in the
 /// words of [`crate::task_patches::refuse_patches_outside_home`]. A box
 /// whose network addresses the VM host released keeps that refusal's
-/// text, which tells the user to run the command again (NET-138).
+/// text, which tells the user to run the command again.
 /// Any other failure says only that the box could not start the command;
 /// the launcher's detail goes to the log.
 pub(crate) fn entrypoint_launch_refusal(
@@ -491,7 +491,7 @@ impl TaskEntrypointBox {
                 )));
             }
         };
-        // The box runs its entrypoint on three pipes (T43): the run's stdin
+        // The box runs its entrypoint on three pipes: the run's stdin
         // goes to the entrypoint's stdin, and its stdout and stderr come
         // back as two streams.
         let io = match host.take_entrypoint_io().await {
@@ -591,7 +591,7 @@ async fn relay_entrypoint_stream(
 }
 
 /// The stdin that the in-box `min task run` forwards over its minenv
-/// connection, as it goes to the task's stdin pipe (T123).
+/// connection, as it goes to the task's stdin pipe.
 ///
 /// A thread copies the connection to the pipe and closes the pipe at the
 /// connection's EOF, so the task reads EOF. When the task closes its stdin
@@ -712,14 +712,14 @@ fn copy_forwarded_stdin(
     }
 }
 
-/// The [`Process`] of a task run whose task is its box's entrypoint (T43).
+/// The [`Process`] of a task run whose task is its box's entrypoint.
 /// Its stdin, stdout and stderr are the entrypoint's, through the pipes it
 /// runs on, and its exit code is the one the box's record keeps when the
 /// entrypoint returns.
 ///
 /// The run does not own the entrypoint. A client that goes away, or a
-/// kill of the run, stops the relay, and the box runs on (BOX-015). The
-/// box ends when its entrypoint returns (BOX-038), and keeps its record.
+/// kill of the run, stops the relay, and the box runs on. The
+/// box ends when its entrypoint returns, and keeps its record.
 pub struct EntrypointProcess {
     /// The entrypoint's host. The run reads the exit code once it ends.
     host: crate::box_runtime::HostHandle,
@@ -748,7 +748,7 @@ fn entrypoint_end_code(state: boxes::core::record::RecordState) -> Option<i32> {
         RecordState::Exited(ExitEnding::Exit { exit_code })
         | RecordState::Stopped(StopEnding::ExitedFirst { exit_code }) => Some(exit_code),
         // 124 for a run past its timeout, and the 137 the record keeps for
-        // an OOM kill (BOX-011).
+        // an OOM kill.
         RecordState::Exited(ExitEnding::Timeout) => Some(124),
         RecordState::Exited(ExitEnding::Oom) => Some(137),
         // A stop by a signal borrows the shell's 128 + signal, so a `min
@@ -1049,7 +1049,7 @@ impl Exec for BoxExec {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             // This spawns the shim — us, re-exec'd — not the user's command, so
-            // a bare ENOENT reads as a missing shell. Name the path (#1175).
+            // a bare ENOENT reads as a missing shell. Name the path.
             let shim = command.as_std().get_program().to_owned();
             command.spawn().map(TokioProcess::shim).map_err(|e| {
                 io::Error::new(
@@ -1156,14 +1156,14 @@ impl Process for TokioProcess {
     }
 }
 
-/// Mints an exec id (BOX-149): a UUIDv7, whatever the exec's mode.
+/// Mints an exec id: a UUIDv7, whatever the exec's mode.
 pub(crate) fn mint_exec_id() -> ExecId {
     ExecId::parse(&uuid::Uuid::now_v7().hyphenated().to_string())
         .expect("a hyphenated UUIDv7 always parses as an exec id")
 }
 
 /// The program and arguments an exec's argv runs as, with no shell between
-/// the client's words and the process (BOX-149). The box host joins them to
+/// the client's words and the process. The box host joins them to
 /// the box's namespaces and cgroup ([`crate::nsenter::Injection`]).
 pub(crate) fn exec_argv(argv: Vec<String>) -> (String, Vec<String>) {
     BoxProgram::Argv(argv).argv()
@@ -1196,7 +1196,7 @@ impl ExecBox {
     }
 
     /// Whether the spec stored beside the box's record lets the box run
-    /// commands (BOX-153). It reads only `io.exec_enabled`, as the PTY
+    /// commands. It reads only `io.exec_enabled`, as the PTY
     /// check of a resume reads `io.pty_enabled`. A box with no stored spec,
     /// or a spec without a `false` key, takes commands. The gate fails
     /// closed: a stored spec that cannot be read or does not parse refuses.
@@ -1225,8 +1225,8 @@ impl ExecBox {
         }
     }
 
-    /// Writes one exec event about `id` to the box's events file
-    /// (BOX-152): the exec's id, mode, PTY flag, principal and argv, and
+    /// Writes one exec event about `id` to the box's events file:
+    /// the exec's id, mode, PTY flag, principal and argv, and
     /// for an `exec_exited` event its exit code and reason. A failed write
     /// is logged and never ends the exec.
     pub(crate) fn write_event(
@@ -1283,7 +1283,7 @@ impl ExecBox {
     }
 }
 
-/// What the stored spec says about exec (BOX-153).
+/// What the stored spec says about exec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecGate {
     /// The box takes commands.
@@ -1295,7 +1295,7 @@ pub(crate) enum ExecGate {
     SpecUnreadable,
 }
 
-/// Whether the spec `bytes` set `io.exec_enabled = false` (BOX-153).
+/// Whether the spec `bytes` set `io.exec_enabled = false`.
 /// `None` when the bytes do not parse as a JSON object.
 pub(crate) fn stored_spec_disables_exec(bytes: &[u8]) -> Option<bool> {
     let spec = serde_json_lenient::from_slice::<serde_json_lenient::Value>(bytes).ok()?;
@@ -1309,7 +1309,7 @@ pub(crate) fn stored_spec_disables_exec(bytes: &[u8]) -> Option<bool> {
     )
 }
 
-/// Who ran an exec and what it ran, as its events carry them (BOX-152).
+/// Who ran an exec and what it ran, as its events carry them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExecFacts {
     /// The user the exec request came from.
@@ -1318,7 +1318,7 @@ pub(crate) struct ExecFacts {
     pub(crate) argv: Vec<String>,
 }
 
-/// What a tty or a detached exec needs to start (BOX-149).
+/// What a tty or a detached exec needs to start.
 #[derive(Debug)]
 pub(crate) struct ManagedStart {
     pub(crate) id: ExecId,
@@ -1422,7 +1422,7 @@ pub(super) fn start_managed_exec_within(
     };
     // The stop is registered before the entry, and both before
     // `exec_started`. A stop of the id that a follower of the events sees
-    // first then finds the exec and ends it (BOX-151).
+    // first then finds the exec and ends it.
     let stop = register_stop(&id);
     let entry = Arc::new(ExecEntry::new(
         id.clone(),
@@ -1529,7 +1529,7 @@ async fn supervise_managed_exec(
     entry.finish(exit);
 }
 
-/// The stop of every exec that still runs, by its id (BOX-151): a tty or a
+/// The stop of every exec that still runs, by its id: a tty or a
 /// detached exec, and an attached one.
 /// The supervisor of the exec removes its token when the exec ends.
 static STOPS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<ExecId, CancellationToken>>> =
@@ -1548,7 +1548,7 @@ pub(crate) fn forget_stop(id: &ExecId) {
     STOPS.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
 }
 
-/// How a stop of one exec ended (BOX-151).
+/// How a stop of one exec ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExecStopAnswer {
     /// How the exec ended.
@@ -1558,7 +1558,7 @@ pub(crate) struct ExecStopAnswer {
     pub(crate) already_ended: bool,
 }
 
-/// Fires the stop of the exec `id` of the box `box_id` (BOX-151). Answers
+/// Fires the stop of the exec `id` of the box `box_id`. Answers
 /// the exec's entry, and whether a stop token was still there to fire.
 /// `None` when this daemon holds no entry for that exec.
 fn fire_stop(box_id: SessionId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
@@ -1582,7 +1582,7 @@ fn fire_stop(box_id: SessionId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
     Some((entry, fired))
 }
 
-/// Stops the exec `id` of the box `box_id` and waits for its end (BOX-151):
+/// Stops the exec `id` of the box `box_id` and waits for its end:
 /// SIGTERM to its process group, a wait, then SIGKILL, through
 /// [`Process::start_kill`] of the injection shim. Only that exec ends. The
 /// box and its other execs keep running. An exec that already ended
@@ -1598,7 +1598,7 @@ pub(crate) async fn stop_exec(box_id: SessionId, id: &ExecId) -> Option<ExecStop
 }
 
 /// A test hook that stops an exec at the earliest point its id is
-/// observable: when its `exec_started` event is written (BOX-151).
+/// observable: when its `exec_started` event is written.
 #[cfg(test)]
 pub(crate) mod stop_at_start {
     use super::*;
@@ -1637,7 +1637,7 @@ pub(crate) mod stop_at_start {
 }
 
 /// Waits for `process` as [`wait_with_timeout`] does, and ends it when
-/// `stop` fires (BOX-151).
+/// `stop` fires.
 async fn wait_or_stop<P: Process>(
     process: &mut P,
     timeout: Option<Duration>,
@@ -1659,7 +1659,7 @@ async fn wait_or_stop<P: Process>(
     (status, ExecExitReason::Exited)
 }
 
-/// Waits for `process`, and ends it once `timeout` runs out (BOX-149):
+/// Waits for `process`, and ends it once `timeout` runs out:
 /// [`Process::start_kill`] (for the shim, SIGTERM to the exec's process
 /// group, its grace period, then SIGKILL), then a wait for the end.
 pub(crate) async fn wait_with_timeout<P: Process>(
@@ -1842,14 +1842,14 @@ async fn feed_terminal(master: std::fs::File, mut input: HeldInputReader) {
 }
 
 /// An [`Exec`] for an attached exec with its own timeout: a [`BoxExec`]
-/// whose process ends once the timeout runs out (BOX-149).
+/// whose process ends once the timeout runs out.
 #[derive(Debug, Clone)]
 pub struct TimedBoxExec {
     pub inner: BoxExec,
     pub timeout: Option<Duration>,
     /// Set when the timeout ended the exec, for its `exec_exited` reason.
     pub timed_out: Arc<AtomicBool>,
-    /// Fires when a stop of the exec's id ends it (BOX-151).
+    /// Fires when a stop of the exec's id ends it.
     pub stop: CancellationToken,
 }
 
@@ -1948,7 +1948,7 @@ impl<P: Process> Process for TimedProcess<P> {
         }
         if self.timed_out.load(Ordering::SeqCst) {
             // The timeout ended the exec, so its status is the timeout's,
-            // whatever the stop left behind (BOX-149).
+            // whatever the stop left behind.
             if let Err(error) = wait_after_stop(&mut self.inner).await {
                 tracing::warn!(%error, "exec: the command did not end after its timeout");
             }

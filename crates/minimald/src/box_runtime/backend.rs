@@ -204,12 +204,12 @@ impl<B: ProcessBackend> BoxProcess for HostProcess<B> {
 /// The real sandboxed child backend: a [`hakoniwa::Child`].
 pub(crate) struct SandboxBackend {
     pub(super) child: hakoniwa::Child,
-    /// The box's classifier leaf (NET-079), removed when this backend — and
+    /// The box's classifier leaf, removed when this backend — and
     /// so the session's last process — is dropped: a leaf does not outlive the
     /// box it decided.
     pub(super) leaf: Option<sandbox::config::ClassifierLeaf>,
     /// Where the init the box's program runs under reports the signal that
-    /// ended the program (#4174), on the daemon's side. `None` for a box
+    /// ended the program, on the daemon's side. `None` for a box
     /// whose first process is its program itself.
     pub(super) init_end: Option<std::path::PathBuf>,
 }
@@ -221,7 +221,7 @@ impl SandboxBackend {
     /// signal `n` ended it, which reads as an exit the program made. The
     /// init's report says it was the signal, so the account is a signal's:
     /// `exit_code` is `None`, as it is for a first process the signal ended
-    /// itself, and a stop records the signal, not a code (BOX-011, BOX-013).
+    /// itself, and a stop records the signal, not a code.
     fn report(&self, s: hakoniwa::ExitStatus) -> ExitReport {
         let signal = self.init_end.as_deref().and_then(read_init_end_signal);
         ExitReport {
@@ -362,7 +362,7 @@ impl ProcessBackend for SandboxBackend {
 }
 
 impl Drop for SandboxBackend {
-    /// Tears the box down and removes its leaf (NET-079): a leaf does not
+    /// Tears the box down and removes its leaf: a leaf does not
     /// outlive the box it decided, and a [`hakoniwa::Child`] does not
     /// terminate when dropped — without the kill, dropping a host that never
     /// reaped its process would both orphan the sandbox and leave a leaf in

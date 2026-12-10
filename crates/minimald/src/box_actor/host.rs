@@ -7,7 +7,7 @@ pub(super) type LaunchedHost = (
     JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
 );
 
-/// The root-owned helper the privileged step installs (BEP-018). It adds
+/// The root-owned helper the privileged step installs. It adds
 /// one box leaf under the allow subtree to the table's set of leaves that
 /// are refused UDP to port 443, or removes it, and it refuses every other
 /// path. Spelled the same as `QUIC443_HELPER` in
@@ -65,7 +65,7 @@ pub(super) fn run_quic443_leaf_helper(
     Err(error)
 }
 
-/// The cgroup operations of the daemon's launch and stop paths (BEP-018):
+/// The cgroup operations of the daemon's launch and stop paths:
 /// the process moves of [`crate::net::classifier::KernelMoves`], and the
 /// blocked-leaves set changed through [`QUIC443_LEAF_HELPER`].
 pub(super) struct HostMoves;
@@ -102,8 +102,8 @@ impl crate::net::classifier::CgroupMoves for HostMoves {
 }
 
 /// Changes one of the table's leaf sets for the box leaf `leaf`: `verb` is
-/// the helper's `add` or `remove` for the blocked-leaves set (BEP-018), or
-/// its `lane-add` or `lane-remove` for the lane set (BEP-083). A daemon
+/// the helper's `add` or `remove` for the blocked-leaves set, or
+/// its `lane-add` or `lane-remove` for the lane set. A daemon
 /// that does not run as root runs the helper through `sudo -n`. A daemon
 /// that runs as root, as the VM guest's does, has no helper and no `sudo`
 /// to run, so it hands `nft` the element the helper would.
@@ -195,12 +195,12 @@ fn run_leaf_set_nft(
     Err(error)
 }
 
-/// The `host_ip` launch's half of the cohort's QUIC stance (BEP-018): the
+/// The `host_ip` launch's half of the cohort's QUIC stance: the
 /// launched box joins the daemon's cohort with its resolved `quic443`
 /// stance, and its processes move into the cohort's blocked leaf while any
 /// member blocks. A box that is not a host-address box (no
 /// `host_ip_enforcement`) shares no address and joins nothing. The box
-/// joins with its lane bit (BEP-083): it declares a credentialed upstream,
+/// joins with its lane bit: it declares a credentialed upstream,
 /// and the lane is in effect on a host of kind `host`.
 ///
 /// # Errors
@@ -248,7 +248,7 @@ fn quic443_placement_refused(error: &crate::net::classifier::CohortPlaceError) -
     ))
 }
 
-/// The stop's half of the cohort's QUIC stance (BEP-018): the box
+/// The stop's half of the cohort's QUIC stance: the box
 /// `box_id` leaves the cohort, and when it was the last blocking member
 /// every other member's processes move back to their own leaves.
 pub(super) fn leave_quic443_cohort(
@@ -259,8 +259,8 @@ pub(super) fn leave_quic443_cohort(
     crate::net::classifier::cohort_quic443_depart_over(cohort, box_id, moves);
 }
 
-/// Which launch of each box holds its `host_ip` cohort membership
-/// (BEP-018). A launch takes a new number before it joins, so the runtime
+/// Which launch of each box holds its `host_ip` cohort membership.
+/// A launch takes a new number before it joins, so the runtime
 /// loop of a host it replaced cannot take the new launch's membership away
 /// when that loop ends late.
 #[derive(Debug, Default)]
@@ -333,7 +333,7 @@ pub(super) fn stop_quic443_launch(
     leave_quic443_cohort(box_id, cohort, moves);
 }
 
-/// The exit path's half of the cohort's QUIC stance (BEP-018): the host
+/// The exit path's half of the cohort's QUIC stance: the host
 /// process of launch `launch` ended on its own, so the box `box_id` leaves
 /// the cohort as a stop makes it leave. When it was the last blocking
 /// member, the other members move back to their own leaves. A launch that
@@ -435,8 +435,8 @@ pub(super) fn watch_quic443_exit(
     })
 }
 
-/// The variables a task run hands the next entrypoint launch of its box
-/// (T43). `min task run` resolves a task's `env_vars` against the caller's
+/// The variables a task run hands the next entrypoint launch of its box.
+/// `min task run` resolves a task's `env_vars` against the caller's
 /// shell and sends them on the run's exec channel, so the values must reach
 /// the launch that starts the box's entrypoint, the task's command. The
 /// exec stages them here by box id, and the next [`BoxActor::ensure_host`]
@@ -508,7 +508,7 @@ pub(crate) mod entrypoint_env {
 }
 
 /// Why a task run cannot start the entrypoint of a box that has its own
-/// network address while a shell for its activate hooks runs (T43). The
+/// network address while a shell for its activate hooks runs. The
 /// run prints it after the line that names the task and the box. It
 /// prints only when the VM host daemon does not confirm that the box's
 /// host-side row stands, so a replaced shell would leave the box rowless.
@@ -591,14 +591,14 @@ impl RestartBehindHookShell {
 /// the watched host's runtime loop ended, once, when it ends with an exit.
 pub(super) type EntrypointWatch = tokio::sync::oneshot::Receiver<box_runtime::HostExit>;
 
-/// Whether a box ends when its entrypoint returns (BOX-038): its spec sets
+/// Whether a box ends when its entrypoint returns: its spec sets
 /// `lifetime = "until_complete"`. A box with no stored spec reads as one,
 /// as a spec stored without `box.lifetime` does.
 pub(super) fn ends_with_entrypoint(spec: Option<&mfile::spec::BoxSpec>) -> bool {
     spec.is_none_or(|spec| spec.lifetime == mfile::spec::Lifetime::UntilComplete)
 }
 
-/// The entry a box runs as its entrypoint and ends with (T43): the spec
+/// The entry a box runs as its entrypoint and ends with: the spec
 /// sets `lifetime = "until_complete"` and names an argv entrypoint. A task
 /// run relays such a box's entrypoint, and the daemon log names the entry
 /// when it returns. The settings decide it, never the Box Type's name.
@@ -608,7 +608,7 @@ pub(crate) fn entry_run_as_entrypoint(spec: &mfile::spec::BoxSpec) -> Option<&st
     runs.then_some(spec.entry.as_str())
 }
 
-/// The `timeout` of a box that ends at it (BOX-037), in whole seconds: the
+/// The `timeout` of a box that ends at it, in whole seconds: the
 /// spec sets `lifetime = "until_complete"` and a timeout. A box that runs
 /// until it is stopped runs past its timeout.
 pub(super) fn timeout_of(spec: &mfile::spec::BoxSpec) -> Option<u64> {
@@ -621,7 +621,7 @@ pub(super) fn timeout_of(spec: &mfile::spec::BoxSpec) -> Option<u64> {
 /// ends, the watch receives its [`box_runtime::HostExit`], and the actor
 /// decides from it whether the box ends.
 ///
-/// This is the one way a box ends without a request (BOX-015, BOX-038):
+/// This is the one way a box ends without a request:
 /// its entrypoint returns. Nothing here, or anywhere in the daemon, ends a
 /// box because it is idle or because its clients went away. A client that
 /// detaches or drops leaves the entrypoint running, and the loop with it.
@@ -929,7 +929,7 @@ impl BoxActor {
             forward.abort();
         }
 
-        // The ports the box published at runtime go with it too (NET-044):
+        // The ports the box published at runtime go with it too:
         // unbind each forward the switch accepted, so a box that stops leaves
         // no live publish behind. Best-effort, like the declared forwards'
         // teardown — `remove_ingress` logs a failed unexpose and moves on,
@@ -950,7 +950,7 @@ impl BoxActor {
         let forwarders = self.live_ingress.take_all();
         self.publications.revoke_all();
         // A declared port bound for this box at a shared-address port's
-        // hand-over (NET-129) goes the way the forwards its attach bound
+        // hand-over goes the way the forwards its attach bound
         // go: unbound here on a native host, left for the host on a
         // VM-backed one.
         let handed = self.live_ingress.take_handed();
@@ -960,7 +960,7 @@ impl BoxActor {
         }
         if !forwarders.is_empty() {
             // The expose's revocation withdraws its admission at the box's
-            // gate first (NET-044), so no new connection crosses the gap
+            // gate first, so no new connection crosses the gap
             // between a port the gate still admits and a forward that is
             // coming down. A relay already gone took its gate with it.
             if let Some(gate) = self
@@ -973,8 +973,8 @@ impl BoxActor {
             }
             let control = self.switch_control().await;
             crate::net::policy::remove_ingress(&control, &forwarders).await;
-            // The VM host daemon's row entries go with the forwards (T94,
-            // NET-138): each port this box admitted against the host-held
+            // The VM host daemon's row entries go with the forwards:
+            // each port this box admitted against the host-held
             // grant is withdrawn once its forward is down — best-effort like
             // the unexpose beside it, because a report that fails leaves a
             // stale row entry, never a live forward, and the box's own
@@ -1050,11 +1050,11 @@ impl BoxActor {
             }
         }
 
-        // Runtime port-publish asks still waiting on a human (NET-045) fail
+        // Runtime port-publish asks still waiting on a human fail
         // closed with the typed nobody-is-attached refusal: a session that is
         // going away has no attached human to answer them, and no caller can
         // be left parked on a reply that will never come. The decision is
-        // audited like every other (NET-046) — and a late answer from the
+        // audited like every other — and a late answer from the
         // task the ask routed through finds no ask left to answer.
         for ask in std::mem::take(&mut self.pending_asks) {
             if let Some(host_ask) = &ask.host_ask {
@@ -1243,7 +1243,7 @@ impl BoxActor {
         }
         // A hook launch holds the shell. Every other launch starts the
         // spec's entrypoint, so a task box runs its task as its first
-        // process, and the box ends when that process returns (BOX-038).
+        // process, and the box ends when that process returns.
         let spec = box_runtime::LaunchSpec { spec, for_hooks };
         // Read before the launcher takes the spec: the host hands it to each
         // binding, which raises no shell-exit prompt for a box that ends.
@@ -1317,8 +1317,7 @@ impl BoxActor {
                 delta,
                 archives_dir,
                 // A registered box: its shell-exit prompt says a kept session's
-                // network registration is restored on its next attach or exec
-                // (NET-138).
+                // network registration is restored on its next attach or exec.
                 holds_host_row: record.box_addresses.is_some(),
                 ends_with_entrypoint,
                 session_id: record.id,
@@ -1326,7 +1325,7 @@ impl BoxActor {
                 // they write to and the process whose namespaces they join.
                 composition: self.composition(),
                 connection_env,
-                // The host owns the box's name-lifecycle half (NET-128): its
+                // The host owns the box's name-lifecycle half: its
                 // `mainloop` marks the name running on the way in and stopped
                 // on the way out, so a shared-address name answers NODATA while
                 // no host is alive to answer it.
@@ -1347,12 +1346,12 @@ impl BoxActor {
             None => (None, spawn.await),
         };
         // A program's gate stays shut in the host until the end of this
-        // launch's post-spawn steps (#4184). A launch that fails or is
+        // launch's post-spawn steps. A launch that fails or is
         // dropped before then leaves the gate with the host, which drops it
         // only after it has reaped the box.
         let (host, task, host_ip_enforcement) = spawned.map_err(|e| {
             // A failed spawn reaches no host loop, so nothing else ends the
-            // launch mark (NET-070).
+            // launch mark.
             self.hostnames
                 .write()
                 .expect("hostname registry lock poisoned")
@@ -1361,7 +1360,7 @@ impl BoxActor {
         })?;
         // The confirmation was a read, not a reservation: the VM host daemon
         // may have withdrawn the row at its grace's end between that read
-        // and this launch (NET-138). Read it again now the new host is up,
+        // and this launch. Read it again now the new host is up,
         // before the slot is marked as holding it; a row gone in between
         // ends the launch as the read before it would have.
         if rejoins_row && !self.host_row_stands(&record).await {
@@ -1375,8 +1374,8 @@ impl BoxActor {
         // the switch under that row.
         self.slot_holds_row =
             record.box_addresses.is_some() && record.host_row_bound && rejoins_row;
-        // The first launch of a registered box binds its host-side row
-        // (NET-138). Recorded on the record, so a restarted daemon knows the
+        // The first launch of a registered box binds its host-side row.
+        // Recorded on the record, so a restarted daemon knows the
         // row is gone, before anything else can fail the launch: the kill
         // below ends the switch attachment, and with it the row, so a
         // binding not yet recorded by then would let a later launch run
@@ -1471,7 +1470,7 @@ impl BoxActor {
             );
         }
         // The box's lane is admitted, its cohort joined and its record
-        // written: the program it runs can connect now (#4184). A host that
+        // written: the program it runs can connect now. A host that
         // is already gone took the gate with it, and there is no program to
         // start.
         let _ = host.release_program().await;
@@ -1489,7 +1488,7 @@ impl BoxActor {
         Ok(())
     }
 
-    /// Whether this registered box's host-side row is gone (NET-138): the
+    /// Whether this registered box's host-side row is gone: the
     /// record says a launch bound it, and the slot does not hold that
     /// launch's host alive. The row lives exactly as long as the binding
     /// launch's switch attachment and the daemon never registers it again,
@@ -1541,8 +1540,8 @@ impl BoxActor {
             == Some(true)
     }
 
-    /// Records the launch's own placement outcome on this session's record
-    /// (NET-079): `per_box` when the launch placed this session's
+    /// Records the launch's own placement outcome on this session's record:
+    /// `per_box` when the launch placed this session's
     /// host-address box in a classifier leaf of the host's tree, `none` when
     /// it did not. The box's record of its own launch, in the daemon-owned
     /// field the read surfaces show, rather than the host's state as it
@@ -1700,7 +1699,7 @@ impl BoxActor {
                 .record()
                 .await
                 .map_err(AttachError::LoadoutFailed)?;
-            // An ended box is resumed only by an attach (BOX-025). A host
+            // An ended box is resumed only by an attach. A host
             // launched here would run its entrypoint again behind the
             // record's back. Checked before the `Active` gate below: an
             // ended box is not `Active` either, and the gate's refusal says
@@ -1751,8 +1750,8 @@ impl BoxActor {
             // never runs. Any other caller (an exec, an attach, a resume)
             // keeps the shell: it staged no environment for the entrypoint.
             //
-            // A box that holds a host-side row (NET-138) keeps that row
-            // across the replacement (#3077). The VM host daemon detaches a
+            // A box that holds a host-side row keeps that row
+            // across the replacement. The VM host daemon detaches a
             // row when its host ends and withdraws it only after a grace,
             // so the launch below rejoins the row while the daemon says it
             // stands. That is asked before the hook shell ends: a row the
@@ -1790,7 +1789,7 @@ impl BoxActor {
                 self.relaunch_row_confirmed = rejoins_row;
             } else {
                 if replace {
-                    // The hook shell never exits (BOX-015), so a run that
+                    // The hook shell never exits, so a run that
                     // relayed it would wait for a task that never starts.
                     tracing::warn!(
                         box_id = %self.record.id(),
@@ -1819,7 +1818,7 @@ impl BoxActor {
 
         // The wait for a closed host's exit did not settle, so the box may
         // be ending. A launch here could run an `until_complete`
-        // entrypoint a second time (BOX-038): refuse, and launch nothing.
+        // entrypoint a second time: refuse, and launch nothing.
         if self.exit_unsettled {
             tracing::warn!(
                 box_id = %self.record.id(),
@@ -1885,16 +1884,16 @@ impl BoxActor {
         Ok(host)
     }
 
-    /// Starts the box's entrypoint again for a restart (BOX-176), with no
+    /// Starts the box's entrypoint again for a restart, with no
     /// client attached. The restart already set the record to `running`
     /// from the stored spec.
     ///
-    /// A host that the restart launched for `on_activate` (BOX-028) is kept
+    /// A host that the restart launched for `on_activate` is kept
     /// when the box starts its shell, and the shell starts when a client
     /// attaches, as after an activation. It is replaced when the box starts
     /// an argv, or the entrypoint never starts. A box that holds a host-side
     /// row keeps its host, as an attach keeps it. The launch runs no
-    /// lifecycle hook (BOX-177).
+    /// lifecycle hook.
     pub(super) async fn restart_launch(
         &mut self,
         session_hnd: BoxHandle,
@@ -1915,11 +1914,10 @@ impl BoxActor {
             let starts_argv = self.starts_argv().await;
             if holds_host_row && starts_argv {
                 // Replacing the hook shell ends the box's host-side row
-                // here, and keeping it never starts the entrypoint
-                // (BOX-176, BOX-178).
+                // here, and keeping it never starts the entrypoint.
                 // Known gap: a restart of such a box fails closed. Tracked by
                 // https://github.com/gominimal/minimal/issues/3231. A task
-                // run rejoins a standing row in `ensure_host` (#3077); a
+                // run rejoins a standing row in `ensure_host`; a
                 // restart does not do that yet.
                 tracing::warn!(
                     box_id = %self.record.id(),
@@ -1980,10 +1978,10 @@ impl BoxActor {
     }
 
     /// Clears the record's `ends_with_run` mark once a task run started
-    /// the box's entrypoint (T43, NET-131). Until then a daemon restart
+    /// the box's entrypoint. Until then a daemon restart
     /// destroys the box, so a client lost before the task starts strands
     /// no box. After it, the box ends with its entrypoint and keeps its
-    /// record (BOX-038). A failed write keeps the mark, and is logged.
+    /// record. A failed write keeps the mark, and is logged.
     async fn clear_ends_with_run(&mut self) {
         let cleared = async {
             let mut record = self.record.record().await?;
@@ -2071,7 +2069,7 @@ impl BoxActor {
     }
 
     /// Revokes the credentialed lane of a box that runs to completion once
-    /// its record says it ended, as its destroy would (BEP-043): the record
+    /// its record says it ended, as its destroy would: the record
     /// stays for `min task rm` and the logs, so a co-resident box must not
     /// redeem the box's sealed values until then. The VM host daemon holds
     /// the lane and decides whether the box has one. The report runs off
@@ -2348,8 +2346,8 @@ impl BoxActor {
     }
 }
 
-/// The daemon's grace period between a stop's SIGTERM and its SIGKILL
-/// (BOX-013). The daemon has no setting for it yet.
+/// The daemon's grace period between a stop's SIGTERM and its SIGKILL.
+/// The daemon has no setting for it yet.
 pub(crate) const STOP_GRACE: std::time::Duration = minimald_rpc::STOP_GRACE;
 
 /// How often a stop checks, inside its grace period, whether the box ended.
@@ -2372,8 +2370,8 @@ fn stop_signal_name(signal: i32) -> &'static str {
 ///
 /// Interim: the SIGHUP step is the short-term option (a) of
 /// gominimal/arch#201. It is not part of the design's stop, which is
-/// SIGTERM, the grace period, then SIGKILL. A timeout (`time_out_box`,
-/// BOX-037) uses the step too. gominimal/minimal#3741 removes it, when an
+/// SIGTERM, the grace period, then SIGKILL. A timeout (`time_out_box`)
+/// uses the step too. gominimal/minimal#3741 removes it, when an
 /// init runs in front of the session shell.
 const SHELL_HUP_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -2382,7 +2380,7 @@ const SHELL_HUP_AFTER: std::time::Duration = std::time::Duration::from_millis(50
 ///
 /// Interim: only the SIGHUP step of a stop and a timeout reads it. That
 /// step is the short-term option (a) of gominimal/arch#201, not part of the
-/// design's SIGTERM, grace period, SIGKILL stop. `time_out_box` (BOX-037)
+/// design's SIGTERM, grace period, SIGKILL stop. `time_out_box`
 /// uses it too. gominimal/minimal#3741 removes the step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntrypointKind {
@@ -2406,7 +2404,7 @@ impl EntrypointKind {
 
     /// The kind of entrypoint of a box whose held spec is `held`. `None` is
     /// a spec never read: that box is a `Program`, so its stop sends no
-    /// interim SIGHUP (gominimal/arch#201). `Some(None)` is a box filed with
+    /// interim SIGHUP. `Some(None)` is a box filed with
     /// no spec, which starts its shell.
     pub(crate) fn of_held(held: Option<Option<&mfile::spec::BoxSpec>>) -> Self {
         match held {
@@ -2421,8 +2419,8 @@ pub(super) fn signal_names(signals: &[i32]) -> Vec<&'static str> {
     signals.iter().map(|s| stop_signal_name(*s)).collect()
 }
 
-/// The grace period between the SIGTERM and the SIGKILL a timeout sends
-/// (BOX-037): the stop's [`STOP_GRACE`]. A test can shorten it per box.
+/// The grace period between the SIGTERM and the SIGKILL a timeout sends:
+/// the stop's [`STOP_GRACE`]. A test can shorten it per box.
 fn timeout_grace(box_id: &boxes::SessionId) -> std::time::Duration {
     #[cfg(test)]
     if let Some(grace) = super::timeout_grace_seam::grace(box_id) {
@@ -2432,7 +2430,7 @@ fn timeout_grace(box_id: &boxes::SessionId) -> std::time::Duration {
     STOP_GRACE
 }
 
-/// What a stop's signals did to the box (BOX-013).
+/// What a stop's signals did to the box.
 #[derive(Debug)]
 pub(crate) struct StopOutcome {
     /// How the box ended, as its record stores it.
@@ -2445,19 +2443,19 @@ pub(crate) struct StopOutcome {
 }
 
 /// How long a stop that ended the box's task containers waits for the
-/// entrypoint to end with them (BOX-013). A task box's relay forwards the
+/// entrypoint to end with them. A task box's relay forwards the
 /// task's exit and ends within it. A session box's shell does not end, and
 /// the box's own stop takes over once it passes.
 pub(crate) const TASK_EXIT_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a graceful stop waits for a task run of the box to deliver its
-/// exit to the in-box helper (BOX-013), once its containers have ended. The
+/// exit to the in-box helper, once its containers have ended. The
 /// run tears the container's network down before it sends the exit, and a
 /// stop that signalled the helper first would record the signal, not the
 /// task's exit. A run that has not delivered by then is left behind.
 pub(crate) const TASK_EXIT_DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Ends the task containers the box's invocations run in (BOX-013): the
+/// Ends the task containers the box's invocations run in: the
 /// containers a task run records beside the box, which the box's own PID
 /// namespace does not hold. A task box's entrypoint is the in-box relay, not
 /// the task: signalling only the box ends the relay and leaves the task
@@ -2552,7 +2550,7 @@ pub(crate) async fn stop_task_containers(
     stop
 }
 
-/// Sends a stop's signals to every process in the box (BOX-013), and reads
+/// Sends a stop's signals to every process in the box, and reads
 /// how the entrypoint ended from the host loop `entrypoint`, which ends when
 /// the entrypoint does.
 ///
@@ -2580,7 +2578,7 @@ pub(crate) async fn stop_task_containers(
 ///
 /// Interim: the SIGHUP step is the short-term option (a) of
 /// gominimal/arch#201. It is not part of the design's SIGTERM, grace period,
-/// SIGKILL stop. The timeout path (`time_out_box`, BOX-037) uses it too.
+/// SIGKILL stop. The timeout path (`time_out_box`) uses it too.
 /// gominimal/minimal#3741 removes it, when an init runs in front of the
 /// session shell. Then `kind` goes too.
 pub(crate) async fn stop_box_processes(
@@ -2714,7 +2712,7 @@ pub(crate) async fn stop_box_processes(
     }
 }
 
-/// The `data` of the `exited` event a stop records (BOX-013): the reason,
+/// The `data` of the `exited` event a stop records: the reason,
 /// and the exit code or the signal the record stores.
 pub(crate) fn stopped_event_data(
     ending: boxes::core::record::StopEnding,
@@ -2732,7 +2730,7 @@ pub(crate) fn stopped_event_data(
 }
 
 /// The key of an `exited` event's `data` that names the ending reason of
-/// the stop half of a restart (BCLI-068). Its one value is
+/// the stop half of a restart. Its one value is
 /// [`STOPPED_BY_RESTART`]. The `reason` key stays `stopped`, as BOX-011
 /// gives it for every stopped record, and a plain stop writes no such key.
 /// A client that reads the box `stopped` after its attach ended reads this
@@ -2761,13 +2759,13 @@ impl BoxActor {
     /// read. A launch reads the spec before it starts a host, so a box with
     /// a host holds it. A box whose spec was never read is a `Program`: a
     /// stop that cannot decide sends the design's SIGTERM, grace period,
-    /// SIGKILL and no interim SIGHUP (gominimal/arch#201). A box filed with
+    /// SIGKILL and no interim SIGHUP. A box filed with
     /// no spec starts its shell, so it is a `Shell`.
     fn entrypoint_kind(&self) -> EntrypointKind {
         EntrypointKind::of_held(self.held_spec.as_ref().map(|spec| spec.as_deref()))
     }
 
-    /// Stops the box and keeps its record (BOX-013): signals every process
+    /// Stops the box and keeps its record: signals every process
     /// in it, tears its host down, sets the record to `stopped` with how the
     /// entrypoint ended, and records an `exited` event. One `box.stop` span
     /// covers the whole stop and carries the ending signal.
@@ -2782,8 +2780,7 @@ impl BoxActor {
 
     /// [`Self::stop_box`] for the stop half of a restart. An attached
     /// client is told of a restart, not a stop, and the `exited` event
-    /// carries the `restart` ending reason before the start runs
-    /// (BCLI-068).
+    /// carries the `restart` ending reason before the start runs.
     pub(super) async fn stop_box_for_restart(
         &mut self,
         grace: std::time::Duration,
@@ -2869,7 +2866,7 @@ impl BoxActor {
                 // any signal, so an attached client is told the box was
                 // stopped or restarted, and sees no shell-exit prompt.
                 host.announce_end(end).await;
-                // The task containers first (BOX-013), relay still up: the
+                // The task containers first, relay still up: the
                 // task's exit reaches the box, and what the entrypoint then
                 // records is the task's own ending.
                 task_stop = Some(
@@ -2969,7 +2966,7 @@ impl BoxActor {
     }
 
     /// Arms the deadline of an `until_complete` box whose spec sets a
-    /// timeout of `secs` seconds (BOX-037), from now. A timeout too large
+    /// timeout of `secs` seconds, from now. A timeout too large
     /// for the clock arms nothing: the box never reaches it.
     pub(super) fn arm_timeout(&mut self, secs: u64) {
         let at = tokio::time::Instant::now().checked_add(std::time::Duration::from_secs(secs));
@@ -2982,7 +2979,7 @@ impl BoxActor {
         );
     }
 
-    /// Signals every process in a box that ran past its timeout (BOX-037),
+    /// Signals every process in a box that ran past its timeout,
     /// execs included, as a graceful stop does: SIGTERM, the grace period,
     /// then SIGKILL to what still runs. Then tears the host down, sets the
     /// record to `exited` with `reason = "timeout"` and no exit code, and
@@ -3070,7 +3067,7 @@ impl BoxActor {
         Ok(sent)
     }
 
-    /// Writes the `exited` record and event that a timeout (BOX-037) kept
+    /// Writes the `exited` record and event that a timeout kept
     /// on the actor when its own write failed. On success the box is
     /// `exited`, not `stopped`, so this answers an error, and the stop's
     /// caller answers from the record that the box already exited.
@@ -3703,7 +3700,7 @@ mod quic443_cohort_tests {
     }
 }
 
-/// Test-only: fails the launch of a restart of a box (BOX-176), once,
+/// Test-only: fails the launch of a restart of a box, once,
 /// before it starts anything, so a test can see what a failed start leaves.
 /// Keyed by box id, so tests running beside each other keep their own.
 #[cfg(test)]

@@ -127,15 +127,15 @@ pub(crate) struct InjectedCommands {
     /// included — from inside a sealed box.
     pub(crate) seal_none_box: bool,
     /// The box's id, which the `host_ip` cohort records an injected
-    /// process under (BEP-018).
+    /// process under.
     pub(crate) box_id: String,
     /// The box's classifier leaf, which the hook joins before it joins the
-    /// namespaces, so it never runs in the daemon's own leaf (NET-079).
+    /// namespaces, so it never runs in the daemon's own leaf.
     /// `None` for a box this host placed in no leaf.
     pub(crate) leaf: Option<sandbox::config::ClassifierLeaf>,
     /// Whether the box runs with host-address enforcement.
     pub(crate) host_ip_enforced: bool,
-    /// The `host_ip` cohort the hook is checked against (BEP-018): the
+    /// The `host_ip` cohort the hook is checked against: the
     /// daemon's one outside tests.
     pub(crate) cohort: &'static std::sync::Mutex<crate::net::classifier::CohortQuic443>,
 }

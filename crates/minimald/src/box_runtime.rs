@@ -29,7 +29,7 @@ use crate::box_manager::BoxControl;
 use crate::workspace_delta::DeltaSource;
 use boxes::NetworkMode;
 use boxes::keys::{ChordMatcher, FeedOutcome, KeyAction, SessionKeys};
-// The one per-box egress enforcement type (NET-079): shared with the session
+// The one per-box egress enforcement type: shared with the session
 // record that carries a box's own launch outcome, so a launch's decision and
 // the record it lands on are one type with no conversion between them.
 use minimald_rpc::HostIpEnforcement;
@@ -70,7 +70,7 @@ pub(crate) struct HostExit {
     pub(crate) reason: Option<ExitReason>,
     /// Whether a kill from the daemon ended the host. `false` when the
     /// entrypoint returned, or ended, with no kill asked for: only that end
-    /// ends the box (BOX-038).
+    /// ends the box.
     pub(crate) requested: bool,
 }
 
@@ -117,20 +117,20 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// Set when a stop or a removal of the box tells this host it is under
     /// way ([`Message::BoxEnding`]), before it signals the box's processes.
     /// The teardown to the attached binding then carries this cause, not a
-    /// process exit, so the binding raises no shell-exit prompt (BCLI-068).
+    /// process exit, so the binding raises no shell-exit prompt.
     box_end: Option<BoxEnd>,
     /// The master-side fd of the Pty. On a host whose entrypoint runs on
     /// pipes, the read end of its stdout pipe (see [`Self::pipes`]).
     master: AsyncFd<std::fs::File>,
     /// The entrypoint's stdin and stderr pipes, on a host whose launch ran
-    /// its entrypoint on pipes, not on a terminal (T43). `None` otherwise.
+    /// its entrypoint on pipes, not on a terminal. `None` otherwise.
     pipes: Option<HostPipes>,
-    /// The box's output log (BOX-155). Every read from the master lands
+    /// The box's output log. Every read from the master lands
     /// here first, whether or not a binding is attached, so the attached
     /// client is a second reader and the log is complete after it leaves.
     output_log: BoxOutputLog,
     /// The box's directory beside its mounts, handed to each binding so it
-    /// can record `detached` when its client leaves (BOX-016). `None` for a
+    /// can record `detached` when its client leaves. `None` for a
     /// host whose workspace is not in the box store (tests).
     box_dir: Option<boxes::store::BoxDir>,
     /// Various attributes about the running terminal.
@@ -163,7 +163,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     // net-guard-less tests.
     net_guard: Option<Box<dyn sandbox::NetGuard>>,
 
-    /// The box's listen-publication watcher (NET-016, NET-017): publishes
+    /// The box's listen-publication watcher: publishes
     /// the ports its processes listen on when the box's ingress rules
     /// permit them, and withdraws each one whose listener closed. Started
     /// in `build` from the plan the launch staged, stopped in `mainloop`
@@ -173,7 +173,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// and any launch that staged no plan).
     listen_watcher: Option<crate::net::listeners::ListenWatcher>,
 
-    /// The session's hostname-registry marker (NET-128): marked running when
+    /// The session's hostname-registry marker: marked running when
     /// this host's `mainloop` starts and stopped when it returns, so a name
     /// the box shares with its node answers NODATA while no host is running.
     /// `None` for hosts built without one (tests, and a task's host).
@@ -219,7 +219,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     #[cfg_attr(test, allow(dead_code))]
     seal_injection: bool,
 
-    /// The box's classifier leaf (NET-079): handed to every process injected
+    /// The box's classifier leaf: handed to every process injected
     /// into this session so it joins the leaf — in the shim, before it joins
     /// the box's namespaces, from the daemon's own cgroup namespace where the
     /// leaf is reachable. `None` on a host that places no box.
@@ -303,12 +303,12 @@ pub(crate) struct HostParams {
     pub control: Option<BoxControl>,
     pub delta: Option<Arc<DeltaSource>>,
     pub archives_dir: std::path::PathBuf,
-    /// Whether the session's record carries host-handed addresses (T66): the
-    /// box is registered, so its host-side row ends with this host's shell
-    /// (NET-138). The shell-exit prompt words its Keep item for that.
+    /// Whether the session's record carries host-handed addresses: the
+    /// box is registered, so its host-side row ends with this host's shell.
+    /// The shell-exit prompt words its Keep item for that.
     pub holds_host_row: bool,
     /// Whether the box ends when its entrypoint returns: its spec sets
-    /// `lifetime = "until_complete"` (BOX-038). The daemon ends such a box
+    /// `lifetime = "until_complete"`. The daemon ends such a box
     /// whether or not a client is attached, so a shell exit raises no
     /// shell-exit prompt. A box that runs until it is stopped keeps the
     /// prompt, because the box outlives its shell.
@@ -316,7 +316,7 @@ pub(crate) struct HostParams {
     pub session_id: boxes::SessionId,
     pub composition: Option<Arc<boxes::core::compose::Composition>>,
     pub connection_env: ConnectionEnv,
-    /// The session's hostname-registry marker (NET-128): the host marks the
+    /// The session's hostname-registry marker: the host marks the
     /// box's name running when it takes over and stopped when it exits, so a
     /// name the box shares with its node answers NODATA while a dead box's
     /// listeners would otherwise be spoken for by the node's own. `None` for
@@ -325,8 +325,8 @@ pub(crate) struct HostParams {
     pub name_marker: Option<NameMarker>,
 }
 
-/// The classifier leaf a process injected into the box `box_id` joins
-/// (BEP-018): the `host_ip` cohort's blocked leaf while the cohort blocks
+/// The classifier leaf a process injected into the box `box_id` joins:
+/// the `host_ip` cohort's blocked leaf while the cohort blocks
 /// UDP 443 and moves this box's processes, else `own`, the box's own leaf.
 /// `true` comes with the blocked leaf: the shim's pid must then be recorded
 /// under the box ([`report_spawned_pid`]).
@@ -349,7 +349,7 @@ pub(crate) fn injection_leaf(
 /// Builds the command that runs `injection` in the box `box_id`, placed in
 /// the box's classifier leaf `leaf`. Every process the daemon injects into a
 /// box takes this path, an exec and a lifecycle hook alike, so none of them
-/// runs in the daemon's own leaf (NET-079). `host_ip_enforced` says whether
+/// runs in the daemon's own leaf. `host_ip_enforced` says whether
 /// the box runs with host-address enforcement, which is what makes it a
 /// member of the `host_ip` cohort `cohort`: the daemon's one
 /// ([`crate::net::classifier::cohort_quic443`]) outside tests.
@@ -488,7 +488,7 @@ fn reap_with_slow_notice<T>(
 }
 
 /// How long the daemon waits for an injected shim to join its classifier
-/// leaf before it checks the `host_ip` cohort again anyway (BEP-018).
+/// leaf before it checks the `host_ip` cohort again anyway.
 #[cfg_attr(test, allow(dead_code))]
 const INJECTION_JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -525,8 +525,8 @@ pub(crate) fn wait_for_injection_join(
 /// to empty the box's own leaf. It is the bound an admit's move takes.
 const INJECTION_MOVE_PASSES: usize = 8;
 
-/// Why the check after an injected shim's join refused the injection
-/// (BEP-018): a process of it could not be moved into the blocked leaf.
+/// Why the check after an injected shim's join refused the injection:
+/// a process of it could not be moved into the blocked leaf.
 #[derive(Debug)]
 pub(crate) struct InjectionRefused {
     /// The process that could not be moved.
@@ -539,7 +539,7 @@ pub(crate) struct InjectionRefused {
     pub(crate) stranded: Vec<i32>,
 }
 
-/// The check after the injected shim `pid` joined its leaf (BEP-018). It
+/// The check after the injected shim `pid` joined its leaf. It
 /// runs under the cohort's lock, so no admit runs between it and its moves.
 /// A shim given the blocked leaf (`given_blocked`) is recorded under the
 /// box. A shim given `own`, the box's own leaf, while the cohort did not
@@ -677,7 +677,7 @@ fn proc_alive(pid: i32) -> bool {
 /// Only a missing file or a `Z` or `X` state says it is gone. Any other read
 /// error (`EMFILE` among them, which also fails the pin) says nothing about
 /// it, so the process counts as alive and the join check does not take a
-/// live shim as joined (BEP-018).
+/// live shim as joined.
 fn stat_alive(read: io::Result<String>) -> bool {
     match read {
         Ok(stat) => {
@@ -806,8 +806,8 @@ pub(crate) fn report_spawned_pid(
     Ok(())
 }
 
-/// The sealed values a host launch of the box places in its environment
-/// (BEP-007): the ones its record holds, which the create copied from the
+/// The sealed values a host launch of the box places in its environment:
+/// the ones its record holds, which the create copied from the
 /// request. [`place_launch_deliveries`] places them.
 pub(crate) fn launch_deliveries(record: &boxes::Record) -> Vec<boxes::SealedDelivery> {
     record.sealed_deliveries.clone()
@@ -842,7 +842,7 @@ pub(crate) fn launch_span(
 
 /// Runs a launch inside its `box.launch` span (from [`launch_span`]) and
 /// closes the span when the launch completes. A launch that failed marks the
-/// span and says why in its status (gominimal/minimal#3223) before the error
+/// span and says why in its status before the error
 /// goes up. The span is taken by value, so no handle outlives the launch: the
 /// span's duration is the launch's, not the binding setup and attach hooks
 /// that follow it.
@@ -859,8 +859,8 @@ pub(crate) async fn launch_in_span<T, E: std::fmt::Display>(
     launched
 }
 
-/// Places the grants' sealed values in a launch's connection layer
-/// (BEP-007), before the launcher builds the shell from `attach_env`, so the
+/// Places the grants' sealed values in a launch's connection layer,
+/// before the launcher builds the shell from `attach_env`, so the
 /// values exist before the shell's entrypoint runs. Returns the placed
 /// connection layer for the host to keep, layer onto what it runs in the box
 /// and republish for the shell to re-read. Logs once per variable, through
@@ -879,8 +879,8 @@ pub(crate) fn place_launch_deliveries(
     connection_env
 }
 
-/// Places each grant's sealed value in the grant's environment variable
-/// (BEP-007), over any value `env` held there, so the variable holds the
+/// Places each grant's sealed value in the grant's environment variable,
+/// over any value `env` held there, so the variable holds the
 /// sealed value and nothing else. The daemon never holds a plaintext token:
 /// a sealed value is all a create request carries. Logs one debug line per
 /// variable, naming the box and the variable, never the value.
@@ -910,22 +910,22 @@ pub(crate) fn place_sealed_deliveries(
     }
 }
 
-/// Where a box with added CAs (BEP-011) finds its CA bundle: the
+/// Where a box with added CAs finds its CA bundle: the
 /// box's own copy of the system roots with the CAs appended. The bundle a
 /// package ships can be the package store's own file, so the launch writes
 /// a new file here and never writes into the one it replaces.
 pub(crate) const BOX_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 /// The hashed certificate directory each added CA is linked in under its
-/// subject hash (BEP-011), beside the system roots.
+/// subject hash, beside the system roots.
 pub(crate) const BOX_CA_DIR: &str = "/etc/ssl/certs";
 
-/// Where a box with added CAs (BEP-011) finds all of them in one file, for
+/// Where a box with added CAs finds all of them in one file, for
 /// `NODE_EXTRA_CA_CERTS`: its `trusted_cas` and its `infrastructure_cas`.
 pub(crate) const BOX_CAS: &str = "/etc/ssl/certs/minimal-box-cas.pem";
 
-/// The CAs a host launch of the box adds to the box's trust store
-/// (BEP-011), each PEM-encoded: the stored spec's `trusted_cas`, then its
+/// The CAs a host launch of the box adds to the box's trust store,
+/// each PEM-encoded: the stored spec's `trusted_cas`, then its
 /// `infrastructure_cas`, which holds the proxy's root for a box the create
 /// gave one, then the record's `infrastructure_cas`, which holds it for a
 /// box with no spec and for a record that predates the spec's list. The
@@ -994,7 +994,7 @@ pub(crate) fn add_system_cas(box_id: &str, cas: &[String]) {
 }
 
 /// The trust variables a launch sets for a box whose trust store has added
-/// CAs (BEP-011): `NODE_EXTRA_CA_CERTS` at [`BOX_CAS`], and, when the box
+/// CAs: `NODE_EXTRA_CA_CERTS` at [`BOX_CAS`], and, when the box
 /// has its own CA bundle, `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` at it. A
 /// box whose packages ship no bundle gets no bundle, so those two stay unset
 /// and a tool that reads them keeps its own public roots. Empty when no CA
@@ -1026,7 +1026,7 @@ pub(crate) fn layer_trust_env(
 }
 
 /// The `NO_PROXY` entries every box whose environment points at the proxy
-/// carries (BEP-012), ahead of the box's own `[network.bep] no_proxy`
+/// carries, ahead of the box's own `[network.bep] no_proxy`
 /// entries: the local zone and loopback, so in-box and peer traffic never
 /// goes through the proxy.
 const NO_PROXY_DEFAULTS: [&str; 4] = [
@@ -1036,7 +1036,7 @@ const NO_PROXY_DEFAULTS: [&str; 4] = [
     "127.0.0.1",
 ];
 
-/// The proxy variables a launch of the box sets (BEP-012), in a fixed order:
+/// The proxy variables a launch of the box sets, in a fixed order:
 /// `HTTPS_PROXY` and `HTTP_PROXY` at the Box Egress Proxy's listener on
 /// `subnet`, `NO_PROXY`, and `NODE_USE_ENV_PROXY=1`, which Node's built-in
 /// `fetch` needs before it reads the other three.
@@ -1044,7 +1044,7 @@ const NO_PROXY_DEFAULTS: [&str; 4] = [
 /// Empty unless the box's steering is `proxy_env` or `both`, or its
 /// `[network.bep] proxy_env` is true. Also empty when the box declares no
 /// credentialed upstream, or its network mode on a host of kind `host` puts
-/// the lane out of effect (BEP-085): such a box cannot reach the proxy's
+/// the lane out of effect: such a box cannot reach the proxy's
 /// address, so the variables would send all of its HTTP traffic to an
 /// address that drops it. A `host_ip` box on a VM host gets them.
 pub(crate) fn launch_proxy_env(
@@ -1079,7 +1079,7 @@ pub(crate) fn launch_proxy_env(
     ]
 }
 
-/// Places the proxy variables (BEP-012) in a launch's connection layer, over
+/// Places the proxy variables in a launch's connection layer, over
 /// any value the layer held there, so the shell's launch environment and
 /// everything the host runs in the box carry them. Call it before
 /// [`place_launch_deliveries`], which keeps the layer it reads.
@@ -1121,7 +1121,7 @@ pub(crate) fn host_kind_of(transport: crate::net::SwitchTransport) -> paths::Hos
     }
 }
 
-/// The host's half of the name lifecycle (NET-128): the registry and the
+/// The host's half of the name lifecycle: the registry and the
 /// stable session id, so the host can mark its box's name running when it
 /// starts and stopped when it exits. Held by [`HostParams`] and copied into
 /// the [`Host`], because the mark belongs to the *host's* lifetime, not the
@@ -1138,7 +1138,7 @@ pub(crate) struct NameMarker {
     /// The host launch this marker's host belongs to
     /// ([`crate::net::dns::HostnameRegistry::begin_host_launch`]). The stop
     /// mark carries it, so a replaced host cannot mark a newer host's box
-    /// stopped (NET-070).
+    /// stopped.
     launch: u64,
 }
 
@@ -1157,8 +1157,8 @@ impl NameMarker {
         }
     }
 
-    /// The box's host is running: its name answers at its address (NET-128) —
-    /// the state every box is in from finalize (NET-011), so a mark that finds
+    /// The box's host is running: its name answers at its address —
+    /// the state every box is in from finalize, so a mark that finds
     /// nothing stopped changes nothing.
     pub(crate) fn mark_running(&self) {
         self.registry
@@ -1167,7 +1167,7 @@ impl NameMarker {
             .mark_running(self.session_id);
     }
 
-    /// The box's host has exited (NET-128): its name stays held — a stopped
+    /// The box's host has exited: its name stays held — a stopped
     /// box is never mistaken for one that never existed — but a name it
     /// shares with the node answers NODATA until a host runs again, so the
     /// node's own listener at that port is not spoken for by a dead box.
@@ -1239,8 +1239,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     }
 
     /// The command that runs `injection` in this box: sealed as the box's
-    /// launch is, and placed in the box's classifier leaf (NET-079), with
-    /// the `host_ip` cohort's UDP 443 check (BEP-018). Built apart from
+    /// launch is, and placed in the box's classifier leaf, with
+    /// the `host_ip` cohort's UDP 443 check. Built apart from
     /// [`Self::command_in_session`] so a test can build it: under test that
     /// method builds a host-side command instead.
     ///
@@ -1371,7 +1371,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// Returns the [`HostHandle`] alongside the [`JoinHandle`] of the runtime
     /// loop, so the owner can await full teardown (process reaped, sandbox guard
     /// dropped) after issuing a [`HostHandle::kill`], and the per-box egress
-    /// enforcement this launch placed the box under (NET-079) — the launch's
+    /// enforcement this launch placed the box under — the launch's
     /// own outcome, carried out beside the host it produced so the session
     /// can record it on the box's behalf without asking the running host
     /// back for what its launch already decided.
@@ -1441,7 +1441,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         let hooks_dir = paths.hooks.clone();
         let workspace_dir = paths.working.clone();
         // Opened before the launch, so the first byte the entrypoint writes
-        // has a log to land in (BOX-155). A box in the store whose log
+        // has a log to land in. A box in the store whose log
         // cannot be opened does not start: its log would not be complete.
         let output_log = BoxOutputLog::open(session_id, &paths)?;
         let box_dir = boxes::store::BoxDir::for_tree(&paths.working);
@@ -1484,7 +1484,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             pipes,
         } = launched?;
 
-        // The listen-publication watcher (NET-016, NET-017): the plan this
+        // The listen-publication watcher: the plan this
         // launch gathered is the box's whole publication surface — its
         // lease, the switch's published address, the gvproxy control
         // channel, the ingress gate the attach registered, and the
@@ -1514,7 +1514,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         });
 
         // Read before the process moves into the host: a stop signals the
-        // box's processes from it (BOX-013).
+        // box's processes from it.
         let container_pid = process.container_pid();
 
         let (sender, receiver) = mpsc::channel(HOST_MAILBOX_CAPACITY);
@@ -1542,7 +1542,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             Ok(io) => io,
             Err(e) => {
                 // A program still at its gate must not leave it: the box is
-                // killed and reaped here, before the gate drops (#4184). The
+                // killed and reaped here, before the gate drops. The
                 // process's own drop kills nothing for a box with no leaf.
                 let mut process = process;
                 let _ = process.kill();
@@ -1644,7 +1644,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// because `hakoniwa` reports 125 for both.
     pub(crate) async fn run(mut self) -> Result<HostExit, std::io::Error> {
         // The box's host is running from here: its name answers at its
-        // address (NET-128) — the state it was in from finalize (NET-011), so
+        // address — the state it was in from finalize, so
         // this mark only speaks where a previous host's exit had stopped it.
         #[cfg(target_os = "linux")]
         if let Some(marker) = &self.name_marker {
@@ -1663,7 +1663,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     // A kill from the daemon can lose the race to this reap:
                     // it is queued, but the process is reaped here before
                     // `step` takes it. The daemon asked for the end, so the
-                    // entrypoint's own return does not end the box (BOX-038).
+                    // entrypoint's own return does not end the box.
                     let requested = self.kill_queued();
                     tracing::info!(
                         session_id = %self.session_id,
@@ -1678,7 +1678,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     // death as an `EIO`. Still notify the attached binding, so
                     // it tells the client the box ended rather than reporting
                     // a lost host. The box itself ends from the daemon, with
-                    // or without a client (BOX-038): the actor reads this
+                    // or without a client: the actor reads this
                     // loop's `HostExit`.
                     //
                     // The race is structurally one-sided: `step` parks in a
@@ -1719,7 +1719,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 let (pending_op, mut pending) = self.pending_pty_err.take().unzip();
                 // Read from the kill itself, not from `pending`: a kill can
                 // arrive after a pty error was stashed, and that end is still
-                // the daemon's, not the entrypoint's own return (BOX-038).
+                // the daemon's, not the entrypoint's own return.
                 let requested = self.kill_requested;
 
                 // Notify *before* the reap when the process may still be
@@ -1841,7 +1841,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             pipes.drain(&self.master, &mut self.output_log).await;
         }
 
-        // The box's host has exited (NET-128): mark the name stopped *before*
+        // The box's host has exited: mark the name stopped *before*
         // the forwards come down, so there is no window in which a lookup is
         // answered at a forward whose process is already dead. The name stays
         // held — answered, never NXDOMAIN — and answers NODATA while it
@@ -1857,7 +1857,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // each first, the forward after — so no runtime-published forward
         // outlives the tap it delivers through, and no session ends with a
         // port published on its address. Declared forwards are not this
-        // call's: they come down with the attachment below (NET-121).
+        // call's: they come down with the attachment below.
         if let Some(watcher) = self.listen_watcher.take() {
             watcher.stop().await;
         }
@@ -1990,7 +1990,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
 
     /// Notifies the attached binding that the session is going away, so it
     /// tears down and closes the client's channel. No prompt follows: the box
-    /// ends from the daemon whether or not a client is attached (BOX-038).
+    /// ends from the daemon whether or not a client is attached.
     ///
     /// Called once the process has been reaped, from either route into
     /// teardown: the loop's own `try_wait` (no pty error) or a pty failure
@@ -2008,7 +2008,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     ///
     /// A stop or a removal recorded in [`Self::box_end`] replaces the
     /// process exit as the cause: the process ended because the daemon
-    /// signalled it, and the binding raises no shell-exit prompt (BCLI-068).
+    /// signalled it, and the binding raises no shell-exit prompt.
     fn notify_remote_teardown(&mut self, cause: TeardownCause) {
         // Read off the screen before the binding slot is borrowed: the binding
         // has no view of this host's parser, so the codes that undo whatever
@@ -2045,7 +2045,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     }
 
     /// Records that a stop or a removal of the box is under way, and answers
-    /// the caller once it is recorded (BCLI-068). See [`Self::box_end`].
+    /// the caller once it is recorded. See [`Self::box_end`].
     fn record_box_end(&mut self, end: BoxEnd, reply: oneshot::Sender<()>) {
         tracing::info!(
             session_id = %self.session_id,
@@ -2094,7 +2094,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 .unwrap_or_else(|| tokio::time::Instant::now() + self.output_stall_timeout)
         });
         let output_stall_deadline = self.output_stall_deadline;
-        // An entrypoint on pipes (T43): the host reads them only while it
+        // An entrypoint on pipes: the host reads them only while it
         // does not hold the output for the first run and the run's relay
         // has room. Snapshotted, so no arm below borrows `self`.
         let on_pipes = self.pipes.is_some();
@@ -2120,7 +2120,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         );
                         self.kill_requested = true;
                         // A daemon shutdown says so. A stop or a removal that
-                        // ends in this kill says that instead (BCLI-068), so
+                        // ends in this kill says that instead, so
                         // the binding does not report a vanished session.
                         if (for_shutdown || self.box_end.is_some())
                             && let Some(binding) = self.remote.take() {

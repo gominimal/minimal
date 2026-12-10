@@ -781,7 +781,7 @@ struct Seen {
 /// user's own ends and stay 0; a shed keeps ssh's 255.
 /// A takeover and a daemon shutdown leave the unwind codes on the terminal
 /// and nothing else. The client prints the one line that names the cause,
-/// so a line from the binding is a second line (#3035).
+/// so a line from the binding is a second line.
 #[tokio::test]
 async fn takeover_and_shutdown_write_no_disconnecting_line() {
     let codes = b"\x1b[?1000l".to_vec();
@@ -900,7 +900,7 @@ async fn await_forwarded(rx: &mut mpsc::Receiver<BindingMsg>, needle: &[u8]) {
         .unwrap_or_else(|_| panic!("timed out waiting for the session to echo {needle:?}"));
 }
 
-/// #1210: a process that dies while a full-screen app still has mouse
+/// A process that dies while a full-screen app still has mouse
 /// reporting on must hand the binding the codes that turn it back off. The
 /// exit notices and the shell-exit prompt render into that same terminal,
 /// and the user keeps it after answering — so this teardown has to carry
@@ -1634,7 +1634,7 @@ fn layer_session_env_seeds_baseline_banner() {
     );
     assert!(motd.contains("min init"));
     // The mark and the package pointers come with the session shell, not
-    // with a loadout (UPOL-081).
+    // with a loadout.
     assert!(motd.contains("████"), "the mark");
     assert!(motd.contains("min add --box <pkg>"), "the add pointer");
     assert!(motd.contains("min search <query>"), "the search pointer");
@@ -1724,8 +1724,8 @@ fn screen_snapshot_drops_wide_continuation_cells() {
 
 #[test]
 fn hvp_positions_like_cup() {
-    // btop positions exclusively with HVP (`f`); it must behave like CUP
-    // (gominimal/minimal#1197). Guards the gominimal/vt100-rust fork's
+    // btop positions exclusively with HVP (`f`); it must behave like CUP.
+    // Guards the gominimal/vt100-rust fork's
     // patch against being dropped.
     let mut parser = vt100::Parser::new(5, 10, 0);
     parser.process("\u{1b}[3;7fX\u{1b}[fY".as_bytes());
@@ -2282,7 +2282,7 @@ impl BoxLauncher for SealingMockLauncher {
 }
 
 /// A launcher whose launch hands back a shut program gate at `gate`, as the
-/// real launcher does for a program the spec names (#4184).
+/// real launcher does for a program the spec names.
 struct GatedMockLauncher {
     gate: std::path::PathBuf,
 }
@@ -2331,7 +2331,7 @@ impl BoxLauncher for GatedMockLauncher {
 }
 
 /// The host holds a program's gate shut until the box actor asks it to open
-/// it (#4184), and a host that ends without that ask drops it with itself.
+/// it, and a host that ends without that ask drops it with itself.
 /// The gate's FIFO is there exactly while the gate is held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
@@ -2885,7 +2885,7 @@ fn which_undecided_host_address_boxes_are_refused_and_with_what_words() {
     }
 }
 
-/// A leaf a fresh launch finds, and what it may be (NET-079): a leftover
+/// A leaf a fresh launch finds, and what it may be: a leftover
 /// from a daemon death the start sweep could not have seen — the daemon died
 /// between creating the leaf and spawning the box into it — or another
 /// session's, which the same session id cannot be. The kernel's own
@@ -2972,7 +2972,7 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
 /// is in the leaf its launch placed it in — *while the declaration is one
 /// the classifier can enforce*: a placed box whose rules no per-box
 /// verdict enforces is recorded `none`, the state it ran in, so the record
-/// never promises `per_box` for rules that are not enforced (NET-079). A
+/// never promises `per_box` for rules that are not enforced. A
 /// host-address box without a leaf ran with the host's address and no
 /// verdict of its own, recorded `none` for its life; a none box or an
 /// own-IP box has no host address to decide on at all. Pure over its
@@ -3044,7 +3044,7 @@ fn host_ip_enforcement_says_what_the_launch_decided() {
 }
 
 /// The launch record can never say `per_box` for a declaration the
-/// classifier cannot enforce (NET-079): the record is derived from the
+/// classifier cannot enforce: the record is derived from the
 /// placement *plus* the declaration's rules — never the placement or the
 /// node fact alone — so a placed box whose declaration names a rule no
 /// per-box verdict enforces is recorded `none`, the state it ran in,
@@ -3340,8 +3340,8 @@ fn launcher_in(network_mode: boxes::NetworkMode, state_path: &std::path::Path) -
 
 /// The same launcher carrying the session's policy, so a test can launch a
 /// box with the declaration it is proving something about: the verdict the
-/// classifier decides a host-address box by is read off this policy
-/// (NET-079), and nothing else about the launcher changes.
+/// classifier decides a host-address box by is read off this policy,
+/// and nothing else about the launcher changes.
 fn launcher_with(
     network_mode: boxes::NetworkMode,
     state_path: &std::path::Path,
@@ -4323,8 +4323,7 @@ async fn the_unenforced_record_fires_on_every_launch_and_carries_the_field() {
 ///
 /// Both launches answer over a stand-in tree root that no mount covers, so
 /// every host reads as tree-less here: the host's own tree, installed or not
-/// and placeable or not, never decides which note the launch records
-/// (gominimal/inbox#1215).
+/// and placeable or not, never decides which note the launch records.
 #[expect(
     clippy::await_holding_lock,
     reason = "the guard spans the launches because each host-address one \
@@ -4796,7 +4795,7 @@ fn a_guests_placed_unenforced_host_address_box_advises_at_its_start() {
 }
 
 // ---------------------------------------------------------------------------
-// The runtime port-publish ask (NET-045) and the decision log (NET-046)
+// The runtime port-publish ask and the decision log
 // ---------------------------------------------------------------------------
 
 /// The state the ask tests' boxes publish at, mirroring the session tests'
@@ -4828,7 +4827,7 @@ async fn dynamic_ingress_box(
     (id, handle)
 }
 
-/// The daemon's local decision log (NET-046) as parsed records, in the order
+/// The daemon's local decision log as parsed records, in the order
 /// the decisions were made. Only the decisions the test drove are there: a
 /// harness server's state dir starts empty.
 async fn audit_records(state_dir: &DaemonAbsPath) -> Vec<serde_json_lenient::Value> {
@@ -4917,7 +4916,7 @@ async fn await_ask_prompt(channel: &mut russh::Channel<russh::client::Msg>) -> V
 /// NET-045's deny half: a human who denies the publish is the box's own deny
 /// answer in their hand — the request is refused with the typed deny error,
 /// the switch is asked nothing, and the decision lands in the daemon log and
-/// the audit record (NET-046) naming the human as the decider. The allow half
+/// the audit record naming the human as the decider. The allow half
 /// alone would let an implementation that ignored the answer pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_ask_human_deny_refused() {
@@ -5009,7 +5008,7 @@ async fn expose_ask_human_deny_refused() {
         "the refusal is logged as the human's own decision: {log}"
     );
 
-    // And the decision's own audit record (NET-046): the human decided it,
+    // And the decision's own audit record: the human decided it,
     // and it names the typed error the in-box caller read.
     let records = audit_records(&server.state.minimal_state_dir().await).await;
     assert_eq!(records.len(), 1, "one ask is one decision: {records:?}");
@@ -5036,7 +5035,7 @@ async fn expose_ask_human_deny_refused() {
 /// made to print throughout the dialog, and the human answers only after the
 /// bound has passed: the attach survives, the answer is the one that
 /// publishes, the output that printed arrives, and the decision is audited
-/// as the human's publish (NET-046) — not as their refusal.
+/// as the human's publish — not as their refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_ask_answered_after_the_stall_bound_publishes() {
     let server = TestServer::new().await;
@@ -5189,7 +5188,7 @@ async fn expose_ask_answered_after_the_stall_bound_publishes() {
         "the output that printed while the human thought reaches them: {flushed} bytes",
     );
 
-    // And the decision is audited as the human's publish (NET-046) — not as
+    // And the decision is audited as the human's publish — not as
     // the refusal a shed would have answered it with.
     let records = audit_records(&server.state.minimal_state_dir().await).await;
     assert_eq!(records.len(), 1, "one ask is one decision: {records:?}");
@@ -5363,7 +5362,7 @@ async fn expose_ask_shed_mid_dialog_is_the_daemons_refusal() {
         "the refusal is logged as the daemon's fail-closed decision: {log}"
     );
 
-    // And one audit record (NET-046) for the decision, naming the daemon as
+    // And one audit record for the decision, naming the daemon as
     // the decider — because the human the dialog was for never answered.
     let records = audit_records(&server.state.minimal_state_dir().await).await;
     assert_eq!(records.len(), 1, "one ask is one decision: {records:?}");
@@ -5387,7 +5386,7 @@ async fn expose_ask_shed_mid_dialog_is_the_daemons_refusal() {
 /// which is what the ended dialog's default answer used to record it as.
 /// The first channel sees its supersede farewell, the ask ends with the
 /// typed nobody-is-attached refusal, the switch is asked nothing, and the
-/// decision is audited as the daemon's (NET-046).
+/// decision is audited as the daemon's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_ask_superseded_mid_dialog_is_the_daemons_refusal() {
     let server = TestServer::new().await;
@@ -5522,7 +5521,7 @@ async fn expose_ask_superseded_mid_dialog_is_the_daemons_refusal() {
     .await
     .expect("the superseding client should hold a live shell");
 
-    // And one audit record (NET-046) for the decision, naming the daemon as
+    // And one audit record for the decision, naming the daemon as
     // the decider — no human answered, the dialog was torn down under them.
     let records = audit_records(&server.state.minimal_state_dir().await).await;
     assert_eq!(records.len(), 1, "one ask is one decision: {records:?}");
@@ -5644,7 +5643,7 @@ async fn expose_ask_client_eof_mid_dialog_is_the_daemons_refusal() {
         "the refusal is logged as the daemon's fail-closed decision: {log}"
     );
 
-    // And exactly one audit record (NET-046) for the decision, naming the
+    // And exactly one audit record for the decision, naming the
     // daemon as the decider — because the human the dialog was for never
     // answered.
     let records = audit_records(&server.state.minimal_state_dir().await).await;
@@ -5663,11 +5662,11 @@ async fn expose_ask_client_eof_mid_dialog_is_the_daemons_refusal() {
     );
 }
 
-/// NET-045's no-client case against a live host: the box is up and detached
-/// (NET-015), so the refusal has to come from the host that has nobody
+/// NET-045's no-client case against a live host: the box is up and detached,
+/// so the refusal has to come from the host that has nobody
 /// attached rather than the no-host shortcut. Attaches, detaches, asks — the
 /// typed nobody-is-attached refusal, the switch asked nothing, the
-/// daemon-decided audit record (NET-046) — and the box still alive to take
+/// daemon-decided audit record — and the box still alive to take
 /// another attach afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_ask_after_detaching_is_refused_by_the_live_host() {
@@ -5786,7 +5785,7 @@ async fn expose_ask_after_detaching_is_refused_by_the_live_host() {
         })
         .unwrap_or_else(|| panic!("the live host should name the box and port it refused: {log}"));
 
-    // And the decision is audited (NET-046): the daemon decided it, because
+    // And the decision is audited: the daemon decided it, because
     // no human was there to.
     let records = audit_records(&server.state.minimal_state_dir().await).await;
     assert_eq!(records.len(), 1, "one request is one decision: {records:?}");
@@ -5800,7 +5799,7 @@ async fn expose_ask_after_detaching_is_refused_by_the_live_host() {
         "the audit record carries the typed error the caller read: {records:?}"
     );
 
-    // The box outlived its detached ask (NET-015): it takes another attach
+    // The box outlived its detached ask: it takes another attach
     // and echoes through it.
     let mut again = client.open_shell(web).await;
     again.data_bytes(b"still-here\n".to_vec()).await.unwrap();
@@ -5832,7 +5831,7 @@ async fn expose_ask_after_detaching_is_refused_by_the_live_host() {
 /// continuation arrives first as the answer nobody was attached to give, and
 /// then the human answers the dialog that is still standing: the second's
 /// caller is refused, the first's publish, each audited as its own decision
-/// (NET-046) — and the late real answer for the ended ask reaches no asker
+/// — and the late real answer for the ended ask reaches no asker
 /// and fabricates no third decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_ask_answers_reach_their_own_ask_on_a_shared_port() {
@@ -6068,7 +6067,7 @@ async fn expose_ask_answers_reach_their_own_ask_on_a_shared_port() {
 /// and the port named — and the answer they give is the answer the request
 /// gets: an allow publishes, and the publish that follows is the one an
 /// `allow` box's request takes. The prompt says its own line in the daemon
-/// log, and the decision it produced lands in the local audit log (NET-046)
+/// log, and the decision it produced lands in the local audit log
 /// naming who decided it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_ask_prompts_attached_human() {
@@ -6172,7 +6171,7 @@ async fn expose_ask_prompts_attached_human() {
         "the answer says its line: {log}"
     );
 
-    // And one audit record for the decision, naming who made it (NET-046).
+    // And one audit record for the decision, naming who made it.
     let records = audit_records(&server.state.minimal_state_dir().await).await;
     assert_eq!(records.len(), 1, "one ask is one decision: {records:?}");
     assert_eq!(records[0]["box"], "web");
@@ -6276,7 +6275,7 @@ async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
 /// client ever bound, so no human to render the dialog to — is refused with
 /// the typed error that says nobody is attached to answer, the switch is
 /// asked nothing at all, and both facts land in the log and the audit record
-/// like every other decision (NET-046).
+/// like every other decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_ask_without_client_refused() {
     let capture = captured_log();
@@ -6329,7 +6328,7 @@ async fn expose_ask_without_client_refused() {
         "the refusal is logged as the daemon's fail-closed decision: {log}"
     );
 
-    // And the decision is audited (NET-046): the daemon decided it, because
+    // And the decision is audited: the daemon decided it, because
     // there was no human to.
     let records = audit_records(&server.state.minimal_state_dir().await).await;
     assert_eq!(records.len(), 1, "one request is one decision: {records:?}");
@@ -6551,7 +6550,7 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
     std::os::unix::fs::symlink(&planted, state_dir.join("audit")).unwrap();
 
     // A sampler that reads the gate the whole time the refused publish
-    // runs: the admission waits on the record (NET-046), so an allow the
+    // runs: the admission waits on the record, so an allow the
     // log refuses is never admitted, not even for the length of the audit
     // write and the unwind after it.
     let ever_admitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6731,7 +6730,7 @@ async fn unaudited_vm_withdrawal(mode: boxes::DynamicIngress) -> minimald_rpc::B
 
 /// NET-046's fail-closed withdrawal on a VM-backed host gives the VM host
 /// daemon's row entry back under the surface the publish used: the box's
-/// own expose for an `allow`, the answered ask for an `ask` (NET-045).
+/// own expose for an `allow`, the answered ask for an `ask`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unaudited_allow_withdraws_the_vm_row_under_its_source() {
     for (mode, source) in [
@@ -7656,7 +7655,7 @@ async fn rendered_shell_exit_prompt(holds_host_row: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A registered box's Keep item says what keeping it leaves (NET-138): the
+/// A registered box's Keep item says what keeping it leaves: the
 /// files, with the network registration that ends with the shell restored on
 /// the next attach or exec. An unregistered box's prompt is unchanged.
 #[tokio::test]
@@ -8435,7 +8434,7 @@ fn read_pty_until(master: OwnedFd, want: &'static str) -> std::sync::mpsc::Recei
     rx
 }
 
-// T42: the launch span and its info event name an argv entrypoint by its
+// The launch span and its info event name an argv entrypoint by its
 // program and its argument count. An argument can carry a secret, so no
 // argument reaches the daemon log. The name extends the T42 test line's
 // filter, so that line runs this test too.
@@ -8567,7 +8566,7 @@ where
     }
 }
 
-// gominimal/minimal#3223: a failed launch marks its `box.launch` span with
+// A failed launch marks its `box.launch` span with
 // the ERROR code and says why in the status description; a launch that
 // succeeds sets neither. Either way the span has closed by the time the
 // launch's result is back, so its duration is the launch's alone and not the
@@ -8614,7 +8613,7 @@ async fn a_failed_launch_marks_and_explains_its_span_and_the_span_closes_with_th
     );
 }
 
-// T42, T43: one launcher reads the box's first process from its spec. A
+// One launcher reads the box's first process from its spec. A
 // session's spec starts its login shell. A task's spec starts its argv,
 // except on a launch minted only for hooks, which holds the shell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9256,7 +9255,7 @@ async fn box_output_logged_from_start_complete_after_disconnect_past_cap_keeps_n
     let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
 }
 
-/// T43: an entrypoint on pipes that ends before its run takes the streams
+/// An entrypoint on pipes that ends before its run takes the streams
 /// keeps its output for the run. The host reaps it, then still answers the
 /// run's take with what the entrypoint wrote, and its exit follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9320,7 +9319,7 @@ async fn a_fast_entrypoint_on_pipes_keeps_its_output_for_a_late_run() {
     assert!(!exit.requested, "nobody asked for the end");
 }
 
-/// T43: the host hands its entrypoint's streams to one run at a time. A
+/// The host hands its entrypoint's streams to one run at a time. A
 /// second take while the first run still reads them is refused, and the
 /// first run keeps every byte. Once the first run's streams close, a later
 /// run takes them in its place.
@@ -10339,7 +10338,7 @@ fn a_task_launch_mounts_its_tasks_own_patch_table() {
 }
 
 /// The launch decides from the run entrypoint, never from the Box Type's
-/// name or root (BOX-245): a run entry of another type mounts the task's
+/// name or root: a run entry of another type mounts the task's
 /// patch table as a task-typed run does, and refuses an entry outside `~/`
 /// the same way.
 #[test]
@@ -10449,10 +10448,10 @@ fn a_specs_state_key_picks_the_boxs_state_base() {
     );
 }
 
-/// #4174: a program under the box's init that a signal ended exits the init
+/// A program under the box's init that a signal ended exits the init
 /// with `128 + n`, and the init reports the signal. The host reads that as
-/// the signal's end, so a stop records `Signalled` and no exit code
-/// (BOX-011, BOX-013). A program that exits 143 by itself, with no report,
+/// the signal's end, so a stop records `Signalled` and no exit code.
+/// A program that exits 143 by itself, with no report,
 /// keeps its own exit, and a report that does not match the code is not
 /// read as one.
 #[test]
@@ -10532,11 +10531,11 @@ fn the_init_report_reader_refuses_what_a_box_could_plant() {
     );
 }
 
-/// #4184: a program the spec names, such as a task's command, starts at the
+/// A program the spec names, such as a task's command, starts at the
 /// spawn, so the launch holds it at a gate until the box is wired onto the
 /// switch, in every network mode: its first connection then finds the Box
-/// Egress Proxy's lane in place. A shell is held only on a host-address box
-/// (NET-070), and only until its namespace is recorded, before the attach. A
+/// Egress Proxy's lane in place. A shell is held only on a host-address box,
+/// and only until its namespace is recorded, before the attach. A
 /// launch for hooks holds its shell at a gate of its own.
 #[test]
 fn a_program_entrypoint_waits_for_the_switch_attach() {

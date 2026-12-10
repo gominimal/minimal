@@ -36,7 +36,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-// Every task this module spawns carries the caller's span (TEL-022): the
+// Every task this module spawns carries the caller's span: the
 // clippy `disallowed-methods` for the crate names tokio's own spawn.
 use crate::traced::spawn;
 
@@ -141,7 +141,7 @@ pub trait Process: Send + 'static {
 ///    client. `min://shell` and `min://argv` are handed to the session.
 ///  * anything else: a shell command for the session. Nothing about a
 ///    command's text routes it, so a session command can never be mistaken
-///    for one of the daemon's own (gominimal/inbox#558).
+///    for one of the daemon's own.
 pub(crate) async fn handle_exec(
     argv: &[u8],
     serv: ServerStateHandle,
@@ -210,7 +210,7 @@ pub(crate) async fn handle_exec(
             tracing::warn!(%session_id, "execution request rejected: unknown session");
             // A command for a box removed while its exec was on the way is
             // accepted and answered, so the client gets a status and its
-            // channel closes (#4099). Any other form is refused at the
+            // channel closes. Any other form is refused at the
             // request layer: a wait or an attach answered with a status
             // would read as the exec's own end.
             if names_a_command(&argv) {
@@ -244,7 +244,7 @@ pub(crate) async fn handle_exec(
     // way to ask for one of the daemon's own forms, so a session command can no
     // longer be mistaken for one — `min --version` names the session's `min`
     // and reaches it, where the old `strip_prefix("min ")` claimed and refused
-    // it (gominimal/inbox#558).
+    // it.
     let request = match minimald_rpc::exec::ExecRequest::parse(&argv) {
         Ok(request) => request,
         Err(e) => {
@@ -285,7 +285,7 @@ pub(crate) async fn handle_exec(
     }
 
     // A command for the box runs only in a running box, and every one gets
-    // an exec id, whatever its mode (BOX-149). The id and the mode ride on
+    // an exec id, whatever its mode. The id and the mode ride on
     // the exec span, so every record the exec emits names them.
     let mode = match &request {
         ExecRequest::Shell(_) | ExecRequest::Argv(_) => Some(ExecMode::Attached),
@@ -396,7 +396,7 @@ pub(crate) async fn handle_exec(
             }
             // A task's `env_vars`, resolved by the client against the invoking
             // shell and carried on the channel environment (#585), plus the
-            // exec span's TRACEPARENT on opt-in (TEL-023): a `min` the task
+            // exec span's TRACEPARENT on opt-in: a `min` the task
             // runs joins the caller's trace.
             let task_env = minimald_rpc::taskenv::with_trace(
                 minimald_rpc::taskenv::from_channel_env(&config.env_vars),
@@ -489,8 +489,8 @@ pub(crate) async fn handle_exec(
         }
         ExecRequest::ExecAttach(exec_id) => {
             session.channel_success(id)?;
-            // The keys the client negotiated, as a box attach reads them
-            // (BCLI-068). A client that sent none gets the default keys.
+            // The keys the client negotiated, as a box attach reads them.
+            // A client that sent none gets the default keys.
             let keys = boxes::keys::SessionKeys::from_env(&config.env_vars).validated_or_default();
             spawn(
                 serve_exec_attach(channel, session_handle, session_id, exec_id, keys)
@@ -511,7 +511,7 @@ pub(crate) async fn handle_exec(
 }
 
 /// Whether `argv` asks to run a command in the box: a shell command, an
-/// argv, or an exec (BOX-149). The daemon's other forms wait for, attach
+/// argv, or an exec. The daemon's other forms wait for, attach
 /// to or read an exec, or run a task.
 fn names_a_command(argv: &str) -> bool {
     use minimald_rpc::exec::ExecRequest;
@@ -523,7 +523,7 @@ fn names_a_command(argv: &str) -> bool {
 
 /// Accepts the exec on channel `id` and answers it with
 /// [`minimald_rpc::exec::BOX_REMOVED_TEXT`] and its status, for a box that
-/// was removed before the command started (#4099). The answer closes the
+/// was removed before the command started. The answer closes the
 /// channel, so the client does not wait on it.
 fn answer_box_removed(
     session: &mut Session,
@@ -543,16 +543,16 @@ fn answer_box_removed(
     Ok(())
 }
 
-/// The exit status of an exec that the box's spec refuses (BOX-153).
+/// The exit status of an exec that the box's spec refuses.
 pub(crate) const EXEC_DISABLED_STATUS: u32 = 5;
 
-/// The refusal of an exec into a box whose spec turns exec off (BOX-153).
+/// The refusal of an exec into a box whose spec turns exec off.
 pub(crate) fn exec_disabled_message(box_label: &str) -> String {
     format!("box {box_label} does not run commands: its spec sets [io] exec_enabled = false.\n")
 }
 
 /// The refusal of an exec into a box whose stored spec cannot be read or
-/// parsed, so the exec gate fails closed (BOX-153).
+/// parsed, so the exec gate fails closed.
 pub(crate) fn exec_spec_unreadable_message(box_label: &str) -> String {
     format!(
         "box {box_label} does not run commands: its stored spec cannot be read, so the daemon cannot check [io] exec_enabled.\n"
@@ -560,7 +560,7 @@ pub(crate) fn exec_spec_unreadable_message(box_label: &str) -> String {
 }
 
 /// Runs an attached `min://exec`: an argv in the box with no shell, its stdio
-/// on the channel's pipes, under its own timeout when it has one (BOX-149).
+/// on the channel's pipes, under its own timeout when it has one.
 /// Its events and its end name its exec id.
 #[expect(
     clippy::too_many_arguments,
@@ -594,7 +594,7 @@ async fn run_attached_exec(
     // ties the entry to the box's directory, which a reap removes.
     // The stop is registered before the entry, and both before
     // `exec_started`. A stop of the id that a follower of the events sees
-    // first then finds the exec and ends it (BOX-151).
+    // first then finds the exec and ends it.
     let stop = register_stop(&exec_id);
     let entry = exec_box.as_ref().map(|exec_box| {
         let transcript = boxes::store::exec_transcript_path(&exec_box.dir, exec_id.as_str());
@@ -684,7 +684,7 @@ struct ManagedRequest {
 }
 
 /// Starts a tty or a detached exec in the box and answers with its exec id
-/// on stdout (BOX-149). The exec runs on after the channel closes.
+/// on stdout. The exec runs on after the channel closes.
 async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: ManagedRequest) {
     let ManagedRequest {
         exec_id,
@@ -1602,7 +1602,7 @@ mod trace_tests {
 
     /// What a fresh server answers `command` for a session it does not
     /// know: a command for the box is answered as one whose box was
-    /// removed before it started, so its channel closes (#4099). Every
+    /// removed before it started, so its channel closes. Every
     /// other form, a git verb or an exec wait among them, is refused at the
     /// request layer.
     fn assert_unknown_session_answer(
@@ -1718,7 +1718,7 @@ mod trace_tests {
         span
     }
 
-    /// #4099: only a command for the box is answered as removed. An exec
+    /// Only a command for the box is answered as removed. An exec
     /// wait for a session the server does not know is refused at the
     /// request layer, so a wait never reads a removal as the exec's end.
     #[tokio::test]

@@ -88,8 +88,8 @@ static GRACE_EXPIRED: AtomicBool = AtomicBool::new(false);
 /// every later [`Injection`].
 ///
 /// For the microVM's pid-1, whose `current_exe()` is the initramfs `/init` —
-/// unreachable once it switches into the rootfs, so every re-exec is an ENOENT
-/// (#1175). Its boot path stages a runnable copy and names it here.
+/// unreachable once it switches into the rootfs, so every re-exec is an ENOENT.
+/// Its boot path stages a runnable copy and names it here.
 ///
 /// First registration wins: a stale path is worse than the one in use.
 pub fn set_shim_exe(path: impl Into<PathBuf>) {
@@ -413,7 +413,7 @@ pub struct Injection {
     env: Option<BTreeMap<String, String>>,
     shim_exe: Option<PathBuf>,
     seal_none_box: bool,
-    /// The box's classifier leaf (NET-079), joined before the namespaces.
+    /// The box's classifier leaf, joined before the namespaces.
     /// `None` on a host that places no box.
     leaf: Option<sandbox::config::ClassifierLeaf>,
 }
@@ -603,7 +603,7 @@ impl Injection {
                     return Err(std::io::Error::last_os_error());
                 }
                 // The shim is handed its standard streams and the pidfd, and
-                // nothing else the daemon holds (inbox#1341): it joins the
+                // nothing else the daemon holds: it joins the
                 // box's namespaces, so a descriptor it carried would be inside
                 // the box with it.
                 sandbox::mark_fds_cloexec_from(PIDFD_FD + 1)
@@ -690,7 +690,7 @@ fn join_classifier_leaf(leaf: &sandbox::config::ClassifierLeaf) -> std::io::Resu
 }
 
 /// The line the shim prints and the exit code it leaves with when it cannot
-/// join the box's classifier leaf (NET-079). A leaf that is not there is a
+/// join the box's classifier leaf. A leaf that is not there is a
 /// box that stopped: the leaf goes with the box. The open of its
 /// `cgroup.procs` then fails with `ENOENT`, and a write through a file the
 /// shim opened before the leaf was removed fails with `ENODEV` (the kernel
@@ -937,7 +937,7 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
     // the shim lets go of its copy whatever the spawn did: holding the read end
     // kept the exec's stdin pipe open after the command closed its stdin, and
     // the daemon then took a command that had closed its input for one that
-    // had stopped reading it (inbox#1089, lab 789z).
+    // had stopped reading it (lab 789z).
     release_stdin();
     let mut child = match spawned {
         Ok(child) => child,
@@ -976,7 +976,7 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
     // A tty exec leads its own session, and a shell on its PTY puts each job
     // in a process group of its own. The handler's SIGTERM reaches only the
     // leader's group, so this flow sends the session's other groups theirs
-    // as soon as it sees the termination (BOX-151).
+    // as soon as it sees the termination.
     let mut session_termed = false;
     loop {
         if take_terminal && !session_termed && TERM_SIGNAL.load(Ordering::SeqCst) != 0 {
@@ -1253,7 +1253,7 @@ pub(crate) fn session_has_live_member(proc_dir: &std::fs::File, sid: libc::pid_t
 /// `proc_dir`, in every process group of it, except the members of
 /// `skip_group`. A tty exec leads its own session, and a shell with job
 /// control puts each job in a group of its own, so a group kill does not
-/// reach them (BOX-151). A process that calls `setsid(2)` leaves the
+/// reach them. A process that calls `setsid(2)` leaves the
 /// session and is not signalled. Any `sid <= 1` is a no-op.
 ///
 /// The caller must keep the session leader unreaped, so the session id

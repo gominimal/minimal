@@ -1,4 +1,4 @@
-//! The classifier table's live proofs (NET-079): the loaded `nft` table
+//! The classifier table's live proofs: the loaded `nft` table
 //! itself, installed by the privileged step over a scratch delegated tree
 //! on this host's real cgroup2, and the effect it has on a box that runs
 //! the way a launched box runs — the two halves the ruleset-text proofs in
@@ -550,7 +550,7 @@ unsafe fn backend_child_role(report: libc::c_int, target_port: u16) -> ! {
     on.sin_family = libc::AF_INET as libc::sa_family_t;
     on.sin_port = 0u16.to_be();
     // 0.0.0.0, not 127.0.0.1: the hostname proxy refuses a host-address
-    // port that only a 127.0.0.1 listener holds (NET-071).
+    // port that only a 127.0.0.1 listener holds.
     on.sin_addr = libc::in_addr {
         s_addr: u32::from_ne_bytes(Ipv4Addr::UNSPECIFIED.octets()),
     };

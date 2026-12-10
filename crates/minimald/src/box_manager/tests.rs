@@ -620,8 +620,8 @@ async fn delete_after_a_failed_resume_teardown_runs_the_destroy_hooks_once() {
 
 /// The run-owned check takes only the boxes it marked: a plain
 /// session in the same store survives the restart. The restart sets it
-/// `stopped` and keeps it (BOX-154), and the resume does not bring it
-/// back: its next attach does (BOX-025).
+/// `stopped` and keeps it, and the resume does not bring it
+/// back: its next attach does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_keeps_a_plain_session_stopped_beside_a_run_owned_one() {
     let (state, cache, mngr) = manager().await;
@@ -684,7 +684,7 @@ async fn create_persists_the_run_owned_mark_on_the_record() {
 /// and leaves alone a box with the same name. Both boxes are unnamed,
 /// with projects that share the basename "app", so both derive the
 /// registry name "app". The restart sets the plain box `stopped` and
-/// keeps it (BOX-154), so the resume brings only the run-owned box up,
+/// keeps it, so the resume brings only the run-owned box up,
 /// to destroy it.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1121,7 +1121,7 @@ async fn until_claimed(mngr: &BoxManagerHandle, id: SessionId) {
 }
 
 /// A cleanup destroy (`only_if_unfinalized`) keeps a session that
-/// finished activating and destroys one that did not (inbox#690).
+/// finished activating and destroys one that did not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cleanup_destroy_keeps_a_finished_session() {
     let (_state, _cache, mngr) = manager().await;
@@ -1622,7 +1622,7 @@ async fn rename_of_unroutable_session_leaves_other_routes_alone() {
 
     // The NoNet session derives "app" from its project's basename, and
     // another box's "app" route stands in the registry. A requested name
-    // never takes a kept box's name (BOX-007), so the route is registered
+    // never takes a kept box's name, so the route is registered
     // here as a store written before that rule could leave it.
     let unroutable_project = TempDir::new().unwrap();
     let unroutable_dir = unroutable_project.path().join("app");
@@ -3306,7 +3306,7 @@ async fn restart_sets_orphaned_running_record_stopped_without_signal() {
     assert!(!exited.data.contains_key("signal"), "{:?}", exited.data);
     assert!(!exited.data.contains_key("exit_code"), "{:?}", exited.data);
 
-    // The run's box is the resume's to destroy (NET-131), not this flip's.
+    // The run's box is the resume's to destroy, not this flip's.
     let run_record = restarted
         .get_record(BoxKeyPredicate::Id(run_owned))
         .await
@@ -3323,8 +3323,8 @@ async fn stopped_box_record_readable_until_reaped() {
 
     let (_state, _cache, mngr) = manager().await;
     let id = create_active_session_with(&mngr, sample_config()).await;
-    // A spec beside the record, as a create that carries one writes it
-    // (BOX-068). A launch reads it, so it must be a spec the daemon reads.
+    // A spec beside the record, as a create that carries one writes it.
+    // A launch reads it, so it must be a spec the daemon reads.
     let spec = serde_json_lenient::to_vec(&mfile::spec::BoxSpec::from_entry(
         mfile::spec::EntrySource::default(),
         mfile::spec::SpecFlags::default(),
@@ -3589,7 +3589,7 @@ async fn show_returns_record_state_identity_and_live_execs() {
         )],
         "the ended exec left the list"
     );
-    // A stop ends every exec in the box (BOX-013).
+    // A stop ends every exec in the box.
     tty.finish(crate::exec::ExecExit {
         code: None,
         reason: crate::exec::ExecExitReason::Exited,
@@ -3688,7 +3688,7 @@ async fn show_box_finds_a_box_by_the_id_list_prints() {
         .expect("the record id still finds the box");
     assert_eq!(by_record_id.record.box_id, box_id);
 
-    // gominimal/minimal#3937: the listed id resolves to the record id that
+    // The listed id resolves to the record id that
     // the registry and the live attributes are keyed by, so `ListBoxes` and
     // `ShowBox` fill a VM guest's network fields. The record id resolves to
     // itself, and an id no record names stays as it is.
@@ -3825,7 +3825,7 @@ async fn show_and_list_replies_carry_lifetime() {
 
 /// Creates an `Active` box through the whole create flow a client drives,
 /// with `verb` as the creating verb and `spec` as the expanded spec the
-/// create sends (BOX-068).
+/// create sends.
 #[cfg(target_os = "linux")]
 async fn create_box_by_verb(
     client: &mut crate::test_harness::TestClient,
@@ -3909,8 +3909,8 @@ async fn listed(
     }
 }
 
-/// The first slice, end to end over the daemon socket (BOX-001, BOX-003,
-/// BOX-011, BOX-013, BOX-154, BOX-158, BOX-159, BOX-068, BOX-025). A
+/// The first slice, end to end over the daemon socket.
+/// A
 /// session box is stopped and retained, and a task box is left running.
 /// After a daemon restart, the listing holds both, with the type of the
 /// creating verb, no parent, and the `stopped` state. The daemon log
@@ -3948,7 +3948,7 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     assert_eq!(listed(&mut client, left).await.state, "running");
 
     // The session box runs a shell, then a stop ends it and keeps its
-    // record (BOX-013, BOX-018).
+    // record.
     attach_until_echo(&mut client, kept).await;
     match client
         .call::<StopBox>(&StopBoxRequest {
@@ -3977,7 +3977,7 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     let mut client = server.connect().await;
 
     // The listing holds both records, with the creating verb's type, no
-    // parent and the `stopped` state (BOX-158, BOX-001, BOX-011).
+    // parent and the `stopped` state.
     let kept_entry = listed(&mut client, kept).await;
     assert_eq!(kept_entry.name.as_deref(), Some("kept-session"));
     assert_eq!(
@@ -4003,8 +4003,7 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
         "the daemon log names the record the restart set stopped:\n{logged}"
     );
 
-    // A read returns the same record, its identity and its live execs
-    // (BOX-159).
+    // A read returns the same record, its identity and its live execs.
     let shown = match client.call::<ShowBox>(&ShowBoxRequest { id: kept }).await {
         Errorable::Ok(shown) => shown,
         Errorable::Err { error } => panic!("ShowBox failed: {error}"),
@@ -4013,7 +4012,7 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
     assert_eq!(shown.identity, minimald_rpc::BoxIdentity::None);
     assert!(shown.live_execs.is_empty(), "{:?}", shown.live_execs);
 
-    // The record kept the spec its create sent (BOX-068).
+    // The record kept the spec its create sent.
     let reader = server
         .state
         .sessions_manager()
@@ -4026,8 +4025,8 @@ async fn retained_session_survives_restart_then_lists_reads_and_resumes() {
             .unwrap();
     assert_eq!(stored, spec);
 
-    // An attach resumes the stopped box from that spec, under the same id
-    // (BOX-025). The other box stays stopped.
+    // An attach resumes the stopped box from that spec, under the same id.
+    // The other box stays stopped.
     attach_until_echo(&mut client, kept).await;
     let resumed = listed(&mut client, kept).await;
     assert_eq!(resumed.state, "running", "{resumed:?}");
@@ -4044,13 +4043,13 @@ fn unnamed_config() -> minimald_rpc::BoxConfig {
 }
 
 /// `config` under the task verb. A spec with no terminal is refused under
-/// the session verb, whose built-in root allows only a terminal (BOX-160).
+/// the session verb, whose built-in root allows only a terminal.
 fn as_task(mut config: minimald_rpc::BoxConfig) -> minimald_rpc::BoxConfig {
     config.creating_verb = minimald_rpc::CreatingVerb::Task;
     config
 }
 
-/// A task create request that asks for `name` (BOX-211).
+/// A task create request that asks for `name`.
 fn named_task(name: &str) -> minimald_rpc::BoxConfig {
     let mut config = as_task(unnamed_config());
     config.name = Some(name.to_string());
@@ -4081,7 +4080,7 @@ fn task_spec(entry: &str, name: Option<&str>) -> serde_json_lenient::Value {
 /// whole, the box is created, and the daemon log warns once for each such
 /// section, naming it. A spec with none of them warns nothing.
 /// `[[file_exports]]` is stored and warns nothing, since the client
-/// copies it (BOX-185).
+/// copies it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unenforced_sections_warn_once_each_naming_section() {
     let log = crate::test_harness::captured_log();
@@ -4831,7 +4830,7 @@ async fn fresh_instance_creation_named_smallest_unused_suffix() {
     );
 }
 
-/// The id of the record that answers to `name`, if any (BOX-005).
+/// The id of the record that answers to `name`, if any.
 async fn answers_to(mngr: &BoxManagerHandle, name: &str) -> Option<SessionId> {
     mngr.get_record(BoxKeyPredicate::Name(name.to_string()))
         .await
@@ -4884,7 +4883,7 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
         "a stopped `dev` still answers while no other `dev` exists"
     );
 
-    // A new `dev` is refused: the stopped one keeps the name (BOX-007).
+    // A new `dev` is refused: the stopped one keeps the name.
     let err = mngr
         .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
         .await
@@ -4953,7 +4952,7 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
     }
 }
 
-/// The suffix rule alone (BOX-163): ASCII case is folded, and only the
+/// The suffix rule alone: ASCII case is folded, and only the
 /// plain spelling of `n` uses it.
 #[test]
 fn fresh_instance_name_skips_used_suffixes() {
@@ -5908,7 +5907,7 @@ async fn stop(mngr: &BoxManagerHandle, id: SessionId) {
 }
 
 /// The refusal of a `HostNet` create named `name` while `holder` keeps
-/// the name in `state`: exit 2, naming the holder (BOX-007).
+/// the name in `state`: exit 2, naming the holder.
 async fn assert_create_refused(
     mngr: &BoxManagerHandle,
     name: &str,
@@ -6418,7 +6417,7 @@ async fn stop_watch(reset: &mut ResetClassifierStandins) {
     }
 }
 
-/// gominimal/inbox#1054: the daemon's start-up wiring
+/// The daemon's start-up wiring
 /// (`read_fact_and_watch_placement`, as `main` calls it). A guest daemon
 /// reads no cgroup and starts no watch, nor does a host whose cgroup is
 /// unreadable. A native daemon records the cgroup it stood in *before* its
@@ -6588,7 +6587,7 @@ async fn a_daemon_moved_after_its_start_reading_re_reads_the_classifier_fact() {
     );
 }
 
-/// gominimal/inbox#1054: a host-address create that finds the daemon in
+/// A host-address create that finds the daemon in
 /// another cgroup than the one its fact was read in re-reads the fact
 /// itself, so a create in the second after `min finalize-install` placed
 /// the daemon does not wait for the cgroup watch's next poll. The move is
@@ -7079,7 +7078,7 @@ fn only(log: &crate::test_harness::SpanLog, name: &str) -> crate::test_harness::
 
 /// Two boxes publish port 8080 at `node`. `first` published it first and
 /// holds it until its next publish drops the port, which hands the port to
-/// `second` (NET-129).
+/// `second`.
 #[cfg(target_os = "linux")]
 fn hand_over_8080(
     mngr: &BoxManagerHandle,
@@ -7221,7 +7220,7 @@ async fn a_hand_over_and_a_publish_move_join_the_requests_trace() {
 }
 
 /// A task spec whose `[secrets]` table holds `secrets`, as the client
-/// expands it (BOX-071).
+/// expands it.
 fn spec_with_secrets(entry: &str, secrets: serde_json_lenient::Value) -> serde_json_lenient::Value {
     let mut spec = task_spec(entry, None);
     spec.as_object_mut()
@@ -7236,7 +7235,7 @@ fn broker_secret() -> serde_json_lenient::Value {
 }
 
 /// A store reference with the `authorities` and `inject` expansion written
-/// into it (BOX-071, BOX-141).
+/// into it.
 fn store_secret() -> serde_json_lenient::Value {
     serde_json_lenient::json!({
         "source": "store",
@@ -8136,8 +8135,7 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
             type_defaults: resolved.defaults.clone(),
             ..Layers::default()
         };
-        // Refused at expansion: a task-rooted entry never has a terminal
-        // (#4044).
+        // Refused at expansion: a task-rooted entry never has a terminal.
         let err = expand(entry, &layers).expect_err("the expansion refuses a terminal");
         assert!(
             matches!(&err, mfile::Error::TerminalExcluded { root: "task", .. }),
@@ -8275,7 +8273,7 @@ async fn projection_digests_stored_side_by_side() {
 
     // Each create that files a record takes its own name. Otherwise every
     // box takes the entry's name, `digest`, and the second create is
-    // refused because a running box holds that name (BOX-163).
+    // refused because a running box holds that name.
     let named = |name: &str| {
         let mut config = unnamed_config();
         config.name = Some(name.to_owned());
@@ -8305,7 +8303,7 @@ async fn projection_digests_stored_side_by_side() {
     );
 
     // A client digest that differs, or a client value that is not a
-    // digest in form, refuses the create (BOX-072), so nothing is stored.
+    // digest in form, refuses the create, so nothing is stored.
     for client in [&"A".repeat(43), "client-digest", "A\nB", &"A".repeat(44)] {
         let mut config = unnamed_config();
         config.set_client_projection_digest(client);
@@ -8404,7 +8402,7 @@ async fn projection_digest_mismatch_refuses_create() {
             let client = digest(client_spec);
             let daemon = digest(sent);
             // Each create takes its own name, so the entry's name, `x72`,
-            // held by an earlier box does not refuse it (BOX-163).
+            // held by an earlier box does not refuse it.
             let mut config = unnamed_config();
             config.name = Some(format!("x72-{c}-{d}"));
             config.set_client_projection_digest(client.clone());
@@ -8498,7 +8496,7 @@ async fn unenrolled_evaluates_no_policy() {
 }
 
 /// One hook table of an expanded spec: an `on_activate` script, the
-/// `description` that names it, and its `declared_by` table (BOX-179).
+/// `description` that names it, and its `declared_by` table.
 fn declared_hook(
     description: &str,
     declared_by: serde_json_lenient::Value,
@@ -8807,7 +8805,7 @@ async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
 
     for (n, (name, verb_type, wire, client, golden)) in cases.iter().enumerate() {
         // Each box asks for a name of its own: the specs share a project,
-        // so their derived names can collide (BOX-211).
+        // so their derived names can collide.
         let mut config = config_for(verb_type, client);
         config.name = Some(format!("golden-{n}"));
         let id = mngr
@@ -9519,7 +9517,7 @@ fn rewrite_as_v07_record(state: &std::path::Path, id: SessionId) {
     std::fs::write(&path, serde_json_lenient::to_vec(&value).unwrap()).unwrap();
 }
 
-/// #3936: the daemon start completes the record of a box that Minimal 0.7
+/// The daemon start completes the record of a box that Minimal 0.7
 /// created. The project root is the record's project path, the project
 /// name is the root directory's name, a session's entry is `default`, and
 /// a task's entry is the declared task its `task-<stem>-<hex>` name maps

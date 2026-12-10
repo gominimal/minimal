@@ -6,7 +6,7 @@ use super::*;
 /// Actor messages to a [`Host`].
 pub(super) enum Message {
     Kill(bool),
-    /// A stop or a removal of the box is under way (BCLI-068). The host
+    /// A stop or a removal of the box is under way. The host
     /// records it and answers on the sender. The stop or removal then
     /// signals the box's processes, and the host's teardown tells the
     /// attached binding that the box ended, not that its process exited.
@@ -21,7 +21,7 @@ pub(super) enum Message {
     /// [`SessionKeys`] give the new channel its own negotiation state.
     Attach(Channel<Msg>, WinSize, ConnectionEnv, SessionKeys),
     GetAttrs(oneshot::Sender<HostAttrs>),
-    /// Open the gate the box's program waits at (#4184), once the box actor
+    /// Open the gate the box's program waits at, once the box actor
     /// has admitted its proxy lane, and answer on the sender. The host keeps
     /// the gate until then, so a launch that fails first drops it only with
     /// the host, after the box is reaped.
@@ -49,12 +49,12 @@ pub(super) enum Message {
     /// Answered straight off the parser — no PTY resize, no I/O relay.
     GetScreen(oneshot::Sender<minimald_rpc::ScreenSnapshot>),
 
-    /// Hand a task run the streams of an entrypoint that runs on pipes
-    /// (T43), or say why the run gets none.
+    /// Hand a task run the streams of an entrypoint that runs on pipes,
+    /// or say why the run gets none.
     TakeEntrypointIo(oneshot::Sender<EntrypointIoTake>),
 
-    /// Ask the attached human whether the box may publish `port` at runtime
-    /// (NET-045): the box's `dynamic_ingress` is `ask`, so the bound client
+    /// Ask the attached human whether the box may publish `port` at runtime:
+    /// the box's `dynamic_ingress` is `ask`, so the bound client
     /// decides. Answered with the answer the human gave, or `None` when
     /// nobody is attached — a box outlives its client, and an unanswered ask
     /// is a refusal, never a publish.
@@ -325,7 +325,7 @@ impl HostHandle {
     }
 
     /// Tells the host that a stop or a removal of its box is under way, and
-    /// waits until the host has recorded it (BCLI-068). Called before the
+    /// waits until the host has recorded it. Called before the
     /// stop or removal signals the box's processes, so the host already
     /// knows the cause when it sees the process end. The attached binding
     /// then ends with no shell-exit prompt.
@@ -475,7 +475,7 @@ impl HostHandle {
         recv.await.map_err(|_| dead())?.map_err(io::Error::other)
     }
 
-    /// Opens the gate the box's program waits at, if it has one (#4184).
+    /// Opens the gate the box's program waits at, if it has one.
     /// `Err(())` when the host is gone, and with it the gate.
     #[allow(clippy::result_unit_err)]
     pub async fn release_program(&self) -> Result<(), ()> {
@@ -521,8 +521,8 @@ impl HostHandle {
         }
     }
 
-    /// Takes the streams of the host's entrypoint, when it runs on pipes
-    /// (T43): the write end of its stdin, and what it writes to stdout and
+    /// Takes the streams of the host's entrypoint, when it runs on pipes:
+    /// the write end of its stdin, and what it writes to stdout and
     /// stderr from now on. An entrypoint that ended before the call keeps
     /// what it wrote for the call, while the host holds its output.
     pub(crate) async fn take_entrypoint_io(&self) -> EntrypointIoTake {
@@ -554,8 +554,8 @@ impl HostHandle {
             .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable)
     }
 
-    /// Asks the attached human whether the box may publish `port` at runtime
-    /// (NET-045), and answers with what they said: the bound client renders
+    /// Asks the attached human whether the box may publish `port` at runtime,
+    /// and answers with what they said: the bound client renders
     /// the exit prompt's own dialog and picks. `None` when nobody is
     /// attached — no binding, a binding that cannot take the ask, or a host
     /// that went away before answering — which is the caller's fail-closed
@@ -637,7 +637,7 @@ pub struct HostAttrs {
     pub(crate) host_ip_enforcement: Option<HostIpEnforcement>,
 
     /// The pid of the box's container supervisor, which a stop signals the
-    /// box's processes from (BOX-013). `None` only for attrs no host
+    /// box's processes from. `None` only for attrs no host
     /// reported.
     pub(crate) container_pid: Option<u32>,
 }

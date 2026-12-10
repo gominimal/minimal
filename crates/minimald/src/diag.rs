@@ -305,7 +305,7 @@ async fn build_bundle(
         state_listing(&mut w, &state_dir, req.include_state_listing)
     );
     collect_step!(w, "sessions", sessions(&mut w, &state_dir));
-    // The local decision log's tail (NET-046): every dynamic ingress
+    // The local decision log's tail: every dynamic ingress
     // decision this daemon made — allowed, denied, asked and answered — one
     // line each, with the box, the port, and who decided. Beside the session
     // records because it is the other half of "what did this daemon do to
@@ -552,14 +552,14 @@ fn spool_dir(state_dir: &Path) -> std::path::PathBuf {
     mlog::otel::spool_dir_or(state_dir.join("telemetry").join("spool"))
 }
 
-/// The local telemetry spool, [`spool_dir`]`/*.jsonl` (spec 25 TEL-044):
+/// The local telemetry spool, [`spool_dir`]`/*.jsonl`:
 /// the newest [`LOG_FILES_MAX`] files,
 /// each tail-capped like a log. The same symlink guards as `logs`: the
 /// directory and its files sit on a volume guest tasks can write.
 ///
 /// On a VM host this daemon is the guest's `/init`, so this is the guest's
 /// spool, and `min bug` nests this bundle. Each file goes through
-/// `add_spool_tail` (spec 25 TEL-044) with `header_values` plus the header
+/// `add_spool_tail` with `header_values` plus the header
 /// values of the process that wrote it, when it still runs
 /// ([`diagnostics::redact::spool_file_header_values`]): neither an exporter
 /// header value nor a secret-shaped or header-like attribute's value
@@ -696,7 +696,7 @@ async fn sessions<W: BundleSink>(
                 continue;
             }
         }
-        // The box's lifecycle events (BOX-040) travel beside its record:
+        // The box's lifecycle events travel beside its record:
         // the record says where the box is, the events say how it got
         // there. An event's `data` can carry user data, such as a box name,
         // an exit reason or an exec's argv, so each line is redacted like
@@ -758,7 +758,7 @@ async fn sessions<W: BundleSink>(
     Ok(())
 }
 
-/// The local decision log's tail (NET-046), beside the session records: one
+/// The local decision log's tail, beside the session records: one
 /// line per dynamic ingress decision this daemon made, naming the box, the
 /// port, the decision the box's setting made, who decided it, and the
 /// outcome. Its absence is a fresh daemon that has decided nothing — the same
@@ -1205,10 +1205,9 @@ mod tests {
         assert!(!files.contains_key("net/gvproxy.json"));
     }
 
-    /// The bundle carries the local telemetry spool (TEL-044) as the newest
+    /// The bundle carries the local telemetry spool as the newest
     /// `*.jsonl` files under `telemetry/spool/`, and nothing else from that
-    /// directory; each file goes through the same line-wise scrub as a log
-    /// (spec 25 TEL-042).
+    /// directory; each file goes through the same line-wise scrub as a log.
     #[tokio::test]
     async fn diag_bundle_carries_the_telemetry_spool() {
         let server = TestServer::new().await;
@@ -1728,7 +1727,7 @@ mod tests {
         assert_eq!(lines[2], WITHHELD_EVENT_LINE);
     }
 
-    /// An exec event carries the argv the client sent (BOX-152), and an
+    /// An exec event carries the argv the client sent, and an
     /// argument can be a credential: a header, a token, the value after a
     /// flag. None of them travels in the bundle, the line still decodes with
     /// the rest of the argv in place, and the manifest says the file was

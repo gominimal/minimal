@@ -33,7 +33,7 @@ use russh_sftp::server::StatusReply;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-// Every task this module spawns carries the caller's span (TEL-022): the
+// Every task this module spawns carries the caller's span: the
 // clippy `disallowed-methods` for the crate names tokio's own spawn.
 use crate::traced::spawn;
 
@@ -748,7 +748,7 @@ pub(crate) async fn handle_sftp_subsystem(
         return Ok(());
     };
 
-    // The subsystem span records whether the box was ended (BOX-017).
+    // The subsystem span records whether the box was ended.
     let span = tracing::info_span!(
         "sftp.subsystem",
         %session_id,
@@ -762,7 +762,7 @@ pub(crate) async fn handle_sftp_subsystem(
 /// box `session_id`, under the caller's `sftp.subsystem` span.
 ///
 /// A stopped or exited box is served read-only from its retained
-/// directories, read from its record, with no actor started for it (BOX-017). Any other box
+/// directories, read from its record, with no actor started for it. Any other box
 /// is served through its actor, which the lookup starts when it is idle.
 async fn serve_box_files(
     s: ServerStateHandle,
@@ -820,7 +820,7 @@ async fn serve_box_files(
     // gone cannot serve any request on this channel anyway.
     let sftp = match SftpSession::new(paths.working, paths.home).await {
         // An ended box is served for retrieval only: a write would change the
-        // state a later resume restarts from (BOX-017, BOX-025).
+        // state a later resume restarts from.
         Ok(sftp) if read_only => sftp.read_only(),
         Ok(sftp) => sftp,
         Err(e) => {

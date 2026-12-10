@@ -26,21 +26,21 @@ pub(crate) const SHELL_EXIT_KEEP: &str =
     "Exit, leaving the session filesystem in place and recoverable";
 
 /// The Keep item for a registered box, whose host-side row ends with its
-/// shell (NET-138): the client resumes the row before its next attach or
+/// shell: the client resumes the row before its next attach or
 /// exec, so the kept session comes back under the same addresses.
 pub(crate) const SHELL_EXIT_KEEP_REGISTERED: &str = "Exit, keeping the session's files. Its \
      network registration ends with the shell and is restored when you attach or exec into \
      the session again.";
 
 /// Header of the dialog a runtime port-publish request decided `ask` renders
-/// over the channel (NET-045), asking the attached human whether the box may
+/// over the channel, asking the attached human whether the box may
 /// publish the port. Exposed so tests can await its appearance in the
 /// channel output before answering, for the same purpose as
 /// [`SHELL_EXIT_PROMPT`]. The lead-in line above it names the box and the
 /// port.
 pub(crate) const ASK_PROMPT: &str = "Allow the publish to the host?";
 
-/// How much session output one ask dialog (NET-045) parks on the binding's
+/// How much session output one ask dialog parks on the binding's
 /// behalf while the human thinks. The dialog runs beside a drain of the
 /// binding's mailbox rather than on top of it — a dialog that let the mailbox
 /// fill would wedge the pty feed behind it (see [`Binding::run`]) — but a
@@ -53,7 +53,7 @@ pub(crate) const ASK_PROMPT: &str = "Allow the publish to the host?";
 /// chatty box hold an unbounded buffer hostage to an answer.
 pub(super) const ASK_HELD_OUTPUT: usize = 4 * 1024 * 1024;
 
-/// What the attached human answered to the ask dialog (NET-045): the box's
+/// What the attached human answered to the ask dialog: the box's
 /// `dynamic_ingress` is `ask`, so the request belongs to whoever is bound to
 /// this host's channel.
 ///
@@ -126,7 +126,7 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for AskDialogInput<R>
 pub(super) const DELTA_ROWS_SHOWN: usize = 10;
 
 /// Why the binding's mainloop ended. Declared at module scope because the
-/// loop's head — the ask dialog (NET-045) — can end it too: a teardown that
+/// loop's head — the ask dialog — can end it too: a teardown that
 /// arrives mid-dialog renders through [`Binding::render_farewell`], which
 /// names the exit it ends in.
 #[derive(Debug, PartialEq, Eq)]
@@ -136,7 +136,7 @@ pub(super) enum MainloopExitReason {
     /// The client detached.
     Detach,
     /// The box was stopped, restarted or removed while this binding was
-    /// attached (BCLI-068). The attach ends from the daemon's side: no shell-exit
+    /// attached. The attach ends from the daemon's side: no shell-exit
     /// prompt, and no line of the binding's own.
     BoxEnded(BoxEnd),
     /// The client went away without a detach: it closed its channel, or
@@ -174,7 +174,7 @@ impl MainloopExitReason {
 /// What a binding told to end itself renders, and the mainloop exit it ends
 /// in — the one rendering the four [`BindingMsg`] teardown variants share,
 /// written once so the mainloop's own arm and the ask dialog a teardown
-/// interrupts (NET-045) say the same farewell whichever side of a dialog the
+/// interrupts say the same farewell whichever side of a dialog the
 /// message lands on.
 pub(super) enum Farewell {
     /// The session process ended; the shell-exit prompt follows.
@@ -195,8 +195,7 @@ pub(super) enum Farewell {
 /// Why the daemon ends a box that a client can be attached to, as the box's
 /// host records it before the stop or removal signals the box's processes.
 /// With it the host tells its binding that the end is the daemon's, not the
-/// entrypoint's own return, so the binding raises no shell-exit prompt
-/// (BCLI-068).
+/// entrypoint's own return, so the binding raises no shell-exit prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxEnd {
     /// `min box stop`.
@@ -212,8 +211,8 @@ pub(crate) enum BoxEnd {
 
 pub(super) enum BindingMsg {
     Stdin(Vec<u8>),
-    /// Ask the attached human whether the box may publish `port` at runtime
-    /// (NET-045): the box's `dynamic_ingress` is `ask`, so this binding
+    /// Ask the attached human whether the box may publish `port` at runtime:
+    /// the box's `dynamic_ingress` is `ask`, so this binding
     /// renders the exit prompt's dialog on the bound client and replies with
     /// the answer it brought. See [`Binding::ask_prompt`].
     AskExpose {
@@ -230,7 +229,7 @@ pub(super) enum BindingMsg {
     /// Carries unwind codes like every other teardown. The notices and the
     /// shell-exit prompt are written into the terminal the dead process left
     /// behind, so without them both render through its mouse and keypad modes
-    /// — and the user's own shell inherits them afterwards (#1210).
+    /// — and the user's own shell inherits them afterwards.
     TeardownDueToProcessExit {
         cause: TeardownCause,
         unwind_codes: Vec<u8>,
@@ -238,7 +237,7 @@ pub(super) enum BindingMsg {
     TeardownDueToSuperceded(Vec<u8>),
     TeardownDueToDetach(Vec<u8>),
     TeardownDueToDaemonShutdown(Vec<u8>),
-    /// The box was stopped or removed while attached (BCLI-068). The
+    /// The box was stopped or removed while attached. The
     /// binding writes the unwind codes and nothing else, and ends with
     /// [`DAEMON_ENDED_EXIT_STATUS`]. The client names the cause itself.
     TeardownDueToBoxEnd(BoxEnd, Vec<u8>),
@@ -467,7 +466,7 @@ pub(super) struct Binding {
     holds_host_row: bool,
     /// Whether the box ends when its entrypoint returns (see
     /// [`HostParams::ends_with_entrypoint`]). The daemon then ends the box,
-    /// so a shell exit raises no shell-exit prompt (BOX-038).
+    /// so a shell exit raises no shell-exit prompt.
     ends_with_entrypoint: bool,
     /// Cancelled by the host when it sheds this binding (see
     /// [`Host::shed_binding`]). A separate signal rather than a
@@ -477,7 +476,7 @@ pub(super) struct Binding {
     /// channel.
     shed: CancellationToken,
     /// The box's directory, where this binding records `detached` when its
-    /// client leaves and the box runs on (BOX-016). `None` for a host whose
+    /// client leaves and the box runs on. `None` for a host whose
     /// workspace is not in the box store (tests).
     box_dir: Option<boxes::store::BoxDir>,
 }
@@ -675,8 +674,8 @@ impl Binding {
         let (mut rs, ws) = self.channel.split();
         let mut w = ws.make_writer();
 
-        // The asks whose dialogs this loop's head renders one at a time
-        // (NET-045), stashed by the select arm below because a dialog needs
+        // The asks whose dialogs this loop's head renders one at a time,
+        // stashed by the select arm below because a dialog needs
         // the channel halves the select's own futures are borrowing.
         let mut pending_asks: VecDeque<(u16, oneshot::Sender<AskAnswer>)> = VecDeque::new();
         // Input on its way to the host. The binding never awaits the host's
@@ -896,7 +895,7 @@ impl Binding {
                     // Past the host's EOF nothing drains `to_host`: what
                     // arrives is read and dropped, so the queue cannot fill
                     // to `DRAIN_STASH` and stop this arm from reading, which
-                    // would let a teardown write starve again (#2197).
+                    // would let a teardown write starve again.
                     Some(msg) => if !input_closed && let Some(kind) = Self::stdin_kind(msg) {
                         to_host.push_back(kind);
                     },
@@ -946,7 +945,7 @@ impl Binding {
                                     () = self.shed.cancelled() => break Some(MainloopExitReason::Shed),
                                     res = rs.wait(), if to_host.len() < DRAIN_STASH => match res {
                                         // The client left mid-write: nothing
-                                        // reads the rest (BOX-015, as above).
+                                        // reads the rest (as above).
                                         None | Some(russh::ChannelMsg::Close) => break Some(MainloopExitReason::ClientLost),
                                         // Dropped past the host's EOF, as above.
                                         Some(msg) => if !input_closed && let Some(kind) = Self::stdin_kind(msg) {
@@ -1139,7 +1138,7 @@ impl Binding {
         let _ = ws.close().await; // needed to release the remote
     }
 
-    /// Writes the box's `detached` event (BOX-016), and logs it with the
+    /// Writes the box's `detached` event, and logs it with the
     /// reason the client left. A box whose record is gone has nothing to
     /// record into, and a failed write goes to the log. An associated fn,
     /// because [`Self::run`] has moved the channel out of `self`.
@@ -1204,7 +1203,7 @@ impl Binding {
     /// Renders a farewell — the unwind codes first, then whatever it has to
     /// say — and names the mainloop exit it ends in. The one rendering shared
     /// by the mainloop's four teardown arms and by the ask dialog
-    /// (NET-045) a teardown interrupts, so the client sees the same farewell
+    /// a teardown interrupts, so the client sees the same farewell
     /// whichever side of a dialog the message lands on. An associated fn
     /// taking the writer piecewise, exactly like [`Self::ask_prompt`], because
     /// [`Self::run`] holds the channel halves as locals.
@@ -1220,7 +1219,7 @@ impl Binding {
                 // Before the notices below and before the shell-exit prompt
                 // that follows the mainloop: both render into the terminal
                 // the session process just left, and it may well have left
-                // mouse reporting on (#1210).
+                // mouse reporting on.
                 let _ = w.write_all(&unwind_codes).await;
                 // `shown` records whether the user was told anything beyond
                 // the prompt itself: a suppressed notice leaves no other
@@ -1250,8 +1249,7 @@ impl Binding {
                 MainloopExitReason::ProcessExited
             }
             // No line here for a takeover or a daemon shutdown either: the
-            // client prints the one line that names each cause on stderr
-            // (#3035).
+            // client prints the one line that names each cause on stderr.
             Farewell::Superceded(unwind_codes) => {
                 let _ = w.write_all(&unwind_codes).await;
                 MainloopExitReason::Superceded
@@ -1275,7 +1273,7 @@ impl Binding {
     }
 
     /// The ask a runtime port-publish request decided `ask` renders to the
-    /// attached human (NET-045): the exit prompt's own dialog, over the same
+    /// attached human: the exit prompt's own dialog, over the same
     /// channel halves, offering deny first so that a reflexive Enter — or any
     /// way the dialog can end without an explicit choice — fails the request
     /// closed. Answers with the answer the human gave; `None` when the
@@ -1404,7 +1402,7 @@ impl Binding {
             Delete,
         }
 
-        // A registered box's host-side row ends with its shell (NET-138); the
+        // A registered box's host-side row ends with its shell; the
         // client resumes it before the next attach or exec, so the Keep item
         // says the registration comes back rather than that nothing does.
         let keep_item = if holds_host_row {

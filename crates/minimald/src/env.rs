@@ -219,8 +219,8 @@ pub(crate) const HOME_ROOT: &str = constcat::concat!("/", sandbox::SESSION_HOME)
 
 /// The file name of the per-box identity socket that a host with an
 /// identity plane puts in a box. No host this daemon runs on has an
-/// identity plane, so the daemon puts no file of this name in any box
-/// (BOX-140). Only the tests that check the box for it read the name.
+/// identity plane, so the daemon puts no file of this name in any box.
+/// Only the tests that check the box for it read the name.
 #[cfg(test)]
 pub(crate) const IDENTITY_SOCKET_NAME: &str = "identity.sock";
 
@@ -286,7 +286,7 @@ pub struct EnvArgs {
     /// [`SetupForPackages`]: graph::SetupForPackages
     include_package_attr_wiring: bool,
 
-    /// The box's classifier leaf (NET-079): the cgroup its egress verdict is
+    /// The box's classifier leaf: the cgroup its egress verdict is
     /// decided on, and the one every process of the box is placed in.
     /// `None` on a host that places no box — the tree the privileged step
     /// installs is absent — whose environments launch exactly as they did
@@ -294,7 +294,7 @@ pub struct EnvArgs {
     classifier_leaf: Option<ClassifierLeaf>,
 
     /// The CAs, each PEM-encoded, that [`Env::build`] adds to the box's own
-    /// trust store (BEP-011): the spec's `trusted_cas`, then its
+    /// trust store: the spec's `trusted_cas`, then its
     /// `infrastructure_cas`. Empty for a box that trusts no added CA: its
     /// trust store is the packages' own.
     trust_cas: Vec<String>,
@@ -415,7 +415,7 @@ impl EnvArgs {
     }
 
     /// Places this environment's box in `leaf`, its own classifier leaf
-    /// (NET-079) — the cgroup its egress verdict is decided on and the one
+    /// — the cgroup its egress verdict is decided on and the one
     /// every process of the box is placed in. The leaf must already exist:
     /// the launcher creates it before the spawn.
     #[must_use]
@@ -424,8 +424,8 @@ impl EnvArgs {
         self
     }
 
-    /// Adds the CAs `pems`, each PEM-encoded, to the box's trust store
-    /// (BEP-011), as [`crate::trust_store`] writes them: the box's own copy
+    /// Adds the CAs `pems`, each PEM-encoded, to the box's trust store,
+    /// as [`crate::trust_store`] writes them: the box's own copy
     /// of the CA bundle, a file of their own, and the hashed certificate
     /// directory.
     #[must_use]
@@ -864,7 +864,7 @@ impl Env {
     }
 
     /// Where the init a box's program runs under reports the signal that
-    /// ended it (#4174), on the daemon's side.
+    /// ended it, on the daemon's side.
     pub(crate) fn init_end_report_path(&self) -> std::path::PathBuf {
         self.sandbox.init_end_report_path()
     }
@@ -1116,7 +1116,7 @@ struct BoxChannel {
     /// in one, else the session's name — so the daemon's own fetches are
     /// recorded with the box that asked for them.
     box_id: String,
-    /// The box's classifier leaf (NET-079): an in-box task runs in it, so
+    /// The box's classifier leaf: an in-box task runs in it, so
     /// the box's egress verdict decides the task's connections. `None` on a
     /// host that places no box. Package builds take their build box from
     /// the context's build boxes instead.
@@ -1133,8 +1133,8 @@ struct BoxChannel {
     rx: mpsc::Receiver<ChannelRequest>,
 }
 
-/// What a helper request's trace hands a task the request runs (TEL-023,
-/// TEL-045), as [`channel_request_span`] decides it from the request's
+/// What a helper request's trace hands a task the request runs,
+/// as [`channel_request_span`] decides it from the request's
 /// prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TaskTrace {
@@ -1144,7 +1144,7 @@ enum TaskTrace {
     OptedOut,
     /// The `TRACEPARENT` the task may be given: the request span's own
     /// context, only when the helper sent a context for the span to join and
-    /// the span is recorded ([`crate::exec::box_traceparent`], TEL-024).
+    /// the span is recorded ([`crate::exec::box_traceparent`]).
     Parent(Option<String>),
 }
 
@@ -1160,8 +1160,8 @@ const OTEL_PREFIX: &str = "otel";
 ///
 /// The helper (`env_min_helper.sh`, `__min_rpc`) sends
 /// `otel%off%<method>%<data>` when the box has `MINIMAL_OTEL=off` (the
-/// marker [`crate::exec`] hands the box of a request that opted out,
-/// TEL-045), else `traceparent%<w3c traceparent>%<method>%<data>` when the
+/// marker [`crate::exec`] hands the box of a request that opted out),
+/// else `traceparent%<w3c traceparent>%<method>%<data>` when the
 /// box has a `TRACEPARENT` — the exec span's context, handed to the box by
 /// [`crate::exec`] — and the bare `<method>%<data>` otherwise. The actor runs
 /// for the env's life under its own `session.env` root, so without this a
@@ -1230,7 +1230,7 @@ fn channel_request_span<'a>(
 /// the request span's context when that span is recorded (`recorded`), and
 /// only when the helper `sent` a context for the span to join. A bare
 /// request's span is a root the daemon minted for its own work; the box
-/// that sent it was handed no `TRACEPARENT` (TEL-024), or its helper
+/// that sent it was handed no `TRACEPARENT`, or its helper
 /// predates the prefix, and its task gets none either.
 fn task_traceparent(sent: bool, recorded: Option<String>) -> Option<String> {
     recorded.filter(|_| sent)
@@ -1288,8 +1288,8 @@ impl BoxChannel {
         }) = self.rx.recv().await
         {
             let (span, request, trace) = channel_request_span(&line, &self.box_id, self.session_id);
-            // An opted-out request keeps its command line out of the records
-            // (TEL-045), the file log's included.
+            // An opted-out request keeps its command line out of the records,
+            // the file log's included.
             if trace != TaskTrace::OptedOut {
                 tracing::trace!("session channel handling: {}", loggable_request(&line));
             }
@@ -1391,7 +1391,7 @@ impl BoxChannel {
                 self.run_materialize(stream, request).await;
                 None
             }
-            // `<port>`: the box's own `min net expose <port>` (NET-043) — the
+            // `<port>`: the box's own `min net expose <port>` — the
             // port a process inside the box asks to publish, decided and
             // published by the session that owns it.
             Some(("net-expose", port)) => {
@@ -1399,7 +1399,7 @@ impl BoxChannel {
                 None
             }
             // `<port>` or nothing: the box's own `min net expose --public
-            // [<port>]` (NET-145). No public surface exists on this host, so
+            // [<port>]`. No public surface exists on this host, so
             // the request is refused and nothing is published.
             Some(("net-expose-public", port)) => {
                 self.refuse_public_expose(stream, port);
@@ -1606,7 +1606,7 @@ impl BoxChannel {
     /// configured remote cache from, and each package in the install's scope
     /// spelled the way `min search` spells it, with its upstream version
     /// when the graph knows one. A source a package declares is a package
-    /// build's traffic (NET-155), never the node plane's, so the record
+    /// build's traffic, never the node plane's, so the record
     /// does not list it.
     fn fetch_record(
         &self,
@@ -1738,8 +1738,8 @@ impl BoxChannel {
         build_graph.top_levels = vec![bsr];
 
         // NET-155: a patched build's spec is one the box can change, so it
-        // runs in a build box on the box's own rules and looks up nothing
-        // (NET-169). It lists while it runs (NET-171), and the run ends it on
+        // runs in a build box on the box's own rules and looks up nothing.
+        // It lists while it runs, and the run ends it on
         // every way out of the build.
         let spec_hash = graph.spec_hash(&bsr);
         let build_box = ctx.build_boxes().map(|boxes| {
@@ -1836,7 +1836,7 @@ impl BoxChannel {
     ) {
         let task_name = request.task.as_str();
         let relays = request.relays_exit();
-        // BCLI-010 (T62): a relaying helper prints `err:` lines on stderr,
+        // BCLI-010: a relaying helper prints `err:` lines on stderr,
         // and an older one prints only `msg:` lines.
         let note_tag = if relays { "err" } else { "msg" };
         let (ctx, graph, _) = match self.refresh_tagged(stream, note_tag).await {
@@ -1859,7 +1859,7 @@ impl BoxChannel {
             Ok(Some(v)) => v,
         };
 
-        // inbox#602: the task comes from the box's own minimal.toml, which
+        // The task comes from the box's own minimal.toml, which
         // anything in the box can edit, and no policy judged its patches. Only
         // entries under `~/`, the session's home, are mounted.
         if let Err(refusal) =
@@ -1869,7 +1869,7 @@ impl BoxChannel {
             return relay_refusal_exit(stream, relays, task_name, EXIT_CONFIG);
         }
 
-        // BCLI-010 (T62): the laptop refuses an argument that is not valid
+        // BCLI-010: the laptop refuses an argument that is not valid
         // UTF-8 before the task runs, so the in-box run does as well.
         if relays && request.invalid_arg {
             let _ = writeln!(stream, "{}", invalid_arg_refusal(task_name));
@@ -1925,7 +1925,7 @@ impl BoxChannel {
             return relay_refusal_exit(stream, relays, task_name, EXIT_MIN_FAILURE);
         };
 
-        // T123: a helper whose stdin is a pipe or a file forwards it. The
+        // A helper whose stdin is a pipe or a file forwards it. The
         // task's first invocation gets it on its stdin pipe.
         let forward_stdin = relays && request.stdin;
         tracing::info!(
@@ -1973,7 +1973,7 @@ impl BoxChannel {
                     // The session's own home, not the daemon's. `minimald` is
                     // pid 1 with `HOME=/` inside the guest, so the ambient
                     // home would expand a package's `~/.claude.json` onto the
-                    // read-only rootfs (#1204); the session has a real,
+                    // read-only rootfs; the session has a real,
                     // writable home and this channel already holds it.
                     mctx::PatchHome::Session(self.home.clone()),
                     mctx::WdLayout::Session {
@@ -2024,7 +2024,7 @@ impl BoxChannel {
     }
 
     /// The context an in-box task run uses: `ctx` kept in the classifier
-    /// leaf of this box, when the host placed the box in one (NET-079). The
+    /// leaf of this box, when the host placed the box in one. The
     /// task env the context makes then joins that leaf, so the box's egress
     /// verdict decides the task's connections, the same as for a process the
     /// box itself starts. Logs the leaf the task runs in.
@@ -2075,7 +2075,7 @@ impl BoxChannel {
             }
         }
         if relays && let Some(code) = relayed_exit_code(&result) {
-            // BCLI-010 (T62): the helper exits with this code, so a task
+            // BCLI-010: the helper exits with this code, so a task
             // box's entrypoint ends with the task's own status.
             tracing::info!(
                 task = %task_name,
@@ -2244,17 +2244,17 @@ impl BoxChannel {
         let _ = writeln!(stream, "msg:{message} to {output}");
     }
 
-    /// Handles the box's own `min net expose <port>` (NET-043): the request a
+    /// Handles the box's own `min net expose <port>`: the request a
     /// process inside the box sends to publish one of its ports. The session
     /// that owns this channel decides it against the box's `dynamic_ingress`
-    /// setting and publishes when it allows (NET-044); the reply carries the
+    /// setting and publishes when it allows; the reply carries the
     /// address the port was published on and, said honestly, whether a
     /// connection to it is answered by the box yet — bound on the host, but
     /// a port the box did not declare waits for its relay gate to admit it,
     /// and until then the relay answers, not the box — or the typed
     /// refusal's own reason.
     ///
-    /// A box decided `ask` makes this wait (NET-045): the session routes the
+    /// A box decided `ask` makes this wait: the session routes the
     /// ask to whoever is attached — this peer's own terminal, when it is the
     /// client the human answered from — and the reply that lands here is the
     /// applied answer: the mapping the human allowed, or the typed refusal
@@ -2313,7 +2313,7 @@ impl BoxChannel {
         match session.expose_dynamic(port_number).await {
             Ok(mapping) => {
                 // The publish admitted the port at the box's relay gate
-                // before it answered (NET-044), so the port is reachable
+                // before it answered, so the port is reachable
                 // now; nothing listening on it yet is answered by the box's
                 // own kernel, not by the gate.
                 #[expect(
@@ -2391,7 +2391,7 @@ impl BoxChannel {
         }
     }
 
-    /// Refuses the box's `min net expose --public [<port>]` (NET-145): this
+    /// Refuses the box's `min net expose --public [<port>]`: this
     /// host has no public surface, so nothing is published, neither locally
     /// nor publicly. The request is never handed to the session, so no
     /// mapping can result from it. One info line names the box, the port as
@@ -2744,7 +2744,7 @@ const RUN_GROUP_SEP: char = '\u{1e}';
 /// Separates the items inside one group of a `run` request.
 const RUN_ITEM_SEP: char = '\u{1f}';
 /// The flag in a `run` request's fourth group that says the helper
-/// forwards its stdin to the task (T123).
+/// forwards its stdin to the task.
 const RUN_STDIN_FLAG: &str = "stdin";
 /// How long a run that forwarded its stdin waits, after its last line,
 /// for the helper to close the connection. The channel answers one request
@@ -2775,7 +2775,7 @@ struct TaskRunRequest {
     /// Whether an argument after the task name held such a byte.
     invalid_arg: bool,
     /// Whether the helper forwards its stdin to the task: a fourth group
-    /// that names `stdin` (T123). It sends that stdin on the connection
+    /// that names `stdin`. It sends that stdin on the connection
     /// after the channel's `stdin:` line, up to its EOF.
     stdin: bool,
 }
@@ -2945,7 +2945,7 @@ fn run_task_vars(
     Ok(())
 }
 
-/// Adds the trace variables to an in-box run's task variables (TEL-023).
+/// Adds the trace variables to an in-box run's task variables.
 /// The helper hands the exec's `TRACEPARENT` on as the request's trace
 /// prefix, but the task runs in a sandbox of its own whose variables are
 /// the task's alone. Without this the task got no `TRACEPARENT`, and a
@@ -2954,7 +2954,7 @@ fn run_task_vars(
 /// `trace` is what the request's trace hands the task
 /// ([`channel_request_span`]): the request span's context, so the task's
 /// work is a child of the span that served it, or the opt-out. A helper
-/// that opted out (`MINIMAL_OTEL=off`, TEL-045) sends the opt-out on the
+/// that opted out (`MINIMAL_OTEL=off`) sends the opt-out on the
 /// request itself, so its task gets the marker and no `TRACEPARENT`.
 /// `caller` is the helper's exported environment; its marker opts the task
 /// out too. With `telemetry_on` false nothing but the marker is added, as
@@ -3209,7 +3209,7 @@ async fn run_invocations_relayed<R: InvocationRunner>(
 }
 
 /// The spawn hook that records each task container of task run `run`
-/// (BOX-013) for as long as the run holds it. While a stop of the box is
+/// for as long as the run holds it. While a stop of the box is
 /// under way, or when the container cannot be pinned, the record is
 /// refused, so the sandbox kills that container and the run starts no later
 /// invocation.
@@ -3225,7 +3225,7 @@ fn task_container_hook(run: crate::box_runtime::TaskRunId) -> sandbox::SpawnHook
 /// the error that stopped it.
 type StartedStdin = Arc<Mutex<Option<std::io::Result<crate::exec::ForwardedStdin>>>>;
 
-/// The stdin slot of a run whose helper forwards its stdin (T123). The slot
+/// The stdin slot of a run whose helper forwards its stdin. The slot
 /// gets the first invocation's stdin pipe, starts the copy of the forwarded
 /// stdin to it, and sends the helper `stdin:`. The helper sends its stdin
 /// only after this line, so the request line the listener read is all it
@@ -3376,8 +3376,8 @@ impl tokio::io::AsyncWrite for StreamWriter {
 const WEB_SOURCE_CONNECT_FAILURE: &str = "could not connect to ";
 
 /// The error line for a package build of the box `box_name` that could not
-/// connect to a source, or that needs a network the box does not have
-/// (NET-155), or `None` for any other failure. `failure` is the build's own
+/// connect to a source, or that needs a network the box does not have,
+/// or `None` for any other failure. `failure` is the build's own
 /// error: its package, then the download's text, whose reason the line keeps.
 pub(crate) fn unreachable_source(failure: &str, box_name: &str) -> Option<String> {
     let (head, rest) = failure.split_once("` failed to build: ")?;
@@ -3441,7 +3441,7 @@ fn connect_host(rest: &str) -> Option<String> {
 /// own_ip` because a box on the default network refuses that flag at create
 /// (`classifier::unenforceable_rules`). It also names the `minimal.toml` key
 /// that does what the flag does: `min` reads `network.egress` under
-/// `[defaults]` into a new session's rules (NET-060). The file sets no
+/// `[defaults]` into a new session's rules. The file sets no
 /// network mode, so that step still names `--network own_ip`.
 fn egress_remedy(host: &str) -> Option<String> {
     (boxes::is_valid_dns_host(host) && host.parse::<std::net::Ipv4Addr>().is_err()).then(|| {
@@ -3726,7 +3726,7 @@ mod tests {
     /// that records the line it would send; the span is the one the channel
     /// actor serves that line in. A value that is not the 55-character W3C
     /// form is not forwarded at all, so a `%` in it cannot shift the split.
-    /// A box handed the opt-out (`MINIMAL_OTEL=off`, TEL-045) sends the
+    /// A box handed the opt-out (`MINIMAL_OTEL=off`) sends the
     /// `otel%off%` prefix instead, and never its `TRACEPARENT`.
     #[cfg(unix)]
     #[test]
@@ -4849,7 +4849,7 @@ exit $rc
         );
     }
 
-    // T48: only a run hides socat's stderr. A call that prints no line of
+    // Only a run hides socat's stderr. A call that prints no line of
     // its own, as `min net expose` does, keeps socat's connect error.
     #[test]
     fn min_helper_expose_keeps_socat_connect_error() {
@@ -5363,7 +5363,7 @@ exit $rc
         assert_eq!(sent, "exit:0\n");
     }
 
-    /// T62: a refusal for a project configuration error exits 3, a missing
+    /// A refusal for a project configuration error exits 3, a missing
     /// package exits 4, and any other refusal exits 125.
     #[test]
     fn refusal_exit_code_gives_a_config_error_exit_3() {
@@ -5395,7 +5395,7 @@ exit $rc
         assert_eq!(loggable_request("run%lint a b"), "run%lint a b");
     }
 
-    /// BCLI-010 (T62): `min task run`, a task box's entrypoint, exits with
+    /// BCLI-010: `min task run`, a task box's entrypoint, exits with
     /// the code the channel relays for the task, and the channel relays the
     /// task's own code.
     #[test]
@@ -5551,7 +5551,7 @@ exit $rc
         assert_eq!(read_all(rx), "msg:to stdout\nerr:to stderr\n");
     }
 
-    /// TEL-023 on a task box (T43): the task an in-box `min task run` runs
+    /// TEL-023 on a task box: the task an in-box `min task run` runs
     /// gets the request span's `TRACEPARENT` on opt-in, over whatever the
     /// task declares, and keeps its other variables. The helper's exported
     /// `TRACEPARENT` is not what it gets: that names the exec, and the task's
@@ -5705,7 +5705,7 @@ exit $rc
     /// no environment) hands its task nothing, as before T43's fix: its
     /// request span is a root the daemon minted, and a recorded root is no
     /// trace the caller asked to join. A prefixed request's recorded span
-    /// is handed on; an unrecorded one never is (TEL-024).
+    /// is handed on; an unrecorded one never is.
     #[test]
     fn a_bare_request_hands_its_task_no_traceparent() {
         let span_tp = "00-af79b928d8ae574b659f1fbf40208758-1111111111111111-01";
@@ -5727,7 +5727,7 @@ exit $rc
         assert_eq!(vars, BTreeMap::new());
     }
 
-    /// BCLI-010 (T62): the request `min task run` sends carries the caller's
+    /// BCLI-010: the request `min task run` sends carries the caller's
     /// args with their spaces, its `$PWD` and its exported variables. The
     /// channel fills the task's `inherit` variables from them and starts an
     /// `inherit_cwd` task in that directory.
@@ -5864,7 +5864,7 @@ exit $rc
             BTreeSet::from(["TOKEN".to_string(), "OTHER".to_string()])
         );
         assert_eq!(run_data_bytes(b"search%x\xff"), None);
-        // The opt-out prefix is skipped the same way (TEL-045).
+        // The opt-out prefix is skipped the same way.
         assert_eq!(
             run_data_bytes(b"otel%off%run%/w\x1et\xff"),
             Some(&b"/w\x1et\xff"[..])
@@ -5930,7 +5930,7 @@ exit $rc
         reply
     }
 
-    // BCLI-010 (T62): a declared `inherit` value with a byte that is not
+    // BCLI-010: a declared `inherit` value with a byte that is not
     // valid UTF-8 refuses the run with exit 2, as the laptop does.
     #[tokio::test]
     async fn task_run_refuses_an_inherit_value_that_is_not_utf8() {
@@ -5947,7 +5947,7 @@ exit $rc
         );
     }
 
-    // BCLI-010 (T62): an argument with a byte that is not valid UTF-8
+    // BCLI-010: an argument with a byte that is not valid UTF-8
     // refuses the run with exit 2.
     #[tokio::test]
     async fn task_run_refuses_an_argument_that_is_not_utf8() {
@@ -5964,7 +5964,7 @@ exit $rc
         );
     }
 
-    // BCLI-010 (T62): an exported variable that the task does not declare
+    // BCLI-010: an exported variable that the task does not declare
     // neither refuses nor drops the run, whatever bytes it holds.
     #[tokio::test]
     async fn task_run_ignores_an_undeclared_value_that_is_not_utf8() {
@@ -6229,7 +6229,7 @@ exit $rc
         // arrived, is written for the plain request and withheld for the
         // opted-out one. The handler's lines under the opted-out request
         // carry the span's `telemetry="opt-out"` mark, which the export
-        // layer honours (TEL-045); a plain local sink like this one shows
+        // layer honours; a plain local sink like this one shows
         // them, and that is not what the opt-out is for.
         let logged = capture.contents();
         assert!(
@@ -6262,7 +6262,7 @@ exit $rc
     /// An in-box `min task run` refuses a task whose patch entry is not under
     /// `~/` before it reaches the session, with exit 3 for a helper that
     /// relays it, and lets a `~/` entry and a task with no patches through to
-    /// the session, which is gone in this harness (inbox#602). An entry the
+    /// the session, which is gone in this harness. An entry the
     /// box adds to its own minimal.toml after the channel started is refused
     /// the same way, since each run reads the file again.
     #[tokio::test]
@@ -6704,7 +6704,7 @@ exit $rc
     }
 
     /// The box's `min net expose <port>` reaches the channel as
-    /// `net-expose%<port>` (NET-043) — the request shape the helper sends —
+    /// `net-expose%<port>` — the request shape the helper sends —
     /// and the channel answers it rather than treating it as unknown input:
     /// a non-numeric port is refused as one, and a numeric one is routed to
     /// the session that owns the channel (here a dangling handle, so the
@@ -7010,7 +7010,7 @@ exit $rc
         );
     }
 
-    /// The publish reply is a plain fact for every port (NET-044): a port
+    /// The publish reply is a plain fact for every port: a port
     /// the box declared was admitted when it attached, and a runtime-only
     /// port in the same range is admitted by the publish itself, so neither
     /// reply carries a "not yet reachable" caveat. One box, one flow.

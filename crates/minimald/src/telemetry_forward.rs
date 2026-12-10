@@ -1,5 +1,5 @@
-//! The guest daemon's vsock sender for its telemetry (spec 25 TEL-034,
-//! `docs/specs/25-spec-telemetry/guest-vsock.md`): inside a microVM the
+//! The guest daemon's vsock sender for its telemetry
+//! (`docs/specs/25-spec-telemetry/guest-vsock.md`): inside a microVM the
 //! daemon has no network for telemetry, so the records `mlog` queues for
 //! forwarding (each one the spool's OTLP-JSON line) go to the VM host over
 //! AF_VSOCK, to the port `MINIMAL_OTEL_FORWARD=vsock:<port>` names on the
@@ -13,7 +13,7 @@
 //! the daemon's request paths waits on it: the queue between `mlog` and
 //! this thread is bounded, and while the host is away the records are
 //! dropped and counted, not held. The spool is written before any of this
-//! and is never affected (TEL-014, TEL-015).
+//! and is never affected.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +21,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 /// How long the sender waits after a failed connect or write before it
-/// tries the host again (TEL-046).
+/// tries the host again.
 pub const RETRY_EVERY: Duration = Duration::from_secs(5);
 
 /// A write that blocks this long is a host that stopped reading: the

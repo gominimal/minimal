@@ -1138,7 +1138,7 @@ async fn create_session_shows_in_get_and_list() {
             // /uwu is not a git repository, so the probe yields nothing.
             git: None,
             // The same state the create response above carried
-            // (NET-079) — derived, with the rest of the surfaces, from
+            // — derived, with the rest of the surfaces, from
             // the fact this process holds, not read off the record the
             // create wrote nothing on. This box declares an allow
             // verdict, so no host's gate refuses it and the fact is what
@@ -1150,7 +1150,7 @@ async fn create_session_shows_in_get_and_list() {
     );
 }
 
-/// The classifier facts a test builds as the step's whole half (NET-079):
+/// The classifier facts a test builds as the step's whole half:
 /// both subtrees with the kernel's delegation-contract files, the loaded
 /// table's presence marker, and the ct-mark mask recorded beside it — the
 /// facts that gate the probe, so an injected reading (the session host's
@@ -1733,8 +1733,8 @@ async fn listed_enforcement(
         .host_ip_enforcement
 }
 
-/// The enforcement the runtime-facts reply carries for one session
-/// (NET-079): the read surface `min session policy` renders beside the
+/// The enforcement the runtime-facts reply carries for one session:
+/// the read surface `min session policy` renders beside the
 /// rules, so the proofs assert on what that command actually prints —
 /// the same derivation the listing answers over, over the reply the
 /// CLI reads.
@@ -1875,12 +1875,12 @@ async fn host_ip_enforcement_follows_the_launch_reread() {
 /// that says the probe could not read the table answers over the
 /// manager's re-read, never over the held fact. A daemon reads that fact
 /// when its start-up probe runs before the placement unit moves it into
-/// its leaf (gominimal/inbox#1205). When the fresh reading decides, the
+/// its leaf. When the fresh reading decides, the
 /// reply carries no advisory and states `per_box`. When the fresh reading
 /// still cannot read the table, the reply carries the advisory that says
 /// the box is refused, and states no enforcement. When the daemon stands
-/// outside its own leaf, the same unreadable re-read is its placement
-/// (gominimal/minimal#3067): the reply's advisory says the box runs
+/// outside its own leaf, the same unreadable re-read is its placement:
+/// the reply's advisory says the box runs
 /// unenforced, and it states `none`.
 // The guard is taken before the server is even built and held across the
 // awaited creates on purpose: the fact and the stand-ins are
@@ -2031,7 +2031,7 @@ async fn deny_all_create_over_a_stale_unreadable_fact_answers_the_reread() {
     // The daemon leaf is missing beside an installed tree (its subtrees and
     // marker stand): a daemon not proven in its leaf is unplaced, so the
     // reply says the box can still reach the network, never that it is
-    // refused (gominimal/minimal#3240).
+    // refused.
     std::fs::remove_file(leaf.join("cgroup.procs")).expect("drop the leaf's members");
     std::fs::remove_dir(&leaf).expect("drop the daemon leaf");
     held();
@@ -2985,7 +2985,7 @@ fn classifier_advisory_prints_only_while_box_declares_egress() {
 /// own-address create that carries no handed addresses is refused with
 /// `InvalidInput`, naming the registration the client skipped, because
 /// the guest never mints a box-plane address and a box with no host row
-/// would start silently dark (NET-085). Pinned pure over the create's
+/// would start silently dark. Pinned pure over the create's
 /// gate: the test harness builds native daemons only. A handed create
 /// passes, a native own-address create keeps NET-010's own allocator,
 /// and a box that is not own-address has nothing to hand.
@@ -3019,7 +3019,7 @@ fn vm_backed_create_without_handed_addresses_is_refused() {
     }
 }
 
-/// The advisory over the two probe causes (NET-079), pinned pure: no
+/// The advisory over the two probe causes, pinned pure: no
 /// stand-in can carry either — a fake tree's probe child never places,
 /// so the stand-ins answer a step or mount cause, and a stand-in that
 /// carried a decided tree would need a table whose refusal the probe
@@ -3080,7 +3080,7 @@ fn advisory_over_a_probe_cause_names_the_refusal_not_a_blanket_unenforced() {
     );
 }
 
-/// The user-namespace gate (NET-143): a host whose verdict refuses the
+/// The user-namespace gate: a host whose verdict refuses the
 /// sandbox refuses the create itself, and the reply carries the verdict
 /// — the cause in words and that cause's own remedy — with nothing
 /// allocated for a caller to tear down. The gate is this server's own
@@ -3189,7 +3189,7 @@ async fn create_succeeds_once_the_user_namespace_verdict_clears() {
 }
 
 /// The version gate, made by the RPC the activation path already sends
-/// rather than by a `GetVersion` ahead of it (#1251).
+/// rather than by a `GetVersion` ahead of it.
 ///
 /// A matching assertion is invisible; a differing one fails the call with
 /// the skew message *and leaves nothing behind* — which is the whole
@@ -3307,7 +3307,7 @@ fn probe_line(log: &str, session_id: &SessionId) -> String {
 /// the session-start probe reached — `true` when the reserved range read
 /// absent, `false` when it read present. The flag is the whole re-advise
 /// contract: a client that reads `true` surfaces the naming advisory
-/// again (NET-122).
+/// again.
 // The guard is taken before the server is even built: both creates read
 // the process-global probe, the first because it *must not* see another
 // test's stand-in, the second because it must. It is held across both
@@ -3819,7 +3819,7 @@ fn spawn_holding_forwarder(
 /// bound — and the one log line, emitted the moment the answerer binds,
 /// names that surface and that the hostname proxy keeps serving beside
 /// it: the verdict switches what a client *reports*, never what the
-/// proxy does (NET-019). NET-019's other half is proved on this
+/// proxy does. NET-019's other half is proved on this
 /// daemon's own proxy too: after the native line, one request still
 /// routes through the listener whose port the reply carries — the
 /// pure verdict in `proxy`'s test routes through a serve loop a test
@@ -4008,8 +4008,8 @@ async fn get_session_policy_returns_the_policy_configured_at_launch() {
 }
 
 /// Creates an own-address session carrying `policy` and returns the
-/// whole create reply — the box shape the deny-all default is about
-/// (NET-074): an own-address box, whatever its egress declaration.
+/// whole create reply — the box shape the deny-all default is about:
+/// an own-address box, whatever its egress declaration.
 /// Tests that only need the box take [`own_ip_session`].
 async fn own_ip_create_reply(
     client: &mut TestClient,
@@ -4033,7 +4033,7 @@ async fn own_ip_session(client: &mut TestClient, name: &str, policy: BoxPolicy) 
     own_ip_create_reply(client, name, policy).await.id
 }
 
-/// gominimal/minimal#3957: a box is named by its `box_id`, which a VM
+/// A box is named by its `box_id`, which a VM
 /// guest's record holds apart from its record id. `GetEffectiveSessionPolicy`
 /// and `GetLiveIngress` answer for that id over the wire, as `ShowBox`
 /// does, so `min box show` reads the ports of a VM guest. The record id
@@ -4183,8 +4183,8 @@ async fn effective_policy_response_round_trips() {
     };
     let laned_id = own_ip_session(&mut client, "laned-egress", laned_policy.clone()).await;
 
-    // The default's own case, with the phase passed explicitly
-    // (NET-074): an own-address box that declared nothing is deny-all
+    // The default's own case, with the phase passed explicitly:
+    // an own-address box that declared nothing is deny-all
     // once the default is in force.
     assert_eq!(
         super::effective_policy_reply(
@@ -4265,7 +4265,7 @@ async fn effective_policy_response_round_trips() {
     // A declared section round-trips as the gate resolves it, ingress
     // beside it: the effective reply is what the box is held to, so the
     // names list the declaration left absent comes back present and
-    // empty (NET-074, in force on an own-address box), while the
+    // empty (in force on an own-address box), while the
     // declared lists ride verbatim. The strict reply above is the one
     // that echoes the declaration.
     let declared = client
@@ -4537,7 +4537,7 @@ async fn create_session_rejects_policy_incompatible_with_network_mode() {
 
     // NET-065: an egress policy on a none (`NoNet`) box is rejected at
     // declaration time, so the invalid session is never stored. Egress on
-    // a host-address box is accepted (NET-120), so `NoNet` is the only
+    // a host-address box is accepted, so `NoNet` is the only
     // mode that still refuses it.
     let egress = EgressPolicy {
         allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
@@ -4887,7 +4887,7 @@ async fn shutdown_without_force_proceeds_once_a_sessions_shell_has_exited() {
     }
 
     // Exit the shell: the box ends with it, its record kept, and no prompt
-    // holds the channel open (BOX-038).
+    // holds the channel open.
     channel
         .data_bytes(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
         .await
@@ -5119,7 +5119,7 @@ async fn answerer_control_rebinds_a_stale_socket_and_refuses_a_live_one() {
     );
 }
 
-/// T110: the listing reports each box's address and egress posture, keyed
+/// The listing reports each box's address and egress posture, keyed
 /// by its id. A host-address box answers at the node's address. An
 /// own-address or `none` box answers at the address its publish holds, and
 /// reports none before it publishes. The posture is the one the effective
@@ -5197,7 +5197,7 @@ async fn list_sessions_reports_box_address_and_posture() {
         }
     );
 
-    // gominimal/minimal#3937: `ListBoxes` and `ShowBox` carry the same
+    // `ListBoxes` and `ShowBox` carry the same
     // facts and the same enforcement on each box's own entry, so
     // `min box list` and `min box show` show what `min ls` showed.
     let boxes = match client

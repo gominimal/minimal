@@ -1010,7 +1010,7 @@ mod tests {
         );
     }
 
-    /// gominimal/minimal#3994: for a box that is not running, a first-launch
+    /// For a box that is not running, a first-launch
     /// baseline decides. A tree whose git state was already dirty when the
     /// box first launched, and that is unchanged since, has no changed files.
     #[tokio::test]
@@ -1046,7 +1046,7 @@ mod tests {
         ));
     }
 
-    /// gominimal/minimal#3991: a walk that cannot read a directory names
+    /// A walk that cannot read a directory names
     /// that directory and the failure, so the client can say what failed.
     #[tokio::test]
     async fn a_failed_re_walk_names_the_path_and_the_failure() {

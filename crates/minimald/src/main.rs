@@ -285,7 +285,7 @@ pub struct ListenArgs {
     egress_deny_all_opt_out: bool,
 }
 
-/// The environment fallback for `run --egress-deny-all-opt-out` (NET-077).
+/// The environment fallback for `run --egress-deny-all-opt-out`.
 /// `min` auto-starts the native daemon with no flags of its own, and the
 /// spawned daemon inherits the environment it was started from, so an
 /// operator who exports this keeps the opt-out across every restart `min`
@@ -295,7 +295,7 @@ pub struct ListenArgs {
 /// the one thing on either side.
 const EGRESS_DENY_ALL_OPT_OUT_ENV: &str = minimald::guest::HANDED_EGRESS_DENY_ALL_OPT_OUT_TOKEN;
 
-/// The daemon's deny-all opt-out (NET-077): the `run` flag, or the
+/// The daemon's deny-all opt-out: the `run` flag, or the
 /// [`EGRESS_DENY_ALL_OPT_OUT_ENV`] value `env` read through the one parse
 /// every opt-out reader shares — `1`, `true`, `yes` or `on`; anything else,
 /// or unset, keeps the deny-all default.
@@ -407,7 +407,7 @@ fn main() -> Result<(), MainError> {
     }
 
     // A build box's fetch process: one download, in the namespace the sandbox
-    // gave it (NET-155). Nothing of the daemon starts.
+    // gave it. Nothing of the daemon starts.
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == op::build_box::BUILD_FETCH_SUBCOMMAND)
@@ -446,7 +446,7 @@ fn main() -> Result<(), MainError> {
     // `GetRecord`). Bounded, so a stuck task cannot hold the exit.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     mlog::otel::shutdown(std::time::Duration::from_secs(5));
-    // The guest's forwarded records (TEL-034): give the sender a moment to
+    // The guest's forwarded records: give the sender a moment to
     // write the spans that just ended to the host before the VM goes down.
     #[cfg(target_os = "linux")]
     if is_minimal_microvm()
@@ -732,9 +732,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
                 // vsock shuttle, so no in-guest gvproxy binary path is needed.
                 gvproxy_bin: None,
                 // The node ports are the host's, not the daemon's: minvmd
-                // assigns them before the VM boots (NET-025) and hands them
+                // assigns them before the VM boots and hands them
                 // on the kernel command line, so the guest binds exactly
-                // what the host's box table already admits (NET-138) and the
+                // what the host's box table already admits and the
                 // host gvproxy publishes it at the same number. Binds as
                 // handed and selects none; a boot that carries no tokens — an
                 // older minvmd, a native run — falls back to default-then-
@@ -745,7 +745,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
                 hostname_proxy_port: None,
                 zone_answerer_port: None,
                 // The microVM's pid-1 has no flags to read, but the host
-                // hands it the operator's opt-out on the boot line (NET-077):
+                // hands it the operator's opt-out on the boot line:
                 // the guest runs the egress default its host was started with
                 // — the rollout phase [`boxes::EGRESS_DEFAULT_PHASE`]
                 // carries — unless the operator opted out.
@@ -788,7 +788,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         LogMode::Console
     };
     let logger = DaemonLogger::install(log_mode)?;
-    // The guest's telemetry sender (TEL-034): started once telemetry is
+    // The guest's telemetry sender: started once telemetry is
     // initialised (in the logger), a no-op unless the boot line named a
     // forward destination.
     #[cfg(target_os = "linux")]
@@ -803,7 +803,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     // microVM, the CLI's otherwise. The read lives here, once the log sink
     // is live, because a token present but unusable is a surfaced boot
     // failure, not a fallback: the daemon would otherwise publish a
-    // listener the host's box table does not name (NET-025, NET-138) and
+    // listener the host's box table does not name and
     // strand every client pointed at the handed one. A handed port that
     // cannot bind — something in the guest already holds it — fails the
     // boot here too, probed in the bind base the daemon's own listeners
@@ -812,7 +812,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     //
     // The answerer's half is `None` on a VM boot by construction, not by
     // read: a VM-hosted daemon starts no zone answerer — the VM host
-    // daemon's host answerer owns the zone (NET-138) — so the boot line
+    // daemon's host answerer owns the zone — so the boot line
     // carries no answerer token and no port exists to report.
     let (hostname_proxy_port, zone_answerer_port) = if is_minimal_microvm() {
         let proxy = guest::handed_proxy_port().map_err(|e| MainError::Other(e.to_string()))?;
@@ -820,7 +820,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
             .map_err(|e| MainError::IO(e, "binding the handed node port"))?;
         // The egress opt-out was read off the boot line once, at `Cli`
         // construction; say what the guest runs with, so a diag bundle shows
-        // whether the deny-all default was opted out (NET-077).
+        // whether the deny-all default was opted out.
         tracing::info!(
             egress_deny_all_opt_out = listen_args.egress_deny_all_opt_out,
             "guest egress deny-all opt-out from the boot line"
@@ -860,7 +860,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     //
     // Not in the microVM: pid-1's own path is the initramfs `/init`, which is
     // unreachable after the rootfs switch, so the guest stages a runnable copy
-    // and registers *that* (#1175). Registration is first-wins, so claiming it
+    // and registers *that*. Registration is first-wins, so claiming it
     // here would lock the guest's out.
     if !is_minimal_microvm() {
         match std::env::current_exe() {
@@ -917,7 +917,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     }
 
     // NET-079: the daemon's own classifier leaf, entered at start so its own
-    // traffic is decided as the daemon's (NET-080), never classed with a
+    // traffic is decided as the daemon's, never classed with a
     // box's, and so the daemon sits in a *sibling* of every box leaf — never
     // above them, where a controller it enabled could make the box leaves
     // domain invalid (spike finding F). Each box then joins its own leaf in
@@ -1007,7 +1007,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         let render = minimald::net::classifier::GuestRender {
             tree_root,
             // The listener the deny subtree's DNS-port lookups are dstnat'd
-            // onto (NET-079): the guest's loopback answerer, which refuses
+            // onto: the guest's loopback answerer, which refuses
             // every name outside the box zone and forwards the zone's A
             // questions to the switch gateway alone.
             answerer_address: minimald::net::guest_dns::LISTENER_ADDRESS,
@@ -1270,11 +1270,10 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         state_volume_mounted,
         // The node ports, resolved once above: the ones the VM host handed
         // in a microVM, the CLI's otherwise; `None` tries the documented
-        // default and only when it is busy asks the OS for a free port
-        // (NET-024/NET-025).
+        // default and only when it is busy asks the OS for a free port.
         hostname_proxy_port,
         zone_answerer_port,
-        // No CLI flag pins the switch /24 yet (NET-027): it is derived from
+        // No CLI flag pins the switch /24 yet: it is derived from
         // the persisted daemon identity on native Linux, or from the
         // per-start instance id in a microVM.
         switch_subnet_octet: None,
@@ -1290,12 +1289,12 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
                 .egress_deny_all_opt_out,
             std::env::var(EGRESS_DENY_ALL_OPT_OUT_ENV).ok().as_deref(),
         ),
-        // Live: the create gate probes this process on every create
-        // (NET-143). The preflight below switches it off under
+        // Live: the create gate probes this process on every create.
+        // The preflight below switches it off under
         // `MINIMALD_USERNS_GATE=off`.
         user_namespace_gate: minimald::server::UsernsGate::Live,
         // Where the create gate looks for the Box Egress Proxy's published
-        // identity (BOX-081).
+        // identity.
         home: std::env::home_dir(),
     };
     // Ensure the SSH host key is accessible in a instance-specific known_hosts file.
@@ -1325,7 +1324,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     // this process's own privileges and AppArmor label are what the kernel
     // will check. On a restricted host (stock Ubuntu 24.04+ with an
     // unconfined daemon) that denial otherwise surfaces only when the first
-    // attach dies writing /proc/self/uid_map. The create gate (NET-143)
+    // attach dies writing /proc/self/uid_map. The create gate
     // refuses every session with the cause and the remedy before allocating
     // anything, re-probing on each create so a remedy applied to the running
     // host takes effect without a restart; this start-up read only warns
@@ -1390,7 +1389,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
 
         tracing::info!("Started listening on {}", cli.listen_on());
         request_daemon_placement(tree_root).await;
-        // gominimal/inbox#1054: a native daemon re-reads the fact each time
+        // A native daemon re-reads the fact each time
         // its own cgroup changes, so a placement that lands after the
         // start-up reading (`min finalize-install` under a running daemon, a
         // late placer) reaches the creates that follow. The tree the daemon
@@ -1575,7 +1574,7 @@ fn read_host_ip_enforcement_fact(tree_root: &std::path::Path) {
     let unplaced = minimald::net::classifier::unplaced_over(&in_leaf);
     // An unreadable probe read by a daemon outside its own leaf is that
     // daemon's placement, not the table's: it places no box, so it refuses
-    // none, and its fact says so (gominimal/minimal#3067).
+    // none, and its fact says so.
     let classifier_decision = minimald::net::classifier::decide_now(
         tree_root,
         sandbox::classifier::own_mountinfo().as_deref(),
@@ -1586,7 +1585,7 @@ fn read_host_ip_enforcement_fact(tree_root: &std::path::Path) {
     // the daemon's first create answer already names this host, and
     // refreshed by each host-address launch's own re-read.
     minimald::box_runtime::set_host_ip_enforcement_fact(&classifier_decision);
-    // gominimal/inbox#1206: a native daemon outside its leaf on a host whose
+    // A native daemon outside its leaf on a host whose
     // tree is installed is its own state, with its own remedy, so it gets
     // its own line beside the probe's: the probe reads it only as a table
     // whose effect could not be read.
