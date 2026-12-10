@@ -2348,6 +2348,19 @@ case_closing_card_lists_the_origin() {
     want_origin_item "a --version install"
 }
 
+case_preview_install() {
+    H_PV="$root/hpreview"; mkdir -p "$H_PV"
+    printf 'v1\n' >"$mock/preview"
+    run preview "$H_PV" preview
+    check 0 "$rc" "an install from preview exits 0"
+    want_ok "an install from preview resolves the preview pointer (R2.1)" grep -q "target 'preview'" "$OUT"
+    _im="$H_PV/xdg-state/minimal/install.toml"
+    want_ok "install.toml names the preview channel (R6.1b)" grep -qx 'channel = "preview"' "$_im"
+    want_ok "install.toml carries the preview pointer (R6.1b)" grep -qx 'key = "v1"' "$_im"
+    want_ok "the card names the preview channel (R6.1b)" grep -q "newer preview release" "$OUT"
+    rm -f "$mock/preview"
+}
+
 case_daemon_stop() {
     # --- Unit 5: pre-upgrade daemon stop (R5.5) --------------------------------
     # The installed `min` (the mock records its `stop` calls to $HOME/stop.calls) is
@@ -6694,6 +6707,7 @@ case_for() {
             case_installer_off_switch_keeps_the_origin_under_opt_in ;;
         closing_card_lists_the_origin)
             case_closing_card_lists_the_origin ;;
+        preview_install)                    case_preview_install ;;
         daemon_stop)                        case_daemon_stop ;;
         shell_integration)                  case_shell_integration ;;
         darwin_dequarantine)                case_darwin_dequarantine ;;
@@ -6731,6 +6745,7 @@ case "${1:-}" in
             installer_requests_carry_no_origin \
             installer_off_switch_keeps_the_origin_under_opt_in \
             closing_card_lists_the_origin \
+            preview_install \
             daemon_stop \
             shell_integration darwin_dequarantine uninstall \
             gvproxy_rename_migration installer_switch_binary_executable \
