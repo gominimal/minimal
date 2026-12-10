@@ -304,10 +304,14 @@ pub(crate) async fn cmd_typed_box_list(
         .map(|(box_id, address)| (address, box_id));
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
+    let current = scope
+        .clone()
+        .or_else(|| crate::cmd::current_project(global));
     let request = TypedBoxList {
         box_type,
         verb,
         project_root: scope,
+        current,
         parent,
         output,
     };
@@ -320,6 +324,9 @@ pub(crate) struct TypedBoxList<'a> {
     pub(crate) box_type: &'a str,
     pub(crate) verb: &'static str,
     pub(crate) project_root: Option<paths::HostAbsPath>,
+    /// The root of the project the command runs in, whose boxes the table
+    /// lists first.
+    pub(crate) current: Option<paths::HostAbsPath>,
     /// The `--parent` address as the person typed it, and the box id it
     /// resolved to. `None` keeps boxes with any parent.
     pub(crate) parent: Option<(String, boxes::SessionId)>,
@@ -362,6 +369,7 @@ pub(crate) async fn typed_box_list_on_hosts(
         box_type,
         verb,
         project_root,
+        current,
         parent,
         output,
     } = request;
@@ -444,7 +452,7 @@ pub(crate) async fn typed_box_list_on_hosts(
             project_root.is_some(),
             BoxListView::of(output),
             crate::cmd::home().as_deref(),
-            &stdout_look(&wide),
+            &stdout_look(&wide, current),
         )?,
     }
     Ok(())

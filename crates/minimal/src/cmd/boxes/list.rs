@@ -62,11 +62,14 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
             scoped,
             BoxListView::of(args.output()),
             home().as_deref(),
-            &stdout_look(if scoped {
-                "min box list -o wide"
-            } else {
-                "min box list --all -o wide"
-            }),
+            &stdout_look(
+                if scoped {
+                    "min box list -o wide"
+                } else {
+                    "min box list --all -o wide"
+                },
+                scope.clone().or_else(|| current_project(global)),
+            ),
         )?,
     }
     Ok(())
@@ -471,7 +474,7 @@ pub(crate) fn box_state_label(entry: &minimald_rpc::BoxListingEntry) -> String {
 }
 
 #[cfg(test)]
-/// Writes the listing grouped by project (gominimal/minimal#4006), in
+/// Writes the listing as one table (gominimal/minimal#4006), in
 /// plain words: see [`render_box_rows_in`].
 pub(crate) fn render_box_list(
     out: &mut impl std::io::Write,
@@ -515,6 +518,12 @@ pub(crate) struct ListLook<'a> {
     /// The resource pool of each host that reported one, which `min ls`'s
     /// footer names (Karl's ruling on gominimal/minimal#4211).
     pub(crate) pools: Vec<PoolFigures>,
+    /// The root of the project the command runs in, whose boxes the table
+    /// lists first.
+    pub(crate) current: Option<paths::HostAbsPath>,
+    /// The lines the wide view's footer adds about the hosts: where each
+    /// answers box names and serves its hostname proxy.
+    pub(crate) hosts: Vec<String>,
 }
 
 /// One host's resource pool as the footer of `min ls` names it.
@@ -560,18 +569,29 @@ impl ListLook<'_> {
             style: crate::human_output::Style::plain(),
             wide: None,
             pools: Vec::new(),
+            current: None,
+            hosts: Vec::new(),
         }
     }
 }
 
 /// The look of a table on this process's stdout, whose footer names
-/// `wide`.
-pub(crate) fn stdout_look(wide: &str) -> ListLook<'_> {
+/// `wide`, with the boxes of the project at `current` first.
+pub(crate) fn stdout_look(wide: &str, current: Option<paths::HostAbsPath>) -> ListLook<'_> {
     ListLook {
         style: crate::human_output::Style::for_stdout(),
         wide: Some(wide),
         pools: Vec::new(),
+        current,
+        hosts: Vec::new(),
     }
+}
+
+/// The root of the project the command runs in, as a scoped listing sends
+/// it, or `None` when the folder here cannot be read. It prints nothing.
+pub(crate) fn current_project(global: &GlobalArgs) -> Option<paths::HostAbsPath> {
+    let cwd = crate::attach::cwd_host_path(global).ok()?;
+    box_list_scope_quiet(cwd.as_ref()).ok()
 }
 
 /// The lines of a default table's footer, without colour: the counts, the
@@ -614,11 +634,10 @@ pub(crate) fn footer_lines(
 /// view, which aims to fit 80 columns, or the wide view that `-o wide` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxListView {
-    /// `NAME PROJECT ENTRY TYPE STATE NETWORK`. NETWORK is empty for a box with
-    /// the host's default network.
+    /// `NAME TYPE ENTRY STATE PROJECT`.
     Default,
-    /// `NAME PROJECT ENTRY TYPE STATE NETWORK ID ADDRESS PARENT PROVIDER HOST
-    /// LAST ACTIVITY`, with every box's egress posture under NETWORK in
+    /// `ID NAME TYPE ENTRY STATE NETWORK ADDRESS PARENT PROVIDER HOST LAST
+    /// ACTIVITY PROJECT`, with every box's egress posture under NETWORK in
     /// `min box show --network`'s words.
     Wide,
 }
@@ -718,14 +737,12 @@ pub(crate) fn box_state_words(entry: &minimald_rpc::BoxListingEntry) -> BoxState
     }
 }
 
-/// The cells of one row, in the order [`BoxListView::Wide`] prints them,
-/// with the project of the group the row belongs to.
+/// The cells of one row, in the order [`BoxListView::Wide`] prints them.
 struct RowCells {
     name: String,
     entry: String,
     box_type: String,
     state: BoxStateWords,
-    network: String,
     /// The egress posture in `min box show --network`'s words, which the
     /// wide view's NETWORK column shows for every box.
     egress: String,
@@ -735,22 +752,23 @@ struct RowCells {
     provider: String,
     host: String,
     last_activity: String,
-    project: ProjectLine,
+    project: ProjectCell,
 }
 
-/// One project's group: its line, and each row with its rendered cells.
-type ProjectGroup<'a> = (&'a ProjectLine, Vec<(&'a RowCells, &'a [String])>);
-
-/// The line that names a group's project: its name and its root, the root
-/// written from `~` when it is under the home directory.
+/// The PROJECT cell (gominimal/minimal#4006): the project's name, then
+/// its root in parentheses, the root written from `~` when it is under the
+/// home directory. A record that keeps only one of them shows that one, and
+/// a record with neither shows `-`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ProjectLine {
+struct ProjectCell {
     name: Option<String>,
     root: Option<String>,
 }
 
-impl ProjectLine {
+impl ProjectCell {
     fn of(entry: &minimald_rpc::BoxListingEntry, home: Option<&camino::Utf8Path>) -> Self {
+        // A project file controls these values, so a control character in
+        // them prints as its escape.
         let shown = |value: &str| crate::human_output::escape_controls(value);
         Self {
             name: entry.project_name.as_deref().map(shown),
@@ -763,13 +781,13 @@ impl ProjectLine {
         }
     }
 
-    /// `<name>  <root>`, the name bold and the root dim.
+    /// `<name> (<root>)`, the part in parentheses dim in `style`.
     fn render(&self, style: crate::human_output::Style) -> String {
         match (&self.name, &self.root) {
-            (Some(name), Some(root)) => format!("{}  {}", style.bold(name), style.dim(root)),
-            (Some(name), None) => style.bold(name),
-            (None, Some(root)) => style.bold(root),
-            (None, None) => style.bold(NO_PROJECT_GROUP),
+            (Some(name), Some(root)) => format!("{name} {}", style.dim(&format!("({root})"))),
+            (Some(name), None) => name.clone(),
+            (None, Some(root)) => root.clone(),
+            (None, None) => NO_VALUE.to_string(),
         }
     }
 }
@@ -789,7 +807,6 @@ impl RowCells {
                     entry: entry.entry.as_deref().map_or_else(none, shown),
                     box_type: entry.box_type.as_deref().map_or_else(none, shown),
                     state: box_state_words(entry),
-                    network: network_cell(entry),
                     egress: super::policy::egress_posture_cell(
                         network.and_then(|network| network.egress_posture),
                         entry.host_ip_enforcement,
@@ -802,7 +819,7 @@ impl RowCells {
                     provider: listed.provider.clone(),
                     host: listed.host.clone(),
                     last_activity: entry.last_activity.map_or_else(none, last_activity_cell),
-                    project: ProjectLine::of(entry, home),
+                    project: ProjectCell::of(entry, home),
                 }
             }
             // NET-171: a build box has no record, so its row names its
@@ -817,7 +834,6 @@ impl RowCells {
                     running: true,
                     tone: crate::human_output::Tone::Good,
                 },
-                network: String::new(),
                 egress: none(),
                 id: none(),
                 address: none(),
@@ -825,58 +841,51 @@ impl RowCells {
                 provider: listed.provider.clone(),
                 host: listed.host.clone(),
                 last_activity: none(),
-                project: ProjectLine::of(&listed.record, home),
+                project: ProjectCell::of(&listed.record, home),
             },
         }
     }
 
-    /// The cells in `view`, with the STATE cell's mark in `style`. The
-    /// STATE cell is the fourth.
+    /// The cells in `view`, in [`box_list_header`]'s order, with the STATE
+    /// cell's mark in `style`, and the PROJECT cell plain:
+    /// [`ProjectCell::render`] styles it as the line prints.
     fn cells(&self, view: BoxListView, style: crate::human_output::Style) -> Vec<String> {
-        let mut cells = vec![
-            self.name.clone(),
-            self.project
-                .name
-                .clone()
-                .unwrap_or_else(|| NO_VALUE.to_string()),
-            self.entry.clone(),
-            self.box_type.clone(),
-            style.marked(self.state.running, &self.state.words),
-        ];
-        if view == BoxListView::Default {
-            cells.push(self.network.clone());
-        } else {
-            cells.extend([
-                self.egress.clone(),
+        let state = style.marked(self.state.running, &self.state.words);
+        let project = self.project.render(crate::human_output::Style::plain());
+        match view {
+            BoxListView::Default => vec![
+                self.name.clone(),
+                self.box_type.clone(),
+                self.entry.clone(),
+                state,
+                project,
+            ],
+            BoxListView::Wide => vec![
                 self.id.clone(),
+                self.name.clone(),
+                self.box_type.clone(),
+                self.entry.clone(),
+                state,
+                self.egress.clone(),
                 self.address.clone(),
                 self.parent.clone(),
                 self.provider.clone(),
                 self.host.clone(),
                 self.last_activity.clone(),
-            ]);
+                project,
+            ],
         }
-        cells
     }
 }
 
-/// The column of the STATE cell, the one a row colours.
-const STATE_COLUMN: usize = 4;
-
-/// The NETWORK cell (gominimal/minimal#4006): empty for a box with the
-/// host's default network, `none` for a box with no network, and for a
-/// box with an address of its own `own IP` and what it may reach. A
-/// host-address box that declared rules shows them, with `per-box
-/// enforcement none` where this host cannot enforce them per box, in the
-/// words `min box show <box> --network` uses (NET-079, NET-146).
-pub(crate) fn network_cell(entry: &minimald_rpc::BoxListingEntry) -> String {
-    network_words(entry, false)
-}
-
-/// The network of a box in words: [`network_cell`], or with `long` the
-/// words `min box show` prints, which name the default too. Empty when the
-/// daemon did not report the box's network.
-pub(crate) fn network_words(entry: &minimald_rpc::BoxListingEntry, long: bool) -> String {
+/// The network of a box in the words `min box show` prints
+/// (gominimal/minimal#4006): `none` for a box with no network, for a box
+/// with an address of its own `own IP` and what it may reach, and for a
+/// host-address box what it may reach, `all hosts (the default)` when it
+/// declared nothing, with `per-box enforcement none` where this host cannot
+/// enforce its rules per box (NET-079, NET-146). Empty when the daemon did
+/// not report the box's network.
+pub(crate) fn network_words(entry: &minimald_rpc::BoxListingEntry) -> String {
     use minimald_rpc::EgressPosture;
     let network = entry.network.as_ref();
     let Some(posture) = network.and_then(|network| network.egress_posture) else {
@@ -889,11 +898,7 @@ pub(crate) fn network_words(entry: &minimald_rpc::BoxListingEntry, long: bool) -
     let reach = match posture {
         EgressPosture::NoNetwork => return "none".to_owned(),
         EgressPosture::AllowAllDefault if host_address => {
-            return if long {
-                "all hosts (the default)".to_owned()
-            } else {
-                String::new()
-            };
+            return "all hosts (the default)".to_owned();
         }
         EgressPosture::AllowAllDefault => "all hosts",
         EgressPosture::DenyAllDefault | EgressPosture::DenyAll => "no hosts",
@@ -910,33 +915,83 @@ pub(crate) fn network_words(entry: &minimald_rpc::BoxListingEntry, long: bool) -
     words
 }
 
-/// The header of a table in `view`.
-fn box_list_header(view: BoxListView) -> Vec<&'static str> {
+/// The header of a table in `view` (Karl's rulings on
+/// gominimal/minimal#4211). The default view is `NAME TYPE ENTRY STATE
+/// PROJECT`. The wide view puts the id first, and adds every box's egress
+/// posture as NETWORK, its address, parent, provider, host and last
+/// activity. BCLI's first slice renders the provider.
+fn box_list_header(view: BoxListView) -> &'static [&'static str] {
     // arch.md: "Every row shows the box's project and entry beside its
-    // name", so PROJECT follows NAME, and the group line keeps the root.
-    let mut header = vec!["NAME", "PROJECT", "ENTRY", "TYPE", "STATE", "NETWORK"];
-    if view == BoxListView::Wide {
-        header.extend([
+    // name". PROJECT is the last column, so a long root widens no other
+    // column.
+    match view {
+        BoxListView::Default => &["NAME", "TYPE", "ENTRY", "STATE", "PROJECT"],
+        BoxListView::Wide => &[
             "ID",
+            "NAME",
+            "TYPE",
+            "ENTRY",
+            "STATE",
+            "NETWORK",
             "ADDRESS",
             "PARENT",
             "PROVIDER",
             "HOST",
             "LAST ACTIVITY",
-        ]);
+            "PROJECT",
+        ],
     }
-    header
 }
 
-/// Writes `rows` grouped by project (gominimal/minimal#4006): a line that
-/// names each project, its name bold and its root dim, then one row for
-/// each of its boxes, in the order the hosts returned them, with a blank
-/// line between groups. One header row prints above the first group's
-/// rows, and every group shares its column widths. The projects keep the
-/// order of their first box. A dim footer counts the boxes and the running
-/// ones, and names the wide view's command when `look` has one. With no
-/// box, one line says so: for the current project when `scoped`, else for
-/// the host.
+/// A project as a record names it: its root and its name.
+type ProjectKey<'a> = (Option<&'a paths::HostAbsPath>, Option<&'a str>);
+
+/// `rows` in the order a table prints them: the current project's boxes
+/// first, then each other project's, the project whose first box is the
+/// oldest first, then the boxes whose record names no project. Within a
+/// project the boxes go by creation, each box's build boxes after it. A box
+/// id is a UUIDv7, so its order is the order of creation.
+fn ordered_rows<'a>(rows: &[BoxRow<'a>], current: Option<&paths::HostAbsPath>) -> Vec<BoxRow<'a>> {
+    let record = |row: &BoxRow<'a>| match *row {
+        BoxRow::Record(listed) | BoxRow::Build(listed, _) => &listed.record,
+    };
+    let project = |entry: &'a minimald_rpc::BoxListingEntry| {
+        (entry.project_root.as_ref(), entry.project_name.as_deref())
+    };
+    // Each project's oldest box, which orders the projects.
+    let mut first: Vec<(ProjectKey<'a>, boxes::SessionId)> = Vec::new();
+    for row in rows {
+        let entry = record(row);
+        let key = project(entry);
+        match first.iter_mut().find(|(project, _)| *project == key) {
+            Some((_, oldest)) => *oldest = (*oldest).min(entry.box_id),
+            None => first.push((key, entry.box_id)),
+        }
+    }
+    let rank = |entry: &'a minimald_rpc::BoxListingEntry| {
+        let key = project(entry);
+        let place = match key {
+            (Some(root), _) if Some(root) == current => 0,
+            (None, None) => 2,
+            _ => 1,
+        };
+        let oldest = first
+            .iter()
+            .find(|(project, _)| *project == key)
+            .map(|(_, oldest)| *oldest);
+        (place, oldest, entry.box_id)
+    };
+    let mut ordered = rows.to_vec();
+    // A stable sort keeps each record before its build boxes.
+    ordered.sort_by_key(|row| rank(record(row)));
+    ordered
+}
+
+/// Writes `rows` as one table (gominimal/minimal#4006): one header row,
+/// then one row for each box, ordered by [`ordered_rows`], so a project's
+/// boxes stay together. A dim footer counts the boxes and the running ones,
+/// and names the wide view's command when `look` has one. With no box, one
+/// line says so: for the current project when `scoped`, else for the host.
 pub(crate) fn render_box_rows_in(
     out: &mut impl std::io::Write,
     rows: &[BoxRow<'_>],
@@ -952,10 +1007,13 @@ pub(crate) fn render_box_rows_in(
         return writeln!(out, "{EMPTY_HOST_LIST}");
     }
     let style = look.style;
-    let cells: Vec<RowCells> = rows.iter().map(|row| RowCells::of(row, home)).collect();
+    let cells: Vec<RowCells> = ordered_rows(rows, look.current.as_ref())
+        .iter()
+        .map(|row| RowCells::of(row, home))
+        .collect();
     let header: Vec<String> = box_list_header(view)
-        .into_iter()
-        .map(str::to_owned)
+        .iter()
+        .map(|cell| (*cell).to_owned())
         .collect();
     let texts: Vec<Vec<String>> = cells.iter().map(|row| row.cells(view, style)).collect();
     let mut widths: Vec<usize> = header.iter().map(|cell| cell.chars().count()).collect();
@@ -964,13 +1022,20 @@ pub(crate) fn render_box_rows_in(
             *width = (*width).max(cell.chars().count());
         }
     }
+    // The STATE cell is the one a row colours, and PROJECT, the last, has
+    // its root dim.
+    let state_column = header.iter().position(|cell| cell == "STATE");
+    let project_column = header.len() - 1;
     // The last non-empty cell ends the line, so no line ends in spaces.
-    let line = |cells: &[String], tone: Option<crate::human_output::Tone>| {
+    let line = |cells: &[String], row: Option<&RowCells>| {
         let last = cells.iter().rposition(|cell| !cell.is_empty()).unwrap_or(0);
-        let mut text = String::from("  ");
+        let mut text = String::new();
         for (index, (cell, width)) in cells.iter().zip(&widths).enumerate().take(last + 1) {
-            match tone {
-                Some(tone) if index == STATE_COLUMN => text.push_str(&style.tone(tone, cell)),
+            match row {
+                Some(row) if Some(index) == state_column => {
+                    text.push_str(&style.tone(row.state.tone, cell));
+                }
+                Some(row) if index == project_column => text.push_str(&row.project.render(style)),
                 _ => text.push_str(cell),
             }
             if index < last {
@@ -980,38 +1045,23 @@ pub(crate) fn render_box_rows_in(
         }
         text
     };
-    // The projects in the order of their first row, each with its rows.
-    let mut groups: Vec<ProjectGroup<'_>> = Vec::new();
+    writeln!(out, "{}", line(&header, None))?;
     for (row, text) in cells.iter().zip(&texts) {
-        match groups
-            .iter_mut()
-            .find(|(project, _)| **project == row.project)
-        {
-            Some((_, members)) => members.push((row, text)),
-            None => groups.push((&row.project, vec![(row, text)])),
-        }
-    }
-    for (group, (project, members)) in groups.iter().enumerate() {
-        if group > 0 {
-            writeln!(out)?;
-        }
-        writeln!(out, "{}", project.render(style))?;
-        if group == 0 {
-            writeln!(out, "{}", line(&header, None))?;
-        }
-        for (row, text) in members {
-            writeln!(out, "{}", line(text, Some(row.state.tone)))?;
-        }
+        writeln!(out, "{}", line(text, Some(row)))?;
     }
     let running = cells.iter().filter(|row| row.state.running).count();
-    let (wide, pools) = match view {
-        BoxListView::Default => (look.wide, look.pools.as_slice()),
-        // The wide view prints the pools and the ids itself.
-        BoxListView::Wide => (None, &[][..]),
+    // The wide view shows the ids, so its footer names no command for them,
+    // and it adds where each host answers box names and serves its proxy.
+    let (wide, hosts) = match view {
+        BoxListView::Default => (look.wide, &[][..]),
+        BoxListView::Wide => (None, look.hosts.as_slice()),
     };
     writeln!(out)?;
-    for line in footer_lines(cells.len(), running, wide, pools) {
-        writeln!(out, "{}", style.dim(&line))?;
+    for line in footer_lines(cells.len(), running, wide, &look.pools)
+        .iter()
+        .chain(hosts)
+    {
+        writeln!(out, "{}", style.dim(line))?;
     }
     Ok(())
 }
@@ -1027,11 +1077,6 @@ pub(crate) fn render_box_rows(
 ) -> std::io::Result<()> {
     render_box_rows_in(out, rows, scoped, view, home, &ListLook::plain())
 }
-
-/// The group line of the boxes whose record names no project: the boxes
-/// a stopped VM keeps (NET-152), and those made before the record kept a
-/// project.
-pub(crate) const NO_PROJECT_GROUP: &str = "No project recorded";
 
 /// The LAST ACTIVITY cell: when the box's terminal last wrote output, else
 /// last read input, in local time, as `min ls` printed it.
@@ -1050,15 +1095,7 @@ pub(crate) fn project_cell(
     entry: &minimald_rpc::BoxListingEntry,
     home: Option<&camino::Utf8Path>,
 ) -> String {
-    let root = entry.project_root.as_ref().map(|root| {
-        crate::cmd::list::display_with_home_tilde(camino::Utf8Path::new(&root.to_string()), home)
-    });
-    match (&entry.project_name, root) {
-        (Some(name), Some(root)) => format!("{name} ({root})"),
-        (Some(name), None) => name.clone(),
-        (None, Some(root)) => root,
-        (None, None) => NO_VALUE.to_string(),
-    }
+    ProjectCell::of(entry, home).render(crate::human_output::Style::plain())
 }
 
 /// One box as its `"schema": "min/v1/box"` object. A value the record
@@ -1188,10 +1225,13 @@ mod tests {
 
     /// The box rows of a table: every line but the project lines and the
     /// header rows.
+    /// The rows of a table: the lines after its header, up to the blank
+    /// line above the footer.
     fn body_lines(table: &str) -> Vec<&str> {
         table
             .lines()
-            .filter(|line| line.starts_with("  ") && !line.starts_with("  NAME "))
+            .skip(1)
+            .take_while(|line| !line.is_empty())
             .collect()
     }
 
@@ -1502,8 +1542,8 @@ mod tests {
             .find(|line| line.contains("claude-code"))
             .expect("the build box has a row");
         let cells: Vec<&str> = row.split_whitespace().collect();
-        assert_eq!(cells[0], "claude-code", "{row}");
-        assert_eq!(cells[5], "-", "a build box has no id: {row}");
+        assert_eq!(cells[0], "-", "a build box has no id: {row}");
+        assert_eq!(cells[1], "claude-code", "{row}");
         assert!(row.contains(" build "), "{row}");
         assert!(
             row.contains("0199e0a0-0000-7000-8000-000000000001"),
@@ -1599,15 +1639,12 @@ mod tests {
         render_box_list(&mut out, &rows, true, BoxListView::Wide, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         let expected = "\
-/home/dev/proj
-  NAME          PROJECT  ENTRY  TYPE     STATE                   NETWORK  ID                                    ADDRESS  PARENT                                PROVIDER  HOST    LAST ACTIVITY
-  kept-session  -        -      session  stopped (terminated)    -        0199e0a0-0000-7000-8000-000000000001  -        -                                     local     local0  -
-  -             -        -      task     exited 0                -        0199e0a0-0000-7000-8000-000000000002  -        0199e0a0-0000-7000-8000-000000000001  local     local0  -
-  big-build     -        -      task     exited (out of memory)  -        0199e0a0-0000-7000-8000-000000000003  -        -                                     local     local0  -
-  left-task     -        -      task     stopped                 -        0199e0b0-0000-7000-8000-000000000004  -        -                                     local     local0  -
-
-No project recorded
-  live          -        -      session  running                 -        0199e0c0-0000-7000-8000-000000000005  -        -                                     local     local0  -
+ID                                    NAME          TYPE     ENTRY  STATE                   NETWORK  ADDRESS  PARENT                                PROVIDER  HOST    LAST ACTIVITY  PROJECT
+0199e0a0-0000-7000-8000-000000000001  kept-session  session  -      stopped (terminated)    -        -        -                                     local     local0  -              /home/dev/proj
+0199e0a0-0000-7000-8000-000000000002  -             task     -      exited 0                -        -        0199e0a0-0000-7000-8000-000000000001  local     local0  -              /home/dev/proj
+0199e0a0-0000-7000-8000-000000000003  big-build     task     -      exited (out of memory)  -        -        -                                     local     local0  -              /home/dev/proj
+0199e0b0-0000-7000-8000-000000000004  left-task     task     -      stopped                 -        -        -                                     local     local0  -              /home/dev/proj
+0199e0c0-0000-7000-8000-000000000005  live          session  -      running                 -        -        -                                     local     local0  -              -
 
 5 boxes · 1 running
 ";
@@ -1882,22 +1919,19 @@ kept-session  session · stopped (terminated)
         let mut out = Vec::new();
         render_box_list(&mut out, &listed, false, BoxListView::Default, Some(home)).unwrap();
         let text = String::from_utf8(out).unwrap();
-        // gominimal/minimal#4006: the default table names the project
-        // once, above its boxes, and NETWORK shows a box's network where it
-        // is not the host's default. The address is in `-o wide`.
+        // gominimal/minimal#4211: the default table ends each row with the
+        // project. The network and the address are in `-o wide`.
         assert_eq!(
             text,
             "\
-~/proj
-  NAME  PROJECT  ENTRY  TYPE     STATE    NETWORK
-  api   -        -      session  running  no hosts · per-box enforcement none
-  off   -        -      task     running  none
+NAME  TYPE     ENTRY  STATE    PROJECT
+api   session  -      running  ~/proj
+off   task     -      running  ~/proj
 
 2 boxes · 2 running
 "
         );
-        // gominimal/minimal#4006: NETWORK in the default table, as the
-        // proposal words it.
+        // gominimal/minimal#4006: the network in `min box show`'s words.
         let with = |posture, at_fallback, enforcement| {
             let mut record = entry(
                 "0199e0a0-0000-7000-8000-000000000005",
@@ -1911,17 +1945,19 @@ kept-session  session · stopped (terminated)
                 at_fallback,
             });
             record.host_ip_enforcement = enforcement;
-            network_cell(&record)
+            network_words(&record)
         };
         use minimald_rpc::EgressPosture as P;
         let host = Some(boxes::HostIpEnforcement::PerBox);
-        assert_eq!(with(P::AllowAllDefault, Some(false), host), "");
+        assert_eq!(
+            with(P::AllowAllDefault, Some(false), host),
+            "all hosts (the default)"
+        );
         assert_eq!(with(P::NoNetwork, None, None), "none");
         assert_eq!(with(P::DeclaredRules, None, None), "own IP · allow list");
         assert_eq!(with(P::DenyAllDefault, None, None), "own IP · no hosts");
         assert_eq!(with(P::DeclaredRules, Some(false), host), "allow list");
-        // Declared rules that this host cannot enforce per box say so in
-        // the default table too.
+        // Declared rules that this host cannot enforce per box say so.
         assert_eq!(
             with(
                 P::DeclaredRules,
@@ -1935,7 +1971,8 @@ kept-session  session · stopped (terminated)
         let wide = String::from_utf8(out).unwrap();
         let rows = body_lines(&wide);
         assert!(
-            rows[0].contains("  deny-all (default); per-box enforcement none  0199e0a0-0000-7000-8000-000000000003  127.0.64.7  "),
+            rows[0].starts_with("0199e0a0-0000-7000-8000-000000000003  ")
+                && rows[0].contains("  deny-all (default); per-box enforcement none  127.0.64.7  "),
             "{wide}"
         );
         assert!(rows[1].contains("  no network  "), "{wide}");
@@ -1963,7 +2000,7 @@ kept-session  session · stopped (terminated)
         let text = String::from_utf8(out).unwrap();
         let row = body_lines(&text)[0];
         assert!(
-            row.ends_with(&format!("  {}", last_activity_cell(active))),
+            row.contains(&format!("  {}  ", last_activity_cell(active))),
             "{text}"
         );
         assert_eq!(
@@ -2098,26 +2135,24 @@ kept-session  session · stopped (terminated)
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-/home/dev/proj
-  NAME   PROJECT  ENTRY  TYPE     STATE     NETWORK
-  dev    -        -      session  running
-  build  -        -      task     exited 0
+NAME   TYPE     ENTRY  STATE     PROJECT
+dev    session  -      running   /home/dev/proj
+build  task     -      exited 0  /home/dev/proj
 
 2 boxes · 1 running
 "
         );
-        // `-o wide` adds ID, ADDRESS, PARENT, PROVIDER, HOST and LAST
-        // ACTIVITY, and every box's egress posture (gominimal/minimal#3937,
-        // gominimal/minimal#4006).
+        // `-o wide` puts ID first, and adds every box's egress posture,
+        // ADDRESS, PARENT, PROVIDER, HOST and LAST ACTIVITY
+        // (gominimal/minimal#3937, gominimal/minimal#4211).
         let mut out = Vec::new();
         render_box_list(&mut out, &listed, true, BoxListView::Wide, None).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-/home/dev/proj
-  NAME   PROJECT  ENTRY  TYPE     STATE     NETWORK  ID                                    ADDRESS  PARENT  PROVIDER      HOST                 LAST ACTIVITY
-  dev    -        -      session  running   -        0199e0a0-0000-7000-8000-000000000001  -        -       local-minvmd  local-minvmd0        -
-  build  -        -      task     exited 0  -        0199e0a0-0000-7000-8000-000000000002  -        -       local-minvmd  alpha.local-minvmd0  -
+ID                                    NAME   TYPE     ENTRY  STATE     NETWORK  ADDRESS  PARENT  PROVIDER      HOST                 LAST ACTIVITY  PROJECT
+0199e0a0-0000-7000-8000-000000000001  dev    session  -      running   -        -        -       local-minvmd  local-minvmd0        -              /home/dev/proj
+0199e0a0-0000-7000-8000-000000000002  build  task     -      exited 0  -        -        -       local-minvmd  alpha.local-minvmd0  -              /home/dev/proj
 
 2 boxes · 1 running
 "
@@ -2283,8 +2318,8 @@ dev  session · running
         [derived, renamed, legacy].into_iter().map(local).collect()
     }
 
-    /// BCLI-001: the table has an ENTRY column after NAME, and PROJECT
-    /// shows the project name, else the project root. Under `-o json` each
+    /// BCLI-001: the table has TYPE and ENTRY after NAME, and PROJECT, the
+    /// last column, shows the project name and its root, else the root. Under `-o json` each
     /// box object carries `entry`, `project_name` and `name_origin`, a
     /// renamed box reads as written, and `project` stays the root.
     #[test]
@@ -2295,15 +2330,10 @@ dev  session · running
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-proj  /home/dev/proj
-  NAME       PROJECT  ENTRY    TYPE     STATE    NETWORK
-  proj-lint  proj     lint     task     running
-
-web  /home/dev/proj
-  mine       web      default  session  running
-
-/home/dev/proj
-  old        -        -        session  stopped
+NAME       TYPE     ENTRY    STATE    PROJECT
+proj-lint  task     lint     running  proj (/home/dev/proj)
+mine       session  default  running  web (/home/dev/proj)
+old        session  -        stopped  /home/dev/proj
 
 3 boxes · 2 running
 "
@@ -2598,47 +2628,43 @@ pub(crate) mod look_tests {
                 style,
                 wide: Some("min ls -o wide"),
                 pools,
+                current: None,
+                hosts: Vec::new(),
             },
         )
         .unwrap();
         String::from_utf8(out).unwrap()
     }
 
-    /// The proposal's `min ls`: one header row above the first group, a
-    /// blank line between groups, the project bold and its root dim, the
-    /// states coloured, and a dim footer.
+    /// Karl's rulings on gominimal/minimal#4211: `min ls` is one table,
+    /// with one header row, the states coloured, PROJECT last with its root
+    /// dim, and a dim footer.
     #[test]
     fn ls_on_a_terminal_matches_the_proposal() {
         let text = ls(TERMINAL, Vec::new());
         assert_eq!(text.matches("NAME").count(), 1, "{text}");
-        for code in ["\x1b[32m", "\x1b[31m", "\x1b[2m", "\x1b[1m"] {
+        for code in ["\x1b[32m", "\x1b[31m", "\x1b[2m"] {
             assert!(text.contains(code), "{code:?} in {text:?}");
         }
         assert_eq!(
             marked(&text),
             "\
-{bold}ux-proj{/bold}  {dim}~/ux-proj{/dim}
-  NAME           PROJECT    ENTRY    TYPE     STATE               NETWORK
-  ux-proj        ux-proj    default  session  {green}● running{/green}
-  ux-proj-5      ux-proj    default  session  {green}● running{/green}           own IP · allow list
-  netold         ux-proj    default  session  {green}● running{/green}           none
-  web            ux-proj    web      session  {dim}○ stopped{/dim}
-  ux-proj-greet  ux-proj    greet    task     {dim}○ exited 0{/dim}
-  ux-proj-fail   ux-proj    fail     task     {red}○ exited 3{/red}
-
-{bold}box-bench{/bold}  {dim}~/box-bench{/dim}
-  bench          box-bench  default  session  {green}● running{/green}
-
-{bold}keep{/bold}  {dim}~/j3876-mac/keep{/dim}
-  keep           keep       default  session  {dim}○ stopped (hangup){/dim}
+NAME           TYPE     ENTRY    STATE               PROJECT
+ux-proj        session  default  {green}● running{/green}           ux-proj {dim}(~/ux-proj){/dim}
+ux-proj-5      session  default  {green}● running{/green}           ux-proj {dim}(~/ux-proj){/dim}
+netold         session  default  {green}● running{/green}           ux-proj {dim}(~/ux-proj){/dim}
+web            session  web      {dim}○ stopped{/dim}           ux-proj {dim}(~/ux-proj){/dim}
+ux-proj-greet  task     greet    {dim}○ exited 0{/dim}          ux-proj {dim}(~/ux-proj){/dim}
+ux-proj-fail   task     fail     {red}○ exited 3{/red}          ux-proj {dim}(~/ux-proj){/dim}
+bench          session  default  {green}● running{/green}           box-bench {dim}(~/box-bench){/dim}
+keep           session  default  {dim}○ stopped (hangup){/dim}  keep {dim}(~/j3876-mac/keep){/dim}
 
 {dim}8 boxes · 4 running · min ls -o wide for ids and addresses{/dim}
 "
         );
-        // The group lines and the footer fit 80 columns. A row can pass
-        // them: architecture.md line 519 puts the project on every row, and
-        // a long name or project widens its column.
-        for line in text.lines().filter(|line| !line.starts_with("  ")) {
+        // Every line fits 80 columns. PROJECT is last, so only a long
+        // project name or root could pass it.
+        for line in text.lines() {
             let plain = marked(line);
             let visible = plain
                 .split('{')
@@ -2648,6 +2674,75 @@ pub(crate) mod look_tests {
         }
     }
 
+    /// Karl's ruling on gominimal/minimal#4211: the rows go by project,
+    /// the current project first, then each other project in the order of
+    /// its oldest box, then the boxes whose record names no project. Within
+    /// a project the boxes go by creation, whatever order the hosts gave.
+    #[test]
+    fn ls_orders_rows_by_project_then_creation() {
+        let mut listed = proposal_boxes();
+        listed.reverse();
+        let mut orphan = record(9, "orphan", ("x", "/x"), "session", "stopped");
+        orphan.project_name = None;
+        orphan.project_root = None;
+        listed.insert(
+            0,
+            ListedBox {
+                provider: "local-minvmd".to_owned(),
+                host: "local-minvmd0".to_owned(),
+                record: orphan,
+            },
+        );
+        let names = |current: Option<&str>| {
+            let mut out = Vec::new();
+            render_box_list_in(
+                &mut out,
+                &listed,
+                false,
+                BoxListView::Default,
+                None,
+                &ListLook {
+                    current: current.map(|root| paths::HostAbsPath::try_new(root).unwrap()),
+                    ..ListLook::plain()
+                },
+            )
+            .unwrap();
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .skip(1)
+                .take_while(|line| !line.is_empty())
+                .map(|line| line.split_whitespace().next().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let oldest_first = [
+            "ux-proj",
+            "ux-proj-5",
+            "netold",
+            "web",
+            "ux-proj-greet",
+            "ux-proj-fail",
+            "bench",
+            "keep",
+            "orphan",
+        ];
+        assert_eq!(names(None), oldest_first);
+        assert_eq!(
+            names(Some("/home/dev/box-bench")),
+            [
+                "bench",
+                "ux-proj",
+                "ux-proj-5",
+                "netold",
+                "web",
+                "ux-proj-greet",
+                "ux-proj-fail",
+                "keep",
+                "orphan",
+            ]
+        );
+    }
+
     /// `NO_COLOR` keeps the marks and drops the colour. Piped, the words
     /// stay, with no mark and no colour.
     #[test]
@@ -2655,7 +2750,9 @@ pub(crate) mod look_tests {
         let no_color = ls(NO_COLOR, Vec::new());
         assert!(!no_color.contains('\x1b'), "{no_color:?}");
         assert!(
-            no_color.contains("  ux-proj-fail   ux-proj    fail     task     ○ exited 3\n"),
+            no_color.contains(
+                "\nux-proj-fail   task     fail     ○ exited 3          ux-proj (~/ux-proj)\n"
+            ),
             "{no_color}"
         );
         assert!(no_color.contains("● running"), "{no_color}");
@@ -2663,12 +2760,79 @@ pub(crate) mod look_tests {
         assert!(!piped.contains('\x1b'), "{piped:?}");
         assert!(!piped.contains('●') && !piped.contains('○'), "{piped}");
         assert!(
-            piped.contains("  ux-proj-fail   ux-proj    fail     task     exited 3\n"),
+            piped.contains(
+                "\nux-proj-fail   task     fail     exited 3          ux-proj (~/ux-proj)\n"
+            ),
             "{piped}"
         );
         assert!(
-            piped.contains("  keep           keep       default  session  stopped (hangup)\n"),
+            piped.contains(
+                "\nkeep           session  default  stopped (hangup)  keep (~/j3876-mac/keep)\n"
+            ),
             "{piped}"
+        );
+    }
+
+    /// Karl's ruling on gominimal/minimal#4211: the wide view puts the id
+    /// first, and its footer names no command. It keeps the counts and the
+    /// pool, and adds the host lines it is given.
+    #[test]
+    fn ls_wide_puts_the_id_first_and_names_the_hosts() {
+        let mut out = Vec::new();
+        render_box_list_in(
+            &mut out,
+            &proposal_boxes(),
+            false,
+            BoxListView::Wide,
+            Some(camino::Utf8Path::new("/home/dev")),
+            &ListLook {
+                wide: Some("min ls -o wide"),
+                pools: vec![pool("VM", 8)],
+                hosts: vec![
+                    "Proxy on VM: 127.0.0.1:7654 opens <box>.min.internal in a browser".to_owned(),
+                ],
+                ..ListLook::plain()
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let header: Vec<&str> = text
+            .lines()
+            .next()
+            .unwrap()
+            .split("  ")
+            .filter(|cell| !cell.is_empty())
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            header,
+            [
+                "ID",
+                "NAME",
+                "TYPE",
+                "ENTRY",
+                "STATE",
+                "NETWORK",
+                "ADDRESS",
+                "PARENT",
+                "PROVIDER",
+                "HOST",
+                "LAST ACTIVITY",
+                "PROJECT"
+            ],
+            "{text}"
+        );
+        assert!(
+            text.lines().nth(1).unwrap().starts_with("01a25c01-"),
+            "{text}"
+        );
+        assert!(!text.contains("for ids and addresses"), "{text}");
+        assert!(
+            text.ends_with(
+                "\n\n8 boxes · 4 running · VM: 2 CPUs, 32 GiB shared\n\
+                 Proxy on VM: 127.0.0.1:7654 opens <box>.min.internal in a browser\n"
+            ),
+            "{text}"
         );
     }
 

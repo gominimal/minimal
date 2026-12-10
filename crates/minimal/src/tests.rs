@@ -9446,7 +9446,10 @@ async fn colliding_box_id_refuses_creation() {
 /// `row_key`, read by the header's positions up to `next`, the column after
 /// it. A cell can hold spaces, so the row is not split on whitespace.
 fn box_list_cell(text: &str, row_key: &str, column: &str, next: &str) -> String {
-    let is_header = |l: &str| l.trim_start().starts_with("NAME ");
+    let is_header = |l: &str| {
+        let l = l.trim_start();
+        l.starts_with("NAME ") || l.starts_with("ID ")
+    };
     let header = text
         .lines()
         .find(|l| is_header(l))
@@ -9649,7 +9652,7 @@ fn box_list_egress_matches_session_policy() {
     let table = String::from_utf8(out).expect("the listing is UTF-8");
 
     for (name, egress, network, enforcement, words) in cases {
-        let cell = box_list_cell(&table, name, "NETWORK", " ID ");
+        let cell = box_list_cell(&table, name, "NETWORK", " ADDRESS ");
         assert_eq!(cell, words, "{name}:\n{table}");
         let mut policy = Vec::new();
         format_policy(
@@ -12617,8 +12620,9 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         .unwrap_or_default()
         .split_whitespace()
         .collect();
-    assert!(row.contains(&id.as_str()), "{transcript}");
-    assert_eq!(row.first(), Some(&"web"), "{transcript}");
+    // The wide view puts the id first (gominimal/minimal#4211).
+    assert_eq!(row.first(), Some(&id.as_str()), "{transcript}");
+    assert_eq!(row.get(1), Some(&"web"), "{transcript}");
     let type_column = header.iter().position(|column| *column == "TYPE");
     assert_eq!(
         type_column.and_then(|column| row.get(column)),
@@ -18389,13 +18393,14 @@ async fn task_list_shows_exited_until_pruned() {
     let text = list(None).await;
     let lines: Vec<&str> = table_lines(&text).collect();
     assert_eq!(lines.len(), 2, "a header and the one task:\n{text}");
-    assert!(lines[0].starts_with("NAME"), "{text}");
+    // The wide view: the id is the first column (gominimal/minimal#4211).
+    assert!(lines[0].starts_with("ID "), "{text}");
     assert!(lines[0].contains("STATE"), "{text}");
-    assert!(lines[1].contains(&build.to_string()), "{text}");
-    assert!(lines[1].starts_with("build  "), "{text}");
+    assert!(lines[1].starts_with(&build.to_string()), "{text}");
+    assert!(lines[1].contains("  build  "), "{text}");
     assert!(lines[1].contains("  exited 3  "), "{text}");
     assert!(lines[1].contains("  task  "), "{text}");
-    assert!(lines[0].ends_with("LAST ACTIVITY"), "{text}");
+    assert!(lines[0].ends_with("PROJECT"), "{text}");
     assert!(
         !text.contains("  web  "),
         "a session is not a task:\n{text}"
@@ -18518,6 +18523,7 @@ async fn typed_list_on_hosts(
         box_type,
         verb: "test list",
         project_root,
+        current: None,
         parent: None,
         // The ids are in the wide view (gominimal/minimal#4006).
         output: Some(BoxListOutputFormat::Wide),
@@ -21564,19 +21570,11 @@ async fn box_show_rendered(
     String::from_utf8(out).expect("UTF-8 text")
 }
 
-/// The header and box rows of a `min box list` table, in order, each
-/// without its indent: every line but the project lines that head the
-/// groups (gominimal/minimal#4006). A line that says the list is empty
-/// comes through as it is.
+/// The header and box rows of a `min box list` table, in order: the lines
+/// up to the blank line above the footer (gominimal/minimal#4006). A line
+/// that says the list is empty comes through as it is.
 fn table_lines(listing: &str) -> impl Iterator<Item = &str> {
-    let grouped = listing.lines().any(|line| line.starts_with("  "));
-    listing.lines().filter_map(move |line| {
-        if !grouped {
-            Some(line)
-        } else {
-            line.strip_prefix("  ")
-        }
-    })
+    listing.lines().take_while(|line| !line.is_empty())
 }
 
 /// The `Live execs` block of a `min box show` text, empty when it has none.
@@ -22511,7 +22509,7 @@ async fn task_run_logs_wait_list_end_to_end() {
             let lines: Vec<&str> = table_lines(&text).collect();
             assert_eq!(lines.len(), 2, "a header and the one task\n{ran}");
             assert!(lines[1].contains(&id.to_string()), "{ran}");
-            assert!(lines[1].starts_with("check  "), "{ran}");
+            assert!(lines[1].contains("  check  "), "{ran}");
             let exited = format!("exited {run_code}");
             assert!(lines[1].contains(&format!("  {exited}  ")), "{ran}");
             assert!(lines[1].contains("  task  "), "{ran}");

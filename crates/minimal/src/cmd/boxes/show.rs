@@ -878,7 +878,7 @@ pub(crate) fn render_box_show_in(
         (!words.is_empty()).then(|| words.join("  "))
     };
     let ended = matches!(record.state.as_str(), "stopped" | "exited");
-    let network = super::list::network_words(record, true);
+    let network = super::list::network_words(record);
     let ports = ports_line(details);
     let lines = [
         ("Project", project),

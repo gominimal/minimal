@@ -391,8 +391,8 @@ pub enum Command {
     /// List the boxes of every project
     ///
     /// min ls is the shortcut for min box list --all. It prints the boxes
-    /// of every project, grouped by project. -o wide adds more columns, and
-    /// the hostname proxy and DNS rows of this computer's hosts.
+    /// of every project, the current project's first. -o wide adds more
+    /// columns, and the hostname proxy and DNS rows of this computer's hosts.
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
     // docs/reference/cli.md): `min ls` — the highest-traffic command in the
@@ -944,12 +944,12 @@ pub enum BoxCommand {
     Audit(BoxAuditArgs),
     /// List this project's boxes
     ///
-    /// The list has boxes in any state, grouped by project. The table shows
-    /// each box's name, project, entry, type and state, and its network when it is
-    /// not the host's default. The state of a stopped or exited box says how
-    /// it ended.
-    /// -o wide adds the id, address, parent, provider, host and last
-    /// activity, and every box's posture. --all lists the boxes of every
+    /// The list has boxes in any state, the current project's first. The
+    /// table shows each box's name, type, entry and state, then its project
+    /// and the project's folder. The state of a stopped or exited box says
+    /// how it ended.
+    /// -o wide puts the id first, and adds every box's network, address,
+    /// parent, provider, host and last activity. --all lists the boxes of every
     /// project.
     List(BoxListArgs),
     /// Show the details of one box

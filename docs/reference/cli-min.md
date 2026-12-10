@@ -127,8 +127,8 @@ min ls [--json | -o json|wide]
 ```
 
 The shortcut for `min box list --all`. It prints the boxes of every
-project in the [`box list`](#box-list) table, grouped by project, with the
-same columns. `-o wide` adds the same columns that it adds to
+project in the [`box list`](#box-list) table, with the same columns and
+order: the current project's boxes first. `-o wide` adds the same columns that it adds to
 `min box list`, and prints this machine's host rows above the table.
 `--json`, the same as `-o json`, writes the JSON array that
 `min box list --all -o json` writes, and no host rows.
@@ -136,7 +136,11 @@ same columns. `-o wide` adds the same columns that it adds to
 The footer names the CPU cores and memory that each host's boxes share,
 such as `VM: 2 CPUs, 32 GiB shared`. A native host says `host:`. A footer
 longer than 80 columns puts each host's resources on a line of their own.
-So does a listing with more than one VM.
+So does a listing with more than one VM. The footer of `-o wide` names no
+command. It adds a line for where each host answers box names, such as
+`Box names on VM: <box>.min.internal, answered on 127.0.0.1:5353`, and a
+line for where its hostname proxy listens or why it is not serving, such
+as `Proxy on VM: 127.0.0.1:8080 opens <box>.min.internal in a browser`.
 
 When the host's own status says that box names do not resolve or open,
 one line on standard error says why, above the list. It names
@@ -603,48 +607,43 @@ no `type`, shows only here and in `min ls`. `min session list` and
 `min task list` leave it out. Outside a project, the list shows the boxes
 started in the current folder.
 
-The boxes print in groups, one for each project. Each group starts with a
-line that names the project and its root folder. One header row prints
-above the first group, and a blank line separates the groups. The group
-`No project recorded` holds the boxes whose record lacks a project, such
-as the boxes of a stopped VM. A footer counts the boxes and the running
-ones, and names the `-o wide` command. The table aims to fit 80 columns.
-A long name or project widens its column:
+The table has one header row and one row for each box. The rows of the
+current project come first. Then come the other projects, the project with
+the oldest box first. Last come the boxes whose record names no project,
+such as the boxes of a stopped VM. Within a project, the boxes go in the
+order they were created. A footer counts the boxes and the running ones,
+and names the `-o wide` command. `PROJECT` is the last column, so the
+table fits 80 columns unless a project's name and folder are long:
 
 ```text
-webapp  ~/src/webapp
-  NAME    PROJECT  ENTRY    TYPE     STATE       NETWORK
-  web     webapp   default  session  ● running
-  tests   webapp   test     task     ○ exited 0  own IP · allow list
-  fail    webapp   fail     task     ○ exited 3
+NAME   TYPE     ENTRY    STATE       PROJECT
+web    session  default  ● running   webapp (~/src/webapp)
+tests  task     test     ○ exited 0  webapp (~/src/webapp)
+fail   task     fail     ○ exited 3  webapp (~/src/webapp)
 
-2 boxes · 1 running · min box list -o wide for ids and addresses
+3 boxes · 1 running · min box list -o wide for ids and addresses
 ```
 
-On a terminal, the project name is bold and its folder dim. A running box
-shows green, a stopped box or one that exited 0 shows dim, and a box that
-failed shows red. Piped, the same words print without the marks and the colour.
-`NO_COLOR` keeps the marks and drops the colour.
+On a terminal, a running box shows green, a stopped box or one that exited
+0 shows dim, and a box that failed shows red. The project's folder is dim.
+Piped, the same words print without the marks and the colour. `NO_COLOR`
+keeps the marks and drops the colour.
 
 | Column | Shows |
 |--------|-------|
 | `NAME` | The box's name |
-| `PROJECT` | The name of the box's project, or `-` when its record names none |
-| `ENTRY` | The entry of `minimal.toml` the box came from |
 | `TYPE` | The box's type, such as `session` or `task` |
+| `ENTRY` | The entry of `minimal.toml` the box came from |
 | `STATE` | The box's state, and how a stopped or exited box ended: `exited 3`, `stopped (hangup)`, `exited (timeout)` |
-| `NETWORK` | The box's network when it is not the host's default: `none` for a box with no network, `own IP` and what it can reach for a box with an address of its own, or the rules a host-address box declared |
+| `PROJECT` | The name of the box's project, then its folder in parentheses, written from `~` under your home folder. `-` when the record names neither |
 
-`NETWORK` names what a box can reach as `all hosts`, `no hosts` or
-`allow list`. A host-address box on a host that cannot decide egress per
-box adds `· per-box enforcement none`.
-
-With `-o wide`, the table also shows `ID`, the box's id, `ADDRESS`, the host
-loopback address where the box's ports answer, `PARENT`, the box that
-created this one, `PROVIDER` and `HOST`, where the box runs, and
-`LAST ACTIVITY`, when the box's terminal last wrote output, or else last
-read input, in local time. A value the box does not have shows `-`.
-`NETWORK` then shows every box's egress posture, in the words
+With `-o wide`, the table starts with `ID`, the box's id, and adds
+`NETWORK`, `ADDRESS`, the host loopback address where the box's ports
+answer, `PARENT`, the box that created this one, `PROVIDER` and `HOST`,
+where the box runs, and `LAST ACTIVITY`, when the box's terminal last wrote output, or
+else last read input, in local time. A value the box does not have shows
+`-`. The wide footer names no command.
+`NETWORK` shows every box's egress posture, in the words
 `min box show <BOX> --network` uses:
 
 | `NETWORK` | `egress_posture` in `-o json` | Meaning |
@@ -665,7 +664,7 @@ daemon does not report a posture.
 | `--type <TYPE>` | | List only the boxes of this type, such as `session` or `task` |
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
 | `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` (RFC 3339, UTC), or `null` where the host reports none |
-| `--output wide` | `-o` | Add the `ID`, `ADDRESS`, `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns, and every box's egress posture |
+| `--output wide` | `-o` | Add the `ID`, `NETWORK`, `ADDRESS`, `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns |
 | `--json` | | The same as `--output json` |
 
 ### `box attach`

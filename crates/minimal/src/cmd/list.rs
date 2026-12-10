@@ -679,7 +679,7 @@ pub async fn ls_on(
                         paths::HostKind::Minvmd
                     ),
                 ),
-                ..crate::cmd::stdout_look("min ls -o wide")
+                ..crate::cmd::stdout_look("min ls -o wide", crate::cmd::current_project(global))
             },
         )?;
         // NET-129: a port a box yields is about the boxes, so it prints in
@@ -838,13 +838,23 @@ pub async fn ls_on(
     // NET-147, NET-152). A host that does not answer is named once, on
     // stderr, by the box listing; the host rows above only log it.
     let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
+    // Karl's ruling on gominimal/minimal#4211: the wide footer adds where
+    // each host answers box names and serves its proxy, beside the pools.
+    let vm_host = matches!(
+        client::client_host_kind(global.use_minvmd()),
+        paths::HostKind::Minvmd
+    );
     crate::cmd::render_box_list_in(
         out,
         &listed,
         false,
         crate::cmd::BoxListView::of(output),
         crate::cmd::home().as_deref(),
-        &crate::cmd::stdout_look("min ls -o wide"),
+        &crate::cmd::ListLook {
+            pools: pool_figures(&listings, vm_host),
+            hosts: host_footer_lines(&listings, &vm_answerers, vm_host),
+            ..crate::cmd::stdout_look("min ls -o wide", crate::cmd::current_project(global))
+        },
     )?;
     // NET-129: after the table, one stderr line per port a box yields at a
     // shared address. The note is advisory, so a closed stderr does not fail
@@ -1635,6 +1645,31 @@ pub(crate) fn pool_figures(listings: &[VmListing], vm_host: bool) -> Vec<crate::
         .collect()
 }
 
+/// The lines the footer of `min ls -o wide` adds for each host that gave
+/// the fact: where it answers box names, and where its hostname proxy
+/// serves or why it does not, in `min host show`'s words. A host is
+/// labelled as [`pool_figures`] labels it.
+pub(crate) fn host_footer_lines(
+    listings: &[VmListing],
+    answerers: &[Option<minimald_rpc::AnswererStatusReply>],
+    vm_host: bool,
+) -> Vec<String> {
+    let several = listings.len() > 1;
+    let mut lines = Vec::new();
+    for (index, listing) in listings.iter().enumerate() {
+        let label = match (vm_host, several) {
+            (false, _) => "host".to_owned(),
+            (true, false) => "VM".to_owned(),
+            (true, true) => format!("VM {}", listing.vm),
+        };
+        let answerer = answerers.get(index).and_then(Option::as_ref);
+        let (box_names, proxy) = crate::cmd::hosts::host_name_facts(Some(&listing.resp), answerer);
+        lines.extend(box_names.map(|names| format!("Box names on {label}: {names}")));
+        lines.extend(proxy.map(|proxy| format!("Proxy on {label}: {proxy}")));
+    }
+    lines
+}
+
 pub(crate) fn format_memory(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -2027,6 +2062,47 @@ mod host_show_tests {
             "{bold}local-minvmd0{/bold}  local-minvmd · {dim}○ stopped{/dim} · daemon not running
   Socket      /state/local-minvmd0/ssh.sock
 "
+        );
+    }
+
+    /// The footer of `min ls -o wide` names where each host answers box
+    /// names and serves its proxy, labelled as the pools are.
+    #[test]
+    fn ls_wide_footer_names_each_hosts_names_and_proxy() {
+        let listing = |vm: &str| crate::cmd::list::VmListing {
+            vm: vm.to_owned(),
+            resp: facts().listing.unwrap(),
+            control_sock: None,
+            running: true,
+        };
+        let answerer = facts().answerer;
+        assert_eq!(
+            crate::cmd::list::host_footer_lines(
+                &[listing("default")],
+                std::slice::from_ref(&answerer),
+                true
+            ),
+            [
+                "Box names on VM: <box>.min.internal, answered on 127.0.0.1:7656",
+                "Proxy on VM: 127.0.0.1:7654 opens <box>.min.internal in a browser",
+            ]
+        );
+        assert_eq!(
+            crate::cmd::list::host_footer_lines(&[listing("default")], &[None], false),
+            ["Proxy on host: 127.0.0.1:7654 opens <box>.min.internal in a browser"]
+        );
+        let two = crate::cmd::list::host_footer_lines(
+            &[listing("default"), listing("dev")],
+            &[answerer, None],
+            true,
+        );
+        assert_eq!(
+            two,
+            [
+                "Box names on VM default: <box>.min.internal, answered on 127.0.0.1:7656",
+                "Proxy on VM default: 127.0.0.1:7654 opens <box>.min.internal in a browser",
+                "Proxy on VM dev: 127.0.0.1:7654 opens <box>.min.internal in a browser",
+            ]
         );
     }
 

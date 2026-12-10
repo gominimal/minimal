@@ -794,6 +794,47 @@ async fn host_facts(host: &LocalHost) -> HostFacts {
     HostFacts { listing, answerer }
 }
 
+/// Where a host answers box names, and where its hostname proxy serves or
+/// why it does not, in the words `min host show` and the footer of
+/// `min ls -o wide` print. Each is `None` when the host gave no fact for
+/// it.
+pub(crate) fn host_name_facts(
+    listing: Option<&minimald_rpc::ListSessionsResponse>,
+    answerer: Option<&minimald_rpc::AnswererStatusReply>,
+) -> (Option<String>, Option<String>) {
+    use minimald_rpc::ZoneAnswererStatus;
+    let names = format!("<box>.{}", crate::resolver::ZONE);
+    let box_names = match answerer.map(|reply| &reply.answerer) {
+        Some(
+            ZoneAnswererStatus::Holder { port }
+            | ZoneAnswererStatus::Registered { port }
+            | ZoneAnswererStatus::ManagerHeld { port },
+        ) => Some(format!("{names}, answered on 127.0.0.1:{port}")),
+        Some(ZoneAnswererStatus::PortHeldNoChannel { port }) => Some(format!(
+            "not answered: another program holds 127.0.0.1:{port} (UDP)"
+        )),
+        _ => listing
+            .filter(|listing| listing.answerer_bound)
+            .and_then(|listing| listing.zone_answerer_port)
+            .map(|port| format!("{names}, answered on 127.0.0.1:{port}")),
+    };
+    let proxy = match answerer.and_then(|reply| reply.proxy_down.as_ref()) {
+        Some(down) => Some(crate::resolver::proxy_down_line(down)),
+        None => match listing {
+            Some(listing) => match (
+                listing.hostname_routing_unavailable.as_deref(),
+                listing.hostname_proxy_port,
+            ) {
+                (Some(reason), _) => Some(format!("not serving: {reason}")),
+                (None, Some(port)) => Some(format!("127.0.0.1:{port} opens {names} in a browser")),
+                (None, None) => None,
+            },
+            None => None,
+        },
+    };
+    (box_names, proxy)
+}
+
 /// `min host show`'s text (Karl's ruling on gominimal/minimal#4211): the
 /// host's name in bold, its provider, its state with its mark, green when
 /// it runs, and its daemon's version, then aligned lines for where box
@@ -805,7 +846,6 @@ pub(crate) fn host_show_text(
     style: crate::human_output::Style,
 ) -> String {
     use crate::human_output::Tone;
-    use minimald_rpc::ZoneAnswererStatus;
     let running = detail.state == HostState::Running;
     let tone = match detail.state {
         HostState::Running => Tone::Good,
@@ -823,40 +863,8 @@ pub(crate) fn host_show_text(
         detail.provider,
         style.tone(tone, &style.marked(running, detail.state.label())),
     );
-    let names = format!("<box>.{}", crate::resolver::ZONE);
+    let (box_names, proxy) = host_name_facts(facts.listing.as_ref(), facts.answerer.as_ref());
     let listing = facts.listing.as_ref();
-    let box_names = match facts.answerer.as_ref().map(|reply| &reply.answerer) {
-        Some(
-            ZoneAnswererStatus::Holder { port }
-            | ZoneAnswererStatus::Registered { port }
-            | ZoneAnswererStatus::ManagerHeld { port },
-        ) => Some(format!("{names}, answered on 127.0.0.1:{port}")),
-        Some(ZoneAnswererStatus::PortHeldNoChannel { port }) => Some(format!(
-            "not answered: another program holds 127.0.0.1:{port} (UDP)"
-        )),
-        _ => listing
-            .filter(|listing| listing.answerer_bound)
-            .and_then(|listing| listing.zone_answerer_port)
-            .map(|port| format!("{names}, answered on 127.0.0.1:{port}")),
-    };
-    let proxy = match facts
-        .answerer
-        .as_ref()
-        .and_then(|reply| reply.proxy_down.as_ref())
-    {
-        Some(down) => Some(crate::resolver::proxy_down_line(down)),
-        None => match listing {
-            Some(listing) => match (
-                listing.hostname_routing_unavailable.as_deref(),
-                listing.hostname_proxy_port,
-            ) {
-                (Some(reason), _) => Some(format!("not serving: {reason}")),
-                (None, Some(port)) => Some(format!("127.0.0.1:{port} opens {names} in a browser")),
-                (None, None) => None,
-            },
-            None => None,
-        },
-    };
     let resources = listing.and_then(|listing| {
         let pool = listing.resource_pool.as_ref()?;
         let cpus = if pool.cpu_cores == 1 { "CPU" } else { "CPUs" };
