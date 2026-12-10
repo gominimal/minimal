@@ -473,6 +473,18 @@ async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> 
 /// [`vcs_at_risk`], with the reason when the VCS mode gives no answer.
 async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
     git_repository_at(root).await?;
+    // Submodules are not read below, so their own config cannot run a
+    // program either. That leaves their work unseen, so a repository with a
+    // submodule is not one this check can read: the box is not checked,
+    // rather than clean (#4201). Listing the index's entries runs nothing.
+    let index = run_git(root, &["ls-files", "--stage", "-z"])
+        .await
+        .map_err(VcsDecline::GitFailed)?;
+    if index.split('\0').any(|entry| entry.starts_with("160000 ")) {
+        return Err(VcsDecline::GitFailed(
+            "it has git submodules, which this check does not read".to_owned(),
+        ));
+    }
     // `git status` hashes a changed file through its filter driver, a
     // program the box's config names (#4201). Every driver the config
     // defines is set to nothing for this command, and submodules, whose own
@@ -1639,6 +1651,39 @@ mod tests {
         let _ = assess_baseline_first(root.clone(), Some(delta)).await;
         let _ = vcs_at_risk(&root).await;
         assert!(!fetched.exists(), "git ran the promisor remote's command");
+    }
+
+    /// A repository with a submodule is not checked: the status leaves the
+    /// submodule out, so work in it is unseen, and the answer is not clean
+    /// (#4201).
+    #[tokio::test]
+    async fn a_repository_with_a_submodule_is_not_read_as_clean() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let Some(sub) = repo() else { return };
+        assert!(git_in(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "sub",
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "add sub"]));
+        // Work in the submodule only.
+        write(&root.join("sub"), "tracked.txt", "changed in the submodule");
+        assert_eq!(vcs_at_risk(&root).await, None, "the VCS check declines");
+        assert!(matches!(
+            assess_baseline_first(root.clone(), None).await,
+            minimald_rpc::SessionDeltaResponse::Unchecked { .. }
+        ));
     }
 
     /// A filter driver the box's config names, through `.gitattributes` and

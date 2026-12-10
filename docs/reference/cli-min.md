@@ -954,7 +954,8 @@ deletes. One kind of work is a file that differs from when the box started.
 In a git repository, another is a commit made in the box that no remote has.
 A commit on a branch that is not checked out or on a detached HEAD counts
 too. A file or a commit that was already there when the box started does not
-count. The command removes a box with no such work. On a terminal, it asks
+count, when the host recorded how the box started. A box with no such record,
+such as one from an older Minimal, counts what was already there too. The command removes a box with no such work. On a terminal, it asks
 before it removes a box that has such work, or a box it cannot check. Off a
 terminal, or with `--no-input`, it refuses that box with exit code 2. The
 message lists the work that removing the box deletes, in the same lines a
