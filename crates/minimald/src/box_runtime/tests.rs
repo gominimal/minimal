@@ -2623,12 +2623,16 @@ async fn a_reap_hands_a_full_binding_every_byte_then_the_end() {
 async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end() {
     let stored = StoredBox::new();
     let gate = stored._tmp.path().join("program-gate");
+    let mut params = stored.params();
+    // A command on the terminal ends its box (BOX-160), so no shell-exit
+    // prompt follows its output: the client's channel ends with the exit.
+    params.ends_with_entrypoint = true;
     let (host, handle) = Host::build(
         GatedTerminalLauncher {
             gate: gate.clone(),
-            body: "head -c 40960 /dev/zero | tr '\\0' x",
+            body: "head -c 40960 /dev/zero | tr '\\0' %",
         },
-        stored.params(),
+        params,
     )
     .await
     .expect("failed to build host");
@@ -2641,7 +2645,7 @@ async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end(
         loop {
             match channel.wait().await {
                 Some(russh::ChannelMsg::Data { data }) => {
-                    xs += data.iter().filter(|&&b| b == b'x').count();
+                    xs += data.iter().filter(|&&b| b == b'%').count();
                 }
                 Some(russh::ChannelMsg::ExitStatus { .. } | russh::ChannelMsg::Eof) => {
                     if at_end.is_none() {
