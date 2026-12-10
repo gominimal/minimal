@@ -1521,6 +1521,7 @@ pub fn sign_in_claims(
         iat: now,
         exp: expiry,
         jti,
+        github: None,
     }
 }
 
@@ -1553,6 +1554,9 @@ pub struct GrantBox {
     pub box_id: String,
     /// The GitHub grants, by the environment variable each one lands in.
     pub grants: Vec<String>,
+    /// The narrowing of each grant whose scopes name repositories, by the
+    /// grant's name. A grant with none is minted `full` (BEP-057).
+    pub narrowings: std::collections::BTreeMap<String, bep::handle::Narrowing>,
     /// The authorities the box's declared egress admits.
     pub egress: Vec<String>,
     /// The box's address stance.
@@ -1613,7 +1617,13 @@ pub fn mint_and_register(
     let mut minted = Vec::with_capacity(grant_box.grants.len());
     let mut identifiers = Vec::with_capacity(grant_box.grants.len());
     for grant in &grant_box.grants {
-        let claims = sign_in_claims(
+        let narrowing = grant_box.narrowings.get(grant).cloned();
+        let breadth = if narrowing.is_some() {
+            Breadth::Narrow
+        } else {
+            Breadth::Full
+        };
+        let mut claims = sign_in_claims(
             &box_id,
             &node,
             &GITHUB,
@@ -1622,6 +1632,9 @@ pub fn mint_and_register(
             expiry,
             handle_id()?,
         );
+        // BEP-057: the narrowing is in the signed handle, so the proxy
+        // reads it only from a handle that verifies.
+        claims.github = narrowing;
         identifiers.push(claims.identifier());
         let jws = Zeroizing::new(handle::sign(&key.0, &claims));
         let context = Context {
@@ -1637,7 +1650,7 @@ pub fn mint_and_register(
         let members = MemberList {
             members: vec![Member {
                 kind: MemberKind::SignIn,
-                breadth: Breadth::Full,
+                breadth,
                 jws,
                 exp: Some(expiry),
             }],
@@ -1716,6 +1729,7 @@ pub fn store_claims(
         iat: now,
         exp: expiry,
         jti,
+        github: None,
     }
 }
 
@@ -2303,6 +2317,7 @@ pub(crate) mod tests {
                 iat: NOW,
                 exp: ROOT_END,
                 jti: minted.jti.clone(),
+                github: None,
             }
         );
         let again = mint_store_handle(
@@ -2401,6 +2416,7 @@ pub(crate) mod tests {
         GrantBox {
             box_id: box_id.into(),
             grants: vec!["GH_TOKEN".into()],
+            narrowings: Default::default(),
             egress: vec!["github.com".into(), "api.github.com".into()],
             stance: Stance::OwnIp,
             owner: None,

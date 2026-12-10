@@ -3676,6 +3676,7 @@ mod tests {
                     iat: now - 10,
                     exp: now + 3600,
                     jti: format!("jti-{box_id}"),
+                    github: None,
                 },
             );
             bep::seal::seal(

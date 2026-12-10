@@ -4607,7 +4607,6 @@ fn refuse_unhonourable_grants(
     egress: Option<&boxes::EgressPolicy>,
     settings: &boxes::core::bep::BepSettings,
     secrets: &boxes::core::bep::SecretGrants,
-    full_breadth_acknowledged: bool,
     box_zone_resolver: bool,
     spec_env: &[String],
     trusted_cas: bool,
@@ -4626,10 +4625,7 @@ fn refuse_unhonourable_grants(
         secrets,
         tables,
     };
-    // BEP-057: the client configuration's acknowledgement, the same one
-    // `min box spec` reads, so the preview and the start agree.
     let host = HostFacts {
-        full_breadth_acknowledged,
         box_zone_resolver,
         ..HostFacts::LOCAL
     };
@@ -4989,6 +4985,24 @@ fn github_grant_names(secrets: &boxes::core::bep::SecretGrants) -> Vec<String> {
         .iter()
         .filter(|(_, grant)| grant.is_github())
         .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The narrowing of each of the project's GitHub grants whose scopes name
+/// repositories, by the grant's name (BEP-057). A grant whose scopes are
+/// refused has none here: the activation check refuses it first.
+pub(crate) fn github_narrowings(
+    secrets: &boxes::core::bep::SecretGrants,
+) -> std::collections::BTreeMap<String, boxes::core::bep::Narrowing> {
+    secrets
+        .iter()
+        .filter_map(|(name, grant)| {
+            grant
+                .narrowing()
+                .ok()
+                .flatten()
+                .map(|narrowing| (name.clone(), narrowing))
+        })
         .collect()
 }
 
@@ -5411,6 +5425,7 @@ fn proxy_owner(proxy_log: Option<&std::path::Path>) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn mint_grants(
     grants: Vec<String>,
+    narrowings: std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
     stores: &[crate::mint::StoreGrant],
     config_dir: Option<&std::path::Path>,
     box_id: Option<String>,
@@ -5503,6 +5518,7 @@ fn mint_grants(
         let grant_box = GrantBox {
             box_id: box_id.clone(),
             grants,
+            narrowings,
             egress,
             stance,
             owner,
@@ -5635,6 +5651,7 @@ pub(crate) async fn mint_into_request(
     box_name: Option<&str>,
     registered_id: Option<minimald_rpc::BoxId>,
     github_grants: &[String],
+    github_narrowings: &std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
     store_grants: &[crate::mint::StoreGrant],
     config_dir: Option<std::path::PathBuf>,
     control_sock: Option<std::path::PathBuf>,
@@ -5643,6 +5660,7 @@ pub(crate) async fn mint_into_request(
 ) -> Result<Option<crate::mint::ProxyRegistration>, anyhow::Error> {
     let proxy = proxy.clone();
     let grants = github_grants.to_vec();
+    let narrowings = github_narrowings.clone();
     let stores = store_grants.to_vec();
     let delivered = proxy_grant_names(github_grants, store_grants);
     let stored = github_grants.is_empty();
@@ -5659,6 +5677,7 @@ pub(crate) async fn mint_into_request(
     let minted = tokio::task::spawn_blocking(move || {
         mint_grants(
             grants,
+            narrowings,
             &stores,
             config_dir.as_deref(),
             box_id,
@@ -7587,6 +7606,8 @@ pub(crate) enum ProjectPrompts {
 pub(crate) struct ProjectChecks {
     pub(crate) policy: boxes::BoxPolicy,
     pub(crate) github_grants: Vec<String>,
+    /// The narrowing of each GitHub grant whose scopes name repositories.
+    pub(crate) github_narrowings: std::collections::BTreeMap<String, boxes::core::bep::Narrowing>,
     pub(crate) store_grants: Vec<crate::mint::StoreGrant>,
     /// The facts the loadouts' services were judged by (BOX-241), for the
     /// later expansion that stores the spec (BOX-244).
@@ -7856,12 +7877,6 @@ pub(crate) fn check_project_with(
 
     // BEP-008/009/010/017/056: a box spec with a grant it cannot honour is
     // refused here, before the daemon starts and before anything is created.
-    // BEP-057: the client configuration is read only when a grant needs the
-    // acknowledgement, so a box with no narrow grant never depends on it.
-    let full_breadth_acknowledged = project_secrets
-        .values()
-        .any(boxes::core::bep::SecretGrant::is_narrower_than_full)
-        && crate::config::full_breadth_acknowledged(global)?;
     let (network, box_zone_resolver) = creation_host(kind, args);
     // BEP-011: whether the box trusts CAs of its own, from the project or
     // the client configuration, read only when the spec sets a trust
@@ -7882,7 +7897,6 @@ pub(crate) fn check_project_with(
         policy.egress.as_ref(),
         &project_bep,
         &project_secrets,
-        full_breadth_acknowledged,
         box_zone_resolver,
         &project_env,
         trusted_cas,
@@ -7957,6 +7971,7 @@ pub(crate) fn check_project_with(
     Ok(ProjectChecks {
         policy,
         github_grants,
+        github_narrowings: github_narrowings(&project_secrets),
         store_grants,
         service_facts,
         mode_layer,
@@ -8556,6 +8571,7 @@ pub(crate) async fn activate_box(
     let ProjectChecks {
         policy,
         github_grants,
+        github_narrowings,
         store_grants,
         service_facts,
         mode_layer,
@@ -8927,6 +8943,7 @@ pub(crate) async fn activate_box(
             host_ip_registration.as_deref().or(box_name.as_deref()),
             registered_id,
             &github_grants,
+            &github_narrowings,
             &store_grants,
             global.config_dir.clone(),
             control_sock.clone(),
@@ -10551,6 +10568,7 @@ mod tests {
             Some("web"),
             Some(id),
             &["GH_TOKEN".to_owned()],
+            &Default::default(),
             &[],
             None,
             Some(sock_path.clone()),
@@ -11049,30 +11067,32 @@ mod tests {
         );
     }
 
-    /// BEP-057: the start path honours the client configuration's
-    /// full-breadth acknowledgement, the same as `min box spec` does.
+    /// BEP-057: the start path refuses a GitHub scope outside the grammar,
+    /// the same as `min box spec` does, and accepts one that names
+    /// repositories.
     #[test]
-    fn start_honours_full_breadth_acknowledgement() {
-        let project = tempfile::tempdir().expect("project dir");
-        std::fs::write(
-            project.path().join(mfile::MFILE_NAME),
-            "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\
-             [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
-             scopes = [\"github:repo:read\"]\n",
-        )
-        .expect("write minimal.toml");
-        let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
-        let (bep, secrets, spec_env, _) =
-            project_bep_and_grants(path, None, &SelectedLoadouts::default()).expect("loads");
-        // The egress here is unset, so both runs refuse for that too. Only
-        // the narrow-scope refusal depends on the acknowledgement.
-        let narrow = |acknowledged: bool| {
+    fn start_refuses_github_scopes_outside_the_grammar() {
+        let refused_scopes = |scope: &str| {
+            let project = tempfile::tempdir().expect("project dir");
+            std::fs::write(
+                project.path().join(mfile::MFILE_NAME),
+                format!(
+                    "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\
+                     [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+                     scopes = [\"{scope}\"]\n"
+                ),
+            )
+            .expect("write minimal.toml");
+            let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
+            let (bep, secrets, spec_env, _) =
+                project_bep_and_grants(path, None, &SelectedLoadouts::default()).expect("loads");
+            // The egress here is unset, so every run refuses for that too.
+            // Only the scope refusal depends on the scope.
             let err = refuse_unhonourable_grants(
                 boxes::NetworkMode::OwnIp,
                 None,
                 &bep,
                 &secrets,
-                acknowledged,
                 false,
                 &spec_env,
                 false,
@@ -11082,15 +11102,14 @@ mod tests {
             let refused = err
                 .downcast_ref::<boxes::core::bep::ActivationRefused>()
                 .expect("an activation refusal");
-            refused.refusals.iter().any(|refusal| {
-                matches!(
-                    refusal,
-                    boxes::core::bep::BepRefusal::NarrowScopesUnenrolled { .. }
-                )
-            })
+            refused
+                .refusals
+                .iter()
+                .any(|refusal| matches!(refusal, boxes::core::bep::BepRefusal::GitHubScopes { .. }))
         };
-        assert!(narrow(false), "refused without the acknowledgement");
-        assert!(!narrow(true), "accepted with the acknowledgement");
+        assert!(refused_scopes("github:repo:read"));
+        assert!(refused_scopes("github:repo:acme/app:workflows:ro"));
+        assert!(!refused_scopes("github:repo:acme/app:workflows:rw"));
     }
 
     /// BEP-011: a box spec with a GitHub grant that sets `SSL_CERT_FILE` in
@@ -11128,7 +11147,6 @@ mod tests {
                 Some(&egress),
                 &bep,
                 &secrets,
-                false,
                 false,
                 &spec_env,
                 false,
@@ -11170,7 +11188,6 @@ mod tests {
             None,
             &bep,
             &secrets,
-            false,
             false,
             &spec_env,
             false,
@@ -13745,7 +13762,6 @@ mod tests {
             &bep,
             &secrets,
             false,
-            false,
             &[],
             false,
             boxes::core::bep::BepTables::SESSION,
@@ -13865,7 +13881,6 @@ mod tests {
                     Some(&egress),
                     &bep,
                     &secrets,
-                    false,
                     resolver,
                     &spec_env,
                     false,
@@ -13880,7 +13895,6 @@ mod tests {
                         bep: &bep,
                         quic443: None,
                         secrets: &secrets,
-                        acknowledged: false,
                         network,
                         egress: Some(&egress),
                         box_zone_resolver: resolver,
@@ -13945,7 +13959,6 @@ mod tests {
                         Some(&egress),
                         &bep,
                         &secrets,
-                        false,
                         resolver,
                         &spec_env,
                         false,
@@ -13959,7 +13972,6 @@ mod tests {
                             bep: &bep,
                             quic443: None,
                             secrets: &secrets,
-                            acknowledged: false,
                             network: spec_network,
                             egress: Some(&egress),
                             box_zone_resolver: spec_resolver,
@@ -14070,7 +14082,6 @@ mod tests {
             policy.egress.as_ref(),
             &bep,
             &secrets,
-            false,
             resolver,
             &spec_env,
             false,

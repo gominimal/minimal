@@ -5,7 +5,7 @@ owner: norrietaylor
 epic: gominimal/inbox#625
 arch: https://github.com/gominimal/arch/blob/5c1201517ba07347344fb9725efb06ee39d5c03e/specs/authn-authz/gatehouse-spec.md
 arch_sha: "5c1201517ba07347344fb9725efb06ee39d5c03e"
-updated: 2026-12-08
+updated: 2026-12-10
 ---
 
 # BEP — Local Box Egress Proxy — sealed GitHub credentials and host-store secrets without Gatehouse
@@ -43,8 +43,7 @@ sealed references to a local GitHub sign-in and to Keychain secrets by
 identifier; re-checks the box's declared egress; and audits every decision
 to a local log. The surfaces are the `min` CLI (`min auth`, `min secret`, `min
 box spec`, `min box audit`), the box spec (`[network.bep]`, `quic443`,
-`[secrets]`, the client's `[secret-store-rules]` and its full-breadth
-acknowledgement), the box host's session creation, and the proxy itself.
+`[secrets]` and the client's `[secret-store-rules]`), the box host's session creation, and the proxy itself.
 
 **Success:** in a box that holds no plaintext credential anywhere in its
 environment, files or volumes, `git clone`, `git push` and `gh api` against a
@@ -228,19 +227,19 @@ Minting and sealing
   property: for every box spec on an un-enrolled host, expansion refuses with exit 3 iff a GitHub grant declares `mode = "installation"`
   <!-- Gatehouse §6.10 Validation, un-enrolled: no App private key exists locally -->
 
-- **BEP-057** WHERE the host is not enrolled, IF a box spec declares a GitHub grant whose `github:repo:*` scopes are narrower than `full` and the client configuration does not acknowledge full-breadth minting THEN THE SYSTEM SHALL refuse expansion with exit 3 naming the grant and the acknowledgement as the remedy.
+- **BEP-057** IF a box spec declares a GitHub grant whose `github:` scopes are not either `github:user-token` or `github:repo:full` alone, or one or more `github:repo:<owner>/<name>:<permission>:<ro|rw>` scopes that name one owner, each naming a repository permission of the GitHub App at an access GitHub offers for it, THEN THE SYSTEM SHALL refuse expansion with exit 3 naming the grant and the reason.
   tier:     T1
-  verify:   cargo nextest run -p boxes prop_narrow_scopes_unenrolled_need_acknowledgement
-  property: for every box spec on an un-enrolled host and every client configuration, expansion refuses with exit 3 iff some GitHub grant declares scopes narrower than `full` and the acknowledgement is unset
-  <!-- Gatehouse §6.10 Validation, un-enrolled: the declared bound cannot be honored locally until local narrowing lands, and a warning would be the silent widening §6.4 forbids -->
-  - WHERE the user-level or organization-level client configuration sets `[secrets] acknowledge_full_breadth_unenrolled = true` THE SYSTEM SHALL mint the member `full` and render it as `full` in `min box spec` with the acknowledgement visible and stating that it covers the member's reach for the box's life, within the credentialed lane's ceiling.
+  verify:   cargo nextest run -p boxes prop_refused_github_scopes_are_exit_3
+  property: for every box spec on every host, expansion refuses with exit 3 iff some GitHub grant's scopes are refused, once per such grant, naming it and the reason
+  <!-- Gatehouse §5.8 scope grammar and §6.4 narrowing: one narrowed token is for one owner, and GitHub's scoped-token request carries one permission set for all its repositories, so a grant's token holds the union of its scopes' permissions on every repository they name, and `min box spec` shows that union; the App's repository permissions are Gatehouse §6.4.1's manifest with `workflows` (amended); GitHub gives `metadata` read only and `workflows` write only; the grammar and the permission list are one table in `client-config`, read by `boxes` and the proxy -->
+  - WHEN a GitHub grant's scopes name repositories THE SYSTEM SHALL mint its member `narrow`, with the owner, the repositories and the permissions in the member's signed handle, and render it in `min box spec` as `narrow` with the reach of its token.
     tier:   T0
-    verify: cargo nextest run -p minimal acknowledged_narrow_grant_renders_full
-    <!-- the field name is this document's; the architecture carries it as a placeholder; Gatehouse v1.23 extends the acknowledgement to the reference's box-lifetime reach, so the rendering names that window, not the 8-hour token it replaced -->
-  - IF a project `minimal.toml` sets the acknowledgement THEN THE SYSTEM SHALL ignore it and emit a warning.
+    verify: cargo nextest run -p minimal narrow_grant_renders_its_narrowing
+    <!-- event-driven; the narrowing rides the handle the client key signs, not the member, because any holder of the proxy's public key can seal a member (BEP-006 module note) and only a handle that verifies is read; `a_narrowed_grant_seals_a_narrow_member` pins the mint -->
+  - IF a project `minimal.toml` sets `acknowledge_full_breadth_unenrolled` THEN THE SYSTEM SHALL ignore it and emit a warning that it has no effect.
     tier:   T0
     verify: cargo nextest run -p boxes project_acknowledgement_is_ignored_with_warning
-    <!-- never project-supplied, so the declared scopes are honored unchanged the moment the host enrolls -->
+    <!-- the acknowledgement accepted a whole-sign-in token for a grant that named repositories before the proxy narrowed tokens; the client configuration still reads the key so a `config.toml` that sets it loads -->
 
 Steering and the interception CA
 
@@ -614,6 +613,19 @@ Redemption
   harness:  kani_redeem_refuses_unbounded_member, same bound and purity constraint as BEP-019
   <!-- Gatehouse §6.4 makes `breadth` required and fail-closed; the local envelope is the same by ruling -->
 
+- **BEP-110** WHEN a request redeeming a `narrow` sign-in reference passes every redemption check THE SYSTEM SHALL substitute a token that GitHub's scoped-token endpoint narrowed from the sign-in's token to the owner, repositories and permissions the reference's verified handle names, and never the sign-in's own token.
+  tier:     T0
+  verify:   cargo nextest run -p bep a_narrow_member_carries_the_narrowed_token
+  <!-- event-driven; Gatehouse §6.4 two-step mint, refresh then scope, run at the proxy because the proxy is the token's sole consumer (BEP-069); the request is `POST /applications/{client_id}/token/scoped` under HTTP Basic with the embedded client secret, and always asks for `metadata` read, which GitHub gives every token; the proxy keeps the narrowed token by reference and narrowing until 5 minutes before the `expires_at` GitHub gives, or 10 minutes when GitHub gives none, and drops a reference's narrowed tokens when its sign-in renews -->
+- **BEP-111** IF GitHub gives no narrowed token for a `narrow` sign-in reference, or grants permissions other than the ones asked for, or a repository selection other than `selected`, or the proxy has no client secret THEN THE SYSTEM SHALL refuse the request with `github_narrowing_failed` and substitute nothing.
+  tier:     T0
+  verify:   cargo nextest run -p bep a_failed_narrowing_refuses_the_request
+  <!-- unwanted; Gatehouse §6.4 requires the granted sets to equal the request's and the mint to fail on mismatch, with no silent narrowing or widening; GitHub's answer names the granted permissions and the selection but no repository list, so the repositories are not compared; `a_scoped_reply_is_taken_only_with_exactly_the_permissions_asked` and `narrowing_needs_the_client_secret` pin the endpoint side -->
+- **BEP-112** IF a sign-in reference's breadth is `narrow` and its verified handle names no narrowing, or its breadth is `full` and its verified handle names one THEN THE SYSTEM SHALL refuse the request with `github_breadth_mismatch`.
+  tier:     T0
+  verify:   cargo nextest run -p bep a_breadth_that_disagrees_with_its_handle_is_refused
+  <!-- unwanted; the breadth is in the sealed plaintext, which any holder of the public key can write, and the narrowing is in the signed handle, so the two must agree before either is read -->
+
 - **BEP-025** WHEN a request carrying a sealed value passes every redemption check THE SYSTEM SHALL replace the sealed value with the member's credential and forward the request to the connection authority.
   tier:     T2
   verify:   cargo nextest run -p bep prop_admit_iff_every_check_passes
@@ -788,7 +800,7 @@ Review, audit and revocation
   - WHEN `min box spec` renders a grant whose member is `full` breadth THE SYSTEM SHALL mark the grant `full` beside its declared scope.
     tier:   T0
     verify: cargo nextest run -p minimal box_spec_marks_full_breadth_member
-    <!-- event-driven; the marker the first slice exercises with `github:user-token`; BEP-057's acknowledged case renders the acknowledgement beside the same marker -->
+    <!-- event-driven; the marker the first slice exercises with `github:user-token`; a grant whose scopes name repositories is marked `narrow` instead (BEP-057) -->
   - WHEN `min box spec` renders a box that declares a credentialed upstream and whose resolved `quic443` stance is allowed THE SYSTEM SHALL flag the stance, whether `allow` was declared or `auto` resolved to it.
     tier:   T0
     verify: cargo nextest run -p minimal box_spec_flags_allowed_quic_stance_on_grant_box
@@ -1412,7 +1424,6 @@ Setting secrets
 - Presets for Slack, Google Drive, Notion and other services whose clients sign in through OAuth with tokens that expire. A stored secret stops working when its token expires. Each such service needs a module with a sign-in flow and renewal at the proxy, as the GitHub module has, and follows the Anthropic and MCP module epics.
 - Anthropic and MCP upstream modules; 1Password, LastPass, `pass` and Bitwarden store backends: follow-on epics reusing this document's module and resolver seams (Gatehouse §6.10 store members lists the roster). This document uses Secret Service for the proxy's own keys on a Linux host with no TPM (BEP-088), and as the host's native store on Linux (BEP-091).
 - The Gatehouse-hosted proxy, the enrolled `gateway` helper, the tenant secret store and the revocation feed: [GHI](https://github.com/gominimal/gatehouse/pull/1), Gatehouse §6.10, §6.11, §8.6. With a Gatehouse configured, `min` delegates sign-in, minting and sealing to it; nothing here forecloses that and the envelope is the same.
-- Repository narrowing of a locally minted GitHub member: later work, the §6.4 scoped-token endpoint against the local App under the embedded client secret (Gatehouse §14.4 item 7); an open question below records the residual meanwhile.
 - An in-box re-mint path for a locally minted member or store handle: none is needed un-enrolled, because both are references resolved at the proxy on each request (BEP-005, BEP-063), and Gatehouse v1.23 closed §14.4 item 7's re-mint surface by construction. A box is re-created only for what a reference cannot cross: the root's expiry and a sealing-key or root replacement (BEP-060).
 - Reading every creation under a friendly name: the architecture names it an explicit listing convenience, never what the name means, and gives it no grammar yet; `min box audit <name>` reads one creation (BEP-042).
 - HTTP/2 and HTTP/3 through the proxy, and MASQUE: networking design §12 item 10, whose first increment is h2 termination. Until then a client that requires h2 in ALPN, such as a gRPC library, is refused at the handshake (BEP-073), the recorded v1 limit.
@@ -1452,7 +1463,7 @@ platform assumptions into the crates the hosted form will import; a generic
 store abstraction from day one was rejected because it adds a resolver surface
 the demo does not exercise.
 
-**The member is `full` breadth.** Both sign-in flows need a `client_id`, so the
+**GitHub narrows a member that names repositories.** Both sign-in flows need a `client_id`, so the
 client presents the Minimal-published GitHub App, and the App's registration is
 the member's ceiling: a GitHub App user token is the App's permissions
 intersected with the user's and with the installations the user holds, expires
@@ -1465,13 +1476,17 @@ Gatehouse §6.10 rules that the proxy refuses only on its own invariants and
 never on endpoint mapping, and because GraphQL and repository-less endpoints
 would be unmapped. Having the user create a fine-grained token in GitHub's UI
 and paste it to `min` was rejected because it loses "sign in once". The member
-is therefore `full` breadth at v1, the T28 residual; a grant declaring narrower
-scopes is refused un-enrolled unless the operator acknowledges the widening
-(BEP-057), and the narrowing path is recorded: the §6.4 scoped-token endpoint
-against the local App under the embedded client secret, with the non-scoped
-token never leaving the host keychain (Gatehouse §14.4 item 7). The demo box
-declares `github:user-token` rather than setting the acknowledgement, because
-that is the honest spelling of the member and it exercises the `full` marker.
+is `full` breadth for a grant that declares `github:user-token`, the T28
+residual. For a grant that declares repository scopes, the client mints a
+`narrow` member. The proxy exchanges the sign-in's token at the §6.4
+scoped-token endpoint against the local App under the embedded client secret
+(BEP-110). The non-scoped token stays in the host keychain (Gatehouse §14.4
+item 7). GitHub enforces the narrowed token, so it also holds for GraphQL and
+for endpoints that don't name a repository, which a path mapping misses. One
+alternative minted every member `full` and refused a narrower grant until the
+operator accepted the wider token. This document rejects that alternative, because the
+acknowledgement accepts a wider token than the grant declares, and the proxy
+can now get the declared one.
 **`source = "broker"` names the local grant.** The grammar is kept so a spec is
 unchanged at enrollment; Gatehouse §6.2, §6.3, §8.3 and §6.10 carry the
 un-enrolled form. A new source value was rejected because it forces every spec
@@ -1922,6 +1937,5 @@ AT7 and AT25 (architecture threat model).
 - [NEEDS CLARIFICATION (MEDIUM): does the approval of BEP-105 need a rollout for unattended creations that hold a credential today, such as `scripts/session-e2e.sh`, which renders a demo project with grants, and any script or CI job that creates such a box? BEP-107 and BEP-108 refuse them with exit 2 until a rule or a default allows them. A runner can set `action_for_unspecified = "allow"`. The architecture states no transition.]
 - [NEEDS CLARIFICATION (MEDIUM): where does the organization's `[credential-rules]` table live (BEP-106)? The architecture puts it in the organization-level client configuration until an organization has a policy file of its own.]
 - [NEEDS CLARIFICATION (MEDIUM): which rule applies to an item when several rules of the client configuration match it (gominimal/arch#212)? BEP-095 and BEP-096 say `the rule that applies`.]
-- [NEEDS CLARIFICATION (MEDIUM): When does local repository narrowing land? The path is recorded, the §6.4 scoped-token endpoint against the local App under the embedded client secret (Gatehouse §14.4 item 7), and until it does the member is `full` breadth and the T28 residual is the signed-in account's manifest-capped reach for the reference's life.]
 - [NEEDS CLARIFICATION (MEDIUM): Does every intended client accept the sealed handle as its bearer unmodified? Claude Code with an OAuth token and MCP clients send `Authorization: Bearer <value>`, which BEP-032 substitutes, but a client that validates token shape before sending, or sends the credential in a header the rule does not name, needs the harness adapter ([gominimal/inbox#345](https://github.com/gominimal/inbox/issues/345)); unmeasured, a plan spike.]
 - [NEEDS CLARIFICATION (MEDIUM): How long is the root valid ([gominimal/arch#85](https://github.com/gominimal/arch/issues/85))? Its remaining validity at mint is the expiry of every sign-in reference and store handle (BEP-005, BEP-063), so it is the ceiling on a box's credentialed life and on the T28 window of a stolen reference, and the point at which a running box has to be re-created.]

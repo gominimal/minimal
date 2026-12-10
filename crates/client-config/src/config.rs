@@ -189,10 +189,9 @@ impl HostExposuresTable {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SecretsConfig {
-    /// When true, a GitHub grant that declares scopes narrower than
-    /// `full` is accepted on an un-enrolled host, which mints it
-    /// `full` (BEP-057). Read from the user and organization
-    /// configuration only, never from a project.
+    /// Has no effect. It accepted a whole-sign-in token for a GitHub
+    /// grant that named repositories, before the Box Egress Proxy narrowed
+    /// tokens. It is still read, so a `config.toml` that sets it loads.
     #[serde(default)]
     pub acknowledge_full_breadth_unenrolled: bool,
 }

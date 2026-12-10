@@ -4471,7 +4471,7 @@ const TYPED_DEV_PROJECT: &str = "[sessions.default]\n\
      lifetime = \"until_stopped\"\n\
      [sessions.dev.secrets.DEV_TOKEN]\n\
      source = \"broker\"\n\
-     scopes = [\"github:repo:read\"]\n\
+     scopes = [\"github:repo:acme/app:contents:ro\"]\n\
      [[sessions.dev.lifecycle_hooks]]\n\
      on_activate = { type = \"inline\", value = \"echo dev\" }\n";
 
@@ -7923,6 +7923,7 @@ mod mint_tests {
         GrantBox {
             box_id: BOX_ID.into(),
             grants: vec!["GH_TOKEN".into()],
+            narrowings: Default::default(),
             egress: vec![
                 "github.com".into(),
                 "api.github.com".into(),
@@ -8187,6 +8188,7 @@ mod mint_tests {
                 Some(&key),
                 Some(id),
                 &["GH_TOKEN".to_owned()],
+                &Default::default(),
                 &[],
                 None,
                 Some(sock_path.clone()),
@@ -8297,6 +8299,7 @@ mod mint_tests {
                 Some(&key),
                 Some(id),
                 &["GH_TOKEN".to_owned()],
+                &Default::default(),
                 &[],
                 None,
                 Some(sock_path.clone()),
@@ -8381,12 +8384,56 @@ mod mint_tests {
         assert_eq!(claims.iat, NOW);
         assert_eq!(claims.exp, ROOT_END);
         assert_eq!(claims.jti.len(), 32);
+        assert_eq!(claims.github, None);
         assert!(!opened.member.jws.contains("ghu_"));
 
         // A handle signed under a key the proxy never registered does not
         // verify.
         let other = bep::handle::ClientKeys::new();
         assert!(bep::handle::verify(&opened.member.jws, &other).is_err());
+    }
+
+    // BEP-057: a grant whose scopes name repositories is sealed `narrow`,
+    // and its signed handle names the owner, repositories and permissions.
+    #[test]
+    fn a_narrowed_grant_seals_a_narrow_member() {
+        let (sealing, identity) = proxy();
+        let served = serve();
+        let mut control = ControlClient::connect(&served.path).unwrap();
+        let key = ClientKey::generate().unwrap();
+        let narrowing = boxes::core::bep::github_scope::narrowing(&[
+            "github:repo:acme/app:workflows:rw".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        let mut grant_box = grant_box(Stance::OwnIp);
+        grant_box.narrowings = [("GH_TOKEN".to_owned(), narrowing.clone())].into();
+
+        let minted = mint_and_register(
+            &signed_in(),
+            &identity,
+            std::path::Path::new("identity.json"),
+            &mut control,
+            &key,
+            &grant_box,
+            NOW,
+        )
+        .unwrap();
+        let opened = bep::seal::open(
+            &sealing,
+            &minted[0].sealed,
+            &Binding {
+                box_id: BOX_HEX.into(),
+                host: sealing.public().kid(),
+                module: GITHUB.id.into(),
+                now: NOW + 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(opened.member.breadth, Breadth::Narrow);
+        let registered = served.clients.read().unwrap().clone();
+        let claims = bep::handle::verify(&opened.member.jws, &registered).unwrap();
+        assert_eq!(claims.github, Some(narrowing));
     }
 
     // BEP-005: an identity with no root validity end mints nothing, and

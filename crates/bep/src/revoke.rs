@@ -283,6 +283,7 @@ mod tests {
                 iat: NOW - 10,
                 exp: NOW + 3600,
                 jti: "jti-1".into(),
+                github: None,
             },
         );
         let sealed = seal::seal(

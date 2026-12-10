@@ -24,6 +24,7 @@
 //! boxes the control socket registers. The root certificate the start
 //! issued is the anchor of the CA that signs each leaf.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine as _;
 use bep::audit::{self, AuditLog};
 use bep::boxes::BoxRegistry;
 use bep::ca::{Ca, CaError, CaKey, RootCertificate, Union};
@@ -45,9 +47,10 @@ use bep::proxy::{self, Admission, AuditWriter, Proxy, StoreAuthorities, SystemRe
 use bep::publish::{Identity, PublishError, certificate_fingerprint};
 use bep::redeemer::{BoxRedeemer, Revocations, StoreRules};
 use bep::revoke;
-use bep::signin::{self, HostKeychain, Keychain, RefreshError, Refreshed, TokenEndpoint};
+use bep::signin::{self, HostKeychain, Keychain, Narrowed, RefreshError, Refreshed, TokenEndpoint};
 use bep::store;
 use clap::{Parser, Subcommand};
+use client_config::github_scope::Narrowing;
 use client_config::store_rules::StoreDenySet;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -1726,6 +1729,22 @@ impl GitHubTokenEndpoint {
     /// POST `body` to the token endpoint, and give the answer's status code
     /// and body.
     fn post(&self, body: &str) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
+        self.send(
+            self.host,
+            "POST /login/oauth/access_token HTTP/1.1\r\nAccept: application/json\r\nContent-Type: application/x-www-form-urlencoded",
+            body,
+        )
+    }
+
+    /// Send one request to `host`: `head` is its request line and headers
+    /// but `Host`, `Content-Length`, `User-Agent` and `Connection`, and
+    /// `body` its body. Give the answer's status code and body.
+    fn send(
+        &self,
+        host: &'static str,
+        head: &str,
+        body: &str,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>), String> {
         // One deadline for the whole exchange: the lookup, the connect, the
         // send and every read share TOKEN_TIMEOUT.
         let deadline = Instant::now() + TOKEN_TIMEOUT;
@@ -1738,40 +1757,39 @@ impl GitHubTokenEndpoint {
         // The system lookup has no timeout of its own, so it runs on a thread
         // that the exchange stops waiting for at the deadline.
         let (tx, rx) = std::sync::mpsc::channel();
-        let host = self.host;
         std::thread::Builder::new()
             .name("bep-token-dns".into())
             .spawn(move || {
                 let _ = tx.send((host, 443).to_socket_addrs().map(|mut a| a.next()));
             })
-            .map_err(|e| format!("{} was not looked up: {e}", self.host))?;
+            .map_err(|e| format!("{} was not looked up: {e}", host))?;
         let addr = rx
             .recv_timeout(remaining()?)
-            .map_err(|_| format!("{} did not resolve in time", self.host))?
-            .map_err(|e| format!("{} did not resolve: {e}", self.host))?
-            .ok_or_else(|| format!("{} did not resolve", self.host))?;
+            .map_err(|error| format!("{host} did not resolve in time: {error}"))?
+            .map_err(|e| format!("{} did not resolve: {e}", host))?
+            .ok_or_else(|| format!("{} did not resolve", host))?;
         let tcp = TcpStream::connect_timeout(&addr, remaining()?)
-            .map_err(|e| format!("{} was not reached: {e}", self.host))?;
+            .map_err(|e| format!("{} was not reached: {e}", host))?;
         // The TLS handshake reads during the send, so both timeouts are set.
         let left = remaining()?;
         tcp.set_read_timeout(Some(left))
             .and_then(|()| tcp.set_write_timeout(Some(left)))
             .map_err(|e| e.to_string())?;
-        let name = rustls::pki_types::ServerName::try_from(self.host)
+        let name = rustls::pki_types::ServerName::try_from(host)
             .map_err(|e| e.to_string())?
             .to_owned();
         let conn = rustls::ClientConnection::new(Arc::clone(&self.config), name)
             .map_err(|e| e.to_string())?;
         let mut tls = rustls::StreamOwned::new(conn, tcp);
         let request = Zeroizing::new(format!(
-            "POST /login/oauth/access_token HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nUser-Agent: bep/{}\r\nConnection: close\r\n\r\n{body}",
-            self.host,
+            "{head}\r\nHost: {}\r\nContent-Length: {}\r\nUser-Agent: bep/{}\r\nConnection: close\r\n\r\n{body}",
+            host,
             body.len(),
             env!("CARGO_PKG_VERSION"),
         ));
         tls.write_all(request.as_bytes())
             .and_then(|()| tls.flush())
-            .map_err(|e| format!("the renewal was not sent: {e}"))?;
+            .map_err(|e| format!("the request was not sent: {e}"))?;
         let mut reply = Zeroizing::new(Vec::new());
         let mut chunk = Zeroizing::new([0u8; 4096]);
         loop {
@@ -1860,6 +1878,126 @@ impl TokenEndpoint for GitHubTokenEndpoint {
         let body = self.refresh_body(flow, refresh_token)?;
         self.exchange(&body)
     }
+
+    fn narrow(&self, token: &str, narrowing: &Narrowing) -> Result<Narrowed, RefreshError> {
+        let Some(secret) = &self.client_secret else {
+            return Err(RefreshError::Failed(
+                "a token is narrowed under the App's client secret, and this build has none".into(),
+            ));
+        };
+        let basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("{GITHUB_APP_CLIENT_ID}:{}", secret.as_str()));
+        let head = Zeroizing::new(format!(
+            "POST /applications/{GITHUB_APP_CLIENT_ID}/token/scoped HTTP/1.1\r\nAuthorization: Basic {basic}\r\nAccept: application/vnd.github+json\r\nContent-Type: application/json"
+        ));
+        let body = Zeroizing::new(scoped_body(token, narrowing));
+        let (status, reply) = self
+            .send(GITHUB_API_HOST, &head, &body)
+            .map_err(RefreshError::Failed)?;
+        read_scoped_reply(status, &reply, narrowing)
+    }
+}
+
+/// The host of GitHub's REST API, which narrows a token.
+const GITHUB_API_HOST: &str = "api.github.com";
+
+/// The JSON body that asks GitHub to narrow `token` to `narrowing`.
+fn scoped_body(token: &str, narrowing: &Narrowing) -> String {
+    let permissions: serde_json::Map<String, serde_json::Value> = narrowing
+        .permissions
+        .iter()
+        .map(|(permission, access)| (permission.clone(), access.as_str().into()))
+        .collect();
+    serde_json::json!({
+        "access_token": token,
+        "target": narrowing.owner,
+        "repositories": narrowing.repositories,
+        "permissions": permissions,
+    })
+    .to_string()
+}
+
+/// The narrowed token in GitHub's answer `reply` with status `status`. The
+/// answer must grant a selection of repositories and exactly `narrowing`'s
+/// permissions. GitHub's answer names no repositories, so the repositories
+/// are not compared.
+fn read_scoped_reply(
+    status: u16,
+    reply: &[u8],
+    narrowing: &Narrowing,
+) -> Result<Narrowed, RefreshError> {
+    #[derive(serde::Deserialize)]
+    struct Installation {
+        permissions: BTreeMap<String, String>,
+        repository_selection: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        token: String,
+        expires_at: Option<String>,
+        installation: Option<Installation>,
+    }
+    if status != 200 {
+        return Err(RefreshError::Refused(format!(
+            "GitHub answered {status} to the narrowing"
+        )));
+    }
+    #[expect(clippy::map_err_ignore, reason = "the parse error can quote the token")]
+    let mut parsed: Reply = serde_json::from_slice(reply).map_err(|_| {
+        RefreshError::Failed("GitHub answered the narrowing with a body that is not a token".into())
+    })?;
+    let token = std::mem::take(&mut parsed.token);
+    let narrowed = Narrowed {
+        token,
+        expires_at: parsed.expires_at.as_deref().and_then(utc_seconds),
+    };
+    let asked: BTreeMap<String, String> = narrowing
+        .permissions
+        .iter()
+        .map(|(permission, access)| (permission.clone(), access.as_str().to_owned()))
+        .collect();
+    match parsed.installation {
+        Some(installation)
+            if installation.repository_selection == "selected"
+                && installation.permissions == asked =>
+        {
+            Ok(narrowed)
+        }
+        _ => Err(RefreshError::Failed(
+            "GitHub granted other permissions or repositories than the narrowing asked for".into(),
+        )),
+    }
+}
+
+/// `text`, an RFC 3339 time in UTC such as `2026-12-10T18:00:00Z`, in
+/// seconds since the Unix epoch. `None` for any other form.
+fn utc_seconds(text: &str) -> Option<u64> {
+    let (date, clock) = text.strip_suffix('Z')?.split_once('T')?;
+    let mut date = date.split('-').map(str::parse::<u32>);
+    let mut clock = clock.split(':').map(str::parse::<u8>);
+    let (Some(Ok(year)), Some(Ok(month)), Some(Ok(day)), None) =
+        (date.next(), date.next(), date.next(), date.next())
+    else {
+        return None;
+    };
+    let (Some(Ok(hour)), Some(Ok(minute)), Some(Ok(second)), None) =
+        (clock.next(), clock.next(), clock.next(), clock.next())
+    else {
+        return None;
+    };
+    let date = time::Date::from_calendar_date(
+        i32::try_from(year).ok()?,
+        time::Month::try_from(u8::try_from(month).ok()?).ok()?,
+        u8::try_from(day).ok()?,
+    )
+    .ok()?;
+    let clock = time::Time::from_hms(hour, minute, second).ok()?;
+    u64::try_from(
+        time::PrimitiveDateTime::new(date, clock)
+            .assume_utc()
+            .unix_timestamp(),
+    )
+    .ok()
 }
 
 impl GitHubTokenEndpoint {
@@ -1979,7 +2117,6 @@ fn identity_path(args: &Args) -> Result<PathBuf, &'static str> {
 #[cfg(test)]
 mod tests {
 
-    use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use bep::audit::Decision;
     use bep::boxes::Stance;
@@ -2633,6 +2770,7 @@ mod tests {
                 iat: now,
                 exp: now + 3600,
                 jti: "jti".into(),
+                github: None,
             },
         );
         let sealed = seal::seal(
@@ -2741,6 +2879,7 @@ mod tests {
                     iat: now,
                     exp: now + 3600,
                     jti: format!("jti-{box_id}"),
+                    github: None,
                 },
             );
             seal::seal(
@@ -2883,6 +3022,7 @@ mod tests {
                 iat: now,
                 exp: now + 3600,
                 jti: format!("jti-{id}"),
+                github: None,
             },
         );
         seal::seal(
@@ -4284,5 +4424,81 @@ mod tests {
         assert_ne!(replaced[0], first[0]);
         assert_eq!(replaced[1..], first[1..]);
         assert_eq!(count_items(), 3);
+    }
+
+    fn acme_app() -> Narrowing {
+        client_config::github_scope::narrowing(&[
+            "github:repo:acme/app:contents:ro".to_owned(),
+            "github:repo:acme/app:workflows:rw".to_owned(),
+        ])
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn the_scoped_body_names_the_owner_repositories_and_permissions() {
+        let body: serde_json::Value =
+            serde_json::from_str(&scoped_body("ghu_t", &acme_app())).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "access_token": "ghu_t",
+                "target": "acme",
+                "repositories": ["app"],
+                "permissions": {"contents": "read", "metadata": "read", "workflows": "write"},
+            })
+        );
+    }
+
+    fn reply(selection: &str, permissions: &serde_json::Value) -> Vec<u8> {
+        serde_json::json!({
+            "token": "ghu_narrowed",
+            "expires_at": "2026-12-10T18:00:00Z",
+            "installation": {
+                "permissions": permissions,
+                "repository_selection": selection,
+            },
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_scoped_reply_is_taken_only_with_exactly_the_permissions_asked() {
+        let asked =
+            serde_json::json!({"contents": "read", "metadata": "read", "workflows": "write"});
+        let narrowed = read_scoped_reply(200, &reply("selected", &asked), &acme_app()).unwrap();
+        assert_eq!(narrowed.token, "ghu_narrowed");
+        assert_eq!(narrowed.expires_at, Some(1_796_925_600));
+
+        let fewer = serde_json::json!({"contents": "read", "metadata": "read"});
+        read_scoped_reply(200, &reply("selected", &fewer), &acme_app()).unwrap_err();
+        let wider =
+            serde_json::json!({"contents": "write", "metadata": "read", "workflows": "write"});
+        read_scoped_reply(200, &reply("selected", &wider), &acme_app()).unwrap_err();
+        read_scoped_reply(200, &reply("all", &asked), &acme_app()).unwrap_err();
+        assert!(matches!(
+            read_scoped_reply(422, b"{}", &acme_app()),
+            Err(RefreshError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn utc_seconds_reads_only_a_utc_rfc_3339_time() {
+        assert_eq!(utc_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(utc_seconds("2026-12-10T18:00:00Z"), Some(1_796_925_600));
+        assert_eq!(utc_seconds("2026-12-10T18:00:00+01:00"), None);
+        assert_eq!(utc_seconds("2026-13-10T18:00:00Z"), None);
+        assert_eq!(utc_seconds("soon"), None);
+    }
+
+    #[test]
+    fn narrowing_needs_the_client_secret() {
+        let roots = rustls::RootCertStore::empty();
+        let endpoint = GitHubTokenEndpoint::with_secret(roots, None).unwrap();
+        assert!(matches!(
+            endpoint.narrow("ghu_t", &acme_app()),
+            Err(RefreshError::Failed(_))
+        ));
     }
 }
