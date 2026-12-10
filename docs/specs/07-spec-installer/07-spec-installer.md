@@ -1294,8 +1294,8 @@ installed `min` lists, with its state and its project. A box without a name
 shows its short id. It then lists each tree that exists. The box list comes
 from `min box list --all`. That command starts the daemon of the host it
 selects, and on the VM provider that boots a VM. So the purge lists boxes
-only while every local host runs. When a local host has stopped, one line
-names that host. When the installed `min` fails to list the boxes, one line says
+only while every local host runs. When a local host is not running, one
+line names that host. When the installed `min` fails to list the boxes, one line says
 so. The trees follow either line. The purge deletes exactly the trees that
 it listed. It then asks on the terminal. `--yes` answers yes and asks
 nothing. With no terminal and no `--yes`, it refuses with exit 1 and names
