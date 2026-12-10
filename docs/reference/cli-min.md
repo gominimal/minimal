@@ -1304,13 +1304,14 @@ one that `min host stop` leaves behind too.
 these host files remain.
 
 When the installer finishes on a terminal and the host lacks a step, its
-closing card lists what is missing and asks whether to run
-`min finalize-install` now. Before the question it names
-`min finalize-install --show --script`, which prints the script the step runs
-as root, so you can read it before sudo asks for your password. The default
-is yes. It does not ask on a host that needs nothing. If you decline, it names
-`min finalize-install` as the way to finish later. Without a terminal it asks
-nothing and prints the one line that runs the script with sudo.
+closing card lists the missing parts. Then it offers to run
+`min finalize-install`, with yes as the default. Before that question, it
+names `min finalize-install --show --script`. That command prints the script
+that the step runs as root. Read the script there before sudo asks for your
+password. A host that needs nothing skips the question. If you answer no, the
+card names `min finalize-install` as the way to finish later. Without a
+terminal, the card prints the one line that runs the script with sudo, in
+place of the question.
 
 ### `host show`
 

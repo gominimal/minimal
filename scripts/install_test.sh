@@ -283,6 +283,11 @@ case "${1:-}" in
                     printf 'local0           local          stopped\n'
                 fi
                 printf 'box0             local-box      running\n'
+                # $HOME/hostlist.vm_stopped: a second local host, the VM
+                # provider's, is stopped.
+                if [ -f "$HOME/hostlist.vm_stopped" ]; then
+                    printf 'local-minvmd0    local-minvmd   stopped\n'
+                fi
                 printf 'note: a stand-in note line after the rows\n'
                 # $HOME/hostlist.unlisted: the named VMs of a VM host could
                 # not be read, and the listing leaves them out.
@@ -1584,7 +1589,7 @@ finalize-install" "$(cat "$HF1/finalize.calls")" \
     PLAT_S=Linux; PLAT_M=x86_64
     check 0 "$rc" "darwin: an install that offers the step exits 0"
     want_ok "darwin: the names item is shown" \
-        grep -qxF "  Needs setup: DNS names for boxes (<box>.min.internal) in every program on this machine" "$OUT"
+        grep -qxF "  Box names (<box>.min.internal) need a one-time setup." "$OUT"
     want_ok "darwin: the offer is made" grep -qF "$fi_prompt" "$OUT"
     want_ok "darwin: Enter runs the step" grep -qx "finalize-install" "$HF3/finalize.calls"
 
@@ -1684,13 +1689,14 @@ case_installer_does_not_prompt_on_a_finished_host() {
     run fi_waiting "$HF8"
     TTY_FILE=
     check 0 "$rc" "a waiting host exits 0"
-    want_ok "a waiting host sees the real waiting line" \
-        grep -qF "  DNS names for boxes (<box>.min.internal) in every program on this machine — waiting on a daemon" "$OUT"
+    want_ok "a waiting host is told box names need one more step" \
+        grep -qxF "  Box names (<box>.min.internal) need one more step." "$OUT"
+    want_err "the card names no daemon" grep -qi "daemon" "$OUT"
     want_err "a waiting item is not called a missing one" grep -qF "Needs setup" "$OUT"
     want_err "a waiting host is not asked" grep -qF "$fi_prompt" "$OUT"
     want_err "a waiting host gets no pointer" grep -qF "$fi_route" "$OUT"
-    want_ok "a waiting host is told when to come back" \
-        grep -qF "after your first \`min\`, run \`$(fi_min "$HF8") finalize-install\`" "$OUT"
+    want_ok "a waiting host is told the step to take, as a -> line" \
+        grep -qxF "    -> after your first min, run $(fi_min "$HF8") finalize-install" "$OUT"
     check "$fi_probe" "$(cat "$HF8/finalize.calls")" "a waiting host runs only the probe"
     want_card_last "the card follows the waiting note (R10.4)"
 
@@ -1730,7 +1736,8 @@ case_installer_offers_finalize_install_for_a_stale_answerer() {
     # runs `min finalize-install`, which replaces the copy.
     fi_stale_line="DNS names for boxes (<box>.min.internal) in every program on this machine"
     fi_stale_fact="the installed DNS service runs a different minzoned than the one this version of Minimal ships; this step replaces it with this machine's own copy"
-    fi_stale_named="Minimal's DNS service on this machine runs a different minzoned than this release ships."
+    fi_stale_named="  Box names (<box>.min.internal) need a one-time update."
+    fi_stale_why="    Your DNS helper comes from another Minimal release."
     fi_stale_summary() {
         printf '%s:\n  ✗ %s\n      today: %s\n      this step: %s\n' "$fi_status" \
             "$fi_stale_line" "$fi_stale_fact" \
@@ -1755,8 +1762,9 @@ case_installer_offers_finalize_install_for_a_stale_answerer() {
     run fi_stale "$HF10"
     TTY_FILE=
     check 0 "$rc" "an install over a stale DNS service exits 0"
-    want_ok "the stale copy is shown as the probe reports it" grep -qF "$fi_stale_fact" "$OUT"
-    want_ok "the stale copy is named" grep -qF "$fi_stale_named" "$OUT"
+    want_err "the card does not repeat the probe's facts for box names" grep -qF "$fi_stale_fact" "$OUT"
+    want_ok "the stale copy is named as an update" grep -qxF "$fi_stale_named" "$OUT"
+    want_ok "the reason is a sentence of its own" grep -qxF "$fi_stale_why" "$OUT"
     want_err "no line tells the user to run the step the question offers (#4003)" \
         grep -qF "To replace it" "$OUT"
     want_ok "the installer offers the step, by name" \
@@ -1772,7 +1780,8 @@ finalize-install" "$(cat "$HF10/finalize.calls")" \
     fi_stale_summary "$HF13"
     run fi_stale_no_copy "$HF13"
     check 0 "$rc" "a stale copy with a script that carries no copy exits 0"
-    want_ok "the summary is shown" grep -qF "$fi_stale_fact" "$OUT"
+    want_ok "the item is shown as a setup" \
+        grep -qxF "  Box names (<box>.min.internal) need a one-time setup." "$OUT"
     want_err "no replace line without the copy" grep -qF "$fi_stale_named" "$OUT"
     want_err "no replace command without the copy" grep -qF "To replace it" "$OUT"
 
@@ -1787,7 +1796,7 @@ finalize-install" "$(cat "$HF10/finalize.calls")" \
     TTY_FILE=
     check 0 "$rc" "a waiting host with a stale copy exits 0"
     want_ok "the come-back note is kept" \
-        grep -qF "Box names finish once a daemon runs: after your first \`min\`, run \`$(fi_min "$HF11") finalize-install\`." "$OUT"
+        grep -qxF "    -> after your first min, run $(fi_min "$HF11") finalize-install" "$OUT"
     want_err "no replace line while waiting" grep -qF "$fi_stale_named" "$OUT"
     want_err "no replace command while waiting" grep -qF "To replace it" "$OUT"
     check "$fi_probe" "$(cat "$HF11/finalize.calls")" "a waiting host with a stale copy runs only the probe"
@@ -4001,7 +4010,7 @@ case_uninstall() {
         grep -qxF "there is no terminal to confirm on; run again with --yes to delete them." "$OUT"
     want_ok "purge: the refusal says nothing was removed (R8.2)" grep -q "aborted: nothing was removed" "$OUT"
     want_ok "purge: it says it deletes every box, and why it cannot name them (R8.2, #4181)" \
-        grep -qxF -- "--purge deletes every box and its files. This run cannot name them: no Minimal daemon is running." "$OUT"
+        grep -qxF -- "--purge deletes every box and its files. This run cannot name them while Minimal is stopped." "$OUT"
     want_ok "purge: the trees follow the boxes (R8.2)" grep -qxF "It also deletes these directories:" "$OUT"
     want_ok "purge: it lists the state tree (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
     want_ok "purge: a refusal keeps min (R8.2)" test -e "$HP1/bin/min"
@@ -4052,9 +4061,73 @@ case_uninstall() {
     run p1b_fail "$HP1B" --uninstall --purge
     TTY_FILE=
     want_ok "purge: a listing that fails is one line (#4181)" \
-        grep -qxF -- "--purge deletes every box and its files. This run cannot name them: the installed min could not list them." "$OUT"
+        grep -qxF -- "--purge deletes every box and its files. The installed min could not list them." "$OUT"
     want_ok "purge: the trees still follow a failed listing (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
     rm -f "$HP1B/boxlist.fail"
+
+    # A box with no name is listed by its short id, the first 8 characters
+    # of its id, as min shows it.
+    {
+        printf '[\n'
+        printf '  {\n    "id": "0199e0a0-0000-7000-8000-000000000001",\n    "name": "web",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "running"\n  },\n' "$HP1B"
+        printf '  {\n    "id": "0199e0b1-0000-7000-8000-000000000002",\n    "name": null,\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "stopped"\n  }\n' "$HP1B"
+        printf ']\n'
+    } >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_unnamed "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a box with no name is listed by its short id (#4181)" \
+        grep -qxF "      0199e0b1  stopped  proj" "$OUT"
+    want_ok "purge: the named box is still listed (#4181)" grep -qxF "      web       running  proj" "$OUT"
+
+    # Only unnamed boxes: each is listed, and the question never says there
+    # are none.
+    {
+        printf '[\n'
+        printf '  {\n    "id": "0199e0c2-0000-7000-8000-000000000003",\n    "name": "",\n    "project": "%s/notes",\n    "project_name": null,\n    "state": "exited"\n  }\n' "$HP1B"
+        printf ']\n'
+    } >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_only_unnamed "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: an only box with no name is listed (#4181)" \
+        grep -qxF "      0199e0c2  exited  ~/notes" "$OUT"
+    want_err "purge: it never says there are no boxes while boxes exist (#4181)" \
+        grep -q "There are no boxes" "$OUT"
+
+    # A listing whose layout the installer cannot read is a failed listing,
+    # never "There are no boxes".
+    printf '[{"id":"0199e0d3","name":null,"state":"running"}]\n' >"$HP1B/boxlist.json"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_compact "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: an unreadable listing is a failed one (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. The installed min could not list them." "$OUT"
+    want_err "purge: an unreadable listing never says there are no boxes (#4181)" \
+        grep -q "There are no boxes" "$OUT"
+
+    # min box list starts the host it selects when that host is stopped (a
+    # VM boot on the VM provider). With any local host stopped, the purge
+    # does not list, and says which host is stopped.
+    : >"$HP1B/hostlist.vm_stopped"
+    printf '[\n]\n' >"$HP1B/boxlist.json"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_vm_stopped "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a stopped host skips the listing, with one line (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. This run cannot name them while local-minvmd0 is stopped." "$OUT"
+    want_err "purge: a stopped host is never started by a listing (#4181)" grep -q " box$" "$HP1B/min.calls"
+    want_ok "purge: the trees follow (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    rm -f "$HP1B/hostlist.vm_stopped"
+
+    # An empty listing with every host up says there are no boxes.
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_empty "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: an empty listing says there are no boxes (R8.2)" \
+        grep -qxF -- "--purge deletes every box and its files. There are no boxes." "$OUT"
+    rm -f "$HP1B/boxlist.json"
     want_ok "purge: a no keeps the box state (R8.2)" \
         test -f "$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
     want_ok "purge: a no keeps min (R8.2)" test -e "$HP1/bin/min"

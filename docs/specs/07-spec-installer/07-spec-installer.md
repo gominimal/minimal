@@ -118,17 +118,17 @@ before use; a value containing any other character exits with an error. Install
 mode's one option, `--force-stop` (R5.5), is recognized wherever it appears in
 the arguments and removed from them before the target is read, so the target
 stays the sole positional on either side of the flag. `--version` (R2.5) is
-removed the same way, together with its value, and so are
-`--skip-state-archive` (R5.7) and `-v`/`--verbose` (R10.2).
+removed the same way, together with its value. The script also removes
+`--skip-state-archive` (R5.7) and `-v`/`--verbose` (R10.2) this way.
 
-**R2.1a**, **Help and usage errors.** `-h` or `--help`, in either mode and
-wherever it appears, prints the options of both modes on stdout and exits 0,
-before any fetch. Any other argument that starts with `-` and that the mode
-does not take is a usage error: the script names the option and how to list
-the options, fetches nothing, and exits 2. A `--uninstall` that is not the
-first argument is a usage error that says it must come first. Before this
-rule, the target charset let `--help` through, and the script fetched a
-release by that name.
+**R2.1a**, **Help and usage errors.** `-h` or `--help` prints the options of
+both modes on stdout and exits 0. It works in either mode and in any place
+among the arguments, and the script fetches nothing first. Any other argument
+that starts with `-` is a usage error when the mode lacks that option. The
+script then names the option and `--help`, fetches nothing, and exits 2. A
+`--uninstall` after another argument is a usage error too. Its message says
+that `--uninstall` goes first. Before this rule, the target charset let
+`--help` through, and the script fetched a release by that name.
 
 **R2.2**, The script fetches `<BUCKET>/<target>` to get a version string.
 The result is validated against `^[A-Za-z0-9._-]+$` (command substitution having
@@ -790,10 +790,10 @@ user-level completion dir:
 All three are written regardless of `$SHELL` (covers shell switching), each
 recorded in the install record like the init files. The whole step is
 **best-effort, warning-not-error**: the binaries are already correctly
-installed, and completions regenerate on the next run. The closing card
-(R10.4) says in one line which shells are ready and what each other shell
-lacks. The binary's own warnings and notes, and the notices below, print
-with `-v` only. Specifically:
+installed, and completions regenerate on the next run. One line of the
+closing card (R10.4) names the shells that are ready. The same line says what
+each other shell lacks. The binary's own warnings and notes print with `-v`
+only, and so do the notices below. Specifically:
 
 - an unwritable completion dir (these are shared, user-owned locations that can
   pre-exist unwritable, e.g. a root-owned `~/.config/fish/completions`) is
@@ -933,27 +933,28 @@ worth a regression test.
 
 The closing card's status marks follow the CLI's output rules
 (`docs/reference/cli-output.md`, rule 7). A mark prints only when stderr is a
-terminal and the glyph axis is on. It is a green `✓`, a red `✗` or a yellow
-`!`, and its colour needs the attribute axis too, so `NO_COLOR` and
-`TERM=dumb` keep the mark and drop the colour. Piped or redirected, the card
-keeps the same words with no mark, so each line says on its own what holds.
-Apart from the marks, the installer uses attributes only, like the CLI's
+terminal and the glyph axis is on. The marks are a green `✓`, a red `✗` and a
+yellow `!`. The colour of a mark needs the attribute axis too. So `NO_COLOR`
+and `TERM=dumb` keep the mark and drop the colour. A piped or redirected card
+keeps the same words and drops the mark. Each line therefore says on its own
+what holds. Apart from the marks, the installer uses attributes only, like the CLI's
 prompt theme (`crates/minimal/src/theme.rs`) and the website.
 
 **R10.2**, **Component table.** With `-v`, the component loop prints one row
-per component: the component name in a fixed column, a verb (`downloading`,
-`installed`, `current`, `linked`, `kept`, `removed`, …), and an optional
-detail (a size, a `$HOME`-relative path), and the run prints the target line
-above the table and the install record's path below it. On a terminal the
-in-progress row is rewritten in place, so a slow download narrates itself and
-still leaves one line behind; otherwise the two halves are consecutive lines,
-which is what a log wants. Without `-v`, a terminal with the attribute axis on
-shows one progress line instead, rewritten in place as each component is
-checked and cleared when the loop ends, and a pipe or a file gets no line per
-component. Either way the closing card's first line (R10.4) sums the run up.
-Anything printed while a row or the progress line is open (a warning, the
-R5.5 prompt, a fatal error) closes it first, so no message lands mid-line.
-Uninstall prints the same table, with or without `-v`.
+per component. A row holds the component name in a fixed column, a verb
+(`downloading`, `installed`, `current`, `linked`, `kept`, `removed`, …), and
+an optional detail (a size, a `$HOME`-relative path). The target line prints
+above the table, and the path of the install record prints below it. On a
+terminal the installer writes the in-progress row over itself. A slow
+download thus narrates itself and still leaves one line behind. Elsewhere the
+two halves are consecutive lines, which suit a log. Without `-v`, a terminal
+with the attribute axis on shows one progress line. The installer writes it
+over itself for each component and clears it when the loop ends. A pipe or a
+file gets no line for each component. Either way the first line of the
+closing card (R10.4) sums up the run. Output while a row or the progress line
+is open closes that line first, so no message lands mid-line. That output is a
+warning, the R5.5 prompt or a fatal error. Uninstall prints the same table,
+with or without `-v`.
 
 **R10.3**, **The mark.** A first install — no prior install record (R6.1) —
 opens with the Minimal mark, character-for-character the one in the README's
@@ -968,27 +969,31 @@ the wordmark line alone rather than on nothing.
 **R10.4**, **The closing card.** Every **successful install** ends on a card
 naming the first commands to run. It is the last output of the run, after every
 bookkeeping note (shell integration, the R6.2 PATH advisory, the AppArmor
-advisory), because a finished installer that ends on a filesystem path leaves
-a new user with no next step. The card names the version it installed. Under
-the version, each line prints only when its fact holds: how long the run took
-with how many files it changed and how many were already current, the rc file
-the run added a line to or updated (R9.2), the shell completions (R9.3), and
-the parts of the host `min finalize-install` still has to set up, with the
-offer to run it. When the resolved `bin` directory is not on `$PATH` in this
-session, the R6.2 advisory is carried **inside** the card, above the commands:
-the rc hook only takes effect in new shells, so those commands would not
-resolve in this one, and saying so is part of the next step rather than a
-footnote after it. A first install names `min init` and `min`. Any other run
-names `min ls` and `min`. The card ends with the update check's disclosure
-(R6.1b), which says only what the installed version's check does. No card on
-a failed install, and none in uninstall mode.
+advisory). An installer that ends on a filesystem path leaves a new user
+without a next step. The card names the version it installed. Under the
+version, each line prints only when its fact holds:
+
+- the time the run took, with the count of changed and current files;
+- the rc file that the run added a line to or updated (R9.2);
+- the shell completions (R9.3);
+- each part of the host that `min finalize-install` still has to set up,
+  and the offer to run it.
+
+When the resolved `bin` directory is off `$PATH` in this session, the card
+carries the R6.2 advisory **inside**, above the commands. The rc hook takes
+effect only in new shells. Those commands fail to resolve in this one, so the
+advisory belongs to the next step. A first install names `min init` and
+`min`. Any other run names `min ls` and `min`. The card ends with the update
+check's disclosure (R6.1b). The disclosure states only what the check of the
+installed version does. A failed install prints no card, and uninstall mode
+prints none either.
 
 **R10.5**, **The card after an upgrade from 0.7.** When R5.7 finds a 0.7
 `min` on disk, the closing card shall also say that Minimal keeps the boxes
-from that 0.7 release, and its next commands name `min ls`, which lists them.
-When R5.7 made a copy, the same line says where the copy is. The line prints
-with `--skip-state-archive` too, without a copy. An install that is not an
-upgrade from 0.7 prints no such line.
+from that 0.7 release. Its next commands name `min ls`, which lists them.
+When R5.7 made a copy, the same line names the place of the copy. The line
+prints with `--skip-state-archive` too, without a copy. Only an upgrade from
+0.7 prints the line.
 
 **Proof artifacts**:
 
@@ -1001,22 +1006,22 @@ upgrade from 0.7 prints no such line.
   note before it.
 - **Test** (R10.4): a failed install (checksum mismatch) prints no card.
 - **Test** (R10.5, `case_state_archive_on_upgrade_from_0_7`): an upgrade from
-  0.7.3 says the boxes are kept, with the place of the copy, names `min ls`
-  and not `min init`, and the card is still the last block. An upgrade
-  within 0.8 says nothing about kept boxes.
-- **Test** (R10.2, R10.4, `case_install`): without `-v` a fresh install
-  prints no component row and no record path, and sums the run up in one
-  card line. A pipe gets no status mark. `-v` prints the table, the target
-  and the record path, and the card still closes the run.
-- **Test** (R2.1a, `case_help_and_usage_errors`): `--help` and `-h`, in
-  either mode, print the usage on stdout, exit 0 and fetch nothing. An
-  unknown option, in either mode, and a misplaced `--uninstall`, exit 2 and
-  fetch nothing.
-- **Not automated**: the terminal-only behaviors — attributes, the status
+  0.7.3 says the boxes stay, with the place of the copy. It names `min ls`
+  in place of `min init`, and the card is still the last block. An upgrade
+  within 0.8 prints no line about kept boxes.
+- **Test** (R10.2, R10.4, `case_install`): without `-v`, a fresh install
+  prints the summary line of the card in place of the component rows and
+  the record path. A pipe gets no status mark. `-v` prints the table, the
+  target and the record path, and the card still closes the run.
+- **Test** (R2.1a, `case_help_and_usage_errors`): `--help` and `-h` print
+  the usage on stdout and exit 0 in either mode, with no fetch. An unknown
+  option in either mode exits 2 with no fetch. A misplaced `--uninstall`
+  does the same.
+- **Not automated**: the harness always redirects its output, so it never
+  sees the terminal-only behaviors. These are the attributes, the status
   marks and their colour, the progress line, the in-place row rewrite, and
-  the mark (R10.1–R10.3) — are unreachable from the harness, whose output is
-  always redirected. They are verified by eye against a mock bucket before
-  release, not by CI.
+  the mark (R10.1–R10.3). A person checks them against a mock bucket before
+  release.
 
 ## Non-Goals
 
@@ -1282,15 +1287,18 @@ empty-`rmdir` of R8.1, and never removes individual files outside those
 
 The state tree holds every box and its files, so `--purge` asks first. It
 asks before it stops a daemon or removes a file. It says that it deletes
-every box and its files, and names each box the installed `min` lists, with
-its state and its project, before it lists each tree that exists. The list
-comes from `min box list --all` only while a daemon runs, because the listing
-would otherwise start one. When the boxes cannot be listed (no daemon runs, or
-the `min` cannot list them), it says so in one line, and the trees still
-follow. The purge deletes exactly the trees that it listed. It then asks on
-the terminal. `--yes` answers yes and asks nothing. With no terminal and no
-`--yes`, it refuses with exit 1 and names `--yes`, and removes nothing. A "no"
-also removes nothing, says so, and exits 1. A real run prints each tree as it
+every box and its files. Before the trees, it names each box that the
+installed `min` lists, with its state and its project. A box without a name
+shows its short id. It then lists each tree that exists. The box list comes
+from `min box list --all`. That command starts the daemon of the host it
+selects, and on the VM provider that boots a VM. So the purge lists boxes
+only while every local host runs. When a host is stopped, one line names
+that host. When the installed `min` fails to list the boxes, one line says
+so. The trees follow either line. The purge deletes exactly the trees that
+it listed. It then asks on the terminal. `--yes` answers yes and asks
+nothing. With no terminal and no `--yes`, it refuses with exit 1 and names
+`--yes`, and removes nothing. A "no" also removes nothing. It prints
+`Nothing was removed.` and exits 1. A real run prints each tree as it
 removes it. A dry run (R8.3) asks nothing.
 
 A plain uninstall keeps the boxes. When it has to end live sessions, it
@@ -1343,10 +1351,11 @@ when one answers, and that it cannot tell when the check does not settle it.
   state tree, and keeps `min` and the box state. A "no" on the terminal keeps
   them too. A "yes" removes the trees and prints each one. `--yes` removes
   them without a question and still lists them. The trees that a purge
-  prints as removed are the trees that it listed. With a daemon running, the
-  question names each box with its state and project, before the trees; a
-  listing that fails is one line, and the trees still follow; a "no" says
-  nothing was removed. `--purge --dry-run` asks
+  prints as removed are the trees that it listed. With every host running,
+  the question names each box with its state and project, before the trees.
+  A box without a name shows its short id. A stopped host or a failed
+  listing gives one line, and the trees still follow. A "no" prints
+  `Nothing was removed.`. `--purge --dry-run` asks
   nothing. A plain uninstall over live sessions says that it keeps the
   boxes before it asks. A `--purge` run does not say it.
 

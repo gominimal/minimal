@@ -878,47 +878,67 @@ purge_trees() {
 
 # purge_box_rows — the boxes the installed `min` lists, one per line as
 # name, state and project in aligned columns, for the --purge question
-# (#4181). The project is its name, or its folder when it has none. The
-# listing is `min box list --all -o json`, whose objects open and close at
-# two spaces with one key per line at four. Fails, printing why on stdout,
-# when it cannot list them: with no daemon running (a listing would start
-# one, and on macOS boot a VM, only to show it), with a `min` that cannot
-# list them (one from before `min box list`), and with a listing that left
-# out a host that did not answer.
+# (#4181). A box with no name shows its short id, the first 8 characters,
+# as `min` does. The project is its name, or its folder when it has none.
+# The listing is `min box list --all -o json`, whose objects open and close
+# at two spaces with one key per line at four. Fails, printing why on
+# stdout as a sentence, when it cannot list them:
+#
+# - no daemon runs, or a local host is stopped: `min box list` starts the
+#   daemon of the host it selects (ensure_daemon in crates/minimal/src/cmd/
+#   boxes/list.rs), which on the VM provider boots a VM, only to show it.
+#   Other hosts are only probed, but the installer cannot tell which host
+#   `min` selects, so any stopped local host skips the listing;
+# - a `min` that cannot list them (one from before `min box list`);
+# - a listing that left out a host that did not answer;
+# - a listing whose layout this parser does not read, so that it never
+#   says there are no boxes while boxes exist.
 purge_box_rows() {
     if ! [ -x "$bindir/min" ]; then
-        echo "min is not installed"
+        echo "min is not installed."
         return 1
     fi
     case "$(daemon_state)" in
         running) ;;
-        stopped) echo "no Minimal daemon is running"; return 1 ;;
-        *) echo "the installed min could not list them"; return 1 ;;
+        stopped) echo "This run cannot name them while Minimal is stopped."; return 1 ;;
+        *) echo "The installed min could not list them."; return 1 ;;
     esac
+    if min_has_host_stop; then
+        _pb_stopped="$("$bindir/min" host list 2>/dev/null </dev/null \
+            | awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 == "stopped" { print $1; exit }')"
+        if [ -n "$_pb_stopped" ]; then
+            echo "This run cannot name them while $_pb_stopped is stopped."
+            return 1
+        fi
+    fi
     _pb_err="$(mktemp 2>/dev/null || mktemp -t minimal)" || {
-        echo "the installed min could not list them"
+        echo "The installed min could not list them."
         return 1
     }
     if ! _pb_json="$("$bindir/min" box list --all -o json 2>"$_pb_err" </dev/null)" \
         || grep -qF -e "$host_unreached_msg" "$_pb_err"; then
         rm -f "$_pb_err"
-        echo "the installed min could not list them"
+        echo "The installed min could not list them."
         return 1
     fi
     rm -f "$_pb_err"
-    printf '%s\n' "$_pb_json" | awk -v home="${HOME:-}" '
+    _pb_rows="$(printf '%s\n' "$_pb_json" | awk -v home="${HOME:-}" '
         function val(line) {
             sub(/^ *"[a-z_]*": */, "", line); sub(/,$/, "", line)
             if (line == "null") return ""
             sub(/^"/, "", line); sub(/"$/, "", line)
             return line
         }
-        /^  \{/ { name = ""; state = ""; pname = ""; path = "" }
+        /^  \{/ { name = ""; id = ""; state = ""; pname = ""; path = "" }
+        !/^[ \t]*[][]*[ \t]*$/ { content = 1 }
+        /^    "id": /           { id = val($0) }
         /^    "name": /         { name = val($0) }
         /^    "state": /        { state = val($0) }
         /^    "project_name": / { pname = val($0) }
         /^    "project": /      { path = val($0) }
         /^  \}/ {
+            objs++
+            if (name == "") name = substr(id, 1, 8)
             if (name == "") next
             proj = pname
             if (proj == "") {
@@ -930,10 +950,15 @@ purge_box_rows() {
             if (length(state) > w2) w2 = length(state)
         }
         END {
+            if ((content && objs == 0) || (objs > 0 && n == 0)) exit 1
             fmt = "%-" w1 "s  %-" w2 "s  %s\n"
             for (i = 1; i <= n; i++) printf fmt, c1[i], c2[i], c3[i]
         }
-    '
+    ')" || {
+        echo "The installed min could not list them."
+        return 1
+    }
+    [ -z "$_pb_rows" ] || printf '%s\n' "$_pb_rows"
 }
 
 # confirm_purge <trees> — --purge deletes every box and its files with the
@@ -958,7 +983,7 @@ confirm_purge() {
             say "--purge deletes every box and its files. There are no boxes."
         fi
     else
-        say "--purge deletes every box and its files. This run cannot name them: $_cp_boxes."
+        say "--purge deletes every box and its files. $_cp_boxes"
     fi
     say "It also deletes these directories:"
     printf '%s\n' "$_cp_trees" | while IFS= read -r _cp_d; do
@@ -3075,27 +3100,56 @@ answerer_copy_differs() {
     [ "$(sha256 "$_ac_shipped")" != "$(sha256 "$_ac_installed" 2>/dev/null)" ]
 }
 
-# fi_card_lines — the probe's summary on stdin, as card lines: the items
-# that are not done, each with its facts. The summary's heading and its ✓
-# lines are left out, because the card shows what is still to do. A ✗ line
-# keeps the probe's words: an item with a cause after " — " says what holds
-# it, and an item the step installs says it needs setup, so the line reads
-# the same with the mark (on a terminal) and without it (in a pipe). An item
-# waiting on a daemon, which every fresh install has, gets the yellow !, not
-# the red ✗: nothing is wrong yet.
+# The label `min finalize-install` gives the box-name item
+# (finalize_install.rs NAMES_LABEL). The card words that item itself.
+fi_names_label='DNS names for boxes (<box>.min.internal) in every program on this machine'
+
+# fi_card_lines <names-state> — the probe's summary on stdin, as card lines:
+# the items that are not done. The summary's heading and its ✓ lines are left
+# out, because the card shows what is still to do. One fact goes in each
+# sentence, so the line reads the same with the mark (on a terminal) and
+# without it (in a pipe).
+#
+# The box-name item gets the card's own words, one line for each state the
+# probe can report, and none of the probe's facts:
+#
+# - waiting (every fresh install: no daemon runs yet to say where its DNS
+#   service listens): the yellow !, as nothing is wrong yet, and the step to
+#   take after the first `min`, as rule 4's → line;
+# - missing, with <names-state> `stale` (this release ships another minzoned
+#   than the root-owned copy, see answerer_copy_differs): a one-time update;
+# - missing otherwise: a one-time setup;
+# - an item no script can fix keeps the probe's cause, like every other.
+#
+# Any other missing item says it needs setup, then the probe's facts.
 fi_card_lines() {
-    awk -v mark="$bad" -v wait="$note" '
+    awk -v mark="$bad" -v wait="$note" -v arrow="$arrow" -v names="$fi_names_label" \
+        -v fimin="$_fi_min" -v state="$1" '
         $0 == "install status on this machine:" { next }
-        /^  ✓ / { next }
+        /^  ✓ / { skip = 0; next }
         /^  ✗ / {
+            skip = 0
             item = substr($0, length("  ✗ ") + 1)
-            if (index(item, " — waiting on a daemon") > 0) print "  " wait item
-            else if (index(item, " — ") > 0) print "  " mark item
-            else print "  " mark "Needs setup: " item
+            if (index(item, names) == 1 && index(item, " — waiting on a daemon") > 0) {
+                print "  " wait "Box names (<box>.min.internal) need one more step."
+                print "    " arrow " after your first min, run " fimin " finalize-install"
+            } else if (index(item, " — ") > 0) {
+                print "  " mark item
+            } else if (item == names) {
+                skip = 1
+                if (state == "stale") {
+                    print "  " mark "Box names (<box>.min.internal) need a one-time update."
+                    print "    Your DNS helper comes from another Minimal release."
+                } else {
+                    print "  " mark "Box names (<box>.min.internal) need a one-time setup."
+                }
+            } else {
+                print "  " mark "Needs setup: " item
+            }
             next
         }
-        /^  / { print; next }
-        { print "  " $0 }
+        /^  / { if (!skip) print; next }
+        { skip = 0; print "  " $0 }
     '
 }
 
@@ -3103,7 +3157,11 @@ fi_card_lines() {
 # "✓ <item>: installed" lines with the mark of the card, and its closing lines
 # under them.
 fi_ran_lines() {
-    awk -v mark="$ok" '
+    awk -v mark="$ok" -v names="$fi_names_label" '
+        $0 == "  ✓ " names ": installed" {
+            print "  " mark "Box names (<box>.min.internal) work in every app on this machine."
+            next
+        }
         /^  ✓ / { print "  " mark substr($0, length("  ✓ ") + 1); next }
         /^ *$/ { next }
         { sub(/^ +/, ""); print "  " $0 }
@@ -3121,21 +3179,18 @@ offer_finalize_install() {
         *":$bindir:"*) _fi_min=min ;;
         *)             _fi_min="\"$bindir/min\"" ;;
     esac
+    # An upgrade that ships a new minzoned leaves the installed DNS service
+    # on the old copy. The card calls that an update only when the probe's
+    # script copies this release's minzoned, so the run the question offers
+    # replaces it.
+    _fi_names=missing
+    if [ -s "$_fi_script" ] && answerer_copy_differs && grep -qF "\"$_ac_source" "$_fi_script"; then
+        _fi_names=stale
+    fi
     # The probe's own warnings (a broken named VM it skipped) are not the
     # summary; the installer prints the status lines and nothing else.
-    grep -v '^warning: ' "$_fi_summary" | fi_card_lines >&2 || true
-    if ! [ -s "$_fi_script" ]; then
-        if grep -q 'waiting on a daemon' "$_fi_summary"; then
-            say "  Box names finish once a daemon runs: after your first \`min\`, run \`$_fi_min finalize-install\`."
-        fi
-        return 0
-    fi
-    # An upgrade that ships a new minzoned leaves the installed DNS service
-    # on the old copy. The line prints only when the probe's script copies
-    # this release's minzoned, so the run the question offers replaces it.
-    if answerer_copy_differs && grep -qF "\"$_ac_source" "$_fi_script"; then
-        say "      Minimal's DNS service on this machine runs a different minzoned than this release ships."
-    fi
+    grep -v '^warning: ' "$_fi_summary" | fi_card_lines "$_fi_names" >&2 || true
+    [ -s "$_fi_script" ] || return 0
     _fi_tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
     if (exec <"$_fi_tty") 2>/dev/null; then
         # The question names the command a yes runs, and how to read the
