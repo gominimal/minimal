@@ -313,6 +313,7 @@ fn every_daemon_connection_is_classified() {
             // `min host stop` stops the daemon, as `min stop` does: the
             // remedy the version check names, so it is never gated by it.
             "cmd/hosts.rs::cmd_host_stop = ungated",
+            "cmd/hosts.rs::host_facts = ungated",
             "cmd/hosts.rs::hostname_proxy_port = ungated",
             "cmd/hosts.rs::probe_host = ungated",
             "cmd/list.rs::cmd_bare = gated",
@@ -14836,8 +14837,12 @@ async fn box_address_and_json_output_end_to_end() {
         assert_eq!(exit, 0, "{transcript}");
         let shown = &runs.last().expect("the step ran").stdout;
         // gominimal/minimal#4006: the record opens with the box's name.
-        assert_eq!(shown.lines().next(), Some("web"), "{transcript}");
-        let line = format!("ID: {id}");
+        assert_eq!(
+            shown.lines().next(),
+            Some("web  session · running"),
+            "{transcript}"
+        );
+        let line = format!("ID {id}");
         assert!(
             shown
                 .lines()
