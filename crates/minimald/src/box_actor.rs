@@ -838,6 +838,16 @@ pub struct BoxActor {
     /// reads nothing first, drops it.
     relaunch_row_confirmed: bool,
 
+    /// BOX-245: whether the host in the slot holds a command on its terminal
+    /// at its program gate for the attach that launched it. Set by that
+    /// launch ([`Self::launch_host`]), which leaves the gate shut, and
+    /// cleared by every other launch and by the one release
+    /// ([`Self::release_held_program`]) that the attach, a later attach or
+    /// an exec sends. Only while it is set does an attach or an exec send the
+    /// host a release, so every other host sees no message it did not see
+    /// before.
+    program_held_for_attach: bool,
+
     /// The spec stored beside this box's record (BOX-068), as the first
     /// launch read it: `None` until then, `Some(None)` for a box filed with
     /// no spec. The actor keeps this hold and hands a clone to every
@@ -987,6 +997,8 @@ impl BoxActor {
             // No host yet, so none holds a row.
             slot_holds_row: false,
             relaunch_row_confirmed: false,
+            // No host yet, so none is held at its gate.
+            program_held_for_attach: false,
             // Read from the store by the first launch.
             held_spec: None,
             // No launch yet, so no loop to watch.
@@ -3557,6 +3569,39 @@ pub(crate) mod launch_record_seam {
             self.0.store(true, Ordering::SeqCst);
             Box::pin(async {})
         }
+    }
+}
+
+/// The test seam that counts, per session id, the releases the box actor
+/// sends a held command's host ([`BoxActor::release_held_program`],
+/// BOX-245). A test reads how many an attach or an exec sent: one for a
+/// command on the terminal that an attach launched, none for any other host.
+#[cfg(test)]
+pub(crate) mod held_release_seam {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use boxes::SessionId;
+
+    static SENT: Mutex<Option<HashMap<SessionId, usize>>> = Mutex::new(None);
+
+    /// Counts one release sent to the host of `id`.
+    pub(crate) fn note(id: SessionId) {
+        *SENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .entry(id)
+            .or_default() += 1;
+    }
+
+    /// The releases sent to the hosts of `id` so far.
+    pub(crate) fn sent(id: SessionId) -> usize {
+        SENT.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|sent| sent.get(&id).copied())
+            .unwrap_or(0)
     }
 }
 

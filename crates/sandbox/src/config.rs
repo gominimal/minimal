@@ -623,7 +623,7 @@ impl Config {
             // plain default here (not forced) so a user's composition var can
             // override it: the composed `env_vars` are applied further down and
             // win on key collision.
-            set("PS1", r"minimal:\w\$ ");
+            set("PS1", crate::SESSION_PS1);
             // Login-shell identity, mirroring what sshd/pam would set from
             // `/etc/passwd`. `USER`/`LOGNAME` track the configured username;
             // `SHELL` points at the session shell (the `bash` package installs
