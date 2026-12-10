@@ -334,28 +334,6 @@ impl SecretGrant {
             && self.scopes.iter().any(|scope| scope.starts_with("github:"))
     }
 
-    /// The `github:repo:*` scopes narrower than `full`: every one but
-    /// `github:repo:full`.
-    #[must_use]
-    pub fn narrow_scopes(&self) -> Vec<&str> {
-        self.scopes
-            .iter()
-            .map(String::as_str)
-            .filter(|scope| {
-                scope
-                    .strip_prefix("github:repo:")
-                    .is_some_and(|rest| rest != "full")
-            })
-            .collect()
-    }
-
-    /// Whether this is a GitHub grant that declares a scope narrower than
-    /// `full`.
-    #[must_use]
-    pub fn is_narrower_than_full(&self) -> bool {
-        self.is_github() && !self.narrow_scopes().is_empty()
-    }
-
     /// The token this grant asks the proxy for (BEP-057): `None` for the
     /// whole sign-in, or for a grant that is not a GitHub grant.
     ///
@@ -2282,18 +2260,6 @@ mod tests {
         }
     }
 
-    /// `github:repo:full` is not narrower, and `github:user-token` is the
-    /// `full` member's own spelling.
-    #[test]
-    fn full_scopes_are_not_narrow() {
-        let mut grant = github_grant(None);
-        assert!(!grant.is_narrower_than_full());
-        grant.scopes = vec!["github:repo:full".into()];
-        assert!(!grant.is_narrower_than_full());
-        grant.scopes = vec!["github:repo:contents:read".into()];
-        assert!(grant.is_narrower_than_full());
-    }
-
     /// A project's `[session.secrets]` acknowledgement is dropped with a
     /// warning that it has no effect, and the grants beside it still load.
     #[test]
@@ -2303,7 +2269,6 @@ mod tests {
         let secrets: ProjectSecrets = toml::from_str(table).expect("parses");
         assert!(secrets.acknowledgement_ignored);
         assert_eq!(secrets.grants.len(), 1);
-        assert!(secrets.grants["GH_TOKEN"].is_narrower_than_full());
         assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains(FULL_BREADTH_ACKNOWLEDGEMENT));
         assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains("no effect"));
 

@@ -185,7 +185,7 @@ Sign-in
 
 Minting and sealing
 
-- **BEP-005** WHERE the host is not enrolled, WHEN a box declaring a `source = "broker"` GitHub grant is created THE SYSTEM SHALL mint a `mode = "user"` member of `full` breadth that is a sign-in reference and carries no token: a handle signed under the client's local key naming the held sign-in item and its instance identifier, with the module's authorities as its upstream set, no injection form, and an expiry equal to the root CA's remaining validity at the mint.
+- **BEP-005** WHERE the host is not enrolled, WHEN a box declaring a `source = "broker"` GitHub grant is created THE SYSTEM SHALL mint a `mode = "user"` member that is a sign-in reference and carries no token: a handle signed under the client's local key naming the held sign-in item and its instance identifier, and the owner, repositories and permissions of the grant's `github:repo:<owner>/<name>:…` scopes when it declares them, of `narrow` breadth when the handle names repositories and `full` breadth otherwise, with the module's authorities as its upstream set, no injection form, and an expiry equal to the root CA's remaining validity at the mint.
   tier:     T0
   verify:   cargo nextest run -p minimal local_member_is_a_sign_in_reference_expiring_with_the_root
   <!-- Gatehouse §6.10 un-enrolled bullet (v1.23): the member is `{kind: "signin", breadth: "full", jws}` in the store-handle wire format (BEP-063); its expiry is the box's credentialed-lane ceiling, the injected anchor's remaining validity (the durations are an open question below), so the member works for the life of the box within it; the GitHub module stands as its registration (BEP-064) -->
