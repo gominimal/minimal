@@ -1042,6 +1042,18 @@ rollback or when another channel has the version. Then the rerun leaves the
 release as it is, and the next-patch and release-ops jobs change nothing that
 they find done.
 
+Before you re-run, read the channel pointer, for example
+`curl -fsS https://storage.googleapis.com/minimal-one/preview`. If it names a
+later version, a newer promotion moved the channel after this run. The rerun
+still publishes this release and its tag. It does not take the Latest badge
+from a higher version ([`scripts/latest-badge.sh`](../../scripts/latest-badge.sh)). The next-patch job acts only if the line still
+declares this version. The docs do not rebuild, because `promote` does not run
+again. `report-release` does not read the pointer, so it sends this run's
+version. If release-ops has not logged that version in the channel, it
+appends it to `releases` and announces it as a new release, after the newer
+one. Re-run anyway, then say in `#releases` that the channel carries the newer
+version.
+
 **Report to release-ops.** After a real `stable` or `preview` promotion, the
 `report-release` job sends a `release-promoted` `repository_dispatch` to
 `gominimal/release-ops` with the version, the channel and the person who
