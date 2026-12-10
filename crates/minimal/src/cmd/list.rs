@@ -1454,6 +1454,13 @@ pub(crate) fn format_memory(bytes: u64) -> String {
 mod tests {
     use super::status_label;
 
+    // A VM booted with 32768 MiB reports exactly that, and the pool line
+    // shows it as a whole number of GiB.
+    #[test]
+    fn a_32768_mib_vm_pool_shows_32_gib() {
+        assert_eq!(super::format_memory(32768 * 1024 * 1024), "32 GiB");
+    }
+
     // BCLI-051: the walk over the local hosts names the provider and the
     // host of each one, so `min box list` prints the host of every box.
     #[test]
