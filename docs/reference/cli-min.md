@@ -836,7 +836,9 @@ min box logs --exec <EXEC_ID> <BOX>
 ```
 
 Shows what a box printed, from its start. A stopped or exited box keeps its
-output until `min box rm` removes it.
+output until `min box rm` removes it. A box's log keeps at most 8 MiB: past
+that, it drops the oldest output, keeps the newest, and starts with a line
+that says older output was dropped.
 
 | Flag | Short | Description |
 |------|-------|-------------|

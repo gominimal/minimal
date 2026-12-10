@@ -346,9 +346,14 @@ exec = "bash --noprofile -l"
 The command starts at the first attach or the first `min box exec`, after
 the `on_activate` hooks end. When an attach starts it, the command starts
 once that attach's terminal is connected, so the attach shows everything it
-prints, also from a command that prints and exits at once. When
-`min box exec` starts it, no terminal is connected yet: what it prints
-before an attach goes to the box's output log, which `min box logs` shows.
+prints, also from a command that prints and exits at once. When the command
+exits, the box waits up to two seconds for an attached client that is behind
+on its output. A client that is still behind then is dropped and can miss
+the end of the output. When `min box exec` starts it, no terminal is
+connected yet: what it prints before an attach goes to the box's output log,
+which `min box logs` shows. The log keeps at most 8 MiB. Past that, it
+drops the oldest output, keeps the newest, and starts with a line that says
+older output was dropped.
 It keeps the `TERM` it starts with, because the shell's per-attach refresh
 of `TERM` does not reach it. It starts without the box's default `PS1`
 and the `PROMPT_COMMAND` that prints the box's banner, so a shell it runs
