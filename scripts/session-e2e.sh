@@ -7576,6 +7576,84 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   task_kept_check e2e-stoptask "$WORK/task-stop.err"
   echo "task run box-stop: task container signalled, run exits 0, record kept OK"
 
+  # A task whose command installs no SIGTERM handler ends on the stop's
+  # SIGTERM at once (gominimal/minimal#4174). The task's command is the box's
+  # first process, under a small init: as the first process itself, a
+  # program with no handler ignores SIGTERM, and the stop ran its whole 10 s
+  # grace and ended it with SIGKILL, 137. The stop now returns well inside
+  # the grace, and the run exits 143.
+  tn_env=()
+  # shellcheck disable=SC2031
+  if [ -n "$E2E_NATIVE_SWITCH_DIR" ] && [ "${MINIMAL_BIN:-}" = "$E2E_LANE_MINIMAL_BIN" ]; then
+    tn_env=(env "MINIMAL_BIN=$E2E_NATIVE_SWITCH_DIR")
+  fi
+  # shellcheck disable=SC2086
+  (cd "$TASK_SEED_DIR" \
+    && exec ${tn_env[@]+"${tn_env[@]}"} min ${E2E_MINIMAL_ARGS:-} task run e2e-sleep \
+      >"$WORK/task-term.out" 2>"$WORK/task-term.err") &
+  tn_pid=$!
+  tn_name=""
+  for _ in $(seq 1 120); do
+    tn_name="$(grep -o 'Running task e2e-sleep in box [^ .]*' "$WORK/task-term.err" 2>/dev/null \
+      | head -n1)"
+    tn_name="${tn_name#Running task e2e-sleep in box }"
+    [ -n "$tn_name" ] && break
+    sleep 0.5
+  done
+  if [ -z "$tn_name" ]; then
+    echo "::error::'min task run e2e-sleep' did not name its box"
+    cat "$WORK/task-term.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  # Long enough for the task's sleep to be running.
+  sleep 3
+  t0=$(now_ms)
+  if ! mnl box stop "$tn_name" </dev/null >"$WORK/task-term-stop.out" 2>"$WORK/task-term-stop.err"; then
+    echo "::error::'min box stop $tn_name' failed while the task was running"
+    cat "$WORK/task-term-stop.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  t1=$(now_ms)
+  if [ $((t1 - t0)) -ge 5000 ]; then
+    echo "::error::'min box stop $tn_name' of a task with no SIGTERM handler returned after $((t1 - t0))ms (expected less than 5 s: the task ends on SIGTERM, not on the SIGKILL after the 10 s grace)"
+    cat "$WORK/task-term-stop.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  tn_deadline=$((SECONDS + 60))
+  while kill -0 "$tn_pid" 2>/dev/null && [ "$SECONDS" -lt "$tn_deadline" ]; do
+    sleep 0.5
+  done
+  if kill -0 "$tn_pid" 2>/dev/null; then
+    echo "::error::'min task run e2e-sleep' was still running 60s after 'min box stop $tn_name'"
+    kill "$tn_pid" 2>/dev/null || true
+    wait "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  wait "$tn_pid"
+  rc=$?
+  if [ "$rc" -ne 143 ]; then
+    echo "::error::'min task run e2e-sleep' exited $rc after 'min box stop' (expected 143: ended by SIGTERM)"
+    echo "--- task stderr ---"; cat "$WORK/task-term.err" 2>/dev/null || true
+    fail
+  fi
+  # 143 is the same for a program that SIGTERM ended and for one that exited
+  # 143 itself. The record says which: the stop's signal, and no exit code
+  # (BOX-011, BOX-013).
+  tn_json="$(mnl box show "$tn_name" -o json </dev/null 2>"$WORK/task-term-show.err")" || tn_json=""
+  tn_signal="$(printf '%s' "$tn_json" | jq -r '.signal' 2>/dev/null)"
+  tn_code="$(printf '%s' "$tn_json" | jq -r '.exit_code' 2>/dev/null)"
+  if [ "$tn_signal" != 15 ] || [ "$tn_code" != null ]; then
+    echo "::error::stopped task box $tn_name records signal '${tn_signal:-<none>}' and exit code '${tn_code:-<none>}' (expected signal 15 and no exit code)"
+    echo "--- min box show $tn_name -o json ---"; printf '%s\n' "$tn_json"
+    cat "$WORK/task-term-show.err" 2>/dev/null || true
+    fail
+  fi
+  mnl box rm --force "$tn_name" </dev/null >/dev/null 2>&1 || true
+  echo "task run box-stop: a task with no SIGTERM handler stopped after $((t1 - t0))ms, run exits 143, record holds signal 15 OK"
+
   # The step that ran a declared task inside a running session is gone: the
   # CLI no longer has that verb, and no box verb replaces it yet.
   # gominimal/minimal#3216 tracks the box verb that will bring it back.
