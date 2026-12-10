@@ -1931,18 +1931,29 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// the entrypoint ended before the run took its streams. The pipes keep
     /// what it wrote. The hold ends when the run takes the streams, when a
     /// kill arrives, or at the hold's deadline ([`pipes::FIRST_RELAY_WAIT`]
-    /// from the launch). The process is reaped already, so every other
-    /// message drops as it does when the host ends.
+    /// from the program's release, [`pipes::RELEASE_WAIT`] from the build
+    /// before it). The process is reaped already, so every other message
+    /// drops as it does when the host ends.
     async fn hold_output_after_exit(&mut self) {
-        let Some(deadline) = self.pipes.as_ref().and_then(|p| p.first_relay_deadline) else {
-            return;
-        };
         loop {
+            let Some(deadline) = self.pipes.as_ref().and_then(|p| p.first_relay_deadline) else {
+                return;
+            };
             tokio::select! {
                 msg = self.receiver.recv() => match msg {
                     Some(Message::TakeEntrypointIo(reply)) => {
                         self.answer_take_entrypoint_io(reply);
                         return;
+                    }
+                    Some(Message::ReleaseProgram(reply)) => {
+                        if let Some(pipes) = self.pipes.as_mut() {
+                            pipes.program_released();
+                        }
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a launch that went away needs no answer"
+                        )]
+                        let _ = reply.send(());
                     }
                     Some(Message::Kill(_)) | None => return,
                     Some(_) => {}
@@ -2292,6 +2303,11 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     Message::ReleaseProgram(s) => {
                         if let Some(gate) = self.program_gate.take() {
                             gate.release();
+                        }
+                        // The run takes the entrypoint's streams after the
+                        // launch returns: its hold counts from here.
+                        if let Some(pipes) = self.pipes.as_mut() {
+                            pipes.program_released();
                         }
                         let _ = s.send(());
                     }

@@ -11,11 +11,20 @@
 use super::*;
 
 /// How long a host whose entrypoint runs on pipes holds its output for the
-/// task run that started it. The run takes the streams right after the
-/// launch returns. Until it does, the output waits in the pipes, so the run
-/// gets every byte. A host that no run takes by then reads its output into
-/// the log only, and closes the entrypoint's stdin.
+/// task run that started it, counted from when the launch releases the
+/// program ([`super::HostHandle::release_program`]). The run takes the
+/// streams right after the launch returns. Until it does, the output waits
+/// in the pipes, so the run gets every byte. A host that no run takes by
+/// then reads its output into the log only, and closes the entrypoint's
+/// stdin.
 pub(super) const FIRST_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a host whose entrypoint runs on pipes holds its output before
+/// its launch releases the program. The launch's steps after the build
+/// (its records, its cohort) can take longer than [`FIRST_RELAY_WAIT`] on
+/// a loaded machine, so they do not count against it. A host that no
+/// launch releases lets go of its output at this bound.
+pub(super) const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How often a host whose entrypoint runs on pipes checks for the
 /// entrypoint's exit. A pipe gives no hangup when the process ends while
@@ -101,7 +110,7 @@ impl HostPipes {
             stderr: Some(stderr),
             stdout_eof: false,
             relay: None,
-            first_relay_deadline: Some(tokio::time::Instant::now() + FIRST_RELAY_WAIT),
+            first_relay_deadline: Some(tokio::time::Instant::now() + RELEASE_WAIT),
         })
     }
 
@@ -134,6 +143,15 @@ impl HostPipes {
     /// Notes that the stderr pipe read EOF.
     pub(super) fn stderr_ended(&mut self) {
         self.stderr = None;
+    }
+
+    /// The launch released the program: the hold for the first run lasts
+    /// [`FIRST_RELAY_WAIT`] from now. A hold that already ended stays
+    /// ended.
+    pub(super) fn program_released(&mut self) {
+        if let Some(deadline) = self.first_relay_deadline.as_mut() {
+            *deadline = tokio::time::Instant::now() + FIRST_RELAY_WAIT;
+        }
     }
 
     /// The first run did not take the output in time: the host reads it
