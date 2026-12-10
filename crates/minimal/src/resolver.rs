@@ -5919,61 +5919,68 @@ pub fn with_install_pointer(line: String, unfinished: bool) -> String {
     }
 }
 
-/// The one host line a session start prints (NET-018), naming the box:
-/// `names: ` and then how the box name opens on this host, in the words
-/// [`box_name_opens`] gives the `min ls` BOX NAMES row too. Where native
-/// DNS is deployed that is `<box>.min.internal opens at its name on this
-/// machine; the HTTP proxy at 127.0.0.1:<port> opens it too`, and where it
-/// is not, `<box>.min.internal opens through the HTTP proxy at
-/// 127.0.0.1:<port>`. Independently, the line carries the clause `; finish
-/// setup: min finalize-install` while any finalize-install item is not
-/// done. One line, never a block, so the activation's own output stays
-/// what the operator reads. Pure, so tests assert the words without
-/// capturing stderr. [`host_line_beside`] is the same line with a
+/// The line under a start's result line that says how the box's name
+/// opens on this host (NET-018, NET-142), or `None` when the result line's
+/// `<box>.min.internal` is the whole answer. The result line names the box
+/// and its address. This line adds the hostname proxy's port when the proxy
+/// is the path that opens the name: `opens through the HTTP proxy at
+/// 127.0.0.1:<port>` where native DNS is not deployed, and `resolves on this
+/// machine; open it through the HTTP proxy at 127.0.0.1:<port>` where it is
+/// but the box's ports answer only at the `127.0.0.1` fallback. A box that
+/// opens at its own name gets no such line. Independently, the line carries
+/// the clause `; finish setup: min finalize-install` while any
+/// finalize-install item is not done, and is that clause alone when there
+/// is nothing else to say. The words are [`box_name_opens`]'s, which the
+/// `min ls` BOX NAMES row prints too. Pure, so tests assert the words
+/// without capturing stderr. [`host_line_beside`] is the same line with a
 /// proxy-down cause (NET-020) in place of the resolution half.
 #[must_use]
 pub fn host_line(
-    box_name: &str,
     surface: &LiveSurface,
     proxy_port: Option<u16>,
     host: HostInstall,
-) -> String {
-    host_line_beside(box_name, surface, proxy_port, host, None, true)
+) -> Option<String> {
+    host_line_beside(surface, proxy_port, host, None, true)
 }
 
-/// [`host_line`] beside a proxy-down cause (NET-020), in both of the
-/// line's forms, for a box whose ports answer at its own address
-/// (`at_own_address`) or only at the `127.0.0.1` fallback, as the `min ls`
-/// BOX NAMES row reads the same fact from the box's report. When the
-/// hostname proxy failed to bind — the VM host
+/// [`host_line`] beside a proxy-down cause (NET-020), for a box whose ports
+/// answer at its own address (`at_own_address`) or only at the `127.0.0.1`
+/// fallback, as the `min ls` BOX NAMES row reads the same fact from the
+/// box's report. When the hostname proxy failed to bind — the VM host
 /// daemon's sibling cause, or a native daemon's own report — the cause
-/// replaces the resolution half, `names: <box>.min.internal: the hostname
-/// proxy is not serving: <cause>`, whatever the surface verdict says — the
-/// box stays named, the cause says why its name is not routed — because a
-/// name the line claims resolves while the proxy is down is the claim a
-/// failing lookup contradicts first. The install clause is still the verdict's: a host
+/// replaces the resolution half, `the hostname proxy is not serving:
+/// <cause>`, whatever the surface verdict says, because a name the line
+/// claims resolves while the proxy is down is the claim a failing lookup
+/// contradicts first. The install clause is still the verdict's: a host
 /// whose native DNS is deployed and whose every item is done has nothing
 /// to finish, proxy down or not.
 #[must_use]
 pub fn host_line_beside(
-    box_name: &str,
     surface: &LiveSurface,
     proxy_port: Option<u16>,
     host: HostInstall,
     proxy_cause: Option<&str>,
     at_own_address: bool,
-) -> String {
-    let name = format!("{box_name}.{ZONE}");
-    // The not-serving arms keep the box named: the line's contract is one
-    // host line naming the box, and a reader whose proxy is down is the one
-    // who most needs to know which name the cause is about. The caller
-    // says where the activated box's ports answer, so a box on the
-    // `127.0.0.1` fallback reads the fallback form, as its `min ls` row does.
-    let names = match proxy_cause {
-        Some(cause) => format!("{name}: the hostname proxy is not serving: {cause}"),
-        None => box_name_opens(&name, surface, proxy_port, at_own_address),
+) -> Option<String> {
+    let opens = match proxy_cause {
+        Some(cause) => Some(format!("the hostname proxy is not serving: {cause}")),
+        // The result line's address is the whole answer: the name opens
+        // there directly. With no proxy port and only the fallback, there
+        // is no path by name to add.
+        None if *surface == LiveSurface::Native && (at_own_address || proxy_port.is_none()) => None,
+        // The words `min ls` prints, without the name the result line
+        // already carries.
+        None => Some(
+            box_name_opens("", surface, proxy_port, at_own_address)
+                .trim_start_matches([':', ' '])
+                .to_owned(),
+        ),
     };
-    with_install_pointer(format!("names: {names}"), install_unfinished(surface, host))
+    let unfinished = install_unfinished(surface, host);
+    match opens {
+        Some(line) => Some(with_install_pointer(line, unfinished)),
+        None => unfinished.then(|| "finish setup: min finalize-install".to_owned()),
+    }
 }
 
 /// How a box name opens on this host (T110): the one statement the
@@ -6914,19 +6921,15 @@ pub(crate) mod tests {
     }
 
     /// NET-122's opt-in: a session start never prints the privileged step.
-    /// While the host is not set up for native names the one host line the
-    /// start prints ends with the `min finalize-install` pointer — one line,
+    /// While the host is not set up for native names the host line under
+    /// the start's result line ends with the `min finalize-install` pointer — one line,
     /// never a block, no script and no advisory. A host whose install is
     /// finished carries no pointer; `min ls`'s own surface row carries the
     /// pointer only as the same install clause, never on its own words.
     #[test]
     fn session_start_points_at_finalize_install_without_the_advisory() {
-        let unfinished = host_line(
-            "web",
-            &LiveSurface::Proxy,
-            Some(15390),
-            HostInstall::default(),
-        );
+        let unfinished = host_line(&LiveSurface::Proxy, Some(15390), HostInstall::default())
+            .expect("the proxy is the path, so the line prints");
         assert!(
             unfinished.ends_with("; finish setup: min finalize-install"),
             "{unfinished}"
@@ -6938,13 +6941,11 @@ pub(crate) mod tests {
                 && !unfinished.contains("note:"),
             "the line names the step, never the step's script: {unfinished}"
         );
-        let finished = host_line(
-            "web",
-            &LiveSurface::Native,
-            Some(15390),
-            HostInstall::default(),
+        assert_eq!(
+            host_line(&LiveSurface::Native, Some(15390), HostInstall::default()),
+            None,
+            "a finished native host has nothing to add to the result line"
         );
-        assert!(!finished.contains("min finalize-install"), "{finished}");
         for line in [
             name_surface_line(LiveSurface::Native, Some(15390)),
             name_surface_line(LiveSurface::Native, None),
@@ -6965,11 +6966,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// NET-018: the start prints one host line naming the box. Its name
-    /// half is keyed on the host-DNS state — native DNS deployed, the name
-    /// resolves on this machine and opens through the proxy; not deployed,
-    /// it routes via the proxy's port — and, independently, the line carries `; finish setup: min
-    /// finalize-install` while any finalize-install item is not done. A
+    /// NET-018, NET-142: the start's result line names the box and its
+    /// address, and the line under it says how the name opens when the
+    /// address alone does not: through the proxy's port while native DNS is
+    /// not deployed. Independently, that line carries `; finish setup: min
+    /// finalize-install` while any finalize-install item is not done, and
+    /// is that clause alone on a native host with another item open. A
     /// proxy-down cause (NET-020) replaces the resolution half in both
     /// forms, with the clause as it was.
     #[test]
@@ -6978,97 +6980,81 @@ pub(crate) mod tests {
             other_items_unfinished: true,
             ..HostInstall::default()
         };
-        let unfinished = host_line("web", &LiveSurface::Proxy, Some(7654), others_open);
+        let unfinished =
+            host_line(&LiveSurface::Proxy, Some(7654), others_open).expect("the proxy is the path");
         assert_eq!(
             unfinished,
-            "names: web.min.internal opens through the HTTP proxy at 127.0.0.1:7654; finish setup: \
-             min finalize-install"
+            "opens through the HTTP proxy at 127.0.0.1:7654; finish setup: min finalize-install"
         );
         // Names alone open: the names item is the surface verdict itself,
         // so the clause rides without any other item.
         assert_eq!(
-            host_line(
-                "web",
-                &LiveSurface::Proxy,
-                Some(7654),
-                HostInstall::default()
-            ),
-            unfinished
+            host_line(&LiveSurface::Proxy, Some(7654), HostInstall::default()).as_deref(),
+            Some(unfinished.as_str())
         );
-        // Native names with another item still open: the resolution half is
-        // the finished one, the clause rides.
-        let names_done = host_line("web", &LiveSurface::Native, Some(7654), others_open);
+        // Native names with another item still open: the address is the
+        // whole answer, and the clause is the line.
+        let names_done = host_line(&LiveSurface::Native, Some(7654), others_open)
+            .expect("an item is still open");
+        assert_eq!(names_done, "finish setup: min finalize-install");
         assert_eq!(
-            names_done,
-            "names: web.min.internal opens at its name on this machine; the HTTP proxy at \
-             127.0.0.1:7654 opens it too; finish setup: min finalize-install"
-        );
-        let finished = host_line(
-            "web",
-            &LiveSurface::Native,
-            Some(7654),
-            HostInstall::default(),
-        );
-        assert_eq!(
-            finished,
-            "names: web.min.internal opens at its name on this machine; the HTTP proxy at \
-             127.0.0.1:7654 opens it too"
+            host_line(&LiveSurface::Native, Some(7654), HostInstall::default()),
+            None,
+            "a finished native host prints the result line alone"
         );
         // NET-020: a proxy-down cause replaces the resolution half, and the
         // rest of the line is unchanged.
         let down = host_line(
-            "web",
             &LiveSurface::ProxyNotServing {
                 port: 7654,
                 cause: ProxyDownCause::PortHeld,
             },
             None,
             others_open,
-        );
+        )
+        .expect("the proxy is down");
         assert_eq!(
             down,
-            "names: web.min.internal: the hostname proxy is not serving: another program on \
-             this machine holds 127.0.0.1:7654. It starts serving by itself when the port \
-             is free. Finish setup: min finalize-install"
+            "the hostname proxy is not serving: another program on this machine holds \
+             127.0.0.1:7654. It starts serving by itself when the port is free. Finish setup: \
+             min finalize-install"
         );
         // NET-020 in both forms: the cause the start reads beside its
         // verdict replaces the resolution half whether the verdict was the
-        // proxy's or native DNS — a line that said the name resolves while
-        // the proxy is down is the claim a failing lookup contradicts first
-        // — and the clause stays the pre-fold verdict's: a finished native
-        // host grows none, an unfinished one keeps it.
+        // proxy's or native DNS, and the clause stays the pre-fold
+        // verdict's: a finished native host grows none, an unfinished one
+        // keeps it.
         let sibling = ProxyDown {
             port: 7654,
             cause: ProxyDownCause::PortHeld,
         };
         let cause = host_line_proxy_cause(Some(&sibling), None).expect("the sibling's cause");
         let native_down = host_line_beside(
-            "web",
             &LiveSurface::Native,
             Some(7654),
             HostInstall::default(),
             Some(&cause),
             true,
-        );
+        )
+        .expect("the proxy is down");
         assert_eq!(
             native_down,
-            "names: web.min.internal: the hostname proxy is not serving: another program on \
-             this machine holds 127.0.0.1:7654. It starts serving by itself when the port \
-             is free."
+            "the hostname proxy is not serving: another program on this machine holds \
+             127.0.0.1:7654. It starts serving by itself when the port is free."
         );
         let native_down_open = host_line_beside(
-            "web",
             &LiveSurface::Native,
             Some(7654),
             others_open,
             Some(&cause),
             true,
-        );
+        )
+        .expect("the proxy is down");
         assert_eq!(
             native_down_open,
-            "names: web.min.internal: the hostname proxy is not serving: another program on \
-             this machine holds 127.0.0.1:7654. It starts serving by itself when the port \
-             is free. Finish setup: min finalize-install"
+            "the hostname proxy is not serving: another program on this machine holds \
+             127.0.0.1:7654. It starts serving by itself when the port is free. Finish setup: \
+             min finalize-install"
         );
         // A native daemon's own report — no VM sibling — is the cause in the
         // daemon's words, and a Proxy verdict beside it never claims a port.
@@ -7078,18 +7064,17 @@ pub(crate) mod tests {
         )
         .expect("the daemon's reason");
         let proxy_down_native_daemon = host_line_beside(
-            "web",
             &LiveSurface::Proxy,
             Some(7654),
             HostInstall::default(),
             Some(&daemon_cause),
             true,
-        );
+        )
+        .expect("the proxy is down");
         assert_eq!(
             proxy_down_native_daemon,
-            "names: web.min.internal: the hostname proxy is not serving: could not bind \
-             127.0.0.1:7654: address in use. Remedy: free the port; finish setup: min \
-             finalize-install"
+            "the hostname proxy is not serving: could not bind 127.0.0.1:7654: address in use. \
+             Remedy: free the port; finish setup: min finalize-install"
         );
         assert!(
             !proxy_down_native_daemon.contains("opens through the HTTP proxy at"),
@@ -7106,41 +7091,31 @@ pub(crate) mod tests {
         );
         assert_eq!(host_line_proxy_cause(None, None), None);
         assert_eq!(
-            host_line_beside(
-                "web",
-                &LiveSurface::Native,
-                Some(7654),
-                others_open,
-                None,
-                true
-            ),
-            names_done,
+            host_line_beside(&LiveSurface::Native, Some(7654), others_open, None, true),
+            Some(names_done),
             "no cause: the same line host_line prints"
         );
         for line in [
             &unfinished,
-            &names_done,
-            &finished,
             &down,
             &native_down,
             &native_down_open,
             &proxy_down_native_daemon,
         ] {
             assert_eq!(line.lines().count(), 1, "one line, never a block: {line}");
-            assert!(line.starts_with("names: "), "{line}");
             assert!(
-                !line.contains("HOSTNAME PROXY") && !line.contains("BOX NAMES"),
-                "the two old lines are gone from the start: {line}"
+                !line.starts_with("names:") && !line.contains("min.internal"),
+                "the result line names the box; this line does not repeat it: {line}"
             );
         }
     }
 
-    /// NET-142, T110: the resolution clause is keyed on the host-DNS state.
-    /// Native DNS deployed, a box whose ports answer at its own address
-    /// opens at its name and the proxy opens it too. One that answers only
-    /// at the `127.0.0.1` fallback resolves, and opens through the proxy.
-    /// Not deployed, the name routes via the proxy's port, and the native
-    /// words never print.
+    /// NET-142, T110: the line under the result line is keyed on the
+    /// host-DNS state. Native DNS deployed, a box whose ports answer at its
+    /// own address opens at its name, so no line prints. One that answers
+    /// only at the `127.0.0.1` fallback resolves, and opens through the
+    /// proxy. Not deployed, the name opens through the proxy's port, and
+    /// the native words never print.
     #[test]
     fn activate_host_line_names_native_dns_when_deployed() {
         for host in [
@@ -7150,40 +7125,33 @@ pub(crate) mod tests {
                 ..HostInstall::default()
             },
         ] {
-            let native = host_line("api", &LiveSurface::Native, Some(7654), host);
+            let clause_alone = host
+                .other_items_unfinished
+                .then(|| "finish setup: min finalize-install".to_owned());
             assert_eq!(
-                native,
-                format!(
-                    "names: api.min.internal opens at its name on this machine; the HTTP \
-                     proxy at 127.0.0.1:7654 opens it too{}",
-                    install_clause(host.other_items_unfinished)
-                ),
+                host_line(&LiveSurface::Native, Some(7654), host),
+                clause_alone,
+                "the name opens at its address: the proxy is not the path"
             );
-            assert!(!native.contains("any browser"), "{native}");
-            assert_eq!(
-                host_line("api", &LiveSurface::Native, None, host),
-                format!(
-                    "names: api.min.internal opens at its name on this machine{}",
-                    install_clause(host.other_items_unfinished)
-                ),
-                "with no proxy port the native line names no proxy"
-            );
+            assert_eq!(host_line(&LiveSurface::Native, None, host), clause_alone);
             // The `127.0.0.1` fallback: the name resolves, and the proxy
             // is the path that opens it.
+            assert_eq!(
+                host_line_beside(&LiveSurface::Native, Some(7654), host, None, false),
+                Some(format!(
+                    "resolves on this machine; open it through the HTTP proxy at \
+                     127.0.0.1:7654{}",
+                    install_clause(host.other_items_unfinished)
+                )),
+            );
             assert_eq!(
                 box_name_opens("api.min.internal", &LiveSurface::Native, Some(7654), false),
                 "api.min.internal resolves on this machine; open it through the HTTP proxy \
                  at 127.0.0.1:7654"
             );
-            assert_eq!(
-                box_name_opens("api.min.internal", &LiveSurface::Native, None, false),
-                "api.min.internal resolves on this machine"
-            );
-            let proxy = host_line("api", &LiveSurface::Proxy, Some(7654), host);
+            let proxy = host_line(&LiveSurface::Proxy, Some(7654), host).expect("the proxy");
             assert!(
-                proxy.starts_with(
-                    "names: api.min.internal opens through the HTTP proxy at 127.0.0.1:7654"
-                ),
+                proxy.starts_with("opens through the HTTP proxy at 127.0.0.1:7654"),
                 "{proxy}"
             );
             assert!(!proxy.contains("resolves on this machine"), "{proxy}");
@@ -7196,7 +7164,6 @@ pub(crate) mod tests {
     /// state short of done — and is absent once every item is done.
     #[test]
     fn activate_host_line_carries_finish_setup_clause_while_items_missing() {
-        const CLAUSE: &str = "; finish setup: min finalize-install";
         let others_open = HostInstall {
             other_items_unfinished: true,
             ..HostInstall::default()
@@ -7216,9 +7183,9 @@ pub(crate) mod tests {
             ),
         ];
         for (surface, host, expected) in cases {
-            let line = host_line("web", &surface, Some(7654), host);
+            let line = host_line(&surface, Some(7654), host).unwrap_or_default();
             assert_eq!(
-                line.ends_with(CLAUSE),
+                line.ends_with("finish setup: min finalize-install"),
                 expected,
                 "clause expected={expected} for {surface:?} {host:?}: {line}"
             );
@@ -8501,7 +8468,8 @@ exit 0
         let clause = install_clause(install_unfinished(&LiveSurface::Proxy, host));
         assert_eq!(clause, "; finish setup: min finalize-install");
         assert!(
-            host_line("web", &LiveSurface::Proxy, Some(15390), host).ends_with(clause),
+            host_line(&LiveSurface::Proxy, Some(15390), host)
+                .is_some_and(|line| line.ends_with(clause)),
             "the host line ends with the clause"
         );
         assert!(
@@ -8573,37 +8541,48 @@ exit 0
                     },
                 ] {
                     for at_own_address in [true, false] {
-                        let activate =
-                            host_line_beside("web", &surface, port, host, None, at_own_address);
+                        let activate = host_line_beside(&surface, port, host, None, at_own_address);
                         let row = with_install_pointer(
                             name_surface_line_at(surface.clone(), port, at_own_address),
                             install_unfinished(&surface, host),
                         );
+                        // Where the address alone opens the box, the start
+                        // prints no line under its result line, or the
+                        // install clause alone.
+                        let opens_at_address =
+                            surface == LiveSurface::Native && (at_own_address || port.is_none());
+                        let Some(activate) = activate else {
+                            assert!(
+                                opens_at_address && !install_unfinished(&surface, host),
+                                "{surface:?} {port:?} {host:?} {at_own_address}"
+                            );
+                            continue;
+                        };
                         // The install pointer never follows a full stop as
                         // a clause: after a sentence it is a sentence.
                         assert!(!activate.contains(".;"), "{activate}");
+                        if opens_at_address {
+                            assert_eq!(activate, "finish setup: min finalize-install");
+                            continue;
+                        }
+                        // The words after the name are the row's.
+                        let row = row.replace("<box>.min.internal", "");
                         assert_eq!(
                             activate,
-                            format!("names: {}", row.replace("<box>", "web")),
+                            row.trim_start_matches([':', ' ']),
                             "{surface:?} {port:?} {host:?} {at_own_address}"
                         );
                     }
                     assert_eq!(
-                        host_line("web", &surface, port, host),
-                        host_line_beside("web", &surface, port, host, None, true),
+                        host_line(&surface, port, host),
+                        host_line_beside(&surface, port, host, None, true),
                     );
                 }
             }
         }
         assert_eq!(
-            host_line(
-                "web",
-                &LiveSurface::Native,
-                Some(7654),
-                HostInstall::default()
-            ),
-            "names: web.min.internal opens at its name on this machine; the HTTP proxy at \
-             127.0.0.1:7654 opens it too"
+            host_line(&LiveSurface::Native, Some(7654), HostInstall::default()),
+            None
         );
         assert_eq!(
             name_surface_line(LiveSurface::Native, Some(7654)),
@@ -8617,15 +8596,14 @@ exit 0
         );
         assert_eq!(
             host_line_beside(
-                "web",
                 &LiveSurface::Native,
                 Some(7654),
                 HostInstall::default(),
                 None,
                 false
-            ),
-            "names: web.min.internal resolves on this machine; open it through the HTTP \
-             proxy at 127.0.0.1:7654"
+            )
+            .as_deref(),
+            Some("resolves on this machine; open it through the HTTP proxy at 127.0.0.1:7654")
         );
         assert_eq!(
             name_surface_line(held, None),
@@ -8900,29 +8878,29 @@ exit 0
                 name_surface_line_beside(folded, None, true, Some(down)),
                 "<box>.min.internal: the hostname proxy is not serving"
             );
-            // The `min session activate` names: line, on a finished host and
+            // The line under a start's result line, on a finished host and
             // on one whose install pointer rides after the sentence.
             let cause = host_line_proxy_cause(Some(down), None).expect("the cause");
             let names = host_line_beside(
-                "web",
                 &LiveSurface::Native,
                 Some(7_654),
                 HostInstall::default(),
                 Some(&cause),
                 true,
-            );
-            assert_eq!(names, format!("names: web.min.internal: {sentence}"));
+            )
+            .expect("the proxy is down");
+            assert_eq!(names, sentence);
             let unfinished = host_line_beside(
-                "web",
                 &LiveSurface::Proxy,
                 Some(7_654),
                 HostInstall::default(),
                 Some(&cause),
                 true,
-            );
+            )
+            .expect("the proxy is down");
             assert_eq!(
                 unfinished,
-                format!("names: web.min.internal: {sentence} Finish setup: min finalize-install")
+                format!("{sentence} Finish setup: min finalize-install")
             );
             for line in [&sentence, &names, &unfinished] {
                 assert!(
