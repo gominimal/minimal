@@ -28,6 +28,13 @@ CLI.
 | `minimald` | Host daemon: serves boxes to `min` over SSH on a Unix domain socket | [minimald](./cli-minimald.md) |
 | `minvmd` | VM daemon: boots the Linux microVM that hosts `minimald` | [minvmd](./cli-minvmd.md) |
 
+## Output style
+
+[CLI output style](./cli-output.md) is the style guide for the text that
+`min` prints for a person: result lines, errors and their next steps, notes,
+symbols and colour. The `-o json`, `-o jsonl` and `-o yaml` output stays
+the same.
+
 ## Command naming convention {#command-naming-convention}
 
 A command has the form **`<noun> <verb>`**: `min box start`,
