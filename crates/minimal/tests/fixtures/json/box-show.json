@@ -1,0 +1,40 @@
+{
+  "schema": "min/v1/box",
+  "id": "0199e0a0-0000-7000-8000-000000000001",
+  "name": "proj-lint",
+  "type": "task",
+  "parent": null,
+  "project": "/home/dev/proj",
+  "project_name": "proj",
+  "entry": "lint",
+  "name_origin": "derived",
+  "state": "exited",
+  "reason": "exit",
+  "exit_code": 129,
+  "signal": null,
+  "disk_bytes": 4096,
+  "identity": "none",
+  "provider": "local",
+  "host": "local0",
+  "loopback_address": null,
+  "egress_posture": null,
+  "host_ip_enforcement": null,
+  "ports": null,
+  "declared_ports_unread": false,
+  "runtime_ports_unread": false,
+  "spec_stored": null,
+  "created": "2025-10-14T02:50:06Z",
+  "last_activity": null,
+  "title": null,
+  "execs": [
+    {
+      "schema": "min/v1/exec",
+      "id": "exec-1",
+      "mode": "detached",
+      "argv": [
+        "sleep",
+        "60"
+      ]
+    }
+  ]
+}

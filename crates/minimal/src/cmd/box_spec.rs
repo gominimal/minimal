@@ -292,6 +292,41 @@ impl std::fmt::Display for SpecFileInvalid {
 
 impl std::error::Error for SpecFileInvalid {}
 
+/// [`spec_name_reaches_no_box`] on a blocking thread, so reading the
+/// project file does not block the async executor. A lookup that does not
+/// finish counts as yes, so the command names the box by its id.
+pub(crate) async fn spec_name_reaches_no_box_off_executor(global: &GlobalArgs, name: &str) -> bool {
+    let global = global.clone();
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || spec_name_reaches_no_box(&global, &name))
+        .await
+        .unwrap_or(true)
+}
+
+/// Whether `min box spec <name>`, run here, would not read the stored spec
+/// of the box named `name`: an entry of the project here has that name, so
+/// the command shows the entry (BCLI-022), or the project file here does not
+/// load, so a name refuses. A box id reaches the box in either case.
+pub(crate) fn spec_name_reaches_no_box(global: &GlobalArgs, name: &str) -> bool {
+    let project = global
+        .repo_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    let entries = project_file_bytes(&project).and_then(|bytes| match bytes {
+        Some((_, bytes)) => mfile::entry::read_entries(&bytes)
+            .map_err(|error| crate::ProjectFileInvalid { error }.into()),
+        None => Ok(Vec::new()),
+    });
+    match entries {
+        Ok(entries) => {
+            entries.iter().any(|entry| entry.name == name)
+                || (name == mfile::entry::DEFAULT_ENTRY_NAME
+                    && super::box_verbs::pick_box_start_entry(&entries, Some(name)).is_ok())
+        }
+        Err(_) => true,
+    }
+}
+
 /// [`box_spec_to`] before its project file error says the spec.
 async fn box_spec_render(
     global: &GlobalArgs,
@@ -2871,5 +2906,24 @@ mod tests {
                 .unwrap()
                 .ends_with("# Infrastructure CAs: none.\n")
         );
+    }
+
+    /// gominimal/minimal#4006: the lookup runs off the async executor. An
+    /// entry of the project with the box's name, or a project file that
+    /// does not load, sends `min box show` to the id. Any other name
+    /// reaches the box.
+    #[tokio::test]
+    async fn spec_name_lookup_runs_off_the_executor() {
+        let project = tempfile::tempdir().expect("tempdir");
+        std::fs::write(project.path().join(mfile::MFILE_NAME), b"[sessions.web]\n")
+            .expect("writes");
+        let global = GlobalArgs {
+            repo_dir: Some(project.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(spec_name_reaches_no_box_off_executor(&global, "web").await);
+        assert!(!spec_name_reaches_no_box_off_executor(&global, "api").await);
+        std::fs::write(project.path().join(mfile::MFILE_NAME), b"[sessions.web\n").expect("writes");
+        assert!(spec_name_reaches_no_box_off_executor(&global, "api").await);
     }
 }
