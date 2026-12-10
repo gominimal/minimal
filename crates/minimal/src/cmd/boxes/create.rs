@@ -1260,9 +1260,11 @@ impl StartNameHeld {
             ..
         } = &self.refusal;
         let name = printable(name);
-        // `--name` after the entry the person typed. The default entry
-        // needs no name typed.
-        let entry = if self.entry == mfile::entry::DEFAULT_ENTRY_NAME {
+        // `--name` after the entry the person typed. A start needs no
+        // default entry typed. A run command requires its entry, `default`
+        // too, so its step keeps it.
+        let run = self.command.ends_with(" run");
+        let entry = if self.entry == mfile::entry::DEFAULT_ENTRY_NAME && !run {
             String::new()
         } else {
             format!(" {}", shell_word(&self.entry))

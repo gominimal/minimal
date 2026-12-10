@@ -173,13 +173,15 @@ async fn box_has_terminal(
 const END_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What `min box logs -f` keeps to say when the followed box has ended:
-/// a connection to its host, the box, how the person named it, and how
-/// many ends of the box it has counted, `None` before its first read.
+/// a connection to its host, the box, how the person named it, how many
+/// ends of the box it has counted, `None` before its first read, and
+/// whether the box can start again after an end, read at the first read.
 pub(crate) struct EndWatch {
     client: client::Client,
     box_id: boxes::SessionId,
     label: String,
     ends: Option<usize>,
+    starts_again: bool,
 }
 
 impl EndWatch {
@@ -189,6 +191,7 @@ impl EndWatch {
             box_id,
             label: label.to_owned(),
             ends: None,
+            starts_again: true,
         }
     }
 }
@@ -208,13 +211,23 @@ async fn watch_end(watch: Option<&mut EndWatch>) {
         return;
     };
     let current = match watch.ends {
-        None => current_end(&mut watch.client, watch.box_id).await,
+        None => {
+            let shown = current_end(&mut watch.client, watch.box_id).await;
+            if let Some((_, starts_again)) = shown {
+                watch.starts_again = starts_again;
+            }
+            shown.map(|(state, _)| state)
+        }
         Some(_) => None,
     };
     for state in ends_to_say(watch.ends, &reasons, current.as_deref()) {
         crate::human_output::to_stderr(&format!(
             "{}\n",
-            crate::human_output::Style::for_stderr().dim(&follow_ended_line(&watch.label, state))
+            crate::human_output::Style::for_stderr().dim(&follow_ended_line(
+                &watch.label,
+                state,
+                watch.starts_again
+            ))
         ));
     }
     watch.ends = Some(reasons.len());
@@ -282,27 +295,50 @@ async fn ended_reasons(
     }
 }
 
-/// The state of box `box_id`'s record, or `None` when it does not read.
-async fn current_end(client: &mut client::Client, box_id: boxes::SessionId) -> Option<String> {
+/// The state of box `box_id`'s record, and whether the box can start
+/// again after it ends ([`starts_again`]), or `None` when it does not read.
+async fn current_end(
+    client: &mut client::Client,
+    box_id: boxes::SessionId,
+) -> Option<(String, bool)> {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
     match client
         .oneshot_rpc::<ShowBox>(ShowBoxRequest { id: box_id })
         .await
     {
-        Ok(Errorable::Ok(shown)) => Some(shown.record.state),
+        Ok(Errorable::Ok(shown)) => {
+            let again = starts_again(shown.record.pty_enabled, shown.record.lifetime.as_deref());
+            Some((shown.record.state, again))
+        }
         _ => None,
     }
 }
 
-/// The line `min box logs -f` prints when the box `label` has ended. A
-/// stopped box can start again, and its output then follows, so its line
-/// says so.
-pub(crate) fn follow_ended_line(label: &str, state: &str) -> String {
+/// Whether a stopped or exited box can start again: `min box attach` or
+/// `min box resume` resumes a box whose spec sets `pty_enabled` (BOX-030),
+/// and `min box restart` restarts one whose spec sets
+/// `lifetime = "until_stopped"` (BOX-176). Any other box stays ended.
+pub(crate) fn starts_again(pty_enabled: bool, lifetime: Option<&str>) -> bool {
+    pty_enabled || lifetime == Some("until_stopped")
+}
+
+/// The line `min box logs -f` prints when the box `label` has ended, as
+/// `stopped` or `exited`. A box that `starts_again` writes its output to
+/// the same log when it does, so its line says more can come then. The
+/// other boxes cannot start again, so nothing more comes. A watch that
+/// could not read the box says the line for a box that can start again,
+/// which claims no more than the code knows.
+pub(crate) fn follow_ended_line(label: &str, state: &str, starts_again: bool) -> String {
     let label = crate::human_errors::printable(label);
-    if state == "stopped" {
-        format!("{label} was stopped; more comes only if it starts again.")
+    let ended = if state == "stopped" {
+        "was stopped"
     } else {
-        format!("{label} has ended; nothing more will come.")
+        "has ended"
+    };
+    if starts_again {
+        format!("{label} {ended}; more comes only if it starts again.")
+    } else {
+        format!("{label} {ended}; nothing more will come.")
     }
 }
 

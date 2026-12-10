@@ -1710,15 +1710,47 @@ pub(crate) fn finish_prune_dry_run(
     Ok(())
 }
 
-/// A project of a dry run, or `None` for boxes with no project, with the
-/// name and the detail of each of its boxes.
+/// A project of a dry run, its label or `None` for boxes with no project,
+/// with the name and the detail of each of its boxes.
 type ProjectGroup = (Option<String>, Vec<(String, String)>);
 
 /// The most box names a project's line of a dry run shows before `+N`.
 const DRY_RUN_NAMES: usize = 5;
 
+/// The label of each project root in `roots`, in the same order, for a
+/// dry run's lines: the root's folder name while no other root in `roots`
+/// has that folder name, else the whole root, with the home directory
+/// `home` written `~`, so two projects whose folders share a name read
+/// apart.
+pub(crate) fn project_labels(roots: &[&str], home: Option<&str>) -> Vec<String> {
+    let folder = |root: &str| {
+        std::path::Path::new(root)
+            .file_name()
+            .map_or_else(|| root.to_owned(), |n| n.to_string_lossy().into_owned())
+    };
+    roots
+        .iter()
+        .map(|root| {
+            let name = folder(root);
+            let shared = roots
+                .iter()
+                .any(|other| other != root && folder(other) == name);
+            if !shared {
+                return name;
+            }
+            match home.and_then(|home| root.strip_prefix(home)) {
+                Some("") => "~".to_owned(),
+                Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+                _ => (*root).to_owned(),
+            }
+        })
+        .collect()
+}
+
 /// The lines of `min box prune --dry-run` for the boxes that `matched`.
-/// Boxes with no project come last, under `(no project)`.
+/// Boxes are grouped by their whole project root, and the groups sort by
+/// their label ([`project_labels`]). Boxes with no project come last,
+/// under `(no project)`.
 pub(crate) fn dry_run_lines(
     matched: &[minimald_rpc::PrunePreviewEntry],
     tally: &PruneTally,
@@ -1726,9 +1758,23 @@ pub(crate) fn dry_run_lines(
     verbose: bool,
     style: crate::human_output::Style,
 ) -> Vec<String> {
-    // Each project, in name order, with its boxes: their names, or short
-    // ids, and with `verbose` the disk each holds.
-    let mut by_project: std::collections::BTreeMap<Option<String>, Vec<(String, String)>> =
+    let home = ::dirs::home_dir().and_then(|h| h.to_str().map(str::to_owned));
+    dry_run_lines_from(matched, tally, selectors, verbose, style, home.as_deref())
+}
+
+/// [`dry_run_lines`] with the home directory `home` that a project's
+/// label writes `~`.
+pub(crate) fn dry_run_lines_from(
+    matched: &[minimald_rpc::PrunePreviewEntry],
+    tally: &PruneTally,
+    selectors: PruneSelectors<'_>,
+    verbose: bool,
+    style: crate::human_output::Style,
+    home: Option<&str>,
+) -> Vec<String> {
+    // Each project root, with its boxes: their names, or short ids, and
+    // with `verbose` the disk each holds.
+    let mut by_root: std::collections::BTreeMap<Option<String>, Vec<(String, String)>> =
         std::collections::BTreeMap::new();
     for entry in matched {
         let disk = entry
@@ -1741,22 +1787,35 @@ pub(crate) fn dry_run_lines(
             .name
             .as_deref()
             .map_or_else(|| short.clone(), escape_controls);
-        let project = record.project_root.as_ref().map(|root| {
-            std::path::Path::new(root.as_str()).file_name().map_or_else(
-                || root.as_str().to_owned(),
-                |n| n.to_string_lossy().into_owned(),
+        by_root
+            .entry(
+                record
+                    .project_root
+                    .as_ref()
+                    .map(|root| root.as_str().to_owned()),
             )
-        });
-        by_project
-            .entry(project.map(|p| escape_controls(&p)))
             .or_default()
             .push((name, format!("{short}, {disk}")));
     }
-    // `None` sorts first in a BTreeMap, so the boxes with no project are
-    // moved to the end.
-    let mut groups: Vec<ProjectGroup> = by_project.into_iter().collect();
-    let loose_first = groups.first().is_some_and(|(root, _)| root.is_none());
-    groups.rotate_left(usize::from(loose_first));
+    let roots: Vec<&str> = by_root.keys().flatten().map(String::as_str).collect();
+    let labels = project_labels(&roots, home);
+    let mut labelled = labels.into_iter();
+    let mut groups: Vec<ProjectGroup> = by_root
+        .into_iter()
+        .map(|(root, boxes)| {
+            let label = root
+                .and_then(|_| labelled.next())
+                .map(|label| escape_controls(&label));
+            (label, boxes)
+        })
+        .collect();
+    // Projects in label order, and the boxes with no project at the end.
+    groups.sort_by(|(a, _), (b, _)| match (a, b) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut size = format_disk(tally.disk_bytes);

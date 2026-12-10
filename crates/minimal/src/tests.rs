@@ -10319,6 +10319,7 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
         false,
         global.config_dir.as_deref(),
         None,
+        None,
         &mut out,
         &mut err,
     )
@@ -15471,6 +15472,7 @@ async fn run_box_exec_on_host_with(
         terminal,
         host.global.config_dir.as_deref(),
         None,
+        None,
         &mut stdout,
         &mut stderr,
     )
@@ -16143,7 +16145,7 @@ async fn box_exec_detach_prints_id_and_returns() {
     );
     assert_eq!(
         run.stderr,
-        format!("Running in web. Reattach: min box attach web --exec {AN_EXEC_ID}\n"),
+        format!("Running in web. See its output with min box logs web --exec {AN_EXEC_ID}\n"),
         "{run}"
     );
     assert_eq!(
@@ -18050,23 +18052,39 @@ fn logs_follow_says_every_end_between_two_reads() {
     assert!(crate::cmd::ends_to_say(Some(3), &reasons(&["exit"]), None).is_empty());
 }
 
-// #4006: `min box logs -f` says when the followed box has ended. A
-// stopped box can start again, so its line says more can come then.
+// #4006: `min box logs -f` says when the followed box has ended. A box
+// that can start again says more can come then, whether it stopped or
+// exited. CodeRabbit on #4203: an exited session box resumes (BOX-030),
+// so its line no longer says nothing more will come.
 #[test]
 fn logs_follow_says_when_the_box_ended() {
     assert_eq!(
-        crate::cmd::follow_ended_line("il1", "exited"),
+        crate::cmd::follow_ended_line("il1", "exited", false),
         "il1 has ended; nothing more will come."
     );
     assert_eq!(
-        crate::cmd::follow_ended_line("web", "stopped"),
+        crate::cmd::follow_ended_line("web", "exited", true),
+        "web has ended; more comes only if it starts again."
+    );
+    assert_eq!(
+        crate::cmd::follow_ended_line("web", "stopped", true),
         "web was stopped; more comes only if it starts again."
     );
     assert_eq!(
+        crate::cmd::follow_ended_line("il1", "stopped", false),
+        "il1 was stopped; nothing more will come."
+    );
+    assert_eq!(
         crate::human_output::Style::detect(true, |_| None)
-            .dim(&crate::cmd::follow_ended_line("il1", "exited")),
+            .dim(&crate::cmd::follow_ended_line("il1", "exited", false)),
         "\x1b[2mil1 has ended; nothing more will come.\x1b[0m"
     );
+    // A box with a terminal resumes, and an `until_stopped` box restarts.
+    // Any other box stays ended.
+    assert!(crate::cmd::starts_again(true, Some("until_complete")));
+    assert!(crate::cmd::starts_again(false, Some("until_stopped")));
+    assert!(!crate::cmd::starts_again(false, Some("until_complete")));
+    assert!(!crate::cmd::starts_again(false, None));
 }
 
 /// The record of box `id` on `host`, as `min box show` reads it.
@@ -23101,7 +23119,9 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         assert_eq!(run.stdout, format!("{DETACHED_EXEC_ID}\n"), "{ran}");
         assert_eq!(
             run.stderr,
-            format!("Running in web. Reattach: min box attach web --exec {DETACHED_EXEC_ID}\n"),
+            format!(
+                "Running in web. See its output with min box logs web --exec {DETACHED_EXEC_ID}\n"
+            ),
             "{ran}"
         );
         assert_eq!(opened, [exec_form(&job, ExecMode::Detached, None)], "{ran}");
@@ -35291,6 +35311,39 @@ fn a_run_whose_name_is_held_at_registration_names_its_command() {
     assert_eq!(format!("{other:#}"), "boom");
 }
 
+// CodeRabbit on #4203: a run command requires its entry, `default` too,
+// so the held-name refusal's `--name` step keeps it. A start does not
+// need the default entry typed, so its step leaves it out.
+#[test]
+fn held_name_step_keeps_default_for_a_run() {
+    use crate::human_output::Style;
+    let held = |command: &'static str| crate::StartNameHeld {
+        command,
+        entry: mfile::entry::DEFAULT_ENTRY_NAME.to_owned(),
+        refusal: minimald_rpc::HeldNameRefusal {
+            name: "web".to_owned(),
+            holder: None,
+            holder_name: None,
+            state: None,
+        },
+        verb: None,
+    };
+    for (command, step) in [
+        ("min task run", "min task run default --name <new>"),
+        ("min box run", "min box run default --name <new>"),
+        ("min box start", "min box start --name <new>"),
+    ] {
+        assert_eq!(
+            held(command).problem().render(Style::plain()),
+            format!(
+                "error: The name web is taken.\n\
+                 \x20 → {step}    start another under a new name\n"
+            ),
+            "{command}"
+        );
+    }
+}
+
 // A task's own `~/` file patch, in either spelling, does not go on the
 // create request of its run: the box host mounts the task's own `patch`
 // table for the box's first process, as it did when it ran the task. The
@@ -35484,6 +35537,70 @@ fn prune_dry_run_groups_by_project() {
         [
             "  → min box prune --yes    \x1b[2mremove them\x1b[0m",
             "\x1b[2m-v lists every box\x1b[0m",
+        ]
+    );
+}
+
+// CodeRabbit on #4203: the dry run groups boxes by their whole project
+// root, so two projects whose folders share a name stay two. Their labels
+// are the whole roots, with the home directory written `~`. A folder name
+// no other project has stays the short label.
+#[test]
+fn prune_dry_run_keeps_projects_with_one_folder_name_apart() {
+    use crate::human_output::Style;
+    assert_eq!(
+        crate::cmd::project_labels(
+            &[
+                "/home/dev/a/app",
+                "/home/dev/b/app",
+                "/srv/app",
+                "/home/dev/api"
+            ],
+            Some("/home/dev"),
+        ),
+        ["~/a/app", "~/b/app", "/srv/app", "api"]
+    );
+    // A home that is only a prefix of the folder name is not the home.
+    assert_eq!(
+        crate::cmd::project_labels(&["/home/dev2/app", "/home/dev/app"], Some("/home/dev")),
+        ["/home/dev2/app", "~/app"]
+    );
+    let entry = |id: &str, name: &str, root: &str| {
+        let mut record = address_entry(id, name, "exited");
+        record.project_root = Some(paths::HostAbsPath::try_new(root).unwrap());
+        minimald_rpc::PrunePreviewEntry {
+            record,
+            disk_bytes: Some(0),
+        }
+    };
+    let matched = [
+        entry("0199f000-0000-7000-8000-000000000001", "one", "/work/b/app"),
+        entry("0199f000-0000-7000-8000-000000000002", "two", "/work/a/app"),
+        entry(
+            "0199f000-0000-7000-8000-000000000003",
+            "three",
+            "/work/a/app",
+        ),
+    ];
+    let tally = PruneTally {
+        reaped: matched.len(),
+        ..PruneTally::default()
+    };
+    assert_eq!(
+        crate::cmd::dry_run_lines_from(
+            &matched,
+            &tally,
+            PruneSelectors::default(),
+            false,
+            Style::plain(),
+            Some("/work"),
+        ),
+        [
+            "Would remove 3 stopped boxes in 2 projects (0 B):",
+            "  ~/a/app   2   two, three",
+            "  ~/b/app   1   one",
+            "  → min box prune --yes    remove them",
+            "-v lists every box",
         ]
     );
 }
@@ -35689,6 +35806,59 @@ fn proposal_refusals_read_as_the_proposal() {
         "error: This project has 3 session boxes. Name one:\n  ux-proj  ux-proj-1  web\n\
          \x20 → min session attach <name>\n"
     );
+    // CodeRabbit on #4203: a name two candidates share is qualified with
+    // its provider and host, and only that name. Two that share the host
+    // as well are named by their ids.
+    let on = |name: &str, host: &str, id: &str| AddressCandidate {
+        host: host.to_owned(),
+        box_id: boxes::SessionId::parse_str(id).unwrap(),
+        ..candidate(name)
+    };
+    let shared = BoxAttachRefusal::Ambiguous {
+        candidates: vec![
+            on(
+                "web",
+                "local-minvmd0",
+                "0199f000-0000-7000-8000-000000000001",
+            ),
+            on(
+                "web",
+                "local-minvmd1",
+                "0199f000-0000-7000-8000-000000000002",
+            ),
+            on(
+                "api",
+                "local-minvmd1",
+                "0199f000-0000-7000-8000-000000000003",
+            ),
+        ],
+    };
+    assert_eq!(
+        shared.problem().expect("text").render(Style::plain()),
+        "error: This project has 3 boxes with a terminal. Name one:\n  \
+         local-minvmd/local-minvmd0/web  local-minvmd/local-minvmd1/web  api\n\
+         \x20 → min box attach <name>\n"
+    );
+    let one_host = BoxAttachRefusal::Ambiguous {
+        candidates: vec![
+            on(
+                "web",
+                "local-minvmd0",
+                "0199f000-0000-7000-8000-000000000001",
+            ),
+            on(
+                "web",
+                "local-minvmd0",
+                "0199f000-0000-7000-8000-000000000002",
+            ),
+        ],
+    };
+    assert_eq!(
+        one_host.problem().expect("text").render(Style::plain()),
+        "error: This project has 2 boxes with a terminal. Name one:\n  \
+         0199f000-0000-7000-8000-000000000001  0199f000-0000-7000-8000-000000000002\n\
+         \x20 → min box attach <name>\n"
+    );
 
     let finished = crate::BoxExecRefusal::NotRunning {
         target: "ux-proj-fail".to_owned(),
@@ -35705,6 +35875,33 @@ fn proposal_refusals_read_as_the_proposal() {
          \x20 → min box logs ux-proj-fail    what it printed\n\
          \x20 → min task run fail            run the task again\n"
     );
+    // CodeRabbit on #4203: the rerun command of a box from another
+    // project carries -C with that project's root, quoted for the shell.
+    // A box whose listing gives no root gets no rerun command.
+    let mut task_box = address_entry("0199f000-0000-7000-8000-000000000001", "fail", "exited");
+    task_box.box_type = Some("task".to_owned());
+    task_box.entry = Some("fail".to_owned());
+    task_box.project_root = Some(paths::HostAbsPath::try_new("/work/my proj").unwrap());
+    let here = paths::HostAbsPath::try_new("/work/my proj").unwrap();
+    let other = paths::HostAbsPath::try_new("/work/other").unwrap();
+    assert_eq!(
+        crate::cmd::finished_box(&task_box, Some(&here))
+            .rerun
+            .as_deref(),
+        Some("min task run fail")
+    );
+    assert_eq!(
+        crate::cmd::finished_box(&task_box, Some(&other))
+            .rerun
+            .as_deref(),
+        Some("min -C '/work/my proj' task run fail")
+    );
+    assert_eq!(
+        crate::cmd::finished_box(&task_box, None).rerun.as_deref(),
+        Some("min -C '/work/my proj' task run fail")
+    );
+    task_box.project_root = None;
+    assert_eq!(crate::cmd::finished_box(&task_box, Some(&here)).rerun, None);
 
     let refusal = boxes::box_name::check_written_name("Bad_Name").unwrap_err();
     assert_eq!(

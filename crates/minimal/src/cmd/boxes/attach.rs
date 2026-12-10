@@ -827,13 +827,7 @@ impl BoxAttachRefusal {
         };
         let names = candidates
             .iter()
-            .map(|c| {
-                if c.name.is_empty() {
-                    c.box_id.to_string()
-                } else {
-                    crate::human_errors::printable(&c.name)
-                }
-            })
+            .map(|c| candidate_address(c, candidates))
             .collect::<Vec<_>>()
             .join("  ");
         Some(
@@ -863,6 +857,32 @@ impl BoxAttachRefusal {
             Self::ConnectionLost { .. } => "connection lost",
         }
     }
+}
+
+/// How the several-boxes refusal names the candidate `c` among
+/// `candidates`: its name, which is the short form, while no other
+/// candidate has it. A name two candidates share is qualified as
+/// `provider/host/name`, the form a box address takes, so each entry
+/// names one box. When the two are on one host as well, only the box id
+/// tells them apart. A box with no name is named by its id.
+pub(crate) fn candidate_address(c: &AddressCandidate, candidates: &[AddressCandidate]) -> String {
+    if c.name.is_empty() {
+        return c.box_id.to_string();
+    }
+    let shares = |other: &&AddressCandidate| !std::ptr::eq(*other, c) && other.name == c.name;
+    let mut sharing = candidates.iter().filter(shares).peekable();
+    if sharing.peek().is_none() {
+        return crate::human_errors::printable(&c.name);
+    }
+    if sharing.any(|other| other.provider == c.provider && other.host == c.host) {
+        return c.box_id.to_string();
+    }
+    format!(
+        "{}/{}/{}",
+        crate::human_errors::printable(&c.provider),
+        crate::human_errors::printable(&c.host),
+        crate::human_errors::printable(&c.name)
+    )
 }
 
 impl std::fmt::Display for BoxAttachRefusal {
