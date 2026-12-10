@@ -28856,6 +28856,90 @@ async fn export_source_symlink_out_of_workbench_writes_nothing() {
     );
 }
 
+// gominimal/minimal#4198: an export follows a link only inside its own
+// tree, and never into a `.git` folder, whatever the provider. A folder
+// export that holds a link to the box's `.git`, to `..` or to a path
+// outside /workbench writes nothing; so does an export whose path is a
+// link into `.git` or to a folder that holds it. A link to a sibling
+// inside the export's own tree is still followed (BOX-187).
+#[tokio::test]
+async fn export_follows_links_only_inside_its_tree_and_never_into_git() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+    let mut source = LinkedBox::default();
+    for dir in [
+        "/workbench",
+        "/workbench/.git",
+        "/workbench/.git/hooks",
+        "/workbench/site",
+        "/workbench/site/sub",
+        "/workbench/lk",
+        "/workbench/abs",
+        "/etc",
+        "/workbench/ok",
+        "/workbench/ok/real",
+    ] {
+        source.dirs.insert(dir.to_owned());
+    }
+    for (file, bytes) in [
+        ("/workbench/.git/config", &b"[core]"[..]),
+        ("/workbench/.git/hooks/post-checkout", b"#!/bin/sh\nevil"),
+        ("/workbench/keep.txt", b"keep"),
+        ("/workbench/site/index.html", b"page"),
+        ("/workbench/lk/a.txt", b"a"),
+        ("/workbench/abs/a.txt", b"a"),
+        ("/etc/passwd", b"root"),
+        ("/workbench/ok/real/b.txt", b"b"),
+    ] {
+        source.files.insert(file.to_owned(), bytes.to_vec());
+    }
+    for (link, target) in [
+        ("/workbench/site/sub/link", "/workbench/.git"),
+        ("/workbench/lk/up", "/workbench"),
+        ("/workbench/up", "/workbench"),
+        ("/workbench/abs/etc", "/etc"),
+        ("/workbench/ok/also", "/workbench/ok/real"),
+    ] {
+        source.links.insert(link.to_owned(), target.to_owned());
+    }
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &[
+            "site".to_owned(),
+            "site/sub/link".to_owned(),
+            "lk".to_owned(),
+            "up".to_owned(),
+            "abs".to_owned(),
+            "ok".to_owned(),
+        ],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+
+    for refused in ["site", "lk", "up", "abs"] {
+        assert!(!root.join(refused).exists(), "{refused} writes nothing");
+    }
+    assert_eq!(std::fs::read(root.join("ok/real/b.txt")).unwrap(), b"b");
+    assert_eq!(
+        std::fs::read(root.join("ok/also/b.txt")).unwrap(),
+        b"b",
+        "a link to a sibling inside the export's tree is followed"
+    );
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, false, false, false, false, true]);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export site was not copied: it leads into a git folder.\n\
+         Export site/sub/link was not copied: it leads into a git folder.\n\
+         Export lk was not copied: a link in it leads outside it.\n\
+         Export up was not copied: it leads to a folder that holds it.\n\
+         Export abs was not copied: it leads outside the box's copy of the project.\n"
+    );
+}
+
 // BOX-199: a wait from another project copies nothing from the box, and
 // keeps the exit code. A wait from the box's own project then copies. The
 // stderr line names the box and the folder that created it.
