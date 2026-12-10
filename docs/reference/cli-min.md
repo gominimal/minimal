@@ -931,14 +931,21 @@ min box audit <BOX> [-o jsonl] [--follow]
 min box audit --parent <BOX> [-o jsonl] [--follow]
 ```
 
-Shows what the local Box Egress Proxy recorded for a box: each request the
-proxy admitted or refused, each secret minted for the box, and the box's
-revocation. Give a box or `--parent`, not both.
+Shows what the local Box Egress Proxy recorded for a box: each request that
+the proxy admitted or refused, each secret that it minted for the box, and
+the box's revocation. Give a box or `--parent`, not both.
 
-Name the box by its id or its name. An id also reads a removed box, for as
-long as the proxy keeps the log files that hold its records. A name reads
-the running box of that name, else the newest box created under it, and
-`min` prints the id it read.
+Name the box by its id or its name. An id also reads a removed box. The proxy
+keeps its log apart from the box, so `min box rm` and `min box prune` leave
+the records, for as long as the proxy keeps the log files that hold them. A
+name reads the running box of that name, else the newest box created under
+it. The command then prints the id it read on standard error.
+
+Each line gives the record's kind (`decision`, `mint` or `revocation`), the
+outcome (`admit` or `refuse`), the upstream host, the identifier, the
+resource and the permission. A record with a marker, such as `full`, adds
+it. A record with a handle adds `jti=<id>`. Under `--parent`, each line
+starts with the id of the child box it is about.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -946,37 +953,10 @@ the running box of that name, else the newest box created under it, and
 | `--output jsonl` | `-o` | Write each record as one JSON line, as the proxy wrote it |
 | `--follow` | | Show the records so far, then each new record, until you interrupt the command |
 
-Run `min box audit` on the host. Inside a box, it refuses every target. For
-`self`, the refusal has the error code `audit_self_unsupported_unenrolled`.
-
-### `box audit`
-
-```
-min box audit [-o jsonl] [--follow] <BOX>
-min box audit --parent <BOX> [-o jsonl] [--follow]
-```
-
-Shows what the local Box Egress Proxy recorded for a box. It records each
-request it admitted or refused and each secret it minted for the box. It
-also records the box's revocation. `BOX` is the box's name or id, or
-`self`. A name reads the running box of that name, else the newest box
-created under it. The command prints the id it read on standard error. The proxy keeps its log
-apart from the box, so `min box rm` and `min box prune` leave the records,
-and a removed box's records stay readable by its id. Inside a box, `self`
-needs a host enrolled with a Gatehouse. On a host that is not enrolled the
-command exits 1 with the code `audit_self_unsupported_unenrolled`.
-
-Each line gives the record's kind (`decision`, `mint` or `revocation`), the
-outcome (`admit` or `refuse`), the upstream host, the identifier, the
-resource and the permission. A record with a marker, such as `full`, adds
-it, and a record with a handle adds `jti=<id>`. Under `--parent`, each line
-starts with the id of the child box it is about.
-
-| Flag | Short | Description |
-|------|-------|-------------|
-| `--parent <BOX>` | | Show the records of every child box of this box together, each line naming its box |
-| `--output jsonl` | `-o` | Write each record as one JSON line, as the proxy wrote it |
-| `--follow` | | Show the records so far, then each new record, until you interrupt the command |
+Run `min box audit` on the host. Inside a box, it refuses every target and
+names the command to run on the host. For `self` inside a box, the refusal
+exits 1 with the error code `audit_self_unsupported_unenrolled`. On the host,
+`self` names no box, so the command refuses it.
 
 ### `box cp`
 
