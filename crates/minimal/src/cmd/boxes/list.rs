@@ -2633,7 +2633,6 @@ pub(crate) mod look_tests {
                 wide: Some("min ls -o wide"),
                 pools,
                 current: None,
-                hosts: Vec::new(),
             },
         )
         .unwrap();
