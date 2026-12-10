@@ -962,8 +962,11 @@ commits that were already there and that no remote has.
 For either box, the command then asks or refuses, as for work made in the
 box. Where git cannot run, the command reads a box from an older Minimal by
 its files alone. It then does not see a commit that left the files as they
-were. A box whose submodules made commits reads as one the command cannot
-check. The command removes a box with no such work. On a terminal, it asks
+were. A box whose submodules keep their git folders under `.git/modules`, and
+made commits, reads as one the command cannot check. So does a box whose
+submodules keep their git folders anywhere else in `.git`. A submodule with
+its own `.git` folder holds its commits in files that the command compares,
+so its commits show as changed files. The command removes a box with no such work. On a terminal, it asks
 before it removes a box that has such work, or a box it cannot check. Off a
 terminal, or with `--no-input`, it refuses that box with exit code 2. The
 message lists the work that removing the box deletes, in the same lines a

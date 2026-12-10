@@ -367,6 +367,7 @@ pub(crate) async fn assess_baseline_first(
         if git_repository_at(&root).await.is_ok()
             && submodules_in_use(&root).await
             && (delta.start_modules.is_none()
+                || !submodule_gitdirs_covered(&root).await
                 || modules_digest_of(&root).await != delta.start_modules)
         {
             return Unread {
@@ -374,6 +375,15 @@ pub(crate) async fn assess_baseline_first(
                 error: "a submodule's commits changed or cannot be compared, and this check \
                         does not count them"
                     .to_owned(),
+            }
+            .into_response();
+        }
+        // Refs git would not read, such as a ref folder that is a link,
+        // can hold commits the count does not see: the box is not checked.
+        if git_repository_at(&root).await.is_ok() && ref_digest_of(&root).await.is_none() {
+            return Unread {
+                path: root.join(".git").join("refs"),
+                error: "the repository's refs cannot be read safely".to_owned(),
             }
             .into_response();
         }
@@ -537,6 +547,11 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
             "it has git submodules, which this check does not read".to_owned(),
         ));
     }
+    if ref_digest_of(root).await.is_none() {
+        return Err(VcsDecline::GitFailed(
+            "the repository's refs cannot be read safely".to_owned(),
+        ));
+    }
     // `git status` hashes a changed file through its filter driver, a
     // program the box's config names (#4179). Every driver the config
     // defines is set to nothing for this command, and submodules, whose own
@@ -611,13 +626,22 @@ fn ref_digest(root: &Path) -> Option<blake3::Hash> {
     }
     let mut files = vec![git_dir.join("HEAD"), git_dir.join("packed-refs")];
     let refs = git_dir.join("refs");
-    if refs.is_dir() {
-        for entry in WalkDir::new(refs).follow_links(false) {
-            let entry = entry.ok()?;
-            if entry.file_type().is_file() {
-                files.push(entry.into_path());
+    match std::fs::symlink_metadata(&refs) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            for entry in WalkDir::new(refs).follow_links(false) {
+                let entry = entry.ok()?;
+                // A ref folder or file that is a link names refs elsewhere,
+                // which the digest would not read: it cannot be compared.
+                if entry.path_is_symlink() {
+                    return None;
+                }
+                if entry.file_type().is_file() {
+                    files.push(entry.into_path());
+                }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
     }
     files.sort();
     let mut hasher = blake3::Hasher::new();
@@ -655,6 +679,10 @@ fn modules_digest(root: &Path) -> Option<blake3::Hash> {
     let mut files = Vec::new();
     for entry in WalkDir::new(&modules).follow_links(false) {
         let entry = entry.ok()?;
+        // A link names refs elsewhere, which the digest would not read.
+        if entry.path_is_symlink() {
+            return None;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -716,6 +744,73 @@ async fn submodules_in_use(root: &Path) -> bool {
         }),
         Err(_) => true,
     }
+}
+
+/// Whether every initialised submodule of the repository at `root` keeps
+/// its git folder where a check reads it: an embedded `sub/.git` folder,
+/// which the file walk reads, or a `gitdir:` that resolves under
+/// `.git/modules`, which [`modules_digest`] reads. A git folder anywhere
+/// else in `.git`, outside the workspace, behind a link, or one that cannot
+/// be read, is not covered.
+async fn submodule_gitdirs_covered(root: &Path) -> bool {
+    let Ok(entries) = run_git(root, &["ls-files", "-z", "--format=%(objectmode) %(path)"]).await
+    else {
+        return false;
+    };
+    let root = root.to_path_buf();
+    let check = crate::traced::spawn_blocking(move || {
+        let Ok(top) = root.canonicalize() else {
+            return false;
+        };
+        let git = top.join(".git");
+        let modules = git.join("modules");
+        entries
+            .split('\0')
+            .filter_map(|entry| entry.strip_prefix("160000 "))
+            .all(|path| {
+                let dotgit = top.join(path).join(".git");
+                match std::fs::symlink_metadata(&dotgit) {
+                    // Not initialised: no work to hold.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                    // An embedded repository: the file walk reads it.
+                    Ok(meta) if meta.file_type().is_dir() => true,
+                    Ok(meta) if meta.file_type().is_file() => {
+                        let Ok(Some(bytes)) = read_ref_file(&dotgit) else {
+                            return false;
+                        };
+                        let Some(gitdir) = git_pointer(&bytes, b"gitdir: ") else {
+                            return false;
+                        };
+                        let Ok(real) = top.join(path).join(gitdir).canonicalize() else {
+                            return false;
+                        };
+                        real.starts_with(&modules) && !real.is_symlink()
+                    }
+                    // A link, or anything else.
+                    Ok(_) => false,
+                }
+            })
+    });
+    tokio::time::timeout(WALK_TIMEOUT, check)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false)
+}
+
+/// The path in a `.git` file: the bytes after `prefix`, without the line
+/// ends git strips. `None` when the file does not start with `prefix`.
+fn git_pointer(bytes: &[u8], prefix: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut path = bytes.strip_prefix(prefix)?;
+    while let Some(rest) = path
+        .strip_suffix(b"\n")
+        .or_else(|| path.strip_suffix(b"\r"))
+    {
+        path = rest;
+    }
+    (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
 }
 
 /// [`ref_digest`] on the blocking pool, bounded by [`WALK_TIMEOUT`].
@@ -2141,6 +2236,73 @@ mod tests {
             minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
             "an untouched submodule outside .git/modules reads by the baseline"
         );
+    }
+
+    /// A submodule whose git folder sits in `.git` but outside
+    /// `.git/modules` is where neither the file walk nor the digest reads,
+    /// so the box is not checked rather than clean (#4179).
+    #[tokio::test]
+    async fn a_submodule_gitdir_outside_the_modules_folder_is_not_read_as_clean() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let Some(sub) = repo() else { return };
+        assert!(git_in(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "sub",
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "add sub"]));
+        assert!(
+            submodule_gitdirs_covered(&root).await,
+            "the usual layout is covered"
+        );
+        // The submodule's git folder sits within `.git`, out of `modules`,
+        // from before the box started, so the modules digest is the same
+        // at the start and at removal: only the layout tells.
+        std::fs::create_dir_all(root.join(".git/custom")).unwrap();
+        std::fs::rename(root.join(".git/modules/sub"), root.join(".git/custom/sub")).unwrap();
+        write(&root, "sub/.git", "gitdir: ../.git/custom/sub\n");
+        assert!(!submodule_gitdirs_covered(&root).await);
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert!(matches!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::Unchecked { .. }
+        ));
+    }
+
+    /// A ref folder that is a link names refs the digest would not read, and
+    /// git may not read them either: the digest gives nothing, and the box
+    /// is not checked rather than clean (#4179).
+    #[tokio::test]
+    async fn a_linked_ref_folder_is_not_read_as_clean() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        let heads = root.join(".git/refs/heads");
+        let elsewhere = root.join(".git/elsewhere");
+        std::fs::rename(&heads, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &heads).unwrap();
+        assert_eq!(ref_digest(&root), None);
+        let minimald_rpc::SessionDeltaResponse::Unchecked { path, .. } =
+            assess_baseline_first(root.clone(), Some(delta)).await
+        else {
+            panic!("a linked ref folder is not clean");
+        };
+        assert_eq!(Path::new(&path), root.join(".git/refs"));
+        assert_eq!(vcs_at_risk(&root).await, None, "the VCS check declines");
     }
 
     /// The ref files are the box's: a `packed-refs` that is a link to an
