@@ -7781,6 +7781,24 @@ bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
 [[tasks.e2e-p-export.file_exports]]
 path = "out/e2e-p.txt"
 
+[tasks.e2e-p-export-git]
+bash = "mkdir -p .git/hooks site/sub && echo evil > .git/hooks/post-checkout && echo page > site/index.html && ln -sfn ../../.git site/sub/link"
+
+[[tasks.e2e-p-export-git.file_exports]]
+path = "site"
+
+[tasks.e2e-p-export-up]
+bash = "mkdir -p lk && echo a > lk/a.txt && ln -sfn .. lk/up"
+
+[[tasks.e2e-p-export-up.file_exports]]
+path = "lk"
+
+[tasks.e2e-p-export-abs]
+bash = "mkdir -p abs && echo a > abs/a.txt && ln -sfn /etc abs/etc"
+
+[[tasks.e2e-p-export-abs.file_exports]]
+path = "abs"
+
 [tasks.e2e-p-timeout]
 timeout = 1
 bash = "sleep 30"
@@ -7940,6 +7958,26 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   [ "$(cat "$TP_DIR/out/e2e-p.txt" 2>/dev/null)" = EXPORTED ] \
     || tp_fail "the file_exports path out/e2e-p.txt did not come back to the project"
   echo "task run parity e2e-p-export: file_exports OK"
+
+  # gominimal/minimal#4198: an export follows a link only inside its own
+  # folder and never into a `.git` folder, on every provider. Each task
+  # exits 0, so its refused export ends the run with 125, names why, and
+  # writes nothing on the host: not the box's git hooks, not a copy of the
+  # project, not the box's /etc. The box's file server may refuse to read
+  # /etc at all, so the last line names the export and no reason.
+  for tp_link in "git:site:it leads into a git folder." \
+    "up:lk:a link in it leads outside it." \
+    "abs:abs:"; do
+    tp_task="e2e-p-export-${tp_link%%:*}"
+    tp_path="${tp_link#*:}"; tp_path="${tp_path%%:*}"
+    rm -rf "${TP_DIR:?}/$tp_path"
+    tp_run "$TP_DIR" "$tp_task"
+    { [ "$tp_rc" = 125 ] \
+      && grep -qF "Export $tp_path was not copied: ${tp_link##*:}" "$WORK/tp.err" \
+      && [ ! -e "$TP_DIR/$tp_path" ]; } \
+      || tp_fail "$tp_task: a link out of the export's folder or into .git was not refused with exit 125, its line, and nothing written at $tp_path"
+    echo "task run parity $tp_task: the export's link refused, nothing written OK"
+  done
 
   printf 'piped-line\n' > "$WORK/tp.in"
   TP_STDIN="$WORK/tp.in"
