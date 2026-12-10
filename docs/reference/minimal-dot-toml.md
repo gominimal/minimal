@@ -988,7 +988,7 @@ Minimal reads one, it prints a hint that names the change to make.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-| `profile` under `[defaults]` | no `profile`: list its packages in `packages`, as the paragraph below this table says |
+| `profile` under `[defaults]` | the same key under [`[defaults.task]`](#defaults), which the hint names. Then remove `profile` and list its packages in `packages`, as the paragraph below this table says |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
