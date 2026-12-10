@@ -10329,8 +10329,10 @@ fn a_task_launch_mounts_its_tasks_own_patch_table() {
         spec.box_type = box_type.to_string();
         spec.type_root = None;
         if runs {
+            // A run's spec: it ends with its argv, which runs on pipes.
             spec.lifetime = mfile::spec::Lifetime::UntilComplete;
             spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+            spec.pty_enabled = false;
         } else {
             spec.lifetime = mfile::spec::Lifetime::UntilStopped;
         }
@@ -10373,6 +10375,14 @@ fn a_task_launch_mounts_its_tasks_own_patch_table() {
                 .is_none(),
             "{key}: a box whose entrypoint is not a run mounts no task patch"
         );
+        let mut on_terminal = launch("p", boxes::TASK_BOX_TYPE);
+        if let Some(spec) = on_terminal.spec.as_mut() {
+            Arc::make_mut(spec).pty_enabled = true;
+        }
+        assert!(
+            on_terminal.task_patch(&ctx, &argv).unwrap().is_none(),
+            "{key}: a box whose argv runs on its terminal is no run and mounts no task patch"
+        );
         assert!(
             launch("plain", boxes::TASK_BOX_TYPE)
                 .task_patch(&ctx, &argv)
@@ -10413,8 +10423,10 @@ fn a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does() {
         spec.entry = entry.to_string();
         spec.box_type = box_type.to_string();
         spec.type_root = None;
+        // A run's spec: it ends with its argv, which runs on pipes.
         spec.lifetime = mfile::spec::Lifetime::UntilComplete;
         spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+        spec.pty_enabled = false;
         LaunchSpec {
             spec: Some(Arc::new(spec)),
             for_hooks: false,
