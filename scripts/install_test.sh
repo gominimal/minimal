@@ -288,6 +288,8 @@ case "${1:-}" in
                 if [ -f "$HOME/hostlist.vm_stopped" ]; then
                     printf 'local-minvmd0    local-minvmd   stopped\n'
                 fi
+                # $HOME/hostlist.rows: more rows, as the file holds them.
+                [ -f "$HOME/hostlist.rows" ] && cat "$HOME/hostlist.rows"
                 printf 'note: a stand-in note line after the rows\n'
                 # $HOME/hostlist.unlisted: the named VMs of a VM host could
                 # not be read, and the listing leaves them out.
@@ -329,6 +331,20 @@ case "${1:-}" in
                 ;;
             *) echo "mock min: no such host verb: ${2:-}" >&2; exit 2 ;;
         esac
+        ;;
+    provider)
+        # `provider list` prints the provider this `min` selects: local, or
+        # local-minvmd with $HOME/provider.vm.
+        if [ "$_host_stop" -eq 0 ]; then
+            echo "error: unrecognized subcommand 'provider'" >&2
+            exit 2
+        fi
+        printf 'PROVIDER       HOSTS\n'
+        if [ -f "$HOME/provider.vm" ]; then
+            printf 'local-minvmd   local-minvmd0\n'
+        else
+            printf 'local          local0\n'
+        fi
         ;;
     box)
         # $HOME/boxlist.json: the listing prints this file, as a `min` with
@@ -4047,7 +4063,10 @@ case_uninstall() {
     check 1 "$rc" "purge: no terminal and no --yes is refused (R8.2)"
     want_ok "purge: the refusal names --yes (R8.2)" \
         grep -qxF "there is no terminal to confirm on; run again with --yes to delete them." "$OUT"
-    want_ok "purge: the refusal says nothing was removed (R8.2)" grep -q "aborted: nothing was removed" "$OUT"
+    want_ok "purge: the refusal says nothing was removed (R8.2)" grep -qxF "Nothing was removed." "$OUT"
+    want_err "purge: the refusal words it as a no does (#4181)" grep -q "aborted" "$OUT"
+    want_ok "purge: one blank line opens the output, not two (#4181)" \
+        test -n "$(sed -n 2p "$OUT")"
     want_ok "purge: it says it deletes every box, and why it cannot name them (R8.2, #4181)" \
         grep -qxF -- "--purge deletes every box and its files. This run cannot name them while Minimal is stopped." "$OUT"
     want_ok "purge: the trees follow the boxes (R8.2)" grep -qxF "It also deletes these directories:" "$OUT"
@@ -4063,7 +4082,10 @@ case_uninstall() {
     check 1 "$rc" "purge: answering no aborts (R8.2)"
     want_ok "purge: it asks (R8.2)" grep -qF "Delete every box and these directories? [y/N]" "$OUT"
     # The answer comes from a file, which echoes no newline after the question.
-    want_ok "purge: a no says nothing was removed (#4181)" grep -q "\[y/N\] Nothing was removed\.$" "$OUT"
+    want_ok "purge: a no says nothing was removed, on a line of its own (#4181)" \
+        grep -qxF "Nothing was removed." "$OUT"
+    want_ok "purge: the question line ends after the answer read from a file (#4181)" \
+        grep -qx "Delete every box and these directories? \[y/N\] " "$OUT"
     want_err "purge: a no is not reported as an error (#4181)" grep -q "aborted" "$OUT"
 
     # With a daemon running, the question names each box the installed min
@@ -4146,19 +4168,66 @@ case_uninstall() {
         grep -q "There are no boxes" "$OUT"
 
     # min box list starts the host it selects when that host is stopped (a
-    # VM boot on the VM provider). With any local host stopped, the purge
-    # does not list, and says which host is stopped.
-    : >"$HP1B/hostlist.vm_stopped"
+    # VM boot on the VM provider), and only probes the others. With the
+    # selected host stopped, the purge does not list, and says which host
+    # is stopped.
+    : >"$HP1B/hostlist.vm_stopped"; : >"$HP1B/provider.vm"
     printf '[\n]\n' >"$HP1B/boxlist.json"
     : >"$HP1B/min.calls"
     TTY_FILE="$root/tty-purge-n"
     run p1b_vm_stopped "$HP1B" --uninstall --purge
     TTY_FILE=
-    want_ok "purge: a stopped host skips the listing, with one line (#4181)" \
+    want_ok "purge: a stopped selected host skips the listing, with one line (#4181)" \
         grep -qxF -- "--purge deletes every box and its files. This run cannot name them while local-minvmd0 is stopped." "$OUT"
-    want_err "purge: a stopped host is never started by a listing (#4181)" grep -q " box$" "$HP1B/min.calls"
+    want_err "purge: a stopped selected host is never started by a listing (#4181)" grep -q " box$" "$HP1B/min.calls"
     want_ok "purge: the trees follow (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    rm -f "$HP1B/provider.vm"
+
+    # A stopped host that min does not select is only probed, so the boxes
+    # are listed: the native provider selected beside a stopped VM.
+    printf '[\n  {\n    "id": "b1",\n    "name": "web",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "running"\n  }\n]\n' "$HP1B" >"$HP1B/boxlist.json"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_other_stopped "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a stopped host min does not select still lists the boxes (#4181)" \
+        grep -qxF "      web  running  proj" "$OUT"
+    want_ok "purge: the listing ran (#4181)" grep -q " box$" "$HP1B/min.calls"
     rm -f "$HP1B/hostlist.vm_stopped"
+
+    # The default VM selected and running, beside a stopped named VM, whose
+    # boxes the listing gives from its saved records: the boxes are listed.
+    # A stopped audit.local-minvmd0 row, the audit-log folder an RC2 min
+    # misreads as a host (#4211), is ignored.
+    : >"$HP1B/provider.vm"
+    {
+        printf 'local-minvmd0    local-minvmd   running\n'
+        printf 'n113.local-minvmd0 local-minvmd stopped\n'
+        printf 'audit.local-minvmd0 local-minvmd stopped\n'
+    } >"$HP1B/hostlist.rows"
+    printf '[\n  {\n    "id": "b3",\n    "name": "api",\n    "project": "%s/proj",\n    "project_name": "proj",\n    "state": "stopped"\n  }\n]\n' "$HP1B" >"$HP1B/boxlist.json"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_named_stopped "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a stopped named VM beside a running default lists the boxes (#4181)" \
+        grep -qxF "      api  stopped  proj" "$OUT"
+    want_err "purge: a stopped named VM does not skip the listing (#4181)" grep -q "cannot name them" "$OUT"
+    want_err "purge: a stopped audit. row is ignored (#4211)" grep -q "audit" "$OUT"
+    rm -f "$HP1B/hostlist.rows" "$HP1B/provider.vm"
+
+    # A selected host that is not responding is not listed either.
+    printf 'local-minvmd0    local-minvmd   not responding\n' >"$HP1B/hostlist.rows"
+    : >"$HP1B/provider.vm"
+    : >"$HP1B/min.calls"
+    TTY_FILE="$root/tty-purge-n"
+    run p1b_vm_unresponsive "$HP1B" --uninstall --purge
+    TTY_FILE=
+    want_ok "purge: a selected host that does not respond skips the listing (#4181)" \
+        grep -qxF -- "--purge deletes every box and its files. This run cannot name them while local-minvmd0 is not responding." "$OUT"
+    want_err "purge: a selected host that does not respond is not listed (#4181)" grep -q " box$" "$HP1B/min.calls"
+    rm -f "$HP1B/hostlist.rows" "$HP1B/provider.vm"
+    printf '[\n]\n' >"$HP1B/boxlist.json"
 
     # An empty listing with every host up says there are no boxes.
     TTY_FILE="$root/tty-purge-n"

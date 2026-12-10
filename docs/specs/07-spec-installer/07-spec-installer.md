@@ -1293,15 +1293,21 @@ every box and its files. Before the trees, it names each box that the
 installed `min` lists, with its state and its project. A box without a name
 shows its short id. It then lists each tree that exists. The box list comes
 from `min box list --all`. That command starts the daemon of the host it
-selects, and on the VM provider that boots a VM. So the purge lists boxes
-only while every local host runs. When a local host is not running, one
-line names that host. When the installed `min` fails to list the boxes, one line says
-so. The trees follow either line. The purge deletes exactly the trees that
-it listed. It then asks on the terminal. `--yes` answers yes and asks
-nothing. With no terminal and no `--yes`, it refuses with exit 1 and names
-`--yes`, and removes nothing. A "no" also removes nothing. It prints
-`Nothing was removed.` and exits 1. A real run prints each tree as it
-removes it. A dry run (R8.3) asks nothing.
+selects, and on the VM provider that boots a VM. It only probes every other
+host, and a stopped other host gives the boxes its saved records hold. So
+the purge lists boxes only while the host that `min` selects runs, and the
+installed `min` names that host's provider. A stopped named VM or other
+local host does not keep the boxes from being listed. When the selected
+host is not running, one line names that host. When the installed `min`
+fails to list the boxes, one line says so. The trees follow either line.
+The purge deletes exactly the trees that it listed. It then asks on the
+terminal. `--yes` answers yes and asks nothing. With no terminal and no
+`--yes`, it refuses with exit 1 and names `--yes`, and removes nothing. A
+"no" also removes nothing, and exits 1. The refusal and the "no" say that
+nothing was removed in the same words. An answer that was not typed on a
+terminal is followed by a line break, so the next line starts on a line of
+its own. A real run prints each tree as it removes it. A dry run (R8.3)
+asks nothing.
 
 A plain uninstall keeps the boxes. When it has to end live sessions, it
 says so before the R5.5 question, because that question reads like a
@@ -1355,9 +1361,11 @@ when one answers, and that it cannot tell when the check does not settle it.
   them without a question and still lists them. The trees that a purge
   prints as removed are the trees that it listed. With every host running,
   the question names each box with its state and project, before the trees.
-  A box without a name shows its short id. A stopped host or a failed
-  listing gives one line, and the trees still follow. A "no" prints
-  `Nothing was removed.`. `--purge --dry-run` asks
+  A box without a name shows its short id. A stopped named VM beside a
+  running selected host still lets the boxes be listed. A stopped selected
+  host or a failed listing gives one line, and the trees still follow. The
+  refusal and a "no" each say that nothing was removed in the same words.
+  `--purge --dry-run` asks
   nothing. A plain uninstall over live sessions says that it keeps the
   boxes before it asks. A `--purge` run does not say it.
 

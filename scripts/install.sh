@@ -893,11 +893,10 @@ purge_trees() {
 # at two spaces with one key per line at four. Fails, printing why on
 # stdout as a sentence, when it cannot list them:
 #
-# - no daemon runs, or a local host is stopped: `min box list` starts the
-#   daemon of the host it selects (ensure_daemon in crates/minimal/src/cmd/
-#   boxes/list.rs), which on the VM provider boots a VM, only to show it.
-#   Other hosts are only probed, but the installer cannot tell which host
-#   `min` selects, so any stopped local host skips the listing;
+# - no daemon runs, or the host `min` selects is not running: `min box list`
+#   starts the daemon of the host it selects (ensure_daemon in
+#   crates/minimal/src/cmd/boxes/list.rs), which on the VM provider boots a
+#   VM, only to show it. See purge_selected_host;
 # - a `min` that cannot list them (one from before `min box list`);
 # - a listing that left out a host that did not answer;
 # - a listing whose layout this parser does not read, so that it never
@@ -913,12 +912,21 @@ purge_box_rows() {
         *) echo "The installed min could not list them."; return 1 ;;
     esac
     if min_has_host_stop; then
-        _pb_stopped="$("$bindir/min" host list 2>/dev/null </dev/null \
-            | awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 == "stopped" { print $1; exit }')"
-        if [ -n "$_pb_stopped" ]; then
-            echo "This run cannot name them while $_pb_stopped is stopped."
+        if ! _pb_sel="$(purge_selected_host)"; then
+            echo "The installed min could not list them."
             return 1
         fi
+        case "$_pb_sel" in
+            *" running") ;;
+            *" not responding")
+                echo "This run cannot name them while ${_pb_sel% not responding} is not responding."
+                return 1
+                ;;
+            *)
+                echo "This run cannot name them while ${_pb_sel%% *} is stopped."
+                return 1
+                ;;
+        esac
     fi
     _pb_err="$(mktemp 2>/dev/null || mktemp -t minimal)" || {
         echo "The installed min could not list them."
@@ -970,6 +978,47 @@ purge_box_rows() {
     [ -z "$_pb_rows" ] || printf '%s\n' "$_pb_rows"
 }
 
+# purge_selected_host — the host a `min box list` of the installed `min`
+# selects, and its state from `min host list`, as "<host> <state>". A host
+# with no row has no daemon to answer, so it is stopped. Fails when either
+# listing fails or does not read as expected.
+#
+# Only the selected host matters: `min box list` starts it, and only probes
+# every other host. A stopped other host gives the boxes its saved records
+# hold, marked stopped (list_other_host in crates/minimal/src/cmd/boxes/
+# list.rs), so a stopped named VM beside a running default does not keep its
+# boxes out of the listing.
+#
+# The selected host is the default VM or the native daemon, instance 0
+# (resolve_host_dir in crates/minimal-client): this run passes no --vm. The
+# provider decides which: --provider, then MIN_PROVIDER, then the provider
+# key of config.toml, then the VM provider where /dev/kvm opens, and always
+# the VM provider on macOS (resolve_default_provider in
+# crates/minimal/src/cmd/hosts.rs). The installer does not repeat that
+# chain. It asks `min provider list`, which without --all prints the
+# provider `min` selects, through the same resolution, and starts nothing.
+# Every `min` with `min host stop` has it.
+#
+# Rows of other hosts are not read, so a stopped `audit.local-minvmd0` row
+# changes nothing: RC2's `min host list` misreads the audit-log folder as a
+# named VM (#4211).
+purge_selected_host() {
+    _ps_prov="$("$bindir/min" provider list 2>/dev/null </dev/null \
+        | awk 'NR == 2 { print $1; exit }')" || return 1
+    case "$_ps_prov" in
+        local|local-minvmd) ;;
+        *) return 1 ;;
+    esac
+    _ps_host="${_ps_prov}0"
+    _ps_hl="$("$bindir/min" host list 2>/dev/null </dev/null)" || return 1
+    _ps_state="$(printf '%s\n' "$_ps_hl" | awk -v h="$_ps_host" '
+        NR > 1 && $1 == h {
+            s = $3; for (i = 4; i <= NF; i++) s = s " " $i
+            print s; exit
+        }')"
+    printf '%s %s\n' "$_ps_host" "${_ps_state:-stopped}"
+}
+
 # confirm_purge <trees> — --purge deletes every box and its files with the
 # state tree, so it names each box the installed `min` lists, says which
 # trees go, and asks on the terminal (R8.2). <trees> is the list
@@ -981,7 +1030,7 @@ purge_box_rows() {
 confirm_purge() {
     _cp_trees="$1"
     [ -n "$_cp_trees" ] || return 0
-    say ""
+    # do_uninstall already printed the blank line that opens its output.
     if _cp_boxes="$(purge_box_rows)"; then
         if [ -n "$_cp_boxes" ]; then
             say "--purge deletes every box and its files:"
@@ -1002,17 +1051,23 @@ confirm_purge() {
     _tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
     if ! (exec <"$_tty") 2>/dev/null; then
         say "there is no terminal to confirm on; run again with --yes to delete them."
+        purge_no_terminal=1
         return 1
     fi
     printf 'Delete every box and these directories? [y/N] ' >&2
     _ans=
     read -r _ans <"$_tty" || _ans=
+    # A terminal echoes the typed answer and its newline. An answer read
+    # from a file (MINIMAL_OVERRIDE_TTY) echoes nothing, so the line after
+    # the question would land on it.
+    { [ -t 0 ] || printf '\n' >&2; } <"$_tty"
     case "$_ans" in
         [Yy]*) return 0 ;;
         *)     purge_declined=1; return 1 ;;
     esac
 }
 purge_declined=0
+purge_no_terminal=0
 
 # --- Versions on the 0.8 line ---------------------------------------------
 
@@ -1154,8 +1209,9 @@ do_uninstall() {
     fi
     if [ "$uninstall_purge" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
         if ! confirm_purge "$purge_list"; then
-            # A no is the answer, not an error: say what it kept.
-            if [ "$purge_declined" -eq 1 ]; then
+            # A no is the answer, not an error, and a refusal with no
+            # terminal already said why: each says what it kept.
+            if [ "$purge_declined" -eq 1 ] || [ "$purge_no_terminal" -eq 1 ]; then
                 say "Nothing was removed."
                 exit 1
             fi
