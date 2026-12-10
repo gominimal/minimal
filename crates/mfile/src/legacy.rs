@@ -111,26 +111,13 @@ impl LegacyTable {
     #[must_use]
     pub fn change(&self) -> String {
         match self {
-<<<<<<< HEAD
-            LegacyTable::Session => format!(
-                "Rename `[session]` to `[defaults.session]` in minimal.toml. \
-                 Release {refusing} and later refuse `[session]`."
-            ),
-            LegacyTable::DefaultsProfile => format!(
-                "Move `profile` from `[defaults]` to `[defaults.task]` in \
-                 minimal.toml. `profile` is deprecated. Release {refusing} and \
-                 later refuse it under `[defaults]`."
-            ),
-            LegacyTable::Params => format!(
-                "Rename `[params]` to `[args]` in minimal.toml. \
-                 Release {refusing} and later refuse `[params]`."
-            ),
-=======
             LegacyTable::Session => {
                 "Rename `[session]` to `[defaults.session]` in minimal.toml.".to_owned()
             }
+            LegacyTable::DefaultsProfile => "Move `profile` from `[defaults]` to \
+                 `[defaults.task]` in minimal.toml. `profile` is deprecated."
+                .to_owned(),
             LegacyTable::Params => "Rename `[params]` to `[args]` in minimal.toml.".to_owned(),
->>>>>>> b629b7b (fix(minimal): reword min's errors, start, task, remove and first-run messages (#4203))
             LegacyTable::VarKey { key, table, file } => {
                 let place = match table {
                     Some(table) => format!("{table} in {file}"),
@@ -152,13 +139,14 @@ impl LegacyTable {
     #[must_use]
     pub fn hint(&self) -> String {
         let (major, minor, patch) = REFUSING_RELEASE;
-        let old = match self {
-            LegacyTable::Session => "[session]",
-            LegacyTable::Params => "[params]",
-            LegacyTable::VarKey { key, .. } => key.key(),
+        let refused = match self {
+            LegacyTable::Session => "`[session]`".to_owned(),
+            LegacyTable::DefaultsProfile => "it under `[defaults]`".to_owned(),
+            LegacyTable::Params => "`[params]`".to_owned(),
+            LegacyTable::VarKey { key, .. } => format!("`{}`", key.key()),
         };
         format!(
-            "{} Release {major}.{minor}.{patch} and later refuse `{old}`.",
+            "{} Release {major}.{minor}.{patch} and later refuse {refused}.",
             self.change()
         )
     }

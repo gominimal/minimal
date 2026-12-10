@@ -6238,15 +6238,10 @@ mod tests {
         .unwrap();
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         let out = capture.contents();
-<<<<<<< HEAD
-        assert!(out.contains("unknown fields in [session] section"), "{out}");
-        assert!(out.contains("bogus"), "{out}");
-=======
         assert!(
-            out.contains("unknown key bogus in [defaults.session] (ignored)."),
+            out.contains("unknown key bogus in [session] (ignored)."),
             "{out}"
         );
->>>>>>> b629b7b (fix(minimal): reword min's errors, start, task, remove and first-run messages (#4203))
         assert!(!out.contains("hooks_on_resume"), "{out}");
     }
 
@@ -6451,7 +6446,6 @@ mod tests {
         (capture.contents(), path, dir)
     }
 
-<<<<<<< HEAD
     /// #4081: on 0.8, a `profile` in any table still loads, and each one
     /// warns, naming the table that sets it and where its packages go.
     #[test]
@@ -6501,8 +6495,9 @@ profile = \"ci\"
         ] {
             assert!(out.contains(line), "{line}\n{out}");
         }
-        assert!(!out.contains("unknown fields"), "{out}");
-=======
+        assert!(!out.contains("unknown key"), "{out}");
+    }
+
     /// #4006: an unknown key at the top level is a typo or a table out of
     /// place, so it gets no upgrade hint. The warning names the file by its
     /// absolute path, whatever path the command loaded it by.
@@ -6515,7 +6510,6 @@ profile = \"ci\"
         );
         assert!(!out.contains(NEWER_RELEASE_HELP), "{out}");
         assert!(path.is_absolute());
->>>>>>> b629b7b (fix(minimal): reword min's errors, start, task, remove and first-run messages (#4203))
     }
 
     /// #3188: the entry tables, `[box_types]`, the box settings in

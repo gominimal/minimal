@@ -3064,12 +3064,12 @@ async fn listener_failure_reported_with_remedy() {
 
     // `min ls` names the cause on its HOSTNAME PROXY row, on stdout, and
     // says nothing about it on stderr.
-    let ls = run_min(&args, &["ls"]).await;
+    let ls = run_min(&args, &["ls", "-o", "wide"]).await;
     let ls_stdout = String::from_utf8_lossy(&ls.stdout).into_owned();
     let ls_stderr = String::from_utf8_lossy(&ls.stderr).into_owned();
     let row = format!(
         "HOSTNAME PROXY:  the hostname proxy is not serving: {reason}. Minimal retries on \
-         its own. Run `min ls` again to check."
+         its own. Run `min ls -o wide` again to check."
     );
     assert!(
         ls_stdout.lines().any(|line| line == row),
@@ -3148,7 +3148,8 @@ async fn ls_warning_clears_on_recovery() {
     let (held, retry) = hold_proxy_port_and_start_retry(&daemon.server.state).await;
     let _reason = wait_for_routing_failure(&args).await;
 
-    let before = String::from_utf8_lossy(&run_min(&args, &["ls"]).await.stdout).into_owned();
+    let before =
+        String::from_utf8_lossy(&run_min(&args, &["ls", "-o", "wide"]).await.stdout).into_owned();
     assert!(
         before.contains("HOSTNAME PROXY:  the hostname proxy is not serving"),
         "ls must name the cause while the port is held, got: {before}"
@@ -3162,7 +3163,7 @@ async fn ls_warning_clears_on_recovery() {
         .expect("the startup retry must finish once the port frees")
         .expect("the startup retry must not panic");
 
-    let after = run_min(&args, &["ls"]).await;
+    let after = run_min(&args, &["ls", "-o", "wide"]).await;
     let after = format!(
         "{}{}",
         String::from_utf8_lossy(&after.stdout),
@@ -3236,7 +3237,7 @@ async fn min_prints_discovered_proxy_port() {
         .await
         .expect("the discovered port must be listening");
 
-    let out = run_min(&args, &["ls"]).await;
+    let out = run_min(&args, &["ls", "-o", "wide"]).await;
     let ls_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         ls_stdout.contains(&format!("HOSTNAME PROXY:  listening on 127.0.0.1:{port}")),
@@ -3340,7 +3341,7 @@ async fn activate_and_ls_report_native_surface() {
     // — so both verbs name the proxy as the live surface, with where it
     // serves, end with the install clause that points at `min
     // finalize-install`, and neither prints the native words.
-    let out = run_min(&args, &["ls"]).await;
+    let out = run_min(&args, &["ls", "-o", "wide"]).await;
     let ls_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         ls_stdout.contains("BOX NAMES:       <box>.min.internal opens through the HTTP proxy at"),
@@ -3518,7 +3519,7 @@ async fn ls_keeps_detail_rows_and_name_surface_clause() {
     let port = resp.hostname_proxy_port.expect("the proxy's port");
     let answerer_port = resp.zone_answerer_port.expect("the answerer's port");
 
-    let out = run_min(&args, &["ls"]).await;
+    let out = run_min(&args, &["ls", "-o", "wide"]).await;
     let ls_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let row = |prefix: &str| {
         ls_stdout

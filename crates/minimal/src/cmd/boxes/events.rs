@@ -20,9 +20,10 @@ use minimald_rpc::ReadEventsUpdate;
 /// One box event as `min box events` renders it. Its machine form is the
 /// event's own fields beside the `min/v1/event` stamp: `ts`, `box`,
 /// `parent`, `type` and `data`. `ts` is an RFC 3339 UTC string, as every
-/// machine-mode timestamp is.
+/// machine-mode timestamp is. The label, the child's name under
+/// `--parent`, shows in the text form only.
 #[derive(Debug)]
-pub(crate) struct EventRow(pub boxes::events::BoxEvent);
+pub(crate) struct EventRow(pub boxes::events::BoxEvent, pub Option<String>);
 
 impl EventRow {
     /// The event's time as RFC 3339 UTC with milliseconds, or the raw
@@ -69,23 +70,257 @@ impl serde::Serialize for EventRow {
 impl Rendered for EventRow {
     const TYPE: ObjectType = ObjectType::Event;
 
-    /// `<time> <box> <type>`, then the event's `data` as JSON when it has
-    /// any.
+    /// One event line, `  <HH:MM:SS>  <what happened>`, with the child's
+    /// name after the time under `--parent`. The heading that names the
+    /// box and the day is [`EventText`]'s, which `min box events` writes
+    /// through.
     fn text(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
-        let event = &self.0;
-        write!(
-            out,
-            "{}  {}  {}",
-            self.ts(),
-            event.box_id,
-            event.kind.name()
-        )?;
-        if !event.data.is_empty() {
-            let data = serde_json_lenient::to_string(&event.data).map_err(std::io::Error::other)?;
-            write!(out, "  {data}")?;
-        }
-        writeln!(out)
+        let line = event_line(&self.0, self.1.as_deref(), false, false);
+        writeln!(out, "{line}")
     }
+}
+
+/// How `min box events` writes its text (gominimal/minimal#4006): the box's
+/// name in bold and the day, then one line for each event, and the name
+/// and the new day again when the day changes.
+pub(crate) struct EventText {
+    /// The box the heading names: the box, or the parent under `--parent`.
+    pub(crate) name: String,
+    /// The boxes whose entrypoint is a shell, a session box's, by id, so a
+    /// rename keeps them.
+    pub(crate) shells: std::collections::HashSet<boxes::BoxId>,
+    pub(crate) style: crate::human_output::Style,
+    /// Whether a follow says on stderr when it waits for new events.
+    pub(crate) waiting: bool,
+    day: Option<chrono::NaiveDate>,
+    /// The boxes that have started once, by id, so a later start reads
+    /// `started again` across a rename.
+    started: std::collections::HashSet<boxes::BoxId>,
+}
+
+impl EventText {
+    pub(crate) fn new(
+        name: String,
+        shells: std::collections::HashSet<boxes::BoxId>,
+        style: crate::human_output::Style,
+    ) -> Self {
+        Self {
+            name,
+            shells,
+            style,
+            waiting: false,
+            day: None,
+            started: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Writes `event` of the box `label` names, with the label on the line
+    /// when `labelled`. What the text knows of the box is keyed by the
+    /// event's box id, so a rename keeps it whatever the label says.
+    pub(crate) fn write(
+        &mut self,
+        out: &mut dyn std::io::Write,
+        label: &str,
+        event: &boxes::events::BoxEvent,
+        labelled: bool,
+    ) -> std::io::Result<()> {
+        let local = i64::try_from(event.ts)
+            .ok()
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .map(|at| at.with_timezone(&chrono::Local));
+        let day = local.map(|at| at.date_naive());
+        if self.day.is_none() || (day.is_some() && day != self.day) {
+            let date = local.map_or_else(String::new, |at| {
+                if chrono::Datelike::year(&at) == chrono::Datelike::year(&chrono::Local::now()) {
+                    at.format("%b %-d").to_string()
+                } else {
+                    at.format("%b %-d %Y").to_string()
+                }
+            });
+            let name = self
+                .style
+                .bold(&crate::human_output::escape_controls(&self.name));
+            writeln!(out, "{}", format!("{name}  {date}").trim_end())?;
+            self.day = day.or(Some(chrono::NaiveDate::MIN));
+        }
+        let again = event.kind == boxes::events::BoxEventType::Started
+            && !self.started.insert(event.box_id);
+        let shell = self.shells.contains(&event.box_id);
+        let line = event_line(event, labelled.then_some(label), shell, again);
+        writeln!(out, "{line}")
+    }
+
+    /// The line that says a follow waits for more, dim, for stderr.
+    pub(crate) fn waiting(style: crate::human_output::Style) -> String {
+        style.dim("waiting for new events (ctrl-c to stop)…")
+    }
+}
+
+/// `  <HH:MM:SS>  [<label>  ]<what happened>`: the event's time in local
+/// time and [`event_words`]. A rename's line names the box by the name the
+/// event records it had, so a label read after the rename does not print
+/// `api  renamed to api`.
+fn event_line(
+    event: &boxes::events::BoxEvent,
+    label: Option<&str>,
+    shell: bool,
+    again: bool,
+) -> String {
+    let time = i64::try_from(event.ts)
+        .ok()
+        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+        .map_or_else(
+            || event.ts.to_string(),
+            |at| {
+                at.with_timezone(&chrono::Local)
+                    .format("%H:%M:%S")
+                    .to_string()
+            },
+        );
+    let mut line = format!("  {time}  ");
+    if let Some(label) = label.map(|label| renamed_from(event).unwrap_or(label)) {
+        line.push_str(&crate::human_output::escape_controls(label));
+        line.push_str("  ");
+    }
+    line.push_str(&event_words(event, shell, again));
+    line
+}
+
+/// What an event says happened, in words (gominimal/minimal#4006):
+/// `created`, `started`, `started again` for a later start, `detached`,
+/// `shell exited (code 0)` for a session box's shell, `exited (code 3)`,
+/// `stopped`, `stopped (hangup)`, `stopped for a restart`, `timed out`,
+/// `ran out of memory`, `renamed to <name>`. Any other event is its type
+/// in words and its `data` as `key value` pairs.
+pub(crate) fn event_words(event: &boxes::events::BoxEvent, shell: bool, again: bool) -> String {
+    use boxes::events::BoxEventType;
+    let data = &event.data;
+    let text = |key: &str| data.get(key).and_then(|value| value.as_str());
+    let number = |key: &str| data.get(key).and_then(serde_json_lenient::Value::as_i64);
+    let signal_name = |n: i64| {
+        u8::try_from(n)
+            .ok()
+            .and_then(super::show::signal_word)
+            .map_or_else(|| format!("signal {n}"), str::to_owned)
+    };
+    match event.kind {
+        BoxEventType::Created if data.is_empty() => "created".to_owned(),
+        BoxEventType::Started if data.is_empty() => {
+            if again { "started again" } else { "started" }.to_owned()
+        }
+        BoxEventType::Resumed if data.is_empty() => "resumed".to_owned(),
+        BoxEventType::Detached if data.is_empty() => "detached".to_owned(),
+        BoxEventType::Renamed => match text("new_name") {
+            Some(name) => format!("renamed to {}", crate::human_output::escape_controls(name)),
+            None => "renamed".to_owned(),
+        },
+        BoxEventType::Exited => {
+            let code = number("exit_code");
+            let signal = number("signal");
+            match text("reason") {
+                Some("timeout") => "timed out".to_owned(),
+                Some("oom") => "ran out of memory".to_owned(),
+                Some("stopped") => {
+                    if text("stopped_by") == Some("restart") {
+                        return "stopped for a restart".to_owned();
+                    }
+                    let name = signal.map(signal_name).or_else(|| {
+                        code.and_then(|code| code.checked_sub(128))
+                            .filter(|n| *n > 0)
+                            .and_then(|n| u8::try_from(n).ok())
+                            .and_then(super::show::signal_word)
+                            .map(str::to_owned)
+                    });
+                    match name {
+                        Some(name) => format!("stopped ({name})"),
+                        None => "stopped".to_owned(),
+                    }
+                }
+                _ => {
+                    let what = if shell { "shell exited" } else { "exited" };
+                    match (code, signal) {
+                        (Some(code), _) => {
+                            let name = code
+                                .checked_sub(128)
+                                .filter(|n| *n > 0)
+                                .and_then(|n| u8::try_from(n).ok())
+                                .and_then(super::show::signal_word);
+                            match name {
+                                Some(name) => format!("{what} (code {code}, {name})"),
+                                None => format!("{what} (code {code})"),
+                            }
+                        }
+                        (None, Some(signal)) => format!("{what} ({})", signal_name(signal)),
+                        (None, None) => what.to_owned(),
+                    }
+                }
+            }
+        }
+        kind => {
+            let details = event_details(data);
+            if details.is_empty() {
+                event_kind_words(kind)
+            } else {
+                format!("{}  {details}", event_kind_words(kind))
+            }
+        }
+    }
+}
+
+/// An event's type in words: its wire name with spaces for underscores,
+/// `exec started` for `exec_started`.
+pub(crate) fn event_kind_words(kind: boxes::events::BoxEventType) -> String {
+    kind.name().replace('_', " ")
+}
+
+/// An event's `data` as `key value` pairs, comma-separated, each key with
+/// spaces for underscores: `reason exit, exit code 0`. How the box ended
+/// comes first: the reason, the exit code and the signal. A string prints
+/// as it is, with its control characters escaped, a list of strings or
+/// numbers as its items, and anything else as JSON.
+pub(crate) fn event_details(data: &boxes::events::EventData) -> String {
+    use serde_json_lenient::Value;
+    let value_words = |value: &Value| -> String {
+        match value {
+            Value::String(text) => crate::human_output::escape_controls(text),
+            Value::Array(items)
+                if items
+                    .iter()
+                    .all(|item| matches!(item, Value::String(_) | Value::Number(_))) =>
+            {
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(text) => crate::human_output::escape_controls(text),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+            other => crate::human_output::escape_controls(&other.to_string()),
+        }
+    };
+    // How the box ended reads first, in the order a person says it; the
+    // other keys follow in their own order.
+    const FIRST: [&str; 3] = ["reason", "exit_code", "signal"];
+    let mut pairs: Vec<(&String, &Value)> = data.iter().collect();
+    pairs.sort_by_key(|(key, _)| {
+        FIRST
+            .iter()
+            .position(|first| first == key)
+            .unwrap_or(FIRST.len())
+    });
+    pairs
+        .into_iter()
+        .map(|(key, value)| {
+            format!(
+                "{} {}",
+                crate::human_output::escape_controls(&key.replace('_', " ")),
+                value_words(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A file `min box cp` could not open in the box, for a reason with its
@@ -142,9 +377,18 @@ pub(crate) async fn cmd_box_events(
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
-    box_events_on_hosts(hosts, &args, &mut out, &mut err).await
+    box_events_on_hosts_in(
+        hosts,
+        &args,
+        &mut out,
+        &mut err,
+        crate::human_output::Style::for_stdout(),
+        true,
+    )
+    .await
 }
 
+#[cfg(test)]
 /// `min box events` over the local `hosts`: resolves the box, opens a read
 /// of its events, or of each child's events under `--parent`, and writes
 /// each event to `out` in the mode `-o` names. A note for the person goes
@@ -154,6 +398,27 @@ pub(crate) async fn box_events_on_hosts(
     args: &BoxEventsArgs,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
+) -> Result<(), anyhow::Error> {
+    box_events_on_hosts_in(
+        hosts,
+        args,
+        out,
+        err,
+        crate::human_output::Style::plain(),
+        false,
+    )
+    .await
+}
+
+/// [`box_events_on_hosts`] with the text in `style`. With `waiting`, a
+/// follow says on stderr when it has caught up and waits for new events.
+pub(crate) async fn box_events_on_hosts_in(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    args: &BoxEventsArgs,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+    style: crate::human_output::Style,
+    waiting: bool,
 ) -> Result<(), anyhow::Error> {
     let address = args
         .parent
@@ -168,10 +433,23 @@ pub(crate) async fn box_events_on_hosts(
     crate::output::record_box_id(&resolved.box_id.to_string());
     let mut client = box_host_client(&resolved.host).await?;
 
+    // The records name the box for the heading and say which boxes run a
+    // shell. A text read that cannot list them still prints the events.
+    let listing = if args.parent.is_some() || mode == OutputMode::Text {
+        match list_box_records(&mut client, None).await {
+            Ok(listing) => listing,
+            Err(e) if args.parent.is_none() => {
+                tracing::debug!(verb = "box events", "the records were not listed: {e:#}");
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        Vec::new()
+    };
     // Each stream with the name its errors call the box by: the address the
     // person typed, or a child's name, or its id when it has none.
     let ids: Vec<(boxes::BoxId, String)> = if args.parent.is_some() {
-        let listing = list_box_records(&mut client, None).await?;
         let children = child_labels(&listing, resolved.box_id);
         // Under --follow a parent with no child yet is still followed: a
         // child it gets later joins the output.
@@ -180,7 +458,8 @@ pub(crate) async fn box_events_on_hosts(
             writeln!(
                 err,
                 "Box {} has no child boxes on host {}.",
-                resolved.box_id, resolved.host.host
+                crate::human_output::escape_controls(address),
+                resolved.host.host
             )?;
             return Ok(());
         }
@@ -190,7 +469,8 @@ pub(crate) async fn box_events_on_hosts(
                 err,
                 "Box {} has no child boxes on host {} yet. \
                  The events of each new child box print here. Press Ctrl-C to stop.",
-                resolved.box_id, resolved.host.host
+                crate::human_output::escape_controls(address),
+                resolved.host.host
             )?;
         }
         children
@@ -203,6 +483,27 @@ pub(crate) async fn box_events_on_hosts(
         let lines = open_events_read(&mut client, *id, label, args.follow).await?;
         reads.push((label.clone(), lines));
     }
+    // Under --parent each line names the child it is about.
+    let labelled = args.parent.is_some();
+    let text = (mode == OutputMode::Text).then(|| {
+        let name = listing
+            .iter()
+            .find(|entry| entry.box_id == resolved.box_id)
+            .and_then(|entry| entry.name.clone())
+            .unwrap_or_else(|| address.to_owned());
+        let shells = ids
+            .iter()
+            .filter(|(id, _)| {
+                listing
+                    .iter()
+                    .any(|entry| entry.box_id == *id && entry.is_of_type_noun("session"))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut text = EventText::new(name, shells, style);
+        text.waiting = waiting;
+        text
+    });
     let written = if args.follow {
         let watch = args.parent.as_ref().map(|_| {
             ChildWatch::new(
@@ -212,9 +513,9 @@ pub(crate) async fn box_events_on_hosts(
                 ids.iter().map(|(id, _)| *id),
             )
         });
-        follow_events(reads, watch, mode, out).await
+        follow_events(reads, watch, mode, text, out, err).await
     } else {
-        replay_events(reads, mode, out).await
+        replay_events(reads, mode, labelled, text, out).await
     };
     let outcome = if written.is_ok() { "ok" } else { "error" };
     tracing::info!(verb = "box events", box_id = %resolved.box_id, boxes = ids.len(), outcome);
@@ -483,16 +784,6 @@ impl<S: ChildSource> ChildWatch<S> {
     }
 }
 
-/// The events of several streams as one: ordered by time, and a tie kept
-/// in the order of the streams, so one box's stream keeps its own order.
-pub(crate) fn merge_events(
-    streams: Vec<Vec<boxes::events::BoxEvent>>,
-) -> Vec<boxes::events::BoxEvent> {
-    let mut merged: Vec<_> = streams.into_iter().flatten().collect();
-    merged.sort_by_key(|event| event.ts);
-    merged
-}
-
 /// The next update of the read of the box `label` names, or `None` once it
 /// ended. A `Failed` update and a stream that ends early are errors, which
 /// name the box by `label`. The detail goes to the log.
@@ -555,22 +846,28 @@ async fn next_event<L: EventLines>(
 }
 
 /// Reads each stream to its end, then writes the events of all of them in
-/// time order.
+/// time order. With `labelled`, each text line names its stream.
 async fn replay_events(
     reads: Vec<(String, client::SubsystemLines)>,
     mode: OutputMode,
+    labelled: bool,
+    mut text: Option<EventText>,
     out: &mut dyn std::io::Write,
 ) -> Result<(), anyhow::Error> {
-    let mut streams = Vec::with_capacity(reads.len());
+    let mut merged = Vec::new();
     for (label, mut lines) in reads {
-        let mut events = Vec::new();
         while let Some(event) = next_event(&label, &mut lines).await? {
-            events.push(event);
+            merged.push((label.clone(), event));
         }
-        streams.push(events);
     }
-    for event in merge_events(streams) {
-        write_object(out, mode, &EventRow(event))?;
+    // A stable sort, so a tie keeps the order of the streams, and one
+    // box's stream keeps its own order.
+    merged.sort_by_key(|(_, event)| event.ts);
+    for (label, event) in merged {
+        match text.as_mut() {
+            Some(text) => text.write(out, &label, &event, labelled)?,
+            None => write_object(out, mode, &EventRow(event, labelled.then_some(label)))?,
+        }
     }
     out.flush()?;
     Ok(())
@@ -582,12 +879,16 @@ async fn replay_events(
 /// the parent joins the follow, and the follow lasts until the parent is
 /// removed as well. The watch runs in its own task, so a slow listing or
 /// open never holds back the output of the streams already in the follow.
+/// With a `watch`, each text line names the child it is about.
 pub(crate) async fn follow_events<S: ChildSource>(
     reads: Vec<(String, S::Lines)>,
     watch: Option<ChildWatch<S>>,
     mode: OutputMode,
+    mut text: Option<EventText>,
     out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
 ) -> Result<(), anyhow::Error> {
+    let labelled = watch.is_some();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Next>(64);
     // Every task ends when this set drops, on each return below.
     let mut tasks = tokio::task::JoinSet::new();
@@ -600,17 +901,72 @@ pub(crate) async fn follow_events<S: ChildSource>(
     // The channel closes once every reader ended and the watch, which can
     // add a reader, ended too.
     drop(tx);
-    while let Some(next) = rx.recv().await {
-        if let Some(event) = next? {
-            write_object(out, mode, &EventRow(event))?;
+    // The first pause in the stream means the kept events are all out, so
+    // a text follow says once that it waits for new ones.
+    let mut waits = text.as_ref().is_some_and(|text| text.waiting);
+    loop {
+        let next = if waits {
+            match tokio::time::timeout(CAUGHT_UP, rx.recv()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    waits = false;
+                    // The line is advisory, so a closed stderr does not
+                    // end the follow.
+                    if let Err(error) = writeln!(
+                        err,
+                        "{}",
+                        EventText::waiting(crate::human_output::Style::for_stderr())
+                    ) {
+                        tracing::debug!("stderr closed: {error}");
+                    }
+                    continue;
+                }
+            }
+        } else {
+            rx.recv().await
+        };
+        let Some(next) = next else { break };
+        if let Some((label, event)) = next? {
+            match text.as_mut() {
+                Some(text) => text.write(out, &label, &event, labelled)?,
+                None => write_object(out, mode, &EventRow(event, labelled.then_some(label)))?,
+            }
             out.flush()?;
         }
     }
     Ok(())
 }
 
-/// One update of a followed stream, as the output loop takes it.
-type Next = Result<Option<boxes::events::BoxEvent>, anyhow::Error>;
+/// The name a `renamed` event gives its box, or `None` for any other event.
+fn renamed_to(event: &boxes::events::BoxEvent) -> Option<&str> {
+    if event.kind != boxes::events::BoxEventType::Renamed {
+        return None;
+    }
+    event
+        .data
+        .get("new_name")
+        .and_then(serde_json_lenient::Value::as_str)
+}
+
+/// The name a `renamed` event records its box had, or `None` for any other
+/// event and for a box that had no name.
+fn renamed_from(event: &boxes::events::BoxEvent) -> Option<&str> {
+    if event.kind != boxes::events::BoxEventType::Renamed {
+        return None;
+    }
+    event
+        .data
+        .get("old_name")
+        .and_then(serde_json_lenient::Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+/// How long a follow's stream is quiet before the follow says it waits.
+const CAUGHT_UP: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// One update of a followed stream, as the output loop takes it, with the
+/// name of the box it is about.
+type Next = Result<Option<(String, boxes::events::BoxEvent)>, anyhow::Error>;
 
 /// Where the reader of a new child says how its first update went.
 type FirstUpdate = tokio::sync::mpsc::UnboundedSender<(boxes::BoxId, Result<(), anyhow::Error>)>;
@@ -619,13 +975,17 @@ type FirstUpdate = tokio::sync::mpsc::UnboundedSender<(boxes::BoxId, Result<(), 
 /// the read ends. With `first`, the read is of a new child: an error before
 /// its first event goes to the watch on `first`, not to the output.
 async fn read_stream<L: EventLines>(
-    label: String,
+    mut label: String,
     mut lines: L,
     tx: tokio::sync::mpsc::Sender<Next>,
     mut first: Option<(boxes::BoxId, FirstUpdate)>,
 ) {
+    // The address an error's command names the box by: the label it
+    // started with, then the box's id once it is renamed, because the old
+    // name no longer reaches it and the new one can reach another box.
+    let mut address = label.clone();
     loop {
-        let next = next_event(&label, &mut lines).await;
+        let next = next_event(&address, &mut lines).await;
         if let Some((id, watch)) = first.take() {
             if let Err(e) = next {
                 let _ = watch.send((id, Err(e)));
@@ -634,8 +994,19 @@ async fn read_stream<L: EventLines>(
             let _ = watch.send((id, Ok(())));
         }
         let end = !matches!(next, Ok(Some(_)));
+        // The rename's own line keeps the old name, and every later line
+        // names the box by its new one, as a fresh read would.
+        let renamed = match &next {
+            Ok(Some(event)) => renamed_to(event).map(|name| (name.to_owned(), event.box_id)),
+            _ => None,
+        };
+        let next = next.map(|event| event.map(|event| (label.clone(), event)));
         if tx.send(next).await.is_err() || end {
             return;
+        }
+        if let Some((new_name, box_id)) = renamed {
+            label = new_name;
+            address = box_id.to_string();
         }
     }
 }
@@ -824,4 +1195,275 @@ async fn copy_box_file(
         .persist(target)
         .with_context(|| format!("Could not write {}", target.display()))?;
     Ok(copied)
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    /// Three events of one box: its creation, a rename, and its exit.
+    fn events() -> Vec<boxes::events::BoxEvent> {
+        let id = boxes::BoxId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        let event = |ts: u64, kind, data: serde_json_lenient::Value| boxes::events::BoxEvent {
+            box_id: id,
+            parent: None,
+            ts,
+            kind,
+            data: data.as_object().cloned().unwrap_or_default(),
+        };
+        use boxes::events::BoxEventType;
+        vec![
+            event(
+                1_765_317_783_000,
+                BoxEventType::Created,
+                serde_json_lenient::json!({}),
+            ),
+            event(
+                1_765_317_790_250,
+                BoxEventType::Renamed,
+                serde_json_lenient::json!({"from": "web", "new_name": "api"}),
+            ),
+            event(
+                1_765_317_900_500,
+                BoxEventType::Exited,
+                serde_json_lenient::json!({"reason": "exit", "exit_code": 0}),
+            ),
+        ]
+    }
+
+    /// The local `HH:MM:SS` of `ms`.
+    fn clock(ms: u64) -> String {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(ms).unwrap())
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string()
+    }
+
+    /// The proposal's events of a session box: created, started, detached,
+    /// its shell's exit, a second start, and a stop.
+    fn session_events() -> Vec<boxes::events::BoxEvent> {
+        let id = boxes::BoxId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        let event = |ts: u64, kind, data: serde_json_lenient::Value| boxes::events::BoxEvent {
+            box_id: id,
+            parent: None,
+            ts,
+            kind,
+            data: data.as_object().cloned().unwrap_or_default(),
+        };
+        use boxes::events::BoxEventType as T;
+        let at = 1_765_317_846_000;
+        vec![
+            event(at, T::Created, serde_json_lenient::json!({})),
+            event(at + 1_000, T::Started, serde_json_lenient::json!({})),
+            event(at + 31_000, T::Detached, serde_json_lenient::json!({})),
+            event(
+                at + 58_000,
+                T::Exited,
+                serde_json_lenient::json!({"reason": "exit", "exit_code": 0}),
+            ),
+            event(at + 58_200, T::Started, serde_json_lenient::json!({})),
+            event(
+                at + 75_000,
+                T::Exited,
+                serde_json_lenient::json!({"reason": "stopped", "signal": 1}),
+            ),
+        ]
+    }
+
+    fn rendered(style: crate::human_output::Style) -> String {
+        let mut text = EventText::new(
+            "ux-proj".to_owned(),
+            std::iter::once(session_events()[0].box_id).collect(),
+            style,
+        );
+        let mut out = Vec::new();
+        for event in session_events() {
+            text.write(&mut out, "ux-proj", &event, false).unwrap();
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    /// gominimal/minimal#4006: the proposal's `min box events`: the box's
+    /// name in bold and the day, then `HH:MM:SS  <what happened>` lines in
+    /// words, with no box id.
+    #[test]
+    fn box_events_text_matches_the_proposal() {
+        let events = session_events();
+        let day = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            i64::try_from(events[0].ts).unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&chrono::Local);
+        let day = if chrono::Datelike::year(&day) == chrono::Datelike::year(&chrono::Local::now()) {
+            day.format("%b %-d").to_string()
+        } else {
+            day.format("%b %-d %Y").to_string()
+        };
+        let words = [
+            "created",
+            "started",
+            "detached",
+            "shell exited (code 0)",
+            "started again",
+            "stopped (hangup)",
+        ];
+        let mut want = format!("{{bold}}ux-proj{{/bold}}  {day}\n");
+        for (event, words) in events.iter().zip(words) {
+            want.push_str(&format!("  {}  {words}\n", clock(event.ts)));
+        }
+        let text = rendered(crate::human_output::Style::forced(true, true));
+        assert!(text.contains("\x1b[1m"), "{text:?}");
+        assert_eq!(crate::human_output::marked(&text), want);
+        let piped = rendered(crate::human_output::Style::plain());
+        assert!(!piped.contains('\x1b'), "{piped:?}");
+        assert_eq!(piped, want.replace("{bold}", "").replace("{/bold}", ""));
+        assert_eq!(
+            rendered(crate::human_output::Style::forced(true, false)),
+            piped
+        );
+        // The waiting line of a follow is dim.
+        assert_eq!(
+            crate::human_output::marked(&EventText::waiting(crate::human_output::Style::forced(
+                true, true
+            ))),
+            "{dim}waiting for new events (ctrl-c to stop)…{/dim}"
+        );
+    }
+
+    /// gominimal/minimal#4211: a replay labels every line of a child with
+    /// the name it has now. What the text knows of the box is keyed by its
+    /// id, so after two renames a later start still reads `started again`
+    /// and its shell's exit `shell exited`. Each rename's line names the box
+    /// by the name the event records it had.
+    #[test]
+    fn box_events_text_keeps_the_box_across_renames() {
+        let id = boxes::BoxId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        let event = |ts: u64, kind, data: serde_json_lenient::Value| boxes::events::BoxEvent {
+            box_id: id,
+            parent: None,
+            ts,
+            kind,
+            data: data.as_object().cloned().unwrap_or_default(),
+        };
+        use boxes::events::BoxEventType as T;
+        let at = 1_765_317_846_000;
+        let events = [
+            event(at, T::Started, serde_json_lenient::json!({})),
+            event(
+                at + 1_000,
+                T::Renamed,
+                serde_json_lenient::json!({"old_name": "web", "new_name": "api"}),
+            ),
+            event(
+                at + 2_000,
+                T::Renamed,
+                serde_json_lenient::json!({"old_name": "api", "new_name": "db"}),
+            ),
+            event(
+                at + 3_000,
+                T::Exited,
+                serde_json_lenient::json!({"reason": "exit", "exit_code": 0}),
+            ),
+            event(at + 4_000, T::Started, serde_json_lenient::json!({})),
+        ];
+        let mut text = EventText::new(
+            "lead".to_owned(),
+            std::iter::once(id).collect(),
+            crate::human_output::Style::plain(),
+        );
+        let mut out = Vec::new();
+        for event in &events {
+            text.write(&mut out, "db", event, true).unwrap();
+        }
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<String> = out
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.split_whitespace()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "db started",
+                "web renamed to api",
+                "api renamed to db",
+                "db shell exited (code 0)",
+                "db started again",
+            ],
+            "{out}"
+        );
+    }
+
+    /// Each ending in words, and the line `EventRow` writes alone, with the
+    /// child's name after the time under `--parent`.
+    #[test]
+    fn box_events_words() {
+        let mut events = events();
+        let words: Vec<String> = events
+            .iter()
+            .map(|event| event_words(event, false, false))
+            .collect();
+        assert_eq!(words, ["created", "renamed to api", "exited (code 0)"]);
+        let exited = |data: serde_json_lenient::Value| {
+            let mut event = events[2].clone();
+            event.data = data.as_object().cloned().unwrap_or_default();
+            event_words(&event, true, false)
+        };
+        assert_eq!(
+            exited(serde_json_lenient::json!({"reason": "exit", "exit_code": 129})),
+            "shell exited (code 129, hangup)"
+        );
+        assert_eq!(
+            exited(serde_json_lenient::json!({"reason": "timeout"})),
+            "timed out"
+        );
+        assert_eq!(
+            exited(serde_json_lenient::json!({"reason": "oom", "exit_code": 137})),
+            "ran out of memory"
+        );
+        assert_eq!(
+            exited(serde_json_lenient::json!({"reason": "stopped"})),
+            "stopped"
+        );
+        assert_eq!(
+            exited(serde_json_lenient::json!({"reason": "stopped", "stopped_by": "restart"})),
+            "stopped for a restart"
+        );
+        assert_eq!(
+            exited(serde_json_lenient::json!({"reason": "stopped", "exit_code": 143})),
+            "stopped (terminated)"
+        );
+        let mut out = Vec::new();
+        write_object(
+            &mut out,
+            OutputMode::Text,
+            &EventRow(events.remove(0), Some("one".to_owned())),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("  {}  one  created\n", clock(1_765_317_783_000))
+        );
+        // A value a box controls prints with its control characters
+        // escaped.
+        let mut data = boxes::events::EventData::new();
+        data.insert("new_name".to_owned(), "a\u{1b}[2Jb".into());
+        assert_eq!(event_details(&data), "new name a\\u{1b}[2Jb");
+    }
+
+    /// gominimal/minimal#4006: `min box events -o jsonl`, byte for byte.
+    #[test]
+    fn json_output_fixture_box_events() {
+        let mut out = Vec::new();
+        for event in events() {
+            write_object(&mut out, OutputMode::Jsonl, &EventRow(event, None)).unwrap();
+        }
+        crate::cmd::output::json_fixtures::assert_fixture("box-events.jsonl", &out);
+    }
 }

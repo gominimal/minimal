@@ -554,49 +554,6 @@ pub(crate) async fn resolve_box_over(
     if let BoxAddress::Qualified { provider, host, .. } = parse_box_address(address) {
         hosts.retain(|h| h.provider == provider && h.host == host);
     }
-<<<<<<< HEAD
-    let mut listings = Vec::with_capacity(hosts.len());
-    // The stopped VMs' hosts, each with the VM's name.
-    let mut stopped: Vec<(String, String)> = Vec::new();
-    for host in hosts {
-        let read = read_host(&host).await.inspect_err(|err| {
-            tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
-        })?;
-        let boxes = match read {
-            HostRead::Answered(boxes) => boxes.map(|records| match box_type {
-                Some(box_type) => records
-                    .into_iter()
-                    .filter(|entry| entry.is_of_type_noun(box_type))
-                    .collect(),
-                None => records,
-            }),
-            HostRead::NotRunning => match stopped_vm_of(&host) {
-                Some(vm) => {
-                    stopped.push((host.host.clone(), vm.vm.clone()));
-                    Ok(stopped_vm_entries(&vm))
-                }
-                None => Ok(Vec::new()),
-            },
-        };
-        listings.push(HostListing { host, boxes });
-    }
-    let resolution = resolve_box_address(address, &listings).and_then(|resolved| {
-        let Some((_, vm)) = stopped.iter().find(|(host, _)| *host == resolved.host.host) else {
-            return Ok(resolved);
-        };
-        let name = listings
-            .iter()
-            .filter(|l| l.host.host == resolved.host.host)
-            .filter_map(|l| l.boxes.as_ref().ok())
-            .flatten()
-            .find(|e| e.box_id == resolved.box_id)
-            .and_then(|e| e.name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| resolved.box_id.to_string());
-        Err(BoxAddressRefusal::OnStoppedVm {
-            name,
-            vm: vm.clone(),
-=======
     let (listings, every_type, stopped) = host_listings(hosts, box_type, verb).await?;
     let resolution = resolve_box_address(address, &listings)
         .map_err(|refusal| match (refusal, box_type) {
@@ -612,7 +569,6 @@ pub(crate) async fn resolve_box_over(
                 }
             }
             (refusal, _) => refusal,
->>>>>>> b629b7b (fix(minimal): reword min's errors, start, task, remove and first-run messages (#4203))
         })
         .and_then(|resolved| {
             let Some((_, vm)) = stopped.iter().find(|(host, _)| *host == resolved.host.host) else {
@@ -654,8 +610,6 @@ pub(crate) async fn resolve_box_over(
     }
 }
 
-<<<<<<< HEAD
-=======
 /// The type of the box that `address` resolves to among `listings`, the
 /// records of every type, when it resolves to one.
 fn other_type_at(address: &str, listings: &[HostListing]) -> Option<String> {
@@ -753,7 +707,6 @@ pub(crate) fn name_reaches_another_box(
     })
 }
 
->>>>>>> b629b7b (fix(minimal): reword min's errors, start, task, remove and first-run messages (#4203))
 /// The VM that serves `host`, when a VM does: its name and its socket. The
 /// default VM's socket sits in the host dir under `providers`. A named VM's
 /// socket sits one level deeper, in a dir that carries the VM's name.

@@ -69,6 +69,7 @@ const GREEN: &str = "32";
 const RED: &str = "31";
 const YELLOW: &str = "33";
 const DIM: &str = "2";
+const BOLD: &str = "1";
 
 /// How the lines for one stream look: with or without the status symbols,
 /// with or without colour.
@@ -92,6 +93,15 @@ impl Style {
     #[must_use]
     pub fn for_stderr() -> Self {
         Self::detect(std::io::stderr().is_terminal(), |name| {
+            std::env::var_os(name)
+        })
+    }
+
+    /// The style for stdout, for the few result lines a command prints
+    /// there.
+    #[must_use]
+    pub fn for_stdout() -> Self {
+        Self::detect(std::io::stdout().is_terminal(), |name| {
             std::env::var_os(name)
         })
     }
@@ -174,8 +184,6 @@ impl Style {
             format!("Running {text}")
         }
     }
-<<<<<<< HEAD
-=======
 
     /// Secondary text, dim where colour is on, plain otherwise. Its
     /// control characters are escaped, as in every line this module
@@ -352,7 +360,6 @@ pub fn marked(text: &str) -> String {
     }
     assert!(open.is_empty(), "every colour is reset: {text:?}");
     out
->>>>>>> b629b7b (fix(minimal): reword min's errors, start, task, remove and first-run messages (#4203))
 }
 
 /// The indent of a next step, a detail line of a problem and a line under
