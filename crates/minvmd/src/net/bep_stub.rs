@@ -1,4 +1,4 @@
-//! The stand-in for the Box Egress Proxy's own acceptor (NET-132, T69) —
+//! The stand-in for the Box Egress Proxy's own acceptor —
 //! test and e2e only, never a production surface.
 //!
 //! The pool in `switch::bep_host` delivers a box's connection by dialing
@@ -26,12 +26,12 @@
 //! reach the stand-in but never arrive through it.
 //!
 //! Beyond the credentials and the token, the stand-in is the proxy's
-//! attribution rule too (NET-133): it holds the host's attachment table
+//! attribution rule too: it holds the host's attachment table
 //! ([`crate::bep_attach`]) and attributes a connection only to a live box
 //! that table holds an attachment for — a header whose source address
 //! resolves to nothing is refused, whatever else it says — and a box id the
 //! header carries is cross-checked against the attachment the source
-//! resolved to. One id names one box (BEP-070), and the mint cannot make
+//! resolved to. One id names one box, and the mint cannot make
 //! zero, so a zero id is a header that was never filled from its
 //! attachment: it is refused and audited like a mismatch, exactly as the
 //! pool writes it.
@@ -42,7 +42,7 @@
 //! wired into the peer over the start-up channel this module receives.
 //! Nothing on a production boot ever listens at the proxy socket path: a
 //! box's connection to the proxy's address is reset there, exactly as an
-//! acceptor that is down is specified to answer (NET-132).
+//! acceptor that is down is specified to answer.
 
 use std::io::{Read, Write};
 // Both peer-credential reads ask the kernel over the stream's own fd —
@@ -76,8 +76,7 @@ const SOURCE_OCTETS_START: usize = 17;
 /// receives at [`spawn`]: the per-boot token minted for this boot — the same
 /// bytes wired into the peer — the host daemon's pid, the process the
 /// pool's deliveries are supposed to come from, and the proxy's attachment
-/// table, the stand-in's own facts about which boxes are attached
-/// (NET-133).
+/// table, the stand-in's own facts about which boxes are attached.
 pub struct StubStart {
     /// The token every delivered connection presents first.
     pub token: [u8; TOKEN_LEN],
@@ -197,7 +196,7 @@ struct Shared {
     /// anything is read.
     daemon_uid: u32,
     /// The host's attachment table: what a delivered connection is
-    /// attributed by (NET-133), looked up through and never written.
+    /// attributed by, looked up through and never written.
     attachments: Attachments,
     /// The answer lines sent, one per accepted connection.
     presented: Arc<Mutex<Vec<String>>>,
@@ -369,7 +368,7 @@ fn serve_connection(mut stream: UnixStream, shared: &Shared) {
     }
     let header = DeliveryHeader::parse(&head)
         .expect("the header slice is exactly DELIVERY_HEADER_LEN bytes long");
-    // The proxy's attribution rule (NET-133): a delivered connection
+    // The proxy's attribution rule: a delivered connection
     // belongs to a live box the attachment table holds one for, resolved
     // by the source the flow is presented from. A source that resolves to
     // nothing is not a box this proxy knows — refused, audited, never
@@ -381,7 +380,7 @@ fn serve_connection(mut stream: UnixStream, shared: &Shared) {
     // A box id the header carries is cross-checked against the attachment
     // the source resolved to: a mismatch names a header claiming another
     // box's identity, and nothing about it is presented. One id names one
-    // box (BEP-070), and the mint cannot make zero, so a zero id is a
+    // box, and the mint cannot make zero, so a zero id is a
     // header that was never filled from its attachment — refused and
     // audited exactly like a mismatch, which is also how the pool writes it.
     if header.box_id != attachment.box_id() {
@@ -692,7 +691,7 @@ mod tests {
         );
 
         // The two client boxes register the way the activating client
-        // registers them (T66): rows the host allocates, from the plan's
+        // registers them: rows the host allocates, from the plan's
         // hand-out run, and the pool grows a share per box row.
         let box_a = registry
             .register_client_box(crate::box_registry::ClientBoxSpec {
@@ -911,7 +910,7 @@ mod tests {
         );
 
         // The box is created: registered host-side, the way the activating
-        // client's registration does (T66).
+        // client's registration does.
         let box_row = registry
             .register_client_box(crate::box_registry::ClientBoxSpec {
                 name: "web".to_string(),
@@ -986,7 +985,7 @@ mod tests {
     /// presented as a box. The facts are the host's attachment table: the
     /// attachment the header's source resolved to, issued by the box's
     /// registration, and an id naming another box is refused whatever the
-    /// header's credentials were. One id names one box (BEP-070) and the
+    /// header's credentials were. One id names one box and the
     /// mint cannot make zero, so an all-zero id is not a claim an acceptor
     /// answers: it is a header that was never filled from its attachment,
     /// refused and audited exactly like a mismatch. And a source the table
@@ -1003,7 +1002,7 @@ mod tests {
 
         // The guest node's row — the namespace the host publishes at boot —
         // and one client box, registered the way the activating client
-        // registers one (T66).
+        // registers one.
         registry.register_node_namespace(7654);
         let box_row = registry
             .register_client_box(crate::box_registry::ClientBoxSpec {
@@ -1087,8 +1086,8 @@ mod tests {
             "the mismatched header presented no box"
         );
 
-        // An all-zero id is refused and audited exactly like a mismatch
-        // (BEP-070): one id names one box, the mint cannot make zero, and a
+        // An all-zero id is refused and audited exactly like a mismatch:
+        // one id names one box, the mint cannot make zero, and a
         // zero id is a header that was never filled from its attachment —
         // the pool writes that shape only when no attachment named the box,
         // and nothing about it is presented.

@@ -37,7 +37,7 @@ pub(crate) fn zone_name(name: &str) -> String {
 }
 
 /// Whether `allow_dns_hosts` names the host alias, `host.min.internal`, as
-/// the box's half of a host exposure (NET-160).
+/// the box's half of a host exposure.
 pub(crate) fn names_host(allow_dns_hosts: &[String]) -> bool {
     allow_dns_hosts.iter().any(|host| {
         host.trim_end_matches('.')
@@ -47,7 +47,7 @@ pub(crate) fn names_host(allow_dns_hosts: &[String]) -> bool {
 
 /// The box-zone names `allow_dns_hosts` lists, ASCII lower-case and with no
 /// trailing dot: the names under the box zone that are neither its apex
-/// nor the host alias's (NET-163). Each once, in the order first listed.
+/// nor the host alias's. Each once, in the order first listed.
 pub(crate) fn listed_zone_names(allow_dns_hosts: &[String]) -> Vec<String> {
     let suffix = format!(".{ZONE_APEX}");
     let mut names: Vec<String> = Vec::new();

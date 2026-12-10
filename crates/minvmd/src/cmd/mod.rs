@@ -44,7 +44,7 @@ pub fn own_ip_requested() -> bool {
     })
 }
 
-/// The one-per-stop info line (NET-055): it names the VM being stopped and
+/// The one-per-stop info line: it names the VM being stopped and
 /// its state directory, so a stop in the log answers "which VM?" at a glance.
 ///
 /// Every stop funnels here, but only the process that observes the VM die
@@ -339,8 +339,8 @@ pub fn effective_bep_per_box_cap() -> (usize, CapSource) {
 /// On macOS, libkrun drives Hypervisor.framework, which a Mac that is itself a
 /// virtual machine without nested virtualization does not have. libkrun only
 /// finds that out in the VMM child, after the supervisor has detached, so the
-/// caller waited out the whole spawn timeout before a vague failure
-/// (gominimal/inbox#1178). Read `kern.hv_support` here instead and refuse at
+/// caller waited out the whole spawn timeout before a vague failure.
+/// Read `kern.hv_support` here instead and refuse at
 /// once when it is a clear 0 ([`hv_support_refusal`]).
 #[cfg(minvmd_libkrun)]
 pub(crate) fn ensure_hypervisor_accessible() -> anyhow::Result<()> {
