@@ -402,6 +402,23 @@ git -C "$repo" merge -q -s ours -m "chore: merge v0.7.5 back" release/0.7.x
 expect 1 "is not on the 0.7 release line" \
     "lines: main cannot drop back after an ours merge of an old-line release" -- check 0.7.6
 
+# Criss-cross merges give the rev and the newer line's tag two best merge
+# bases, X and Y. Git names the one with the newer commit date, so X is dated
+# later to make plain merge-base pick the base that is in v0.8.0.
+repo="$root/crisscross"
+git init -q "$repo"
+GIT_COMMITTER_DATE="2020-01-01T00:00:00 +0000" commit "chore: initial" v0.7.0
+fork_point="$(git -C "$repo" rev-parse HEAD)"
+GIT_COMMITTER_DATE="2020-01-03T00:00:00 +0000" commit "fix: x" v0.8.0
+git -C "$repo" checkout -q -b y "$fork_point"
+GIT_COMMITTER_DATE="2020-01-02T00:00:00 +0000" commit "fix: y"
+git -C "$repo" merge -q --no-ff -m "chore: merge x into y" v0.8.0
+git -C "$repo" tag v0.9.0
+git -C "$repo" checkout -q -b release/0.8.x v0.8.0
+git -C "$repo" merge -q --no-ff -m "chore: merge y into x" "y~1"
+expect 1 "is not on the 0.8 release line" \
+    "lines: every merge base of a criss-cross merge must be in the line's tag" -- check 0.8.1
+
 # git's version sort puts rc10 above rc2, SemVer puts it below. The newest tag
 # stays git's first, as on every other line, and an equal tag is refused.
 repo="$root/rcsort"

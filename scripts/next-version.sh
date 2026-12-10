@@ -376,11 +376,20 @@ case "$MODE" in
         reach_tag="$(semver_tags --merged "$REV" | sed -n '1p' || true)"
         # A branch that forked from the newer line's history after this line's
         # tag (main before a merge-back) can reach only this line's tags too.
-        fork="$(git -C "$REPO" merge-base "$REV" "$newest_tag" || true)"
+        # After criss-cross merges the shared history has several best merge
+        # bases, and plain merge-base names only one of them, so every base
+        # must be in this line's tag.
+        forks="$(git -C "$REPO" merge-base --all "$REV" "$newest_tag" || true)"
+        shared_on_line=""
+        if [ -n "$forks" ]; then
+            shared_on_line=yes
+            for fork in $forks; do
+                git -C "$REPO" merge-base --is-ancestor "$fork" "$reach_tag" || shared_on_line=""
+            done
+        fi
         if [ "$(semver_cmp "$(line_of "${newest_tag#v}").0" "$line.0")" = gt ] \
             && { [ "$(line_of "${reach_tag#v}")" != "$line" ] \
-                || [ -z "$fork" ] \
-                || ! git -C "$REPO" merge-base --is-ancestor "$fork" "$reach_tag"; }; then
+                || [ -z "$shared_on_line" ]; }; then
             die "package.version $package_version is not strictly greater than the newest tag $newest_tag, and $REV is not on the $line release line — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
         fi
         declared_core="${package_version%%-*}"
