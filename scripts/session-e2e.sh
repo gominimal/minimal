@@ -7331,9 +7331,10 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   # `mnlt-abc123`. mktemp fills the template with letters and digits only.
   TASK_PROJECT_LABEL="$(basename "$TASK_SEED_DIR" | tr 'A-Z._' 'a-z--')"
 
-  # task_kept_check <task> <stderr file>: the run's stderr names the kept
-  # box `<project>-<task>`, with a `-<n>` only when that derived name is
-  # taken (BCLI-070), `min ls` lists it, and `min box rm` removes it. The
+  # task_kept_check <task> <stderr file>: the run's result line names the
+  # kept box `<project>-<task>` (`· box <name>`), with a `-<n>` only when
+  # that derived name is taken (BCLI-070), `min ls` lists it, and
+  # `min box rm` removes it. The
   # box can still read running for a moment after the run returns, so the
   # rm is retried briefly before it counts as a failure.
   task_kept_check() {
@@ -7345,8 +7346,6 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
       echo "--- task stderr ---"; cat "$tk_err" 2>/dev/null || true
       fail
     fi
-    grep -q "min box rm $tk_name" "$tk_err" \
-      || { echo "::error::kept-box line does not name 'min box rm $tk_name'"; cat "$tk_err"; fail; }
     # Capture-then-glob, never `mnl ls | grep -q`: grep's early exit SIGPIPEs
     # the ls under pipefail and the check would read wrong.
     tk_ls="$(mnl ls 2>/dev/null)"
@@ -7374,7 +7373,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   }
 
   # The loop: run → the task's output on stdout → exit 0 → the task box
-  # ended and kept, removable with the `min box rm` the run names (BOX-038).
+  # ended and kept, removable with `min box rm` (BOX-038).
   t0=$(now_ms)
   task_out="$(cd "$TASK_SEED_DIR" && mnl task run e2e-echo 2>"$WORK/task-run.err")"
   rc=$?
@@ -7392,8 +7391,8 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "--- task stderr ---"; cat "$WORK/task-run.err" 2>/dev/null || true
     fail
   fi
-  # The run keeps its box: the kept line names it, `min ls` still lists
-  # it, and the `min box rm` the line names removes it.
+  # The run keeps its box: the result line names it, `min ls` still lists
+  # it, and `min box rm` removes it.
   task_kept_check e2e-echo "$WORK/task-run.err"
   echo "task run loop: output + kept box + rm OK ($((t1 - t0))ms)"
 
@@ -33731,7 +33730,7 @@ for row in lines:
   lt_want_line "the unknown-box refusal says no box has the name" \
     "No box named $lt_nobody." "$LT_ERR"
   lt_want_line "the unknown-box refusal names the command that lists every box" \
-    "Run \`min box list --all\` to see the boxes of every project." "$LT_ERR"
+    "→ min ls    list the boxes of every project" "$LT_ERR"
 
   # ---- the expose refusals inside the box ---------------------------------
   lt_run expose-public lt_mn box exec "$lt_b_sid" -- bash -c "/usr/bin/min net expose --public $lt_port"
