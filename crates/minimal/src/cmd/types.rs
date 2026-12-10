@@ -102,55 +102,43 @@ pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     rows
 }
 
-/// Write the rows of `min type list` as a table: `NAME`, `SOURCE`
-/// (`built-in` or `project`), `EXTENDS` and `BUILT-IN TYPE`, each column
-/// as wide as its widest cell. A built-in type extends nothing, so its
-/// `EXTENDS` cell is empty.
+/// Write the rows of `min type list` as a table (gominimal/minimal#4006):
+/// `NAME` and `FROM`, each column as wide as its widest cell. A built-in
+/// type is `built in`. A type a project or an org defines says so, with
+/// the type it extends.
 ///
 /// # Errors
 /// The writer's error.
 pub fn write_type_list(out: &mut dyn Write, rows: &[TypeRow]) -> std::io::Result<()> {
-    let header = ["NAME", "SOURCE", "EXTENDS", "BUILT-IN TYPE"];
-    let cells: Vec<[String; 4]> = rows
+    let cells: Vec<(String, String)> = rows
         .iter()
-        .map(|row| {
-            [
-                printable(&row.name).into_owned(),
-                source_words(row.source).to_owned(),
-                printable(row.extends.as_deref().unwrap_or("")).into_owned(),
-                row.root.clone(),
-            ]
-        })
+        .map(|row| (printable(&row.name).into_owned(), from_words(row)))
         .collect();
-    let mut widths = header.map(|cell| cell.chars().count());
-    for row in &cells {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
-        }
-    }
-    let line = |cells: [&str; 4]| {
-        let mut text = String::new();
-        for (index, (cell, width)) in cells.iter().zip(widths).enumerate() {
-            text.push_str(cell);
-            if index + 1 < cells.len() {
-                text.push_str(&" ".repeat(width - cell.chars().count() + 2));
-            }
-        }
-        text
-    };
-    writeln!(out, "{}", line(header))?;
-    for row in &cells {
-        writeln!(out, "{}", line([&row[0], &row[1], &row[2], &row[3]]))?;
+    let width = cells
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .chain(["NAME".len()])
+        .max()
+        .unwrap_or_default();
+    writeln!(out, "{:<width$}  FROM", "NAME")?;
+    for (name, from) in &cells {
+        let pad = width - name.chars().count();
+        writeln!(out, "{name}{}  {from}", " ".repeat(pad))?;
     }
     Ok(())
 }
 
-/// The source as the table writes it. `-o` keeps [`TypeSource::as_str`].
-fn source_words(source: TypeSource) -> &'static str {
-    match source {
-        TypeSource::Builtin => "built-in",
+/// The FROM cell of a type: `built in`, or `project, extends <type>` for
+/// a type `minimal.toml` defines. `-o` keeps [`TypeSource::as_str`].
+fn from_words(row: &TypeRow) -> String {
+    let source = match row.source {
+        TypeSource::Builtin => return "built in".to_owned(),
         TypeSource::Project => "project",
         TypeSource::Org => "org",
+    };
+    match &row.extends {
+        Some(extends) => format!("{source}, extends {}", printable(extends)),
+        None => source.to_owned(),
     }
 }
 
@@ -866,9 +854,9 @@ mod tests {
         crate::cmd::output::json_fixtures::assert_fixture("type-list.json", &out);
     }
 
-    /// gominimal/minimal#4006: the table names a built-in type `built-in`,
-    /// leaves its EXTENDS cell empty, and widens each column to its widest
-    /// cell.
+    /// gominimal/minimal#4006: the table names a built-in type `built in`,
+    /// a project type with the type it extends, and widens the NAME column
+    /// to its widest cell.
     #[test]
     fn type_list_table_is_aligned() {
         let rows = vec![
@@ -889,9 +877,9 @@ mod tests {
         write_type_list(&mut out, &rows).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "NAME                 SOURCE    EXTENDS  BUILT-IN TYPE\n\
-             session              built-in           session\n\
-             a-long-project-type  project   session  session\n"
+            "NAME                 FROM\n\
+             session              built in\n\
+             a-long-project-type  project, extends session\n"
         );
     }
 }

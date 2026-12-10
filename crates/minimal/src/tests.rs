@@ -10874,16 +10874,16 @@ async fn host_show_socket_and_version() {
     cmd::hosts::cmd_host_show(&global, &args, &mut out)
         .await
         .expect("host show runs");
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        format!(
-            "Host:            local0\n\
-             Provider:        local\n\
-             State:           running\n\
-             Socket:          {}\n\
-             Daemon version:  {version}\n",
-            sock.display()
-        )
+    // Karl's ruling on gominimal/minimal#4211: the name, provider, state
+    // and daemon version on one line, then the host's facts, aligned.
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.starts_with(&format!("local0  local · running · daemon {version}\n")),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!("  Socket      {}\n", sock.display())),
+        "{text}"
     );
 
     let mut out = Vec::new();
@@ -10895,14 +10895,12 @@ async fn host_show_socket_and_version() {
         .await
         .expect("host show runs on a stopped host");
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("State:           stopped\n"), "{text}");
-    assert!(
-        text.contains(&format!("Socket:          {}\n", stopped_sock.display())),
-        "{text}"
-    );
-    assert!(
-        text.contains("Daemon version:  unknown, because the daemon is not running\n"),
-        "{text}"
+    assert_eq!(
+        text,
+        format!(
+            "local-minvmd0  local-minvmd · stopped · daemon not running\n  Socket      {}\n",
+            stopped_sock.display()
+        )
     );
 
     // A daemon that does not answer can still run, so the text does not say
@@ -10918,9 +10916,8 @@ async fn host_show_socket_and_version() {
     let mut out = Vec::new();
     cmd::output::Rendered::text(&unanswered, &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("State:           not responding\n"), "{text}");
     assert!(
-        text.contains("Daemon version:  unknown, because the daemon did not answer\n"),
+        text.starts_with("local-minvmd0  local-minvmd · not responding · daemon did not answer\n"),
         "{text}"
     );
 
@@ -11496,16 +11493,15 @@ async fn hosts_and_providers_end_to_end() {
         let exit = run_host_command(&mut runs, "min host show local-minvmd0", show).await;
         let transcript = box_transcript(&runs);
         assert_eq!(exit, 0, "{transcript}");
-        assert_eq!(
-            runs[2].stdout,
-            format!(
-                "Host:            local-minvmd0\n\
-                 Provider:        local-minvmd\n\
-                 State:           running\n\
-                 Socket:          {}\n\
-                 Daemon version:  {version}\n",
-                vm_sock.display()
-            ),
+        let shown = &runs[2].stdout;
+        assert!(
+            shown.starts_with(&format!(
+                "local-minvmd0  local-minvmd · running · daemon {version}\n"
+            )),
+            "{transcript}"
+        );
+        assert!(
+            shown.ends_with(&format!("  Socket      {}\n", vm_sock.display())),
             "{transcript}"
         );
 
@@ -12655,12 +12651,11 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 0, "{transcript}");
     let shown = &runs[1].stdout;
+    // gominimal/minimal#4006: the name with its type and state, then the
+    // id. The provider, host and identity are `-o json`'s.
     for line in [
-        format!("ID: {id}"),
-        format!("Type: {}", boxes::SESSION_BOX_TYPE),
-        "State: running".to_owned(),
-        "Provider: local".to_owned(),
-        format!("Host: {}", host.host),
+        format!("web {} · running", boxes::SESSION_BOX_TYPE),
+        format!("ID {id}"),
     ] {
         assert!(
             shown
@@ -12669,7 +12664,6 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
             "no `{line}` line\n{transcript}"
         );
     }
-    assert!(shown.contains("Identity"), "{transcript}");
 
     // `min box rm web` of the running box: refused with exit 2, naming
     // `--force`, and the box keeps running.
@@ -12700,7 +12694,7 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         runs[4]
             .stdout
             .lines()
-            .any(|line| line.split_whitespace().take(2).eq(["State:", "stopped"])),
+            .any(|line| line.split_whitespace().skip(2).eq(["·", "stopped"])),
         "the stopped box keeps its record\n{transcript}"
     );
 
@@ -16315,14 +16309,23 @@ async fn events_jsonl_replay_schema_fields() {
     .await
     .expect("the text replay");
     let text = String::from_utf8_lossy(&out);
-    assert_eq!(text.lines().count(), lines.len(), "{text}");
-    // gominimal/minimal#4006: the time in local time, then the event, and
-    // no id: the command names one box.
-    let first = text.lines().next().expect("a first line");
+    // gominimal/minimal#4006: a heading that names the box and the day,
+    // then one line for each event: the time in local time, then the
+    // event, and no id, since the command names one box.
+    let mut text_lines = text.lines();
+    let heading = text_lines.next().expect("a heading");
+    assert!(heading.starts_with("web  "), "{text}");
+    let events: Vec<&str> = text_lines.collect();
+    assert_eq!(events.len(), lines.len(), "{text}");
+    let first = events[0];
     assert!(first.ends_with("  created"), "{text}");
     assert!(!text.contains(&id.to_string()), "{text}");
-    let (time, _) = first.split_once("  ").expect("a time column");
-    chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S")
+    let time = first
+        .trim_start()
+        .split_once("  ")
+        .expect("a time column")
+        .0;
+    chrono::NaiveTime::parse_from_str(time, "%H:%M:%S")
         .unwrap_or_else(|e| panic!("{time:?} is a local time: {e}"));
     // A detail prints as words, not as JSON.
     assert!(!text.contains('{'), "{text}");
@@ -16507,9 +16510,11 @@ async fn events_parent_merges_children() {
     .await
     .expect("the merged text replay");
     let text = String::from_utf8_lossy(&out);
-    assert_eq!(text.lines().count(), lines.len(), "{text}");
-    for line in text.lines() {
-        let (_, rest) = line.split_once("  ").expect("a time column");
+    // A heading names the parent, then one line for each event.
+    assert!(text.starts_with("lead  "), "{text}");
+    assert_eq!(text.lines().count(), lines.len() + 1, "{text}");
+    for line in text.lines().skip(1) {
+        let (_, rest) = line.trim_start().split_once("  ").expect("a time column");
         assert!(
             rest.starts_with("one  ") || rest.starts_with("two  "),
             "{text}"
@@ -16768,6 +16773,7 @@ fn fake_follow(
             vec![("one".to_owned(), lines)],
             Some(watch),
             crate::output::OutputMode::Jsonl,
+            None,
             &mut task_out,
         )
         .await
@@ -17374,7 +17380,7 @@ async fn show_and_prune_dry_run_report_disk() {
     // no disk line.
     let (shown, text) = show(web).await;
     let bytes = shown.disk_bytes.expect("the daemon measures a stopped box");
-    let disk = format!("Disk: {}", format_disk(bytes));
+    let disk = format!("Disk {}", format_disk(bytes));
     assert!(
         text.lines()
             .any(|line| line.split_whitespace().eq(disk.split_whitespace())),
@@ -18382,7 +18388,7 @@ async fn task_list_shows_exited_until_pruned() {
     assert!(lines[0].contains("STATE"), "{text}");
     assert!(lines[1].contains(&build.to_string()), "{text}");
     assert!(lines[1].starts_with("build  "), "{text}");
-    assert!(lines[1].contains("  exited (exit 3)  "), "{text}");
+    assert!(lines[1].contains("  exited 3  "), "{text}");
     assert!(lines[1].contains("  task  "), "{text}");
     assert!(lines[0].ends_with("LAST ACTIVITY"), "{text}");
     assert!(
@@ -18399,7 +18405,7 @@ async fn task_list_shows_exited_until_pruned() {
     );
 
     // The exited task stays until a prune removes it.
-    assert!(list(None).await.contains("exited (exit 3)"));
+    assert!(list(None).await.contains("exited 3"));
     prune_hosts(
         local_hosts(&global).unwrap(),
         false,
@@ -21570,9 +21576,12 @@ fn table_lines(listing: &str) -> impl Iterator<Item = &str> {
 
 /// The `Live execs` block of a `min box show` text, empty when it has none.
 fn live_exec_rows(text: &str) -> Vec<String> {
+    // The block is indented under the box (gominimal/minimal#4006), and a
+    // blank line ends it.
     text.lines()
-        .skip_while(|line| *line != "Live execs")
-        .map(str::to_owned)
+        .skip_while(|line| *line != "  Live execs")
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.strip_prefix("  ").unwrap_or(line).to_owned())
         .collect()
 }
 
@@ -21670,40 +21679,36 @@ async fn box_show_output_json_writes_box_with_execs() {
     assert_eq!(doc["name"], "web", "{json}");
     assert_eq!(doc["state"], "running", "{json}");
     // Each field the text form shows carries the same value. The text
-    // opens with the name, and leaves out a field the document has as
-    // `null` (gominimal/minimal#4006).
-    assert_eq!(text.lines().next(), doc["name"].as_str(), "{text}");
-    for (label, field) in [
-        ("ID", "id"),
-        ("Type", "type"),
-        ("Parent", "parent"),
-        ("State", "state"),
-        ("Address", "loopback_address"),
-        ("Identity", "identity"),
-        ("Provider", "provider"),
-        ("Host", "host"),
-    ] {
-        let shown = text
-            .lines()
-            .find_map(|line| line.trim_start().strip_prefix(&format!("{label}:")))
-            .map(str::trim);
-        assert_eq!(doc[field].as_str(), shown, "{field} in {json}\n{text}");
-    }
-    // gominimal/minimal#3937: the text's Project line is the project's
-    // name and its root, which the document keeps apart.
-    let project = text
-        .lines()
-        .find_map(|line| line.trim_start().strip_prefix("Project:"))
-        .unwrap_or_else(|| panic!("no Project in {text}"))
-        .trim();
+    // opens with the name, its type and its state (gominimal/minimal#4006).
     assert_eq!(
-        project,
-        format!(
-            "{} ({})",
+        text.lines().next(),
+        Some(
+            format!(
+                "{}  {} · {}",
+                doc["name"].as_str().unwrap(),
+                doc["type"].as_str().unwrap(),
+                doc["state"].as_str().unwrap()
+            )
+            .as_str()
+        ),
+        "{text}"
+    );
+    let shown = |label: &str| {
+        text.lines()
+            .find_map(|line| line.trim_start().strip_prefix(&format!("{label} ")))
+            .map(str::trim)
+    };
+    assert_eq!(doc["id"].as_str(), shown("ID"), "{json}\n{text}");
+    // The text's Project line is the project's name, its root and its
+    // entry, which the document keeps apart.
+    let project = shown("Project").unwrap_or_else(|| panic!("no Project in {text}"));
+    assert!(
+        project.starts_with(&format!(
+            "{}  {}",
             doc["project_name"].as_str().unwrap(),
             doc["project"].as_str().unwrap()
-        ),
-        "{json}"
+        )),
+        "{json}\n{text}"
     );
     assert_eq!(
         doc["execs"],
@@ -21939,11 +21944,7 @@ async fn box_stop_exec_stops_that_exec() {
 
     // The box runs on, with its other exec.
     let text = box_show_text(&alpha.host, "web").await;
-    assert!(
-        text.lines()
-            .any(|line| line.split_whitespace().eq(["State:", "running"])),
-        "{text}"
-    );
+    assert!(text.starts_with("web  task · running\n"), "{text}");
     assert_eq!(
         live_exec_rows(&text),
         [
@@ -22506,7 +22507,7 @@ async fn task_run_logs_wait_list_end_to_end() {
             assert_eq!(lines.len(), 2, "a header and the one task\n{ran}");
             assert!(lines[1].contains(&id.to_string()), "{ran}");
             assert!(lines[1].starts_with("check  "), "{ran}");
-            let exited = format!("exited (exit {run_code})");
+            let exited = format!("exited {run_code}");
             assert!(lines[1].contains(&format!("  {exited}  ")), "{ran}");
             assert!(lines[1].contains("  task  "), "{ran}");
             assert!(
@@ -22701,8 +22702,7 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         let text = box_show_text(&alpha.host, "web").await;
         ran.push("min box show web", text.as_bytes(), b"", 0);
         assert!(
-            text.lines()
-                .any(|line| line.split_whitespace().eq(["State:", "running"])),
+            text.starts_with("web  task · running\n"),
             "the box runs on\n{ran}"
         );
         assert_eq!(
@@ -25467,19 +25467,15 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         .lines()
         .map(|line| line.split_whitespace().collect())
         .collect();
-    assert_eq!(
-        rows[0],
-        ["NAME", "SOURCE", "EXTENDS", "BUILT-IN", "TYPE"],
-        "{text}"
-    );
-    // gominimal/minimal#4006: a built-in type reads `built-in` and extends
-    // nothing, so its EXTENDS cell is empty.
+    assert_eq!(rows[0], ["NAME", "FROM"], "{text}");
+    // gominimal/minimal#4006: a built-in type reads `built in`, and a
+    // project type names the type it extends.
     let mut expected: Vec<Vec<&str>> = mfile::expand::EXPANDABLE_ROOTS
         .iter()
-        .map(|t| vec![*t, "built-in", *t])
+        .map(|t| vec![*t, "built", "in"])
         .collect();
-    expected.push(vec!["base", "project", "session", "session"]);
-    expected.push(vec!["rust-dev", "project", "base", "session"]);
+    expected.push(vec!["base", "project,", "extends", "session"]);
+    expected.push(vec!["rust-dev", "project,", "extends", "base"]);
     assert_eq!(rows[1..], expected[..], "{text}");
     // #4022: a project with its own types gets no hint on how to define one.
     let typed = cmd::types::type_rows(
@@ -25996,7 +25992,7 @@ fn type_list_refuses_unknown_box_type_key_with_exit_3() {
     assert!(
         text.lines()
             .any(|line| line.split_whitespace().collect::<Vec<_>>()
-                == ["ci", "project", "task", "task"]),
+                == ["ci", "project,", "extends", "task"]),
         "{text}"
     );
 
@@ -26713,10 +26709,10 @@ async fn spec_type_init_end_to_end() {
         .map(|line| line.split_whitespace().collect())
         .collect();
     for builtin in mfile::expand::EXPANDABLE_ROOTS {
-        assert!(rows.contains(&vec![builtin, "built-in", builtin]), "{ran}");
+        assert!(rows.contains(&vec![builtin, "built", "in"]), "{ran}");
     }
     assert!(
-        rows.contains(&vec!["rust-dev", "project", "session", "session"]),
+        rows.contains(&vec!["rust-dev", "project,", "extends", "session"]),
         "{ran}"
     );
     let shown = type_show(&globals, "rust-dev", None);
@@ -32236,13 +32232,13 @@ fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
 }
 
 /// gominimal/minimal#3937: `min box show --help` says what each value of
-/// `Name origin` and of `Identity` means.
+/// `Name` and of `Identity` means.
 #[test]
 fn box_show_help_explains_name_origin_and_identity() {
     let help = rendered_help(&["box", "show"]);
     let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for phrase in [
-        "Name origin says where the box's name came from: written for a name given with --name or the spec's [box] name, and derived for a name Minimal made",
+        "Name says where the box's name came from: written for a name given with --name or the spec's [box] name, and derived for a name Minimal made",
         "Identity is the per-box identity the box runs under. The value none means the box has no identity, because this host is not enrolled with a Gatehouse.",
         "The value unknown means the host reports an identity that this min does not know.",
     ] {
@@ -33109,9 +33105,18 @@ fn help_and_completions_from_one_model() {
                 !about.trim().is_empty(),
                 "`min {noun} {name}` has a line on what it does"
             );
+            // `min box --help` and `min session --help` list some verbs
+            // on one line of their group (gominimal/minimal#4006).
             assert!(
-                help.lines()
-                    .any(|line| line.trim_start().starts_with(&format!("{name} "))),
+                help.lines().any(|line| {
+                    line.trim_start().starts_with(&format!("{name} "))
+                        || (line.starts_with("  ")
+                            && line.split_whitespace().any(|word| word == name)
+                            && line
+                                .split("  ")
+                                .skip(1)
+                                .all(|word| !word.is_empty() && !word.contains(' ')))
+                }),
                 "`min {noun} --help` lists {name}:\n{help}"
             );
             assert!(
@@ -34771,8 +34776,9 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
 }
 
 /// gominimal/minimal#4006: `min box --help` and `min session --help` list
-/// their verbs in groups, each verb once with its own one-line help, and
-/// every visible verb is in a group.
+/// their verbs in groups, each verb once, and every visible verb is in a
+/// group. A detailed group gives each verb a line with its one-line help;
+/// any other group lists its verbs on one line.
 #[test]
 fn box_and_session_help_group_their_verbs() {
     use clap::CommandFactory as _;
@@ -34788,7 +34794,10 @@ fn box_and_session_help_group_their_verbs() {
             .map(clap::Command::get_name)
             .collect();
         visible.sort_unstable();
-        let mut grouped: Vec<&str> = groups.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+        let mut grouped: Vec<&str> = groups
+            .iter()
+            .flat_map(|(_, _, v)| v.iter().copied())
+            .collect();
         grouped.sort_unstable();
         assert_eq!(
             grouped, visible,
@@ -34804,17 +34813,59 @@ fn box_and_session_help_group_their_verbs() {
                     .expect_err("help");
                 err.to_string()
             };
-            for (heading, verbs) in groups {
+            for (heading, detailed, verbs) in groups {
                 assert!(help.contains(&format!("\n{heading}:\n")), "{help}");
-                for verb in *verbs {
-                    let lines = help
-                        .lines()
-                        .filter(|line| line.split_whitespace().next() == Some(verb))
-                        .count();
-                    assert_eq!(lines, 1, "min {noun} --help lists {verb} once:\n{help}");
+                if *detailed {
+                    for verb in *verbs {
+                        let about = cmd
+                            .find_subcommand(verb)
+                            .and_then(clap::Command::get_about)
+                            .map(ToString::to_string)
+                            .unwrap();
+                        let lines = help
+                            .lines()
+                            .filter(|line| {
+                                line.split_whitespace().next() == Some(verb)
+                                    && line.ends_with(&about)
+                            })
+                            .count();
+                        assert_eq!(lines, 1, "min {noun} --help lists {verb} once:\n{help}");
+                    }
+                } else {
+                    let line = format!("  {}", verbs.join("  "));
+                    assert!(
+                        help.lines().any(|l| l == line),
+                        "min {noun} --help lists {verbs:?} on one line:\n{help}"
+                    );
                 }
             }
             assert!(!help.contains("\nCommands:\n"), "{help}");
         }
     }
+}
+
+/// gominimal/minimal#4006: `min box --help` lists its verbs as the
+/// proposal groups them.
+#[test]
+fn box_help_matches_the_proposal() {
+    let help = rendered_help(&["box"]);
+    let start = help.find("Create and use:").expect("the groups");
+    let end = help.find("\nOptions:").expect("the options");
+    let start_about = "Create a box from an entry of minimal.toml";
+    assert_eq!(
+        &help[start..end],
+        format!(
+            "Create and use:\n\
+             \x20 start   {start_about}\n\
+             \x20 attach  Attach this terminal to a box\n\
+             \x20 exec    Run a command in a running box\n\
+             \x20 run     Run a task entry in a new box and exit with its exit code\n\
+             Look:\n\
+             \x20 list  show  logs  events  spec  audit  wait\n\
+             Change:\n\
+             \x20 stop  resume  restart  rename  cp\n\
+             Clean up:\n\
+             \x20 rm  prune\n"
+        )
+    );
 }

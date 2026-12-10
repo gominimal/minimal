@@ -84,30 +84,41 @@ pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
     "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions,\n  mesh\n"
 );
 
+/// One group of verbs in a noun's help (gominimal/minimal#4006): its
+/// heading, whether each verb gets a line with its one-line help or the
+/// verbs share one line, and the verbs.
+pub(crate) type VerbGroup = (&'static str, bool, &'static [&'static str]);
+
 /// The verbs of `min box`, in the groups its help lists them under
 /// (gominimal/minimal#4006). A test holds the groups to the visible verbs.
-pub(crate) const BOX_VERB_GROUPS: &[(&str, &[&str])] = &[
+pub(crate) const BOX_VERB_GROUPS: &[VerbGroup] = &[
+    ("Create and use", true, &["start", "attach", "exec", "run"]),
     (
-        "Create and use",
-        &["start", "run", "attach", "resume", "exec", "cp", "wait"],
+        "Look",
+        false,
+        &["list", "show", "logs", "events", "spec", "audit", "wait"],
     ),
-    ("Look", &["list", "show", "logs", "events", "audit", "spec"]),
-    ("Change", &["stop", "restart", "rename"]),
-    ("Clean up", &["rm", "prune"]),
+    (
+        "Change",
+        false,
+        &["stop", "resume", "restart", "rename", "cp"],
+    ),
+    ("Clean up", false, &["rm", "prune"]),
 ];
 
 /// The verbs of `min session`, in the groups its help lists them under.
-pub(crate) const SESSION_VERB_GROUPS: &[(&str, &[&str])] = &[
-    ("Create and use", &["start", "attach"]),
-    ("Look", &["list", "logs"]),
-    ("Change", &["stop"]),
-    ("Clean up", &["rm"]),
+pub(crate) const SESSION_VERB_GROUPS: &[VerbGroup] = &[
+    ("Create and use", true, &["start", "attach"]),
+    ("Look", false, &["list", "logs"]),
+    ("Change", false, &["stop"]),
+    ("Clean up", false, &["rm"]),
 ];
 
 /// `min box --help` and `min session --help` list their verbs in groups
-/// (gominimal/minimal#4006), each verb with its own one-line help, so the
-/// groups cannot drift from the verbs' help. Every other command keeps
-/// clap's layout.
+/// (gominimal/minimal#4006): the verbs that make and enter a box each
+/// with its own one-line help, so the lines cannot drift from the verbs'
+/// help, and the rest of each group on one line. Every other command
+/// keeps clap's layout.
 fn grouped_verb_help(cmd: clap::Command) -> clap::Command {
     let groups = match cmd.get_name() {
         "box" => BOX_VERB_GROUPS,
@@ -116,27 +127,31 @@ fn grouped_verb_help(cmd: clap::Command) -> clap::Command {
     };
     let width = groups
         .iter()
-        .flat_map(|(_, verbs)| verbs.iter())
+        .filter(|(_, detailed, _)| *detailed)
+        .flat_map(|(_, _, verbs)| verbs.iter())
         .map(|verb| verb.len())
         .max()
         .unwrap_or(0);
     let mut verbs = String::new();
-    for (heading, names) in groups {
+    for (heading, detailed, names) in groups {
         verbs.push_str(&format!("{heading}:\n"));
-        for name in *names {
-            let about = cmd
-                .find_subcommand(name)
-                .and_then(clap::Command::get_about)
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            verbs.push_str(&format!("  {name:<width$}  {about}\n"));
+        if *detailed {
+            for name in *names {
+                let about = cmd
+                    .find_subcommand(name)
+                    .and_then(clap::Command::get_about)
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                verbs.push_str(&format!("  {name:<width$}  {about}\n"));
+            }
+        } else {
+            verbs.push_str(&format!("  {}\n", names.join("  ")));
         }
-        verbs.push('\n');
     }
     // `{all-args}` would list the verbs a second time, so the options come
     // from `{options}`, which lists the global options with -h.
     cmd.help_template(format!(
-        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{verbs}Options:\n{{options}}{{after-help}}"
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{verbs}\nOptions:\n{{options}}{{after-help}}"
     ))
 }
 
@@ -930,24 +945,26 @@ pub enum BoxCommand {
     /// List this project's boxes
     ///
     /// The list has boxes in any state, grouped by project. The table shows
-    /// each box's name, entry, type and state, and the egress posture a box
-    /// declared. The state of a stopped or exited box says how it ended.
+    /// each box's name, entry, type and state, and its network when it is
+    /// not the host's default. The state of a stopped or exited box says how
+    /// it ended.
     /// -o wide adds the id, address, parent, provider, host and last
     /// activity, and every box's posture. --all lists the boxes of every
     /// project.
     List(BoxListArgs),
     /// Show the details of one box
     ///
-    /// The details print in groups: the box's type, entry, project, parent
-    /// and id; its state, how it ended, when it was created, its last
-    /// activity and title; its address, egress and ports; and its provider,
-    /// host, identity and whether its spec is stored. A detail the box does
-    /// not have is left out. --network shows the box's network policy in
+    /// The first line gives the box's name, type and state, and how an
+    /// ended box ended. The lines below give its project and entry, when it
+    /// was created, the disk an ended box uses, its network and ports, its
+    /// parent and title, where its name came from, its identity and its id.
+    /// A detail the box does not have is left out. The commands that read
+    /// the box next follow. --network shows the box's network policy in
     /// their place.
     ///
-    /// Name origin says where the box's name came from: written for a name
-    /// given with --name or the spec's [box] name, and derived for a name
-    /// Minimal made from the project's name and the entry's.
+    /// Name says where the box's name came from: written for a name given
+    /// with --name or the spec's [box] name, and derived for a name Minimal
+    /// made from the project's name and the entry's.
     ///
     /// Identity is the per-box identity the box runs under. The value none
     /// means the box has no identity, because this host is not enrolled
@@ -3366,6 +3383,10 @@ pub struct SecretListArgs {
     /// The one store, and the default, is keychain.
     #[arg(long)]
     pub store: Option<String>,
+    /// Show each secret's store and whole rule, and whether the Box Egress
+    /// Proxy reads it without a prompt
+    #[arg(short, long)]
+    pub verbose: bool,
 }
 
 #[derive(Debug, Args)]

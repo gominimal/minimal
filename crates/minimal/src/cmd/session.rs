@@ -396,6 +396,11 @@ pub(crate) async fn typed_box_list_on_hosts(
     .apply(listed);
     tracing::info!(verb, outcome = "ok", boxes = listed.len());
     let mut out = out;
+    let wide = if project_root.is_some() {
+        format!("min {box_type} list -o wide")
+    } else {
+        format!("min {box_type} list --all -o wide")
+    };
     match output {
         Some(BoxListOutputFormat::Json) => render_box_list_json(&mut out, &listed)?,
         _ if listed.is_empty() && parent.is_some() => {
@@ -433,12 +438,13 @@ pub(crate) async fn typed_box_list_on_hosts(
                 empty_typed_list(box_type, project_root.is_some())
             )?;
         }
-        _ => render_box_list(
+        _ => render_box_list_in(
             &mut out,
             &listed,
             project_root.is_some(),
             BoxListView::of(output),
             crate::cmd::home().as_deref(),
+            &stdout_look(&wide),
         )?,
     }
     Ok(())

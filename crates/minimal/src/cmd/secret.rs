@@ -1131,12 +1131,113 @@ pub fn cmd_secret_list(global: &GlobalArgs, args: SecretListArgs) -> anyhow::Res
     // Review finding 4369551998: list only compares the proxy path, so a
     // proxy that cannot be resolved does not stop the listing.
     let proxy = proxy_path();
+    if args.verbose {
+        return run_list_verbose(
+            &HostStore,
+            &rules,
+            proxy.as_deref(),
+            &mut std::io::stdout().lock(),
+        );
+    }
     run_list(
         &HostStore,
         &rules,
-        proxy.as_deref(),
         &mut std::io::stdout().lock(),
+        crate::human_output::Style::for_stdout(),
     )
+}
+
+/// `list` against `store` as a table (gominimal/minimal#4006): each
+/// secret's name, the hosts it is sent to, how it is sent, and whether min
+/// asks before a box gets it, then a dim line that names the store and
+/// `-v`. A secret no rule sends anywhere reads `nowhere yet`, in yellow.
+pub(crate) fn run_list(
+    store: &dyn SecretStore,
+    rules: &StoreRules,
+    out: &mut dyn Write,
+    style: crate::human_output::Style,
+) -> anyhow::Result<()> {
+    // The table needs no proxy comparison, which only `-v` shows.
+    let items = store
+        .list(Path::new(""))
+        .context("min secret list did not read the store")?;
+    if items.is_empty() {
+        writeln!(out, "No secrets in {}.", store.place())?;
+        return Ok(());
+    }
+    let header = ["NAME", "SENT TO", "AS", "ASKS FIRST"];
+    let rows: Vec<([String; 4], bool)> = items
+        .iter()
+        .map(|item| {
+            let rule = rule_for(rules, store.name(), &item.id);
+            let name = crate::human_output::escape_controls(&item.id);
+            match rule {
+                Some(rule) => {
+                    let asks = match rule.action {
+                        None | Some(StoreAction::Allow) => "no",
+                        Some(StoreAction::Ask) => "yes",
+                        Some(StoreAction::Deny) => "never sent",
+                    };
+                    (
+                        [
+                            name,
+                            crate::human_output::escape_controls(&rule.authorities.join(", ")),
+                            crate::human_output::escape_controls(&injection(rule)),
+                            asks.to_owned(),
+                        ],
+                        false,
+                    )
+                }
+                None => (
+                    [
+                        name,
+                        "nowhere yet".to_owned(),
+                        "-".to_owned(),
+                        "no".to_owned(),
+                    ],
+                    true,
+                ),
+            }
+        })
+        .collect();
+    let mut widths = header.map(|cell| cell.chars().count());
+    for (cells, _) in &rows {
+        for (width, cell) in widths.iter_mut().zip(cells) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let pad = |cell: &str, width: usize| " ".repeat(width - cell.chars().count() + 2);
+    let mut line = String::new();
+    for (index, cell) in header.iter().enumerate() {
+        line.push_str(cell);
+        if index + 1 < header.len() {
+            line.push_str(&pad(cell, widths[index]));
+        }
+    }
+    writeln!(out, "{line}")?;
+    for (cells, nowhere) in &rows {
+        let mut line = String::new();
+        for (index, cell) in cells.iter().enumerate() {
+            if index == 1 && *nowhere {
+                line.push_str(&style.notice(cell));
+            } else {
+                line.push_str(cell);
+            }
+            if index + 1 < cells.len() {
+                line.push_str(&pad(cell, widths[index]));
+            }
+        }
+        writeln!(out, "{line}")?;
+    }
+    writeln!(
+        out,
+        "{}",
+        style.dim(&format!(
+            "Stored in {}. -v shows the store details.",
+            store.place()
+        ))
+    )?;
+    Ok(())
 }
 
 /// The rule in `rules` that registers the item `id` of `store`.
@@ -1146,8 +1247,9 @@ fn rule_for<'r>(rules: &'r StoreRules, store: &str, id: &str) -> Option<&'r Stor
         .filter(|rule| rule.store.as_deref().unwrap_or(NATIVE_STORE) == store)
 }
 
-/// `list` against `store`, with the rules of the client configuration.
-pub(crate) fn run_list(
+/// `list -v` against `store`, with the rules of the client configuration:
+/// each secret with its store and the whole of its rule.
+pub(crate) fn run_list_verbose(
     store: &dyn SecretStore,
     rules: &StoreRules,
     proxy: Result<&Path, &anyhow::Error>,
@@ -1990,7 +2092,7 @@ mod tests {
         let missing = resolve_proxy(None, Some(&empty)).expect_err("no minvmd");
         for proxy in [Ok(Path::new("/opt/minimal/bep")), Err(&missing)] {
             let mut out = Vec::new();
-            run_list(&store, &StoreRules::new(), proxy, &mut out).unwrap();
+            run_list_verbose(&store, &StoreRules::new(), proxy, &mut out).unwrap();
             assert_eq!(
                 String::from_utf8(out).unwrap(),
                 "claude
@@ -2020,7 +2122,7 @@ mod tests {
              Run `min secret list` to see the stored names."
         );
         let mut out = Vec::new();
-        run_list(&store, &StoreRules::new(), Err(&missing), &mut out).unwrap();
+        run_list_verbose(&store, &StoreRules::new(), Err(&missing), &mut out).unwrap();
         assert_eq!(out, b"No secrets in Secret Service.\n");
     }
 
@@ -2088,7 +2190,7 @@ mod tests {
         let proxy = anyhow::anyhow!("no proxy");
 
         let mut out = Vec::new();
-        run_list(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();
+        run_list_verbose(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "claude
@@ -2113,7 +2215,7 @@ mod tests {
             "Removed claude from the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item.\n"
         );
         let mut out = Vec::new();
-        run_list(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();
+        run_list_verbose(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();
         assert_eq!(
             out,
             b"No secrets in the encrypted file store in /home/u/.local/share/minimal/secrets.\n"
@@ -2181,7 +2283,7 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::new();
-        run_list(&store, &rules, Ok(&proxy), &mut out).unwrap();
+        run_list_verbose(&store, &rules, Ok(&proxy), &mut out).unwrap();
         let rows: Vec<&str> = std::str::from_utf8(&out)
             .unwrap()
             .lines()
@@ -2311,6 +2413,71 @@ mod tests {
         }
     }
 
+    /// gominimal/minimal#4006: `min secret list` is a table of NAME, SENT
+    /// TO, AS and ASKS FIRST. A secret no rule sends anywhere reads
+    /// `nowhere yet`, yellow on a terminal, and the footer that names the
+    /// store and `-v` is dim. Piped, the same words print with no colour.
+    #[test]
+    fn secret_list_table_matches_the_proposal() {
+        let (_dir, proxy) = proxy();
+        let store = MemorySecretStore::default();
+        for (id, value) in [
+            ("ux-dummy", "one"),
+            ("ux-dummy2", "two"),
+            ("ux-ask", "three"),
+        ] {
+            set_from_stdin(&store, &[id], &proxy, value).0.unwrap();
+        }
+        let rules: StoreRules = toml::from_str(
+            r#"
+            [ux-dummy]
+            authorities = ["example.com"]
+            header = "X-Ux-Test"
+
+            [ux-ask]
+            authorities = ["api.example.com"]
+            header = "Authorization"
+            action = "ask"
+            "#,
+        )
+        .unwrap();
+        let render = |style| {
+            let mut out = Vec::new();
+            run_list(&store, &rules, &mut out, style).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let piped = render(crate::human_output::Style::plain());
+        for value in ["one", "two", "three"] {
+            assert!(
+                !piped.lines().skip(1).any(|line| line.ends_with(value)),
+                "{piped}"
+            );
+        }
+        assert_eq!(
+            piped,
+            "NAME       SENT TO          AS                    ASKS FIRST
+ux-ask     api.example.com  header Authorization  yes
+ux-dummy   example.com      header X-Ux-Test      no
+ux-dummy2  nowhere yet      -                     no
+Stored in the keychain store. -v shows the store details.
+"
+        );
+        let terminal = render(crate::human_output::Style::forced(true, true));
+        assert_eq!(
+            crate::human_output::marked(&terminal),
+            "NAME       SENT TO          AS                    ASKS FIRST
+ux-ask     api.example.com  header Authorization  yes
+ux-dummy   example.com      header X-Ux-Test      no
+ux-dummy2  {yellow}nowhere yet{/yellow}      -                     no
+{dim}Stored in the keychain store. -v shows the store details.{/dim}
+"
+        );
+        assert_eq!(
+            render(crate::human_output::Style::forced(true, false)),
+            piped
+        );
+    }
+
     #[test]
     fn secret_list_shows_metadata_without_values() {
         let (_dir, proxy) = proxy();
@@ -2342,7 +2509,7 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::new();
-        run_list(&store, &rules, Ok(&proxy), &mut out).unwrap();
+        run_list_verbose(&store, &rules, Ok(&proxy), &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         for value in ["sk-ant-one", "lin-two", "sen-three"] {
             assert!(!out.contains(value), "{out}");
@@ -2374,7 +2541,7 @@ sentry
         assert_eq!(out, expected);
 
         let mut out = Vec::new();
-        run_list(&MemorySecretStore::default(), &rules, Ok(&proxy), &mut out).unwrap();
+        run_list_verbose(&MemorySecretStore::default(), &rules, Ok(&proxy), &mut out).unwrap();
         assert_eq!(out, b"No secrets in the keychain store.\n");
 
         // Review finding 4369551998: with no proxy path, the listing still
@@ -2383,7 +2550,7 @@ sentry
         let empty = std::env::join_paths([none.path()]).unwrap();
         let missing = resolve_proxy(None, Some(&empty)).expect_err("no minvmd");
         let mut out = Vec::new();
-        run_list(&store, &rules, Err(&missing), &mut out).unwrap();
+        run_list_verbose(&store, &rules, Err(&missing), &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         for value in ["sk-ant-one", "lin-two", "sen-three"] {
             assert!(!out.contains(value), "{out}");

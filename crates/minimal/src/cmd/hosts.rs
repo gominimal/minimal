@@ -556,17 +556,38 @@ impl Rendered for HostRow {
     }
 }
 
-/// Writes `rows` as the `min host list` table: `HOST`, `PROVIDER` and
-/// `STATE`, each column as wide as its widest cell, so a long host name
-/// never pushes a row out of line (gominimal/minimal#4006).
+/// Writes `rows` as the `min host list` table, in plain words: see
+/// [`write_host_table_in`].
 ///
 /// # Errors
 ///
 /// `out` fails.
 pub fn write_host_table(out: &mut dyn Write, rows: &[HostRow]) -> std::io::Result<()> {
+    write_host_table_in(out, rows, crate::human_output::Style::plain())
+}
+
+/// Writes `rows` as the `min host list` table: `HOST`, `PROVIDER` and
+/// `STATE`, each column as wide as its widest cell, so a long host name
+/// never pushes a row out of line (gominimal/minimal#4006). In `style`, a
+/// running host is `● running` in green, and a stopped one `○ stopped`,
+/// dim.
+///
+/// # Errors
+///
+/// `out` fails.
+pub fn write_host_table_in(
+    out: &mut dyn Write,
+    rows: &[HostRow],
+    style: crate::human_output::Style,
+) -> std::io::Result<()> {
+    use crate::human_output::Tone;
     let name_width = rows
         .iter()
-        .map(|row| row.name.chars().count())
+        .map(|row| {
+            crate::human_output::escape_controls(&row.name)
+                .chars()
+                .count()
+        })
         .chain(["HOST".len()])
         .max()
         .unwrap_or_default();
@@ -582,12 +603,18 @@ pub fn write_host_table(out: &mut dyn Write, rows: &[HostRow]) -> std::io::Resul
         "HOST", "PROVIDER"
     )?;
     for row in rows {
+        let running = row.state == HostState::Running;
+        let tone = match row.state {
+            HostState::Running => Tone::Good,
+            HostState::Stopped => Tone::Dim,
+            HostState::Unreachable => Tone::Bad,
+        };
+        let state = style.tone(tone, &style.marked(running, row.state.label()));
         writeln!(
             out,
-            "{:<name_width$}  {:<provider_width$}  {}",
+            "{:<name_width$}  {:<provider_width$}  {state}",
             crate::human_output::escape_controls(&row.name),
             row.provider,
-            row.state.label()
         )?;
     }
     Ok(())
@@ -612,21 +639,15 @@ pub struct HostDetail {
 impl Rendered for HostDetail {
     const TYPE: ObjectType = ObjectType::Host;
     fn text(&self, out: &mut dyn Write) -> std::io::Result<()> {
-        writeln!(out, "Host:            {}", self.name)?;
-        writeln!(out, "Provider:        {}", self.provider)?;
-        writeln!(out, "State:           {}", self.state.label())?;
-        writeln!(out, "Socket:          {}", self.socket.display())?;
-        match (&self.daemon_version, self.state) {
-            (Some(version), _) => writeln!(out, "Daemon version:  {version}"),
-            (None, HostState::Stopped) => writeln!(
-                out,
-                "Daemon version:  unknown, because the daemon is not running"
-            ),
-            (None, _) => writeln!(
-                out,
-                "Daemon version:  unknown, because the daemon did not answer"
-            ),
-        }
+        write!(
+            out,
+            "{}",
+            host_show_text(
+                self,
+                &HostFacts::default(),
+                crate::human_output::Style::plain()
+            )
+        )
     }
 }
 
@@ -686,7 +707,7 @@ pub async fn cmd_host_list(
         output::write_objects(out, OutputMode::Json, &rows)?;
         return Ok(());
     }
-    write_host_table(out, &rows)?;
+    write_host_table_in(out, &rows, crate::human_output::Style::for_stdout())?;
     for note in unread_vm_notes(&hosts) {
         writeln!(out, "{note}")?;
     }
@@ -722,13 +743,143 @@ pub async fn cmd_host_show(
         daemon_version,
         hostname_proxy_port,
     };
-    let mode = if json {
-        OutputMode::Json
+    if json {
+        output::write_object(out, OutputMode::Json, &detail)?;
+        return Ok(());
+    }
+    let facts = if state == HostState::Running {
+        host_facts(host).await
     } else {
-        OutputMode::Text
+        HostFacts::default()
     };
-    output::write_object(out, mode, &detail)?;
+    write!(
+        out,
+        "{}",
+        host_show_text(&detail, &facts, crate::human_output::Style::for_stdout())
+    )?;
     Ok(())
+}
+
+/// What `min host show` reads from a running host beside its state, the
+/// way `min ls -o wide` reads it: the daemon's listing and, on a VM host,
+/// the VM host daemon's answerer status.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HostFacts {
+    /// The daemon's listing, `None` when it did not answer in time.
+    pub(crate) listing: Option<minimald_rpc::ListSessionsResponse>,
+    /// The answerer status beside the host's socket, `None` when there is
+    /// no control socket or it did not answer.
+    pub(crate) answerer: Option<minimald_rpc::AnswererStatusReply>,
+}
+
+async fn host_facts(host: &LocalHost) -> HostFacts {
+    let read = async {
+        let mut client = client::Client::probe(&host.socket()).await.ok()?;
+        match client.oneshot_rpc::<minimald_rpc::ListSessions>(()).await {
+            Ok(resp) => Some(resp),
+            Err(e) => {
+                tracing::debug!(host = %host.name, "ListSessions failed: {e:#}");
+                None
+            }
+        }
+    };
+    let listing = tokio::time::timeout(client::PROBE_TIMEOUT, read)
+        .await
+        .ok()
+        .flatten();
+    let answerer = crate::cmd::session::vm_host_answerer_status_at(
+        crate::cmd::session::control_sock_beside(&host.socket()),
+    )
+    .await;
+    HostFacts { listing, answerer }
+}
+
+/// `min host show`'s text (Karl's ruling on gominimal/minimal#4211): the
+/// host's name in bold, its provider, its state with its mark, green when
+/// it runs, and its daemon's version, then aligned lines for where box
+/// names are answered, the hostname proxy, the resources its boxes share,
+/// and its socket. A line the host gave no fact for is left out.
+pub(crate) fn host_show_text(
+    detail: &HostDetail,
+    facts: &HostFacts,
+    style: crate::human_output::Style,
+) -> String {
+    use crate::human_output::Tone;
+    use minimald_rpc::ZoneAnswererStatus;
+    let running = detail.state == HostState::Running;
+    let tone = match detail.state {
+        HostState::Running => Tone::Good,
+        HostState::Stopped => Tone::Dim,
+        HostState::Unreachable => Tone::Bad,
+    };
+    let daemon = match (&detail.daemon_version, detail.state) {
+        (Some(version), _) => format!("daemon {version}"),
+        (None, HostState::Stopped) => "daemon not running".to_owned(),
+        (None, _) => "daemon did not answer".to_owned(),
+    };
+    let mut text = format!(
+        "{}  {} · {} · {daemon}\n",
+        style.bold(&crate::human_output::escape_controls(&detail.name)),
+        detail.provider,
+        style.tone(tone, &style.marked(running, detail.state.label())),
+    );
+    let names = format!("<box>.{}", crate::resolver::ZONE);
+    let listing = facts.listing.as_ref();
+    let box_names = match facts.answerer.as_ref().map(|reply| &reply.answerer) {
+        Some(
+            ZoneAnswererStatus::Holder { port }
+            | ZoneAnswererStatus::Registered { port }
+            | ZoneAnswererStatus::ManagerHeld { port },
+        ) => Some(format!("{names}, answered on 127.0.0.1:{port}")),
+        Some(ZoneAnswererStatus::PortHeldNoChannel { port }) => Some(format!(
+            "not answered: another program holds 127.0.0.1:{port} (UDP)"
+        )),
+        _ => listing
+            .filter(|listing| listing.answerer_bound)
+            .and_then(|listing| listing.zone_answerer_port)
+            .map(|port| format!("{names}, answered on 127.0.0.1:{port}")),
+    };
+    let proxy = match facts
+        .answerer
+        .as_ref()
+        .and_then(|reply| reply.proxy_down.as_ref())
+    {
+        Some(down) => Some(crate::resolver::proxy_down_line(down)),
+        None => match listing {
+            Some(listing) => match (
+                listing.hostname_routing_unavailable.as_deref(),
+                listing.hostname_proxy_port,
+            ) {
+                (Some(reason), _) => Some(format!("not serving: {reason}")),
+                (None, Some(port)) => Some(format!("127.0.0.1:{port} opens {names} in a browser")),
+                (None, None) => None,
+            },
+            None => None,
+        },
+    };
+    let resources = listing.and_then(|listing| {
+        let pool = listing.resource_pool.as_ref()?;
+        let cpus = if pool.cpu_cores == 1 { "CPU" } else { "CPUs" };
+        let count = listing.sessions.len();
+        let boxes = if count == 1 { "box" } else { "boxes" };
+        Some(format!(
+            "{} {cpus}, {} shared by {count} {boxes}",
+            pool.cpu_cores,
+            crate::cmd::list::format_memory(pool.memory_bytes),
+        ))
+    });
+    let lines = [
+        ("Box names", box_names),
+        ("Proxy", proxy),
+        ("Resources", resources),
+        ("Socket", Some(detail.socket.display().to_string())),
+    ];
+    for (label, value) in lines {
+        if let Some(value) = value {
+            text.push_str(&format!("  {label:<9}   {value}\n"));
+        }
+    }
+    text
 }
 
 /// The port `host`'s daemon reports its hostname proxy on, from its
@@ -1318,6 +1469,36 @@ mod default_provider_tests {
         let text = String::from_utf8(out).unwrap();
         assert_eq!(
             text,
+            "HOST                          PROVIDER      STATE\n\
+             local-minvmd0                 local-minvmd  running\n\
+             a-long-vm-name.local-minvmd0  local-minvmd  stopped\n"
+        );
+    }
+
+    /// gominimal/minimal#4006: on a terminal a running host is a green
+    /// `● running` and a stopped one a dim `○ stopped`. `NO_COLOR` keeps
+    /// the marks, and a pipe keeps only the words.
+    #[test]
+    fn host_list_state_colour() {
+        let render = |style| {
+            let mut out = Vec::new();
+            write_host_table_in(&mut out, &host_rows(), style).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            render(crate::human_output::Style::forced(true, true)),
+            "HOST                          PROVIDER      STATE\n\
+             local-minvmd0                 local-minvmd  \x1b[32m● running\x1b[0m\n\
+             a-long-vm-name.local-minvmd0  local-minvmd  \x1b[2m○ stopped\x1b[0m\n"
+        );
+        assert_eq!(
+            render(crate::human_output::Style::forced(true, false)),
+            "HOST                          PROVIDER      STATE\n\
+             local-minvmd0                 local-minvmd  ● running\n\
+             a-long-vm-name.local-minvmd0  local-minvmd  ○ stopped\n"
+        );
+        assert_eq!(
+            render(crate::human_output::Style::plain()),
             "HOST                          PROVIDER      STATE\n\
              local-minvmd0                 local-minvmd  running\n\
              a-long-vm-name.local-minvmd0  local-minvmd  stopped\n"
