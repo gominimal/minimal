@@ -241,9 +241,7 @@ in `secrets` is not left out: the run refuses with exit code 2.
 gives the rule to add.
 
 Without a `mode` in its `network`, the task box uses `host_ip` and reaches
-every host that the host reaches. Leave `own_ip` out of a task that uses the
-Claude token. The token needs a host where Minimal runs in a VM, and on such
-a host `min task run` refuses `own_ip`.
+every host that the host reaches.
 [`task run`](../reference/cli-min.md#task-run) lists the flags of the
 command.
 

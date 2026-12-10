@@ -600,20 +600,21 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose project Box Type's defaults set `packages` THE SYSTEM SHALL send those packages with the box's entry, as BOX-064 unions them.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
-  - IF `min task run` or `min box run` names an entry that sets an action key, and its own table, `[defaults.<type>]`, `[defaults]` or the defaults of a project Box Type in its type chain set a `network` key other than `mode`, `egress`, `vpn_network_names` and `uses`, THEN THE SYSTEM SHALL fail with exit 3, name the key and the first such table, most specific first, and create nothing.
+  - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose expansion (BOX-064) sets a `network` key THE SYSTEM SHALL apply that key to the box as a start of a session entry applies it. The key SHALL apply from each layer: the entry's own table, `[defaults.<type>]`, `[defaults]` and the defaults of each Box Type in its type chain. This SHALL hold for `ingress`, `dynamic_ingress`, `quic443` and `bep`.
     tier:   T0
-    verify: cargo nextest run -p minimal task_type_entry_run_refuses_an_unapplied_type_network_key
-    verify: cargo nextest run -p minimal task_box_network_refuses_a_network_key_a_task_does_not_apply
-    <!-- unwanted; architecture.md line 1443 and gominimal/minimal#3671: a task box applies only those keys today, so another key the entry expands from is refused rather than dropped. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409). The refusal stays until a task box applies every network key -->
-    - IF that key is `ingress`, and a more specific table sets `mode = "none"` or the command runs with `--network none`, THEN THE SYSTEM SHALL not fail for it, since that mode clears the `ingress` of every earlier layer.
-      tier:   T0
-      verify: cargo nextest run -p minimal box_spec_keeps_earlier_network_egress_until_mode_none
-      verify: cargo nextest run -p minimal network_none_flag_drops_file_egress_and_ingress_on_task_run
-      <!-- unwanted; architecture.md lines 1464 and 1466 (gominimal/arch#188, BCLI-024): `mode = "none"` in a more specific layer, and `--network none` as the last layer, clear the `ingress` that earlier layers set, so it never reaches the box -->
-  - IF `min task run` or `min box run` names an entry whose type is a project Box Type with the built-in root `task`, and `[defaults.<type>]` or the defaults of a project Box Type in its type chain set `env_vars` or `patches`, THEN THE SYSTEM SHALL fail with exit 3, name the key, the table and the entry to set it in, and create nothing.
+    verify: cargo nextest run -p minimal a_run_takes_every_network_key_of_its_layers
+    verify: cargo nextest run -p minimal a_run_takes_own_ip_on_a_vm_host
+    verify: cargo nextest run -p minimal network_none_flag_drops_file_egress_and_ingress_on_task_run
+    verify: cargo nextest run -p minimal box_spec_task_entry_preview_applies_network_bep
+    <!-- event-driven; architecture.md Box Types: a Box Type is a named bundle of defaults and constraints, and a box's behaviour follows the settings of its spec. A run and a start build the spec from one expansion, so a run's box gets every key that the expansion gives it. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409). `mode = "none"` in a more specific layer, and `--network none` as the last layer, clear the `ingress` that earlier layers set (gominimal/arch#188, BCLI-024) -->
+  - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose expansion sets `env_vars`, rows of `patches` or `lifecycle_hooks` THE SYSTEM SHALL send them with the box's entry, as a start sends them. The entry's own `env_vars` SHALL reach the run's command, and SHALL win by name over the value of another layer.
     tier:   T0
-    verify: cargo nextest run -p minimal task_type_entry_run_refuses_its_type_env_vars_and_patches
-    <!-- unwanted; a task box takes its variables and patches from its own entry table, so a type's values would be dropped in silence. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
+    verify: cargo nextest run -p minimal a_run_takes_the_variables_and_hooks_of_its_layers
+    <!-- event-driven; the same expansion as the sub-requirement above. The run resolves and gates the entry's own variables for its command, so the entry it sends leaves those names out and no variable is gated twice -->
+  - IF `min task run` or `min box run` names an entry that sets an action key, and a table of its project Box Type sets a `patch` table, or `patches` written as a table, THEN THE SYSTEM SHALL fail with exit 3 and create nothing. It SHALL name the key, the table and the entry to move it to. The tables of the type are `[defaults.<type>]` and the defaults of each project Box Type in the entry's type chain.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_run_refuses_the_mount_table_of_its_type
+    <!-- unwanted; the box host mounts the `patch` table that the entry's own table declares (BOX-245), so a type's table would mount nothing. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
   - IF `min task run` or `min box run` names an entry of a `[box_types]` type, and a `[box_types]` type does not resolve, THEN THE SYSTEM SHALL fail with exit 3 and the first such error, as BCLI-089 states for a start, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
