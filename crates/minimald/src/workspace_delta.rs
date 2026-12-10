@@ -694,6 +694,10 @@ async fn run_git_with_input(
         "log.showSignature=false",
         "-c",
         "protocol.allow=never",
+        // A per-protocol setting outranks `protocol.allow`, and the box can
+        // set `protocol.ext.allow=always` in its own config.
+        "-c",
+        "protocol.ext.allow=never",
         "--no-pager",
     ])
     .arg("-C")
@@ -1531,13 +1535,16 @@ mod tests {
         let root = partial.path().to_path_buf();
         let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
         let fetched = marks.path().join("fetched");
-        let ext = format!("ext::sh -c touch\\ {}", fetched.display());
+        let ext = format!("ext::sh -c touch% {}", fetched.display());
         assert!(git_in(&root, &["config", "remote.origin.url", &ext]));
         assert!(git_in(
             &root,
             &["config", "core.repositoryformatversion", "1"]
         ));
         assert!(git_in(&root, &["config", "remote.origin.promisor", "true"]));
+        // Git refuses `ext::` unless the config allows it, which the box's
+        // own config can.
+        assert!(git_in(&root, &["config", "protocol.ext.allow", "always"]));
         assert!(git_in(
             &root,
             &["config", "extensions.partialClone", "origin"]
