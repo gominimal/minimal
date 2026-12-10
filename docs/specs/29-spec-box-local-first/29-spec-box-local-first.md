@@ -727,6 +727,8 @@ After this ships, a developer on a stock install with no identity plane runs ses
     <!-- state-driven; a shell held at the start gate for the hooks would otherwise start at the attach that releases it, and the command would never run. A task run already replaces that shell with its entrypoint, rejoining a standing row (#3077); this is the same replacement for a command on a terminal -->
   - WHEN an attach starts the command a box runs on its terminal THE SYSTEM SHALL start the command only once that attach's terminal is connected to the box, and SHALL relay to the attached client everything the command writes to the terminal before it exits, also when it exits at once, unless the client is still behind when the host's wait at the reap ends (2 seconds) and is dropped.
     tier:   T0
+    verify: cargo nextest run -p minimald an_attach_releases_the_command_it_launched_once
+    verify: cargo nextest run -p minimald an_attach_with_no_binding_releases_no_command
     verify: cargo nextest run -p minimald a_terminal_program_released_after_the_attach_reaches_the_client
     <!-- event-driven; the program's gate otherwise opens when the box is wired onto the switch (#4184), before the attach's terminal is connected, and the host loop's reap otherwise ends the loop with the program's output unread on the terminal: a program that prints and exits at once showed nothing to the attach that started it. A start by an exec has no terminal to wait for, so its gate opens as before and its output goes to the box's log -->
   - WHEN the box host reaps a process that runs on a terminal THE SYSTEM SHALL first read what the terminal still holds into the box's output log and to the attached client, before it tells the client the process ended.

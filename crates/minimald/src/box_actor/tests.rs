@@ -18710,11 +18710,31 @@ async fn finalize_terminal_command_box_with_hook(
     spec: &mfile::spec::BoxSpec,
     marker: &std::path::Path,
 ) -> (SessionId, usize) {
-    use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
-    let mut req = crate::test_harness::create_session_req("dev", "/tmp");
+    use minimald_rpc::CreateSession;
+    let req = terminal_command_req(crate::test_harness::create_session_req("dev", "/tmp"), spec);
+    let id = client.call::<CreateSession>(&req).await.unwrap().id;
+    (id, finalize_with_activate_hook(client, id, marker).await)
+}
+
+/// `req` as a start's create of a box of `spec`.
+fn terminal_command_req(
+    mut req: minimald_rpc::CreateSessionRequest,
+    spec: &mfile::spec::BoxSpec,
+) -> minimald_rpc::CreateSessionRequest {
     req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
     req.spec = Some(serde_json_lenient::to_value(spec).expect("a spec serializes"));
-    let id = client.call::<CreateSession>(&req).await.unwrap().id;
+    req
+}
+
+/// Gives the created box `id` an activate hook that touches `marker`,
+/// finalizes it, and returns the launches so far: the box holds a shell for
+/// its hooks.
+async fn finalize_with_activate_hook(
+    client: &mut TestClient,
+    id: SessionId,
+    marker: &std::path::Path,
+) -> usize {
+    use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest};
     crate::test_harness::unwrap_ready(
         client
             .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
@@ -18734,7 +18754,7 @@ async fn finalize_terminal_command_box_with_hook(
         launches.last().is_some_and(|launch| launch.for_hooks),
         "the box holds a hook shell: {launches:?}"
     );
-    (id, launches.len())
+    launches.len()
 }
 
 // BOX-160: a start's box that runs a command on its terminal and holds a
@@ -18870,6 +18890,43 @@ async fn an_attach_releases_the_command_it_launched_once() {
         crate::box_actor::held_release_seam::sent(id),
         1,
         "an exec on the released host sends no second release"
+    );
+}
+
+// BOX-245: an attach releases the command it launched only once its
+// binding is in place, through the production attach path. Here the host
+// wedges between its launch and the attach, so no binding comes: the attach
+// is refused busy, and no release is sent, so the command stays held for a
+// later attach or exec. With a binding, the attach sends one release
+// (`an_attach_releases_the_command_it_launched_once`), and the host takes it
+// after the attach (`a_terminal_program_released_after_the_attach_reaches_the_client`).
+// Negative control: a release sent before the mint's attach counts one here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_with_no_binding_releases_no_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("activated");
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let spec = terminal_command_spec(&["/bin/sleep", "600"]);
+    let (id, before) = finalize_terminal_command_box_with_hook(&mut client, &spec, &marker).await;
+    super::mint_attach_seam::seed(id, super::mint_attach_seam::Failure::HostWedged);
+
+    let mut channel = client.open_shell_with_term(id, "xterm-256color").await;
+    let refusal = collect_to_close(&mut channel).await;
+    assert!(
+        refusal.contains("the session is busy; run the attach again in a moment"),
+        "the attach whose host wedged is refused busy: {refusal:?}"
+    );
+    let launches = crate::box_actor::launch_spec_seam::observed(id);
+    assert_eq!(
+        launches.len(),
+        before + 1,
+        "the attach launched the box's command: {launches:?}"
+    );
+    assert_eq!(
+        crate::box_actor::held_release_seam::sent(id),
+        0,
+        "no release before the attach's binding is in place"
     );
 }
 
