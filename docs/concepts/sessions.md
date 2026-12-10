@@ -193,8 +193,8 @@ $ min ls
 ```
 
 `min ls` is the shortcut for `min box list --all`. It prints the
-`min box list` table, grouped by project: each box's name, entry, type and
-state, and its network when it is not the host's default. A footer counts
+`min box list` table, grouped by project. Each row gives a box's name,
+entry, type and state, and its network when it is not the host's default. A footer counts
 the boxes and names the CPU cores and memory they share. `-o wide` adds the
 id, address, parent, provider, host and last activity, and prints this
 machine's host rows first. `min host show <HOST>` gives a host's details.

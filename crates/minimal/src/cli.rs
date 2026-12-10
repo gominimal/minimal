@@ -991,7 +991,7 @@ pub enum BoxCommand {
     /// that runs to completion cannot restart. Run it again with min box
     /// run.
     Restart(BoxRestartArgs),
-    /// Attach this terminal to a box
+    /// Open a terminal in a box
     ///
     /// With no box named, min attaches to this project's running box that
     /// has a terminal. When none runs, it attaches to the project's only
@@ -1014,7 +1014,7 @@ pub enum BoxCommand {
     /// you give --detach. Any other box starts with no input, and min prints
     /// its id and returns.
     Start(BoxStartArgs),
-    /// Run a task entry in a new box and exit with its exit code
+    /// Run a task entry and exit with its code
     ///
     /// The box runs without a terminal. This command's stdin, stdout and
     /// stderr are the box's. --detach starts the box, prints its id and
@@ -1026,7 +1026,7 @@ pub enum BoxCommand {
     /// a network or egress flag after an entry argument. An entry argument
     /// that has a flag's name goes after --.
     Run(BoxRunArgs),
-    /// Run a command in a running box
+    /// Run one command in a running box
     ///
     /// min box exec exits with the command's exit code. -t gives the command
     /// a terminal. --detach starts the command and prints its exec id.

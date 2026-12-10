@@ -34865,9 +34865,9 @@ fn box_help_matches_the_proposal() {
         format!(
             "Create and use:\n\
              \x20 start   {start_about}\n\
-             \x20 attach  Attach this terminal to a box\n\
-             \x20 exec    Run a command in a running box\n\
-             \x20 run     Run a task entry in a new box and exit with its exit code\n\
+             \x20 attach  Open a terminal in a box\n\
+             \x20 exec    Run one command in a running box\n\
+             \x20 run     Run a task entry and exit with its code\n\
              Look:\n\
              \x20 list  show  logs  events  spec  audit  wait\n\
              Change:\n\

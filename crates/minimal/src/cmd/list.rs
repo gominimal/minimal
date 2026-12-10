@@ -1513,7 +1513,7 @@ impl HostWarning {
     pub(crate) fn render(&self, style: crate::human_output::Style) -> String {
         let (line, step) = match self {
             Self::DnsServiceNotRunning { reinstall } => (
-                "Box names don't resolve on this machine: Minimal's DNS service isn't running."
+                "Box names don't resolve on this machine: Minimal's DNS service isn't answering."
                     .to_owned(),
                 reinstall.then_some(("min finalize-install", "fix it")),
             ),
@@ -1883,12 +1883,12 @@ mod host_warning_tests {
         assert_eq!(
             marked(&warnings[0].render(Style::forced(true, true))),
             "{yellow}!{/yellow} Box names don't resolve on this machine: Minimal's DNS service \
-             isn't running.\n  → min finalize-install    {dim}fix it{/dim}\n"
+             isn't answering.\n  → min finalize-install    {dim}fix it{/dim}\n"
         );
         // Piped: the same words, without the mark.
         assert_eq!(
             warnings[0].render(Style::plain()),
-            "Box names don't resolve on this machine: Minimal's DNS service isn't running.\n  \
+            "Box names don't resolve on this machine: Minimal's DNS service isn't answering.\n  \
              → min finalize-install    fix it\n"
         );
         // When `min finalize-install` offers no reinstall, the line names no
