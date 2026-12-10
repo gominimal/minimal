@@ -988,11 +988,7 @@ Minimal reads one, it prints a hint that names the change to make.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-<<<<<<< HEAD
-| `profile` under `[defaults]` | the same key under [`[defaults.task]`](#defaults) |
-=======
 | `profile` under `[defaults]` | no `profile`: list its packages in `packages`, as the paragraph below this table says |
->>>>>>> 2b52cfa (docs: rewrite the user docs for 0.8 around the box, with how-to pages and a glossary (#3999))
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
@@ -1009,13 +1005,7 @@ such as `A-B`, fails as the same name in `env_vars` fails. Rename the
 variable to a POSIX-shaped name, such as `A_B`. Then update each script
 and file that reads the old name.
 
-<<<<<<< HEAD
-`profile` is deprecated: profiles were removed. Release 0.8 still starts a
-box from a table that sets `profile`, and loading the file prints a warning
-that names the table. List the packages a box needs in `packages` instead.
-=======
 `profile` is deprecated. A box still starts from a table that sets
 `profile`, and loading the file prints a warning that names the table. List
 the packages a box needs in `packages` instead.
->>>>>>> 2b52cfa (docs: rewrite the user docs for 0.8 around the box, with how-to pages and a glossary (#3999))
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.
