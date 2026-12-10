@@ -301,9 +301,9 @@ rules = [
 ]
 ```
 
-The first rule has the form that `Yes, and remember` writes: the project
-root, the credential and `allow`. `No, and remember` writes the same rule
-with `deny`. In a linked git worktree, the remembered rule names the root
+The first rule has the form that `Yes, for every box in <project>` writes:
+the project root, the credential and `allow`.
+`No, and don't ask again for <project>` writes the same rule with `deny`. In a linked git worktree, the remembered rule names the root
 of the main worktree.
 
 ### Keys
