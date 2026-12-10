@@ -219,7 +219,7 @@ POSIX-shaped in a `[[vars_lenient]]` table. Release 0.8 reads `[vars]` as
 in `[env_vars]`. Each time it reads one of these keys, the start prints a
 hint that names the loadout file and the change to make.
 `min box spec <entry>` prints the same hint. Release 0.9.0 and later refuse
-both keys with exit code 3 and the same hint. To fix a loadout, rename
+both keys with exit code 3 and a hint that names the same change. To fix a loadout, rename
 `[vars]` to `[env_vars]`.
 
 `[env_vars]` refuses a name that is not POSIX-shaped. So 0.8 refuses a

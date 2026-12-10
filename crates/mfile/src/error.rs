@@ -608,10 +608,14 @@ impl fmt::Display for Error {
                     (None, Some(file)) => write!(f, "{}: ", sentence_start(file))?,
                     (None, None) => write!(f, "minimal.toml: ")?,
                 }
+                // The refusal's own sentence says the release does not read
+                // the old spelling, so the hint gives only the change to
+                // make (BOX-050).
                 write!(
                     f,
-                    "this release no longer reads {}.\n{legacy}",
-                    legacy.what()
+                    "this release no longer reads {}.\nhint: {}",
+                    legacy.what(),
+                    legacy.change()
                 )
             }
             Error::InteractiveTask { table, name } => write!(

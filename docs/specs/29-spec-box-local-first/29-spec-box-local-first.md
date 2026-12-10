@@ -417,9 +417,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
 - **BOX-050** WHERE a file carries a top-level `[session]` table THE SYSTEM SHALL read it as `[defaults.session]` for one release and print one hint each time the legacy table is read.
   tier:     T0
   verify:   cargo nextest run -p mfile legacy_session_table_reads_as_defaults_session_with_hint
-  - IF a legacy table from BOX-050 or BOX-052, a legacy `[network] mode` spelling from BOX-079, or a flat `[network]` egress key from BOX-157, is present after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the same hint.
+  - IF a legacy table from BOX-050 or BOX-052, a legacy `[network] mode` spelling from BOX-079, or a flat `[network]` egress key from BOX-157, is present after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the hint's change to make, without the hint's sentence that names the release that refuses the old spelling.
     tier:   T0
     verify: cargo nextest run -p mfile legacy_tables_exit3_after_grace_release
+    <!-- unwanted; the refusal already says that this release does not read the old spelling, so a sentence about a release that will refuse it reads as redundant and contradictory (Karl, 2026-12-10, on #4203) -->
 
 - **BOX-165** WHERE a project declares no entry whose type, or whose type's built-in root, is `session`, and no entry named `default`, THE SYSTEM SHALL expand an implicit `[sessions.default]` entry from the project's other layers in BOX-064's order, with no entry layer of its own, including for a project with no `minimal.toml`.
   tier:     T0
@@ -601,7 +602,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF one layer sets one variable name to two different values across its `env_vars`, `vars` and `vars_lenient` THEN THE SYSTEM SHALL fail with exit 3, and the error SHALL name the file, the table and the variable.
     tier:   T0
     verify: cargo nextest run -p mfile legacy_loadout_var_keys_read_as_env_vars_with_hint
-  - IF a layer sets `vars` or `vars_lenient` after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the same hint.
+  - IF a layer sets `vars` or `vars_lenient` after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the hint's change to make, as BOX-050's refusal does.
     tier:   T0
     verify: cargo nextest run -p mfile legacy_loadout_var_keys_exit3_after_grace_release
 

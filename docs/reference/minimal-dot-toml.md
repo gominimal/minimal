@@ -842,8 +842,8 @@ Minimal holds is older than `minimum_version`.
 
 Release 0.8 reads these older spellings, each as its new place. Each
 time Minimal reads one, it prints a hint that names the change to make.
-Release 0.9.0 and later refuse each of them with exit code 3 and the same
-hint.
+Release 0.9.0 and later refuse each of them with exit code 3 and a hint
+that names the same change.
 
 | Older spelling | Write instead |
 |---|---|

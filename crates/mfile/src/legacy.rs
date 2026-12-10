@@ -100,40 +100,46 @@ impl LegacyTable {
         }
     }
 
-    /// The hint: the change to make, and the release that stops reading
-    /// the old spelling. The same text goes to stderr during the grace
-    /// window and into the exit-3 refusal after it.
+    /// The change to make, alone. The exit-3 refusal past the grace window
+    /// carries this, because its own sentence already says the release
+    /// does not read the old spelling (BOX-050).
     #[must_use]
-    pub fn hint(&self) -> String {
-        let (major, minor, patch) = REFUSING_RELEASE;
-        let refusing = format!("{major}.{minor}.{patch}");
+    pub fn change(&self) -> String {
         match self {
-            LegacyTable::Session => format!(
-                "Rename `[session]` to `[defaults.session]` in minimal.toml. \
-                 Release {refusing} and later refuse `[session]`."
-            ),
-            LegacyTable::Params => format!(
-                "Rename `[params]` to `[args]` in minimal.toml. \
-                 Release {refusing} and later refuse `[params]`."
-            ),
+            LegacyTable::Session => {
+                "Rename `[session]` to `[defaults.session]` in minimal.toml.".to_owned()
+            }
+            LegacyTable::Params => "Rename `[params]` to `[args]` in minimal.toml.".to_owned(),
             LegacyTable::VarKey { key, table, file } => {
                 let place = match table {
                     Some(table) => format!("{table} in {file}"),
                     None => file.clone(),
                 };
                 match key {
-                    LegacyVarKey::Vars => format!(
-                        "Rename `vars` to `env_vars` in {place}. \
-                         Release {refusing} and later refuse `vars`."
-                    ),
+                    LegacyVarKey::Vars => format!("Rename `vars` to `env_vars` in {place}."),
                     LegacyVarKey::VarsLenient => format!(
                         "Move each `vars_lenient` entry to `env_vars` as \
-                         `<name> = <value>` in {place}. Release {refusing} and \
-                         later refuse `vars_lenient`."
+                         `<name> = <value>` in {place}."
                     ),
                 }
             }
         }
+    }
+
+    /// The hint printed during the grace window: the change to make, and
+    /// the release that stops reading the old spelling.
+    #[must_use]
+    pub fn hint(&self) -> String {
+        let (major, minor, patch) = REFUSING_RELEASE;
+        let old = match self {
+            LegacyTable::Session => "[session]",
+            LegacyTable::Params => "[params]",
+            LegacyTable::VarKey { key, .. } => key.key(),
+        };
+        format!(
+            "{} Release {major}.{minor}.{patch} and later refuse `{old}`.",
+            self.change()
+        )
     }
 }
 
@@ -936,7 +942,9 @@ mod tests {
     }
 
     // BOX-050: from the grace release on, each legacy table fails with exit
-    // 3, carrying the same hint.
+    // 3, carrying the change to make. The refusal says the release does
+    // not read the table, so the hint's release sentence is left out
+    // (mba-host's gap 11 on #4203, Karl 2026-12-10).
     #[test]
     fn legacy_tables_exit3_after_grace_release() {
         let cases = [
@@ -949,12 +957,14 @@ mod tests {
         for release in ["0.9.0", "0.9.0-dev.1.gabc", "0.10.3", "1.0.0"] {
             assert!(past_grace(release), "{release}");
             for (src, legacy) in &cases {
+                let refused = format!("hint: {}", legacy.change());
                 let err = canonicalize(&mut doc(src), release).expect_err("past grace");
                 assert_eq!(err.exit_code(), Some(3), "{err}");
-                assert!(err.to_string().contains(&legacy.to_string()), "{err}");
+                assert!(err.to_string().ends_with(&refused), "{err}");
+                assert!(!err.to_string().contains("and later refuse"), "{err}");
                 let err = settled(src, release).expect_err("past grace");
                 assert_eq!(err.exit_code(), Some(3), "{err}");
-                assert!(err.to_string().contains(&legacy.to_string()), "{err}");
+                assert!(err.to_string().ends_with(&refused), "{err}");
                 assert!(err.to_string().contains(&legacy.what()), "{err}");
             }
         }
@@ -977,8 +987,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "minimal.toml: this release no longer reads the `[session]` table.\n\
-             hint: Rename `[session]` to `[defaults.session]` in minimal.toml. \
-             Release 0.9.0 and later refuse `[session]`."
+             hint: Rename `[session]` to `[defaults.session]` in minimal.toml."
         );
         // The new spellings, and `state_key` under `[defaults]`, never fail.
         let new = "[defaults]\nstate_key = \"dev\"\n\
@@ -1267,7 +1276,7 @@ mod tests {
                 err.to_string(),
                 format!(
                     "{path}: this release no longer reads `vars`.\n{}",
-                    loadout_hint("vars", path)
+                    refused_hint(&loadout_hint("vars", path))
                 )
             );
             assert_eq!(l.retired_var_keys().count(), 2, "left as it was");
@@ -1277,6 +1286,15 @@ mod tests {
             settle_loadout(&mut l, "0.8.4").expect("inside grace").len(),
             2
         );
+    }
+
+    /// The hint an exit-3 refusal carries for the grace-window `hint`: the
+    /// change to make, without the release sentence (BOX-050).
+    fn refused_hint(hint: &str) -> String {
+        let (change, _release) = hint
+            .split_once(" Release 0.9.0 and later refuse ")
+            .expect("a grace-window hint names the refusing release");
+        change.to_owned()
     }
 
     /// The hint for `key` in `table` of minimal.toml.
@@ -1442,7 +1460,7 @@ mod tests {
             err.to_string(),
             format!(
                 "minimal.toml: this release no longer reads `vars` in `[sessions.dev]`.\n{}",
-                project_hint("vars", "`[sessions.dev]`")
+                refused_hint(&project_hint("vars", "`[sessions.dev]`"))
             )
         );
     }
