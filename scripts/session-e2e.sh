@@ -1758,7 +1758,7 @@ assert_box_exited() {
 box_exited_check() {
   local box="$1" want="$2" leg="$3" via="${4:-mnl}" shown="" state="" code="" i
   for i in $(seq 1 20); do
-    shown="$("$via" box show "$box" -o json </dev/null 2>&1)" || shown=""
+    shown="$("$via" box show "$box" -o json </dev/null 2>"$WORK/box-show-json.err")" || shown=""
     state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
     code="$(printf '%s\n' "$shown" | jq -r '.exit_code // empty' 2>/dev/null || true)"
     if [ "$state" = exited ] && [ "$code" = "$want" ]; then
@@ -2389,7 +2389,7 @@ if [ $((t1 - t0)) -ge 10000 ]; then
 fi
 echo "min box stop: an idle session box stopped after $((t1 - t0))ms"
 for i in $(seq 1 20); do
-  shown="$(mnl box show "$stop_sid" -o json </dev/null 2>&1)" || shown=""
+  shown="$(mnl box show "$stop_sid" -o json </dev/null 2>"$WORK/box-show-json.err")" || shown=""
   state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
   [ "$state" = stopped ] && break
   sleep 0.5
@@ -2492,15 +2492,19 @@ if [ $((t1 - t0)) -ge 10000 ]; then
 fi
 echo "min box stop: a detached box with no shell stopped after $((t1 - t0))ms"
 for i in $(seq 1 20); do
-  shown="$(mnl box show "$idle_sid" -o json </dev/null 2>&1)" || shown=""
+  shown="$(mnl box show "$idle_sid" -o json </dev/null 2>"$WORK/box-show-json.err")" || shown=""
   state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
   [ "$state" = stopped ] && break
   sleep 0.5
 done
-signal="$(printf '%s\n' "$shown" | jq -r '.signal // empty' 2>/dev/null || true)"
-if [ "$state" != stopped ] || [ -n "$signal" ]; then
-  echo "::error::box $idle_sid is '${state:-<none>}' with signal '${signal:-<none>}' after 'min box stop' (expected stopped with no signal: the box had no shell to signal)"
+# The document names the signal, `null` here: a missing key or another
+# value fails the proof.
+signal="$(printf '%s\n' "$shown" | jq -c '.signal' 2>/dev/null || true)"
+if [ "$state" != stopped ] \
+  || ! printf '%s\n' "$shown" | jq -e 'has("signal") and .signal == null' >/dev/null 2>&1; then
+  echo "::error::box $idle_sid is '${state:-<none>}' with signal '${signal:-<none>}' after 'min box stop' (expected stopped with \"signal\": null: the box had no shell to signal)"
   echo "--- min box show $idle_sid ---"; printf '%s\n' "$shown"
+  echo "--- its stderr ---"; cat "$WORK/box-show-json.err" 2>/dev/null || true
   fail
 fi
 mnl box rm --force "$idle_sid" </dev/null >"$WORK/box-stop-unstarted-rm.out" 2>&1 || {
@@ -7565,7 +7569,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   # `min ls` prints only the state; `min box show` prints the exit code the
   # record keeps.
-  ts_shown="$(mnl box show "$ts_name" -o json </dev/null 2>&1)" || ts_shown=""
+  ts_shown="$(mnl box show "$ts_name" -o json </dev/null 2>"$WORK/box-show-json.err")" || ts_shown=""
   ts_state="$(printf '%s\n' "$ts_shown" | jq -r '.state // empty' 2>/dev/null || true)"
   ts_code="$(printf '%s\n' "$ts_shown" | jq -r '.exit_code // empty' 2>/dev/null || true)"
   if [ "$ts_state" != stopped ] || [ "$ts_code" != 0 ]; then
@@ -18088,7 +18092,7 @@ proof_bep_host_ip_grant_box_reaches_the_proxy_lane() {
   bep_hi_activate e2e-bep-hostip-lane || bep_hi_fail
   hl_sid="$BEP_HI_ID"
   rm -rf "${GRANT_SEED_DIR:?}"; GRANT_SEED_DIR=""
-  hl_shown="$(mnl box show e2e-bep-hostip-lane -o json </dev/null 2>&1)" || hl_shown=""
+  hl_shown="$(mnl box show e2e-bep-hostip-lane -o json </dev/null 2>"$WORK/box-show-json.err")" || hl_shown=""
   hl_id="$(printf '%s\n' "$hl_shown" | jq -r '.id // empty' 2>/dev/null || true)"
   if [ -z "$hl_id" ]; then
     echo "::error::'min box show e2e-bep-hostip-lane' shows no box id for the host_ip grant box"
@@ -25733,7 +25737,7 @@ arm=running verdict=$hrf_verdict source_port=$hrf_port"
     cat "$WORK/hrf-stop.out" "$WORK/hrf-stop.err" 2>/dev/null || true
     hrf_fail
   fi
-  hrf_shown="$(mnl box show "$hrf_name" -o json </dev/null 2>&1)" || hrf_shown=""
+  hrf_shown="$(mnl box show "$hrf_name" -o json </dev/null 2>"$WORK/box-show-json.err")" || hrf_shown=""
   hrf_state="$(printf '%s\n' "$hrf_shown" | jq -r '.state // empty' 2>/dev/null || true)"
   echo "min box stop $hrf_name -> state '${hrf_state:-<none>}'"
   HRF_EXPECTED="the same probe dropped within 30 s of 'min box stop $hrf_name' (the reconcile timer), with ${hrf_bound} s allowed for the read and the probe"
@@ -25763,7 +25767,7 @@ arm=stopped verdict=$hrf_verdict source_port=$hrf_port after=${hrf_elapsed}s"
   fi
   hrf_state=""
   for _ in $(seq 1 20); do
-    hrf_shown="$(mnl box show "$hrf_name" -o json </dev/null 2>&1)" || hrf_shown=""
+    hrf_shown="$(mnl box show "$hrf_name" -o json </dev/null 2>"$WORK/box-show-json.err")" || hrf_shown=""
     hrf_state="$(printf '%s\n' "$hrf_shown" | jq -r '.state // empty' 2>/dev/null || true)"
     [ "$hrf_state" = running ] && break
     sleep 0.5
@@ -28181,7 +28185,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
       # the last listing that did answer for the failure arm.
       if [ -n "$po_task_ls_now" ]; then
         po_task_ls="$po_task_ls_now"
-        po_task_show="$(mnl box show "$po_task_box" -o json </dev/null 2>&1)" || po_task_show=""
+        po_task_show="$(mnl box show "$po_task_box" -o json </dev/null 2>"$WORK/box-show-json.err")" || po_task_show=""
         po_task_state="$(printf '%s\n' "$po_task_show" | jq -r '.state // empty' 2>/dev/null || true)"
         po_task_code="$(printf '%s\n' "$po_task_show" | jq -r '.exit_code // empty' 2>/dev/null || true)"
         case "$po_task_state" in
@@ -29577,7 +29581,7 @@ exit" \
   fi
   local shown="" state="" shown_id=""
   for _ in $(seq 1 20); do
-    shown="$(mnl box show "$name" -o json </dev/null 2>&1)" || shown=""
+    shown="$(mnl box show "$name" -o json </dev/null 2>"$WORK/box-show-json.err")" || shown=""
     state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
     shown_id="$(printf '%s\n' "$shown" | jq -r '.id // empty' 2>/dev/null || true)"
     [ "$state" = running ] && [ "$shown_id" = "$sid" ] && break

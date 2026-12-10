@@ -891,10 +891,10 @@ pub(crate) fn network_words(entry: &minimald_rpc::BoxListingEntry) -> String {
     let Some(posture) = network.and_then(|network| network.egress_posture) else {
         return String::new();
     };
-    // A host-address box reports its enforcement, and its address is no
-    // fallback. Every other box with a network has an address of its own.
-    let host_address = entry.host_ip_enforcement.is_some()
-        || network.and_then(|network| network.at_fallback) == Some(false);
+    // A host-address box reports its enforcement. Every other box with a
+    // network has an address of its own, a published one included, whose
+    // address is no fallback either, so `at_fallback` cannot tell them apart.
+    let host_address = entry.host_ip_enforcement.is_some();
     let reach = match posture {
         EgressPosture::NoNetwork => return "none".to_owned(),
         EgressPosture::AllowAllDefault if host_address => {
@@ -1957,6 +1957,16 @@ off   task     -      running  ~/proj
         assert_eq!(with(P::DeclaredRules, None, None), "own IP · allow list");
         assert_eq!(with(P::DenyAllDefault, None, None), "own IP · no hosts");
         assert_eq!(with(P::DeclaredRules, Some(false), host), "allow list");
+        // A published own-IP box's address is no fallback either, and it
+        // reports no enforcement, so it keeps "own IP".
+        assert_eq!(
+            with(P::AllowAllDefault, Some(false), None),
+            "own IP · all hosts"
+        );
+        assert_eq!(
+            with(P::DeclaredRules, Some(false), None),
+            "own IP · allow list"
+        );
         // Declared rules that this host cannot enforce per box say so.
         assert_eq!(
             with(

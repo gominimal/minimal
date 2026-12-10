@@ -1295,7 +1295,9 @@ mod build_box_tests {
             "Project webapp ~/src/webapp".to_string(),
             format!("Created {}", created_words(created)),
             "Title vim notes.md".to_string(),
-            "Network allow list".to_string(),
+            // An address of its own with no enforcement reported: own IP,
+            // even though the address is no fallback.
+            "Network own IP · allow list".to_string(),
             "Ports tcp :3000 → :3000, tcp 127.0.64.2:8080 → :8080 (runtime)".to_string(),
             "→ min box spec web the settings it runs with".to_string(),
         ] {
