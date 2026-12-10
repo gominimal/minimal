@@ -14471,15 +14471,16 @@ async fn attach_ended_from_other_side_notice_exit254() {
         }
     );
     // #4006: a session whose shell exited, which ended the box (BOX-038),
-    // says so with the command that starts it again, and exits with the
-    // shell's code.
+    // says so with the command that starts it again. The shell is the
+    // session's entrypoint, so the attach exits 0 whatever the shell's code
+    // (architecture: an entrypoint's own exit is 0).
     for shell_code in [0, 3] {
         let mut kept = ending_entry("exited");
         kept.reason = Some("exit".to_owned());
         kept.exit_code = Some(shell_code);
         let ending =
             attach_ending(&target, shell_code, &BoxAfterAttach::Listed(kept)).expect("an ending");
-        assert_eq!(ending.code, shell_code);
+        assert_eq!(ending.code, 0);
         let notice = ending.notice.expect("a line");
         assert!(
             notice.starts_with("web exited with its shell. Its files are kept.\n"),

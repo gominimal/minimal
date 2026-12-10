@@ -2675,10 +2675,12 @@ pub(crate) fn attach_ending(
                 && entry.type_root.as_deref().or(entry.box_type.as_deref()) == Some("session") =>
         {
             // The attach ended with the session's shell, which ended the
-            // box (BOX-038). The code is the shell's. The box keeps its
-            // files, and an attach starts it again (BCLI-007).
+            // box (BOX-038). The shell is the session's entrypoint, and an
+            // entrypoint's own exit ends the attach with 0, whatever the
+            // shell's code. The box keeps its files, and an attach starts
+            // it again (BCLI-007).
             Ok(AttachEnding {
-                code,
+                code: 0,
                 notice: Some(shell_exited_lines(
                     crate::human_output::Style::for_stderr(),
                     label,

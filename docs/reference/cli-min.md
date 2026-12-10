@@ -454,8 +454,8 @@ without a terminal.
 
 `min session attach` exits 0 when you detach. When the box's shell exits,
 the box ends and keeps its files. The command says so, names
-`min box attach <name>`, which starts the box again, and exits with the
-shell's exit code. It prints a one-line notice and exits 254 when the daemon ends the attach. That
+`min box attach <name>`, which starts the box again, and exits 0. It
+prints a one-line notice and exits 254 when the daemon ends the attach. That
 happens when someone removes the box, another connection attaches to it, or
 the daemon shuts down. It exits 255 when the connection fails, or when the
 daemon disconnects a terminal that stopped keeping up with output.

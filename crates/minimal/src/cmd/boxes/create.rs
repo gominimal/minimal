@@ -1372,8 +1372,10 @@ pub(crate) struct NumberedName {
     /// The detail after the result: the name the box did not get, why, and
     /// the name it took.
     pub why: String,
-    /// The next steps under the line: the verb back into the box that has
-    /// the name, and `min box prune` where that can free it.
+    /// The next steps under the line. Wherever a box has the name, whatever
+    /// its state, they name `min box prune`, after the verb back into that
+    /// box when the caller may read it. A reserved name and a name in the
+    /// form of a box id get no steps.
     pub steps: Vec<(String, String)>,
 }
 
