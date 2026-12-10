@@ -370,17 +370,20 @@ gh workflow run promote.yml -f target=preview -f version=X.Y.Z
 ```
 
 - Before you stage a version for `preview`, check that the install commands
-  in `docs/guide/install.md`, `docs/guide/getting-started.md` and
-  `docs/guide/upgrade-from-0-7.md` on its line use `preview`. The docs site
-  builds the `preview` docs from the commit that `preview` points at. On a
-  line cut before the guides named `preview`, those docs show `stable`
-  install commands. Backport the guide change to the line first. For a
+  in `docs/guide/install.md`, `docs/guide/getting-started.md`,
+  `docs/guide/upgrade-from-0-7.md` and `docs/reference/telemetry.md` on its
+  line use `preview`. The docs site builds the `preview` docs from the commit
+  that `preview` points at. On a line cut before these pages named
+  `preview`, those docs show `stable` install commands. Backport the change
+  to the line first. For a
   version already staged without it, promote the version first, then run
   `docs-hotfix.yml` with `channel=preview` and a line commit that has the
   change. Every promotion rebuilds the docs from the channel pointers, so a
   hotfix run before the promotion is lost. The hotfix pins the `preview` docs
   only until the next webapp deploy, so stage and promote a patch with the
-  change to keep it.
+  change to keep it. The webapp deploy keeps only one waiting run, so a newer
+  deploy replaces a hotfix deploy that has not started. Check that the
+  webapp deploy for the hotfix ran.
 - Promote only a final version, such as `0.8.0`, to `preview`. Do not
   promote a candidate such as `0.8.0-rc2`. The workflow does not refuse one.
 - The workflow does not compare the version with the current `preview`, so a
