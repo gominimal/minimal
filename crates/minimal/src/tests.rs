@@ -3854,7 +3854,7 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
         detach: true,
         overrides: StartOverrideArgs::default(),
     };
-    cmd_session_start(&global, start(Some("web")))
+    Box::pin(cmd_session_start(&global, start(Some("web"))))
         .await
         .expect("a free name goes on to the create");
     async fn listed(server: &minimald::test_harness::TestServer) -> usize {
@@ -3880,7 +3880,7 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     assert_eq!(visibly_taken_name(&global, "free").await, None);
 
     // `--name web`: the held-name refusal, before the create.
-    let error = cmd_session_start(&global, start(Some("web")))
+    let error = Box::pin(cmd_session_start(&global, start(Some("web"))))
         .await
         .expect_err("web is taken");
     let held = error
@@ -3892,12 +3892,12 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     // The entry's `[box] name` is the name the box is created under: the
     // same refusal, and the naming rules apply to it as to `--name`.
     std::fs::write(&file, b"[sessions.dev.box]\nname = \"web\"\n").unwrap();
-    let error = cmd_session_start(&global, start(None))
+    let error = Box::pin(cmd_session_start(&global, start(None)))
         .await
         .expect_err("the entry's name web is taken");
     assert!(error.downcast_ref::<StartNameHeld>().is_some(), "{error:#}");
     std::fs::write(&file, b"[sessions.dev.box]\nname = \"Bad_Name\"\n").unwrap();
-    let error = cmd_session_start(&global, start(None))
+    let error = Box::pin(cmd_session_start(&global, start(None)))
         .await
         .expect_err("Bad_Name breaks a naming rule");
     let refusal = error
@@ -3912,7 +3912,9 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
 
     // The check runs before the activation, which asks about credentials.
     let source = include_str!("cmd/boxes/create.rs");
-    let body = &source[source.find("pub async fn start_entry(").unwrap()..];
+    let (_, body) = source
+        .split_once("pub async fn start_entry(")
+        .expect("start_entry is in create.rs");
     let check = body.find("visibly_taken_name(global").unwrap();
     let activate = body.find("activate_box(global").unwrap();
     assert!(check < activate, "the name is read before the activation");
