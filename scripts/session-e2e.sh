@@ -7575,6 +7575,84 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   task_kept_check e2e-stoptask "$WORK/task-stop.err"
   echo "task run box-stop: task container signalled, run exits 0, record kept OK"
 
+  # A task whose command installs no SIGTERM handler ends on the stop's
+  # SIGTERM at once (gominimal/minimal#4174). The task's command is the box's
+  # first process, under a small init: as the first process itself, a
+  # program with no handler ignores SIGTERM, and the stop ran its whole 10 s
+  # grace and ended it with SIGKILL, 137. The stop now returns well inside
+  # the grace, and the run exits 143.
+  tn_env=()
+  # shellcheck disable=SC2031
+  if [ -n "$E2E_NATIVE_SWITCH_DIR" ] && [ "${MINIMAL_BIN:-}" = "$E2E_LANE_MINIMAL_BIN" ]; then
+    tn_env=(env "MINIMAL_BIN=$E2E_NATIVE_SWITCH_DIR")
+  fi
+  # shellcheck disable=SC2086
+  (cd "$TASK_SEED_DIR" \
+    && exec ${tn_env[@]+"${tn_env[@]}"} min ${E2E_MINIMAL_ARGS:-} task run e2e-sleep \
+      >"$WORK/task-term.out" 2>"$WORK/task-term.err") &
+  tn_pid=$!
+  tn_name=""
+  for _ in $(seq 1 120); do
+    tn_name="$(grep -o 'Running task e2e-sleep in box [^ .]*' "$WORK/task-term.err" 2>/dev/null \
+      | head -n1)"
+    tn_name="${tn_name#Running task e2e-sleep in box }"
+    [ -n "$tn_name" ] && break
+    sleep 0.5
+  done
+  if [ -z "$tn_name" ]; then
+    echo "::error::'min task run e2e-sleep' did not name its box"
+    cat "$WORK/task-term.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  # Long enough for the task's sleep to be running.
+  sleep 3
+  t0=$(now_ms)
+  if ! mnl box stop "$tn_name" </dev/null >"$WORK/task-term-stop.out" 2>"$WORK/task-term-stop.err"; then
+    echo "::error::'min box stop $tn_name' failed while the task was running"
+    cat "$WORK/task-term-stop.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  t1=$(now_ms)
+  if [ $((t1 - t0)) -ge 5000 ]; then
+    echo "::error::'min box stop $tn_name' of a task with no SIGTERM handler returned after $((t1 - t0))ms (expected less than 5 s: the task ends on SIGTERM, not on the SIGKILL after the 10 s grace)"
+    cat "$WORK/task-term-stop.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  tn_deadline=$((SECONDS + 60))
+  while kill -0 "$tn_pid" 2>/dev/null && [ "$SECONDS" -lt "$tn_deadline" ]; do
+    sleep 0.5
+  done
+  if kill -0 "$tn_pid" 2>/dev/null; then
+    echo "::error::'min task run e2e-sleep' was still running 60s after 'min box stop $tn_name'"
+    kill "$tn_pid" 2>/dev/null || true
+    wait "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  wait "$tn_pid"
+  rc=$?
+  if [ "$rc" -ne 143 ]; then
+    echo "::error::'min task run e2e-sleep' exited $rc after 'min box stop' (expected 143: ended by SIGTERM)"
+    echo "--- task stderr ---"; cat "$WORK/task-term.err" 2>/dev/null || true
+    fail
+  fi
+  # 143 is the same for a program that SIGTERM ended and for one that exited
+  # 143 itself. The record says which: the stop's signal, and no exit code
+  # (BOX-011, BOX-013).
+  tn_json="$(mnl box show "$tn_name" -o json </dev/null 2>"$WORK/task-term-show.err")" || tn_json=""
+  tn_signal="$(printf '%s' "$tn_json" | jq -r '.signal' 2>/dev/null)"
+  tn_code="$(printf '%s' "$tn_json" | jq -r '.exit_code' 2>/dev/null)"
+  if [ "$tn_signal" != 15 ] || [ "$tn_code" != null ]; then
+    echo "::error::stopped task box $tn_name records signal '${tn_signal:-<none>}' and exit code '${tn_code:-<none>}' (expected signal 15 and no exit code)"
+    echo "--- min box show $tn_name -o json ---"; printf '%s\n' "$tn_json"
+    cat "$WORK/task-term-show.err" 2>/dev/null || true
+    fail
+  fi
+  mnl box rm --force "$tn_name" </dev/null >/dev/null 2>&1 || true
+  echo "task run box-stop: a task with no SIGTERM handler stopped after $((t1 - t0))ms, run exits 143, record holds signal 15 OK"
+
   # The step that ran a declared task inside a running session is gone: the
   # CLI no longer has that verb, and no box verb replaces it yet.
   # gominimal/minimal#3216 tracks the box verb that will bring it back.
@@ -7780,6 +7858,24 @@ bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
 [[tasks.e2e-p-export.file_exports]]
 path = "out/e2e-p.txt"
 
+[tasks.e2e-p-export-git]
+bash = "mkdir -p .git/hooks site/sub && echo evil > .git/hooks/post-checkout && echo page > site/index.html && ln -sfn ../../.git site/sub/link"
+
+[[tasks.e2e-p-export-git.file_exports]]
+path = "site"
+
+[tasks.e2e-p-export-up]
+bash = "mkdir -p lk && echo a > lk/a.txt && ln -sfn .. lk/up"
+
+[[tasks.e2e-p-export-up.file_exports]]
+path = "lk"
+
+[tasks.e2e-p-export-abs]
+bash = "mkdir -p abs && echo a > abs/a.txt && ln -sfn /etc abs/etc"
+
+[[tasks.e2e-p-export-abs.file_exports]]
+path = "abs"
+
 [tasks.e2e-p-timeout]
 timeout = 1
 bash = "sleep 30"
@@ -7939,6 +8035,26 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   [ "$(cat "$TP_DIR/out/e2e-p.txt" 2>/dev/null)" = EXPORTED ] \
     || tp_fail "the file_exports path out/e2e-p.txt did not come back to the project"
   echo "task run parity e2e-p-export: file_exports OK"
+
+  # gominimal/minimal#4198: an export follows a link only inside its own
+  # folder and never into a `.git` folder, on every provider. Each task
+  # exits 0, so its refused export ends the run with 125, names why, and
+  # writes nothing on the host: not the box's git hooks, not a copy of the
+  # project, not the box's /etc. The box's file server may refuse to read
+  # /etc at all, so the last line names the export and no reason.
+  for tp_link in "git:site:it leads into a git folder." \
+    "up:lk:a link in it leads outside it." \
+    "abs:abs:"; do
+    tp_task="e2e-p-export-${tp_link%%:*}"
+    tp_path="${tp_link#*:}"; tp_path="${tp_path%%:*}"
+    rm -rf "${TP_DIR:?}/$tp_path"
+    tp_run "$TP_DIR" "$tp_task"
+    { [ "$tp_rc" = 125 ] \
+      && grep -qF "Export $tp_path was not copied: ${tp_link##*:}" "$WORK/tp.err" \
+      && [ ! -e "$TP_DIR/$tp_path" ]; } \
+      || tp_fail "$tp_task: a link out of the export's folder or into .git was not refused with exit 125, its line, and nothing written at $tp_path"
+    echo "task run parity $tp_task: the export's link refused, nothing written OK"
+  done
 
   printf 'piped-line\n' > "$WORK/tp.in"
   TP_STDIN="$WORK/tp.in"
