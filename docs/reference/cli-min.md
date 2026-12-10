@@ -360,7 +360,7 @@ The command refuses these starts before it creates a box:
 | `ENTRY` names an entry that is not a session entry | 4 |
 | Without `ENTRY`: several session entries, and none of them is named `default` | 2 |
 | Without `ENTRY`: no session entry, and an entry of another type is named `default` | 2 |
-| The entry sets an action key, such as `exec` or `bash`. Or its `pty_enabled` is not `true`. The refusal names the setting and its table, and names `min box run <entry>` where that fits | 2 |
+| The entry's `pty_enabled` is not `true`. The refusal names the setting and its table, and the entry's action key, such as `exec` or `bash`, when it sets one. It names `min box run <entry>` where that fits. An entry with `pty_enabled = true` that sets an action key starts: its box runs that command on its terminal in place of the login shell | 2 |
 | An entry in `minimal.toml` has a type that does not resolve to a built-in type. A type does not resolve when it is neither built in nor in `[box_types]`, or when its `extends` chain forms a cycle or names a type that does not exist. A `[box_types]` type that does not resolve also refuses the start of an entry of any other `[box_types]` type. The refusal names the entry or the type and says why. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 3 |
 | No terminal, and no `--detach` | 2 |
 | `--no-loadouts` and `--loadout` together | 2 |
@@ -609,9 +609,11 @@ entry too. When such a project has exactly one entry that the command
 starts, the command starts that entry in place of the `default` session. An
 entry that only runs a command does not count.
 
-The command starts an entry whose `pty_enabled` is `true` and that sets no
-action key, such as `exec` or `bash`, whatever its type. It refuses any other
-entry with exit code 2 before it creates a box. The refusal names the setting
+The command starts an entry whose `pty_enabled` is `true`, whatever its
+type. When the entry sets an action key, such as `exec` or `bash`, the box
+runs that command on its terminal as its first process, in place of the
+login shell. The command refuses any other entry with exit code 2 before it
+creates a box. The refusal names the setting
 and the table that sets it. When the entry's type allows only
 `pty_enabled = false`, as `task` does, the refusal names that type instead.
 Where `min box run <entry>` fits the entry, the refusal names that command.
@@ -881,7 +883,9 @@ min box logs --exec <EXEC_ID> <BOX>
 ```
 
 Shows what a box printed, from its start. A stopped or exited box keeps its
-output until `min box rm` removes it.
+output until `min box rm` removes it. A box's log keeps at most 8 MiB: past
+that, it drops the oldest output, keeps the newest, and starts with a line
+that says older output was dropped.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -1180,8 +1184,9 @@ argument as a box address: an id, the start of an id, or a name, as
 use another project, give `--repo-dir <DIR>` (short `-C`).
 
 `min box spec <ENTRY>` shows the spec that `min box start <ENTRY>` sends to
-the host, before any box exists. For an entry that sets an action key, it
-shows the spec that `min box run <ENTRY>` sends. It shows the spec also
+the host, before any box exists. For an entry that sets an action key and
+whose `pty_enabled` is not `true`, it shows the spec that
+`min box run <ENTRY>` sends. It shows the spec also
 when that command refuses the entry, so you can see why a start or a run
 refuses it. For an entry of a type that `min` creates no boxes of, it gives
 the refusal and exit code 3 that `min box start` gives. Minimal renders it
@@ -1228,8 +1233,9 @@ the loadout file for a variable from a loadout. Put a secret value in a
 | `--no-loadouts` | | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
 | `--no-hooks` | | Show the spec with no lifecycle hook, from the loadouts or from `minimal.toml`, as a box started with `--no-hooks` stores it |
 
-An entry that sets an action key refuses `--ingress` and `--loadout` with
-exit code 2, since `min box run` takes neither.
+An entry that sets an action key, and whose `pty_enabled` is not `true`,
+refuses `--ingress` and `--loadout` with exit code 2, since `min box run`
+takes neither.
 
 `min box spec <BOX>` shows the spec that the box was created with, as its
 host stores it. It takes `-o` and no override flag. An override flag with a

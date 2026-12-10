@@ -725,8 +725,8 @@ pub struct BoxConfig {
     pub host_trusted_cas: Vec<String>,
     /// The client verb that asked for the box. The daemon admits a spec
     /// only when its attributes fit the verb: a session start has a
-    /// terminal and runs no command, a task run has no terminal and runs a
-    /// command until it completes. The daemon stamps the record's Box Type
+    /// terminal, on which it runs its login shell or a command, a task run
+    /// has no terminal and runs a command until it completes. The daemon stamps the record's Box Type
     /// from the verb only for a create whose spec names no type, or that
     /// carries no spec. A client that predates the field sends none, and
     /// the box is a session.
