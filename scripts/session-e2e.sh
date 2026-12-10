@@ -7727,7 +7727,7 @@ fi
 # starts with and which does not count.
 proof_box_rm_refuses_commits_made_in_the_box() {
   echo "::group::box rm: a stopped box that made commits no remote has is refused headless, naming them (#4179)"
-  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid cm_named rc listed
+  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid rc listed
   cm_seed="$(hook_mktemp /tmp/mnlcm.XXXXXX)"
   {
     hook_seed_preamble
@@ -7781,23 +7781,15 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
     mnl box rm "$cm_sid" </dev/null >/dev/null 2>"$WORK/rm-commits-$cm_kind.rm.err"
     rc=$?
     listed="$(box_ids 2>/dev/null || true)"
-    # The daemon counts the commits with git. A native host has it. A VM
-    # guest may not: its daemon then reads the box's refs as files, finds
-    # that they moved, and refuses the box as not checked, naming `.git`.
-    # Each lane checks for the refusal its daemon gives, and says which.
-    cm_named=""
-    if grep -q -- "has commits not pushed to any remote" "$WORK/rm-commits-$cm_kind.rm.err" \
-      && grep -Fq -- "  $cm_subject" "$WORK/rm-commits-$cm_kind.rm.err"; then
-      cm_named="the commit"
-    elif [ "$min_daemon" = minvmd ] \
-      && grep -q -- "could not be checked for changes" "$WORK/rm-commits-$cm_kind.rm.err" \
-      && grep -q -- "/.git failed:" "$WORK/rm-commits-$cm_kind.rm.err"; then
-      cm_named="its .git as not checked"
-    fi
-    if [ "$rc" -ne 2 ] || [ -z "$cm_named" ] \
+    # The daemon counts the commits with git, which the native host and the
+    # VM guest both carry (native and KVM lanes of #4201), so every lane
+    # names the commit.
+    if [ "$rc" -ne 2 ] \
+      || ! grep -q -- "has commits not pushed to any remote" "$WORK/rm-commits-$cm_kind.rm.err" \
+      || ! grep -Fq -- "  $cm_subject" "$WORK/rm-commits-$cm_kind.rm.err" \
       || ! grep -q -- "--force" "$WORK/rm-commits-$cm_kind.rm.err" \
       || ! printf '%s\n' "$listed" | grep -Fqx "$cm_sid"; then
-      echo "::error::headless 'min box rm $cm_sid' of a stopped box with a $cm_kind commit no remote has exited $rc (expected 2, a refusal that names the commit '$cm_subject', or on a VM lane its .git as not checked, and --force, and the box kept)"
+      echo "::error::headless 'min box rm $cm_sid' of a stopped box with a $cm_kind commit no remote has exited $rc (expected 2, a refusal that names the commit '$cm_subject' and --force, and the box kept)"
       cat "$WORK/rm-commits-$cm_kind.rm.err" 2>/dev/null || true
       mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
       rm -rf "$cm_seed"
@@ -7805,7 +7797,7 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
     fi
     mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 \
       || { echo "::error::'min box rm --force $cm_sid' failed"; rm -rf "$cm_seed"; fail; }
-    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming $cm_named ($min_daemon) OK"
+    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
   done
   rm -rf "$cm_seed"
   echo "::endgroup::"
