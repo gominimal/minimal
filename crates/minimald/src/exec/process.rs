@@ -929,46 +929,32 @@ impl Exec for TokioExec {
     }
 
     fn exec(self, _session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
-        stream::once(async move {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c")
-                .arg(&self.argv)
-                .current_dir(<DaemonAbsPath as AsRef<std::path::Path>>::as_ref(&self.cwd))
-                .envs(&self.env)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            for name in &self.drop_env {
-                cmd.env_remove(name);
-            }
-            cmd.spawn().map(TokioProcess::new)
-        })
-        .boxed()
+        stream::once(async move { self.spawn() }).boxed()
     }
 }
 
-/// Git environment variables that relocate a repository away from the
-/// process working directory. Inheriting any of these from the daemon
-/// would make `git init` / `git upload-pack` target a repository other
-/// than the session workspace, so they are stripped from the child
-/// process.
-pub(super) fn git_repo_location_env() -> BTreeSet<String> {
-    [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-        "GIT_QUARANTINE_PATH",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+impl TokioExec {
+    /// Starts the command: `/bin/sh -c` the argv in `cwd`, as the leader
+    /// of a process group of its own ([`TokioProcess::group`]).
+    pub(super) fn spawn(&self) -> io::Result<TokioProcess> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(&self.argv)
+            .current_dir(<DaemonAbsPath as AsRef<std::path::Path>>::as_ref(&self.cwd))
+            .envs(&self.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            // A group of its own, so a stop reaches what the command
+            // starts: a push's post-receive hook and the git commands it
+            // runs, which a stop of receive-pack alone would leave running.
+            .process_group(0);
+        for name in &self.drop_env {
+            cmd.env_remove(name);
+        }
+        cmd.spawn().map(TokioProcess::group)
+    }
 }
 
 /// What to run inside the session, and whether a shell stands between the
@@ -1077,6 +1063,9 @@ pub struct TokioProcess {
     /// Whether a graceful [`Process::start_kill`] has asked the child to
     /// exit, which arms the escalation in [`Process::wait`].
     pub(super) terminating: bool,
+    /// Whether the child leads a process group of its own, which
+    /// [`Process::start_kill`] then SIGKILLs whole.
+    pub(super) group: bool,
 }
 
 impl TokioProcess {
@@ -1086,6 +1075,17 @@ impl TokioProcess {
             child,
             graceful: false,
             terminating: false,
+            group: false,
+        }
+    }
+
+    /// A child spawned as the leader of a process group of its own, which
+    /// [`Process::start_kill`] SIGKILLs whole, so nothing the child started
+    /// outlives a stop ([`TokioExec`]).
+    pub(super) fn group(child: Child) -> Self {
+        Self {
+            group: true,
+            ..Self::new(child)
         }
     }
 
@@ -1131,6 +1131,19 @@ impl Process for TokioProcess {
     }
 
     fn start_kill(&mut self) -> io::Result<()> {
+        if self.group
+            && let Some(pid) = self.child.id()
+        {
+            // SAFETY: `pid` is the live (not yet reaped) leader `Child`
+            // holds, so the group it names is this child's; `killpg(2)` has
+            // no Rust-side invariants.
+            if unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) } == -1 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(err);
+                }
+            }
+        }
         if !self.graceful {
             return self.child.start_kill();
         }
