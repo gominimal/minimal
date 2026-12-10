@@ -6017,13 +6017,15 @@ chmod +x "$fi_stubbin/wget"
 
 if (
   # The install itself, into the fresh home: the same command a user runs,
-  # over the stub transport. MINIMAL_BIN pins the prefix the installer and
+  # with -v, over the stub transport. -v keeps the per-component rows the
+  # proofs below read (the switch-binary row): without it the installer
+  # prints only its closing card. MINIMAL_BIN pins the prefix the installer and
   # the daemon's binary probe both resolve (~/.local/bin under the fresh
   # HOME is the default anyway; explicit so a stray env cannot redirect it).
   HOME="$fi_home" MINIMAL_BIN="$fi_home/.local/bin" \
   PATH="$fi_stubbin:$PATH" \
   MINIMAL_OVERRIDE_INSTALLER_BUCKET="$fi_bucket_host" \
-    sh "$ROOT/scripts/install.sh" >"$fi_out" 2>&1 || {
+    sh "$ROOT/scripts/install.sh" -v >"$fi_out" 2>&1 || {
       echo "::error::the fresh install failed"
       echo "--- install output ---"; cat "$fi_out" 2>/dev/null || true
       exit 1
@@ -6638,6 +6640,8 @@ STUB
 
   if (
     # ---- the fresh install --------------------------------------------------
+    # -v keeps the switch-binary row the checks below read; without it the
+    # installer prints only its closing card.
     # The $PATH read below (SC2031) is meant to see the lane's PATH: the
     # loopback-publish proof's subshell swap never reaches this proof, so
     # nothing is lost.
@@ -6645,13 +6649,13 @@ STUB
     HOME="$np_home" MINIMAL_BIN="$np_home/.local/bin" \
       PATH="$np_stubbin:$PATH" \
       MINIMAL_OVERRIDE_INSTALLER_BUCKET="$np_bucket_host" \
-      sh "$ROOT/scripts/install.sh" >"$np_out" 2>&1 || {
+      sh "$ROOT/scripts/install.sh" -v >"$np_out" 2>&1 || {
       echo "::error::the fresh install failed"
       echo "--- install output ---"
       cat "$np_out" 2>/dev/null || true
       exit 1
     }
-    echo "step: sh scripts/install.sh (fresh HOME, mock bucket) → exit 0"
+    echo "step: sh scripts/install.sh -v (fresh HOME, mock bucket) → exit 0"
     if [ "$np_want_switch" -eq 1 ]; then
       grep -qE 'switch-binary +verified +[^ ]*/bin/gvproxy-min' "$np_out" || {
         echo "::error::the install output does not name the switch binary it verified"
@@ -31836,6 +31840,9 @@ STUB
 # install check below and the start-line values alike. A genuinely fresh
 # install has it unset, so drop it (this subshell only, like the
 # installed-pair env swap the drive helper's callers scope before the call).
+# The install runs with -v: the callers read its per-component rows (the
+# image rows and the switch-binary row), which the installer prints with -v
+# only.
 run_mock_bucket_install() {
   local rmi_home="$1" rmi_bucket_host="$2" rmi_stubbin="$3" rmi_out="$4" rmi_label="$5"
   unset XDG_DATA_HOME
@@ -31845,7 +31852,7 @@ run_mock_bucket_install() {
   HOME="$rmi_home" MINIMAL_BIN="$rmi_home/.local/bin" \
     PATH="$rmi_stubbin:$PATH" \
     MINIMAL_OVERRIDE_INSTALLER_BUCKET="$rmi_bucket_host" \
-    sh "$ROOT/scripts/install.sh" >"$rmi_out" 2>&1 || {
+    sh "$ROOT/scripts/install.sh" -v >"$rmi_out" 2>&1 || {
       echo "::error::$rmi_label"
       echo "--- install log ---"; cat "$rmi_out" 2>/dev/null || true
       exit 1
