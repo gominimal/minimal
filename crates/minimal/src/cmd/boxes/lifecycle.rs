@@ -1393,6 +1393,10 @@ pub(crate) struct PruneSelectors<'a> {
     pub older_than: Option<std::time::Duration>,
     /// The `--parent` box as the person wrote it.
     pub parent: Option<&'a str>,
+    /// The id of the box `--parent` resolved to. The command a dry run
+    /// suggests names it, so it removes the children the dry run listed
+    /// even when another box takes the name.
+    pub parent_id: Option<boxes::SessionId>,
     /// The global flags that chose the hosts the prune read, as
     /// [`prune_host_flags`] renders them, such as `--vm work`. The command
     /// a dry run suggests repeats them, so it removes only from the hosts
@@ -1425,14 +1429,19 @@ pub(crate) fn prune_host_flags(global: &GlobalArgs) -> Option<String> {
 }
 
 impl PruneSelectors<'_> {
-    /// The flags and their values, as `--older-than 7d and --parent web`,
-    /// or `None` when the prune passed neither.
+    /// The flags and their values, as `--older-than 7d and --parent <id>`,
+    /// or `None` when the prune passed neither. `--parent` names the id it
+    /// resolved to, else the box as the person wrote it.
     fn flags(&self) -> Option<String> {
+        let parent = self
+            .parent_id
+            .map(|id| id.to_string())
+            .or_else(|| self.parent.map(str::to_owned));
         let flags: Vec<String> = self
             .older_than
             .map(|age| format!("--older-than {}", age_label(age)))
             .into_iter()
-            .chain(self.parent.map(|parent| format!("--parent {parent}")))
+            .chain(parent.map(|parent| format!("--parent {parent}")))
             .collect();
         (!flags.is_empty()).then(|| flags.join(" and "))
     }
@@ -1470,6 +1479,7 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
     let selectors = PruneSelectors {
         older_than: args.older_than,
         parent: args.parent.as_deref(),
+        parent_id: parent,
         hosts: host_flags.as_deref(),
     };
     // stdout and stderr are locked only after the last await: a lock held
@@ -1869,12 +1879,20 @@ pub(crate) fn dry_run_lines_from(
         command.push_str(hosts);
         command.push(' ');
     }
-    command.push_str("box prune --yes");
+    // A host that failed was not checked, and a removal could reach boxes
+    // this list does not show, so the step then repeats the dry run.
+    let (flag, does) = if tally.failed_hosts.is_empty() {
+        ("--yes", "remove them")
+    } else {
+        ("--dry-run", "check every host again")
+    };
+    command.push_str("box prune ");
+    command.push_str(flag);
     if let Some(flags) = selectors.flags() {
         command.push(' ');
         command.push_str(&flags.replace(" and ", " "));
     }
-    lines.push(style.next_step(&command, "remove them"));
+    lines.push(style.next_step(&command, does));
     if !verbose {
         lines.push(style.dim("-v lists every box"));
     }

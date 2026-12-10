@@ -27782,6 +27782,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
         line(PruneSelectors {
             older_than: Some(std::time::Duration::from_secs(7 * 86_400)),
             parent: Some("web"),
+            parent_id: None,
             hosts: None,
         }),
         "Nothing to remove: no stopped child box of web is older than 7 days.\n"
@@ -27790,6 +27791,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
         line(PruneSelectors {
             older_than: Some(std::time::Duration::from_secs(90 * 60)),
             parent: None,
+            parent_id: None,
             hosts: None,
         }),
         "Nothing to remove: no stopped box is older than 90 minutes.\n"
@@ -35499,6 +35501,7 @@ fn prune_dry_run_groups_by_project() {
     let selectors = PruneSelectors {
         older_than: Some(std::time::Duration::from_secs(7 * 86_400)),
         parent: None,
+        parent_id: None,
         hosts: None,
     };
     let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, selectors, false, Style::plain());
@@ -35543,6 +35546,83 @@ fn prune_dry_run_groups_by_project() {
             "  → min box prune --yes    \x1b[2mremove them\x1b[0m",
             "\x1b[2m-v lists every box\x1b[0m",
         ]
+    );
+}
+
+// CodeRabbit on #4203: the removal step a `--parent` dry run suggests names
+// the id the parent resolved to, not the name as typed, so it removes the
+// children the dry run listed even when another box takes the name.
+#[test]
+fn prune_dry_run_step_names_the_resolved_parent() {
+    use crate::human_output::Style;
+    let mut record = address_entry("0199f000-0000-7000-8000-000000000001", "child", "exited");
+    record.project_root = Some(paths::HostAbsPath::try_new("/home/dev/web").unwrap());
+    let matched = [minimald_rpc::PrunePreviewEntry {
+        record,
+        disk_bytes: Some(1024),
+    }];
+    let tally = PruneTally {
+        reaped: 1,
+        disk_bytes: 1024,
+        ..PruneTally::default()
+    };
+    let parent = boxes::SessionId::parse_str("0199f0aa-0000-7000-8000-0000000000aa").unwrap();
+    let selectors = PruneSelectors {
+        parent: Some("web"),
+        parent_id: Some(parent),
+        ..PruneSelectors::default()
+    };
+    let lines = crate::cmd::dry_run_lines(&matched, &tally, selectors, false, Style::plain());
+    assert_eq!(
+        lines[2],
+        "  → min box prune --yes --parent 0199f0aa-0000-7000-8000-0000000000aa    remove them"
+    );
+}
+
+// CodeRabbit on #4203: a dry run that a host did not answer keeps the boxes
+// the other hosts listed, but does not suggest `--yes`: a removal could
+// reach boxes on that host the list does not show. It suggests the dry run
+// again, and ends with an error that counts the hosts that failed.
+#[test]
+fn prune_dry_run_with_a_failed_host_suggests_no_removal() {
+    let mut record = address_entry("0199f000-0000-7000-8000-000000000001", "web", "exited");
+    record.project_root = Some(paths::HostAbsPath::try_new("/home/dev/web").unwrap());
+    let tally = PruneTally {
+        reaped: 1,
+        disk_bytes: 1024,
+        pruned_hosts: 1,
+        failed_hosts: vec![("remote0".to_owned(), anyhow::anyhow!("unreachable"))],
+        matched: vec![minimald_rpc::PrunePreviewEntry {
+            record,
+            disk_bytes: Some(1024),
+        }],
+        ..PruneTally::default()
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = finish_prune_dry_run(
+        &tally,
+        PruneSelectors::default(),
+        false,
+        crate::human_output::Style::plain(),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(
+        result.map_err(|e| format!("{e:#}")),
+        Err("The dry run failed on 1 of 2 hosts.".to_owned())
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap().lines().collect::<Vec<_>>(),
+        [
+            "Would remove 1 stopped box in 1 project (1.0 KiB):",
+            "  web   1   web",
+            "  → min box prune --dry-run    check every host again",
+            "-v lists every box",
+        ]
+    );
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Could not check host remote0: unreachable\n"
     );
 }
 
