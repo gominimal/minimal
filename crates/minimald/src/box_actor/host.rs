@@ -550,26 +550,61 @@ impl EntrypointBehindHookShell {
     }
 }
 
-/// Why an attach cannot start the command a box runs on its terminal
-/// (BOX-160) when the box has its own network address and holds a shell
-/// for its activate hooks: the command must replace that shell, and the VM
-/// host daemon did not confirm the box keeps its host-side row when the
-/// shell ends. The attach fails closed, as a task run does
-/// ([`EntrypointBehindHookShell`]), inside [`AttachError::SpawnFailed`].
+/// Why an attach or an exec cannot start the command a box runs on its
+/// terminal (BOX-160) when the box has its own network address and holds a
+/// shell for its activate hooks. The attach prints it after the line that
+/// says it cannot attach, and the exec after the line that says its command
+/// did not start. It prints only when the VM host daemon does not confirm
+/// that the box's host-side row stands. A host that cannot be asked reads as
+/// no row, so a later attach or exec gets the same answer: no command
+/// changes it, and the text states the situation and stops, as
+/// [`ENTRYPOINT_BEHIND_HOOK_SHELL`] does.
+pub(crate) const COMMAND_BEHIND_HOOK_SHELL: &str = "The box has its own network address. \
+     The box's command must replace the shell that ran the project's activate hooks. \
+     The box's host did not confirm that the box keeps the address when that shell ends.";
+
+/// The refusal of an attach or an exec whose box's command on its terminal
+/// cannot replace the hook shell, as [`BoxActor::attach`] and
+/// [`BoxActor::ensure_host`] return it inside [`AttachError::SpawnFailed`].
+/// The attach and the exec find it by type and print
+/// [`COMMAND_BEHIND_HOOK_SHELL`] without the spawn-failure prefix. The
+/// attach fails closed, as a task run does ([`EntrypointBehindHookShell`]).
 #[derive(Debug)]
 pub(crate) struct CommandBehindHookShell;
 
 impl std::fmt::Display for CommandBehindHookShell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "The box has its own network address. The box's command must replace the shell \
-             that ran the project's activate hooks. The box's host did not confirm that the \
-             box keeps the address when that shell ends.",
-        )
+        f.write_str(COMMAND_BEHIND_HOOK_SHELL)
     }
 }
 
 impl std::error::Error for CommandBehindHookShell {}
+
+impl CommandBehindHookShell {
+    /// Whether `error` is this refusal.
+    pub(crate) fn is(error: &AttachError) -> bool {
+        matches!(error, AttachError::SpawnFailed(e) if Self::is_io(e))
+    }
+
+    /// Whether `error`, as [`exec_start_error`] hands it to an exec, is
+    /// this refusal.
+    pub(crate) fn is_io(error: &std::io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<CommandBehindHookShell>())
+    }
+}
+
+/// The error an exec that needed the box's host gets for a refused
+/// [`BoxActor::ensure_host`]. A [`CommandBehindHookShell`] keeps its type,
+/// so the exec finds it ([`CommandBehindHookShell::is_io`]) and its text
+/// carries no spawn-failure prefix. Any other refusal is its text.
+pub(crate) fn exec_start_error(error: AttachError) -> std::io::Error {
+    if CommandBehindHookShell::is(&error) {
+        return std::io::Error::other(CommandBehindHookShell);
+    }
+    std::io::Error::other(format!("{error}"))
+}
 
 /// Why a restart cannot start the command of a box that has its own
 /// network address and holds a shell for its activate hooks. The restart
