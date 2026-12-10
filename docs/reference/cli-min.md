@@ -39,7 +39,7 @@ These apply to every subcommand.
 | `--config-dir <PATH>` | | Override the user config directory. Everything under `<config_dir>/minimal/` (`config.toml`, `loadouts/`, ...) resolves relative to it. Defaults to `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. Linux and macOS use the same rule |
 | `--provider <PROVIDER>` | | Daemon backend that hosts sessions: `local` (`minimald` natively on the host) or `local-minvmd` (`minimald` inside the `minvmd` microVM). Without the flag, Linux uses `MIN_PROVIDER`, then the `provider` key of `config.toml`, then `local-minvmd` where `/dev/kvm` opens for you and `local` where it does not. No effect on macOS, where `minvmd` is the only backend |
 | `--no-input` | | Skip interactive prompts that need a terminal (such as the session picker); ambiguous choices error with a list of candidates instead. Implied when stdin/stdout is not a terminal |
-| `--verbose` | `-v` | Print the detail lines of a start: the loadouts it applies, the box's registration with the VM host and the state of the DNS service. Without it, a start prints the DNS service line only when no box name is answered |
+| `--verbose` | `-v` | Print the detail lines of a start: the loadouts it applies, the box's registration with the VM host and the state of the DNS service. Without it, a start prints the DNS service line only when no box name is answered. `min box prune --dry-run -v` lists every box it would remove |
 
 ### Choosing the provider on Linux
 
@@ -418,13 +418,13 @@ host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
 that name. The box stays when the task ends: `min box show <NAME>` shows it
 and `min box rm <NAME>` removes it.
 
-On stderr, the command first names the task and its box, as
-`▸ <TASK> in box <NAME>` on a terminal and `Running <TASK> in box <NAME>`
-piped. When the task ends, it prints one result line, `<TASK> exited with
-code <n>`, marked `✓` for 0 and `✗` otherwise on a terminal, then the line
-that names the kept box. The first `Ctrl-C` stops the box, and once the box
-has stopped the command prints `Interrupted. Stopped <NAME>.` and exits
-with 130.
+On stderr, the command first names the task, as `▸ <TASK>` on a terminal
+and `Running <TASK> in box <NAME>` piped. When the task ends, it prints one
+result line: on a terminal `✓ <TASK>` for 0 and `✗ <TASK> exited with code
+<n>` otherwise, and piped `<TASK> exited with code <n>`. After it come how
+long the task ran and the box it kept, as `0.1 s · box <NAME>`. The first
+`Ctrl-C` stops the box, and once the box has stopped the command prints
+`Interrupted. Stopped <NAME>.` and exits with 130.
 
 When the task's program does not exist, the command exits with exit code
 127. When the program exists but cannot run, such as a file without the
@@ -717,7 +717,7 @@ needs `--yes`. When you answer no, it removes nothing and says so.
 | `--older-than <AGE>` | | Remove only the boxes that stopped or exited at least this long ago: a whole number of days, hours, minutes or seconds, such as `7d`, `12h`, `30m` or `90s` |
 | `--parent <BOX>` | | Remove only the child boxes of this box |
 | `--yes` | `-y` | Remove the boxes without asking first |
-| `--dry-run` | | List the boxes that prune would remove, grouped by project, with the disk each one holds, and remove nothing |
+| `--dry-run` | | Say how many boxes prune would remove, in how many projects, and the disk they hold, with a line for each project that names its first boxes, and remove nothing. With `-v`, list every box with the disk it holds |
 
 ### `box logs`
 
@@ -898,7 +898,7 @@ Waits until the box ends, and exits with the box's exit code. A box that a
 signal stopped gives 128 plus the signal, such as 143 for SIGTERM. A box
 that ran past its own timeout gives 124. When the box ends, the command
 copies the files the box declares as exports into the project, and prints
-`Copied <path>` on stderr for each export it copied. If it skips an export of
+`copied <path>`, indented, on stderr for each export it copied. If it skips an export of
 a box that exited with 0, it exits with 125. On a terminal, it ends with one
 line on stderr that says how the box ended. Piped, it prints no such line,
 and the exit code says it.

@@ -25,9 +25,11 @@ A command that does something ends with one line that says what happened.
 Detail goes after that line, never before it.
 
 ```text
-✓ Started web
-✗ fail exited with code 3
+✓ Started web  session · web.min.internal
+✗ fail exited with code 3  0.1 s · box web-fail
 ```
+
+The name the line is about is bold, and the detail after it is dim.
 
 Bad: four lines of DNS and loadout progress before the result.
 
@@ -59,16 +61,22 @@ Bad: an invalid box name prints the credential question and
 
 ## 4. One shape for problems
 
-`error:` says what failed, in one sentence. After it come at most two `→`
-lines. Each one is a command you can paste, and a few words on what it does.
+`error:` says what failed, in one sentence. The sentence starts with a
+capital letter, unless its first word is a name, a path, a command or a
+flag, which keeps its own case. It ends with a full stop, or with a colon
+when the lines under it finish it. Lines that list what the command found
+come next, indented two spaces. After them come at most two `→` lines,
+indented two spaces. Each one is a command you can paste, quoted as the
+shell reads it, and a few words on what it does.
 A refusal whose remedies the architecture fixes may give three `→` lines.
 The held-name refusal is one: it names the command that goes back into the
 box that has the name, `min box rm`, and `--name`.
 
 ```text
-error: no minimal.toml in /home/dev/notes or a folder above it
-→ min init             create a minimal.toml here
-→ min -C <dir> <args>  use the project in <dir>
+error: ~/notes/minimal.toml has no task named nosuch.
+  Tasks: build, fail, greet
+error: No minimal.toml in ~/notes or any folder above it.
+  → min init    create one here
 ```
 
 Bad: one problem with several wordings, some capitalised with backticks and
