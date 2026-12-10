@@ -724,6 +724,13 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHILE a box that runs a command on its terminal holds the shell its activate hooks ran in THE SYSTEM SHALL replace that shell with the box's command at the first attach or exec, so the command starts only after the activate hooks end and never as the shell. IF the box holds a host-side row (NET-138) that the VM host daemon does not confirm stands THEN THE SYSTEM SHALL refuse the attach or the exec, start nothing and keep the box's state. The refusal SHALL say that the box has its own network address, that the box's command must replace the shell that ran the activate hooks, and that the box's host did not confirm the box keeps the address when that shell ends, as a task run's refusal of the same case says.
     tier:   T0
     verify: cargo nextest run -p minimald an_attach_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_its_terminal
+    verify: cargo nextest run -p minimald a_plain_exec_replaces_the_hook_shell_of_a_box_that_runs_a_command_on_its_terminal
+    verify: cargo nextest run -p minimald an_attach_behind_a_hook_shell_rejoins_a_standing_row
+    verify: cargo nextest run -p minimald an_exec_behind_a_hook_shell_rejoins_a_standing_row
+    verify: cargo nextest run -p minimald an_attach_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed
+    verify: cargo nextest run -p minimald an_exec_behind_a_hook_shell_is_refused_when_the_row_is_not_confirmed
+    verify: cargo nextest run -p minimald attach_refusal_of_a_command_behind_a_hook_shell_has_no_spawn_prefix
+    verify: cargo nextest run -p minimald an_exec_refused_behind_a_hook_shell_has_no_spawn_prefix
     <!-- state-driven; a shell held at the start gate for the hooks would otherwise start at the attach that releases it, and the command would never run. A task run already replaces that shell with its entrypoint, rejoining a standing row (#3077); this is the same replacement for a command on a terminal -->
   - WHEN an attach starts the command a box runs on its terminal THE SYSTEM SHALL start the command only once that attach's terminal is connected to the box, and SHALL relay to the attached client everything the command writes to the terminal before it exits, also when it exits at once, unless the client is still behind when the host's wait at the reap ends (2 seconds) and is dropped.
     tier:   T0
