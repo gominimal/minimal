@@ -1,16 +1,16 @@
 //! The copy of a box's declared `[[file_exports]]` back into its project,
-//! made by the command that waited for the box to end (BOX-185). Each
+//! made by the command that waited for the box to end. Each
 //! export is a file or a folder at `/workbench/<path>` in the box's
 //! retained filesystem, read through the same file service `min box cp`
 //! reads. It is written to the same `<path>` under the project root.
 //!
 //! A folder export creates each folder of the tree, empty ones too, and
-//! deletes nothing in the project (BOX-187). Each file goes to a temporary
-//! name beside its destination and is then renamed into place (BOX-188).
+//! deletes nothing in the project. Each file goes to a temporary
+//! name beside its destination and is then renamed into place.
 //!
 //! The copy claims the exports of the box's end from the box's host first,
-//! and copies only those the host grants (BOX-198). It reports each export
-//! it finishes, and the host records a `file_exported` event (BOX-195).
+//! and copies only those the host grants. It reports each export
+//! it finishes, and the host records a `file_exported` event.
 
 use super::*;
 
@@ -72,7 +72,7 @@ pub(crate) trait ExportSource {
 }
 
 /// Whether the resolved path `path` in the box is in the box's copy of the
-/// project (BOX-196).
+/// project.
 fn in_box_project(path: &str) -> bool {
     path == BOX_PROJECT_DIR
         || path
@@ -128,7 +128,7 @@ fn resolve_dest(path: &std::path::Path, links: u8) -> Option<std::path::PathBuf>
 /// Whether `real`, a resolved path under the resolved project root
 /// `root`, is at or below a folder named `.git` there, or one of
 /// `named`, the git folders that a `.git` file places in the project
-/// under another name (BOX-236).
+/// under another name.
 fn leads_into_git_dir(
     root: &std::path::Path,
     real: &std::path::Path,
@@ -146,7 +146,7 @@ fn leads_into_git_dir(
 }
 
 /// The git folders of the project's repository that sit inside `root`,
-/// the resolved project root, under another name (BOX-236): the folder
+/// the resolved project root, under another name: the folder
 /// that the project's `.git` file names on its `gitdir: ` line, or that a
 /// `.git` link leads to, and the common folder that the `commondir` file
 /// of the git folder names, a plain `.git` folder's included. The `.git` entry is the nearest one at or above
@@ -199,8 +199,8 @@ fn named_git_dirs(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Str
 /// `dirs`. A folder that cannot be resolved, because a part of its path is
 /// missing, is one that the copy cannot place for sure: where its path
 /// would land inside `root` the copy refuses with `Err` rather than guess
-/// at a folder that git would read once the missing part exists
-/// (BOX-237). One that lands outside `root` concerns no export.
+/// at a folder that git would read once the missing part exists.
+/// One that lands outside `root` concerns no export.
 fn push_git_dir(
     dirs: &mut Vec<std::path::PathBuf>,
     root: &std::path::Path,
@@ -246,7 +246,7 @@ fn git_pointer(bytes: &[u8], prefix: &[u8]) -> Option<std::path::PathBuf> {
 }
 
 /// Checks that each of `dests` reaches a path inside `project_root` after
-/// links (BOX-192), and not one in a `.git` folder there (BOX-236). `Some` is why the export is not copied.
+/// links, and not one in a `.git` folder there. `Some` is why the export is not copied.
 fn check_dests(project_root: &std::path::Path, dests: &[std::path::PathBuf]) -> Option<NotCopied> {
     let root = match std::fs::canonicalize(project_root) {
         Ok(root) => root,
@@ -321,10 +321,10 @@ fn at_or_below(real: &str, dir: &str) -> bool {
 
 /// Checks where each of `srcs` in the box leads after links, `root`, the
 /// export's own path, among them. Each leads to a path in the box's copy
-/// of the project (BOX-196) and never into a `.git` folder there. `root`
+/// of the project and never into a `.git` folder there. `root`
 /// does not lead to a folder that holds it, and every other source leads
 /// to `root`'s folder or below it, so a link is followed only inside the
-/// export's own tree (#4198). `Some` is why the export is not copied.
+/// export's own tree. `Some` is why the export is not copied.
 async fn check_sources<S: ExportSource>(
     source: &mut S,
     root: &str,
@@ -395,12 +395,12 @@ pub(crate) struct ExportOutcome {
 }
 
 /// The exit code of a command whose box's entrypoint exited 0 when the
-/// command skipped one of the box's exports (BOX-193). It is the code
+/// command skipped one of the box's exports. It is the code
 /// that a run-style command gives to a failure on `min`'s side.
 pub(crate) const EXPORT_SKIPPED_EXIT_CODE: u8 = 125;
 
 /// Whether any export in `outcomes` was skipped. An export that wrote
-/// only part of its files is skipped (BOX-191).
+/// only part of its files is skipped.
 pub(crate) fn any_export_skipped(outcomes: &[ExportOutcome]) -> bool {
     outcomes.iter().any(|outcome| !outcome.copied)
 }
@@ -409,8 +409,8 @@ pub(crate) fn any_export_skipped(outcomes: &[ExportOutcome]) -> bool {
 /// the code it gives without exports. `entrypoint_succeeded` is true only
 /// when the box's entrypoint exited 0, and the box did not time out, run
 /// out of memory or get stopped. Then a skipped export turns `code` into
-/// [`EXPORT_SKIPPED_EXIT_CODE`] (BOX-193). Every other code stands
-/// (BOX-194). The box's record keeps the entrypoint's own code (BOX-197).
+/// [`EXPORT_SKIPPED_EXIT_CODE`]. Every other code stands.
+/// The box's record keeps the entrypoint's own code.
 pub(crate) fn exit_code_after_exports(
     code: i32,
     entrypoint_succeeded: bool,
@@ -449,7 +449,7 @@ pub(crate) fn stored_export_paths(spec: &serde_json_lenient::Value) -> Vec<Strin
 
 /// `path` with its `.` components and its trailing `/` taken out, as the
 /// parts below the project root, or `None` for a path that the expansion
-/// refuses (BOX-189, BOX-234).
+/// refuses.
 fn export_parts(path: &str) -> Option<Vec<String>> {
     if !mfile::expand::export_path_in_project(path) || mfile::expand::export_path_has_git_dir(path)
     {
@@ -472,17 +472,16 @@ struct ExportTree {
     dirs: Vec<String>,
     files: Vec<String>,
     /// Each entry named `.git` that the walk left out, with all that is
-    /// below it (BOX-235).
+    /// below it.
     left_out: Vec<String>,
 }
 
 /// Reads the whole tree below the folder `root` in the box before anything
 /// is written. Each path to a folder is read, so a link to a sibling folder
-/// copies that folder under both names (BOX-187). A link back to a folder on
+/// copies that folder under both names. A link back to a folder on
 /// the current path, an ancestor, is not followed, so a loop ends. An entry
-/// named `.git`, in any letter case, is left out with all below it
-/// (BOX-235), and so is a folder that `leave_out` names, before it is read
-/// (BOX-236).
+/// named `.git`, in any letter case, is left out with all below it,
+/// and so is a folder that `leave_out` names, before it is read.
 async fn read_tree<S: ExportSource>(
     source: &mut S,
     root: &str,
@@ -534,7 +533,7 @@ async fn read_tree<S: ExportSource>(
                     tree.dirs.push(child.clone());
                     // A folder that a link places outside the export's own
                     // tree, or in a `.git` folder, is not read: the check of
-                    // the sources refuses the export at it (#4198), and a
+                    // the sources refuses the export at it, and a
                     // link to `/` would otherwise walk the whole box first.
                     let root_real = ancestors.first().map(String::as_str).unwrap_or(root);
                     if !at_or_below(&id, root_real) || in_box_git_dir(&id) {
@@ -573,7 +572,7 @@ impl std::io::Write for HashingWriter<'_> {
 
 /// Writes the box's file `src` to `dest`: to a new file beside `dest`
 /// under a temporary name, renamed into place once the whole file is
-/// there (BOX-188). A copy that fails leaves `dest` as it was and removes
+/// there. A copy that fails leaves `dest` as it was and removes
 /// the temporary file.
 async fn write_file_atomically<S: ExportSource>(
     source: &mut S,
@@ -626,7 +625,7 @@ async fn write_file_atomically<S: ExportSource>(
     Ok((bytes, sha256))
 }
 
-/// Where a copy sends how each export went (BOX-195).
+/// Where a copy sends how each export went.
 pub(crate) trait ExportReporter {
     /// Reports `outcome`. `Err` holds the reason, for the log.
     async fn report(&mut self, outcome: &ExportOutcome) -> Result<(), String>;
@@ -664,11 +663,11 @@ where
 }
 
 /// [`copy_exports`], with each export reported to `reporter` as soon as it
-/// is done (BOX-195). A report that fails gets one line on `err` that
-/// names the export (BOX-200), and the export keeps its outcome. The copy
+/// is done. A report that fails gets one line on `err` that
+/// names the export, and the export keeps its outcome. The copy
 /// then stops, because the command cannot tell a lost report from a lost
 /// connection, and a lost connection releases the claim on each export
-/// not yet reported (BOX-202). Each export not copied for this reason gets
+/// not yet reported. Each export not copied for this reason gets
 /// one line on `err`, and no outcome.
 pub(crate) async fn copy_and_report_exports<S, E, R>(
     source: &mut S,
@@ -731,9 +730,9 @@ where
 }
 
 /// Names each granted export in `paths` on `err` as not copied, for
-/// `reason`, and reports each one to `reporter` with no files (BOX-195).
-/// A report that fails gets one line on `err` (BOX-200), and the reports
-/// stop there: the end of the connection releases the rest (BOX-202).
+/// `reason`, and reports each one to `reporter` with no files.
+/// A report that fails gets one line on `err`, and the reports
+/// stop there: the end of the connection releases the rest.
 pub(crate) async fn report_not_copied<E, R>(
     reporter: &mut R,
     paths: &[String],
@@ -769,13 +768,13 @@ where
 }
 
 /// The stderr line for an entry named `.git` that a folder export left
-/// out (BOX-235). `entry` is its path under the project root.
+/// out. `entry` is its path under the project root.
 pub(crate) fn git_dir_left_out_line(path: &str, entry: &str) -> String {
     format!("Export {path} left out {entry}: an export never writes into a git folder.")
 }
 
 /// The stderr line for an export whose report the box's host did not
-/// confirm (BOX-200).
+/// confirm.
 pub(crate) fn report_lost_line(path: &str, label: &str) -> String {
     format!(
         "min could not confirm that the record of box {label} holds an entry for export `{path}`."
@@ -783,7 +782,7 @@ pub(crate) fn report_lost_line(path: &str, label: &str) -> String {
 }
 
 /// The stderr line for an export that a copy did not reach, because an
-/// earlier report failed (BOX-202). The command's connection ends when it
+/// earlier report failed. The command's connection ends when it
 /// exits, and that releases the export for the next wait.
 pub(crate) fn copy_stopped_line(path: &str, label: &str) -> String {
     format!(
@@ -793,7 +792,7 @@ pub(crate) fn copy_stopped_line(path: &str, label: &str) -> String {
 }
 
 /// The stderr line for an export that another command claimed for this
-/// end of the box (BOX-201). The other command holds the claim or reported
+/// end of the box. The other command holds the claim or reported
 /// the export, copied or not, so the line does not say that it was copied.
 pub(crate) fn claimed_elsewhere_line(path: &str, label: &str) -> String {
     format!(
@@ -806,20 +805,18 @@ pub(crate) fn claimed_elsewhere_line(path: &str, label: &str) -> String {
 enum NotCopied {
     /// The path points outside the project folder.
     Outside,
-    /// A destination leads through a link outside the project folder
-    /// (BOX-192).
+    /// A destination leads through a link outside the project folder.
     LeadsOutsideProject,
     /// The path, or a destination through a link, is in a `.git` folder
-    /// in the project (BOX-234, BOX-236).
+    /// in the project.
     LeadsIntoGitDir,
-    /// A source in the box leads through a link outside `/workbench`
-    /// (BOX-196).
+    /// A source in the box leads through a link outside `/workbench`.
     LeadsOutsideBox,
     /// A file or folder inside a folder export leads through a link out of
-    /// the export's own folder (#4198).
+    /// the export's own folder.
     LeadsOutOfExport,
     /// The export's path leads through a link to a folder that holds it,
-    /// such as a link to `..` (#4198).
+    /// such as a link to `..`.
     LeadsAboveItself,
     /// The box has nothing at the path.
     NotFound,
@@ -871,8 +868,7 @@ async fn copy_one<S: ExportSource>(
         .iter()
         .fold(project_root.to_path_buf(), |dest, part| dest.join(part));
     // The git folders that a `.git` file places in the project under
-    // another name, and where this export's path lands among them
-    // (BOX-236).
+    // another name, and where this export's path lands among them.
     let real_root = std::fs::canonicalize(project_root).ok();
     let named = match real_root.as_deref().map(named_git_dirs) {
         Some(Ok(named)) => named,
@@ -921,7 +917,7 @@ async fn copy_one<S: ExportSource>(
         }
         ExportKind::Dir => {
             // A folder that lands on a git folder under another name is left
-            // out before the walk reads it (BOX-235, BOX-236).
+            // out before the walk reads it.
             let lands_on_git_dir = |child: &str| {
                 lexical_dest.as_ref().is_some_and(|at| {
                     let path = at.join(child);
@@ -957,7 +953,7 @@ async fn copy_one<S: ExportSource>(
             }
             // The copy starts here. A refused export wrote nothing and names
             // nothing it left out; one that fails part way names them, since
-            // it wrote some of its tree (BOX-235).
+            // it wrote some of its tree.
             left_out.extend(tree.left_out.iter().map(|entry| format!("{rel}/{entry}")));
             let mut failed = None;
             if let Err(e) = std::fs::create_dir_all(&dest) {
@@ -967,7 +963,7 @@ async fn copy_one<S: ExportSource>(
                 )));
             }
             // Each write checks its destination again, on the project as it
-            // is then, its git folders read again too (BOX-236).
+            // is then, its git folders read again too.
             let recheck = |target: &std::path::PathBuf| {
                 check_dests(project_root, std::slice::from_ref(target))
             };
@@ -1136,10 +1132,10 @@ impl ExportSource for BoxFiles {
 }
 
 /// Copies the declared exports of the ended box `id` on `host` into
-/// `project_root`, the project the box came from (BOX-185). `here` is the
+/// `project_root`, the project the box came from. `here` is the
 /// project root of the command that waited, and nothing is copied unless
-/// it is `project_root` (BOX-199). Then it gives no outcome, so the exit
-/// code does not change (BOX-194). `label` names the box on `err`. A box
+/// it is `project_root`. Then it gives no outcome, so the exit
+/// code does not change. `label` names the box on `err`. A box
 /// whose spec declares no export copies nothing, and reads nothing more
 /// from its host.
 pub(crate) async fn copy_box_exports_on_host<E: std::io::Write>(
@@ -1184,7 +1180,7 @@ pub(crate) async fn box_declares_exports_on_host(
 }
 
 /// The stderr line for a box whose exports a command in another project
-/// does not copy (BOX-199).
+/// does not copy.
 pub(crate) fn exports_elsewhere_line(label: &str, project_root: &std::path::Path) -> String {
     format!(
         "Box {label} was created in {}, so its exports were not copied here.",
@@ -1194,16 +1190,16 @@ pub(crate) fn exports_elsewhere_line(label: &str, project_root: &std::path::Path
 
 /// [`copy_box_exports_on_host`] over a connected `client`.
 ///
-/// The copy first claims the exports of the box's end from its host
-/// (BOX-198). It copies only the exports the host grants, and names each
-/// refused one on `err` (BOX-201). A refused export has no outcome, so it
+/// The copy first claims the exports of the box's end from its host.
+/// It copies only the exports the host grants, and names each
+/// refused one on `err`. A refused export has no outcome, so it
 /// changes no exit code, and a later command on the same end does not
 /// return 125 for an export that an earlier command reported. Each copied
 /// or skipped export is reported to the host, which records a
-/// `file_exported` event for it (BOX-195).
+/// `file_exported` event for it.
 ///
 /// The callers set their exit code from the outcomes, with
-/// [`exit_code_after_exports`] (BOX-193, BOX-194).
+/// [`exit_code_after_exports`].
 pub(crate) async fn copy_box_exports<E: std::io::Write>(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -1252,7 +1248,7 @@ pub(crate) async fn copy_box_exports_unreadable_on_host<E: std::io::Write>(
 
 /// [`copy_box_exports`], with `open` to open the box's files after the
 /// claim. When `open` fails, each granted export is reported with no
-/// files, so the record holds an entry for it (BOX-195).
+/// files, so the record holds an entry for it.
 async fn copy_box_exports_from<E, S, F>(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -1319,7 +1315,7 @@ where
         );
         let _ = writeln!(err, "{}", exports_elsewhere_line(label, project_root));
         // No outcome: this is not a skipped export, and it changes no exit
-        // code (BOX-194).
+        // code.
         return Vec::new();
     }
     // BOX-198: the claim comes after the project check of BOX-199, so a
@@ -1352,8 +1348,8 @@ where
     .await
 }
 
-/// Claims the exports `paths` of the last end of box `id` from its host
-/// (BOX-198). `Ok` is the end with the granted and the refused paths.
+/// Claims the exports `paths` of the last end of box `id` from its host.
+/// `Ok` is the end with the granted and the refused paths.
 /// `Err` is the reason for the stderr line when the host grants nothing.
 async fn claim_exports(
     client: &mut client::Client,
@@ -1382,7 +1378,7 @@ async fn claim_exports(
 }
 
 /// Reports each export to the box's host over the connection that holds
-/// its claim (BOX-195).
+/// its claim.
 struct HostReport<'a> {
     client: &'a mut client::Client,
     id: boxes::SessionId,

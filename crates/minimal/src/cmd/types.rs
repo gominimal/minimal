@@ -5,7 +5,7 @@
 //! project's `[box_types]`, each with its source. BCLI-020: the show names,
 //! for every default and constraint, the type that sets it and that type's
 //! source. A type is named as the expansion report names the type that
-//! supplies a value (BOX-161): by its plain name.
+//! supplies a value: by its plain name.
 //!
 //! The values come from `mfile::box_types`, the same data the expansion
 //! folds. A built-in type carries the defaults and constraints that data
@@ -78,7 +78,7 @@ pub struct TypeRow {
 /// The rows of `min type list`: the built-in types that this release
 /// creates boxes of (`EXPANDABLE_ROOTS`), in their fixed order, then the
 /// project types by name. The other built-in types are not supported yet,
-/// so the list does not show them (BOX-063).
+/// so the list does not show them.
 #[must_use]
 pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     let mut rows: Vec<TypeRow> = mfile::expand::EXPANDABLE_ROOTS
@@ -360,7 +360,7 @@ impl std::fmt::Display for BoxTypeNotFound {
 impl std::error::Error for BoxTypeNotFound {}
 
 /// `min type show` named a built-in type that this release does not create
-/// a box of (BOX-063): `agent`, `service`, `build` or `container-build`.
+/// a box of: `agent`, `service`, `build` or `container-build`.
 #[derive(Debug)]
 pub struct BoxTypeUnsupported {
     /// The built-in type the user named.
@@ -734,7 +734,7 @@ pub fn cmd_type_list_in(
     }
     .context("failed to write to stdout")?;
     out.flush().context("failed to write to stdout")?;
-    // #4022: the table is stdout for scripts, so the hint goes to stderr,
+    // The table is stdout for scripts, so the hint goes to stderr,
     // and only beside the table a person reads.
     if args.output.is_none()
         && let Some(hint) = no_project_types_hint(&rows)
@@ -745,7 +745,7 @@ pub fn cmd_type_list_in(
 }
 
 /// The line `min type list` prints on stderr, after its table, when the
-/// list holds no type of the project's `[box_types]` (#4022): how to define
+/// list holds no type of the project's `[box_types]`: how to define
 /// one. `None` when the project has a type.
 #[must_use]
 pub fn no_project_types_hint(rows: &[TypeRow]) -> Option<&'static str> {

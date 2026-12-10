@@ -276,7 +276,7 @@ pub(crate) fn can_pick_interactively() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// A box name resolved to the VM that owns it (NET-058): everything a caller
+/// A box name resolved to the VM that owns it: everything a caller
 /// needs to act on a box from its name alone — the VM's name, the socket its
 /// daemon serves, and the record the name resolved to there.
 #[derive(Debug)]
@@ -289,7 +289,7 @@ pub(crate) struct ResolvedBoxVm {
     pub record: boxes::Record,
 }
 
-/// Resolve the VM that owns a box name from the name alone (NET-058), across
+/// Resolve the VM that owns a box name from the name alone, across
 /// every VM's socket: the shared resolution `min session attach` reaches for
 /// when the selected VM's daemon does not know the name, and the one a
 /// box-naming verb reaches for when it must not ask for a global flag — `min
@@ -300,7 +300,7 @@ pub(crate) struct ResolvedBoxVm {
 /// An explicit `--vm` pins where to look, so it resolves nothing: the
 /// operator chose, and a resolution across the others would override that
 /// choice. A VM that is not running is asked through its persisted box
-/// records instead (NET-152): a name only a stopped VM holds is refused with
+/// records instead: a name only a stopped VM holds is refused with
 /// a [`crate::cmd::BoxNotFound`] that names the VM and the command that
 /// starts it. Any name that more than one VM holds, running or stopped, is
 /// an [`crate::cmd::AmbiguousBoxName`] that lists every VM, each stopped one
@@ -327,7 +327,7 @@ pub(crate) async fn resolve_box_vm(
     let vms =
         crate::client::enumerate_vm_sockets(global.minimal_dir.as_deref(), global.use_minvmd())?;
     let mut owners: Vec<ResolvedBoxVm> = Vec::new();
-    // The stopped VMs whose persisted box records hold the name (NET-152).
+    // The stopped VMs whose persisted box records hold the name.
     // Each with how it holds the name, so an id prefix never competes with a
     // name.
     let mut stopped_holders: Vec<(String, HeldBy)> = Vec::new();
@@ -480,7 +480,7 @@ enum BoxLook {
 }
 
 /// Whether the stopped VM `vm` holds a box named `name` in its persisted box
-/// records (NET-152), read from its state dir with no daemon: the name as it
+/// records, read from its state dir with no daemon: the name as it
 /// was registered, compared ignoring ASCII case as names are made unique, or
 /// the box's id or an id prefix. A name match wins over an id prefix, as on
 /// a daemon. Read-only, so a file this build cannot use holds nothing and
@@ -531,7 +531,7 @@ fn id_has_prefix(id: &boxes::BoxId, name: &str) -> bool {
             .starts_with(&name.replace('-', "").to_ascii_lowercase())
 }
 
-/// The boxes a stopped VM's persisted records hold (NET-152), read
+/// The boxes a stopped VM's persisted records hold, read
 /// from the state dir beside its socket. One debug line records the count.
 pub(crate) fn stopped_vm_boxes(
     vm: &crate::client::VmSocket,
@@ -813,7 +813,7 @@ mod tests {
             );
         }
         assert!(!seq.contains("\x1b="), "application keypad set: {seq:?}");
-        // The modes the reported terminal corruption is actually about (#1210).
+        // The modes the reported terminal corruption is actually about.
         for mouse in ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1003l"] {
             assert!(seq.contains(mouse), "missing {mouse:?} in {seq:?}");
         }

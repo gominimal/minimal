@@ -252,21 +252,21 @@ pub struct VmListing {
     /// That VM's daemon reply.
     pub resp: minimald_rpc::ListSessionsResponse,
     /// That VM's VM-host control socket, beside the ssh socket the listing
-    /// reached it on (NET-138): the socket `cmd_ls` reads this VM's own
+    /// reached it on: the socket `cmd_ls` reads this VM's own
     /// zone-answerer state from. `None` on the native backend for the VMs'
     /// own listings — no VM host daemon to read — but never for the
     /// fallback listing, which pairs the daemon it reached with the
     /// answerer control socket beside it, native and VM-backed alike.
     pub control_sock: Option<std::path::PathBuf>,
     /// Whether that VM's daemon answered. `false` for a stopped VM, whose
-    /// listing is read from its persisted box records with no daemon
-    /// (NET-152): each box is then `stopped`, and the reply carries nothing
+    /// listing is read from its persisted box records with no daemon:
+    /// each box is then `stopped`, and the reply carries nothing
     /// else.
     pub running: bool,
 }
 
 /// The listing of a stopped VM's boxes, from the box records its state dir
-/// persists (NET-152): one `stopped` entry per box, with its name and id and
+/// persists: one `stopped` entry per box, with its name and id and
 /// nothing a daemon would have reported. `None` when the records hold no
 /// box, so a stopped VM with nothing on it adds no listing.
 fn stopped_vm_listing(vm: &client::VmSocket) -> Option<VmListing> {
@@ -306,13 +306,13 @@ fn stopped_vm_listing(vm: &client::VmSocket) -> Option<VmListing> {
     })
 }
 
-/// List sessions across every VM the CLI can see (NET-057): each running VM
+/// List sessions across every VM the CLI can see: each running VM
 /// contributes its own boxes, and the listing carries the VM per box.
 ///
 /// [`minimal_client::enumerate_vm_sockets`] is the set: the default VM plus
 /// every named one. An explicit `--vm` narrows the listing to that VM alone —
 /// the operator named where to look. A VM that is not running contributes
-/// the boxes its persisted records hold, each one `stopped` (NET-152), and
+/// the boxes its persisted records hold, each one `stopped`, and
 /// only to `min ls` (`strict`): a reader of the daemons' own facts has no
 /// daemon to read there. A VM that answers
 /// badly is skipped with a warning, unless it is the VM this process selected
@@ -370,8 +370,8 @@ async fn listings_across_vms(
             }
             continue;
         }
-        // The control socket this VM's own answerer state is read from
-        // (NET-138), beside the ssh socket this listing reached it on — the
+        // The control socket this VM's own answerer state is read from,
+        // beside the ssh socket this listing reached it on — the
         // same dir the registration and the withdrawal find it in.
         let control_sock = crate::cmd::session::control_sock_beside(&vm.sock);
         if gate {
@@ -646,8 +646,8 @@ pub async fn ls_on(
     // NET-018's verdict — which surface a box name resolves through on
     // this host — from the one function both verbs share (`resolver`), one
     // verdict per VM. The verdict is the VM's, not the host's alone: each
-    // VM's daemon publishes its answerer on a host port of its own
-    // (NET-059), and the host's resolver hook routes the zone to one
+    // VM's daemon publishes its answerer on a host port of its own,
+    // and the host's resolver hook routes the zone to one
     // answerer, so the VM it routes to answers natively while a sibling
     // VM's names answer through its proxy. The three facts each verdict
     // reads are this host's resolver hook (with the stub-bypass blocker
@@ -737,7 +737,7 @@ pub async fn ls_on(
             ..crate::cmd::finalize_install::host_install_for_this_host(global)
         }
     };
-    // T126 (NET-138): each VM host daemon's collided mirror ports, read
+    // Each VM host daemon's collided mirror ports, read
     // over that VM's own control socket, all VMs at once so a VM that does
     // not answer costs one read timeout in total. `None` is a VM that gave
     // no answer: no socket, a timeout, or a daemon without the read.
@@ -781,8 +781,8 @@ pub async fn ls_on(
         &mirror_collisions,
         host_install,
     )?;
-    // The boxes of every project, in `min box list`'s table (NET-146,
-    // NET-147, NET-152). A host that does not answer is named once, on
+    // The boxes of every project, in `min box list`'s table.
+    // A host that does not answer is named once, on
     // stderr, by the box listing; the host rows above only log it.
     let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
     crate::cmd::render_box_list(
@@ -802,7 +802,7 @@ pub async fn ls_on(
 }
 
 /// The `MIRROR PORTS` row `min ls` prints for one VM whose VM host daemon
-/// reports collided mirror ports (T126): the VM, then one
+/// reports collided mirror ports: the VM, then one
 /// [`crate::resolver::mirror_collision_sentence`] per port. `None` when the
 /// VM reports none. Pure, so tests pin the wording.
 #[must_use]
@@ -817,7 +817,7 @@ pub fn mirror_collision_row(vm: &str, ports: &[u16]) -> Option<String> {
 }
 
 /// [`format_ls_across_vms_with_proxy_ports_on`] with each VM's collided
-/// mirror ports (T126),
+/// mirror ports,
 /// in listing order. The header ends with one `MIRROR PORTS` row per VM
 /// that reports any ([`mirror_collision_row`]), or per running VM host that
 /// gave no answer ([`mirror_collision_unread_row`]).
@@ -869,7 +869,7 @@ pub fn mirror_collision_unread_row(vm: &str) -> String {
 
 /// The lines `min ls` prints on stderr after the table for each declared
 /// port a box yields because another box at the same shared loopback
-/// address holds it (NET-129, first-come): the box, by name or by id when it
+/// address holds it (first-come): the box, by name or by id when it
 /// has none, the port, and the box that holds it. Pure, so tests can assert
 /// the wording without capturing stderr.
 #[must_use]
@@ -890,10 +890,10 @@ pub fn shared_port_collision_lines(listings: &[VmListing]) -> Vec<String> {
 }
 
 /// The `HOSTNAME PROXY` row's text when the daemon reports hostname routing
-/// down and no proxy-down sibling names a cause of its own (NET-020): the
+/// down and no proxy-down sibling names a cause of its own: the
 /// daemon's reason and remedy for the failed bind or publish, and what
 /// recovery looks like from here. The daemon retries with backoff and clears
-/// its report once the listener recovers (NET-022), so the row tells the
+/// its report once the listener recovers, so the row tells the
 /// user to re-run `min ls`. Pure, so tests can assert the wording.
 #[must_use]
 pub fn hostname_routing_cause_row(reason: &str) -> String {
@@ -926,8 +926,8 @@ pub fn hostname_proxy_vm(kind: paths::HostKind) -> Option<&'static str> {
 /// both verbs share — printed on the `BOX NAMES` line when the daemon's
 /// answerer is bound at all.
 ///
-/// `vm_answerer` is the machine's zone-answerer state on a VM-backed host
-/// (NET-138), as [`cmd_ls`] read it from the VM host daemon's control
+/// `vm_answerer` is the machine's zone-answerer state on a VM-backed host,
+/// as [`cmd_ls`] read it from the VM host daemon's control
 /// socket: when the daemon behind this list reports no answerer of its own
 /// — a VM-backed host's daemon starts none — the `DNS SERVICE` line
 /// prints from it instead, saying the zone is answered by the VM host
@@ -952,7 +952,7 @@ pub fn format_ls(
     )
 }
 
-/// [`format_ls`] over this host's install facts (NET-018): `host` is what
+/// [`format_ls`] over this host's install facts: `host` is what
 /// `min finalize-install` would find open on this host beyond the names
 /// item, and the `BOX NAMES` row ends with the same install clause the
 /// session start's host line carries while anything is open.
@@ -966,8 +966,8 @@ pub fn format_ls_on(
     format_ls_with_proxy_ports_on(out, resp, surface, vm_answerer, &[], host)
 }
 
-/// [`format_ls_on`] with the host ports the VM's hostname proxy serves on
-/// (NET-154), as [`cmd_ls`] read them from the VM host daemon's control
+/// [`format_ls_on`] with the host ports the VM's hostname proxy serves on,
+/// as [`cmd_ls`] read them from the VM host daemon's control
 /// socket ([`crate::cmd::session::vm_host_proxy_ports_at`]). The
 /// `HOSTNAME PROXY` row names every one of them. An empty `proxy_ports` — no read, or a daemon
 /// that predates it — prints exactly what [`format_ls_on`] prints.
@@ -1008,7 +1008,7 @@ pub(crate) fn format_ls_with_proxy_ports_on(
     // is still bringing a listener up, or from a daemon too old to carry the
     // field: nothing to print for it then.
     {
-        // A proxy-down sibling (T93) is the host-side verdict on the proxy:
+        // A proxy-down sibling is the host-side verdict on the proxy:
         // the reported port is not named as serving beside it, and the
         // cause row below is this VM's one HOSTNAME PROXY row.
         let proxy_down = vm_answerer
@@ -1036,7 +1036,7 @@ pub(crate) fn format_ls_with_proxy_ports_on(
         });
         // NET-020: the cause prints on the HOSTNAME PROXY row, once. The
         // surface folds the cause out, so the BOX NAMES row beside it does
-        // not repeat it (#3046).
+        // not repeat it.
         let surface =
             surface.map(|surface| crate::resolver::surface_beside_proxy_down(surface, proxy_down));
         let proxy_down_line = crate::resolver::proxy_down_line_beside(surface.as_ref(), proxy_down);
@@ -1075,7 +1075,7 @@ pub(crate) fn format_ls_with_proxy_ports_on(
         // NET-018: say which of the two surfaces is live — the one verdict
         // both verbs share ([`resolver::live_name_surfaces`]) — and end the
         // row with the install clause the session start's host line
-        // carries while this host's install is unfinished (NET-122), so the
+        // carries while this host's install is unfinished, so the
         // two verbs print the same pointer. `None` — the daemon's answerer
         // not bound — prints nothing: the two port lines above already tell
         // that story.
@@ -1107,7 +1107,7 @@ pub(crate) fn format_ls_with_proxy_ports_on(
     Ok(())
 }
 
-/// Whether the BOX NAMES row reads the own-address form (T110): `true`
+/// Whether the BOX NAMES row reads the own-address form: `true`
 /// only when the daemon reports at least one box off the `127.0.0.1`
 /// fallback and none on it. The row speaks for every box, and a box on the
 /// fallback does not open at its name. A listing that reports no box's
@@ -1124,7 +1124,7 @@ fn boxes_at_own_address(resp: &minimald_rpc::ListSessionsResponse) -> bool {
 
 /// The proxy port the guest reported, or else the first port the VM host
 /// daemon says it serves on. A held port that frees after the start
-/// (NET-022) publishes on the VM host daemon only: the guest recorded no
+/// publishes on the VM host daemon only: the guest recorded no
 /// port for it, so without this fallback the BOX NAMES row says the proxy
 /// is not serving while it serves.
 #[must_use]
@@ -1132,7 +1132,7 @@ pub(crate) fn reported_proxy_port(reported: Option<u16>, served: &[u16]) -> Opti
     reported.or_else(|| served.first().copied())
 }
 
-/// The ports the `HOSTNAME PROXY` row names (NET-154). `serving` is the port
+/// The ports the `HOSTNAME PROXY` row names. `serving` is the port
 /// the listing names as serving today, and `served` is every port the VM host
 /// daemon says the proxy serves on, the preferred first. The row names every
 /// served port when the serving one is among them, and the serving port alone
@@ -1173,12 +1173,12 @@ const VM_COLUMN_WIDTH: usize = 8;
 /// listing, as [`cmd_ls`] computed them). More than one prints each VM's
 /// routing facts (NET-026's discovery lines) prefixed with the
 /// VM they belong to, because on a two-VM host each VM's proxy publishes
-/// on a host port of its own (NET-059) — NET-018's verdict included, per
+/// on a host port of its own — NET-018's verdict included, per
 /// VM: the host's resolver hook routes the zone to one VM's answerer, so
 /// each VM's line says which of the two surfaces its own names answer
 /// through.
 ///
-/// `vm_answerers` is one zone-answerer state (NET-138) per listing, as
+/// `vm_answerers` is one zone-answerer state per listing, as
 /// [`cmd_ls`] read each listed VM's own from that VM's control socket: that
 /// VM's `DNS SERVICE` line prints from it when the VM's own daemon reports
 /// no answerer, as [`format_ls`] does for a single VM. A shorter slice than
@@ -1203,7 +1203,7 @@ pub fn format_ls_across_vms(
     )
 }
 
-/// [`format_ls_across_vms`] over this host's install facts (NET-018), the
+/// [`format_ls_across_vms`] over this host's install facts, the
 /// way [`format_ls_on`] is [`format_ls`]'s: every VM's `BOX NAMES` row
 /// ends with the install clause while anything is open on this host.
 pub fn format_ls_across_vms_on(
@@ -1216,8 +1216,8 @@ pub fn format_ls_across_vms_on(
     format_ls_across_vms_with_proxy_ports_on(out, listings, surfaces, vm_answerers, &[], host)
 }
 
-/// [`format_ls_across_vms_on`] with each listed VM's served proxy ports
-/// (NET-154), one entry per listing, as [`cmd_ls`] read them. A shorter
+/// [`format_ls_across_vms_on`] with each listed VM's served proxy ports,
+/// one entry per listing, as [`cmd_ls`] read them. A shorter
 /// slice leaves the VMs it does not cover with the one port their daemon
 /// reports, as [`format_ls_with_proxy_ports_on`] does for one VM.
 pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
@@ -1292,7 +1292,7 @@ pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
                 )?;
                 facts += 1;
             }
-            // A proxy-down sibling (T93) is this VM's host-side verdict on
+            // A proxy-down sibling is this VM's host-side verdict on
             // its proxy: the reported port is not named as serving beside
             // it, and the cause row below is the VM's one HOSTNAME PROXY row.
             let answerer = answerer_at(index);
@@ -1343,7 +1343,7 @@ pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
             // its own and fails on its own.
             // NET-020: the cause prints on this VM's HOSTNAME PROXY row,
             // once. The surface folds the cause out, so the BOX NAMES row
-            // beside it does not repeat it (#3046).
+            // beside it does not repeat it.
             let surface = surface_at(index)
                 .map(|surface| crate::resolver::surface_beside_proxy_down(surface, proxy_down));
             if let Some(line) =
@@ -1379,7 +1379,7 @@ pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
             // computed it. `None` — this VM's daemon reporting its answerer
             // not bound, or a caller that computed nothing — prints
             // nothing: the port lines above already tell that story, and
-            // the advisory the activation path prints (NET-122) says how to
+            // the advisory the activation path prints says how to
             // get from one surface to the other.
             if let Some(surface) = surface {
                 writeln!(
@@ -1555,7 +1555,7 @@ mod tests {
         String::from_utf8(out).expect("the listing is UTF-8")
     }
 
-    // T126 (NET-138): `min ls` prints one `MIRROR PORTS` row per VM that
+    // `min ls` prints one `MIRROR PORTS` row per VM that
     // reports collided mirror ports, one sentence per port.
     #[test]
     fn ls_shows_mirror_collisions() {

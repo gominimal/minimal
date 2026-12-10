@@ -1,7 +1,7 @@
 //! The `min` binary's telemetry against a real (in-process) minimald: the
-//! caller's trace crosses into the CLI and on to the daemon (TEL-021), ambient
-//! `OTEL_*` alone exports nothing (TEL-001), and a collector that never answers
-//! costs a command little and prints nothing (TEL-010, TEL-012).
+//! caller's trace crosses into the CLI and on to the daemon, ambient
+//! `OTEL_*` alone exports nothing, and a collector that never answers
+//! costs a command little and prints nothing.
 //!
 //! The daemon runs in this test process, so a [`SpanLog`] installed as the
 //! process's subscriber sees its spans (process-wide, not `set_default`: a
@@ -179,7 +179,7 @@ async fn a_traced_min_ls_joins_the_callers_trace() {
     assert_eq!(
         names,
         // `min ls` reads the host rows (ListSessions), then lists the boxes
-        // as `min box list --all` does (gominimal/minimal#3937).
+        // as `min box list --all` does.
         [
             "minimald-v1-GetVersion",
             "minimald-v1-ListSessions",
@@ -476,7 +476,7 @@ fn collector() -> Collector {
     Collector { url, requests }
 }
 
-/// Plan T7 (spec 25 TEL-002, TEL-005, TEL-021, TEL-022): `MINIMAL_TELEMETRY=1
+/// Plan T7: `MINIMAL_TELEMETRY=1
 /// min ls` against a local collector. The CLI's `cmd` span reaches the
 /// collector as a root (no caller's trace here: the CLI starts one), the
 /// daemon's `rpc` spans for the version check and the listing are that
@@ -530,7 +530,7 @@ async fn a_traced_min_ls_lands_in_one_trace_and_in_the_spool() {
     assert_eq!(
         names,
         // `min ls` reads the host rows (ListSessions), then lists the boxes
-        // as `min box list --all` does (gominimal/minimal#3937).
+        // as `min box list --all` does.
         [
             "minimald-v1-GetVersion",
             "minimald-v1-ListSessions",
@@ -664,8 +664,8 @@ struct VerbRun {
 
 /// The three verbs, each run as its own `min` with `env` and a spool of
 /// its own: `min box exec`, `min session attach` (its shell fed on stdin)
-/// and `min task run` (a task box of its own). `min session run` is gone
-/// (BCLI-042), and no box verb runs a task in an existing box.
+/// and `min task run` (a task box of its own). `min session run` is gone,
+/// and no box verb runs a task in an existing box.
 async fn run_the_verbs(
     daemon: &common::TestDaemon,
     args: &GlobalArgs,
@@ -726,7 +726,7 @@ fn daemon_request(verb: &str) -> (&'static str, Option<&'static str>) {
     match verb {
         "exec" => ("exec", None),
         // The task box's entrypoint runs the task, so the run owns no
-        // box and sends no `--owns-box` (T43).
+        // box and sends no `--owns-box`.
         "task run" => ("exec", Some("min://task/run tp")),
         _ => ("attach", None),
     }
@@ -746,14 +746,14 @@ fn request_span<'a>(
     })
 }
 
-/// Plan T11 (spec 25 TEL-021, TEL-022, TEL-025, TEL-045): run `min box
+/// Run `min box
 /// exec`, `min session attach` and `min task run` with telemetry on inside
 /// a caller's trace. Each `min`'s `cmd` span joins
 /// that trace at the collector and in the spool alike, and the daemon's
 /// span for each verb's request (`exec` for exec and task run,
 /// `attach` for attach) is that `cmd` span's child in the same trace. A
 /// nested `min` given the `TRACEPARENT` that names the exec's daemon span
-/// (what the daemon hands the box once that span is exported, TEL-023)
+/// (what the daemon hands the box once that span is exported)
 /// continues the trace as that span's child. With telemetry off
 /// (`DO_NOT_TRACK=1`, a caller's `TRACEPARENT` inherited) nothing crosses:
 /// nothing is sent or spooled, every verb's daemon span is marked
@@ -784,7 +784,7 @@ async fn exec_run_attach_and_task_run_share_the_commands_trace() {
     let sent = sent_spans(&col);
     // A verb's answer can reach the CLI before the daemon has recorded the
     // trace fields on its request span, so wait (bounded) until every
-    // verb's span is in the log, then assert on that read (#3398).
+    // verb's span is in the log, then assert on that read.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let daemon_spans = loop {
         let spans = in_trace(&log, TRACE);
@@ -875,7 +875,7 @@ async fn exec_run_attach_and_task_run_share_the_commands_trace() {
     assert!(off_col.requests.lock().unwrap().is_empty(), "nothing sent");
     // The opt-out mark is a field the daemon records on its request span,
     // which can land after the answer reaches the CLI, so wait (bounded)
-    // for every verb's mark before counting them (#3398).
+    // for every verb's mark before counting them.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let marked = loop {
         let marked = log.find("exec", "telemetry", "opt-out").len()

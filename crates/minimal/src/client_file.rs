@@ -1,4 +1,4 @@
-//! The one rule for writing a client file (spec 33, CFW-001 to CFW-014).
+//! The one rule for writing a client file (spec 33).
 //!
 //! A client file is `config.toml`, `user_policy.toml`, or the Cedar policy
 //! file that replaces it. Every writer of such a file goes through
@@ -24,16 +24,16 @@ use nix::unistd::{AccessFlags, access};
 /// Why a client file was not written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
-    /// `min` cannot replace the file (CFW-001). The file is unchanged. This
-    /// is a supported setup, not a failure of the command (CFW-003).
+    /// `min` cannot replace the file. The file is unchanged. This
+    /// is a supported setup, not a failure of the command.
     Unwritable {
         /// The path the person knows the file by.
         path: PathBuf,
         /// What the permission test found.
         reason: String,
     },
-    /// The write was tried and failed (CFW-006), or the file could not be
-    /// read to change it. The file keeps the content it had (CFW-009).
+    /// The write was tried and failed, or the file could not be
+    /// read to change it. The file keeps the content it had.
     Failed {
         /// The path the person knows the file by.
         path: PathBuf,
@@ -51,8 +51,8 @@ impl WriteError {
         }
     }
 
-    /// Whether the file is one `min` cannot replace (CFW-003), as opposed to
-    /// a write that failed (CFW-008).
+    /// Whether the file is one `min` cannot replace, as opposed to
+    /// a write that failed.
     #[must_use]
     pub fn is_unwritable(&self) -> bool {
         matches!(self, Self::Unwritable { .. })
@@ -83,8 +83,8 @@ impl std::fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// The file a write to `path` changes: the target when `path` is a symlink
-/// (CFW-010), so the rename keeps the link. A dangling link resolves to the
+/// The file a write to `path` changes: the target when `path` is a symlink,
+/// so the rename keeps the link. A dangling link resolves to the
 /// path it names.
 #[must_use]
 pub fn target_of(path: &Path) -> PathBuf {
@@ -217,8 +217,8 @@ pub fn can_replace(path: &Path) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// Replace the client file at `path` with `bytes` in one rename (CFW-001,
-/// CFW-009, CFW-010). A file that [`can_replace`] refuses stays as it is.
+/// Replace the client file at `path` with `bytes` in one rename.
+/// A file that [`can_replace`] refuses stays as it is.
 ///
 /// The write goes to the target of a symlink and keeps the link. The new file
 /// keeps the mode of the one it replaces. A missing folder is created.
@@ -261,7 +261,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// The backup of the client file at `path`, `<name>.bak` beside it (CFW-013).
+/// The backup of the client file at `path`, `<name>.bak` beside it.
 #[must_use]
 pub fn backup_path(path: &Path) -> PathBuf {
     let mut name = path
@@ -272,11 +272,11 @@ pub fn backup_path(path: &Path) -> PathBuf {
 }
 
 /// Copy the client file at `path` to its backup through a temporary file and a
-/// rename, so a copy that fails leaves the earlier backup as it was
-/// (CFW-013). A file that does not exist has nothing to back up.
+/// rename, so a copy that fails leaves the earlier backup as it was.
+/// A file that does not exist has nothing to back up.
 ///
 /// The backup is not a client file, so a failure is not a [`WriteError`]
-/// with lines to add. The caller still saves the client file (CFW-014).
+/// with lines to add. The caller still saves the client file.
 ///
 /// # Errors
 ///
@@ -303,14 +303,14 @@ pub fn write_backup(path: &Path) -> Result<(), String> {
 /// Whether the lines of a [`Report`] are added to the file or taken out of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edit {
-    /// The person adds the lines (CFW-004, CFW-007).
+    /// The person adds the lines.
     Add,
-    /// The person removes the lines, as after `min secret rm` (BEP-053).
+    /// The person removes the lines, as after `min secret rm`.
     Remove,
 }
 
-/// What the person reads when a client file was not written (CFW-004,
-/// CFW-007). It never holds a secret value (CFW-005): the caller builds
+/// What the person reads when a client file was not written.
+/// It never holds a secret value: the caller builds
 /// `lines` from the fields of a rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -320,7 +320,7 @@ pub struct Report {
     pub edit: Edit,
     /// The lines to add or to remove, one per element.
     pub lines: Vec<String>,
-    /// When the file already has an entry for the same item (CFW-011), what
+    /// When the file already has an entry for the same item, what
     /// the new lines replace, in words, such as `the [secret-store-rules.foo]
     /// section`.
     pub replaces: Option<String>,
@@ -349,7 +349,7 @@ impl Report {
         }
     }
 
-    /// Say which existing entry the lines replace (CFW-011).
+    /// Say which existing entry the lines replace.
     #[must_use]
     pub fn replacing(mut self, existing: impl Into<String>) -> Self {
         self.replaces = Some(existing.into());
@@ -403,7 +403,7 @@ static FAILED_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// Keep `report` for [`flush_deferred`], for a command that attaches a shell.
 /// The first paint of the shell replaces any line printed before it, so
-/// nothing about a client file prints until the attach ends (CFW-012).
+/// nothing about a client file prints until the attach ends.
 pub fn defer(report: &Report) {
     if matches!(report.error, WriteError::Failed { .. }) {
         FAILED_WRITE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -414,7 +414,7 @@ pub fn defer(report: &Report) {
 }
 
 /// Print every deferred report on standard error, once the attach has ended
-/// by exit or detach (CFW-012). Returns how many were printed.
+/// by exit or detach. Returns how many were printed.
 pub fn flush_deferred() -> usize {
     flush_deferred_into(&mut std::io::stderr())
 }
@@ -436,9 +436,9 @@ pub fn flush_deferred_into(out: &mut dyn std::io::Write) -> usize {
     held.len()
 }
 
-/// End a command that attached a shell (CFW-008, CFW-012): print what was
+/// End a command that attached a shell: print what was
 /// deferred, and turn a success into a failure when a write failed. A file
-/// that `min` cannot replace does not fail the command (CFW-003). A
+/// that `min` cannot replace does not fail the command. A
 /// command's own error is kept as it is.
 ///
 /// # Errors
@@ -456,7 +456,7 @@ pub fn finish_after_attach(result: anyhow::Result<()>) -> anyhow::Result<()> {
 }
 
 /// Whether a report was deferred and not yet printed. A command that attaches
-/// a shell exits non-zero for a failed write (CFW-008) after it flushes.
+/// a shell exits non-zero for a failed write after it flushes.
 #[must_use]
 pub fn has_deferred() -> bool {
     DEFERRED.lock().is_ok_and(|held| !held.is_empty())

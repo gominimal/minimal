@@ -8,7 +8,7 @@ use minimal_client::box_registration::{
 };
 
 /// The session-start line for a box the activation registered with the VM
-/// host daemon (T66): the one line the start output owes the registration,
+/// host daemon: the one line the start output owes the registration,
 /// naming the VM host daemon the row lives on and the switch address the box
 /// was handed — the facts a bundle's CLI transcript then answers without
 /// reaching for the daemon's log, and the one line the host that reaches the
@@ -106,9 +106,9 @@ impl std::error::Error for NetworkFlagRefusal {}
 
 /// Refuses a `network.ingress` from `minimal.toml` on a box that is not
 /// `own_ip`, as [`refuse_ingress_off_own_ip`] refuses `--ingress`. `layer`
-/// is the table that sets the entry's `network.ingress` (#3238), and
+/// is the table that sets the entry's `network.ingress`, and
 /// `mode_layer` the table that sets its `network.mode`, when one does. The
-/// two can differ, because `network` merges by key (gominimal/arch#188).
+/// two can differ, because `network` merges by key.
 fn refuse_file_ingress_off_own_ip(
     network: crate::cli::CliNetworkMode,
     network_flagged: bool,
@@ -137,7 +137,7 @@ fn refuse_file_ingress_off_own_ip(
     )
 }
 
-/// The network mode and the static port mappings of a session box (#3238).
+/// The network mode and the static port mappings of a session box.
 /// `--network` replaces the entry's `network.mode`. Each `--ingress`
 /// (`flag_mappings`) adds a mapping to its `network.ingress`, as BCLI-024
 /// says a list flag adds to the list. The refusals run
@@ -160,7 +160,7 @@ pub(crate) fn session_box_network(
         .or(project.mode.map(cli_network_mode))
         .unwrap_or_else(crate::cli::default_network_mode);
     // Every dynamic stance stands on a VM-backed host: an `ask` there is
-    // answered by the human attached on the host (NET-045).
+    // answered by the human attached on the host.
     refuse_dynamic_ingress_off_own_ip(network, args.dynamic_ingress, args.dynamic_range)?;
     // A static mapping needs an own-IP box too: only it has a published
     // address a static forwarder could apply to.
@@ -187,7 +187,7 @@ pub(crate) fn session_box_network(
 
 /// `--network none` clears the `network.egress` and `network.ingress` that
 /// the entry's layers set, as a layer's `mode = "none"` clears the ones it
-/// inherits (gominimal/arch#200). The other network flags change only the
+/// inherits. The other network flags change only the
 /// key they name. Returns whether the flag cleared them.
 pub(crate) fn clear_file_network_on_none_flag(
     project: &mut ProjectEgress,
@@ -260,8 +260,8 @@ impl std::fmt::Display for ProjectFileInvalid {
 
 impl std::error::Error for ProjectFileInvalid {}
 
-/// The session entry of the project's `minimal.toml` that egress is read from
-/// (NET-060): the session entry named `default`, else the only session
+/// The session entry of the project's `minimal.toml` that egress is read from:
+/// the session entry named `default`, else the only session
 /// entry, else the [`sole_startable_entry`] of `bytes`, else the implicit
 /// default session entry. A session entry is one
 /// whose type's built-in root is `session`, a project Box Type that extends
@@ -390,12 +390,12 @@ pub struct StartEntry {
     pub verb: StartVerb,
     /// The entry the person typed, when they typed one.
     pub entry: Option<String>,
-    /// `--name`: the box's `[box] name` (BCLI-069).
+    /// `--name`: the box's `[box] name`.
     pub name: Option<String>,
     /// `--detach`: print the id and return, never attach.
     pub detach: bool,
     /// The override flags: `--network`, `--ingress`, the egress flags and
-    /// `--loadout` (BCLI-024, BCLI-073).
+    /// `--loadout`.
     pub overrides: crate::StartOverrideArgs,
 }
 
@@ -423,7 +423,7 @@ impl From<SessionStartArgs> for StartEntry {
     }
 }
 
-/// Whether `entry`'s type resolves to no built-in root (BOX-059): its type
+/// Whether `entry`'s type resolves to no built-in root: its type
 /// is neither built in nor declared in `[box_types]`, or its type chain
 /// does not reach a built-in type.
 pub(crate) fn type_unresolved(entry: &mfile::entry::BoxEntry) -> bool {
@@ -436,7 +436,7 @@ pub(crate) fn type_unresolved(entry: &mfile::entry::BoxEntry) -> bool {
 pub(crate) fn type_unresolved_refusal(entry: &mfile::entry::BoxEntry) -> anyhow::Error {
     use mfile::box_types::BoxTypeError;
     let error = entry.type_error.clone().unwrap_or_else(|| {
-        // An entry with no type has the built-in type `box` (BOX-046).
+        // An entry with no type has the built-in type `box`.
         BoxTypeError::UnknownType {
             table: entry.table.key(),
             entry: entry.name.clone(),
@@ -453,7 +453,7 @@ pub(crate) fn type_unresolved_refusal(entry: &mfile::entry::BoxEntry) -> anyhow:
 }
 
 /// Refuses a run of `entry` in the project at `project` whose type resolves
-/// to no built-in root (BOX-059), with [`type_unresolved_refusal`], exit 3,
+/// to no built-in root, with [`type_unresolved_refusal`], exit 3,
 /// as a start refuses it. A broken `[box_types]` so refuses the run of an
 /// entry of every type that is not built in. A `[tasks.<name>]` entry's
 /// type is built in, so it is never refused here.
@@ -483,7 +483,7 @@ pub(crate) fn listed_entries(entries: &[mfile::entry::BoxEntry]) -> Vec<mfile::e
 }
 
 /// The entries a start counts: the project's entries, and the implicit
-/// `default` session entry when the project needs one (BOX-165). A picker
+/// `default` session entry when the project needs one. A picker
 /// calls this only after its lookups of an explicit entry, when the pick
 /// depends on the implicit `default` or on the count.
 ///
@@ -507,9 +507,9 @@ pub(crate) fn start_candidates(
 }
 
 /// The entry a start with no entry name takes in place of the implicit
-/// `default` session entry (BOX-165): when the project's `entries` include
+/// `default` session entry: when the project's `entries` include
 /// no session entry and no entry named `default`, the only one whose
-/// attributes in `bytes` a start admits (BOX-160). An entry this release
+/// attributes in `bytes` a start admits. An entry this release
 /// cannot create, such as an `[agents.*]` entry or one of the type
 /// `service`, is never the pick. `None` when there are none or several, or
 /// when an entry's type does not resolve, so the start keeps the implicit
@@ -533,12 +533,12 @@ pub(crate) fn sole_startable_entry(
 }
 
 /// Whether `entry` is a session entry: its type's built-in root is
-/// `session` (BOX-059), so a project Box Type that extends `session` is one.
+/// `session`, so a project Box Type that extends `session` is one.
 pub(crate) fn is_session_entry(entry: &mfile::entry::BoxEntry) -> bool {
     entry.root == Some(boxes::SESSION_BOX_TYPE)
 }
 
-/// The entry `min box start` starts (BCLI-072): the typed entry, else the
+/// The entry `min box start` starts: the typed entry, else the
 /// entry named `default` of any type, else the project's only entry. The
 /// count includes the implicit `default` entry.
 ///
@@ -738,7 +738,7 @@ impl std::fmt::Display for StartEntryRefusal {
 impl std::error::Error for StartEntryRefusal {}
 
 /// The refusal of a start off a terminal for an entry whose box has a
-/// terminal, without `--detach` (BCLI-029). The start refuses it before it
+/// terminal, without `--detach`. The start refuses it before it
 /// creates anything, and `main.rs` ends the command with [`Self::EXIT_CODE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartNeedsTerminal {
@@ -770,7 +770,7 @@ impl std::fmt::Display for StartNeedsTerminal {
 impl std::error::Error for StartNeedsTerminal {}
 
 /// The refusal of a start or a run of an entry whose attributes do not fit
-/// the verb (BOX-160): a start needs `pty_enabled = true` and no run
+/// the verb: a start needs `pty_enabled = true` and no run
 /// command, and a run needs a run command, `pty_enabled = false` and the
 /// `lifetime` `until_complete`. The command refuses it before it creates
 /// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`].
@@ -917,8 +917,8 @@ impl std::fmt::Display for EntryVerbRefusal {
 
 impl std::error::Error for EntryVerbRefusal {}
 
-/// Refuses `entry` for `verb` when its attributes do not fit it
-/// (BOX-160), before anything is created. `bytes` is the project's
+/// Refuses `entry` for `verb` when its attributes do not fit it,
+/// before anything is created. `bytes` is the project's
 /// `minimal.toml`. Without them the check reads only the entry's own run
 /// command, because a type's layers cannot be read.
 ///
@@ -983,7 +983,7 @@ pub(crate) fn refuse_entry_verb(
 }
 
 /// Refuses the start of a bare `min` in `project` when the session entry it
-/// picks does not fit a start (BOX-160), before anything is created. The
+/// picks does not fit a start, before anything is created. The
 /// pick is the one the activation makes for no typed entry.
 ///
 /// # Errors
@@ -1001,7 +1001,7 @@ pub(crate) fn refuse_bare_start(project: &camino::Utf8Path) -> anyhow::Result<()
 }
 
 /// Refuses a run of the entry `name` in the project at `project` whose
-/// attributes do not fit a run (BCLI-010, BOX-160), before anything is
+/// attributes do not fit a run, before anything is
 /// created. `file` is the project's `minimal.toml`, when there is one.
 /// `command` is the run's command as typed, and `as_task` says it is `min
 /// task run`, which runs no entry of the type `box`. With no entry named
@@ -1064,10 +1064,10 @@ pub(crate) fn refuse_run_entry_verb(
 }
 
 /// Refuses a run of `entry` of the project at `project`, whose
-/// `minimal.toml` is `bytes`, when its attributes do not fit a run
-/// (BOX-160). One rule, [`mfile::spec::CreateVerb::mismatch`], decides. A
+/// `minimal.toml` is `bytes`, when its attributes do not fit a run.
+/// One rule, [`mfile::spec::CreateVerb::mismatch`], decides. A
 /// lifetime other than `until_complete` is refused with
-/// [`until_stopped_run_refusal`], the one text for that refusal (BCLI-010).
+/// [`until_stopped_run_refusal`], the one text for that refusal.
 ///
 /// # Errors
 ///
@@ -1108,7 +1108,7 @@ pub(crate) fn fitting_verb(
 }
 
 /// The verb that goes back into a box that has a name, as its stored spec
-/// gives it (BCLI-069, BCLI-081).
+/// gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HolderVerb {
     /// The spec sets `pty_enabled`: `min box attach <name>`.
@@ -1127,8 +1127,8 @@ impl HolderVerb {
     }
 }
 
-/// The verb that goes back into a box, read from the box's stored `spec`
-/// (BCLI-069, BCLI-081): `attach` for a spec that sets `io.pty_enabled`,
+/// The verb that goes back into a box, read from the box's stored `spec`:
+/// `attach` for a spec that sets `io.pty_enabled`,
 /// else `restart` for one that sets `box.lifetime = "until_stopped"`, else
 /// none. A box with no stored spec has none.
 #[must_use]
@@ -1175,7 +1175,7 @@ pub(crate) async fn stored_holder_verb(
 }
 
 /// The refusal of a create whose written name a box on the host has, in
-/// any state (BCLI-069, BOX-163). It says that the name is taken. To a
+/// any state. It says that the name is taken. To a
 /// caller who may read the box that has it, it names that box, its state,
 /// the verb that goes back into it, and `min box rm`. It always names
 /// `--name`, which starts a box under another name. `main.rs` ends the
@@ -1244,7 +1244,7 @@ impl std::fmt::Display for StartNameHeld {
 
 impl std::error::Error for StartNameHeld {}
 
-/// The one stderr line of a create whose box took a number (BCLI-081):
+/// The one stderr line of a create whose box took a number:
 /// the name the box took, the name it did not get and why. To a caller who
 /// may read the box that has that name, it names that box, its state and
 /// the verb that fits it. It always names `min box prune`.
@@ -1286,7 +1286,7 @@ pub(crate) fn numbered_name_line(
     line
 }
 
-/// The numbered line of a create, or `None` (BCLI-081, BCLI-082). `None`
+/// The numbered line of a create, or `None`. `None`
 /// when the box did not take a number, and when the command attaches this
 /// terminal to the box, because the shell's first paint replaces any line
 /// printed before it.
@@ -1365,8 +1365,7 @@ pub(crate) fn plan_start(
 /// Decides how `start` creates its box, from the project's `entries`, before
 /// anything is created. `has_terminal` says whether this command runs on a
 /// terminal that an attach can use. `bytes` is the project's `minimal.toml`,
-/// from which the entry's attributes are read and checked against the start
-/// (BOX-160).
+/// from which the entry's attributes are read and checked against the start.
 ///
 /// # Errors
 ///
@@ -1527,7 +1526,7 @@ impl FileDiagnostics {
     }
 
     /// Adds each of `lines` that this does not hold yet, in order: the
-    /// hints of a loadout file's 0.7 keys (#3971).
+    /// hints of a loadout file's 0.7 keys.
     pub(crate) fn add_lines(&mut self, lines: &[String]) {
         add_file_diagnostics(&mut self.lines, lines);
     }
@@ -1705,8 +1704,8 @@ pub async fn cmd_box_start(global: &GlobalArgs, args: BoxStartArgs) -> Result<()
     start_entry(global, args.into()).await
 }
 
-/// The one start path of `min box start` and `min session start` (BCLI-029,
-/// BCLI-069, BCLI-070, BCLI-071, BCLI-072): pick the entry, refuse what
+/// The one start path of `min box start` and `min session start`:
+/// pick the entry, refuse what
 /// cannot start before anything is created, then create the box. The box
 /// attaches unless `--detach`.
 pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), anyhow::Error> {
@@ -1758,7 +1757,7 @@ pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), a
 /// The error a start ends with, the same for `min box start` and `min
 /// session start`: a held name becomes [`StartNameHeld`], with its hint to
 /// `--name`. A host port in use becomes the refusal's own text, with the port
-/// and its holder (NET-144). Any other error passes through.
+/// and its holder. Any other error passes through.
 pub(crate) fn start_refusal(error: anyhow::Error, verb: StartVerb, entry: &str) -> anyhow::Error {
     match error.downcast::<minimald_rpc::HeldNameRefusal>() {
         Ok(refusal) => anyhow::Error::new(StartNameHeld {
@@ -1786,7 +1785,7 @@ async fn start_error(
 
 /// Puts on a [`StartNameHeld`] `error` the verb that goes back into the box
 /// that has the name, read from that box's stored spec over a new
-/// connection (BCLI-069). The verb is left out when the caller may not read
+/// connection. The verb is left out when the caller may not read
 /// that box or the host cannot give its spec. Any other error is left as
 /// it is.
 pub(crate) async fn read_holder_verb(global: &GlobalArgs, error: &mut anyhow::Error) {
@@ -1811,12 +1810,12 @@ pub struct ActivationOptions {
     pub offer_scaffold: bool,
     /// The session entry the box is created from, when it is not `default`.
     pub entry: Option<String>,
-    /// The `[box] name` of the box's spec (BCLI-069).
+    /// The `[box] name` of the box's spec.
     pub box_name: Option<String>,
-    /// The `--quic443` of a start (BCLI-024). `min session activate` does
+    /// The `--quic443` of a start. `min session activate` does
     /// not take the flag.
     pub quic443: Option<boxes::core::bep::Quic443>,
-    /// The `--vpn-network-names` of a start (BCLI-024). `min session
+    /// The `--vpn-network-names` of a start. `min session
     /// activate` does not take the flag.
     pub vpn_network_names: Vec<String>,
 }
@@ -1831,8 +1830,8 @@ impl From<bool> for ActivationOptions {
 }
 
 /// A grant the box cannot receive: a GitHub grant whose value cannot land
-/// in its environment (BEP-007), or a store reference that no rule admits
-/// (BEP-035). The creation is refused with exit 3, before the box exists.
+/// in its environment, or a store reference that no rule admits.
+/// The creation is refused with exit 3, before the box exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrantNotDelivered {
     /// The grant's name is not a POSIX environment variable name, so it
@@ -1858,8 +1857,8 @@ pub enum GrantNotDelivered {
         table: String,
     },
     /// The item is a stored-secret service's, and the rule for it registers
-    /// other authorities or another injection form than the service does
-    /// (BEP-104), so the item is not the service's secret.
+    /// other authorities or another injection form than the service does,
+    /// so the item is not the service's secret.
     ServiceRuleDiffers {
         /// The grant's name.
         grant: String,
@@ -1899,8 +1898,7 @@ pub enum GrantNotDelivered {
         /// The minimal.toml table that declares the grant.
         table: String,
     },
-    /// The item's rule sets `action = "ask"`, and the command cannot ask
-    /// (BEP-035).
+    /// The item's rule sets `action = "ask"`, and the command cannot ask.
     AskWithoutTerminal {
         /// The grant's name.
         grant: String,
@@ -2113,7 +2111,7 @@ fn project_network_bep_table(project: &camino::Utf8Path, entry: Option<&str>) ->
 /// [`crate::cmd::box_spec::setting_table`] names it. That helper names the
 /// table to edit, and for a type's defaults that is the entry's own table,
 /// which replaces them, so it is not used for that layer here. A legacy
-/// top-level `[session]` loads as `[defaults.session]` (BOX-050), so when
+/// top-level `[session]` loads as `[defaults.session]`, so when
 /// only the legacy table of the file `bytes` declares `secrets`, it is
 /// named [`LEGACY_SESSION_SECRETS_TABLE`]. A `[defaults.session.secrets]`
 /// beside it replaces it, and is named then.
@@ -2190,7 +2188,7 @@ const LEGACY_SESSION_SECRETS_TABLE: &str = "[session.secrets]";
 ///
 /// Only a missing project file reads as empty. A file that exists but does
 /// not load or expand refuses the activation, so a broken file can never
-/// skip the grant checks (BEP-008).
+/// skip the grant checks.
 pub(crate) fn project_bep_and_grants(
     project: &camino::Utf8Path,
     entry: Option<&str>,
@@ -2264,23 +2262,23 @@ pub(crate) enum EgressSource {
     ProjectFile,
     /// A flag of the creating command.
     Flag,
-    /// A service the box `uses` (gominimal/arch#209).
+    /// A service the box `uses`.
     Service,
-    /// A selected loadout's `[network]` table (BOX-240).
+    /// A selected loadout's `[network]` table.
     Loadout,
 }
 
-/// A box's effective egress (NET-060): the policy, and the source of each
+/// A box's effective egress: the policy, and the source of each
 /// field that one of them set, by the field's spec name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EffectiveEgress {
     pub(crate) policy: Option<boxes::EgressPolicy>,
     pub(crate) sources: Vec<(&'static str, EgressSource)>,
     /// Each name that a service the box `uses` added to `allow_dns_hosts`,
-    /// with the service (gominimal/arch#209). Empty when the box names no
+    /// with the service. Empty when the box names no
     /// service, or its egress already admits every name.
     pub(crate) service_hosts: Vec<ServiceHost>,
-    /// Each host and subnet a selected loadout's own lists added (BOX-240),
+    /// Each host and subnet a selected loadout's own lists added,
     /// with the loadout, for the provenance `min box spec` prints.
     pub(crate) loadout_items: Vec<LoadoutItem>,
 }
@@ -2297,7 +2295,7 @@ pub(crate) struct LoadoutItem {
 }
 
 /// One name a service added to a box's `allow_dns_hosts`, for the
-/// provenance `min box spec` prints (gominimal/arch#209).
+/// provenance `min box spec` prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServiceHost {
     /// The service, as `uses` names it.
@@ -2309,7 +2307,7 @@ pub(crate) struct ServiceHost {
     pub(crate) loadout: Option<String>,
 }
 
-/// A Service Library entry's host set (gominimal/arch#209): its hosts,
+/// A Service Library entry's host set: its hosts,
 /// the host of each authority its stored secret is sent to, and for a deep
 /// module's secret the module's host set, which the entry never restates.
 /// In the entry's order, each name once.
@@ -2339,7 +2337,7 @@ pub(crate) fn service_host_set(service: &boxes::core::services::Service) -> Vec<
 }
 
 /// Resolves the services a box `uses` against its effective egress, once,
-/// after every layer and every flag (gominimal/arch#209, Named services).
+/// after every layer and every flag (Named services).
 /// Each name of a service's host set that the egress does not already
 /// admit joins `allow_dns_hosts`. Where the egress admits every name (a
 /// `host_ip` box with no egress section), a service adds nothing. A box
@@ -2403,7 +2401,7 @@ fn add_service_hosts(
 }
 
 /// Whether `subnet` is already admitted by `allowed`: listed, or covered by a
-/// listed subnet (BOX-240). A subnet that does not parse is never covered.
+/// listed subnet. A subnet that does not parse is never covered.
 fn subnet_covered(allowed: &[String], subnet: &str) -> bool {
     let parse = |text: &str| -> Option<(u128, u32, bool)> {
         let (addr, bits) = text.split_once('/')?;
@@ -2433,8 +2431,8 @@ fn subnet_covered(allowed: &[String], subnet: &str) -> bool {
 }
 
 /// Joins what the selected loadouts bring to the box's egress, after every
-/// layer and every flag, and after the box's own `uses` (BOX-240, BOX-241,
-/// BEP-109). Each host and subnet a loadout lists joins its list unless the
+/// layer and every flag, and after the box's own `uses`.
+/// Each host and subnet a loadout lists joins its list unless the
 /// egress already admits it. The services that the expansion took add their
 /// hosts as the box's own do. Nothing is added with `--deny-all-egress` or a
 /// network of `none`. A host_ip box can declare no name rule, so it takes the
@@ -2507,7 +2505,7 @@ pub(crate) fn resolve_loadout_network(
 }
 
 /// The `network.egress` table that the project's `minimal.toml` declares for
-/// a session box or a task box (NET-060), with the hint for each legacy
+/// a session box or a task box, with the hint for each legacy
 /// spelling that the file uses.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProjectEgress {
@@ -2518,12 +2516,12 @@ pub(crate) struct ProjectEgress {
     pub(crate) mode: Option<boxes::NetworkMode>,
     /// The `network.ingress` port mappings of the expanded entry, when a
     /// layer sets the key. A session box takes them, and each `--ingress`
-    /// adds one mapping after them (#3238).
+    /// adds one mapping after them.
     pub(crate) ingress: Option<Vec<boxes::PortMapping>>,
     /// The table that set the expanded entry's `network.egress`, as the
     /// file names it: `[defaults]`, `[defaults.<type>]` or the entry's own,
     /// such as `[tasks.build]`. The `network` table merges by key, so each
-    /// key can come from its own layer (gominimal/arch#188). With no
+    /// key can come from its own layer. With no
     /// egress, the last table that declares `network`. `None` when no
     /// layer declares `network`.
     pub(crate) layer: Option<String>,
@@ -2533,7 +2531,7 @@ pub(crate) struct ProjectEgress {
     /// The table that set the expanded entry's `network.ingress`, named as
     /// [`ProjectEgress::layer`] names a table. `None` when no layer sets it.
     pub(crate) ingress_layer: Option<String>,
-    /// The services the expanded entry `uses` (gominimal/arch#209), each a
+    /// The services the expanded entry `uses`, each a
     /// name the Service Library holds. Empty when no layer names one.
     pub(crate) uses: Vec<String>,
     /// The table that set `network.uses`, named as [`ProjectEgress::layer`]
@@ -2694,7 +2692,7 @@ fn declares_network(file: &toml::Table, entries: &[mfile::entry::BoxEntry]) -> b
 }
 
 /// [`project_egress`] over the bytes of a `minimal.toml`. A start that names
-/// its `entry` reads the egress of that entry (BCLI-069). The start already
+/// its `entry` reads the egress of that entry. The start already
 /// picked it, so no default is picked here. With no `entry`, or with a name
 /// that only the implicit default entry answers, the pick applies.
 fn project_egress_from(
@@ -2723,8 +2721,8 @@ fn project_egress_from(
 }
 
 /// [`entry_egress`], after the refusals of the keys a task box does not
-/// apply, for an entry that sets a run command. This read is interim
-/// (BCLI-090): it goes with [`refuse_unapplied_task_network`] and
+/// apply, for an entry that sets a run command. This read is interim:
+/// it goes with [`refuse_unapplied_task_network`] and
 /// [`refuse_task_type_env`].
 fn entry_egress_refusing_task_keys(
     file: &toml::Table,
@@ -2739,8 +2737,8 @@ fn entry_egress_refusing_task_keys(
 }
 
 /// The keys of a project Box Type's defaults that do not reach a task box:
-/// a task box takes its variables and patches from its own entry table only
-/// (#3266). `env_vars` and `patches` are their spec spellings, `patch` is
+/// a task box takes its variables and patches from its own entry table only.
+/// `env_vars` and `patches` are their spec spellings, `patch` is
 /// the task spelling of `patches`, and `vars` and `vars_lenient` are the
 /// 0.7 spellings of `env_vars`.
 const TASK_TYPE_UNAPPLIED_KEYS: [&str; 5] =
@@ -2749,7 +2747,7 @@ const TASK_TYPE_UNAPPLIED_KEYS: [&str; 5] =
 /// Refuses an `env_vars` or `patches` that a layer of a task entry's
 /// project Box Type sets: `[box_types.<t>.defaults]` of each project type
 /// in the entry's type chain, or `[defaults.<type>]` of the entry's own
-/// project type (BCLI-090). A task box takes its variables and its patches
+/// project type. A task box takes its variables and its patches
 /// from its own entry table only. The box host resolves the task's own
 /// `env_vars` from what the client resolved, and mounts the task's own
 /// patches (`minimald` `env.rs`, the in-box task run), so a type's values
@@ -2834,7 +2832,7 @@ fn writes_other_lifetime(table: &toml::Table, except: Option<&str>) -> bool {
 }
 
 /// Refuses the run of the task entry `name` of the project at `project`
-/// whose expanded `lifetime` is not `until_complete` (BCLI-010). The
+/// whose expanded `lifetime` is not `until_complete`. The
 /// expansion reads `[defaults]`, `[defaults.<type>]` and the defaults of
 /// the entry's type chain, so any of them can give a task box its
 /// lifetime, and the box host ends a box with its command only under
@@ -2975,8 +2973,8 @@ pub(crate) fn refuse_run_lifetime(
         let except = (*table_name == layer).then_some(key);
         !writes_other_lifetime(table, except)
     });
-    // A start admits an entry with no run command and `pty_enabled = true`
-    // (BOX-160). The run command is the entry's own action key, and its own
+    // A start admits an entry with no run command and `pty_enabled = true`.
+    // The run command is the entry's own action key, and its own
     // table ranks above every other layer, so the two edits there admit a
     // start, unless a type of the chain fixes `pty_enabled`.
     let start_hint = entry.run_command_key().filter(|_| {
@@ -2999,8 +2997,8 @@ pub(crate) fn refuse_run_lifetime(
 /// The `[network]` keys a task box takes from `minimal.toml`: the mode, the
 /// egress in its nested or its flat spelling, `vpn_network_names`, which
 /// [`put_run_spec`] keeps on the stored spec, and `uses`, which the create
-/// resolves into the egress (gominimal/arch#209). Every other key reaches
-/// a task box only by its run flag. This list is interim (#3671): it goes
+/// resolves into the egress. Every other key reaches
+/// a task box only by its run flag. This list is interim: it goes
 /// with [`refuse_unapplied_task_network`].
 const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
 
@@ -3013,8 +3011,8 @@ pub(crate) fn applies_network_bep(entry: &mfile::entry::BoxEntry) -> bool {
 }
 
 /// A `network` key that a task's own layers declare and that a task box
-/// does not apply, such as `quic443`, interim (#3671), or an `env_vars` or
-/// `patches` that a task entry's project Box Type sets (#3266, BCLI-090).
+/// does not apply, such as `quic443`, interim, or an `env_vars` or
+/// `patches` that a task entry's project Box Type sets.
 /// The message names
 /// the key, the table and the next step. `min task run` and `min box spec` both
 /// read the task's network through [`project_egress_for`], so the text
@@ -3043,7 +3041,7 @@ impl std::error::Error for TaskNetworkUnapplied {}
 /// Refuses a `network` key that a task's layers declare and that a task
 /// box does not apply, such as `quic443`. Without it the key is dropped in
 /// silence, and a `quic443 = "block"` runs as `auto`. The layers read are
-/// the ones the entry expands from (BOX-064): the entry's own table,
+/// the ones the entry expands from: the entry's own table,
 /// `[defaults.<type>]` for the entry's type, `[defaults]`, which applies to
 /// every entry, and the `[box_types.<t>.defaults]` of each project type in
 /// its type chain. A key meant for sessions only belongs in
@@ -3052,7 +3050,7 @@ impl std::error::Error for TaskNetworkUnapplied {}
 /// `mode = "none"`, or the run's `network` flag `none`, clears is not
 /// refused.
 ///
-/// This is interim (#3671): the refusal and [`TASK_NETWORK_KEYS`] go when
+/// This is interim: the refusal and [`TASK_NETWORK_KEYS`] go when
 /// the create of a task box carries `quic443`, `bep`, `ingress` and
 /// `dynamic_ingress` from the expanded entry onto its policy and stored
 /// spec.
@@ -3100,10 +3098,10 @@ fn refuse_unapplied_task_network(
             .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
             .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
     );
-    // gominimal/arch#188: `mode = "none"` clears the `ingress` that a less
+    // `mode = "none"` clears the `ingress` that a less
     // specific layer sets, so that `ingress` never reaches the box and is
     // not refused. `--network none`, the most specific layer, clears the
-    // `ingress` of every layer (BCLI-024).
+    // `ingress` of every layer.
     let mut ingress_cleared = network == Some(crate::CliNetworkMode::NoNet);
     let mut found = None;
     for (layer, table) in &candidates {
@@ -3137,7 +3135,7 @@ fn refuse_unapplied_task_network(
     let remedy = if key == "quic443" {
         let stance = value.as_str().unwrap_or("<stance>");
         // `min task run` refuses an entry of the type `box`, so its box
-        // takes the flag through `min box run` (BOX-160).
+        // takes the flag through `min box run`.
         let run = if entry.root == Some(boxes::UNTYPED_BOX_TYPE) {
             "min box run"
         } else {
@@ -3165,7 +3163,7 @@ fn refuse_unapplied_task_network(
 /// says. The layers are the ones the entry's full expansion
 /// ([`box_entry`]) has for `network`: the defaults of each type in the
 /// entry's type chain, `[defaults]`, `[defaults.<type>]` and the entry. A
-/// selected loadout sets no `network` key (BOX-167), so none is read here.
+/// selected loadout sets no `network` key, so none is read here.
 pub(crate) fn entry_egress(
     file: &toml::Table,
     entry: mfile::entry::BoxEntry,
@@ -3227,8 +3225,8 @@ pub(crate) fn entry_egress(
     // start with exit 3, as every invalid `minimal.toml` does.
     let hints = mfile::network::canonicalize(&mut expansion.spec)
         .map_err(|error| network_key_invalid(&expansion.spec, error))?;
-    // The merge keeps each key below `network` from the layer that set it
-    // (gominimal/arch#188), so each key names its own table.
+    // The merge keeps each key below `network` from the layer that set it,
+    // so each key names its own table.
     let layer_of = |key: &str| {
         expansion
             .report
@@ -3355,7 +3353,7 @@ struct FileIngressItem {
     internal_port: Option<u16>,
 }
 
-/// The port mappings of a `network.ingress` list (#3238). `canonicalize`
+/// The port mappings of a `network.ingress` list. `canonicalize`
 /// already refused an `ingress` that is not a list.
 ///
 /// # Errors
@@ -3401,9 +3399,9 @@ fn file_port_mappings(ingress: &toml::Value) -> anyhow::Result<Vec<boxes::PortMa
 }
 
 /// The expanded session entry of the project at `project`, for the daemon
-/// to compose the box from (BOX-068). `entry` names the entry. With no
+/// to compose the box from. `entry` names the entry. With no
 /// name, the session entry pick applies, and the implicit `default` entry
-/// answers a project that declares none (BOX-165).
+/// answers a project that declares none.
 ///
 /// `None` for a project with no `minimal.toml`. The daemon then composes
 /// from what it reads itself, as it did before entries.
@@ -3427,29 +3425,29 @@ pub(crate) fn session_box_entry(
 }
 
 /// The loadouts that the box takes at the selected-loadouts layer, after
-/// the loadout gate, in selection order (BOX-064, BOX-167).
+/// the loadout gate, in selection order.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SelectedLoadouts {
     /// The gated loadouts. A sealed box has none.
     pub(crate) loadouts: Vec<boxes::core::loadout::Loadout>,
     /// The user policy's var `ignore` list. A loadout var it matches is
-    /// dropped before the merge, so it never conflicts (BOX-183).
+    /// dropped before the merge, so it never conflicts.
     pub(crate) ignore: Option<boxes::core::policy::VarNameGlobs>,
-    /// What decides whether a service that a loadout names fits the box
-    /// (BOX-241). `check_project` fills it, so the grant checks, the mint and
-    /// the stored spec read one expansion (BOX-244).
+    /// What decides whether a service that a loadout names fits the box.
+    /// `check_project` fills it, so the grant checks, the mint and
+    /// the stored spec read one expansion.
     pub(crate) service_facts: mfile::expand::ServiceFacts,
     /// The variables of the grants that a run that cannot ask leaves out of
-    /// its box (BEP-108). `check_project` fills it, and the expansion drops
+    /// its box. `check_project` fills it, and the expansion drops
     /// each one from the spec's `secrets`, so the grant checks, the mint and
-    /// the stored spec leave it out alike (BOX-244).
+    /// the stored spec leave it out alike.
     pub(crate) left_out_grants: std::collections::BTreeSet<String>,
 }
 
 impl SelectedLoadouts {
     /// The layer of each loadout, with its name and file: the keys that
     /// BOX-167 applies, without the vars that the policy ignores, and the
-    /// retired variable keys, which the expansion refuses (BOX-206).
+    /// retired variable keys, which the expansion refuses.
     pub(crate) fn layers(&self) -> anyhow::Result<Vec<mfile::expand::LoadoutLayer>> {
         self.loadouts
             .iter()
@@ -3495,12 +3493,12 @@ pub(crate) fn loadout_layer(
 /// expanded spec.
 #[derive(Debug, Clone)]
 pub(crate) struct BoxEntryExpansion {
-    /// The project's lists, for the daemon (BOX-068). A loadout's items
+    /// The project's lists, for the daemon. A loadout's items
     /// reach the daemon on the contribution, with their loadout, so these
     /// carry only the project's.
     pub(crate) wire: boxes::wire::request::WireBoxEntry,
     /// The expanded spec over every layer, the selected loadouts included.
-    /// Each of its hooks names its declarer (BOX-179). Its hooks reach the
+    /// Each of its hooks names its declarer. Its hooks reach the
     /// daemon in the stored spec ([`Self::spec_hooks`]).
     pub(crate) spec: toml::Table,
     /// The layer that set each top-level key of [`Self::spec`]. The stored
@@ -3516,18 +3514,18 @@ pub(crate) struct BoxEntryExpansion {
     /// The layer that set the entry's `network.bep`, as a refusal names it.
     /// `None` when the entry applies no `network.bep` ([`applies_network_bep`]).
     pub(crate) network_bep_table: Option<String>,
-    /// The `[network]` of each selected loadout (BOX-239), which the client
-    /// joins to the egress after the last layer (BOX-240).
+    /// The `[network]` of each selected loadout, which the client
+    /// joins to the egress after the last layer.
     pub(crate) loadout_network: Vec<mfile::expand::LoadoutNetwork>,
-    /// Each service a selected loadout names, taken or left out (BOX-241).
+    /// Each service a selected loadout names, taken or left out.
     pub(crate) loadout_services: Vec<mfile::expand::LoadoutService>,
-    /// The grants that `network.uses` derived (BEP-103).
+    /// The grants that `network.uses` derived.
     pub(crate) derived_grants: Vec<mfile::expand::DerivedGrant>,
 }
 
 impl BoxEntryExpansion {
     /// The expanded spec's `lifecycle_hooks`, each with its `declared_by`,
-    /// for the spec the daemon stores (BOX-068, BOX-179). Empty when the
+    /// for the spec the daemon stores. Empty when the
     /// entry declares no hook, or when `--no-hooks` dropped them.
     ///
     /// # Errors
@@ -3550,7 +3548,7 @@ impl BoxEntryExpansion {
 
 /// Puts `hooks`, the expanded spec's hooks with their declarers, into the
 /// spec on `request`, so the daemon stores them in `spec.json` and
-/// composes the project's hooks from them (BOX-068, BOX-179). Nothing
+/// composes the project's hooks from them. Nothing
 /// changes for a request with no spec.
 ///
 /// # Errors
@@ -3577,9 +3575,9 @@ pub(crate) fn put_spec_hooks(
 /// The expanded session entry of the project at `project`, with
 /// `selected` as the selected-loadouts layer. `entry` names the entry.
 /// With no name, the session entry pick applies, and the implicit
-/// `default` entry answers a project that declares none (BOX-165). A
+/// `default` entry answers a project that declares none. A
 /// selected loadout that conflicts with the project refuses the start
-/// here, before the box is created (BOX-183).
+/// here, before the box is created.
 ///
 /// `None` for a project with no `minimal.toml` and no selected loadout.
 /// With a selected loadout and no `minimal.toml`, the loadouts expand over
@@ -3601,8 +3599,8 @@ pub(crate) fn session_box_expansion(
 
 /// [`session_box_expansion`], with the client's `[secret-store-rules]`
 /// read through `global` for an entry with a store reference, so the
-/// expanded spec's `[secrets]` carry each rule's `authorities` and `inject`
-/// (BOX-071). With no `global`, no rule is read.
+/// expanded spec's `[secrets]` carry each rule's `authorities` and `inject`.
+/// With no `global`, no rule is read.
 ///
 /// # Errors
 ///
@@ -3644,9 +3642,9 @@ fn is_secret_variable_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// The wire's `env_vars` from the expanded spec's `env_vars` (BOX-205),
+/// The wire's `env_vars` from the expanded spec's `env_vars`,
 /// whole and by name. `None` when the spec sets no `env_vars`. The
-/// expansion already refused a name that is not POSIX-shaped (BOX-207), so
+/// expansion already refused a name that is not POSIX-shaped, so
 /// every name reads as a [`StrictVarName`](boxes::core::primitives::StrictVarName).
 fn wire_env_vars(
     spec: &toml::Table,
@@ -3665,9 +3663,9 @@ fn wire_env_vars(
 }
 
 /// Expands `entry` of the `minimal.toml` in `bytes` over the defaults of
-/// each type in its type chain, `[defaults]` and `[defaults.<type>]`
-/// (BOX-048, BOX-064), with a legacy `[session]` table
-/// read as `[defaults.session]` (BOX-050), and takes the lists the daemon
+/// each type in its type chain, `[defaults]` and `[defaults.<type>]`,
+/// with a legacy `[session]` table
+/// read as `[defaults.session]`, and takes the lists the daemon
 /// composes from the expanded spec.
 ///
 /// A list the spec has no key for stays `None`. An entry whose type's
@@ -3678,17 +3676,17 @@ fn wire_env_vars(
 /// for that process. So `env_vars` and `patches`
 /// from `[defaults]` and `[defaults.task]` do not reach a task box, and
 /// gominimal/minimal#3266 tracks that gap. The run refuses them in a layer
-/// of a project Box Type that extends `task` (BCLI-090). With hooks off
+/// of a project Box Type that extends `task`. With hooks off
 /// (`--no-hooks`), no `lifecycle_hooks` list is sent.
 ///
 /// The entry also expands with `selected` as its selected-loadouts layer,
-/// so a loadout that conflicts with the project fails here (BOX-183), and
-/// each hook of that spec names its declarer (BOX-179). The lists sent
+/// so a loadout that conflicts with the project fails here, and
+/// each hook of that spec names its declarer. The lists sent
 /// come from the expansion without the loadouts.
 ///
 /// With `global`, that spec also expands with the client's
 /// `[secret-store-rules]`, read only for an entry with a store reference,
-/// so its `[secrets]` are the ones a create sends (BOX-071). `min box spec`
+/// so its `[secrets]` are the ones a create sends. `min box spec`
 /// expands with the same rules ([`expand_with_store_rules`]).
 pub(crate) fn box_entry(
     project: &camino::Utf8Path,
@@ -3735,11 +3733,11 @@ pub(crate) fn box_entry(
     // loadout, with its name. It reads the type chain's layers too, so its
     // loadout gate opens as the start's gate did. Its expansion comes
     // first, so a loadout that conflicts with the project refuses the
-    // start before the box exists (BOX-183).
+    // start before the box exists.
     //
     // The lists sent come from an expansion with the type chain's layers
     // too, so a project Box Type's `defaults.packages` and hooks reach the
-    // box, a task's included (BOX-064, BCLI-090).
+    // box, a task's included.
     (layers.type_defaults, layers.type_constraints) = entry_type_layers(&doc, &entry);
     let mut whole = layers.clone();
     whole.loadouts = selected.layers()?;
@@ -3919,7 +3917,7 @@ fn network_key_invalid(
             _ => "another kind of value",
         }
     };
-    // gominimal/arch#209: a name the Service Library does not hold names
+    // A name the Service Library does not hold names
     // the library's services.
     if let NetworkError::UnknownService(name) = error {
         return ProjectFileInvalid {
@@ -3961,7 +3959,7 @@ fn network_key_invalid(
     }
 }
 
-/// Refuses egress rules on a `none` box (NET-065), before the daemon and in
+/// Refuses egress rules on a `none` box, before the daemon and in
 /// the daemon's own words. The refusal names each place the egress came
 /// from: each egress flag given, and `file_layer` in minimal.toml when the
 /// file declares egress, since the box keeps that egress without the flags.
@@ -4041,7 +4039,7 @@ fn and_list(items: &[impl AsRef<str>]) -> String {
 /// A session start's effective egress: the project's egress with the
 /// egress flags applied, as [`effective_egress`] says. A `none` box with
 /// egress is refused here, before the create request, and the refusal names
-/// the minimal.toml table the egress came from (NET-065), as `min task run`
+/// the minimal.toml table the egress came from, as `min task run`
 /// does. `own_ip_available` says whether the refusal may offer
 /// `--network own_ip`.
 ///
@@ -4070,7 +4068,7 @@ pub(crate) fn session_effective_egress(
 
 /// The refusal of `own_ip` for a box that ends with its run, on a host
 /// that runs boxes in a VM. An own-address box there registers its host
-/// row under the name it will have, before its create (T66), and such a
+/// row under the name it will have, before its create, and such a
 /// box is a fresh instance that the daemon names only at the create, so
 /// no host row would hold it. Interim: the refusal goes when such a box
 /// can register under the name the daemon gives it. `mode_layer` is the
@@ -4110,7 +4108,7 @@ pub(crate) fn refuse_own_ip_run_on_vm_host(
     );
 }
 
-/// The box's effective egress (arch#166): the project's declaration with
+/// The box's effective egress: the project's declaration with
 /// the egress flags applied. `--allow-subnets`, `--allow-dns-hosts` and
 /// `--deny-subnets` add their values to the file's list, the file's values
 /// first and each value once. `--allow-protocols` replaces the file's list.
@@ -4118,7 +4116,7 @@ pub(crate) fn refuse_own_ip_run_on_vm_host(
 /// refuses the pair), can only narrow: it empties the file's
 /// `allow_subnets` and `allow_dns_hosts` and leaves the rest of the file's
 /// section in place (arch:1234). With no `allow_protocols` from the file or
-/// a flag, the section is [`boxes::EgressPolicy::deny_all`] (NET-140). The
+/// a flag, the section is [`boxes::EgressPolicy::deny_all`]. The
 /// file's `deny_subnets` stay, and `--deny-subnets` adds to them.
 pub(crate) fn effective_egress(
     project: Option<boxes::EgressPolicy>,
@@ -4169,7 +4167,7 @@ pub(crate) fn effective_egress(
     let deny_subnets = add(FIELDS[3], project.deny_subnets, flags.deny_subnets);
     // `--deny-all-egress` leaves the file's `allow_protocols` in place
     // (arch:1234). With none from the file or a flag, the section is
-    // `deny_all()`, every allow list present and empty (NET-140).
+    // `deny_all()`, every allow list present and empty.
     let allow_protocols = if flags.allow_protocols.is_some() {
         sources.push((FIELDS[2], EgressSource::Flag));
         flags.allow_protocols
@@ -4202,10 +4200,10 @@ pub(crate) fn effective_egress(
 
 /// The box's credentialed-upstream declaration: the `--credentialed-upstream`
 /// flag, or a `[session.secrets]` grant whose source is the broker or a
-/// store (NET-134, BEP-016, BEP-032). The set is derived from those grants. A `[session.network.bep]`
+/// store. The set is derived from those grants. A `[session.network.bep]`
 /// setting or a `client_env` grant alone declares nothing. The settings
 /// ride the declaration. The declared `quic443` stance does not: it rides
-/// the policy of every box (BEP-018).
+/// the policy of every box.
 fn credentialed_upstream_for(
     flag: bool,
     bep: &boxes::core::bep::BepSettings,
@@ -4218,13 +4216,13 @@ fn credentialed_upstream_for(
     declared.then(|| boxes::CredentialedUpstream {
         bep: bep.clone(),
         secrets: secrets.clone(),
-        // Filled once the store references are accepted (BEP-062).
+        // Filled once the store references are accepted.
         store_upstreams: Vec::new(),
     })
 }
 
 /// Puts the authorities of each rule in `accepted` into the
-/// declaration of `policy`, beside its grants, once each, in order (BEP-062).
+/// declaration of `policy`, beside its grants, once each, in order.
 /// A policy with no declaration, or no accepted rule, is left as it is, so
 /// a box with no store reference carries no authorities.
 fn put_store_upstreams(policy: &mut boxes::BoxPolicy, accepted: &boxes::core::bep::StoreRules) {
@@ -4245,7 +4243,7 @@ fn put_store_upstreams(policy: &mut boxes::BoxPolicy, accepted: &boxes::core::be
 /// in `[session.network.bep]` alone is still refused. The refusal ends the
 /// run with exit 3 (`main.rs`). Every host today is un-enrolled.
 /// `box_zone_resolver` is [`host_resolves_box_names`] for this host and
-/// box (BEP-017). `trusted_cas` says whether the box trusts CAs of its
+/// box. `trusted_cas` says whether the box trusts CAs of its
 /// own, which a trust variable the spec sets also shadows. `tables` are the
 /// tables a refusal names: the ones that set the entry's grants and its
 /// proxy settings.
@@ -4298,9 +4296,9 @@ fn refuse_unhonourable_grants(
 }
 
 /// Whether the activation holds the box's name on the VM host daemon once
-/// the box is active. A `host_ip` box holds it for the zone (NET-128). A
+/// the box is active. A `host_ip` box holds it for the zone. A
 /// `none` box holds it so the host can name the box by its id when the
-/// in-VM daemon reports an expose decision (NET-046). An own-address box
+/// in-VM daemon reports an expose decision. An own-address box
 /// has a row, and a native host has no VM host daemon.
 pub(crate) fn holds_name_with_vm_host(kind: paths::HostKind, network: boxes::NetworkMode) -> bool {
     kind == paths::HostKind::Minvmd
@@ -4311,18 +4309,18 @@ pub(crate) fn holds_name_with_vm_host(kind: paths::HostKind, network: boxes::Net
 }
 
 /// Whether a box with `network` on a host of `kind` has its lookups go
-/// through a resolver that steers the credential module's names (BEP-017,
-/// BEP-062, BEP-081). This is a host fact and does not read the steering.
+/// through a resolver that steers the credential module's names.
+/// This is a host fact and does not read the steering.
 /// On the VM host, an own-address box's lookups go through the VM host's
 /// switch, whose DNS gate steers them. A host-address box there resolves
-/// through a steering answerer of its own in the guest (BEP-086). Both
+/// through a steering answerer of its own in the guest. Both
 /// answer a steered name with the proxy's address while the proxy's
 /// listener is live, and SERVFAIL while it is down. A native host has no
 /// proxy, so a steered name there always fails closed, and a `none` box
 /// has no steered lookups of its own. `min box spec` reads it for the
 /// network its `--network` flag names. Where this is true, a `dns`-steered
 /// box opens TLS to the proxy's address on port 443, and the proxy routes
-/// it by its SNI (BEP-080).
+/// it by its SNI.
 pub(crate) fn host_resolves_box_names(kind: paths::HostKind, network: boxes::NetworkMode) -> bool {
     kind == paths::HostKind::Minvmd
         && matches!(
@@ -4351,10 +4349,10 @@ pub(crate) fn creation_host(
 /// # Errors
 ///
 /// [`boxes::core::bep::ActivationRefused`] for a reference to the GitHub
-/// sign-in item or a rule authority outside the egress (BEP-034, BEP-036),
+/// sign-in item or a rule authority outside the egress,
 /// and [`GrantNotDelivered`] for a reference to a host store this host
-/// cannot use, a reference with no rule, one its rule denies (BEP-035), or
-/// one to an item the host store does not hold (BEP-092). Each ends the run
+/// cannot use, a reference with no rule, one its rule denies, or
+/// one to an item the host store does not hold. Each ends the run
 /// with exit 3. `table` is the minimal.toml table a refusal names.
 fn check_store_grants(
     global: &GlobalArgs,
@@ -4433,12 +4431,12 @@ fn accept_store_references(
 
 /// Judges each store reference in `secrets` against `rules`, and gives the
 /// rules of the references it accepts, by item. First every reference is
-/// checked against the deny set and the egress (BEP-034, BEP-036). Then a
+/// checked against the deny set and the egress. Then a
 /// reference to the native store is refused when `store`, that store, says
 /// this host cannot use it, so no rule is asked for that could not help.
 /// Then a reference with no rule, a `deny` rule, or an `ask` rule without
-/// `can_ask` is refused (BEP-035). Then a reference to a native-store item
-/// that `store` says it does not hold is refused (BEP-092). Only when no
+/// `can_ask` is refused. Then a reference to a native-store item
+/// that `store` says it does not hold is refused. Only when no
 /// reference is refused does it call `ask`, once per distinct item that an
 /// `ask` rule names. `table` is the minimal.toml table a refusal names.
 /// Logs one info line naming each reference checked and its outcome.
@@ -4650,7 +4648,7 @@ fn sign_in_held(keychain: &dyn bep::signin::Keychain) -> Result<bool, anyhow::Er
 }
 
 /// The proxy's name for the box's address stance. A box with no network
-/// has none, and the activation refuses it a grant (BEP-009). The enum is
+/// has none, and the activation refuses it a grant. The enum is
 /// non-exhaustive, and a mode added later has no stance until it says one.
 fn proxy_stance(network: boxes::NetworkMode) -> Option<bep::boxes::Stance> {
     match network {
@@ -4798,7 +4796,7 @@ pub(crate) fn proxy_log_path(minimal_dir: Option<&std::path::Path>) -> Option<st
 /// Where no node-local proxy serves boxes, a GitHub grant is refused with
 /// `gatehouse_unenrolled_node` (Gatehouse §6.2). Only on a host that has
 /// one is a grant with no held sign-in refused with
-/// `github_sign_in_required` (BEP-003). Only the sign-in item's metadata
+/// `github_sign_in_required`. Only the sign-in item's metadata
 /// is read, and nothing asks for a sign-in. `table` is where the grants
 /// are declared, which the refusal names.
 pub(crate) fn check_github_grants(
@@ -4814,7 +4812,7 @@ pub(crate) fn check_github_grants(
     // BEP-007: each grant's name becomes a variable in the box's
     // environment, so a name that is not one is refused before anything
     // is created. A secret name keeps the capital-letter rule: the
-    // lower-case names that `env_vars` accepts (BOX-207) do not cover
+    // lower-case names that `env_vars` accepts do not cover
     // `[secrets]`, which gominimal/arch#185 decides.
     if let Some(grant) = grants.iter().find(|grant| !is_secret_variable_name(grant)) {
         return Err(GrantNotDelivered::InvalidName {
@@ -4874,7 +4872,7 @@ fn proxy_box_facts(
 }
 
 /// The root certificate a GitHub grant box trusts: the PEM that the
-/// proxy's published identity carries (BEP-011, BEP-072). An identity that
+/// proxy's published identity carries. An identity that
 /// carries none, one that is not a PEM certificate, or one whose subject
 /// key is not the published root key is refused, so no grant box starts
 /// without the root it needs, and none trusts a stale or foreign root.
@@ -4996,8 +4994,8 @@ pub(crate) struct MintedGrants {
 }
 
 /// Puts what the mint gave on the create request: one sealed delivery for
-/// each grant (BEP-007) and the proxy's root certificate for the box to
-/// trust (BEP-072). `grants` names every grant the proxy serves: the
+/// each grant and the proxy's root certificate for the box to
+/// trust. `grants` names every grant the proxy serves: the
 /// GitHub grants, then the store references. A box with neither gets
 /// neither a delivery nor a root.
 #[cfg(test)]
@@ -5032,7 +5030,7 @@ fn hand_minted(
     Ok(())
 }
 
-/// The owner a box registers under at the Box Egress Proxy (#4077): the
+/// The owner a box registers under at the Box Egress Proxy: the
 /// listener of the proxy that the VM host starts, beside its `bep.log`
 /// (`proxy_log`, [`proxy_log_path`]) in the host directory. That VM host's
 /// minvmd names the same path as the owner of its live box list, so only
@@ -5047,8 +5045,8 @@ fn proxy_owner(proxy_log: Option<&std::path::Path>) -> Option<String> {
 
 /// Mints each GitHub grant's sign-in reference for the box `box_id`, and
 /// registers the box's declared egress and stance with the Box Egress
-/// Proxy (BEP-005). Then it mints a store handle for each of `stores`, and
-/// seals each one as a `store` member (BEP-032). A box with store
+/// Proxy. Then it mints a store handle for each of `stores`, and
+/// seals each one as a `store` member. A box with store
 /// references only registers with no sign-in. Does nothing for a box with
 /// neither, and
 /// refuses a grant box with no id or no stance, or one whose proxy
@@ -5203,7 +5201,7 @@ fn proxy_grant_names(
 }
 
 /// The store grants of `secrets` under the rules `accepted` gives them, in
-/// the proxy's form (BEP-032). A reference with no accepted rule, or with a
+/// the proxy's form. A reference with no accepted rule, or with a
 /// rule that has no single injection form, is refused by name, so a box
 /// never starts with that grant's variable empty.
 fn store_grants(
@@ -5229,10 +5227,10 @@ fn store_grants(
         .collect()
 }
 
-/// The authorities to register with the proxy as the box's declared egress
-/// (BEP-022). A box whose egress admits every name lists none, so a GitHub
+/// The authorities to register with the proxy as the box's declared egress.
+/// A box whose egress admits every name lists none, so a GitHub
 /// grant registers the module's hosts for it, and each store grant registers
-/// its rule's authorities (BEP-036), or the proxy would refuse them.
+/// its rule's authorities, or the proxy would refuse them.
 /// A store authority keeps its port, since the proxy reads a bare host as
 /// port 443 and compares the whole authority.
 fn proxy_egress(
@@ -5266,13 +5264,13 @@ fn proxy_egress(
 
 /// Mints the box's GitHub grants and its accepted store references for the
 /// box id `box_id` the registration handed back, and puts each grant's
-/// sealed value on the request for the box's launches to place (BEP-005,
-/// BEP-007, BEP-032), with the proxy's root certificate (BEP-072). Does
+/// sealed value on the request for the box's launches to place,
+/// with the proxy's root certificate. Does
 /// nothing for a box with neither. `config_dir` is the `min --config-dir`
 /// override, which the store mint checks `bep serve` agrees with. No box
 /// exists yet, so a failure only withdraws the row the box's registration
-/// bought (T66). `box_name` is the name that row was registered under. A
-/// box with no `--name` has none on the request (BOX-163). `proxy_log` is
+/// bought. `box_name` is the name that row was registered under. A
+/// box with no `--name` has none on the request. `proxy_log` is
 /// the proxy's `bep.log`, which the refusal names when the proxy does not
 /// answer.
 // Each argument is one fact the activation already holds, and a struct
@@ -5345,8 +5343,8 @@ pub(crate) async fn mint_into_request(
 }
 
 /// The create request's sealed deliveries: one for each GitHub grant, in
-/// the grants' order, each holding the value the mint sealed for it
-/// (BEP-007). A grant the mint gave no sealed value is refused by name, so
+/// the grants' order, each holding the value the mint sealed for it.
+/// A grant the mint gave no sealed value is refused by name, so
 /// a box never starts with that grant's variable empty.
 fn sealed_deliveries(
     grants: &[String],
@@ -5400,7 +5398,7 @@ pub(crate) enum ActivationStep {
     UploadFiles,
     /// The loadout composition and its gating.
     ComposeLoadout,
-    /// The box's packages, each in its build box (NET-165).
+    /// The box's packages, each in its build box.
     PrepareBuildBoxes,
     /// The patch upload and the finalize that makes the session active.
     Finalize,
@@ -5467,8 +5465,8 @@ impl ActivationStep {
         let result = work.instrument(span.clone()).await;
         if let Err(error) = &result {
             // The status, so a trace query for failed steps finds them, and
-            // its message, so the query reads why without the event
-            // (gominimal/minimal#3223); the event stays at INFO, since a
+            // its message, so the query reads why without the event;
+            // the event stays at INFO, since a
             // failed step is often expected. A daemon reply that did not
             // decode is named, never quoted, in the status.
             span.record("otel.status_code", "ERROR");
@@ -5490,7 +5488,7 @@ impl ActivationStep {
     }
 }
 
-/// Puts `root` on the create request as the box's project root (BOX-001).
+/// Puts `root` on the create request as the box's project root.
 pub(crate) fn set_project_root(
     request: &mut minimald_rpc::CreateSessionRequest,
     root: camino::Utf8PathBuf,
@@ -5511,7 +5509,7 @@ pub(crate) fn spec_flags(request: &minimald_rpc::CreateSessionRequest) -> mfile:
 }
 
 /// Puts `spec` on the create request, for the daemon to store with the
-/// box's record (BOX-068).
+/// box's record.
 ///
 /// # Errors
 ///
@@ -5527,7 +5525,7 @@ pub(crate) fn put_spec(
 
 /// Puts `spec` on the create request with the `[secrets]`, `env_vars` and
 /// `patches` of `expanded`, the entry's expanded spec, and sets the client's projection digest of
-/// the spec it sends (BOX-068, BOX-071). Each store reference in
+/// the spec it sends. Each store reference in
 /// `expanded` already carries the `authorities` and `inject` that the client's
 /// store rules wrote, so the digest binds the secret grants, and the daemon
 /// reads the same grants from the spec it receives.
@@ -5549,8 +5547,8 @@ pub(crate) fn put_expanded_spec(
 }
 
 /// The sections of an expanded spec that the stored spec keeps whole:
-/// `[secrets]` (BOX-071), and the `env_vars` and `patches` the box gets
-/// from every layer, the selected loadouts included (BOX-064, BOX-068).
+/// `[secrets]`, and the `env_vars` and `patches` the box gets
+/// from every layer, the selected loadouts included.
 const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "patches"];
 
 /// Puts each of [`KEPT_EXPANDED_SECTIONS`] of `expanded` on `spec`,
@@ -5592,7 +5590,7 @@ pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: 
     );
 }
 
-/// Sets the client's projection digest of `spec` on `request` (BOX-071).
+/// Sets the client's projection digest of `spec` on `request`.
 /// `spec` is the typed spec that [`put_spec`] also sends as JSON. The
 /// client converts it to a TOML table with `toml::Table::try_from` and
 /// projects that table. The daemon projects the JSON it receives, through
@@ -5645,10 +5643,10 @@ pub(crate) fn stamp_client_projection_digest(
 }
 
 /// Adds each `--vpn-network-names` value to the `network.vpn_network_names`
-/// list of the spec on `request` (BCLI-024). The list already holds the
+/// list of the spec on `request`. The list already holds the
 /// names the entry declares, so a flag value adds to them, after them. A
 /// name the list already holds is not added again. The daemon stores the list with the box's spec, and
-/// does not enforce it (BOX-076). Nothing changes when `names` is empty.
+/// does not enforce it. Nothing changes when `names` is empty.
 ///
 /// # Errors
 ///
@@ -5696,7 +5694,7 @@ pub(crate) fn add_vpn_network_names(
 }
 
 /// The name the daemon gives the box `request` creates, when the create
-/// is not a fresh instance (BOX-211): the request's name, which carries
+/// is not a fresh instance: the request's name, which carries
 /// `--name` or the entry's `[box] name`, else the name the daemon derives
 /// from the request's project name and the spec's entry
 /// ([`boxes::box_name::create_derived_name`]). The VM host row and the box
@@ -5722,7 +5720,7 @@ pub(crate) fn created_box_name(request: &minimald_rpc::CreateSessionRequest) -> 
 }
 
 /// The creation key a `host_ip` grant box registers under with the VM
-/// host daemon (BEP-082): `<base>~<random hex>`. A fresh instance, and a
+/// host daemon: `<base>~<random hex>`. A fresh instance, and a
 /// create that sends no written name, get a key. The daemon names those
 /// boxes `<base>` or `<base>-<n>` only after the registration, so the box
 /// cannot register under that name. No box name can spell `~`, so the key
@@ -5774,9 +5772,9 @@ pub(crate) async fn daemon_box_name(
 }
 
 /// The error a refused create ends the command with. A held name ends it
-/// with exit 2, naming the holder to its reader (BOX-007, BOX-163). A
+/// with exit 2, naming the holder to its reader. A
 /// requested name that breaks a naming rule ends it with exit 3. A refusal the daemon gave an
-/// exit code keeps that code and its defined error (#3276). Any other
+/// exit code keeps that code and its defined error. Any other
 /// refusal is the daemon's text as it is.
 pub(crate) fn create_refusal(
     error: String,
@@ -5820,7 +5818,7 @@ pub(crate) fn create_refusal(
     }
 }
 
-/// A create the daemon refused and gave an exit code (#3276), such as a
+/// A create the daemon refused and gave an exit code, such as a
 /// brokered secret on a host with no identity plane. `min` ends with
 /// `exit_code`, and `-o json` answers with `code` and `hint`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5869,7 +5867,7 @@ async fn held_name_holder(
 }
 
 /// The error an own-address create ends with when the VM host refused its
-/// registration because a live row holds `held` (BOX-163). It is the
+/// registration because a live row holds `held`. It is the
 /// held-name refusal a daemon create sends, so `min` exits 2. It names the
 /// holder's id when `holder` gives its id and name, and its state as the
 /// daemon's record of it reads. With no holder read, it names the held
@@ -5899,8 +5897,8 @@ pub(crate) fn registration_held_name_refusal(
     anyhow::Error::new(refusal)
 }
 
-/// Puts the spec of a session box from `dir` on the create request
-/// (BOX-068): the expansion of the project's session entry, with the
+/// Puts the spec of a session box from `dir` on the create request:
+/// the expansion of the project's session entry, with the
 /// request's network mode, policy and hooks choice as the flags.
 ///
 /// # Errors
@@ -5915,21 +5913,21 @@ pub(crate) fn stamp_session_spec(
 }
 
 /// [`stamp_session_spec`] for the session entry `entry`, with `name` as the
-/// spec's `[box] name` (BCLI-069).
+/// spec's `[box] name`.
 ///
 /// The spec comes from the entry's expansion ([`session_box_expansion`])
 /// over its layers, without loadouts: [`stamp_session_spec_with`] with
 /// none selected. So a typed entry such as
 /// `[sessions.dev]` stores its own packages, lifetime, timeout and
 /// `hooks_on_resume`, and a project with only a `[session]` table stores
-/// that table's, through the implicit `default` entry (BOX-165). With no
+/// that table's, through the implicit `default` entry. With no
 /// `entry`, the session entry pick applies. A project with no
 /// `minimal.toml` gets the spec of an empty `[session]` table.
 ///
 /// The spec carries the expanded `[secrets]`, `env_vars` and `patches`.
 /// With `global`, each store
 /// reference carries the `authorities` and `inject` of the client's store rule
-/// for it (BOX-071), and the client digest binds them.
+/// for it, and the client digest binds them.
 ///
 /// # Errors
 ///
@@ -5955,7 +5953,7 @@ pub(crate) fn stamp_session_spec_as(
     )
 }
 
-/// The spec of the task box a run creates (BOX-068): the declared task's
+/// The spec of the task box a run creates: the declared task's
 /// spec, whose first process is `command`, the task's resolved command, and
 /// whose `/state` is backed by the task's non-empty `state_key`.
 ///
@@ -6020,7 +6018,7 @@ pub(crate) fn task_box_spec_from(
 }
 
 /// Puts the `[[file_exports]]` items of the task entry's expansion,
-/// `expanded`, on the task box's `spec` (BOX-203). The expansion holds the
+/// `expanded`, on the task box's `spec`. The expansion holds the
 /// items of `[defaults]` and the task's type too, so the command that waits
 /// for the box copies each of them when the box ends.
 pub(crate) fn take_expanded_exports(spec: &mut mfile::spec::BoxSpec, expanded: &toml::Table) {
@@ -6042,13 +6040,13 @@ pub(crate) struct EntrypointRun {
     pub(crate) verb: &'static str,
 }
 
-/// Puts the stored spec of a box that ends with its run on `request`
-/// (BOX-068). `spec` is the task's spec, built from the entry's expansion
+/// Puts the stored spec of a box that ends with its run on `request`.
+/// `spec` is the task's spec, built from the entry's expansion
 /// when there is one ([`task_box_spec_from`]). `expanded` is that
 /// expansion with its type chain, root first. The spec takes the
 /// expansion's Box Type and root, `[[file_exports]]` items,
-/// `network.vpn_network_names` and `[secrets]` (BOX-001,
-/// BOX-203, BCLI-024, BOX-071). The client digest is the projection of that
+/// `network.vpn_network_names` and `[secrets]`.
+/// The client digest is the projection of that
 /// spec, so it binds the box's secret grants, and the daemon reads the same
 /// `[secrets]`.
 ///
@@ -6081,7 +6079,7 @@ pub(crate) fn put_run_spec(
     }
     // BCLI-069, BCLI-079, BCLI-080: the requested name is `--name`,
     // which the caller put on the request, else the entry's `[box]
-    // name`, else none, and the daemon derives the name (BOX-211).
+    // name`, else none, and the daemon derives the name.
     if request.config.name.is_none() {
         request.config.name = expanded.and_then(expanded_box_name);
     }
@@ -6111,7 +6109,7 @@ fn refuse_built_run_lifetime(
 }
 
 /// The refusal of a run of `entry` of the project at `dir` whose lifetime
-/// is `until_stopped` (BCLI-010): [`refuse_run_lifetime`]'s, which names
+/// is `until_stopped`: [`refuse_run_lifetime`]'s, which names
 /// the table that sets the lifetime, when `minimal.toml` still sets it, and
 /// one that names the entry's own table otherwise.
 fn until_stopped_run_refusal(
@@ -6145,8 +6143,8 @@ fn until_stopped_run_refusal(
 }
 
 /// [`stamp_session_spec_as`] over the loadouts the create selected, so the
-/// stored spec is the whole expansion, the loadout layer included
-/// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
+/// stored spec is the whole expansion, the loadout layer included.
+/// `min box spec <box>` then shows the packages and
 /// `env_vars` the box gets from its loadouts, as `min box spec <entry>`
 /// does. With `run`, the box ends with its run, and its spec is the task's,
 /// built from the same expansion ([`task_box_spec_from`]), through
@@ -6300,7 +6298,7 @@ pub(crate) fn no_project_trusted_cas(
     Ok((cas, expansion.report.client_config_cas))
 }
 
-/// The project name of the project at `dir` (BOX-214): `[project] name`,
+/// The project name of the project at `dir`: `[project] name`,
 /// else the project root directory's name converted to a DNS label. `None`
 /// for a directory with no `minimal.toml`, whose box the daemon names from
 /// the directory.
@@ -6308,7 +6306,7 @@ pub(crate) fn no_project_trusted_cas(
 /// # Errors
 ///
 /// Fails with exit 3 on a `minimal.toml` that does not load, and on a
-/// `[project] name` that is not a DNS label (BOX-216).
+/// `[project] name` that is not a DNS label.
 pub(crate) fn project_name_at(dir: &camino::Utf8Path) -> anyhow::Result<Option<String>> {
     let file = match mfile::File::from_dir_recursive_quiet(dir.as_std_path()) {
         Ok(file) => file,
@@ -6347,21 +6345,21 @@ pub(crate) struct SessionEntryCreate<'a> {
     pub(crate) project_root: &'a camino::Utf8Path,
     /// The picked session entry. `None` applies the session entry pick.
     pub(crate) entry: Option<&'a str>,
-    /// The spec's `[box] name` (BCLI-069).
+    /// The spec's `[box] name`.
     pub(crate) box_name: Option<&'a str>,
-    /// The gated loadouts of the selected-loadouts layer (BOX-064).
+    /// The gated loadouts of the selected-loadouts layer.
     pub(crate) selected: &'a SelectedLoadouts,
-    /// Reads the client's store rules for the spec's `[secrets]` (BOX-071).
+    /// Reads the client's store rules for the spec's `[secrets]`.
     pub(crate) global: Option<&'a GlobalArgs>,
 }
 
 /// Puts the session entry of `create` on a create request and its
 /// contribution, after the request's network, policy and hooks choice are
-/// set (BOX-068, BOX-179):
+/// set:
 ///
 /// - the entry's expansion goes on `contribution.entry`, for the daemon's
 ///   compose,
-/// - the project root goes on the request (BOX-001),
+/// - the project root goes on the request,
 /// - the spec goes on the request, through [`stamp_session_spec_as`],
 /// - the expanded hooks, each with its declarer, go on that spec, except
 ///   on the spec of a box that ends with its `run`.
@@ -6445,12 +6443,12 @@ enum UploadPlan {
 }
 
 /// The refusal when the VM gave a `host_ip` grant box an id other than the
-/// one its registration minted (BEP-082).
+/// one its registration minted.
 const REGISTERED_ID_MISMATCH: &str = "No session was created. The VM gave the new session \
      an id other than the one reserved for it. Run the command again.";
 
 /// Checks that the box the daemon created carries the id a `host_ip`
-/// registration minted, byte for byte (BEP-082). A box with no `host_ip`
+/// registration minted, byte for byte. A box with no `host_ip`
 /// registration, or a registration with no id, has nothing to check.
 fn ensure_registered_id(
     registered: Option<&minimal_client::box_registration::RegisteredWithVmHost>,
@@ -6536,7 +6534,7 @@ pub(crate) fn subnet_notices(args: &crate::EgressArgs) -> Vec<String> {
 }
 
 /// Registers the row a host-address box's own builds attach under, on a
-/// VM-backed host, and returns its task addresses (NET-169). The box shares
+/// VM-backed host, and returns its task addresses. The box shares
 /// the node's address, so nothing else gives a build of its an address the
 /// host's gate can hold to the box's rules. A box that admits nothing has no
 /// row: its builds that need the network are refused. The registration is
@@ -6563,7 +6561,7 @@ pub(crate) async fn hold_requester_build_row(
             }
             boxes::EffectiveEgress::Declared(section) => section,
             // The box's own rules, which allow everything: an internet grant
-            // is narrower than that (NET-168), so it is not this row's.
+            // is narrower than that, so it is not this row's.
             boxes::EffectiveEgress::AllowAll => boxes::EgressPolicy {
                 allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
                 allow_dns_hosts: Some(Vec::new()),
@@ -6608,8 +6606,8 @@ pub(crate) async fn hold_requester_build_row(
     }
 }
 
-/// The `--ingress` mappings and the egress flags of an activation, parsed
-/// (BCLI-024). Each flag overrides only its own key of the entry's
+/// The `--ingress` mappings and the egress flags of an activation, parsed.
+/// Each flag overrides only its own key of the entry's
 /// `[network]` table.
 ///
 /// # Errors
@@ -6627,7 +6625,7 @@ pub(crate) fn flag_network_overrides(
 }
 
 /// The egress and ingress half of an activation's create policy: the
-/// effective `egress` and the parsed `--ingress` mappings (BCLI-024). The
+/// effective `egress` and the parsed `--ingress` mappings. The
 /// other fields keep their defaults, for the caller to set.
 ///
 /// NET-043: any dynamic declaration makes the ingress policy too. A stance
@@ -6652,8 +6650,8 @@ pub(crate) fn network_override_policy(
     }
 }
 
-/// What decides whether a service that a loadout names fits the box
-/// (BOX-241), read from the command and the host. `proxy_serves` says whether
+/// What decides whether a service that a loadout names fits the box,
+/// read from the command and the host. `proxy_serves` says whether
 /// a proxy serves the box, where `None` asks the host. `min box spec` reads
 /// the same facts, so it shows what the creation does.
 ///
@@ -6685,7 +6683,7 @@ pub(crate) fn service_facts_for(
 }
 
 /// Whether a box on a host of kind `kind` with the network `network` can be
-/// registered with the proxy, so a GitHub grant can reach it (BEP-104). A
+/// registered with the proxy, so a GitHub grant can reach it. A
 /// native host gives its boxes no box id, and a network with no address
 /// stance has none for the proxy to admit, so [`proxy_box_facts`] refuses a
 /// grant there even when a proxy answers on the host.
@@ -6695,7 +6693,7 @@ fn proxy_registers_box(kind: paths::HostKind, network: boxes::NetworkMode) -> bo
 
 /// `facts` with [`mfile::expand::ServiceFacts::github_grant`] set for a box
 /// whose own `network.uses` and selected loadouts' `network.uses` together
-/// are `uses` (BEP-104). With no sign-in held, a service there that gives
+/// are `uses`. With no sign-in held, a service there that gives
 /// the GitHub sign-in adds its hosts and no grant,
 /// so the box starts without the token. `keychain` is read only when such a
 /// service is listed and a proxy serves the box, and only the sign-in's
@@ -6723,8 +6721,7 @@ pub(crate) fn with_github_sign_in(
     facts
 }
 
-/// What became of a selected loadout's GitHub grant before the expansion
-/// (BEP-108).
+/// What became of a selected loadout's GitHub grant before the expansion.
 #[derive(Debug, Default)]
 pub(crate) struct LoadoutGithub {
     /// The lines that tell the person the grant is left out, or `None` when
@@ -6752,8 +6749,8 @@ fn drop_approved(
 }
 
 /// `facts` with [`mfile::expand::ServiceFacts::loadout_github_grant`]
-/// decided for a GitHub grant that only a selected loadout asks for
-/// (BEP-108). The project's own `uses` and a `[secrets]` grant the project
+/// decided for a GitHub grant that only a selected loadout asks for.
+/// The project's own `uses` and a `[secrets]` grant the project
 /// declares keep the creation's approval and its refusals.
 ///
 /// - A rule or default that allows the sign-in for the project keeps it.
@@ -6997,7 +6994,7 @@ pub(crate) fn selected_loadout_uses(selected: &SelectedLoadouts) -> Vec<String> 
 }
 
 /// Whether a selected loadout names a service whose secret is a stored value,
-/// which needs the host's native store (BOX-241).
+/// which needs the host's native store.
 pub(crate) fn selected_need_native_store(selected: &SelectedLoadouts) -> bool {
     selected.layers().is_ok_and(|layers| {
         layers.iter().any(|layer| {
@@ -7021,7 +7018,7 @@ pub(crate) fn selected_need_native_store(selected: &SelectedLoadouts) -> bool {
 }
 
 /// The loadouts a start selects, gated by the entry's `loadout_mode`, for the
-/// checks that run before the loadouts are composed (BOX-244).
+/// checks that run before the loadouts are composed.
 ///
 /// # Errors
 ///
@@ -7044,15 +7041,15 @@ fn selected_loadouts_for(
     })
 }
 
-/// The loadouts an activation resolves (BCLI-073): each `--loadout` in
+/// The loadouts an activation resolves: each `--loadout` in
 /// place of the client config's `default_loadouts`, or none under
 /// `--no-loadouts`. `min box spec <entry>` takes the same selection and
-/// folds each selected loadout into the spec it renders (BCLI-075).
+/// folds each selected loadout into the spec it renders.
 pub(crate) fn start_loadout_selection(args: &ActivateArgs) -> loadouts::LoadoutSelection {
     loadouts::LoadoutSelection::from_flags(&args.loadout, args.no_loadouts)
 }
 
-/// The expander version of this `min` (BOX-074), from the same `mfile`
+/// The expander version of this `min`, from the same `mfile`
 /// constants the daemon reports its own from.
 pub(crate) fn client_expander_version() -> String {
     minimald_rpc::expander_version(
@@ -7062,16 +7059,16 @@ pub(crate) fn client_expander_version() -> String {
 }
 
 /// The line `min` prints before the create when the daemon's expander
-/// version, `daemon`, differs from this `min`'s (BOX-074), or `None` when
+/// version, `daemon`, differs from this `min`'s, or `None` when
 /// they match. A report, never a refusal: the daemon's digest comparison
-/// (BOX-072) and admission check (BOX-160) are the checks that refuse.
+/// and admission check are the checks that refuse.
 pub(crate) fn expander_skew_report(daemon: Option<&str>) -> Option<String> {
     minimald_rpc::expander_skew_message(&client_expander_version(), daemon)
         .map(|message| format!("warning: {message}"))
 }
 
 /// Reports a skew between this `min`'s expander version and the daemon's
-/// before the create, and goes on whatever the answer (BOX-074).
+/// before the create, and goes on whatever the answer.
 ///
 /// It asks only under the version skew override. Without it, the create
 /// carries `must_match_version`, and a daemon of another build refuses
@@ -7119,14 +7116,14 @@ pub(crate) struct ProjectChecks {
     pub(crate) policy: boxes::BoxPolicy,
     pub(crate) github_grants: Vec<String>,
     pub(crate) store_grants: Vec<crate::mint::StoreGrant>,
-    /// The facts the loadouts' services were judged by (BOX-241), for the
-    /// later expansion that stores the spec (BOX-244).
+    /// The facts the loadouts' services were judged by, for the
+    /// later expansion that stores the spec.
     pub(crate) service_facts: mfile::expand::ServiceFacts,
     /// The table of minimal.toml whose `network.mode` the box took, such
     /// as `[tasks.build]`. `None` when `--network` or the default set it.
     pub(crate) mode_layer: Option<String>,
     /// The grants a run that cannot ask leaves out of its box, and the note
-    /// that says so (BEP-108).
+    /// that says so.
     pub(crate) left_out: LeftOutGrants,
 }
 
@@ -7533,10 +7530,10 @@ pub(crate) fn run_box_connection_vars(
 /// for the box's first process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct ConnectionVars {
-    /// The git credential helper's `GIT_CONFIG_*` pairs (BEP-015), set for
+    /// The git credential helper's `GIT_CONFIG_*` pairs, set for
     /// a box with a credentialed upstream.
     pub(crate) git: bool,
-    /// The proxy variables (BEP-012), set where the box's settings steer
+    /// The proxy variables, set where the box's settings steer
     /// its environment at the proxy and the upstream is in effect for its
     /// network on its host.
     pub(crate) proxy: bool,
@@ -7562,7 +7559,7 @@ impl ConnectionVars {
 }
 
 /// Approve every credential of `secrets` for the project at `project`, or
-/// refuse the creation (BEP-105 to BEP-108): exit 5 for a denial or a no, exit
+/// refuse the creation: exit 5 for a denial or a no, exit
 /// 2 for an `ask` that `can_ask` cannot answer, and exit 3 for a table that is
 /// not valid. A project file never supplies a table. With `keeps_approval`,
 /// for a box that ends with its run, a yes is remembered as a rule.
@@ -7603,7 +7600,7 @@ fn approve_credentials(
 }
 
 /// Who asked for each grant of `secrets`, for the approval's question and
-/// refusal (BEP-108): a service of the box's `uses`, a loadout's service with
+/// refusal: a service of the box's `uses`, a loadout's service with
 /// the hosts it adds, or the `[secrets]` table that declares it.
 fn grant_askers(
     secrets: &boxes::core::bep::SecretGrants,
@@ -7657,7 +7654,7 @@ fn grant_askers(
 }
 
 /// The grants a run that cannot ask leaves out of its box, and the lines
-/// that tell the person (BEP-108).
+/// that tell the person.
 #[derive(Debug, Default)]
 pub(crate) struct LeftOutGrants {
     /// The variable of each grant left out.
@@ -7668,8 +7665,8 @@ pub(crate) struct LeftOutGrants {
 }
 
 /// The grants of the box of a run that cannot ask, from the entry `entry`
-/// of the project at `project` with `selected`, that the run leaves out
-/// (BEP-108). A credential is left out when no rule or default decides it
+/// of the project at `project` with `selected`, that the run leaves out.
+/// A credential is left out when no rule or default decides it
 /// for the project, and each variable that holds it comes from a service:
 /// one that a selected loadout names, or one of the box's own
 /// `network.uses`, which `uses_layer` sets. A credential that the project's
@@ -7843,9 +7840,9 @@ fn dropped_hooks_policy(no_hooks: bool, ends_with_run: bool) -> DroppedHooksPoli
 }
 
 /// Writes what a run prints once its box exists, as `min session start`
-/// prints it: the classifier advisory the create reply carries (NET-079),
+/// prints it: the classifier advisory the create reply carries,
 /// the deny-all default note for an `own_ip` box with no egress rules on a
-/// daemon that has not opted out (NET-074, NET-077), and the masked form
+/// daemon that has not opted out, and the masked form
 /// of each subnet flag that carries host bits. `mode_layer` is the table
 /// that set an `own_ip` mode, when the file set it.
 pub(crate) fn write_run_notices(
@@ -7933,7 +7930,7 @@ pub(crate) struct ActiveBox {
     /// The stderr line of a box that took a number, printed with the id.
     pub(crate) numbered_line: Option<String>,
     pub(crate) attach: bool,
-    /// The project root the record holds (BOX-001), where the box's tree
+    /// The project root the record holds, where the box's tree
     /// was uploaded from.
     pub(crate) project_root: camino::Utf8PathBuf,
     /// The `execution.timeout` of the box's stored spec, in seconds.
@@ -7980,7 +7977,7 @@ pub(crate) async fn enter_active_box(
         eprintln!("{line}");
     }
 
-    // T126 (NET-138): a `host_ip` box on a VM host names each of its
+    // A `host_ip` box on a VM host names each of its
     // mirrored ports that another program on the host holds. Printed only
     // when the activation does not attach, so no line is lost under the
     // shell's first paint.
@@ -8006,7 +8003,7 @@ pub(crate) async fn enter_active_box(
         return crate::client_file::finish_after_attach(attached);
     }
 
-    // No attach: nothing paints over the lines, so they print now (CFW-012).
+    // No attach: nothing paints over the lines, so they print now.
     crate::client_file::finish_after_attach(Ok(()))
 }
 
@@ -8090,7 +8087,7 @@ pub(crate) async fn activate_box(
 
     // The daemon sources `username` from the authenticated SSH
     // connection context; the client doesn't send it. `box_addresses`
-    // lands just before the create (T66): the registration is the last
+    // lands just before the create: the registration is the last
     // fallible client-side step, so a loadout, policy, or hook failure
     // between here and there never strands a row on the host.
     let mut request =
@@ -8099,7 +8096,7 @@ pub(crate) async fn activate_box(
     request.config.hooks_enabled = !args.no_hooks;
     request.config.creating_verb = creating_verb;
     // A box that ends with its run is marked at create, so a daemon restart
-    // before its run starts destroys it rather than resuming it (NET-131).
+    // before its run starts destroys it rather than resuming it.
     request.config.ends_with_run = ends_with_run;
     // The version gate: a daemon of another build refuses the create
     // outright, before it allocates anything to tear down. `None` under the
@@ -8119,7 +8116,7 @@ pub(crate) async fn activate_box(
     } else {
         Some(resolve_upload_root(&utf8_path)?)
     };
-    // The record's project root (BOX-001), set on the request below with
+    // The record's project root, set on the request below with
     // or without an upload.
     let project_root = activation_project_root(upload_root.as_deref(), &utf8_path)?;
 
@@ -8143,7 +8140,7 @@ pub(crate) async fn activate_box(
             let policy_path = config::user_policy_path(global);
             // BOX-173, BOX-175, BOX-181: the box's loadout mode, read before
             // any loadout file. A sealed box selects none and prints nothing
-            // about its skipped defaults (BOX-171).
+            // about its skipped defaults.
             let mode =
                 session_loadout_mode(&project_root, options.entry.as_deref(), &args.loadout)?;
             let selection = loadouts::gate_selection(start_loadout_selection(&args), mode);
@@ -8270,8 +8267,7 @@ pub(crate) async fn activate_box(
         })
         .await?;
 
-    // The stored spec's timeout, for a caller that reports a run past it
-    // (BOX-037).
+    // The stored spec's timeout, for a caller that reports a run past it.
     let timeout = request
         .spec
         .as_ref()
@@ -8287,7 +8283,7 @@ pub(crate) async fn activate_box(
     // BOX-074: a skewed expander is reported, and the create goes on.
     report_expander_skew(&mut client).await;
 
-    // T66: an own-address box on a VM-backed host registers with the VM host
+    // An own-address box on a VM-backed host registers with the VM host
     // daemon just before the create — the host allocates the box's switch
     // and loopback addresses into the table its egress gate decides by and
     // hands them back, and the create request carries them so the in-VM
@@ -8297,19 +8293,19 @@ pub(crate) async fn activate_box(
     // the session is active, below — and a `none` box, or a native daemon
     // with no box table, registers nothing and attaches as it always has.
     // A `host_ip` box that declares a credentialed upstream registers for
-    // its box id alone (BEP-082): the host mints the id and hands it no
+    // its box id alone: the host mints the id and hands it no
     // address, and the proxy serves the box's grants under that id.
     // A registration that cannot be made ends the activation here, with its
     // cause: no session exists yet to clean up, and a box that went on to
     // create unregistered would run with no host-side row to decide its
     // egress by, so this is the one failure that never falls back. Past
     // here, the row exists and every later failure owes it its creator's
-    // withdrawal (T66): the sites below send it. The control socket is
+    // withdrawal: the sites below send it. The control socket is
     // resolved once, here, and the withdrawals ride on it.
     let kind = daemon_host_kind(global);
     let control_sock = vm_host_control_sock(kind, global.minimal_dir.as_deref());
-    // The row is registered under the name the daemon will give the box
-    // (BOX-163): `--name`, else the spec's, else the derived name. A live row that holds it
+    // The row is registered under the name the daemon will give the box:
+    // `--name`, else the spec's, else the derived name. A live row that holds it
     // refuses the registration, and the refusal ends the activation.
     let mut box_name = created_box_name(&request);
     tracing::info!(
@@ -8367,8 +8363,8 @@ pub(crate) async fn activate_box(
                 None => None,
             };
             // The registration is the client's record of the box: the addresses
-            // the create carries, and the id the host minted for it (NET-133).
-            // The id stays here: the create relays none (BOX-002).
+            // the create carries, and the id the host minted for it.
+            // The id stays here: the create relays none.
             // A `host_ip` registration has an id and no row, so it carries
             // no addresses onto the create.
             carry_registration(
@@ -8387,7 +8383,7 @@ pub(crate) async fn activate_box(
         .await?;
     // Gatehouse §6.2: a GitHub grant box with no box id or no stance has no
     // proxy to serve its grant. It is refused before the create, and the
-    // row the registration bought is withdrawn (T66).
+    // row the registration bought is withdrawn.
     let registered_id = registered
         .as_ref()
         .and_then(|registration| registration.box_id);
@@ -8412,11 +8408,11 @@ pub(crate) async fn activate_box(
     // id the registration handed, before the create, so the create request
     // carries each sealed value for every launch of the box to place in its
     // grant's environment variable. A failure withdraws the row the
-    // registration bought (T66).
+    // registration bought.
     // The proxy's hold on the box: dropped by a later step's failure, it
     // forgets the box's declared egress there. It is kept once the session
     // is active. A Ctrl-C exits the process with no drop, so it leaves the
-    // box at the proxy until the box's destroy forgets it (#2277).
+    // box at the proxy until the box's destroy forgets it.
     let proxy_registration = ActivationStep::MintGrants
         .run(mint_into_request(
             &mut request,
@@ -8440,7 +8436,7 @@ pub(crate) async fn activate_box(
         .run(async {
             let created = {
                 // The id the VM host daemon minted stays with this client. The
-                // create request carries none (BOX-002).
+                // create request carries none.
                 tracing::info!(
                     registered_box_id = ?registered
                         .as_ref()
@@ -8454,7 +8450,7 @@ pub(crate) async fn activate_box(
                     Ok(resp) => resp,
                     // A transport failure abandons the activation and the row its
                     // registration bought: the create never happened, so no session
-                    // holds the pair (T66).
+                    // holds the pair.
                     Err(error) => {
                         withdraw_box_row(
                             control_sock.clone(),
@@ -8500,7 +8496,7 @@ pub(crate) async fn activate_box(
             // unfinalized for the daemon to reap when this connection drops.
             if let Err(error) = ensure_version_reported(created.daemon_version.as_deref()) {
                 // A skewed daemon's refusal abandons the unfinalized session and its
-                // row; the withdrawal rides out with the error (T66).
+                // row; the withdrawal rides out with the error.
                 withdraw_box_row(
                     control_sock.clone(),
                     host_ip_registration.as_deref().or(box_name.as_deref()),
@@ -8548,11 +8544,11 @@ pub(crate) async fn activate_box(
     let holder_verb = numbered_holder_verb(&mut client, args.attach, &created).await;
     let numbered_line = numbered_line_for_start(args.attach, &created, holder_verb);
     // A `host_ip` box's egress, admitted on the VM host daemon before the
-    // box runs anything (NET-085): the host gate decides every frame the box
+    // box runs anything: the host gate decides every frame the box
     // sends from the node's own address by the admitted policies, and drops
     // a box's frames that none admits. The guard retires it unless the
     // session outlives this activation. The admit carries the box's lane
-    // declaration (BEP-083), so a grant box reaches the proxy's listener
+    // declaration, so a grant box reaches the proxy's listener
     // from its first process on.
     let mut host_ip_residency = HostIpResidency::admit_declaring(
         control_sock.clone(),
@@ -8580,7 +8576,7 @@ pub(crate) async fn activate_box(
                 }
                 return Ok(());
             }
-            // The registration's own half of the session-start output (T66): one line
+            // The registration's own half of the session-start output: one line
             // naming the VM host daemon the box's row lives on and the switch address
             // it was handed, beside the `tracing::info!` line the same registration
             // writes. The line is the one a bundle reads off the CLI transcript to say
@@ -8613,7 +8609,7 @@ pub(crate) async fn activate_box(
             // advisory and the surface verdict below it, so the two lines cannot
             // disagree about one host.
             //
-            // On a VM-backed host the answerer is the VM host daemon's (NET-138):
+            // On a VM-backed host the answerer is the VM host daemon's:
             // the in-VM daemon starts none, so the port and the bound proof come
             // from the host — the state read over minvmd's control socket (never
             // through the in-VM daemon, because a guest relaying a host fact is
@@ -8648,7 +8644,7 @@ pub(crate) async fn activate_box(
             // The host line below never names the reported port as serving while
             // the reply carries a proxy-down sibling, and the cause — the sibling's,
             // or a native daemon's own report — prints exactly once, in place of
-            // the line's resolution half whatever the verdict (NET-020), never
+            // the line's resolution half whatever the verdict, never
             // beside a `via 127.0.0.1:<port>` and never as a line of its own.
             let proxy_down_sibling = vm_answerer
                 .as_ref()
@@ -8660,13 +8656,13 @@ pub(crate) async fn activate_box(
             // The port this daemon's hostnames route through (NET-026's discovery on
             // this surface) is the `via 127.0.0.1:<port>` of the one host line
             // below: a VM whose host port the host already held walked to one of
-            // its own (NET-059), a native daemon whose default was busy asked the OS
-            // for a free one (NET-025), so a walked port is never a log line alone.
+            // its own, a native daemon whose default was busy asked the OS
+            // for a free one, so a walked port is never a log line alone.
             // Absent while the proxy is still coming up, or from a daemon that
             // predates the field, and beside a proxy-down sibling, whose cause
             // names itself in the line instead.
             //
-            // A proxy whose held port freed after the VM started (NET-022)
+            // A proxy whose held port freed after the VM started
             // publishes on the VM host daemon only, so the guest reported no
             // port for it. The line then reads the ports the VM host daemon
             // serves on, as `min ls` does (`reported_proxy_port`). The read
@@ -8737,7 +8733,7 @@ pub(crate) async fn activate_box(
                 );
                 Some(surface)
             } else if answerer_port.is_none() && proxy_down.is_some() {
-                // T93: the VM host daemon's own verdict on the hostname proxy's
+                // The VM host daemon's own verdict on the hostname proxy's
                 // publication — a terminal publish failure, named with the port it
                 // is about and its cause instead of a bare "not serving" — printed
                 // at every session start, TTY and non-TTY alike, because the names
@@ -8770,7 +8766,7 @@ pub(crate) async fn activate_box(
                 // proxy's surface: there is no native surface to name. A
                 // proxy-down cause never moves the verdict — it replaces the host
                 // line's resolution half beside whichever verdict this read
-                // decides. The proxy keeps serving beside native DNS (NET-019): the
+                // decides. The proxy keeps serving beside native DNS: the
                 // `HTTP(S)_PROXY` recipes this activation prints keep working, so
                 // nothing already captured goes stale.
                 let detection = crate::resolver::session_detection().await;
@@ -8836,7 +8832,7 @@ pub(crate) async fn activate_box(
             if let Some(surface) = surface {
                 let host_install = crate::cmd::finalize_install::host_install_for_this_host(global);
                 let box_name = box_name.as_deref().unwrap_or("-");
-                // T110: the box's ports answer at its own address unless the
+                // The box's ports answer at its own address unless the
                 // daemon put it on the `127.0.0.1` interim. That holds for a
                 // host-address box too: on a VM node before the range lands,
                 // it is not mirrored onto `127.0.0.1` and only the proxy
@@ -8874,11 +8870,11 @@ pub(crate) async fn activate_box(
             // runs there and not only in a log the person was not reading.
             print_classifier_advisory(&mut std::io::stderr(), &created);
 
-            // The in-force note (NET-074): one line naming the default an
+            // The in-force note: one line naming the default an
             // own-address session that declared no egress now has, and how to
             // declare reach. Scoped to the box the default binds — an own-address
-            // session with no egress section — on a daemon that has not opted out
-            // (NET-077): the opt-out is the daemon's own fact, so it is read off the
+            // session with no egress section — on a daemon that has not opted out:
+            // the opt-out is the daemon's own fact, so it is read off the
             // create reply above, and an opted-out daemon's box keeps allow-all and
             // needs no note. Printed after the session exists and before the work
             // on it, so it is not lost above a failed activate's output.
@@ -8910,7 +8906,7 @@ pub(crate) async fn activate_box(
     // [`ActivationInterrupt`]. Disarmed once the session is `Active`.
     let interrupt_guard = arm_activation_interrupt(global, id);
     // A `host_ip` box has no pair on its record, so a Ctrl-C withdraws its
-    // name by the id its registration handed back (BEP-082).
+    // name by the id its registration handed back.
     if let Some(box_id) = registered
         .as_ref()
         .filter(|registration| registration.host_ip)
@@ -8944,7 +8940,7 @@ pub(crate) async fn activate_box(
                     .await
                     {
                         // The upload failed: the activation is abandoned, and
-                        // the row its registration bought goes with it (T66).
+                        // the row its registration bought goes with it.
                         withdraw_box_row(
                             control_sock.clone(),
                             host_ip_registration.as_deref().or(box_name.as_deref()),
@@ -8985,7 +8981,7 @@ pub(crate) async fn activate_box(
                 .instrument(entry_span.clone())
                 .await;
             let configured = match configured {
-                // A transport failure abandons the activation and its row (T66).
+                // A transport failure abandons the activation and its row.
                 Err(error) => {
                     withdraw_box_row(
                         control_sock.clone(),
@@ -9008,7 +9004,7 @@ pub(crate) async fn activate_box(
                 // Bails before the `println!("{id}")` below: a session that cannot
                 // compose never puts an id on stdout for a script to capture.
                 minimald_rpc::Errorable::Err { error } => {
-                    // The session cannot compose and is abandoned with its row (T66).
+                    // The session cannot compose and is abandoned with its row.
                     withdraw_box_row(
                         control_sock.clone(),
                         host_ip_registration.as_deref().or(box_name.as_deref()),
@@ -9051,7 +9047,7 @@ pub(crate) async fn activate_box(
                             Ok((verdict, _final_policy)) => verdict,
                             Err(e) => {
                                 send_abort(&mut client, session_id).await;
-                                // The session is aborted and its row withdrawn (T66):
+                                // The session is aborted and its row withdrawn:
                                 // the path failed after registering.
                                 withdraw_box_row(
                                     control_sock.clone(),
@@ -9072,7 +9068,7 @@ pub(crate) async fn activate_box(
                     let summary = hooks.into_summary();
                     if summary.count() > 0 {
                         send_abort(&mut client, session_id).await;
-                        // The session is aborted and its row withdrawn (T66): the
+                        // The session is aborted and its row withdrawn: the
                         // path failed after registering.
                         withdraw_box_row(
                             control_sock.clone(),
@@ -9095,7 +9091,7 @@ pub(crate) async fn activate_box(
                     let submitted = submit_verdict_and_wait(&mut client, session_id, verdict).await;
                     if let Err(error) = submitted {
                         // The verdict never landed: the activation is abandoned with
-                        // its row (T66).
+                        // its row.
                         withdraw_box_row(
                             control_sock.clone(),
                             host_ip_registration.as_deref().or(box_name.as_deref()),
@@ -9153,7 +9149,7 @@ pub(crate) async fn activate_box(
                     }
                     if result.is_err() {
                         // The activation failed after registering: its row is
-                        // withdrawn with it (T66).
+                        // withdrawn with it.
                         withdraw_box_row(
                             control_sock.clone(),
                             host_ip_registration.as_deref().or(box_name.as_deref()),
@@ -9224,7 +9220,7 @@ pub(crate) async fn activate_box(
             minimal_client::dedup_patch_uploads(&mut collected_patches);
             // The registration's lease is held across the finalize and, when
             // that fails, across the cleanup destroy too: only the destroy's
-            // answer says whether a box is live behind the row (inbox#690).
+            // answer says whether a box is live behind the row.
             // Until the lease is committed, an activation that dies leaves
             // the VM host daemon to withdraw the row on the lease's close.
             let lease = registered
@@ -9243,7 +9239,7 @@ pub(crate) async fn activate_box(
                 // Best-effort teardown: the session is stuck in
                 // Materializing on the daemon. Destroy it so the operator's
                 // `min ls` doesn't fill with half-finalized sessions, and
-                // withdraw the row the registration bought with it (T66),
+                // withdraw the row the registration bought with it,
                 // unless the session finished first and was kept, or may
                 // have been. A box that ends with its run is destroyed
                 // whatever its finalize did: no run of it starts, and so
@@ -9324,7 +9320,7 @@ pub(crate) async fn activate_box(
     // bound passes, and the name answers NXDOMAIN until the session's
     // next attach or exec.
     //
-    // A `none` box on a VM host takes the same hold (NET-046): it has no
+    // A `none` box on a VM host takes the same hold: it has no
     // switch row, so the hold is the host's one record of its box id, and
     // the in-VM daemon's expose decision report names the box by that id.
     // Its name answers NODATA, as a `host_ip` box's does while it is not
@@ -9380,7 +9376,7 @@ mod tests {
     use super::*;
     use boxes::DynamicIngress;
 
-    // #4077: a box registers under its VM host's proxy listener, the
+    // A box registers under its VM host's proxy listener, the
     // `gvproxy-bep.sock` beside `bep.log` in the host directory, the path
     // minvmd starts the proxy on and names as its list's owner.
     #[test]
@@ -10001,7 +9997,7 @@ mod tests {
             boxes::NetworkMode::NoNet,
             boxes::BoxPolicy::default(),
         );
-        // No `--name`: the request names no box (BOX-163).
+        // No `--name`: the request names no box.
         request.config.name = None;
         request.config.box_addresses = Some(registered.addresses);
 
@@ -11965,7 +11961,7 @@ mod tests {
     // BEP-104: a box that ends with its run derives the GitHub grant of its
     // own `uses`, as the same entry without a run does. With no terminal and
     // no rule, the approval refuses the box that stays up, and the run
-    // leaves the undecided grant out (BEP-108).
+    // leaves the undecided grant out.
     #[test]
     fn a_run_takes_the_github_grant_of_its_uses() {
         let project = RunProject::new(
@@ -11979,7 +11975,7 @@ mod tests {
             .check(&mut crate::cli::ActivateArgs::unflagged(), true, false)
             .expect_err("the entry takes the grant, which the checks refuse here");
         assert!(err.to_string().contains("GH_TOKEN"), "{err}");
-        // A run that cannot ask leaves the undecided grant out (BEP-108).
+        // A run that cannot ask leaves the undecided grant out.
         let checks = project
             .check(&mut crate::cli::ActivateArgs::unflagged(), true, true)
             .expect("the run leaves the grant out");
@@ -12781,7 +12777,7 @@ mod tests {
             );
             assert!(refused.to_string().contains(command), "{refused}");
         }
-        // The GitHub sign-in names `min auth login` (BEP-003).
+        // The GitHub sign-in names `min auth login`.
         let github = boxes::core::bep::SecretGrants::from([(
             "GH_TOKEN".into(),
             boxes::core::bep::SecretGrant {
@@ -13428,7 +13424,7 @@ mod tests {
                     if admitted_on_vm_host {
                         // On the VM host, `min box spec --network own_ip`
                         // and `--network host_ip` admit a `dns` or `both`
-                        // spec with a credentialed upstream (BEP-081).
+                        // spec with a credentialed upstream.
                         assert_eq!(previewed, Ok(()), "{case}: admitted");
                         let text = String::from_utf8(out).expect("utf-8");
                         assert!(
@@ -13544,8 +13540,8 @@ mod tests {
         refused.to_string()
     }
 
-    // #2445: `min box spec` refuses a project with a GitHub grant whose
-    // egress does not admit the GitHub hosts (BEP-008), as the start does,
+    // `min box spec` refuses a project with a GitHub grant whose
+    // egress does not admit the GitHub hosts, as the start does,
     // with exit 3 and the same text. Before, the preview checked the grant
     // with no egress and printed the rows.
     #[tokio::test]
@@ -13603,12 +13599,12 @@ mod tests {
         }
     }
 
-    // #2445: `min box spec <entry>` runs the start's whole check for every
+    // `min box spec <entry>` runs the start's whole check for every
     // entry. An entry with no grant and `steering = "off"` with
-    // `proxy_env` (BEP-010), a store reference with no egress on an
-    // `own_ip` box (BEP-036), and an `allow_dns_hosts` list on a `host_ip`
+    // `proxy_env`, a store reference with no egress on an
+    // `own_ip` box, and an `allow_dns_hosts` list on a `host_ip`
     // box on a VM host
-    // (BEP-008) each give the start's refusal, with exit 3.
+    // each give the start's refusal, with exit 3.
     #[tokio::test]
     async fn box_spec_entry_preview_refuses_like_start() {
         let entry = "[sessions.dev]\npackages = [\"git\"]\n\n";
@@ -13671,7 +13667,7 @@ mod tests {
         }
     }
 
-    // #2445: `min box spec <entry>` of a task entry gives the answer that
+    // `min box spec <entry>` of a task entry gives the answer that
     // `min task run` gives. A task box does not apply `network.bep`, so
     // both commands refuse it with the same text and exit 3, and no rows
     // print. The grant check of a session entry does not apply here.
@@ -13716,7 +13712,7 @@ mod tests {
         assert!(out.is_empty(), "no rows print");
     }
 
-    // #3252: a task box applies `network.vpn_network_names`, so
+    // A task box applies `network.vpn_network_names`, so
     // `min task run` and `min box spec` take it from `[tasks.<name>]` and
     // from `[defaults.task]` without a refusal.
     #[test]
@@ -14309,7 +14305,7 @@ mod tests {
         assert_eq!(fixed.allow_dns_hosts, Some(vec!["a.example".to_owned()]));
 
         // An entry of a project Box Type that extends `session` is a session
-        // entry (#3140, #3990): the only one is picked, and the egress of its
+        // entry: the only one is picked, and the egress of its
         // type's defaults is the box's.
         let picked = project_egress_from(
             b"[box_types.devbox]\nextends = \"session\"\n\n\
@@ -14462,7 +14458,7 @@ mod tests {
                 ("deny_subnets", EgressSource::ProjectFile),
             ]
         );
-        // With no file it is the deny-all section (NET-140).
+        // With no file it is the deny-all section.
         assert_eq!(
             effective_egress(None, None, true).policy,
             Some(boxes::EgressPolicy::deny_all())
@@ -14682,7 +14678,7 @@ mod activation_step_tests {
             )]
         );
         // Only the failing step's span carries the ERROR status, and its
-        // status description is the step's error (gominimal/minimal#3223).
+        // status description is the step's error.
         assert_eq!(seen.errored, ["upload_files"]);
         assert_eq!(
             seen.described,

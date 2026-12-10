@@ -4,13 +4,13 @@
 //! box's events and files until the box is removed.
 //!
 //! `min box events <box> | --parent <box> [-o jsonl] [--follow]` replays
-//! the box's event stream as the daemon reads it (BOX-162, BCLI-016).
+//! the box's event stream as the daemon reads it.
 //! `--follow` replays and then tails. `--parent` merges the streams of
 //! every child of a box. `min box cp <box>:<path> <local>` copies one file
 //! out of the box over its `sftp` subsystem, which serves a stopped or
-//! exited box from its retained files (BOX-017, BCLI-062).
+//! exited box from its retained files.
 //!
-//! The box is found by its address on any local host (BCLI-002).
+//! The box is found by its address on any local host.
 
 use super::*;
 
@@ -90,7 +90,7 @@ impl Rendered for EventRow {
 
 /// A file `min box cp` could not open in the box, for a reason with its
 /// own exit code: 4 when the box has no such file, 5 when the box does
-/// not allow the read (BCLI-034).
+/// not allow the read.
 #[derive(Debug)]
 pub enum BoxFileRefusal {
     /// The box has no file at the path.

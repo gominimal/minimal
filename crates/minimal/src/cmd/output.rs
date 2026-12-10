@@ -38,7 +38,7 @@ impl OutputMode {
     }
 }
 
-/// The types of object the machine modes write (BCLI-033). Each one is
+/// The types of object the machine modes write. Each one is
 /// stamped `min/v1/<type>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectType {
@@ -166,7 +166,7 @@ pub fn write_objects<T: Rendered>(
 }
 
 /// A secret, as a rendered object holds it: the reference that names it,
-/// and the value, which no rendering writes (BCLI-063).
+/// and the value, which no rendering writes.
 ///
 /// The serde form is `{"ref": "<reference>"}`, so a reader can tell a
 /// reference from a plain string. `Display` writes the reference, and
@@ -281,7 +281,7 @@ pub fn error_line(failure: &crate::MachineModeFailure) -> std::io::Result<String
 }
 
 /// Write the one `min/v1/error` object of a failed machine-mode run, as one
-/// line on `err`, the run's stderr (BCLI-033). Nothing else goes there, and
+/// line on `err`, the run's stderr. Nothing else goes there, and
 /// nothing goes to stdout.
 ///
 /// # Errors
@@ -320,7 +320,7 @@ pub fn record_box_id(id: &str) {
     }
 }
 
-/// The golden files that pin the bytes of the machine modes (gominimal/minimal#4006).
+/// The golden files that pin the bytes of the machine modes.
 ///
 /// Each file under `crates/minimal/tests/fixtures/json/` holds what one
 /// `-o json` or `-o jsonl` rendering writes for a fixed input, byte for byte.
@@ -555,7 +555,7 @@ mod tests {
         }
     }
 
-    /// gominimal/minimal#4006: the `min/v1/error` line of a failed
+    /// The `min/v1/error` line of a failed
     /// machine-mode run, byte for byte, with and without a hint.
     #[test]
     fn json_output_fixture_error_object() {

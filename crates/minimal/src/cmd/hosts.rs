@@ -23,14 +23,14 @@ use crate::client;
 use crate::{GlobalArgs, HostShowArgs, HostStopArgs, Provider, ProviderListArgs};
 
 /// The hint `--provider local-minimald` prints on stderr after the command
-/// ends (BCLI-046).
+/// ends.
 pub const PROVIDER_ALIAS_HINT: &str = "local-minimald is now called local.";
 
 /// The environment variable a box sets for the processes in it. Its presence
 /// is what makes the `local-box` provider present.
 const IN_BOX_ENV: &str = "MINIMAL_SESSION_NAME";
 
-/// Read `--provider local-minimald` as `local` (BCLI-046). Returns the hint
+/// Read `--provider local-minimald` as `local`. Returns the hint
 /// to print once the command ends, when the old name was used.
 pub fn read_provider_alias(global: &mut GlobalArgs) -> Option<&'static str> {
     if global.provider == Some(Provider::LocalMinimald) {
@@ -265,7 +265,7 @@ fn parse_provider(value: &str) -> Option<Provider> {
 
 /// The alias hint of a run that failed. The error path prints it, so a
 /// machine output mode carries it in the error object's `hint` field and
-/// prints no separate line (BCLI-042).
+/// prints no separate line.
 static FAILED_RUN_ALIAS_HINT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// Hand the alias hint to the error path of a run that failed.
@@ -558,8 +558,8 @@ pub struct HostDetail {
     pub socket: PathBuf,
     pub daemon_version: Option<String>,
     /// The port the host's daemon reports its hostname proxy on, the one its
-    /// boxes dial (NET-026), as `hostname_proxy_port` in `-o json`
-    /// (gominimal/minimal#3937). `None` when the daemon is not running or
+    /// boxes dial, as `hostname_proxy_port` in `-o json`.
+    /// `None` when the daemon is not running or
     /// reports none, and `null` then in the JSON. The text form leaves it
     /// out: `min ls` shows the proxy.
     pub hostname_proxy_port: Option<u16>,
@@ -605,8 +605,7 @@ impl Rendered for ProviderRow {
     }
 }
 
-/// `min host list`: each local host with its name, provider and state
-/// (BCLI-047).
+/// `min host list`: each local host with its name, provider and state.
 ///
 /// # Errors
 ///
@@ -638,7 +637,7 @@ pub async fn cmd_host_list(global: &GlobalArgs, out: &mut dyn Write) -> anyhow::
 }
 
 /// `min host show <host>`: the host's state, its host-side socket and its
-/// daemon version (BCLI-048).
+/// daemon version.
 ///
 /// # Errors
 ///
@@ -676,7 +675,7 @@ pub async fn cmd_host_show(
 }
 
 /// The port `host`'s daemon reports its hostname proxy on, from its
-/// `ListSessions` reply: the port its boxes dial (NET-026). `None` when
+/// `ListSessions` reply: the port its boxes dial. `None` when
 /// the daemon does not answer in time or reports none.
 async fn hostname_proxy_port(host: &LocalHost) -> Option<u16> {
     let read = async {
@@ -746,7 +745,7 @@ pub fn host_stop_summary(stopped_boxes: usize, host: &str, vm: bool) -> String {
     }
 }
 
-/// `min host stop <host> [--force]` (BCLI-049): stops each running box on
+/// `min host stop <host> [--force]`: stops each running box on
 /// the host as `min box stop` does, then the daemon, and its VM on a VM
 /// host. `--force` force-stops each box, and stops the daemon without a
 /// wait for its clean shutdown. A host whose daemon is down is the goal
@@ -1013,7 +1012,7 @@ async fn host_unreachable(
     }
 }
 
-/// `min provider list [--all]` (BCLI-052). Without `--all`, the provider
+/// `min provider list [--all]`. Without `--all`, the provider
 /// this command selects. With it, every well-known local provider present
 /// on this machine: `local` and `local-minvmd` when they have a host, and
 /// `local-box` when `min` runs in a box.

@@ -1,7 +1,7 @@
 //! `min doctor`: checks of this host's state that a person runs by hand.
 //!
 //! The one check today verifies the hash chain of the Box Egress Proxy's
-//! audit log across every segment (BEP-049). Whole-log verification lives
+//! audit log across every segment. Whole-log verification lives
 //! here, never behind a `min box audit` flag.
 
 use std::io::Write;
@@ -106,8 +106,8 @@ pub(crate) fn run(dir: &Path, out: &mut impl Write) -> anyhow::Result<Outcome> {
 /// that remain verifies. A non-zero exit prints no further message.
 pub(crate) fn cmd_doctor() -> anyhow::Result<()> {
     // Unlike `min box audit`, which reads the records over the proxy's
-    // control socket (BEP-042), doctor reads the log files on the host. The
-    // chain check (BEP-049) needs every segment's bytes as they are on disk,
+    // control socket, doctor reads the log files on the host. The
+    // chain check needs every segment's bytes as they are on disk,
     // the lines that are not records included, and the socket sends only
     // the records of the boxes a read names.
     let dir = bep::audit::default_dir()

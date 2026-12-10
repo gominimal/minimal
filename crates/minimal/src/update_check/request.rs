@@ -12,8 +12,8 @@ use super::{
 use crate::cli::{GlobalArgs, UpdateCheckArgs};
 
 /// The request the child makes. `origin` is there only when the install
-/// record holds one (INA-059, INA-060); no field marks a first check
-/// (INA-061). This is the one request that carries the origin (INA-101).
+/// record holds one; no field marks a first check.
+/// This is the one request that carries the origin.
 pub fn request_url(base: &str, install: &Install, id: &str) -> String {
     let origin = install
         .origin
@@ -34,7 +34,7 @@ pub fn request_url(base: &str, install: &Install, id: &str) -> String {
 
 /// What `min update-check --dry-run` prints: the request, whether a switch
 /// stops it, and the install it describes, with the origin when the install
-/// record holds one (INA-070).
+/// record holds one.
 pub fn dry_run_lines(
     url: &str,
     off: Option<&super::UpdateDisabledReason>,

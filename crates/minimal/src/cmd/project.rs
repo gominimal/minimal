@@ -297,7 +297,7 @@ async fn upload_workspace(
 
 /// The notice that the project is a linked git worktree, whose `.git` file
 /// names a host path the box cannot reach: the upload leaves it out, so the
-/// box holds the files and no repository (gominimal/inbox#854). `None` for a
+/// box holds the files and no repository. `None` for a
 /// plain checkout or a directory with no `.git`.
 pub(crate) fn linked_worktree_notice(root: &camino::Utf8Path) -> Option<String> {
     let gitdir = file_upload::linked_worktree_gitdir(root.as_std_path())?;
@@ -560,7 +560,7 @@ impl InitOutcome {
 /// and write the file. Shared by `cmd_init` and the `cmd_activate`
 /// missing-mfile prompt.
 ///
-/// The file is always written in the entry shape (BCLI-017):
+/// The file is always written in the entry shape:
 /// [`to_entry_shape`] moves the initializer's session packages into the
 /// `[sessions.default]` session entry, and writes no `[defaults.<type>]`
 /// table.
@@ -686,9 +686,9 @@ impl std::error::Error for InitRefusal {}
 /// What one `min init` run does.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InitRequest {
-    /// Write a new `minimal.toml` in the entry shape (BCLI-017).
+    /// Write a new `minimal.toml` in the entry shape.
     Scaffold,
-    /// Append the entry `entry` of type `box_type` (BCLI-018).
+    /// Append the entry `entry` of type `box_type`.
     Append { entry: String, box_type: String },
 }
 
@@ -729,7 +729,7 @@ pub(crate) fn init_request(args: &InitArgs) -> Result<InitRequest, InitRefusal> 
 }
 
 /// Refuse an entry name that no entry can take: `self`, or a name that is
-/// not a DNS label (BOX-007, BOX-046). It runs before any file read, so a
+/// not a DNS label. It runs before any file read, so a
 /// refused name leaves `minimal.toml` unread and unchanged.
 fn check_entry_name(entry: &str) -> Result<(), InitRefusal> {
     if entry == mfile::entry::RESERVED_ENTRY_NAME {
@@ -755,7 +755,7 @@ fn check_entry_name(entry: &str) -> Result<(), InitRefusal> {
 }
 
 /// Rewrite the scaffold that the project initializer generates into the
-/// entry shape (BCLI-017): the file declares one session entry,
+/// entry shape: the file declares one session entry,
 /// `[sessions.default]`, so the first `min session start` names its box
 /// after the project. The scaffold writes no `[defaults.<type>]` table.
 /// The keys of the generated `[defaults.session]`, and of a legacy
@@ -803,7 +803,7 @@ pub(crate) fn to_entry_shape(legacy: &str) -> Result<String, anyhow::Error> {
 }
 
 /// The built-in type that `box_type` resolves to, through the `extends`
-/// chain of the file's `[box_types]` (BOX-059).
+/// chain of the file's `[box_types]`.
 fn resolve_builtin_root(
     doc: &toml_edit::DocumentMut,
     entry: &str,
@@ -886,7 +886,7 @@ pub(crate) fn append_entry_text(
     let root = resolve_builtin_root(&doc, entry, box_type)?;
     if root == "build" {
         // A build box is never written by hand: `min` makes one for each
-        // package build (BOX-209), so no epic tracks the entry.
+        // package build, so no epic tracks the entry.
         return Err(InitRefusal {
             code: 3,
             message: format!(
@@ -1427,7 +1427,6 @@ mod init_tests {
         }
     }
 
-    // BCLI-017
     #[test]
     fn init_scaffolds_entry_shape() {
         assert_eq!(
@@ -1489,7 +1488,7 @@ mod init_tests {
         // The project loader still reads the scaffold.
         let dir = project(&shaped);
         let loaded = mfile::File::from_dir(dir.path()).expect("the scaffold loads");
-        // #3949: the file `min init` writes loads with no hint.
+        // The file `min init` writes loads with no hint.
         assert!(
             loaded.diagnostics().is_empty(),
             "{:?} for:\n{shaped}",
@@ -1497,7 +1496,6 @@ mod init_tests {
         );
     }
 
-    // BCLI-018
     #[test]
     fn init_entry_type_appends_one() {
         let dir = project(&to_entry_shape(INIT_SCAFFOLD).unwrap());
@@ -1557,7 +1555,6 @@ mod init_tests {
         assert_eq!(read(&dir), original, "the file is unchanged");
     }
 
-    // BCLI-018, BOX-063
     #[test]
     fn init_refused_type_exit3_appends_nothing() {
         let original = "[box_types.reviewer]\nextends = \"agent\"\n\n[sessions.default]\n";
@@ -1590,7 +1587,6 @@ mod init_tests {
         assert_eq!(read(&dir), original);
     }
 
-    // BCLI-018
     #[test]
     fn init_noun_flag_is_type_alias() {
         for noun in ["session", "task"] {
@@ -1642,7 +1638,6 @@ mod init_tests {
         run(&dir, &["init", "web-2", "--type", "session"]).expect("a DNS label is accepted");
     }
 
-    // BCLI-018
     #[test]
     fn init_noun_flags_exclusive_exit2_appends_nothing() {
         let dir = project(INIT_SCAFFOLD);

@@ -12,7 +12,7 @@
 //! over the native SSH exec channel, stages the task's variables for it,
 //! streams its output through, and exits with its exit code. The box ends
 //! when its first process returns, whether or not this client is still
-//! here (NET-131).
+//! here.
 
 use std::io::Read as _;
 
@@ -57,8 +57,8 @@ pub(crate) fn exit_outcome(code: Option<u32>) -> Result<(), anyhow::Error> {
 /// The exec request of a task run whose command is its box's entrypoint.
 /// The daemon starts the entrypoint, relays its output and returns its exit
 /// code. The task's arguments ride the entrypoint's argv, not the request,
-/// and the box ends when its entrypoint returns, and keeps its record
-/// (BOX-038). `cwd` is the invocation directory relative
+/// and the box ends when its entrypoint returns, and keeps its record.
+/// `cwd` is the invocation directory relative
 /// to the uploaded tree (see [`task_run_cwd`]): the entrypoint starts
 /// there, for a task that declares `inherit_cwd`.
 fn entrypoint_run_request(task: &str, cwd: &str) -> minimald_rpc::exec::ExecRequest {
@@ -109,8 +109,8 @@ pub(crate) fn misplaced_run_flag<'a>(typed: &[String], args: &'a [String]) -> Op
 
 /// The first task argument that is `--path`, alone or as `--path=<value>`,
 /// before any `--` ([`misplaced_run_flag`] reads `typed` and `args` the
-/// same way). Neither `min task run` (BCLI-042) nor `min box run`
-/// (BCLI-026) takes `--path`, but clap reads every token after the entry's
+/// same way). Neither `min task run` nor `min box run`
+/// takes `--path`, but clap reads every token after the entry's
 /// name as an argument, so a `--path` after `min box run build` parses. The
 /// run refuses it, as the parser refuses `--path` before the entry's name.
 pub(crate) fn removed_task_path_flag<'a>(typed: &[String], args: &'a [String]) -> Option<&'a str> {
@@ -169,7 +169,7 @@ impl RunFlagMisplaced {
 
     /// The refusal of `min task run <entry>` or `min box run <entry>`, as
     /// `verb` says, with `arg`, `--path` alone or as `--path=<value>`, among
-    /// its arguments (BCLI-042, BCLI-026).
+    /// its arguments.
     #[must_use]
     pub(crate) fn removed_path(verb: RunVerb, entry: &str, arg: &str) -> Self {
         Self {
@@ -239,7 +239,7 @@ fn task_run_cwd(upload_root: &camino::Utf8Path, invocation_dir: &camino::Utf8Pat
         .unwrap_or_default()
 }
 
-/// The refusal of a run whose entry has a terminal (BCLI-010): `min task
+/// The refusal of a run whose entry has a terminal: `min task
 /// run` and `min box run` never give a box a terminal, so the entry starts
 /// with `min box start <entry>` instead. The run refuses it before it creates
 /// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`].
@@ -428,13 +428,13 @@ impl std::fmt::Display for TaskCommandRefused {
 impl std::error::Error for TaskCommandRefused {}
 
 /// The refusal of a run whose task's expanded `lifetime` is not
-/// `until_complete` (BCLI-010): the box host ends a box with its command
+/// `until_complete`: the box host ends a box with its command
 /// only under that lifetime. The run refuses it before it creates
 /// anything, and `main.rs` ends the command with [`Self::EXIT_CODE`]. It
 /// names the change to `minimal.toml` that lets the run take it. Where no
 /// type of the entry's chain fixes `pty_enabled`, its first line also names
 /// the change that lets a start take the entry: a start admits an entry with
-/// no run command and `pty_enabled = true` (BOX-160).
+/// no run command and `pty_enabled = true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunLifetimeRefused {
     /// The task entry's name.
@@ -573,7 +573,7 @@ pub(crate) fn join_run_command_env(
 /// The refusal a run of `entry` by `command` ends with when its box's
 /// activation fails with `error`. A written name that a box has, refused at
 /// the VM host's registration or by the daemon's create, refuses the run
-/// with exit 2 and names that box to a caller who may read it (BCLI-069).
+/// with exit 2 and names that box to a caller who may read it.
 /// Any other error is returned as it is.
 pub(crate) fn run_start_refusal(
     command: &'static str,
@@ -617,16 +617,16 @@ pub(crate) struct RunEntry {
     pub detach: bool,
     pub network: Option<crate::CliNetworkMode>,
     pub egress: crate::EgressArgs,
-    /// The rest of activate's override flags (BCLI-024, BCLI-075, BCLI-076).
+    /// The rest of activate's override flags.
     pub other: crate::BoxOverrideArgs,
-    /// `--name`: the requested name of the box (BCLI-069). `None` sends
+    /// `--name`: the requested name of the box. `None` sends
     /// the entry's `[box] name`, else no name.
     pub box_name: Option<String>,
     pub args: Vec<String>,
 }
 
 impl RunEntry {
-    /// The create of this run's box (BCLI-024, BCLI-075, BCLI-076): the
+    /// The create of this run's box: the
     /// run's flags on the activation's, with no attach, and the `run` of
     /// the declared task `declared`, which the box ends with by running
     /// `command`. `policy` is the user policy the task's variables were
@@ -923,7 +923,7 @@ fn resolve_task_env(
         return Ok(resolved);
     }
 
-    // Order comes off the map, which is a `BTreeMap` (#1319): which
+    // Order comes off the map, which is a `BTreeMap`: which
     // variable a user is prompted about first, and which denial is
     // reported, are fixed by the declaration's own key order rather than
     // by a sort here.
@@ -1187,9 +1187,8 @@ fn stop_not_confirmed_line(box_name: &str) -> String {
 /// Guard that stops the run's box if the user interrupts the run phase,
 /// modeled on [`crate::arm_activation_interrupt`]: the primary connection
 /// is parked in the exec bridge, so the handler works over a fresh
-/// connection. The first Ctrl-C stops the box as `min box stop` stops it
-/// (BOX-013), and the process exits 130. The box keeps its record
-/// (BOX-038).
+/// connection. The first Ctrl-C stops the box as `min box stop` stops it,
+/// and the process exits 130. The box keeps its record.
 ///
 /// The stop is the daemon's graceful stop: SIGTERM, the grace period, then
 /// SIGKILL to what still runs. Its leg is bounded by the grace period plus
@@ -1246,7 +1245,7 @@ fn arm_task_run_interrupt(
         // would be silently swallowed.
         const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
         let bound = minimald_rpc::STOP_GRACE + CLEANUP_TIMEOUT;
-        // A stopped box keeps its record until it is reaped (BOX-018), and
+        // A stopped box keeps its record until it is reaped, and
         // a stop that did not land leaves it running, so its name hold is
         // not released here: the stopped box's reap releases it.
         let end_box = async {
@@ -1288,7 +1287,7 @@ fn arm_task_run_interrupt(
 /// mid-task — yields `None`, which [`exit_outcome`] fails closed rather
 /// than reading as success.
 ///
-/// This command's stdin is the box's stdin (BCLI-010), a terminal or not:
+/// This command's stdin is the box's stdin, a terminal or not:
 /// it is pumped into the channel until it EOFs, and the EOF half-closes the
 /// channel like the git helper's does. The daemon's exec channel has no
 /// PTY, so the bytes reach the entrypoint as typed, with no terminal of its
@@ -1386,7 +1385,7 @@ pub async fn cmd_task_run(global: &GlobalArgs, args: TaskRunArgs) -> Result<(), 
     run_entry(global, args.into()).await.map(drop)
 }
 
-/// `min task list [--all]` (BCLI-015, BCLI-030): `min box list`, with
+/// `min task list [--all]`: `min box list`, with
 /// only the task boxes of the current project, or of every project. The
 /// daemon keeps a task's record after the task ends, so an exited task
 /// stays in the list until `min box prune` or `min box rm` removes it.
@@ -1397,13 +1396,13 @@ pub async fn cmd_task_list(
     crate::cmd::cmd_typed_box_list(global, args, boxes::TASK_BOX_TYPE, "task list").await
 }
 
-/// `min task stop <box>` (BCLI-030): `min box stop`, filtered to task
+/// `min task stop <box>`: `min box stop`, filtered to task
 /// boxes.
 pub async fn cmd_task_stop(global: &GlobalArgs, args: BoxStopArgs) -> Result<(), anyhow::Error> {
     crate::cmd::cmd_typed_box_stop(global, args, boxes::TASK_BOX_TYPE, "task stop").await
 }
 
-/// `min task rm <box>` (BCLI-030): `min box rm`, filtered to task boxes.
+/// `min task rm <box>`: `min box rm`, filtered to task boxes.
 pub async fn cmd_task_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyhow::Error> {
     crate::cmd::cmd_typed_box_rm(global, args, boxes::TASK_BOX_TYPE, "task rm").await
 }
@@ -1414,8 +1413,8 @@ pub async fn cmd_box_run(global: &GlobalArgs, args: BoxRunArgs) -> Result<(), an
     run_entry(global, args.into()).await.map(drop)
 }
 
-/// The one run path of `min task run` and `min box run` (BCLI-010,
-/// BCLI-035, BCLI-070): create a fresh instance of the entry's box, wire
+/// The one run path of `min task run` and `min box run`:
+/// create a fresh instance of the entry's box, wire
 /// this command's stdin, stdout and stderr to its entrypoint, and end with
 /// the entrypoint's exit code. With `--detach`, print only the box's id
 /// and return. On success it returns the id of the box it created.
@@ -1496,9 +1495,9 @@ pub(crate) async fn run_entry_with(
         )?,
         Err(_) => {}
     }
-    // A declared task is never interactive: the load refuses one (BOX-054).
+    // A declared task is never interactive: the load refuses one.
     // It is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose
-    // type's built-in root is `task` (BCLI-090).
+    // type's built-in root is `task`.
     let declared = declared_task(&utf8_path, &args.entry, args.verb == RunVerb::Task)?;
     // Read before the create because the env resolution below is gated on
     // it: a malformed policy, or a variable the policy refuses, must fail
@@ -1537,7 +1536,7 @@ pub(crate) async fn run_entry_with(
     join_run_command_env(args.verb.command(), &args.entry, &command, &mut task_env)?;
 
     // The box is created as every box the command line starts is created,
-    // and ends with its run (NET-131).
+    // and ends with its run.
     let create = args.activation(declared, command, amended_policy, proxy);
     // BOX-243: a variable the box sets for its proxy or git credential
     // helper is refused here, before any create or approval.
@@ -1641,7 +1640,7 @@ pub(crate) async fn run_entry_with(
                             // BOX-185: an attached run copies the box's
                             // declared exports once the box ended. A
                             // `--detach` run returned above and copies
-                            // nothing (BOX-186). The copy goes to the
+                            // nothing. The copy goes to the
                             // project root on the record, not to the
                             // folder the command ran in.
                             let outcomes = copy_ended_task_box_exports(
@@ -1689,7 +1688,7 @@ pub(crate) async fn run_entry_with(
 /// What a task run does with its box once the run's channel closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskBoxEnd {
-    /// The box stays, with its record (BOX-038), or runs on (BOX-015).
+    /// The box stays, with its record, or runs on.
     Keep,
     /// The daemon refused to start the entrypoint, so the box is removed.
     Remove,
@@ -1703,7 +1702,7 @@ pub(crate) enum TaskBoxEnd {
 /// `started` reads the record, and only then. A channel that closed with no
 /// status (a daemon or transport drop mid-run) says nothing about the
 /// entrypoint, which can still run, so the box is kept and the record is
-/// not read: a client that loses its run never ends the box (BOX-015).
+/// not read: a client that loses its run never ends the box.
 async fn task_box_end<F, Fut>(exit: Option<u32>, started: F) -> TaskBoxEnd
 where
     F: FnOnce() -> Fut,
@@ -1717,7 +1716,7 @@ where
 }
 
 /// Whether the task box's entrypoint ran: the box's record shows it ended,
-/// as a box ends when its entrypoint returns (BOX-038). A box that is still
+/// as a box ends when its entrypoint returns. A box that is still
 /// running, or still activating, never started it. A record the daemon
 /// cannot read back counts as started, so the box is kept rather than
 /// removed on a guess.
@@ -1742,10 +1741,10 @@ async fn entrypoint_started(client: &mut crate::client::Client, id: boxes::Sessi
     }
 }
 
-/// The code a task run returns when its box ran past its timeout (BOX-037).
+/// The code a task run returns when its box ran past its timeout.
 pub(crate) const TIMEOUT_EXIT_CODE: u32 = 124;
 
-/// Whether a task run's box ended at its timeout (BOX-037): the run's code
+/// Whether a task run's box ended at its timeout: the run's code
 /// is 124 and the box's record says `exited` with `reason = "timeout"`. A
 /// task that exits 124 by itself leaves `reason = "exit"`, so the code alone
 /// cannot say it. `state` reads the record, and only for a 124.
@@ -1762,7 +1761,7 @@ where
 /// How a task box run ends, from the exit code the run bridged and whether
 /// [`ended_at_timeout`] found that the box's own timeout ended it. A box
 /// timeout is [`crate::BoxTimedOut`], so `min task run` and `min box run`
-/// exit 124 and a machine-mode run answers `code = "timeout"` (BCLI-014).
+/// exit 124 and a machine-mode run answers `code = "timeout"`.
 /// The run already printed [`timeout_line`], so a human-mode run prints
 /// nothing more for it. Any other exit, a 124 from the entrypoint itself
 /// included, is [`exit_outcome`].
@@ -1775,9 +1774,9 @@ pub fn run_outcome(exit: Option<u32>, timed_out: bool, entry: &str) -> Result<()
 
 /// The exit status of an attached task run once it copied its box's
 /// exports: `exit`, the status the run bridged, unless the entrypoint
-/// exited 0 and an export was skipped. Then it is 125 (BOX-193). A run
+/// exited 0 and an export was skipped. Then it is 125. A run
 /// that its box's timeout ended keeps its status, so the command still
-/// exits 124, and so does any other end (BOX-194).
+/// exits 124, and so does any other end.
 pub(crate) fn exit_after_exports(
     exit: Option<u32>,
     timed_out: bool,
@@ -1794,14 +1793,14 @@ pub(crate) fn exit_after_exports(
 
 /// Copies the declared exports of the task box `id` after an attached
 /// run, to `upload_root`: the project root that the create put on its
-/// request, so the record's project root (BOX-185). A run
+/// request, so the record's project root. A run
 /// that starts in a folder below the project root copies to the root too.
 /// A run with no exit status lost its connection, and the box can still
 /// run, so the copy happens only when the record shows that the box ended.
 ///
 /// The run sets its exit status from the outcomes with
 /// [`exit_after_exports`]. The copy claims and reports each export
-/// through `copy_box_exports` (BOX-195, BOX-198).
+/// through `copy_box_exports`.
 pub(crate) async fn copy_ended_task_box_exports<E: std::io::Write>(
     client: &mut crate::client::Client,
     id: boxes::SessionId,
@@ -1855,7 +1854,7 @@ fn timeout_words(secs: u64) -> String {
 }
 
 /// The line `min task run` prints on stderr when the task's box ran past
-/// its timeout (BOX-037). `timeout_secs` is the task's timeout, when the
+/// its timeout. `timeout_secs` is the task's timeout, when the
 /// run knows it.
 pub(crate) fn timeout_line(task: &str, timeout_secs: Option<u64>) -> String {
     let limit =
@@ -1891,8 +1890,8 @@ async fn remove_task_box(client: &mut crate::client::Client, id: boxes::SessionI
 /// ended, as `end` says: a removed box releases its name hold and its
 /// `host_ip` egress ([`release_task_name_hold`]). A kept box releases
 /// nothing. It may still run, because a run that lost its channel never
-/// ends the box (BOX-015), or it ended and keeps its record until it is
-/// reaped (BOX-018). Its reap releases both.
+/// ends the box, or it ended and keeps its record until it is
+/// reaped. Its reap releases both.
 pub(crate) async fn release_task_box_holds(
     end: TaskBoxEnd,
     control_sock: Option<std::path::PathBuf>,
@@ -2935,7 +2934,7 @@ mod tests {
         );
     }
 
-    /// gominimal/arch#209: a task that `uses` a service runs with the
+    /// A task that `uses` a service runs with the
     /// service's hosts in its egress. On a `host_ip` task with no egress
     /// section, which admits every name, it adds nothing. A service whose
     /// secret is a store reference gives the task that secret, which meets
@@ -2960,8 +2959,8 @@ mod tests {
         assert_eq!(net.mode, boxes::NetworkMode::HostNet);
         assert_eq!(net.policy, boxes::BoxPolicy::default());
 
-        // A run that cannot ask leaves out the service's undecided secret
-        // (BEP-108), and keeps its hosts.
+        // A run that cannot ask leaves out the service's undecided secret,
+        // and keeps its hosts.
         let uses_linear = "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n";
         let (_dir, project) = project_with(uses_linear);
         let net = box_network(&project, "build", None, &crate::EgressArgs::default())
@@ -2987,9 +2986,8 @@ mod tests {
     /// BCLI-024, gominimal/arch#200: `min task run --network none` clears
     /// the egress and the ingress that the task inherits, as a session
     /// start does, and is not refused. Without the flag, a task box applies
-    /// no file ingress, so `ingress` in `[defaults]` refuses the run
-    /// (BCLI-090). An egress flag on a `none` box is still refused
-    /// (NET-065).
+    /// no file ingress, so `ingress` in `[defaults]` refuses the run.
+    /// An egress flag on a `none` box is still refused.
     #[test]
     fn network_none_flag_drops_file_egress_and_ingress_on_task_run() {
         let (_dir, project) = project_with(
@@ -3054,7 +3052,7 @@ mod tests {
         );
     }
 
-    /// gominimal/arch#188: `network.mode` and `network.egress` can come
+    /// `network.mode` and `network.egress` can come
     /// from two tables. The own_ip refusal names the table that sets the
     /// mode, not the table that sets the egress.
     #[test]
@@ -3156,7 +3154,7 @@ mod tests {
     // The create request's policy and the stored spec carry the type's
     // egress, and the task root's constraints fix no terminal and the
     // `until_complete` lifetime. A `[boxes.<name>]` entry of the type
-    // `task` runs the same way (#3213).
+    // `task` runs the same way.
     #[test]
     fn task_type_entry_run_takes_its_type_network() {
         let (_dir, project) = project_with(CI_TASK_PROJECT);
@@ -3802,7 +3800,7 @@ mod tests {
         );
     }
 
-    /// arch#166: a list egress flag adds to the file's list, the file's
+    /// A list egress flag adds to the file's list, the file's
     /// values first and each value once, and `--allow-protocols` replaces
     /// the file's list.
     #[test]
@@ -3840,7 +3838,7 @@ mod tests {
         );
     }
 
-    /// arch#166: `--deny-subnets` adds to the file's deny ranges, so a flag
+    /// `--deny-subnets` adds to the file's deny ranges, so a flag
     /// meant to deny can never drop a range the file denies.
     #[test]
     fn task_box_network_deny_subnets_flag_keeps_the_file_denies() {
@@ -3951,7 +3949,7 @@ mod tests {
                  without --deny-subnets and --deny-all-egress."
             )
         );
-        // gominimal/arch#209: `--allow-service` is an egress flag, and the
+        // `--allow-service` is an egress flag, and the
         // refusal names it.
         assert_eq!(
             refusal(

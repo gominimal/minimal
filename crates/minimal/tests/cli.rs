@@ -308,7 +308,7 @@ fn ls_reports_yielded_shared_address_ports() {
 }
 
 /// `min ls` with no box prints the host rows, then the empty listing's
-/// line, as `min box list --all` does (gominimal/minimal#3937).
+/// line, as `min box list --all` does.
 #[tokio::test]
 async fn ls_empty() {
     let (_daemon, args) = setup().await;
@@ -330,7 +330,7 @@ async fn ls_empty() {
 }
 
 /// `min ls --json` with no box is the empty `min/v1/box` array, and
-/// nothing else (gominimal/minimal#3937).
+/// nothing else.
 #[tokio::test]
 async fn ls_json_empty() {
     let (_daemon, args) = setup().await;
@@ -350,8 +350,7 @@ async fn ls_json_empty() {
 }
 
 /// `min ls --json` and `min ls -o json` write the boxes as the
-/// `min/v1/box` objects `min box list --all -o json` writes
-/// (gominimal/minimal#3937).
+/// `min/v1/box` objects `min box list --all -o json` writes.
 #[tokio::test]
 async fn ls_json_with_sessions() {
     let (daemon, args) = setup().await;
@@ -386,8 +385,7 @@ async fn ls_json_with_sessions() {
 // --- activate + ls ---
 
 /// `min -C <project> session start --detach --name <name>` with
-/// `overrides`: the start that took the place of `min session activate`
-/// (BCLI-042).
+/// `overrides`: the start that took the place of `min session activate`.
 async fn start_session(
     global: &GlobalArgs,
     project: &std::path::Path,
@@ -642,7 +640,7 @@ async fn activate_uses_repo_dir_when_no_positional_path() {
     assert_eq!(hello, b"hello world");
 }
 
-// --- dynamic ingress declaration (NET-043/NET-044) ---
+// --- dynamic ingress declaration ---
 
 /// NET-043: `min session start` carries the box's dynamic ingress stance
 /// into the create request's `IngressPolicy`. `--dynamic-ingress allow
@@ -1032,8 +1030,8 @@ async fn activate_prints_no_session_id_when_composition_fails() {
 }
 
 /// Drives `min session activate` through the compiled binary against this
-/// process's harness daemon while its user-namespace verdict is `verdict`
-/// (NET-143), and returns the refusal: the `error:` block on stderr, exactly
+/// process's harness daemon while its user-namespace verdict is `verdict`,
+/// and returns the refusal: the `error:` block on stderr, exactly
 /// — the activation's own progress lines (`Applying loadouts: ...`) precede
 /// it. Asserts the contract every cause shares on the way: exit 1, nothing
 /// on stdout, and no session left behind. The binary is used because the
@@ -1107,7 +1105,7 @@ async fn refused_activation(verdict: minimald::server::UsernsRestriction) -> Str
 }
 
 /// A host whose user-namespace verdict refuses the sandbox fails the
-/// activation before any session exists (NET-143): the daemon refuses the
+/// activation before any session exists: the daemon refuses the
 /// create on its verdict, `min session activate` prints that refusal as its
 /// error, exits 1, and leaves no session behind. The cause-specific texts
 /// are the two tests below; this one holds the shape they share.
@@ -1177,7 +1175,7 @@ async fn activate_refusal_names_sysctl_for_max_user_namespaces_zero() {
 }
 
 /// Drives `min task run` through the compiled binary against this process's
-/// harness daemon while its user-namespace verdict is `verdict` (NET-143),
+/// harness daemon while its user-namespace verdict is `verdict`,
 /// and returns the refusal: the `error:` block on stderr, exactly. A task
 /// run creates its ephemeral session through the same create the daemon
 /// refuses, so the refusal must reach the user as the daemon's verdict —
@@ -1253,7 +1251,7 @@ async fn refused_task_run(verdict: minimald::server::UsernsRestriction) -> Strin
 }
 
 /// A refused host reaches `min task run` through the same create as an
-/// activate, so the refusal is the machine verdict there too (NET-143):
+/// activate, so the refusal is the machine verdict there too:
 /// printed verbatim, never wrapped as `CreateSession failed: ...` — a
 /// wrapper that called the daemon's verdict an RPC failure would mislabel
 /// it and bury the remedy's shape under a generic prefix.
@@ -1331,7 +1329,7 @@ async fn loadout_list_warning_goes_to_stderr_not_stdout() {
     );
 }
 
-/// #3529: `min dash` puts a `minimal.toml`'s legacy-table hints on its
+/// `min dash` puts a `minimal.toml`'s legacy-table hints on its
 /// status line, and every other command still prints them on stderr. Driven
 /// through the compiled binary, because the contract is which stream the
 /// process writes to. `min box spec <entry>` loads the file more than once,
@@ -1597,12 +1595,12 @@ async fn box_show_network_succeeds() {
 /// `min session policy -o json` writes one `min/v1/session-policy` document:
 /// the schema stamp a client checks before anything else, the policy's
 /// blocks as keys, and the live mappings as the wire's own rows with each
-/// one's `pending` state carried (NET-044) — a port published at runtime
+/// one's `pending` state carried — a port published at runtime
 /// that the relay gate has not admitted must not read as reachable to
 /// something parsing the document, and the port the declaration named must
 /// read as the admitted forward it is. Driven through `write_policy_json`,
 /// the renderer the command goes through, with the effective policy fetched
-/// the way the command fetches it (the effective-policy RPC, NET-074) from
+/// the way the command fetches it (the effective-policy RPC) from
 /// a real session that really declares the port that reads `pending:
 /// false` — so the two rows are grounded in a declaration, not in a
 /// hand-built pair.
@@ -1721,7 +1719,7 @@ async fn policy_json_carries_schema_and_pending() {
 
     // A row from a daemon that predates the field — one that carried no
     // `pending` key — rides the document as `null`, the JSON surface's own
-    // way of saying the state is unknown rather than reachable (NET-044).
+    // way of saying the state is unknown rather than reachable.
     let pre_field = minimald_rpc::LiveMapping {
         local: "127.0.0.1:3400".to_string(),
         internal_port: 3400,
@@ -1851,11 +1849,11 @@ async fn box_show_network_json_of_a_missing_box_is_refused() {
     );
 }
 
-/// `min session policy` shows the effective egress rules (NET-061): the four
+/// `min session policy` shows the effective egress rules: the four
 /// egress fields the session was activated with, each unset dimension
 /// resolved to its default instead of a bare `null`. The policy is stored
 /// through the daemon and fetched the way the command fetches it — the
-/// effective-policy RPC (NET-074) — and `format_policy` is the rendering the
+/// effective-policy RPC — and `format_policy` is the rendering the
 /// command prints. The same egress on a host-address box is still shown,
 /// but with no ingress block, and a none box shows no blocks at all — just
 /// the note the TUI shows in their place.
@@ -1922,7 +1920,7 @@ async fn policy_shows_effective_egress() {
         "denied subnets missing:\n{text}"
     );
 
-    // The same egress is accepted on a host-address box (NET-120), but the
+    // The same egress is accepted on a host-address box, but the
     // ingress block is suppressed there: a host-address session shares its
     // host's namespace, so minimald applies no per-session ingress to it and
     // a `deny-all` row would claim a deny-rule that does not exist. The TUI's
@@ -2044,10 +2042,10 @@ async fn policy_shows_effective_egress() {
 }
 
 /// `min session policy` shows the default in force for a bare own-address
-/// box (NET-075): the deny-all egress the daemon's gate enforces once the
-/// default is in force (NET-074), rendered the way the command renders it —
+/// box: the deny-all egress the daemon's gate enforces once the
+/// default is in force, rendered the way the command renders it —
 /// with the phase passed explicitly, because this build ships the default as
-/// announced (NET-076), so the deny-all rendering is proven against the
+/// announced, so the deny-all rendering is proven against the
 /// in-force resolution the rollout ends at, while the wire reply is asserted
 /// against the phase this build ships. A declared section still reads as its
 /// own rules, and the default is scoped to own-address boxes — a bare
@@ -2077,8 +2075,8 @@ async fn policy_shows_deny_all_default() {
         }
     };
     // Over the wire, the daemon answers the resolution the phase this build
-    // ships leaves in force — announced, so a bare box still allows all
-    // (NET-076), and the command's data path carries that answer.
+    // ships leaves in force — announced, so a bare box still allows all,
+    // and the command's data path carries that answer.
     assert_eq!(
         policy.egress,
         boxes::effective_egress(
@@ -2146,7 +2144,7 @@ async fn policy_shows_deny_all_default() {
         minimald_rpc::Errorable::Err { error } => panic!("GetSessionPolicy failed: {error}"),
     }
 
-    // The default is scoped to own-address boxes (NET-074): a bare
+    // The default is scoped to own-address boxes: a bare
     // host-address session shares its host's namespace and the gate has no
     // own address to hold, so it keeps the shipped allow-all.
     let host_id = create_session_with_policy(
@@ -2188,7 +2186,7 @@ async fn policy_shows_deny_all_default() {
 /// `--deny-all-egress` declares the deny-all section (NET-075's CLI half):
 /// the activation's record carries `boxes::EgressPolicy::deny_all()` —
 /// every allow list present and empty, nothing denied on top — the shape the
-/// host-address classifier decides its deny verdict on (NET-079), not four
+/// host-address classifier decides its deny verdict on, not four
 /// absent lists: present-and-empty is the declaration that reaches nothing,
 /// `None` is the allow-all default, and a box that declared deny-all by flag
 /// must read in the record exactly like one that declared it in its
@@ -2387,7 +2385,7 @@ async fn empty_egress_flag_value_is_a_validation_error() {
 }
 
 /// A box with no egress section shows its effective default by name in
-/// `min session policy` (NET-075): never the dimension rows a declared
+/// `min session policy`: never the dimension rows a declared
 /// section prints, and never nothing — the default the daemon resolved the
 /// absence to, which is the shipped phase's answer for an own-address box
 /// and the allow-all a host-address box always keeps, marked as a default
@@ -2399,7 +2397,7 @@ async fn empty_egress_flag_value_is_a_validation_error() {
 /// source, so neither a person reading the text nor a consumer parsing
 /// the document can mistake one for the other. On a host-address box the
 /// name sits beside the per-box enforcement value the runtime-facts reply
-/// carries (T73).
+/// carries.
 #[tokio::test]
 async fn policy_shows_unset_egress_as_named_default() {
     let (daemon, args) = setup().await;
@@ -2466,8 +2464,8 @@ async fn policy_shows_unset_egress_as_named_default() {
             "an unset box must not render as declaration rows: {own_text}"
         );
     }
-    // The document a `-o json` run writes carries the same distinction
-    // (NET-075): the verdict's name in `effective`, its origin in `source`,
+    // The document a `-o json` run writes carries the same distinction:
+    // the verdict's name in `effective`, its origin in `source`,
     // so a consumer never recomputes the rollout rule to know the row it
     // read was a default and not a declaration.
     let mut out = Vec::new();
@@ -2499,7 +2497,7 @@ async fn policy_shows_unset_egress_as_named_default() {
     );
 
     // Host-address, no section: the shipped allow-all — the default is
-    // scoped to own-address boxes (NET-074) — beside the per-box
+    // scoped to own-address boxes — beside the per-box
     // enforcement value the facts reply carries, in its machine spelling.
     let host_id = create_session_with_policy(
         &daemon,
@@ -2652,7 +2650,7 @@ async fn policy_shows_unset_egress_as_named_default() {
 }
 
 /// `min session policy` shows the node-plane baseline set beside the box's
-/// rules (NET-130): the helper's built-in enumeration of the categories the
+/// rules: the helper's built-in enumeration of the categories the
 /// in-VM daemon's own traffic may reach, one row per category, on an
 /// own-address box, headed by the posture the host-side gate decides the
 /// daemon's own fetches under — in force, the shipped posture: the set is
@@ -2668,7 +2666,7 @@ async fn policy_shows_unset_egress_as_named_default() {
 /// not attach to.
 #[test]
 fn policy_shows_baseline_set() {
-    // The deny-all resolution the rollout ends at (NET-075), rendered the
+    // The deny-all resolution the rollout ends at, rendered the
     // way the command renders it: the box's own rules, and the helper's
     // enumeration beside them — the microVM backend's fabric, the plan the
     // helper's run path builds its registry and this set from.
@@ -2719,7 +2717,7 @@ fn policy_shows_baseline_set() {
 
     // The rows are the enumeration the helper carries, one per category —
     // the set the host-side gate decides the daemon's own frames by — each
-    // named by the host the daemon's own downloads go to (NET-061).
+    // named by the host the daemon's own downloads go to.
     let rendered_baseline = "  registry  github.com\n  cache  cache.minimal.dev\n";
     assert!(
         text.contains(rendered_baseline),
@@ -2807,13 +2805,13 @@ fn policy_shows_baseline_set() {
 }
 
 /// With the deny-all egress default in force, `min session activate` prints
-/// one line for a bare own-address box (NET-074): the default it now has and
+/// one line for a bare own-address box: the default it now has and
 /// the flags that declare its reach, once per activate. The announcement
-/// that preceded it (NET-076) is retired: no "Heads-up" line prints. Driven
+/// that preceded it is retired: no "Heads-up" line prints. Driven
 /// through the compiled binary so the assertion is on what the user actually
 /// sees, with the scoping exercised alongside: a box that declares egress is
 /// not noted, a host-address box (which owns no address to deny from) is
-/// not, and a daemon that opted out (NET-077), whose box keeps allow-all, is
+/// not, and a daemon that opted out, whose box keeps allow-all, is
 /// not either.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -2899,7 +2897,7 @@ async fn deny_all_in_force_note_printed() {
         "a host-address box the default does not bind is not noted:\n{host_net_stderr}"
     );
 
-    // And an opted-out daemon (NET-077) keeps allow-all for the same bare
+    // And an opted-out daemon keeps allow-all for the same bare
     // box, so the note would be false there. The opt-out is the daemon's
     // own fact, so this half runs against a second daemon started with it.
     let (_opted_out, opted_out_args, _opted_out_dir) = setup_opted_out().await;
@@ -2928,8 +2926,8 @@ async fn deny_all_in_force_note_printed() {
     );
 }
 
-/// [`setup`] on a daemon that opted out of the deny-all egress default
-/// (NET-077): the same UDS-listening harness server, but one whose boxes
+/// [`setup`] on a daemon that opted out of the deny-all egress default:
+/// the same UDS-listening harness server, but one whose boxes
 /// with no `egress` section keep the shipped allow-all. Only the
 /// in-force note's test needs a daemon with the other rollout posture, so
 /// the builder stays here beside it rather than in the shared harness.
@@ -2964,7 +2962,7 @@ async fn setup_opted_out() -> (
 
 // --- session hooks ---
 
-// --- hostname routing warning (NET-020/NET-021/NET-022) ---
+// --- hostname routing warning ---
 //
 // The startup retry lives in `minimald::server` behind the Linux gate with the
 // `net` module it drives, so this section is Linux-only too: it holds a port,
@@ -3358,8 +3356,8 @@ async fn activate_and_ls_report_native_surface() {
 
     // `min session activate`, at the moment the user is about to rely on the
     // names — and before the upload and the loadout, so the line is not lost
-    // above a failed activate's output. One host line naming the box
-    // (NET-018): host DNS is opt-in (NET-122), so this host's name routes via
+    // above a failed activate's output. One host line naming the box:
+    // host DNS is opt-in, so this host's name routes via
     // the proxy's port and the line ends with the install clause; the
     // session start prints no advisory and no part of the privileged script
     // — and never a prompt. The two old lines are gone.
@@ -3416,10 +3414,10 @@ async fn activate_and_ls_report_native_surface() {
     // fed to the formatter `cmd_ls` prints through, over this daemon's live
     // reply — which carries the real proxy port the line's second half
     // names. A host whose three facts all hold is told native DNS is the
-    // live surface, the proxy's half stays beside it (NET-019), and neither
+    // live surface, the proxy's half stays beside it, and neither
     // the NET-122 advisory nor the pointer a native host no longer needs
     // rides it.
-    // A box that reports its own range address (T110): the BOX NAMES row
+    // A box that reports its own range address: the BOX NAMES row
     // reads the own-address form only when a box proves it is off the
     // `127.0.0.1` fallback.
     resp.box_networks.insert(
@@ -3556,7 +3554,7 @@ async fn ls_keeps_detail_rows_and_name_surface_clause() {
     );
 }
 
-// --- the VM-backed host's answerer lines (NET-138) ---
+// --- the VM-backed host's answerer lines ---
 
 /// `min ls` on a VM-backed host: the daemon behind the list reports no
 /// answerer of its own (a VM's daemon starts none), so the DNS SERVICE
@@ -3606,7 +3604,7 @@ fn ls_names_the_vm_host_daemon_as_the_zone_answerer() {
     // host's facts held, so the surface the CLI computed prints through —
     // the same `BOX NAMES` line the native host's list carries. No box is
     // listed, so none proves it is off the `127.0.0.1` fallback, and the
-    // row reads the fallback form (T110).
+    // row reads the fallback form.
     assert!(
         holder_ls.contains("BOX NAMES:       <box>.min.internal resolves on this machine"),
         "the VM-host verdict rides the list like a native one: {holder_ls}"
@@ -3806,7 +3804,7 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
         )
         .unwrap();
         let ls = String::from_utf8(out).unwrap();
-        // One proxy verdict per VM (NET-020): beside any verdict the cause
+        // One proxy verdict per VM: beside any verdict the cause
         // is its own HOSTNAME PROXY row, and BOX NAMES does not repeat it.
         assert_eq!(
             ls.matches("HOSTNAME PROXY:").count(),
@@ -3837,7 +3835,7 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
 /// The multi-VM listing keeps one proxy verdict per VM, as the single-VM
 /// one does: the VM whose reply carries a proxy-down sibling gets no
 /// `listening on` row for its reported port, its cause is named exactly
-/// once, on its own `HOSTNAME PROXY` row beside any verdict (NET-020), and
+/// once, on its own `HOSTNAME PROXY` row beside any verdict, and
 /// its surface row never names the down proxy as serving. The other VM's rows are untouched.
 #[test]
 fn ls_across_vms_names_one_proxy_verdict_per_vm() {
@@ -3924,7 +3922,7 @@ fn ls_across_vms_names_one_proxy_verdict_per_vm() {
                 && !default_surface[0].contains("opens through the HTTP proxy at"),
             "the down VM's surface row does not name its proxy as serving:\n{text}"
         );
-        // The surface row names no proxy at all (T110): the HOSTNAME PROXY
+        // The surface row names no proxy at all: the HOSTNAME PROXY
         // row above is where the cause is named.
         assert!(
             !default_surface[0].contains("HTTP proxy"),
@@ -3949,11 +3947,11 @@ fn ls_across_vms_names_one_proxy_verdict_per_vm() {
     }
 }
 
-// --- retired surfaces (NET-109 / NET-110) ---
+// --- retired surfaces ---
 
 /// No build of the daemon carries the retired mTLS reverse proxy, its
 /// client-certificate RPC, or the `ssh-forward` feature that compiled
-/// `direct-tcpip` out (NET-109, NET-110). A client crate cannot reach the
+/// `direct-tcpip` out. A client crate cannot reach the
 /// daemon's build flags from here, so assert on its sources and manifests —
 /// a source scan, the way `minimal`'s own unit tests prove a verb dropped
 /// a surface.
@@ -4048,8 +4046,8 @@ fn retired_surfaces_absent() {
     }
 }
 
-/// `min login` is the GitHub sign-in, the alias for `min auth login`
-/// (NET-109): it takes the same arguments, parses into the same arguments,
+/// `min login` is the GitHub sign-in, the alias for `min auth login`:
+/// it takes the same arguments, parses into the same arguments,
 /// and its help describes the sign-in, not a retired certificate. It is
 /// hidden from `min --help`, which shows `min auth` alone.
 #[test]
@@ -4097,7 +4095,7 @@ fn login_runs_auth_login() {
 
 /// The daemon's `ListSessions` reply no longer carries the mTLS field, and a
 /// reply without it decodes: `min ls` keeps reading the list, and never
-/// prints an mTLS warning again (NET-109). A reply from an older daemon that
+/// prints an mTLS warning again. A reply from an older daemon that
 /// still sends the field decodes too — an unknown field is skipped, so the
 /// version skew never breaks the list.
 #[test]
@@ -4227,7 +4225,7 @@ async fn create_session_with_policy(
     create_session_with(daemon, name, abs_path, network, policy).await
 }
 
-// --- net forward (NET-104/NET-105) ---
+// --- net forward ---
 
 /// The service the forward reaches: a loopback echo server, bound to an
 /// ephemeral port, echoing every accepted connection back byte for byte.
@@ -4287,7 +4285,7 @@ fn global_args_for_task(args: &GlobalArgs) -> GlobalArgs {
     }
 }
 
-/// `min net forward web 8080:3000` answers on `localhost:8080` (NET-104):
+/// `min net forward web 8080:3000` answers on `localhost:8080`:
 /// the session is `host_ip`, so the box shares this process's network
 /// namespace, and the echo server below stands in for the in-box service the
 /// forward reaches. Bytes written to the laptop-side port come back over the
@@ -4336,7 +4334,7 @@ async fn net_forward_relays_over_ssh_channel() {
 }
 
 /// A connection whose box port refuses ends that connection and nothing
-/// else (NET-104): the channel open runs in the connection's own task, so a
+/// else: the channel open runs in the connection's own task, so a
 /// refused dial costs one connection while the listener keeps accepting —
 /// and the very next connection, once the box port has a listener, relays.
 #[tokio::test]
@@ -4414,7 +4412,7 @@ async fn net_forward_survives_a_refused_box_port() {
     echo.abort();
 }
 
-/// The forward closes with its session (NET-105): once `min box rm --force`
+/// The forward closes with its session: once `min box rm --force`
 /// takes the session down, the forward's future ends on its own — the
 /// listener goes with it rather than outliving the session it forwards for.
 #[tokio::test]
@@ -4541,7 +4539,7 @@ async fn net_forward_announces_the_bound_local_port() {
     echo.abort();
 }
 
-// --- task run stdin pipe (gominimal/inbox#746) ---
+// --- task run stdin pipe ---
 
 /// `min task run` must exit once the task exits, even when its stdin is a
 /// pipe whose writer stays open. The old bridge pumped stdin through
@@ -4612,7 +4610,7 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
     .await
     .unwrap();
 
-    // The task runs as its box's entrypoint (T43), on three pipes. This
+    // The task runs as its box's entrypoint, on three pipes. This
     // harness has no packages, so the entrypoint cannot start: the daemon
     // refuses it at the spawn, and the run exits 125. What this test pins is
     // the bridge: the run reached it, the daemon's end came back over it,
@@ -4635,8 +4633,8 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
     );
     let stderr = String::from_utf8_lossy(&stderr);
     // A task box with no requested name takes the derived name
-    // `<project>-<task>`, and a number only when that name is taken
-    // (BOX-211, BCLI-070, BCLI-080). The project is the tempdir's last path
+    // `<project>-<task>`, and a number only when that name is taken.
+    // The project is the tempdir's last path
     // component.
     let root = project.path().to_string_lossy();
     let box_name = boxes::box_name::derived_box_name(
@@ -4663,7 +4661,7 @@ async fn task_run_exits_with_held_open_stdin_pipe() {
     assert_eq!(resp.sessions[0].status, boxes::BoxState::Stopped);
 }
 
-// --- fail closed on an unreachable VM host (#1790) ---
+// --- fail closed on an unreachable VM host ---
 //
 // An own-address activation on a VM-backed host registers its box with the
 // VM host daemon first; under the in-force gate a box with no host row

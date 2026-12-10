@@ -751,8 +751,7 @@ fn sidebar_marks_a_failed_host_unreachable() {
 
 /// A provider whose daemon is another build gets its own group, marked
 /// refused beside its daemon's version, and with the cursor on that group
-/// the detail pane shows the refusal. The other provider keeps its sessions
-/// (gominimal/inbox#1143).
+/// the detail pane shows the refusal. The other provider keeps its sessions.
 #[test]
 fn a_refused_provider_shows_its_refusal() {
     let mut model = fixed_model(vec![host("host", vec![entry(1, Some("api"), "/src/api")])]);
@@ -777,7 +776,7 @@ fn a_refused_provider_shows_its_refusal() {
 }
 
 /// A long daemon version is cut in the refused row, and `refused` still
-/// shows (gominimal/inbox#1143).
+/// shows.
 #[test]
 fn a_refused_provider_with_a_long_version_keeps_its_label() {
     let mut model = fixed_model(vec![host("host", vec![entry(1, Some("api"), "/src/api")])]);

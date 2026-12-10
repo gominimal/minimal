@@ -240,7 +240,7 @@ pub type EntryChoices = Result<(Vec<String>, usize), String>;
 /// counts them (the implicit `default` included), and the index of the one
 /// a start with no entry picks. When that pick is undecided, the first.
 /// The [`crate::sole_startable_entry`], which a start with no entry picks
-/// in place of the implicit `default` (BOX-165), comes first and is the
+/// in place of the implicit `default`, comes first and is the
 /// pick.
 ///
 /// # Errors
@@ -319,7 +319,7 @@ pub enum Msg {
         upload: crate::WorkspaceUpload,
         /// The daemon's package check stepped aside at finalize.
         package_check_skipped: bool,
-        /// The deny-all egress default binds the new box (NET-074).
+        /// The deny-all egress default binds the new box.
         egress_deny_all_default: bool,
         /// The project `minimal.toml`'s legacy-table hints and unknown-field
         /// warnings, for the status line. Nothing printed them over the TUI.
@@ -843,7 +843,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
 /// The status line a create ends with: what the upload did with the tree,
 /// the package check's warning when it stepped aside, and the note `min
 /// session activate` prints when the deny-all egress default binds the new
-/// box (NET-074) — the dashboard has no egress fields, so a bare own-address
+/// box — the dashboard has no egress fields, so a bare own-address
 /// box it creates reaches nothing outside itself until it is re-created with
 /// declared reach.
 fn created_status(
@@ -1401,8 +1401,7 @@ fn show_pending_confirm(model: &mut Model, pending: &mut VecDeque<PendingConfirm
 
 /// The loadout selection of a dashboard create of `entry` in the project at
 /// `root`. The mode of that session entry is read before any loadout, as
-/// `min box start` reads it, so a sealed box reads no default loadout
-/// (BOX-171, BOX-175).
+/// `min box start` reads it, so a sealed box reads no default loadout.
 ///
 /// The load of the project's `minimal.toml` prints nothing. Its legacy-table
 /// hints and unknown-field warnings come back beside the selection, for the
@@ -1628,9 +1627,9 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                     Some(p) => {
                         let sock = p.sock.clone();
                         let box_name = model.entry(&key).and_then(|entry| entry.name.clone());
-                        // The box's row is asked back before the attach
-                        // (NET-138), and the pair it was registered with is
-                        // read, with the box id beside it (#1116): a Delete
+                        // The box's row is asked back before the attach,
+                        // and the pair it was registered with is
+                        // read, with the box id beside it: a Delete
                         // at the shell-exit prompt leaves no record to read
                         // them from after.
                         let record = match box_name {
@@ -1642,7 +1641,7 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                             None => Ok(None),
                         };
                         // A VM host that cannot be reached fails the attach
-                        // closed (#1790), with the CLI's message.
+                        // closed, with the CLI's message.
                         let box_row = match box_row {
                             Ok(box_row) => box_row,
                             Err(error) => {
@@ -1659,7 +1658,7 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                             &mut model,
                         );
                         // The in-VM daemon refused the attach because the VM
-                        // host released the box's row (NET-138), read as the
+                        // host released the box's row, read as the
                         // interactive attach reads it: only when the host
                         // holds no row of the box's own. Otherwise 253 is
                         // the shell's own status.
@@ -1998,7 +1997,7 @@ async fn exec_effect(
 ///
 /// On a VM-backed daemon the attach subscribes to `box_name`'s pending asks
 /// on the VM host daemon and answers them the way `min session attach`
-/// does (NET-045); the dash's list view never subscribes, so only an attach
+/// does; the dash's list view never subscribes, so only an attach
 /// counts as an attached client.
 ///
 /// Returns the status the attach ended with, or `None` when it did not run.
@@ -2045,7 +2044,7 @@ fn attach_and_resume(
 }
 
 /// The dashboard's status line after the in-VM daemon refused an attach
-/// because the VM host released the box's row (NET-138). The dashboard asks
+/// because the VM host released the box's row. The dashboard asks
 /// for the row back before every attach, so attaching again asks for it.
 const ROW_ENDED_DASH_STATUS: &str = "error: the VM host released this box's network addresses. \
      Attach again to ask for them back";
@@ -2185,7 +2184,7 @@ mod tests {
         );
     }
 
-    /// #3529: a box created from `min dash` in a project with a top-level
+    /// A box created from `min dash` in a project with a top-level
     /// `[session]` table and an unknown task field shows the legacy hint and
     /// the unknown-field warning on the status line. The loads of the file
     /// print nothing, so no line lands over the TUI.
@@ -2271,7 +2270,7 @@ mod tests {
         assert_eq!(again.diagnostics, prepared.diagnostics);
     }
 
-    /// #3529: a create from `min dash` in a project whose top-level
+    /// A create from `min dash` in a project whose top-level
     /// `[session]` table sits in a file that the load refuses shows the
     /// legacy hint with the error on the status line. The refused load
     /// returns the hint and prints nothing on stderr, so no line lands over
@@ -3294,7 +3293,7 @@ mod tests {
 
     /// A provider the version gate refused gets its own group, marked
     /// refused with its daemon's build and no sessions, while the providers
-    /// of this build keep theirs (gominimal/inbox#1143).
+    /// of this build keep theirs.
     #[test]
     fn a_refused_provider_shows_beside_the_others() {
         let mut model = model_with(vec![host("host", vec![entry(1, Some("api-staging"))])]);

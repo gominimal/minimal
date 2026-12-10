@@ -1,5 +1,5 @@
-//! `min finalize-install` — the one privileged step for every host need
-//! (NET-122): the user-namespace profile, names, the classifier tree and
+//! `min finalize-install` — the one privileged step for every host need:
+//! the user-namespace profile, names, the classifier tree and
 //! KVM group membership, each probed on this host and carried in one
 //! script only while it is missing.
 
@@ -548,7 +548,7 @@ pub async fn cmd_finalize_install(
 /// for each item the script carried, in the form [`run_report`] gives an
 /// installed item. The script carries every missing item and exits 0 only
 /// when every block ran to its end, so an exit of 0 means each one's step
-/// ran (#3939).
+/// ran.
 pub(crate) fn installed_lines(ran: &Plan) -> String {
     ran.missing()
         .map(|item| format!("  ✓ {}: installed\n", item.label))
@@ -761,9 +761,9 @@ fn other_items_for_this_host(
         }
         let kvm = crate::hosts::open_kvm_device();
         if global.use_minvmd() {
-            // Formerly BEP-047 (gominimal/inbox#1184): the vm-users item is
+            // Formerly BEP-047: the vm-users item is
             // not offered until minvmd starts the VM and gvproxy through
-            // `sudo -n` (T66, #2566). Its drop-in names subcommands minvmd
+            // `sudo -n`. Its drop-in names subcommands minvmd
             // does not have at this head.
             items.push(linux::kvm_item_on_this_host(kvm));
         } else {
@@ -781,8 +781,8 @@ fn other_items_for_this_host(
     items
 }
 
-/// The install facts the host line reads beyond the surface verdict
-/// (NET-018): whether any item of this host's plan other than names is not
+/// The install facts the host line reads beyond the surface verdict:
+/// whether any item of this host's plan other than names is not
 /// done — the items [`other_items_for_this_host`] scopes for this host, the
 /// same ones [`plan_for_this_host`] carries, probed from this host alone (no
 /// daemon read: the names item is the surface verdict the line already
@@ -868,7 +868,7 @@ pub(crate) fn names_item(verdict: crate::resolver::NamesVerdict, port: u16) -> I
 
 /// The names item on this host: its verdict over this host's reads and
 /// the answerer port `min ls` reads — each listed VM's own state from its
-/// VM host daemon's control socket (NET-138), else the daemon's listing.
+/// VM host daemon's control socket, else the daemon's listing.
 /// It never starts a daemon: with none reachable, or none that reports a
 /// port, there is no port to point a script at, and the item says so. The
 /// daemon reads are one bounded attempt ([`DAEMON_READ_DEADLINE`]): a
@@ -1028,7 +1028,7 @@ pub(crate) mod linux {
     };
     use paths::PLACE_REQUEST_SOCKET;
 
-    /// gominimal/inbox#1054: what the classifier block prints when a daemon
+    /// What the classifier block prints when a daemon
     /// was running while the step installed. That daemon read this machine
     /// before the install. A daemon of this release reads it again once it is
     /// placed, but one started by an earlier release does not. No single quote:
@@ -1088,7 +1088,7 @@ pub(crate) mod linux {
     pub(crate) const QUIC443_HELPER_ID: &str = "quic443-helper";
     const QUIC443_HELPER_LABEL: &str = "QUIC block helper";
     /// The root-owned helper minimald runs through `sudo -n` to block UDP
-    /// 443 for a box (BEP-018). Spelled as `QUIC443_HELPER` in
+    /// 443 for a box. Spelled as `QUIC443_HELPER` in
     /// `scripts/install-host-classifier.sh` and `QUIC443_LEAF_HELPER` in
     /// minimald.
     pub(crate) const QUIC443_HELPER_PATH: &str = "/usr/local/lib/minimal/quic443-leaf";
@@ -1436,7 +1436,7 @@ pub(crate) mod linux {
             && facts.copy_current
             && facts.units_enabled != Some(false)
         {
-            // gominimal/inbox#1206: the step is installed, but the running
+            // The step is installed, but the running
             // daemon is outside its leaf, or the placement socket that
             // places each later start is not listening. Each is its own
             // state, and the remedy is only what is missing: the socket
@@ -1820,7 +1820,7 @@ pub(crate) mod linux {
         pub(crate) sudoers_root_owned: bool,
     }
 
-    /// The QUIC block helper item (BEP-018): done when the helper and its
+    /// The QUIC block helper item: done when the helper and its
     /// sudoers drop-in are installed root-owned. Otherwise it names the
     /// helper's path and carries its own block, the classifier step's
     /// helper-only mode, which runs ahead of the classifier step. A
@@ -1861,7 +1861,7 @@ pub(crate) mod linux {
             minimal_dir,
         );
         match step.script {
-            // The wording is the task's diagnostics line (#2607).
+            // The wording is the task's diagnostics line.
             Some(_) => Item {
                 script_before: Some(CLASSIFIER_ID),
                 ..Item::missing(
@@ -2141,7 +2141,7 @@ pub(crate) mod linux {
             .iter()
             .all(|path| std::path::Path::new(path).exists())
                 // The path pair an earlier install left is the placement
-                // that SELinux can stop (gominimal/inbox#1206), so an
+                // that SELinux can stop, so an
                 // install that still carries it is not done.
                 && !std::path::Path::new(LEGACY_PLACE_UNIT_PATH_PATH).exists()
         });
@@ -2945,7 +2945,7 @@ pub(crate) mod linux {
     }
 
     /// [`vm_users_item_over`] this host's reads, for the default VM.
-    // Formerly BEP-047 (gominimal/inbox#1184): not offered until T66 (#2566)
+    // Formerly BEP-047: not offered until T66
     // spawns through `sudo -n`, so no caller exists at this head. T66 adds
     // the caller back.
     #[allow(dead_code)]
@@ -3163,7 +3163,7 @@ mod tests {
         );
     }
 
-    /// #3939: a completed run names each item it installed with a `✓` line,
+    /// A completed run names each item it installed with a `✓` line,
     /// in the form a stopped run gives an installed item, and names none
     /// that was already done.
     #[test]
@@ -3815,7 +3815,7 @@ mod tests {
         assert_eq!(recorded_mask(root), None, "a record without the marker");
     }
 
-    /// BEP-018 (#2607): the QUIC block helper item is done when the helper
+    /// BEP-018: the QUIC block helper item is done when the helper
     /// and its sudoers drop-in are root-owned. Otherwise it names the
     /// helper's path and the step that installs it, the classifier step's
     /// helper-only mode, and a run carries the classifier step once.
@@ -4361,7 +4361,7 @@ mod tests {
         );
     }
 
-    /// #4115: a DNS step that refuses ends its own block and not the
+    /// A DNS step that refuses ends its own block and not the
     /// script. The statements after the failed one in that block do not
     /// run, so no refusal is weakened, and the deny-all egress step after it
     /// still installs, as does the item after that. The script ends with the
@@ -4751,7 +4751,7 @@ mod tests {
         );
         assert_eq!(unitless.state, ItemState::Missing, "{unitless:?}");
         // An unplaced daemon places no box, so its deny-all box runs
-        // unenforced (gominimal/minimal#3067), and so does one after a reboot
+        // unenforced, and so does one after a reboot
         // that loses the tree. Any one missing unit or link lands here, so the
         // sentence says "can".
         let today = unitless.today.as_deref().unwrap();
@@ -4913,7 +4913,7 @@ mod tests {
         );
     }
 
-    /// gominimal/inbox#1206: a step that is installed while the running
+    /// A step that is installed while the running
     /// daemon stands outside its leaf is its own state. The item names the
     /// daemon by its pid, and its step is the step's --place-listener for
     /// the holder of the daemon's socket alone, never the whole install
@@ -5156,7 +5156,7 @@ mod tests {
         }
     }
 
-    /// gominimal/minimal#3305: a run given `--minimal-dir` placed that
+    /// A run given `--minimal-dir` placed that
     /// directory's daemon, so the restart note's two commands carry the same
     /// flag, and a run without one names neither.
     #[test]
@@ -5258,7 +5258,7 @@ mod tests {
             format!(": > {CLASSIFIER_TREE_RECORD}\n"),
             format!("cat > {CLASSIFIER_UNIT_SERVICE_PATH} <<"),
             format!("ExecStart={CLASSIFIER_PROGRAM_PATH} --user 'alice'\n"),
-            // gominimal/inbox#1206: the earlier path pair goes, and the
+            // The earlier path pair goes, and the
             // placement is a socket in /run the daemon connects to.
             "systemctl disable --now minimald-place.path 2>/dev/null || true\n".to_string(),
             format!("rm -f {LEGACY_PLACE_UNIT_PATH_PATH} {LEGACY_PLACE_UNIT_SERVICE_PATH}\n"),
@@ -5303,8 +5303,7 @@ mod tests {
         );
         // The daemon already listening is placed once the units are in,
         // with or without systemd, and a run that found it running says how
-        // to restart it when the socket unit will place the restarted daemon
-        // (gominimal/inbox#1054).
+        // to restart it when the socket unit will place the restarted daemon.
         let (_, after_units) = unit_part
             .split_once("place_units=yes\nfi\n")
             .expect("the unit guard closes");
@@ -5532,7 +5531,7 @@ mod tests {
             "a refused step never reaches the placement: {printed}"
         );
 
-        // gominimal/inbox#1054: the step's --place-listener found the
+        // The step's --place-listener found the
         // running daemon holding its socket, so the run says to restart it.
         let installing = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || \
                           echo \"placed 4242 in the daemon leaf (it holds $4)\"\nexit 0\n";
@@ -5917,7 +5916,7 @@ mod tests {
         assert_eq!(tpm_access_note_over(Some(&missing(KVM_ID, "kvm"))), None);
     }
 
-    /// Formerly BEP-047 (gominimal/inbox#1184): the VM users item creates
+    /// Formerly BEP-047: the VM users item creates
     /// `minimal-vmm` and `minimal-gvproxy`, the host dir at 0710 group
     /// `minimal-vmm`, `vmm/`, the gvproxy, gvproxy config and gate dirs, and
     /// the sudoers drop-in, and reads as done once all of them hold.

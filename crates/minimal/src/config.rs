@@ -60,7 +60,7 @@ fn print_lines(lines: &[String]) {
 
 /// Read the client config and the `[secret-store-rules]` of the user and
 /// the organization client configuration. Each rule the deny set refuses
-/// (BEP-034) is printed on stderr, naming its file, and left out of the
+/// is printed on stderr, naming its file, and left out of the
 /// returned rules. A user rule replaces the fields of an organization rule
 /// for the same item, but keeps the stricter of the two actions, as
 /// [`boxes::client::config::merge_store_rules`] says. A rule that the deny set refuses still sets
@@ -169,7 +169,7 @@ pub fn read_config_parts(
     boxes::client::config::read_config_parts(path).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Check `rules`, read from `path`, against the deny set (BEP-034). Writes
+/// Check `rules`, read from `path`, against the deny set. Writes
 /// each refusal to `out` for the person, logs one debug line naming each
 /// refused rule and why, and returns the rules that pass.
 pub fn refuse_store_rules(rules: StoreRules, path: &Path, out: &mut impl Write) -> StoreRules {
@@ -193,8 +193,7 @@ pub fn refuse_store_rules(rules: StoreRules, path: &Path, out: &mut impl Write) 
 }
 
 /// The user-level client configuration file: `config.toml` in the resolved
-/// config dir. `min secret set` writes store rules here and nowhere else
-/// (BEP-079).
+/// config dir. `min secret set` writes store rules here and nowhere else.
 #[must_use]
 pub fn user_config_path(global: &GlobalArgs) -> PathBuf {
     resolve_minimal_config_dir(global).join("config.toml")
@@ -227,8 +226,8 @@ fn write_target(path: &Path) -> Result<PathBuf, anyhow::Error> {
 /// Where a write to `path` lands, for comparing two paths. A path that does
 /// not exist yet is resolved through its longest existing ancestor, and the
 /// rest is applied part by part: the write creates each missing directory
-/// as a real one, so a missing directory followed by `..` cancels out
-/// (#3983), and a part that exists is resolved before a `..` is applied to
+/// as a real one, so a missing directory followed by `..` cancels out,
+/// and a part that exists is resolved before a `..` is applied to
 /// it, so a symlink followed by `..` goes where the kernel goes. The result
 /// is resolved again, so a symlink that the rest reaches after a `..` counts
 /// as well. A path with no existing ancestor is returned with
@@ -294,7 +293,7 @@ fn write_target_outside_within(
     organization: &Path,
     passes: usize,
 ) -> Result<PathBuf, anyhow::Error> {
-    // The file the shared writer replaces (CFW-010): the end of any chain of
+    // The file the shared writer replaces: the end of any chain of
     // links, a file that does not exist yet included. The snapshot, and so the
     // rollback, name that file and never the link.
     let file = crate::client_file::target_of(path);
@@ -455,9 +454,8 @@ pub fn remove_store_rule(
 }
 
 /// The lines of the `[secret-store-rules.<id>]` section for `rule`, as the
-/// person adds them to a client file that `min` cannot write (CFW-004). A rule
-/// holds the authorities and the injection form of an item and never its value
-/// (CFW-005).
+/// person adds them to a client file that `min` cannot write. A rule
+/// holds the authorities and the injection form of an item and never its value.
 #[must_use]
 pub fn store_rule_lines(id: &str, rule: &boxes::core::bep::StoreRuleConfig) -> Vec<String> {
     let mut rules = toml_edit::Table::new();
@@ -548,7 +546,7 @@ pub fn store_module_hosts() -> Vec<&'static str> {
         .collect()
 }
 
-/// What a store rule or a store reference can never name (BEP-034), over
+/// What a store rule or a store reference can never name, over
 /// the module hosts [`store_module_hosts`] gives. Reading the
 /// configuration and creating a box judge against this one set.
 #[must_use]
@@ -585,7 +583,7 @@ pub fn user_policy_path(global: &GlobalArgs) -> PathBuf {
 pub use boxes::client::config::ORGANIZATION_CONFIG_PATH;
 
 /// Whether the user or the organization client configuration sets
-/// `[secrets] acknowledge_full_breadth_unenrolled = true` (BEP-057).
+/// `[secrets] acknowledge_full_breadth_unenrolled = true`.
 /// A missing file sets nothing. A project file is never read here.
 ///
 /// # Errors
@@ -922,7 +920,7 @@ mod tests {
         );
     }
 
-    // #3983: a path that reaches the organization file through a directory
+    // A path that reaches the organization file through a directory
     // that does not exist yet and `..` is refused. The write creates the
     // missing directory, so the path would land on the organization file.
     // A symlink reached after the `..` counts too, and a missing directory

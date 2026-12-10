@@ -1,11 +1,10 @@
-//! The approval of a credential for a project at box creation (BEP-105 to
-//! BEP-108).
+//! The approval of a credential for a project at box creation.
 //!
 //! A box holds a `[secrets]` credential only in a project the user approved
 //! for it. The approval is a `[credential-rules]` table in the user policy
 //! file and one in the organization configuration. [`approve`] decides each
-//! credential the box would hold (BEP-107), asks once per credential at a
-//! terminal and offers to remember the answer (BEP-108), and refuses
+//! credential the box would hold, asks once per credential at a
+//! terminal and offers to remember the answer, and refuses
 //! otherwise. `--yes` never answers the question.
 
 use std::path::{Path, PathBuf};
@@ -16,7 +15,7 @@ use boxes::credential_rules::{
     decide,
 };
 
-/// Why the command cannot ask the person (BEP-108).
+/// Why the command cannot ask the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CannotAsk {
     /// The command has no terminal.
@@ -27,7 +26,7 @@ pub enum CannotAsk {
     Dashboard,
 }
 
-/// Who asked for a credential, for the question and the refusal (BEP-108).
+/// Who asked for a credential, for the question and the refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Asker {
     /// The layer, loadout or service that asked, in words, such as "the
@@ -43,7 +42,7 @@ pub struct Asker {
 /// Why a creation was refused for a credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialRefusal {
-    /// A table denies the credential (BEP-108). Exit 5.
+    /// A table denies the credential. Exit 5.
     Denied {
         /// The variables of the box that hold the credential.
         variables: Vec<String>,
@@ -52,7 +51,7 @@ pub enum CredentialRefusal {
         /// What denies it, in words.
         by: String,
     },
-    /// The decision is `ask`, and the command cannot ask (BEP-108). Exit 2.
+    /// The decision is `ask`, and the command cannot ask. Exit 2.
     NeedsApproval {
         /// The variables of the box that hold the credential.
         variables: Vec<String>,
@@ -192,7 +191,7 @@ impl std::fmt::Display for CredentialRefusal {
 impl std::error::Error for CredentialRefusal {}
 
 /// The credentials a box with `secrets` would hold, by variable: each grant
-/// at the breadth the box would hold (BEP-107). A narrowed GitHub grant on an
+/// at the breadth the box would hold. A narrowed GitHub grant on an
 /// un-enrolled host is minted `full`, so it is the sign-in's grant, `mode =
 /// "user"` with the scope `github:user-token`.
 #[must_use]
@@ -227,7 +226,7 @@ pub fn credentials(secrets: &SecretGrants) -> Vec<(String, Credential)> {
 }
 
 /// The project at `root`, with the root a rule would name when `root` is a
-/// linked worktree that its repository lists (BEP-107). The list is the one
+/// linked worktree that its repository lists. The list is the one
 /// the repository keeps in its own directory. What the `.git` of `root` says
 /// of itself decides nothing, so a directory cannot claim its way into an
 /// approval.
@@ -278,7 +277,7 @@ fn main_worktree_root(root: &Path) -> Option<PathBuf> {
 /// A function that puts a question to the person and returns the answer.
 pub type Ask<'a> = &'a mut dyn FnMut(&Question) -> anyhow::Result<Answer>;
 
-/// What the person answers at the question (BEP-108).
+/// What the person answers at the question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
     /// Whether the credential is approved for the creation.
@@ -287,7 +286,7 @@ pub struct Answer {
     pub remember: bool,
 }
 
-/// What the question tells the person (BEP-108).
+/// What the question tells the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     /// The question and what an approval lets the box do.
@@ -361,7 +360,7 @@ fn effect(credential: &Credential) -> String {
     }
 }
 
-/// The rule a remembered answer writes (BEP-108): it names the root a rule
+/// The rule a remembered answer writes: it names the root a rule
 /// would name, which is the main worktree's root for a linked worktree.
 #[must_use]
 pub fn remembered_rule(
@@ -382,7 +381,7 @@ pub fn remembered_rule(
 }
 
 /// The lines of `rule` as the person adds them to the user policy file at
-/// `path` (CFW-004). A file that already holds `rules` under
+/// `path`. A file that already holds `rules` under
 /// `[credential-rules]` takes one more entry in that array, and a file that
 /// does not takes the whole table, so pasting never makes a second table.
 #[must_use]
@@ -500,7 +499,7 @@ pub fn write_rule(path: &Path, rule: &CredentialRule) -> Result<(), anyhow::Erro
     client_file::replace(path, doc.to_string().as_bytes()).map_err(anyhow::Error::new)
 }
 
-/// Read the user's and the organization's `[credential-rules]` (BEP-106). A
+/// Read the user's and the organization's `[credential-rules]`. A
 /// missing file has no rules. A project file is never read here.
 ///
 /// # Errors
@@ -529,7 +528,7 @@ pub fn read_tables(
             },
             // An organization file that exists and cannot be read or parsed
             // refuses, so an organization `deny` is never skipped. A missing
-            // file has no rules (BEP-106).
+            // file has no rules.
             Err(e) => anyhow::bail!("{e}"),
         };
     Ok((user, organization))
@@ -583,7 +582,7 @@ pub fn decided_by(source: &Source, tables: &Tables<'_>) -> String {
 }
 
 /// Whether a rule can name the root of `project`: one exact path, with none
-/// of the characters a rule reads as a pattern (BEP-106).
+/// of the characters a rule reads as a pattern.
 #[must_use]
 pub fn rule_can_name(project: &Project) -> bool {
     let root = project.main_root.as_ref().unwrap_or(&project.root);
@@ -591,7 +590,7 @@ pub fn rule_can_name(project: &Project) -> bool {
 }
 
 /// Approve every credential of `secrets` for `project`, or refuse the
-/// creation (BEP-105, BEP-107, BEP-108).
+/// creation.
 ///
 /// Each credential's action comes from [`decide`]. Every credential that a
 /// table denies refuses the creation first, and every `ask` with
@@ -601,7 +600,7 @@ pub fn rule_can_name(project: &Project) -> bool {
 /// rule that asks, no answer is kept, so no rule is offered and none is
 /// written. Otherwise `remember` writes an answer the person chose to keep. A
 /// remembered answer that cannot be saved holds for this creation and is
-/// reported by `unsaved` (BEP-108, CFW-004).
+/// reported by `unsaved`.
 ///
 /// # Errors
 ///
@@ -643,7 +642,7 @@ pub fn approve(
         decided.push((vec![variable], credential, decision));
     }
     let shown_root = project.main_root.as_ref().unwrap_or(&project.root);
-    // A rule can name a root only when it is one exact path (BEP-106).
+    // A rule can name a root only when it is one exact path.
     let nameable = rule_can_name(project);
     let asker_of = |variables: &[String]| -> Asker {
         let mut found = Asker::default();
@@ -776,7 +775,7 @@ pub fn approve(
             let rule = remembered_rule(project, credential, answer.approve);
             if let Err(e) = write_rule(tables.policy_path, &rule) {
                 // The answer holds for this creation, and the lines to add
-                // are reported (BEP-108).
+                // are reported.
                 unsaved(&rule, &e);
             }
         }
@@ -791,7 +790,7 @@ pub fn approve(
     Ok(())
 }
 
-/// Ask at the terminal (BEP-108). "No" comes first, so Enter never approves
+/// Ask at the terminal. "No" comes first, so Enter never approves
 /// and never writes a lasting `allow`. A question with no place to keep an
 /// answer offers two choices. `--yes` is never consulted.
 ///
@@ -834,7 +833,7 @@ fn answer_choices(question: &Question) -> Vec<(&'static str, bool, bool)> {
 }
 
 /// Report a remembered answer that was not saved: the lines to add, on
-/// standard error after the attach ends (CFW-004, CFW-007, CFW-012).
+/// standard error after the attach ends.
 pub fn report_unsaved(policy_path: &Path, rule: &CredentialRule, error: &anyhow::Error) {
     use crate::client_file::{Report, WriteError};
     let write_error = error

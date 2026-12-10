@@ -29,8 +29,8 @@ pub(crate) fn box_announce_label(id: &boxes::SessionId, name: Option<&str>) -> S
 
 /// Resolve a named box to its record and the socket the hand-off runs over:
 /// the target `min session attach`, `min session exec`, `min session run` and
-/// `min net forward` land in when the name alone decides where to look
-/// (NET-058). `verb` leads the one line that says which VM the box was found
+/// `min net forward` land in when the name alone decides where to look.
+/// `verb` leads the one line that says which VM the box was found
 /// on ("Attaching to", "Running in", ...).
 ///
 /// The selected VM's daemon is asked first (`client`, reached over `sock`),
@@ -163,7 +163,7 @@ pub(crate) fn ensure_interactive_attach_tty(stdin_is_tty: bool) -> Result<(), an
 /// chord for that channel. The exec path (`wire` set) sends no keys.
 ///
 /// `host_asks_for` names the box whose pending asks the interactive attach
-/// answers on a VM-backed host (NET-045): the attach subscribes on the VM
+/// answers on a VM-backed host: the attach subscribes on the VM
 /// host daemon's control socket beside `sock` and renders each ask's dialog
 /// while the relay is suspended. `None` on a native host, where the
 /// session's own binding asks, and for every exec channel. The subscription
@@ -214,9 +214,9 @@ pub(crate) async fn box_via_ssh(
         None => None,
     };
     // A VM host that cannot be reached fails the attach or the exec
-    // closed (#1790). One that refuses fails it with its own reason, which
+    // closed. One that refuses fails it with its own reason, which
     // `main` prints before any terminal is taken, so it stays on screen.
-    // One that answers late is a warn line, and the attach goes on (NET-138).
+    // One that answers late is a warn line, and the attach goes on.
     resume_box_row(sock, record.as_ref()).await?;
     // The name hold a `host_ip` session without a row depends on may not
     // have survived a VM host daemon restart; re-make it before the
@@ -229,7 +229,7 @@ pub(crate) async fn box_via_ssh(
         // it, read before the attach: an attach that ends in a daemon-side
         // destroy leaves no record to read them from, and the row is still
         // this client's to withdraw. The id proves a box renamed since its
-        // registration (#1116); it goes only with a pair. A retried attach
+        // registration; it goes only with a pair. A retried attach
         // keeps them: the row comes back under the same id and pair.
         let box_row = match host_asks_for {
             Some(_) => record
@@ -361,7 +361,7 @@ pub(crate) async fn box_via_ssh(
 }
 
 /// The exit status an interactive attach ends with when the in-VM daemon
-/// refused it because the VM host withdrew the box's row (NET-138). The
+/// refused it because the VM host withdrew the box's row. The
 /// daemon sends it only on an interactive attach's channel: an exec
 /// channel (`min session exec`, `min session run`, `min box exec`) ends
 /// the same refusal with 1, and a forward's channel does not open. The
@@ -381,7 +381,7 @@ const _: () = assert!(ROW_ENDED_ATTACH as u32 == minimald_rpc::ATTACH_ROW_ENDED_
 /// ([`ROW_ENDED_ATTACH`]) is not in `min`'s exit table.
 pub(crate) const ROW_ENDED_REFUSED: i32 = 1;
 
-/// Runs an interactive attach with `attach` (NET-138). An attach that ends
+/// Runs an interactive attach with `attach`. An attach that ends
 /// with [`ROW_ENDED_ATTACH`] is read as the in-VM daemon's refusal only
 /// when `row_ended` says the VM host holds no row of the box's own:
 /// otherwise it is the status the box's shell exited with, and `min` exits
@@ -454,7 +454,7 @@ pub(crate) async fn resume_after_row_ended(
 }
 
 /// Why an interactive attach that found its box's row withdrawn could not
-/// get the row back (NET-138). [`RowNotBack::NameHeld`] exits 2, as an
+/// get the row back. [`RowNotBack::NameHeld`] exits 2, as an
 /// operation a held name does not admit does when the message names the
 /// holder. [`RowNotBack::NotBack`] exits 1, as any other refused attach does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,8 +505,8 @@ impl RowNotBack {
 
 impl std::error::Error for RowNotBack {}
 
-/// Where an interactive attach subscribes to its box's pending asks
-/// (NET-045): the VM host daemon's control socket and the box's name, for a
+/// Where an interactive attach subscribes to its box's pending asks:
+/// the VM host daemon's control socket and the box's name, for a
 /// box whose record carries an address pair. Only such a box registered a
 /// row with the VM host daemon, and the subscription reads that row; a
 /// `host_ip` or `none` box has none, so no subscription is attempted and
@@ -527,7 +527,7 @@ fn host_asks_target(
 }
 
 /// Subscribe an interactive attach to its box's pending asks on the VM host
-/// daemon (NET-045), from the target [`host_asks_target`] chose; `None`
+/// daemon, from the target [`host_asks_target`] chose; `None`
 /// attempts nothing. A subscription that was attempted and cannot be made
 /// leaves the attach as it is: the box's asks are then refused at the host
 /// for want of an attached client, and the reason is said here, once.
@@ -548,7 +548,7 @@ fn subscribe_host_asks(
     }
 }
 
-/// The box an interactive attach answers asks for (NET-045): its name, on a
+/// The box an interactive attach answers asks for: its name, on a
 /// VM-backed host only. Whether the attach subscribes for it is decided
 /// from its record ([`host_asks_target`]).
 pub(crate) fn host_asks_box(global: &GlobalArgs, name: Option<&str>) -> Option<String> {
@@ -673,7 +673,7 @@ pub(crate) fn interactive_attach<W: std::io::Write>(
     Ok(code)
 }
 
-// `min box attach [<box>]` (BCLI-068): find the box, refuse what cannot be
+// `min box attach [<box>]`: find the box, refuse what cannot be
 // attached, hand the terminal to the box over ssh, and end with a code a
 // script can read.
 
@@ -988,7 +988,7 @@ fn write_candidates(
 }
 
 /// The verb that attaches: `min box attach`, `min box resume`, or
-/// `min session attach`, which sees only boxes of type session (BCLI-032).
+/// `min session attach`, which sees only boxes of type session.
 /// `min box resume --detach` finds its box as `min box resume` does, and
 /// does not attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1015,7 +1015,7 @@ impl AttachVerb {
     }
 
     /// The type noun whose boxes the verb sees, or `None` for every type.
-    /// A noun covers its own type and the types built on it (BCLI-030).
+    /// A noun covers its own type and the types built on it.
     fn box_type(self) -> Option<&'static str> {
         match self {
             Self::SessionAttach => Some(boxes::SESSION_BOX_TYPE),
@@ -1094,14 +1094,14 @@ pub(crate) fn ensure_box_attach_tty(stdin_is_tty: bool) -> Result<(), BoxAttachR
 }
 
 /// Attaches this terminal to a box: the box `args.target` names, else the
-/// current project's box with a terminal (BCLI-068). Ends with the code
+/// current project's box with a terminal. Ends with the code
 /// the attach ended with: 0 for a detach or an entrypoint that exited, 254
 /// after one line that names why the daemon ended the attach.
 pub async fn cmd_box_attach(global: &GlobalArgs, args: BoxAttachArgs) -> Result<(), anyhow::Error> {
     let stdin_is_tty = std::io::stdin().is_terminal();
     ensure_box_attach_tty(stdin_is_tty)?;
     if let Some(exec_id) = args.exec.as_deref() {
-        // clap refuses `--exec` without a box (BCLI-068), so this holds.
+        // clap refuses `--exec` without a box, so this holds.
         let address = args
             .target
             .as_deref()
@@ -1135,7 +1135,7 @@ pub async fn cmd_box_attach(global: &GlobalArgs, args: BoxAttachArgs) -> Result<
 }
 
 /// `min box resume <box>`: attaches this terminal to the box, which
-/// resumes a stopped or exited box that has a terminal (BCLI-007). A box
+/// resumes a stopped or exited box that has a terminal. A box
 /// in any other state is refused. With `--detach`, the box starts and
 /// nothing attaches ([`resume_detached_command`]).
 pub async fn cmd_box_resume(global: &GlobalArgs, args: BoxResumeArgs) -> Result<(), anyhow::Error> {
@@ -1146,7 +1146,7 @@ pub async fn cmd_box_resume(global: &GlobalArgs, args: BoxResumeArgs) -> Result<
 }
 
 /// `min box resume --detach <box>`: starts a stopped or exited box that
-/// has a terminal, and returns without attaching (BCLI-007). It needs no
+/// has a terminal, and returns without attaching. It needs no
 /// terminal. A box that runs already is left as it is. The box is found
 /// and refused as `min box resume` finds and refuses it.
 async fn resume_detached_command(global: &GlobalArgs, address: &str) -> Result<(), anyhow::Error> {
@@ -1191,7 +1191,7 @@ async fn resume_detached_command(global: &GlobalArgs, address: &str) -> Result<(
 }
 
 /// Ends `min box resume --detach` of the box `id`, which the address
-/// `target` resolved to, on the daemon's `answer` (BCLI-007). Writes one
+/// `target` resolved to, on the daemon's `answer`. Writes one
 /// line to `out` when the box runs. A refusal returns as a
 /// [`minimald_rpc::ResumeRefusal`], and the process exits with the code it
 /// carries.
@@ -1227,7 +1227,7 @@ pub(crate) fn finish_resume_detached(
 }
 
 /// `min session attach [<box>]`: `min box attach` that sees only boxes of
-/// type session (BCLI-032).
+/// type session.
 pub async fn cmd_session_attach(
     global: &GlobalArgs,
     target: Option<&str>,
@@ -1252,7 +1252,7 @@ async fn attach_command(
         }
     };
     // The command's own project root: exports are copied only when it is
-    // the box's (BOX-199). With none, nothing is copied.
+    // the box's. With none, nothing is copied.
     let here = match &scope {
         Some(scope) => Some(scope.clone()),
         None => crate::attach::cwd_host_path(global)
@@ -1298,7 +1298,7 @@ async fn attach_command(
     Err(Handoff::Exit(ending.code).into())
 }
 
-/// The hosts a named attach of `verb` looks on (NET-058). For a name or an
+/// The hosts a named attach of `verb` looks on. For a name or an
 /// id with no `--vm`, the selected VM's daemon is asked first, and its
 /// answer is gated on the daemon's build. A name that a second VM also
 /// holds is refused as ambiguous. When the selected VM does not know the
@@ -1389,7 +1389,7 @@ pub(crate) fn vm_announcement(verb: AttachVerb, label: &str, vm: &str) -> String
 }
 
 /// What the box's records say of an exec id that `min box attach --exec`
-/// names, in the order its refusals are checked (BCLI-068).
+/// names, in the order its refusals are checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecFound {
     /// The box has no exec of that id, live or ended.
@@ -1403,7 +1403,7 @@ pub(crate) enum ExecFound {
 }
 
 /// Classifies the exec `exec_id` of a box. The host's `live_execs`
-/// (BOX-159) decide whether the exec runs and whether it holds a PTY. For
+/// decide whether the exec runs and whether it holds a PTY. For
 /// an id the host does not list, `events` is read only when the caller
 /// passes it. A started exec has then ended, and an id with no start was
 /// never an exec of this box.
@@ -1484,7 +1484,7 @@ async fn read_kept_events(
 /// The box and the exec `min box attach <box> --exec <id>` attaches to.
 /// The box resolves as every `min box` verb resolves an address. The exec
 /// is refused when the box has no exec of that id, then when it ended,
-/// then when it has no terminal (BCLI-068).
+/// then when it has no terminal.
 pub(crate) async fn box_attach_exec_target(
     hosts: Vec<crate::cmd::list::LocalHost>,
     address: &str,
@@ -1648,7 +1648,7 @@ pub(crate) fn exec_attach_ending(
 /// The `ssh -tt` command that attaches this terminal to the terminal exec
 /// `exec_id` in box `id` on the daemon at `sock`. It sends the session keys
 /// from `config_dir`, as the box attach does, so the detach keys end the
-/// attach and leave the exec running (BCLI-068).
+/// attach and leave the exec running.
 ///
 /// # Errors
 ///
@@ -1782,7 +1782,7 @@ where
     };
     // BOX-185: an attach that saw the box end copies its declared exports,
     // whatever code the entrypoint ended with. A detach leaves the box
-    // running, and copies nothing (BOX-186). An entrypoint's own nonzero
+    // running, and copies nothing. An entrypoint's own nonzero
     // code is not read above, so the box is read here for the copy only.
     // A box that still runs then waits for the settle bound only when it
     // declares an export, so a shell that a person leaves with a nonzero
@@ -1801,8 +1801,8 @@ where
         _ => after.clone(),
     };
     // The outcomes of the copy, and whether the box's entrypoint exited 0
-    // by itself. A skipped export then turns the attach's 0 into 125
-    // (BOX-193). A stop and any other code stand (BOX-194).
+    // by itself. A skipped export then turns the attach's 0 into 125.
+    // A stop and any other code stand.
     let mut copied = None;
     if let BoxAfterAttach::Listed(entry) = &ended
         && matches!(entry.state.as_str(), "stopped" | "exited")
@@ -1858,12 +1858,12 @@ where
     }
 }
 
-/// What the attach knew of the box's ends before it started (BOX-204).
+/// What the attach knew of the box's ends before it started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndsBefore {
     /// The box ran, so any end it reaches is a new end. The count is how
     /// many times it had ended, `None` when the host did not give it. A
-    /// restart while the attach runs raises it (BCLI-068).
+    /// restart while the attach runs raises it.
     Running(Option<u64>),
     /// The box was stopped or exited, and had ended this many times.
     Ended(u64),
@@ -1899,7 +1899,7 @@ async fn box_end_count(target: &BoxAttachTarget) -> Option<u64> {
 }
 
 /// The ends on the record of a box after its attach ended, as its `exited`
-/// events give them (BCLI-068).
+/// events give them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EndsAfter {
     /// How many times the box ended: the count of its `exited` events.
@@ -1985,7 +1985,7 @@ async fn box_ends_settled(
 }
 
 /// Whether a box that runs after its attach ended was restarted while the
-/// attach ran (BCLI-068).
+/// attach ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxRestart {
     /// The box's count of ends rose while the attach ran.
@@ -2000,8 +2000,7 @@ pub(crate) enum BoxRestart {
 
 /// Whether a box that the attach knew as `before` was restarted while the
 /// attach ran: its count of ends rose from `before` to `after`. A count
-/// that was not read, before or after, gives [`BoxRestart::Unread`]
-/// (BCLI-068).
+/// that was not read, before or after, gives [`BoxRestart::Unread`].
 pub(crate) fn ends_show_restart(before: EndsBefore, after: Option<u64>) -> BoxRestart {
     match (before, after) {
         (EndsBefore::Running(Some(before)), Some(after)) if after > before => BoxRestart::Restarted,
@@ -2015,8 +2014,7 @@ pub(crate) fn ends_show_restart(before: EndsBefore, after: Option<u64>) -> BoxRe
 /// Whether a box that the attach knew as `before`, and that reads
 /// `stopped` now, was stopped by a restart that has not started it yet: its
 /// count of ends rose to `after`, and its last end names the restart. Any
-/// other read is a stop, since the record says the box was stopped
-/// (BCLI-068).
+/// other read is a stop, since the record says the box was stopped.
 pub(crate) fn stop_shows_restart(before: EndsBefore, after: Option<EndsAfter>) -> BoxRestart {
     match (before, after) {
         (EndsBefore::Running(Some(before)), Some(after))
@@ -2033,7 +2031,7 @@ pub(crate) fn stop_shows_restart(before: EndsBefore, after: Option<EndsAfter>) -
 /// read `after` lists as running, the count of ends decides, from `before`
 /// the attach to `ends_after` it, as [`ends_show_restart`] says. Against a
 /// box that it lists as stopped, the last end decides, as
-/// [`stop_shows_restart`] says (BCLI-068).
+/// [`stop_shows_restart`] says.
 pub(crate) fn attach_restart(
     code: i32,
     after: &BoxAfterAttach,
@@ -2059,7 +2057,7 @@ pub(crate) fn attach_restart(
 /// or reads `stopped`. A box that was `restarted` ends with 254 and a line
 /// that names the restart, not another terminal or a stop. A running box
 /// whose count of ends was not read ends with 254 and the line for a host
-/// that ended the attach, since nothing says why (BCLI-068).
+/// that ended the attach, since nothing says why.
 pub(crate) fn box_attach_ending(
     target: &BoxAttachTarget,
     code: i32,
@@ -2091,8 +2089,7 @@ pub(crate) fn box_attach_ending(
 /// Whether a box that the attach knew as `before` ended again, when the
 /// host now gives `after` ends. A box that ran counts as ended again. A
 /// count that is not read, before or after, counts as no new end. Then the
-/// attach copies nothing, and a later `min box wait` can copy that end
-/// (BOX-204).
+/// attach copies nothing, and a later `min box wait` can copy that end.
 pub(crate) fn ends_show_new_end(before: EndsBefore, after: Option<u64>) -> bool {
     match before {
         EndsBefore::Running(_) => true,
@@ -2130,13 +2127,13 @@ async fn ended_again(target: &BoxAttachTarget, before: EndsBefore) -> bool {
 /// The box an attach of `verb` goes to, among the boxes the verb sees. A
 /// named box is resolved as every `min box` verb resolves an address. A
 /// running box with no terminal is refused, and so is a stopped or exited
-/// one, with the command that starts it again (BCLI-009). With no box
+/// one, with the command that starts it again. With no box
 /// named, the current project's running box with a terminal is the one,
 /// else its only stopped or exited box with a terminal. Every host must
 /// answer that lookup. `min box resume` of a named box that is not stopped
 /// or exited is refused before the box's terminal checks. A stopped or
 /// exited box with a terminal resumes in the attach, so it is refused here
-/// when a running box on its host holds its name (BCLI-007). That check
+/// when a running box on its host holds its name. That check
 /// comes after the box's terminal checks, as the host checks. The caller's
 /// terminal is checked before this lookup ([`attach_on_hosts`]).
 pub(crate) async fn attach_target(
@@ -2281,7 +2278,7 @@ pub(crate) async fn attach_target(
 }
 
 /// The refusal for a resume of `target`, in `state`, whose name a running
-/// box on the same host holds (BCLI-007). Boxes of every type hold names,
+/// box on the same host holds. Boxes of every type hold names,
 /// so `listings` is every box each host listed. `None` for a box that is
 /// not stopped or exited, a box with no name, and a name nobody holds.
 /// The hint names the resume `verb` makes.
@@ -2608,7 +2605,7 @@ mod tests {
 
     /// A host-side ask stand: the real VM host daemon's control server and
     /// guest door over a real registry, in a host dir the CLI resolves
-    /// the control socket in (NET-045).
+    /// the control socket in.
     struct AskStand {
         _dir: tempfile::TempDir,
         global: GlobalArgs,
@@ -2750,7 +2747,7 @@ mod tests {
 
     const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-    /// An ask create stands on a VM-backed host (NET-045): T94's refusal is
+    /// An ask create stands on a VM-backed host: T94's refusal is
     /// gone, and the registration hands the host row the ask stance — as it
     /// does allow and deny — so the host holds the stance the human is
     /// asked under.

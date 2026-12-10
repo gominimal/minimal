@@ -157,7 +157,7 @@ pub async fn config(w: &mut BundleWriter, paths: &DiagPaths) -> Result<(), anyho
     }
 
     // The retired reverse proxy's client certificate, key and CA are not
-    // collected, and their absence is not recorded either (NET-109).
+    // collected, and their absence is not recorded either.
 
     // Mesh enrolment holds only a host:port endpoint. No-follow like every
     // other content read: it ships verbatim, so a symlink here would
@@ -372,11 +372,11 @@ async fn logs_with_audit(
     // the VMM's hvc0 console capture — kernel prints and the guest pid-1's
     // stdout, the only evidence when the guest wedges before (or its
     // transport dies after) the daemon is reachable. zone.json: the VM
-    // host daemon's zone-table dump (NET-138) — the table its answerer
+    // host daemon's zone-table dump — the table its answerer
     // answered from, written at start and on every change — so a bundle
     // holds the table the answers were given by, not only its name in the
     // dir listing. bep.log: the Box Egress Proxy's stdout and stderr, which
-    // the VM host daemon starts beside gvproxy and writes here (BEP-015).
+    // the VM host daemon starts beside gvproxy and writes here.
     // Absent the same way a log that never appeared is: a host dir with
     // no daemon (or a daemon predating the dump, or a host the proxy does
     // not run on) records absence, not an error.
@@ -461,8 +461,8 @@ async fn bep_audit(w: &mut BundleWriter, dir: Option<&Path>, tail_bytes: u64) {
     }
 }
 
-/// The host-side telemetry spool: the CLI's and minvmd's records (spec 25
-/// TEL-044). One directory is read, [`spool_dir`] resolved from `min bug`'s
+/// The host-side telemetry spool: the CLI's and minvmd's records.
+/// One directory is read, [`spool_dir`] resolved from `min bug`'s
 /// own environment and state directory: its `MINIMAL_OTEL_SPOOL_DIR` when
 /// set, else `<state>/telemetry/spool`. A producer picks its directory from
 /// its own environment, so a minvmd or CLI whose `MINIMAL_OTEL_SPOOL_DIR`
@@ -535,12 +535,12 @@ async fn spool_in(
 // ── host/telemetry.json ──────────────────────────────────────────────────────
 
 /// What telemetry was set to in the `min bug` process's environment when the
-/// bundle was collected (spec 25 TEL-051): the switch and the variable that
+/// bundle was collected: the switch and the variable that
 /// decided it, each signal's exporter, each endpoint as its origin only (the
 /// TEL-040 form), the spool, and the trace id of the newest `cmd` span the
 /// CLI spooled. This is the CLI's state as the shell running `min bug` sets
 /// it, not the whole host's: a daemon or minvmd keeps the switches it was
-/// started with (TEL-009), so it can export while this says off, or the
+/// started with, so it can export while this says off, or the
 /// reverse; [`Self::source`] says so in the file. Nothing here is a
 /// credential: no header, no endpoint path or query.
 #[derive(Debug, Serialize)]
@@ -573,7 +573,7 @@ pub struct SignalState {
     /// The signal's exporter variable is `none`.
     pub exporter_none: bool,
     /// The endpoint's `scheme://host[:port]`, never its userinfo, path,
-    /// query or fragment (TEL-040).
+    /// query or fragment.
     pub endpoint: Option<String>,
     /// The configured endpoint was refused, so the signal is not exported.
     pub refused: bool,
@@ -889,9 +889,9 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 
 /// Host dirs under `<state>/providers`, sorted, plus every named
 /// VM nested in a minvmd instance dir as its own `local-minvmd0/<vm>` entry
-/// (NET-052) — so the bundle lists every VM by name. The default VM keeps the
-/// bare host entry; a named VM's state dir is the per-name subdirectory
-/// (NET-054). Empty when the providers dir doesn't exist (nothing was ever
+/// — so the bundle lists every VM by name. The default VM keeps the
+/// bare host entry; a named VM's state dir is the per-name subdirectory.
+/// Empty when the providers dir doesn't exist (nothing was ever
 /// spawned); any other filesystem error is an `Err` — "no daemon was ever
 /// spawned here" must never be claimed on the strength of an EACCES.
 pub async fn host_dirs(state: &Path) -> Result<Vec<(String, PathBuf)>, std::io::Error> {
@@ -1002,7 +1002,7 @@ pub async fn host_files(w: &mut BundleWriter, name: &str, dir: &Path) -> Result<
     let status_dir = dir.to_path_buf();
     // The entry's VM name, resolved before the move: status.json names the
     // VM this state belongs to alongside its state directory and socket, so
-    // every VM in the bundle is identifiable at a glance (NET-052).
+    // every VM in the bundle is identifiable at a glance.
     let status_vm = vm_of_entry(name);
     let status =
         tokio::task::spawn_blocking(move || host_status(status_vm.as_deref(), &status_dir))
@@ -1177,7 +1177,7 @@ mod tests {
 
     /// The retired reverse proxy's client certificate is not collected: a
     /// bundle has no entry for the client certificate, even when the file is still on disk
-    /// from an older install (NET-109).
+    /// from an older install.
     #[tokio::test]
     async fn diag_collects_no_client_certificate() {
         // Built from parts: `retired_surfaces_absent` scans this file for
@@ -1681,7 +1681,7 @@ mod tests {
     }
 
     /// The host bundle carries the CLI's and minvmd's spool records
-    /// (spec 25 TEL-044) as the newest `*.jsonl` files under
+    /// as the newest `*.jsonl` files under
     /// `telemetry/spool/`, and nothing else from that directory.
     #[tokio::test]
     async fn bundle_carries_the_host_telemetry_spool() {
@@ -1864,7 +1864,7 @@ mod tests {
         std::fs::create_dir_all(&spool_dir).unwrap();
         let name = format!("minvmd-{}-1700000000000.jsonl", producer.id());
         // Right after the spawn, the kernel may not show the child's own
-        // environment yet (#3979), and the scrub learns the value from it.
+        // environment yet, and the scrub learns the value from it.
         // A real producer writes its spool file only once it runs, so wait,
         // bounded, until the producer's header is visible.
         let shown_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2036,7 +2036,7 @@ mod tests {
         Box::pin(crate::diag::cmd_bug(&global, args)).await.unwrap();
     }
 
-    /// Plan T18 (spec 25 TEL-044, TEL-051): `min bug` run with telemetry on
+    /// `min bug` run with telemetry on
     /// carries the spool, names the telemetry settings without their values,
     /// and lets no secret through. The collection runs in a child process
     /// whose real environment holds the settings (an endpoint with
