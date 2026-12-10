@@ -372,9 +372,9 @@ gh workflow run promote.yml -f target=preview -f version=X.Y.Z
 - Before you stage a version for `preview`, check that the install commands
   in `docs/guide/install.md`, `docs/guide/getting-started.md` and
   `docs/guide/upgrade-from-0-7.md` on its line use `preview`. The docs site
-  builds the `preview` docs from the commit that `preview` points at, so a
-  line cut before the guides named `preview` puts `stable` install commands
-  on the `preview` docs. Backport the guide change to the line first. For a
+  builds the `preview` docs from the commit that `preview` points at. On a
+  line cut before the guides named `preview`, those docs show `stable`
+  install commands. Backport the guide change to the line first. For a
   version already staged without it, promote the version first, then run
   `docs-hotfix.yml` with `channel=preview` and a line commit that has the
   change. Every promotion rebuilds the docs from the channel pointers, so a
@@ -1030,14 +1030,14 @@ The `publish` job runs one at a time across `stable` and `preview`, so two
 promotions cannot both read the old Latest release and both set the badge.
 GitHub keeps one waiting `publish` job, and a third promotion cancels it. That
 run then shows `publish` cancelled and `bump-line` and `report-release`
-skipped: the channel has moved, but those three jobs did not run.
-`#releases` gets a cancelled promotion, or for a `stable` rollback a failed
-rollback, and its detail says how to finish. Use **Re-run failed jobs** on that run: it re-runs
+skipped: the channel moved, but those three jobs did not run. `#releases` gets
+a cancelled promotion, or for a `stable` rollback a failed rollback, and its
+detail says how to finish. Use **Re-run failed jobs** on that run: it re-runs
 the cancelled `publish` job and the jobs that need it. When the release is
-still a draft, the rerun publishes it. When the release is already public, as
-after a rollback or for a version that another channel already carries, the
-rerun leaves the release as it is, and the next-patch and release-ops jobs
-change nothing that they find done.
+still a draft, the rerun publishes it. A release can already be public, after a
+rollback or when another channel has the version. Then the rerun leaves the
+release as it is, and the next-patch and release-ops jobs change nothing that
+they find done.
 
 **Report to release-ops.** After a real `stable` or `preview` promotion, the
 `report-release` job sends a `release-promoted` `repository_dispatch` to
