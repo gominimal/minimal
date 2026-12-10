@@ -29262,7 +29262,8 @@ async fn export_follows_links_only_inside_its_tree_and_never_into_git() {
          Export site/sub/link was not copied: it leads into a git folder.\n\
          Export lk was not copied: a link in it leads outside it.\n\
          Export up was not copied: it leads to a folder that holds it.\n\
-         Export abs was not copied: it leads outside the box's copy of the project.\n"
+         Export abs was not copied: it leads outside the box's copy of the project.\n\
+         \x20 copied ok\n"
     );
 }
 

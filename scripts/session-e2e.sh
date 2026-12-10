@@ -7593,9 +7593,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   tn_pid=$!
   tn_name=""
   for _ in $(seq 1 120); do
-    tn_name="$(grep -o 'Running task e2e-sleep in box [^ .]*' "$WORK/task-term.err" 2>/dev/null \
+    tn_name="$(grep -o 'Running e2e-sleep in box [^ .]*' "$WORK/task-term.err" 2>/dev/null \
       | head -n1)"
-    tn_name="${tn_name#Running task e2e-sleep in box }"
+    tn_name="${tn_name#Running e2e-sleep in box }"
     [ -n "$tn_name" ] && break
     sleep 0.5
   done
@@ -15369,8 +15369,8 @@ proof_task_first_connection_finds_its_lane() {
     echo "--- stderr ---"; cat "$WORK/$fc_case.err" 2>/dev/null || true
     fail
   fi
-  fc_box="$(grep -o 'Running task e2e-first-conn in box [^ .]*' "$WORK/$fc_case.err" 2>/dev/null | head -n1)"
-  fc_box="${fc_box#Running task e2e-first-conn in box }"
+  fc_box="$(grep -o 'Running e2e-first-conn in box [^ .]*' "$WORK/$fc_case.err" 2>/dev/null | head -n1)"
+  fc_box="${fc_box#Running e2e-first-conn in box }"
   [ -n "$fc_box" ] && mnl box rm --force "$fc_box" </dev/null >/dev/null 2>&1 || true
   rm -rf "$GRANT_SEED_DIR"; GRANT_SEED_DIR=""
   echo "task first connection proof OK (the task's first command reached the proxy)"
