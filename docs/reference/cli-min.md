@@ -1043,18 +1043,33 @@ Removes a stopped or exited box: its record, its events and its files. The
 command refuses a running box. `--force` stops a running box at once and then
 removes it.
 
-Without `--force`, the command first checks the box's files for changes. In a
-git repository, a change is an uncommitted file or a commit that no remote
-has. Otherwise, it's a file that differs from when the box started. The
-command removes a box with no changes. On a terminal, it asks before it removes
-a box whose files changed or could not be checked. Off a terminal, or with
-`--no-input`, it refuses that box with exit code 2. The message lists the
-work that removing the box deletes, in the same lines a terminal shows above
-the question, and names `--force`. It lists at most 10 files and says how
-many more there are. It escapes control characters in file names. When the
-only work at risk is commits that no remote has, the message says that the
-box has commits not pushed to any remote. When the check fails, the message
-names the path it could not check and the failure.
+Without `--force`, the command first checks the box for work that removing it
+deletes. One kind of work is a file that differs from when the box started.
+In a git repository, another is a commit made in the box that no remote has.
+A commit on a branch that is not checked out or on a detached HEAD counts
+too. A file or a commit that was already there when the box started does not
+count, when the host recorded how the box started. A box with no record of
+how it started counts the uncommitted files that were already there. It also
+counts the commits that were already there and that no remote has. A box from an older
+Minimal has a record of its files but not of its commits. So it counts the
+commits that were already there and that no remote has.
+For either box, the command then asks or refuses, as for work made in the
+box. Where git cannot run, the command reads a box from an older Minimal by
+its files alone. It then does not see a commit that left the files as they
+were. A box whose submodules keep their git folders under `.git/modules`, and
+made commits, reads as one the command cannot check. So does a box whose
+submodules keep their git folders anywhere else in `.git`. A submodule with
+its own `.git` folder holds its commits in files that the command compares,
+so its commits show as changed files. The command removes a box with no such work. On a terminal, it asks
+before it removes a box that has such work, or a box it cannot check. Off a
+terminal, or with `--no-input`, it refuses that box with exit code 2. The
+message lists the work that removing the box deletes, in the same lines a
+terminal shows above the question, and names `--force`. It lists at most 10
+files and says how many more there are, and names up to 10 of the commits by
+their subject. It escapes control characters in file names and subjects. When
+the only work at risk is commits that no remote has, the message says that
+the box has commits not pushed to any remote. When the check fails, the
+message names the path it cannot check and the failure.
 
 ### `box rename`
 
