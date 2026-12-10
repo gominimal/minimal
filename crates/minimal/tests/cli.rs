@@ -3052,8 +3052,8 @@ async fn hold_proxy_port_and_start_retry(
 
 /// NET-020: with the proxy port occupied, `min ls` prints the failure's
 /// reason and remedy on its HOSTNAME PROXY row, and says the daemon recovers
-/// on its own. `min session activate` prints the cause once, on its `names:`
-/// line. Driven through the compiled binary so the assertion is on what the
+/// on its own. `min session start` prints the cause once, on the line
+/// under its result line. Driven through the compiled binary so the assertion is on what the
 /// user actually sees.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -3109,8 +3109,8 @@ async fn listener_failure_reported_with_remedy() {
         ],
     )
     .await;
-    // The cause prints once, on the `names:` line below, and no warning
-    // line of its own repeats it.
+    // The cause prints once, on the line under the result line, and no
+    // warning line of its own repeats it.
     assert!(
         !activate_stderr.contains("warning: the hostname proxy is not serving"),
         "activate prints no separate warning, got: {activate_stderr}"
@@ -3120,11 +3120,13 @@ async fn listener_failure_reported_with_remedy() {
         1,
         "activate names the cause once, got: {activate_stderr}"
     );
-    // NET-020 on the one host line: the cause replaces the resolution half,
-    // so the line never claims a route through a proxy that is not serving.
+    // NET-020 under the result line: the cause replaces the resolution
+    // half, so the line never claims a route through a proxy that is not
+    // serving. Piped, the result line has no mark.
     assert!(
         activate_stderr.contains(&format!(
-            "names: remedy-report.min.internal: the hostname proxy is not serving: {reason}"
+            "Started remedy-report  session · remedy-report.min.internal\n  the hostname proxy \
+             is not serving: {reason}"
         )),
         "the host line must carry the cause in place of the resolution, got: {activate_stderr}"
     );
@@ -3360,12 +3362,12 @@ async fn activate_and_ls_report_native_surface() {
     }
 
     // `min session activate`, at the moment the user is about to rely on the
-    // names — and before the upload and the loadout, so the line is not lost
-    // above a failed activate's output. One host line naming the box
-    // (NET-018): host DNS is opt-in (NET-122), so this host's name routes via
-    // the proxy's port and the line ends with the install clause; the
-    // session start prints no advisory and no part of the privileged script
-    // — and never a prompt. The two old lines are gone.
+    // names. Its result line names the box and its address, and the line
+    // under it says how the name opens (NET-018, NET-142): host DNS is
+    // opt-in (NET-122), so this host's name routes via the proxy's port and
+    // the line ends with the install clause; the session start prints no
+    // advisory and no part of the privileged script — and never a prompt.
+    // The old lines are gone, `names:` among them.
     let project = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(project.path().join(".git")).unwrap();
     std::fs::write(
@@ -3388,19 +3390,22 @@ async fn activate_and_ls_report_native_surface() {
     .await;
     assert!(
         activate_stderr.contains(&format!(
-            "names: native-surface.min.internal opens through the HTTP proxy at \
-             127.0.0.1:{port}; finish setup: min finalize-install"
+            "Started native-surface  session · native-surface.min.internal\n  opens through \
+             the HTTP proxy at 127.0.0.1:{port}; finish setup: min finalize-install\n"
         )),
-        "activate must print the one host line naming the box, the proxy's port and the \
-         install clause, got: {activate_stderr}"
+        "activate must name the box, the proxy's port and the install clause, got: \
+         {activate_stderr}"
     );
     assert_eq!(
         activate_stderr
-            .lines()
-            .filter(|line| line.starts_with("names: "))
+            .matches("opens through the HTTP proxy")
             .count(),
         1,
-        "a default start prints exactly one host line, got: {activate_stderr}"
+        "a default start says how the name opens once, got: {activate_stderr}"
+    );
+    assert!(
+        !activate_stderr.contains("names: "),
+        "no separate names: line prints, got: {activate_stderr}"
     );
     assert!(
         !activate_stderr.contains("on this machine"),
@@ -3464,18 +3469,13 @@ async fn activate_and_ls_report_native_surface() {
     // words the session start's host line ends with, so the two verbs point
     // at the same step while anything is open, and at nothing once done.
     let finished = resolver::host_line(
-        "native-surface",
         &resolver::LiveSurface::Native,
         Some(port),
         resolver::HostInstall::default(),
     );
     assert_eq!(
-        finished,
-        format!(
-            "names: native-surface.min.internal opens at its name on this machine; the HTTP \
-             proxy at 127.0.0.1:{port} opens it too"
-        ),
-        "a finished host's start line carries no clause"
+        finished, None,
+        "a finished native host's start prints its result line alone, with no clause"
     );
 }
 
@@ -3548,11 +3548,11 @@ async fn ls_keeps_detail_rows_and_name_surface_clause() {
     );
     // The same clause the session start's host line ends with.
     let start = resolver::host_line(
-        "web",
         &resolver::LiveSurface::Proxy,
         Some(port),
         resolver::HostInstall::default(),
-    );
+    )
+    .expect("the proxy is the path");
     assert!(
         start.ends_with("; finish setup: min finalize-install"),
         "both verbs end with the same install clause: {start}"

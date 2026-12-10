@@ -1136,6 +1136,18 @@ for row in json.load(sys.stdin):
         print(row["id"])'
 }
 
+# How a started box's name opens on this host (NET-142): the indented line
+# under the start's result line `Started <name>  session · <name>.min.internal`
+# in the stderr file $1, for the box $2, read piped, so with no mark. Prints
+# nothing when the result line is alone: the name opens at its address. A
+# numbered start's `→` steps are not this line.
+start_names_line() {
+  awk -v want="Started $2  " '
+    found { if ($0 ~ /^  / && $0 !~ /^  →/) { sub(/^  /, ""); print } exit }
+    index($0, want) == 1 { found = 1 }
+  ' "$1" 2>/dev/null || true
+}
+
 # The local host that `min host stop` stops: the name `min host list` prints
 # for this lane's daemon. A VM lane runs it in the default VM of the first
 # VM host, and the native lane on the first native host. A second daemon
@@ -9997,8 +10009,11 @@ proof_local_range_reserved_by_privileged_step() {
     fail
   fi
   # The range is present and the box is off the interim, so its ports
-  # answer at its own address: the host line reads the own-address form.
-  if ! grep -qF -- "names: $RANGE_NAME-2.min.internal opens at its name on this machine" "$range2_err"; then
+  # answer at its own address: the result line names the address and no
+  # line under it names the proxy as the path (NET-142).
+  range2_opens="$(start_names_line "$range2_err" "$RANGE_NAME-2")"
+  if ! grep -qF -- "Started $RANGE_NAME-2  session · $RANGE_NAME-2.min.internal" "$range2_err" \
+    || case "$range2_opens" in *"HTTP proxy"*|*"resolves on this machine"*|*"not serving"*) true ;; *) false ;; esac; then
     echo "::error::a session started after the range step does not say its box opens at its name on this machine (the host probe must read present, and the box must be off the 127.0.0.1 interim)"
     echo "--- second activate stderr ---"; cat "$range2_err" 2>/dev/null || true
     fail
@@ -11590,8 +11605,8 @@ proof_box_name_resolves_natively_without_proxy() {
   # The surface the activation reports — printed, not asserted: before the
   # advisory's command runs it is the proxy's surface, and the verdict the
   # command is about to move is the second box's to report (NET-018).
-  bn_surface="$(grep -F -- 'names: ' "$bn_err" 2>/dev/null | head -n1 || true)"
-  echo "activate reported the surface: ${bn_surface:-<none>}"
+  bn_surface="$(start_names_line "$bn_err" "$BN_WEB_NAME")"
+  echo "activate reported the surface: ${bn_surface:-<the address alone>}"
 
   # Polls the pair of records that own a box's address — the finalize lease
   # and the name registration — into bn_box_ip / bn_box_reg, asserting both:
@@ -11877,23 +11892,23 @@ proof_box_name_resolves_natively_without_proxy() {
   # ---- NET-018: the second box's activate reports the verdict -------------
   bn_second_box
   # The box publishes at its own leased address (asserted below), so its
-  # host line reads the own-address form, never the 127.0.0.1 fallback form.
-  bn_api_surface="$(grep -F -- 'opens at its name on this machine' \
+  # result line names the address and no line under it names the proxy or
+  # the 127.0.0.1 fallback form: the name opens at its address (NET-142).
+  bn_api_surface="$(grep -F -- "Started $BN_API_NAME  session · $BN_API_NAME.min.internal" \
     "$bn_api_err" 2>/dev/null | head -n1 || true)"
   if [ -z "$bn_api_surface" ]; then
-    echo "::error::the second box's activate does not say its box opens at its name on this machine (NET-018) — the command ran, so the verdict must have moved"
+    echo "::error::the second box's activate does not name the box and its address on its result line (NET-142)"
     echo "--- activate stderr ---"; cat "$bn_api_err" 2>/dev/null || true
     fail
   fi
-  echo "activate reported the surface (NET-018): $bn_api_surface"
-  # The activate line is the one host line, naming the box (NET-142). That
-  # the hostname proxy still serves beside native DNS (NET-019) is `min
-  # ls`'s to say, on its BOX NAMES row, asserted below.
-  case "$bn_api_surface" in
-    "names: $BN_API_NAME.min.internal opens at its name on this machine"*) ;;
-    *)
-      echo "::error::the second box's activate line is not the one host line naming the box (NET-142)"
-      echo "--- surface line ---"; printf '%s\n' "$bn_api_surface"
+  bn_api_opens="$(start_names_line "$bn_api_err" "$BN_API_NAME")"
+  echo "activate reported the surface (NET-018): $bn_api_surface${bn_api_opens:+ / $bn_api_opens}"
+  # That the hostname proxy still serves beside native DNS (NET-019) is
+  # `min ls`'s to say, on its BOX NAMES row, asserted below.
+  case "$bn_api_opens" in
+    *"HTTP proxy"*|*"resolves on this machine"*|*"not serving"*)
+      echo "::error::the second box's activate does not say its box opens at its name on this machine (NET-018) — the command ran, so the verdict must have moved"
+      echo "--- activate stderr ---"; cat "$bn_api_err" 2>/dev/null || true
       fail
       ;;
   esac
@@ -13552,7 +13567,8 @@ proof_native_names_answer_on_time() {
 #      up pinned to that port (--hostname-proxy-port), and both activate
 #      and `min ls` must say what failed, whose fault it is, and what
 #      clears it — the daemon's bind report, remedy included — once each:
-#      activate on its `names:` line, `min ls` on its HOSTNAME PROXY row.
+#      activate on the line under its result line, `min ls` on its
+#      HOSTNAME PROXY row.
 #   B. Recovery without a restart (NET-021, NET-022). Free the port; the
 #      daemon's own retry loop binds it, `min ls` stops naming the cause and
 #      prints the listening line on the SAME daemon process — asserted
@@ -13883,21 +13899,22 @@ while True:
          fail; }
   recover_sid="$(printf '%s\n' "$recover_sid" | tail -n1 | tr -d '\r')"
 
-  # NET-020: activate prints the cause once, on its `names:` line, in place
-  # of the line's resolution clause. No warning line of its own.
+  # NET-020: activate prints the cause once, on the line under its result
+  # line, in place of how the name opens (NET-142). No warning line of its
+  # own.
   recover_activate_err="$(cat "$WORK/recover-activate.err" 2>/dev/null || true)"
-  recover_names_line="$(grep -F -- 'names: ' "$WORK/recover-activate.err" 2>/dev/null | head -n1 || true)"
+  recover_names_line="$(start_names_line "$WORK/recover-activate.err" e2e-recover)"
   case "$recover_names_line" in
-    "names: "*": the hostname proxy is not serving: "*"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*) ;;
+    "the hostname proxy is not serving: "*"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*) ;;
     *)
-      echo "::error::activate against the held port did not name the reason and the remedy on its names: line (NET-020)"
+      echo "::error::activate against the held port did not name the reason and the remedy on the line under its result line (NET-020)"
       echo "--- activate stderr ---"; cat "$WORK/recover-activate.err" 2>/dev/null || true
       fail
       ;;
   esac
   case "$recover_activate_err" in
     *"warning: the hostname proxy is not serving"*)
-      echo "::error::activate printed the old stderr warning line beside its names: line (NET-020)"
+      echo "::error::activate printed the old stderr warning line beside its result line (NET-020)"
       echo "--- activate stderr ---"; printf '%s\n' "$recover_activate_err"
       fail
       ;;
@@ -14231,10 +14248,10 @@ while True:
 # The hostname proxy comes back by itself once its port frees, end to end
 # (NET-020, NET-021, NET-022). Another program holds the proxy's port before
 # the daemon starts. The box still starts. `min session start` names the
-# cause once, on its `names:` line, and `min ls` names it once. Then the
-# holder exits, and with no restart the box opens by its name through the
-# proxy on the same port. A second activate after the recovery names that
-# port on its `names:` line, as `min ls` does.
+# cause once, on the line under its result line, and `min ls` names it once.
+# Then the holder exits, and with no restart the box opens by its name
+# through the proxy on the same port. A second activate after the recovery
+# names that port on the line under its result line, as `min ls` does.
 #
 # The `min ls` row that names the cause is the HOSTNAME PROXY row on every
 # lane, as NET-020 says. On a VM lane the BOX NAMES row does not repeat the
@@ -14401,11 +14418,11 @@ while True:
   prf_sid="$(printf '%s\n' "$prf_sid" | tail -n1 | tr -d '\r')"
   echo "box: $prf_sid ($prf_name) started while the port was held"
 
-  prf_line="$(grep -F -- 'names: ' "$WORK/prf-activate.err" 2>/dev/null | head -n1 || true)"
+  prf_line="$(start_names_line "$WORK/prf-activate.err" "$prf_name")"
   case "$prf_line" in
-    "names: "*"the hostname proxy is not serving: "*"127.0.0.1:$prf_pin"*) ;;
+    "the hostname proxy is not serving: "*"127.0.0.1:$prf_pin"*) ;;
     *)
-      echo "::error::activate did not name the held port $prf_pin as the cause on its names: line (NET-020)"
+      echo "::error::activate did not name the held port $prf_pin as the cause under its result line (NET-020)"
       echo "--- activate stderr ---"; cat "$WORK/prf-activate.err" 2>/dev/null || true
       prf_restore_env; fail ;;
   esac
@@ -14413,7 +14430,7 @@ while True:
     case "$prf_line" in
       *"holds 127.0.0.1:$prf_pin. It starts serving by itself when the port is free."*) ;;
       *)
-        echo "::error::activate's names: line does not name who holds 127.0.0.1:$prf_pin (NET-021)"
+        echo "::error::activate's line under its result line does not name who holds 127.0.0.1:$prf_pin (NET-021)"
         printf '%s\n' "$prf_line"
         prf_restore_env; fail ;;
     esac
@@ -14582,23 +14599,30 @@ while True:
     echo "daemon pid unchanged ($prf_pid_before): no restart"
   fi
 
-  # A box that starts after the recovery names the recovered port on its
-  # names: line, as `min ls` does.
+  # A box that starts after the recovery names the recovered port on the
+  # line under its result line, as `min ls` does, unless native DNS opens
+  # the name at its address, when the result line is alone (NET-142).
   prf_sid2="$(cd "$PRF_SEED_DIR" && mnl session start --detach --no-input \
     --name "$prf_name2" 2>"$WORK/prf-activate2.err")" \
     || { echo "::error::'min session start' failed after the proxy recovered"
          cat "$WORK/prf-activate2.err" 2>/dev/null || true
          prf_restore_env; fail; }
   prf_sid2="$(printf '%s\n' "$prf_sid2" | tail -n1 | tr -d '\r')"
-  prf_line="$(grep -F -- 'names: ' "$WORK/prf-activate2.err" 2>/dev/null | head -n1 || true)"
+  prf_line="$(start_names_line "$WORK/prf-activate2.err" "$prf_name2")"
   case "$prf_line" in
     *"the hostname proxy is not serving"*)
-      echo "::error::activate after the recovery still names the cause on its names: line (NET-022)"
+      echo "::error::activate after the recovery still names the cause under its result line (NET-022)"
       cat "$WORK/prf-activate2.err" 2>/dev/null || true
       prf_restore_env; fail ;;
-    "names: "*"127.0.0.1:$prf_pin"*) ;;
+    *"127.0.0.1:$prf_pin"*) ;;
+    ""|"finish setup: min finalize-install")
+      grep -qF -- "Started $prf_name2  session · $prf_name2.min.internal" "$WORK/prf-activate2.err" || {
+        echo "::error::activate after the recovery printed no result line naming $prf_name2"
+        cat "$WORK/prf-activate2.err" 2>/dev/null || true
+        prf_restore_env; fail; }
+      ;;
     *)
-      echo "::error::activate after the recovery does not name the proxy on 127.0.0.1:$prf_pin on its names: line"
+      echo "::error::activate after the recovery does not name the proxy on 127.0.0.1:$prf_pin under its result line"
       echo "--- activate stderr ---"; cat "$WORK/prf-activate2.err" 2>/dev/null || true
       prf_restore_env; fail ;;
   esac

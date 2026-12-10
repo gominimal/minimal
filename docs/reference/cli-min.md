@@ -1120,28 +1120,26 @@ min finalize-install [--show [--script | --json]] [--undo]
 
 The installer runs without privilege. Anything on this host that needs root
 is left for this command, which runs it in one `sudo` call. Until it runs,
-the hostname proxy serves box names. The host line that
-`min session start` prints says how the box name opens. While the proxy
-serves the names, the line is
-`names: <box>.min.internal opens through the HTTP proxy at 127.0.0.1:<port>`.
-Once this host resolves the zone natively, the line has one of two forms. The
-first form is for a box with its own reserved local address:
+the hostname proxy serves box names. The result line of a
+`min session start` that does not attach names the box and its address,
+`✓ Started <box>  session · <box>.min.internal`. While the proxy serves the
+names, a dim line under it gives the proxy's port:
 
 ```text
-names: <box>.min.internal opens at its name on this machine; the HTTP proxy at 127.0.0.1:<port> opens it too
+✓ Started <box>  session · <box>.min.internal
+  opens through the HTTP proxy at 127.0.0.1:<port>
 ```
 
-The second form is for a box at the `127.0.0.1` fallback:
-
-```text
-names: <box>.min.internal resolves on this machine; open it through the HTTP proxy at 127.0.0.1:<port>
-```
-
+Once this host resolves the zone natively, a box with its own reserved local
+address opens at its name, and the result line prints alone. A box at the
+`127.0.0.1` fallback gets the line
+`resolves on this machine; open it through the HTTP proxy at 127.0.0.1:<port>`.
 The `BOX NAMES` row of `min ls` states the same words. While any item is not
-done, the line ends with `; finish setup: min finalize-install`. When the proxy failed
-to bind, the cause replaces the resolution and the box stays named:
-`names: <box>.min.internal: the hostname proxy is not serving: <cause>`, with
-the same clause after it when it applies. A session
+done, the line under the result line ends with
+`; finish setup: min finalize-install`, or is that step alone. When the proxy
+failed to bind, the cause replaces how the name opens:
+`the hostname proxy is not serving: <cause>`, with the same clause after it
+when it applies. A session
 start never prints or runs the privileged step.
 
 On macOS, a box opens at its name directly once `min finalize-install` has

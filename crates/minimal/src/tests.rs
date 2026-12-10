@@ -5098,6 +5098,7 @@ fn numbered_result(
         reply.name.as_deref(),
         Some("session"),
         Some(&numbered),
+        None,
     )
 }
 
@@ -5229,21 +5230,21 @@ fn unattached_start_ends_with_one_result_line_and_the_id_for_a_script() {
     let id = boxes::SessionId::parse_str("0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b").unwrap();
     let plain = Style::plain();
     assert_eq!(
-        start_result_lines(plain, &id, Some("web"), Some("session"), None),
+        start_result_lines(plain, &id, Some("web"), Some("session"), None, None),
         "Started web  session · web.min.internal\n"
     );
     assert_eq!(
-        start_result_lines(plain, &id, None, Some("session"), None),
+        start_result_lines(plain, &id, None, Some("session"), None, None),
         "Started 0192f3c4  session\n"
     );
     assert_eq!(
-        start_result_lines(plain, &id, Some("web\u{1b}[2J"), None, None),
+        start_result_lines(plain, &id, Some("web\u{1b}[2J"), None, None, None),
         "Started web\\u{1b}[2J  web\\u{1b}[2J.min.internal\n"
     );
     // On a colour terminal: a green mark, the name bold, the detail dim.
     let tty = Style::detect(true, |_| None);
     assert_eq!(
-        start_result_lines(tty, &id, Some("web"), Some("session"), None),
+        start_result_lines(tty, &id, Some("web"), Some("session"), None, None),
         "\x1b[32m✓\x1b[0m Started \x1b[1mweb\x1b[0m  \x1b[2msession · web.min.internal\x1b[0m\n"
     );
     // NO_COLOR keeps the mark and drops the colour.
@@ -5251,8 +5252,58 @@ fn unattached_start_ends_with_one_result_line_and_the_id_for_a_script() {
         (name == "NO_COLOR").then(|| std::ffi::OsString::from("1"))
     });
     assert_eq!(
-        start_result_lines(no_colour, &id, Some("web"), Some("session"), None),
+        start_result_lines(no_colour, &id, Some("web"), Some("session"), None, None),
         "✓ Started web  session · web.min.internal\n"
+    );
+    // NET-142: where the hostname proxy is the path that opens the name, a
+    // dim line under the result line gives its port, and no `names:` line
+    // prints. Where the name opens at its address, the result line is all.
+    let proxy = crate::resolver::host_line(
+        &crate::resolver::LiveSurface::Proxy,
+        Some(7654),
+        crate::resolver::HostInstall::default(),
+    );
+    assert_eq!(
+        start_result_lines(
+            plain,
+            &id,
+            Some("web"),
+            Some("session"),
+            None,
+            proxy.as_deref()
+        ),
+        "Started web  session · web.min.internal\n\
+         \x20 opens through the HTTP proxy at 127.0.0.1:7654; finish setup: min finalize-install\n"
+    );
+    assert_eq!(
+        start_result_lines(
+            tty,
+            &id,
+            Some("web"),
+            Some("session"),
+            None,
+            proxy.as_deref()
+        ),
+        "\x1b[32m✓\x1b[0m Started \x1b[1mweb\x1b[0m  \x1b[2msession · web.min.internal\x1b[0m\n\
+         \x20 \x1b[2mopens through the HTTP proxy at 127.0.0.1:7654; finish setup: min \
+         finalize-install\x1b[0m\n"
+    );
+    let native = crate::resolver::host_line(
+        &crate::resolver::LiveSurface::Native,
+        Some(7654),
+        crate::resolver::HostInstall::default(),
+    );
+    assert_eq!(native, None);
+    assert_eq!(
+        start_result_lines(
+            plain,
+            &id,
+            Some("web"),
+            Some("session"),
+            None,
+            native.as_deref()
+        ),
+        "Started web  session · web.min.internal\n"
     );
     // --detach, piped or not, prints the id.
     assert!(start_prints_id(false, true));
@@ -7586,11 +7637,11 @@ async fn walked_proxy_port_reported_at_start_and_in_ls() {
     // line's `via 127.0.0.1:<port>`, so the two surfaces agree on the
     // address to point at (NET-026 on the activate surface).
     let start = crate::resolver::host_line(
-        "web",
         &crate::resolver::LiveSurface::Proxy,
         Some(NEXT_RUNG),
         crate::resolver::HostInstall::default(),
-    );
+    )
+    .expect("the proxy is the path, so the start names its port");
     let address = format!("127.0.0.1:{NEXT_RUNG}");
     assert!(
         routing("alpha").contains(&address) && start.contains(&address),
@@ -12227,8 +12278,8 @@ fn ls_native_routing_cause_on_proxy_row() {
     assert!(!render(&resp, None).contains("not serving"));
 }
 
-/// NET-020: at activate the daemon's cause rides the one `names:` line, in
-/// place of how to open the box, and no warning line of its own prints
+/// NET-020: at activate the daemon's cause rides the line under the
+/// result line, in place of how to open the box, and no warning line of its own prints
 /// beside it. The line is the only text the activation prints for it, so
 /// the cause appears once.
 #[test]
@@ -12241,17 +12292,15 @@ fn activate_prints_routing_cause_once() {
         crate::resolver::LiveSurface::Native,
     ] {
         let line = crate::resolver::host_line_beside(
-            "web",
             &surface,
             None,
             crate::resolver::HostInstall::default(),
             cause.as_deref(),
             true,
-        );
+        )
+        .expect("the proxy is down");
         assert!(
-            line.contains(&format!(
-                "names: web.min.internal: the hostname proxy is not serving: {reason}"
-            )),
+            line.starts_with(&format!("the hostname proxy is not serving: {reason}")),
             "the cause replaces the resolution clause, got: {line}"
         );
         assert_eq!(line.matches(reason).count(), 1, "once, got: {line}");
@@ -12266,7 +12315,7 @@ fn activate_prints_routing_cause_once() {
     let source = include_str!("cmd/boxes/create.rs");
     assert!(
         !source.contains("warn_if_hostname_routing_down("),
-        "activate prints the cause only on its names: line"
+        "activate prints the cause only on the line under its result line"
     );
 }
 

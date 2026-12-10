@@ -1485,8 +1485,10 @@ pub(crate) fn numbered_line_for_start(
 
 /// The result of a start that does not attach (rule 1 of the output
 /// guide), each line ending in a newline: `✓ Started <name>`, then dim its
-/// Box Type and its address, or why it took a number, with the steps of a
-/// numbered name under it. A box with no name is named by its short id.
+/// Box Type and its address, or why it took a number. Under it, dim, how
+/// the name opens on this host when the address alone does not say it
+/// (`names`, NET-142), then the steps of a numbered name. A box with no
+/// name is named by its short id.
 #[must_use]
 pub(crate) fn start_result_lines(
     style: crate::human_output::Style,
@@ -1494,6 +1496,7 @@ pub(crate) fn start_result_lines(
     name: Option<&str>,
     box_type: Option<&str>,
     numbered: Option<&NumberedName>,
+    names: Option<&str>,
 ) -> String {
     let id = id.to_string();
     let shown = name.unwrap_or_else(|| id.split('-').next().unwrap_or(&id));
@@ -1514,6 +1517,11 @@ pub(crate) fn start_result_lines(
         &detail,
     );
     text.push('\n');
+    if let Some(names) = names {
+        text.push_str("  ");
+        text.push_str(&style.dim(names));
+        text.push('\n');
+    }
     if let Some(numbered) = numbered {
         text.push_str(&style.next_steps(&numbered.steps));
     }
@@ -8392,6 +8400,9 @@ pub(crate) struct ActiveBox {
     pub(crate) control_sock: Option<std::path::PathBuf>,
     /// Why the box took a number, printed with its result.
     pub(crate) numbered_line: Option<NumberedName>,
+    /// How the box's name opens on this host, when its address alone does
+    /// not say it (NET-142): printed dim under the result line.
+    pub(crate) names_line: Option<String>,
     /// The Box Type of the box's spec, which its result line names.
     pub(crate) box_type: Option<String>,
     pub(crate) attach: bool,
@@ -8411,6 +8422,7 @@ impl std::fmt::Debug for ActiveBox {
             .field("network", &self.network)
             .field("control_sock", &self.control_sock)
             .field("numbered_line", &self.numbered_line)
+            .field("names_line", &self.names_line)
             .field("attach", &self.attach)
             .field("project_root", &self.project_root)
             .field("timeout", &self.timeout)
@@ -8432,6 +8444,7 @@ pub(crate) async fn enter_active_box(
         network,
         control_sock,
         numbered_line,
+        names_line,
         box_type,
         attach,
         project_root: _,
@@ -8453,6 +8466,7 @@ pub(crate) async fn enter_active_box(
             box_name.as_deref(),
             box_type.as_deref(),
             numbered_line.as_ref(),
+            names_line.as_deref(),
         ));
     }
 
@@ -9039,7 +9053,7 @@ pub(crate) async fn activate_box(
         request.config.policy.credentialed_upstream.is_some(),
     )
     .await;
-    ActivationStep::ReportStart
+    let names_line = ActivationStep::ReportStart
         .run(async {
             // A box that ends with its run is not reached by its name, so
             // its start prints no registration, answerer or name lines, and
@@ -9055,7 +9069,7 @@ pub(crate) async fn activate_box(
                 ) {
                     tracing::debug!(%error, "the run's network notices did not print");
                 }
-                return Ok(());
+                return Ok(None);
             }
             // The registration's own half of the session-start output (T66): one line
             // naming the VM host daemon the box's row lives on and the switch address
@@ -9081,8 +9095,9 @@ pub(crate) async fn activate_box(
                     )
                 );
             }
-            // NET-020: no warning line of its own. The `names:` line below
-            // carries the cause in place of its resolution clause, once.
+            // NET-020: no warning line of its own. The line under the start's
+            // result line carries the cause in place of its resolution clause,
+            // once.
             // NET-122/NET-123/NET-138: the naming lines, printed once per session
             // start — after the create, and re-surfaced when the daemon reports this
             // session at the 127.0.0.1 interim because its session-start bind
@@ -9187,8 +9202,9 @@ pub(crate) async fn activate_box(
             {
                 eprintln!("{line}");
             }
-            // NET-018: the one host line, naming the box, at the moment the user is
-            // about to rely on the names. Its surface half is decided in the one
+            // NET-018, NET-142: the host line, printed dim under the start's
+            // result line, which names the box and its address. It says how
+            // the name opens when the address alone does not. Its surface half is decided in the one
             // function both verbs share (`resolver`) and its install clause lists
             // this host's missing finalize-install items — names while the surface
             // is not native, the classifier while a native daemon's host says so
@@ -9320,9 +9336,8 @@ pub(crate) async fn activate_box(
                 (serving_proxy_port.is_some() || proxy_cause.is_some())
                     .then_some(crate::resolver::LiveSurface::Proxy)
             };
-            if let Some(surface) = surface {
+            let names_line = if let Some(surface) = surface {
                 let host_install = crate::cmd::finalize_install::host_install_for_this_host(global);
-                let box_name = box_name.as_deref().unwrap_or("-");
                 // T110: the box's ports answer at its own address unless the
                 // daemon put it on the `127.0.0.1` interim. That holds for a
                 // host-address box too: on a VM node before the range lands,
@@ -9331,22 +9346,20 @@ pub(crate) async fn activate_box(
                 let at_own_address = !created.interim_loopback;
                 if proxy_cause.is_some() {
                     tracing::debug!(
-                        surface = "min session activate names: line",
-                        "printed the hostname-routing cause"
+                        surface = "min session start result line",
+                        "named the hostname-routing cause"
                     );
                 }
-                eprintln!(
-                    "{}",
-                    crate::resolver::host_line_beside(
-                        box_name,
-                        &surface,
-                        serving_proxy_port,
-                        host_install,
-                        proxy_cause.as_deref(),
-                        at_own_address,
-                    )
-                );
-            }
+                crate::resolver::host_line_beside(
+                    &surface,
+                    serving_proxy_port,
+                    host_install,
+                    proxy_cause.as_deref(),
+                    at_own_address,
+                )
+            } else {
+                None
+            };
 
             // NET-079: the host's verdict on whether it can decide a host-address
             // box's egress per box, spelled by the daemon — the side that read the
@@ -9387,7 +9400,7 @@ pub(crate) async fn activate_box(
             for line in subnet_notices(&args.egress) {
                 eprintln!("{line}");
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(names_line)
         })
         .await?;
 
@@ -9844,6 +9857,7 @@ pub(crate) async fn activate_box(
         network: request.config.network,
         control_sock,
         numbered_line,
+        names_line,
         box_type: request
             .spec
             .as_ref()
@@ -12775,8 +12789,8 @@ mod tests {
             .find("if ends_with_run {\n                if let Err(error) = write_run_notices(")
             .expect("a run writes the run's notices");
         let returned = report[notices..]
-            .find("return Ok(());")
-            .expect("a run returns after its notices")
+            .find("return Ok(None);")
+            .expect("a run returns after its notices, with no line about its name")
             + notices;
         let line = report
             .find("box_registered_start_line(")
