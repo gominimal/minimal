@@ -1241,10 +1241,21 @@ box that holds it returns to `running`. These terms follow the decision in
     verify: cargo nextest run -p minimal finalize_install_undo_removes_what_the_step_installs
     verify: cargo nextest run -p minimal finalize_install_undo_succeeds_on_a_clean_host
     <!-- event-driven; `--undo` runs the removal script as root, `--undo --show --script` prints it; it removes what the step installed: the user-namespace profile, the classifier tree, the group membership the step added, and on macOS the answerer unit, its program copy and channel, the range unit, its program and the aliases in its reserved range on the loopback (kept, with a note, while any VM is running, since its boxes use them), and the resolver file with its directory when it is empty, on Linux the answerer socket and service units, the program copy and channel, and the routing-domain link; the installer's uninstall names this step while any of those paths exist -->
-  - WHEN the installer completes on a TTY and the host lacks a step THE SYSTEM SHALL show the summary and offer the step with `Finish setup now? This runs one sudo command. [Y/n]`, default yes, and IF the operator declines or no TTY is attached THEN print ``run `min finalize-install` when you're ready``.
+  - WHEN the installer completes on a TTY and the host lacks a step that the step's script installs THE SYSTEM SHALL offer to run `min finalize-install`, with yes as the default.
     tier:   T0
     verify: just test-installer installer_offers_finalize_install_on_a_tty
+  - WHEN the installer offers the step THE SYSTEM SHALL name `min finalize-install --show --script` before the question.
+    tier:   T0
+    verify: just test-installer installer_offers_finalize_install_on_a_tty
+  - IF the operator declines the step THEN THE SYSTEM SHALL name `min finalize-install` as the way to finish later.
+    tier:   T0
     verify: just test-installer installer_prints_the_pointer_when_declined_or_without_tty
+  - WHEN the installer completes without a TTY and the host lacks a step that the step's script installs THE SYSTEM SHALL print the one line that runs that script with sudo, and ask nothing.
+    tier:   T0
+    verify: just test-installer installer_prints_the_pointer_when_declined_or_without_tty
+  - WHEN the installer completes and the only step the host lacks waits on the first daemon THE SYSTEM SHALL name `min finalize-install` as the step to run after the first `min`, and print no question and no sudo command.
+    tier:   T0
+    verify: just test-installer installer_does_not_prompt_on_a_finished_host
     <!-- event-driven; the offer is the installer's one chance to finish the host while the operator is present; the install itself stays unprivileged, so the question names what a yes costs -->
   - WHILE the host needs nothing THE SYSTEM SHALL complete the installer without the offer.
     tier:   T0

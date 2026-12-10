@@ -510,13 +510,14 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile pty_enabled_against_built_in_root_exit3
     verify: cargo nextest run -p minimal pty_enabled_against_built_in_root_refused_by_start_and_box_spec
-  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry setting a run command or no `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. `min box spec` SHALL check an entry against the verb its run command selects: a run where the entry sets one, else a start.
+  - IF an entry's expanded attributes do not fit the verb that creates it, a start's entry setting a run command or no `pty_enabled = true`, or a run's entry setting `pty_enabled = true`, no run command, or `lifetime = "until_stopped"`, THEN THE SYSTEM SHALL refuse it with exit 2 before creating anything, naming the attribute and the layer that set it. `min box spec` SHALL NOT apply this check: it renders the spec of the verb the entry's run command selects, a run where the entry sets one, else a start, whether or not that verb would admit the entry.
     tier:   T0
     verify: cargo nextest run -p minimal start_refuses_entry_with_run_command_exit2_hints_box_run
     verify: cargo nextest run -p minimal start_refuses_entry_without_terminal_exit2
     verify: cargo nextest run -p minimal run_refuses_entry_without_run_command_exit2
     verify: cargo nextest run -p minimal run_refuses_until_stopped_entry_exit2
-    verify: cargo nextest run -p minimal box_spec_refuses_what_the_entry_verb_refuses
+    verify: cargo nextest run -p minimal box_spec_renders_an_entry_its_verb_would_refuse
+    <!-- Karl, 2026-12-09 (#4175): a spec shows what a box would be, so it never refuses with a verb's admission; an unshipped type still gets BOX-063's refusal, as from min box start -->
     verify: cargo nextest run -p minimal dashboard_create_refuses_an_entry_with_a_run_command
 
 - **BOX-062** THE SYSTEM SHALL never let a type constraint add a package, a port, or an egress entry.
@@ -1030,12 +1031,12 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimal git_dir_named_by_a_link_or_a_spaced_path_is_covered
 
-- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
+- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196, BOX-236, BOX-237, BOX-246 or BOX-247 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
   <!-- unwanted; gominimal/arch#180 ruling 4: exit 1 was rejected, because a caller cannot tell it from an entrypoint that exited 1; the architecture's table gives 125 to a failure on `min`'s side of a run-style command, so no new code is added -->
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_exit125_when_task_succeeded
 
-- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
+- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196, BOX-236, BOX-237, BOX-246 or BOX-247 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_keeps_failed_task_exit_code
 
@@ -1049,6 +1050,16 @@ After this ships, a developer on a stock install with no identity plane runs ses
   <!-- unwanted; the source-side half of BOX-192: a task, possibly agent-run, must not copy files from outside its project into the project; `min box cp` reads through the box's file server, which already refuses a path that leaves the served directories -->
   tier:     T0
   verify:   cargo nextest run -p minimal export_source_symlink_out_of_workbench_writes_nothing
+
+- **BOX-246** IF an export's path in the box, or any file or directory inside a directory export, resolves through a symlink to a path at or below a directory in the box's `/workbench` whose name BOX-234 reads as `.git` THEN THE SYSTEM SHALL write nothing for that export, checking every source of the export before it writes any file, print on stderr one line that names the export's path and says it leads into a git folder, and still copy the other exports.
+  <!-- unwanted; gominimal/minimal#4198: BOX-235 leaves out an entry named `.git`, but a link with another name led into the box's `.git` and the native copy wrote its hooks and config onto the host. Checked on the source side, so it holds whether or not the host's copy of the project has the link -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal export_follows_links_only_inside_its_tree_and_never_into_git
+
+- **BOX-247** IF a file or directory inside a directory export resolves through a symlink to a path outside the export's own directory, after links, or an export's path resolves to a directory that holds that path THEN THE SYSTEM SHALL write nothing for that export, checking every source of the export before it writes any file, print on stderr one line that names the export's path and says where the link leads, and still copy the other exports.
+  <!-- unwanted; gominimal/minimal#4198: a link to `..` copied the project into the export. BOX-187 still follows a link that stays inside the export's own directory -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal export_follows_links_only_inside_its_tree_and_never_into_git
 
 
 - **BOX-197** WHEN BOX-193 or BOX-194 sets the exit code of the command that copied THE SYSTEM SHALL keep the entrypoint's own exit code on the box's record, so that a later `min box wait` returns that code.

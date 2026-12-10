@@ -302,8 +302,9 @@ fn print_human(report: &StatusReport) {
         .map(|p| p.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     println!(
-        "running (pid={pid}, uptime={uptime}s, vcpus={}, ram={}MiB)",
-        report.vcpus, report.ram_mib
+        "running (pid={pid}, uptime={uptime}s, vcpus={}, ram={})",
+        report.vcpus,
+        crate::cmd::config::format_ram(report.ram_mib)
     );
     if let Some(m) = &report.metrics {
         println!(

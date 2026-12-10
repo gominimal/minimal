@@ -1510,6 +1510,58 @@ Live execs:
         );
     }
 
+    /// gominimal/minimal#4006: `min box list -o json`, byte for byte, for a
+    /// running session box with its network facts, an exited task box, a
+    /// build box, and an empty listing. A text change must leave these
+    /// bytes as they are.
+    #[test]
+    fn json_output_fixture_box_list() {
+        let mut web = entry(
+            "0199e0a0-0000-7000-8000-000000000001",
+            Some("web"),
+            "session",
+            "running",
+        );
+        web.project_name = Some("proj".to_string());
+        web.entry = Some("dev".to_string());
+        web.network = Some(minimald_rpc::BoxNetworkFacts {
+            loopback_address: Some(std::net::Ipv4Addr::new(127, 0, 64, 7)),
+            egress_posture: Some(minimald_rpc::EgressPosture::DenyAllDefault),
+            at_fallback: Some(false),
+        });
+        web.host_ip_enforcement = Some(boxes::HostIpEnforcement::None);
+        web.last_activity = Some(
+            chrono::DateTime::parse_from_rfc3339("2026-12-02T21:30:05Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        );
+        web.title = Some("vim notes.md".to_string());
+        let web = building(web, "hello");
+        let mut task = entry(
+            "0199e0a0-0000-7000-8000-000000000002",
+            Some("build"),
+            "task",
+            "exited",
+        );
+        task.reason = Some("exit".to_string());
+        task.exit_code = Some(3);
+        let listed = vec![
+            local(web),
+            ListedBox {
+                provider: "local-minvmd".to_string(),
+                host: "local-minvmd0".to_string(),
+                record: task,
+            },
+        ];
+        let mut out = Vec::new();
+        render_box_list_json(&mut out, &listed).unwrap();
+        crate::cmd::output::json_fixtures::assert_fixture("box-list.json", &out);
+
+        let mut out = Vec::new();
+        render_box_list_json(&mut out, &[]).unwrap();
+        crate::cmd::output::json_fixtures::assert_fixture("box-list-empty.json", &out);
+    }
+
     /// BCLI-001, BCLI-051: the listing prints the id, type, name, entry,
     /// state, address, egress and project of each box, from every host, and
     /// `-o wide` adds the parent, provider, host and last activity. `-o json`

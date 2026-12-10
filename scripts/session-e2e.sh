@@ -6017,13 +6017,15 @@ chmod +x "$fi_stubbin/wget"
 
 if (
   # The install itself, into the fresh home: the same command a user runs,
-  # over the stub transport. MINIMAL_BIN pins the prefix the installer and
+  # with -v, over the stub transport. -v keeps the per-component rows the
+  # proofs below read (the switch-binary row): without it the installer
+  # prints only its closing card. MINIMAL_BIN pins the prefix the installer and
   # the daemon's binary probe both resolve (~/.local/bin under the fresh
   # HOME is the default anyway; explicit so a stray env cannot redirect it).
   HOME="$fi_home" MINIMAL_BIN="$fi_home/.local/bin" \
   PATH="$fi_stubbin:$PATH" \
   MINIMAL_OVERRIDE_INSTALLER_BUCKET="$fi_bucket_host" \
-    sh "$ROOT/scripts/install.sh" >"$fi_out" 2>&1 || {
+    sh "$ROOT/scripts/install.sh" -v >"$fi_out" 2>&1 || {
       echo "::error::the fresh install failed"
       echo "--- install output ---"; cat "$fi_out" 2>/dev/null || true
       exit 1
@@ -6638,6 +6640,8 @@ STUB
 
   if (
     # ---- the fresh install --------------------------------------------------
+    # -v keeps the switch-binary row the checks below read; without it the
+    # installer prints only its closing card.
     # The $PATH read below (SC2031) is meant to see the lane's PATH: the
     # loopback-publish proof's subshell swap never reaches this proof, so
     # nothing is lost.
@@ -6645,13 +6649,13 @@ STUB
     HOME="$np_home" MINIMAL_BIN="$np_home/.local/bin" \
       PATH="$np_stubbin:$PATH" \
       MINIMAL_OVERRIDE_INSTALLER_BUCKET="$np_bucket_host" \
-      sh "$ROOT/scripts/install.sh" >"$np_out" 2>&1 || {
+      sh "$ROOT/scripts/install.sh" -v >"$np_out" 2>&1 || {
       echo "::error::the fresh install failed"
       echo "--- install output ---"
       cat "$np_out" 2>/dev/null || true
       exit 1
     }
-    echo "step: sh scripts/install.sh (fresh HOME, mock bucket) → exit 0"
+    echo "step: sh scripts/install.sh -v (fresh HOME, mock bucket) → exit 0"
     if [ "$np_want_switch" -eq 1 ]; then
       grep -qE 'switch-binary +verified +[^ ]*/bin/gvproxy-min' "$np_out" || {
         echo "::error::the install output does not name the switch binary it verified"
@@ -7576,6 +7580,84 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   task_kept_check e2e-stoptask "$WORK/task-stop.err"
   echo "task run box-stop: task container signalled, run exits 0, record kept OK"
 
+  # A task whose command installs no SIGTERM handler ends on the stop's
+  # SIGTERM at once (gominimal/minimal#4174). The task's command is the box's
+  # first process, under a small init: as the first process itself, a
+  # program with no handler ignores SIGTERM, and the stop ran its whole 10 s
+  # grace and ended it with SIGKILL, 137. The stop now returns well inside
+  # the grace, and the run exits 143.
+  tn_env=()
+  # shellcheck disable=SC2031
+  if [ -n "$E2E_NATIVE_SWITCH_DIR" ] && [ "${MINIMAL_BIN:-}" = "$E2E_LANE_MINIMAL_BIN" ]; then
+    tn_env=(env "MINIMAL_BIN=$E2E_NATIVE_SWITCH_DIR")
+  fi
+  # shellcheck disable=SC2086
+  (cd "$TASK_SEED_DIR" \
+    && exec ${tn_env[@]+"${tn_env[@]}"} min ${E2E_MINIMAL_ARGS:-} task run e2e-sleep \
+      >"$WORK/task-term.out" 2>"$WORK/task-term.err") &
+  tn_pid=$!
+  tn_name=""
+  for _ in $(seq 1 120); do
+    tn_name="$(grep -o 'Running task e2e-sleep in box [^ .]*' "$WORK/task-term.err" 2>/dev/null \
+      | head -n1)"
+    tn_name="${tn_name#Running task e2e-sleep in box }"
+    [ -n "$tn_name" ] && break
+    sleep 0.5
+  done
+  if [ -z "$tn_name" ]; then
+    echo "::error::'min task run e2e-sleep' did not name its box"
+    cat "$WORK/task-term.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  # Long enough for the task's sleep to be running.
+  sleep 3
+  t0=$(now_ms)
+  if ! mnl box stop "$tn_name" </dev/null >"$WORK/task-term-stop.out" 2>"$WORK/task-term-stop.err"; then
+    echo "::error::'min box stop $tn_name' failed while the task was running"
+    cat "$WORK/task-term-stop.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  t1=$(now_ms)
+  if [ $((t1 - t0)) -ge 5000 ]; then
+    echo "::error::'min box stop $tn_name' of a task with no SIGTERM handler returned after $((t1 - t0))ms (expected less than 5 s: the task ends on SIGTERM, not on the SIGKILL after the 10 s grace)"
+    cat "$WORK/task-term-stop.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  tn_deadline=$((SECONDS + 60))
+  while kill -0 "$tn_pid" 2>/dev/null && [ "$SECONDS" -lt "$tn_deadline" ]; do
+    sleep 0.5
+  done
+  if kill -0 "$tn_pid" 2>/dev/null; then
+    echo "::error::'min task run e2e-sleep' was still running 60s after 'min box stop $tn_name'"
+    kill "$tn_pid" 2>/dev/null || true
+    wait "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  wait "$tn_pid"
+  rc=$?
+  if [ "$rc" -ne 143 ]; then
+    echo "::error::'min task run e2e-sleep' exited $rc after 'min box stop' (expected 143: ended by SIGTERM)"
+    echo "--- task stderr ---"; cat "$WORK/task-term.err" 2>/dev/null || true
+    fail
+  fi
+  # 143 is the same for a program that SIGTERM ended and for one that exited
+  # 143 itself. The record says which: the stop's signal, and no exit code
+  # (BOX-011, BOX-013).
+  tn_json="$(mnl box show "$tn_name" -o json </dev/null 2>"$WORK/task-term-show.err")" || tn_json=""
+  tn_signal="$(printf '%s' "$tn_json" | jq -r '.signal' 2>/dev/null)"
+  tn_code="$(printf '%s' "$tn_json" | jq -r '.exit_code' 2>/dev/null)"
+  if [ "$tn_signal" != 15 ] || [ "$tn_code" != null ]; then
+    echo "::error::stopped task box $tn_name records signal '${tn_signal:-<none>}' and exit code '${tn_code:-<none>}' (expected signal 15 and no exit code)"
+    echo "--- min box show $tn_name -o json ---"; printf '%s\n' "$tn_json"
+    cat "$WORK/task-term-show.err" 2>/dev/null || true
+    fail
+  fi
+  mnl box rm --force "$tn_name" </dev/null >/dev/null 2>&1 || true
+  echo "task run box-stop: a task with no SIGTERM handler stopped after $((t1 - t0))ms, run exits 143, record holds signal 15 OK"
+
   # The step that ran a declared task inside a running session is gone: the
   # CLI no longer has that verb, and no box verb replaces it yet.
   # gominimal/minimal#3216 tracks the box verb that will bring it back.
@@ -7866,6 +7948,24 @@ bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
 [[tasks.e2e-p-export.file_exports]]
 path = "out/e2e-p.txt"
 
+[tasks.e2e-p-export-git]
+bash = "mkdir -p .git/hooks site/sub && echo evil > .git/hooks/post-checkout && echo page > site/index.html && ln -sfn ../../.git site/sub/link"
+
+[[tasks.e2e-p-export-git.file_exports]]
+path = "site"
+
+[tasks.e2e-p-export-up]
+bash = "mkdir -p lk && echo a > lk/a.txt && ln -sfn .. lk/up"
+
+[[tasks.e2e-p-export-up.file_exports]]
+path = "lk"
+
+[tasks.e2e-p-export-abs]
+bash = "mkdir -p abs && echo a > abs/a.txt && ln -sfn /etc abs/etc"
+
+[[tasks.e2e-p-export-abs.file_exports]]
+path = "abs"
+
 [tasks.e2e-p-timeout]
 timeout = 1
 bash = "sleep 30"
@@ -8025,6 +8125,26 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   [ "$(cat "$TP_DIR/out/e2e-p.txt" 2>/dev/null)" = EXPORTED ] \
     || tp_fail "the file_exports path out/e2e-p.txt did not come back to the project"
   echo "task run parity e2e-p-export: file_exports OK"
+
+  # gominimal/minimal#4198: an export follows a link only inside its own
+  # folder and never into a `.git` folder, on every provider. Each task
+  # exits 0, so its refused export ends the run with 125, names why, and
+  # writes nothing on the host: not the box's git hooks, not a copy of the
+  # project, not the box's /etc. The box's file server may refuse to read
+  # /etc at all, so the last line names the export and no reason.
+  for tp_link in "git:site:it leads into a git folder." \
+    "up:lk:a link in it leads outside it." \
+    "abs:abs:"; do
+    tp_task="e2e-p-export-${tp_link%%:*}"
+    tp_path="${tp_link#*:}"; tp_path="${tp_path%%:*}"
+    rm -rf "${TP_DIR:?}/$tp_path"
+    tp_run "$TP_DIR" "$tp_task"
+    { [ "$tp_rc" = 125 ] \
+      && grep -qF "Export $tp_path was not copied: ${tp_link##*:}" "$WORK/tp.err" \
+      && [ ! -e "$TP_DIR/$tp_path" ]; } \
+      || tp_fail "$tp_task: a link out of the export's folder or into .git was not refused with exit 125, its line, and nothing written at $tp_path"
+    echo "task run parity $tp_task: the export's link refused, nothing written OK"
+  done
 
   printf 'piped-line\n' > "$WORK/tp.in"
   TP_STDIN="$WORK/tp.in"
@@ -15307,6 +15427,43 @@ proof_bep_second_box_needs_no_sign_in() {
   done
   rm -rf "$GRANT_SEED_DIR"; GRANT_SEED_DIR=""
   echo "GitHub grant proof OK (two grant boxes started headless, with no sign-in prompt)"
+  echo "::endgroup::"
+}
+
+# A task's first connection to the Box Egress Proxy (gominimal/minimal#4184):
+# a task's command is its box's first process and starts at the spawn, before
+# a shell would. The launch holds it until the box is wired onto the switch,
+# so the very first connection it opens to the proxy's address is taken, with
+# no retry and no sleep in the box. Before the fix that connection was
+# refused for about the first second. The case needs the live proxy but no
+# GitHub sign-in (bep_live_gate no_sign_in), and runs host_ip with a
+# credentialed upstream, as the brokered-secret task proof below does.
+proof_task_first_connection_finds_its_lane() {
+  echo "::group::a task's first connection reaches the Box Egress Proxy"
+  local fc_case=task_first_connection_finds_its_lane fc_rc fc_box
+  bep_live_gate "$fc_case" no_sign_in || { echo "::endgroup::"; return 0; }
+  GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlfirst.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[tasks.e2e-first-conn]\npackages = ["base", "coreutils"]\n'
+    printf "bash = 'if exec 3<>/dev/tcp/100.64.255.252/8118; then echo LANE_UP; else echo LANE_REFUSED; fi'\n"
+  } > "$GRANT_SEED_DIR/minimal.toml"
+  mkdir "$GRANT_SEED_DIR/.git"
+  (cd "$GRANT_SEED_DIR" && mnl task run --no-input \
+    --network host_ip --credentialed-upstream \
+    e2e-first-conn </dev/null >"$WORK/$fc_case.out" 2>"$WORK/$fc_case.err")
+  fc_rc=$?
+  if [ "$fc_rc" -ne 0 ] || ! grep -q 'LANE_UP' "$WORK/$fc_case.out"; then
+    echo "::error::the task's first connection to the Box Egress Proxy was refused (rc $fc_rc; expected LANE_UP)"
+    echo "--- stdout ---"; cat "$WORK/$fc_case.out" 2>/dev/null || true
+    echo "--- stderr ---"; cat "$WORK/$fc_case.err" 2>/dev/null || true
+    fail
+  fi
+  fc_box="$(grep -o 'Running task e2e-first-conn in box [^ .]*' "$WORK/$fc_case.err" 2>/dev/null | head -n1)"
+  fc_box="${fc_box#Running task e2e-first-conn in box }"
+  [ -n "$fc_box" ] && mnl box rm --force "$fc_box" </dev/null >/dev/null 2>&1 || true
+  rm -rf "$GRANT_SEED_DIR"; GRANT_SEED_DIR=""
+  echo "task first connection proof OK (the task's first command reached the proxy)"
   echo "::endgroup::"
 }
 
@@ -31884,6 +32041,9 @@ STUB
 # install check below and the start-line values alike. A genuinely fresh
 # install has it unset, so drop it (this subshell only, like the
 # installed-pair env swap the drive helper's callers scope before the call).
+# The install runs with -v: the callers read its per-component rows (the
+# image rows and the switch-binary row), which the installer prints with -v
+# only.
 run_mock_bucket_install() {
   local rmi_home="$1" rmi_bucket_host="$2" rmi_stubbin="$3" rmi_out="$4" rmi_label="$5"
   unset XDG_DATA_HOME
@@ -31893,7 +32053,7 @@ run_mock_bucket_install() {
   HOME="$rmi_home" MINIMAL_BIN="$rmi_home/.local/bin" \
     PATH="$rmi_stubbin:$PATH" \
     MINIMAL_OVERRIDE_INSTALLER_BUCKET="$rmi_bucket_host" \
-    sh "$ROOT/scripts/install.sh" >"$rmi_out" 2>&1 || {
+    sh "$ROOT/scripts/install.sh" -v >"$rmi_out" 2>&1 || {
       echo "::error::$rmi_label"
       echo "--- install log ---"; cat "$rmi_out" 2>/dev/null || true
       exit 1
@@ -34742,6 +34902,7 @@ case "${1:-}" in
     proof_macos_box_opens_by_name_and_proxy
     proof_github_only_allowlist
     proof_bep_second_box_needs_no_sign_in
+    proof_task_first_connection_finds_its_lane
     proof_bep_task_run_with_a_brokered_secret
     proof_bep_box_env_holds_sealed_value_only
     proof_bep_git_and_gh_against_private_repo
@@ -34849,6 +35010,7 @@ case "${1:-}" in
     | host_ip_deny_all \
     | daemon_fetch_under_deny_all_host_address_box \
     | bep_second_box_needs_no_sign_in | bep_task_run_with_a_brokered_secret \
+    | task_first_connection_finds_its_lane \
     | bep_box_env_holds_sealed_value_only \
     | bep_git_and_gh_against_private_repo \
     | bep_git_credential_helper_sends_header \
@@ -34932,6 +35094,7 @@ case "${1:-}" in
     echo "         host_ip_deny_all"
     echo "         daemon_fetch_under_deny_all_host_address_box"
     echo "         bep_second_box_needs_no_sign_in bep_task_run_with_a_brokered_secret"
+    echo "         task_first_connection_finds_its_lane"
     echo "         bep_box_env_holds_sealed_value_only"
     echo "         bep_git_and_gh_against_private_repo bep_git_credential_helper_sends_header"
     echo "         bep_first_slice_end_to_end bep_store_reference_end_to_end"

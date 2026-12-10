@@ -3,7 +3,7 @@
 //! because it needs an actual running VMM process.
 //!
 //! Proves, in one boot:
-//! - a `config set --ram-mib` persisted **before** boot is consumed at that
+//! - a `config set --ram` persisted **before** boot is consumed at that
 //!   boot — the running VM's `status --json` reports it (R2.5/R2.6);
 //! - `status --json` on a live VM carries host-visible resource `metrics`
 //!   (numeric CPU / resident / disk-I/O, R9.1).
@@ -91,7 +91,7 @@ fn resource_metrics_and_config_consumed_at_boot() {
     // 1. Persist a distinctive, MMIO-hole-safe RAM that differs from the arch
     //    default (2048 x86_64 / 4096 aarch64), so a running report of 3072 is
     //    unambiguous proof the persisted value — not the default — was used.
-    let set = minvmd(sd, &["config", "set", "--ram-mib", "3072"]);
+    let set = minvmd(sd, &["config", "set", "--ram", "3GB"]);
     assert!(
         set.status.success(),
         "config set failed: {}",

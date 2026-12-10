@@ -19,6 +19,7 @@ pub mod dash;
 pub mod diag;
 pub mod dirs;
 pub mod git_remote;
+pub mod human_output;
 pub mod loadouts;
 pub(crate) mod mint;
 pub mod prompt;

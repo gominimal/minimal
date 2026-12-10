@@ -403,6 +403,7 @@ Subprocess
 subshell
 substring
 subtree
+sudo
 swappable
 syncfs
 syscall
