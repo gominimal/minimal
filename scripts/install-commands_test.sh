@@ -141,7 +141,7 @@ check_telemetry_page_lists_the_origin() {
     want_origin_item "the fields table's origin row" "$_row"
     want_origin_item "the page's text" "$(grep -vE '^\|' "$telemetry_page")"
     if tr '\n' ' ' <"$telemetry_page" |
-        grep -qF 'ends in `/preview/docs`, and the one in the README ends in `/stable/gh`'; then
+        grep -qF "ends in \`/preview/docs\`, and the one in the README ends in \`/stable/gh\`"; then
         ok "the page names the paths of the install page's and the README's install commands (INA-066)"
     else
         bad "the page names the paths of the install page's and the README's install commands (INA-066)"
