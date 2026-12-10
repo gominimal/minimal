@@ -1876,6 +1876,21 @@ impl BoxActor {
                 self.slot_holds_row = false;
                 self.relaunch_row_confirmed = rejoins_row;
             } else {
+                if replace && !entrypoint_run {
+                    // BOX-245: no run exists here. An exec (or a forward)
+                    // needed the box's host, and the box's command on its
+                    // terminal must replace the hook shell first.
+                    tracing::warn!(
+                        box_id = %self.record.id(),
+                        "refused the exec: the box runs a command on its terminal, which must \
+                         replace the hook-launched shell, and the VM host daemon did not \
+                         confirm the box's host-side row stands, so replacing the shell would \
+                         leave the box rowless"
+                    );
+                    return Err(AttachError::SpawnFailed(std::io::Error::other(
+                        CommandBehindHookShell,
+                    )));
+                }
                 if replace {
                     // The hook shell never exits (BOX-015), so a run that
                     // relayed it would wait for a task that never starts.
@@ -1885,11 +1900,6 @@ impl BoxActor {
                          host-side row stands, so replacing the hook-launched shell would \
                          leave the box rowless"
                     );
-                    if !entrypoint_run {
-                        return Err(AttachError::SpawnFailed(std::io::Error::other(
-                            CommandBehindHookShell,
-                        )));
-                    }
                     return Err(AttachError::SpawnFailed(std::io::Error::other(
                         EntrypointBehindHookShell,
                     )));
