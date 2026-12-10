@@ -672,7 +672,13 @@ pub async fn ls_on(
             crate::cmd::BoxListView::Default,
             crate::cmd::home().as_deref(),
             &crate::cmd::ListLook {
-                pools: pool_figures(&listings, global.use_minvmd()),
+                pools: pool_figures(
+                    &listings,
+                    matches!(
+                        client::client_host_kind(global.use_minvmd()),
+                        paths::HostKind::Minvmd
+                    ),
+                ),
                 ..crate::cmd::stdout_look("min ls -o wide")
             },
         )?;

@@ -25482,17 +25482,9 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     expected.push(vec!["base", "project,", "extends", "session"]);
     expected.push(vec!["rust-dev", "project,", "extends", "base"]);
     assert_eq!(rows[1..], expected[..], "{text}");
-    // #4022: a project with its own types gets no hint on how to define one.
-    let typed = cmd::types::type_rows(
-        &mfile::box_types::BoxTypes::from_file(
-            &std::fs::read_to_string(project.path().join(mfile::MFILE_NAME))
-                .unwrap()
-                .parse::<toml::Table>()
-                .unwrap(),
-        )
-        .unwrap(),
-    );
-    assert_eq!(cmd::types::no_project_types_hint(&typed, true), None);
+    // Inside a project the list prints no tip on stderr; how to define a
+    // type is in `min type list --help` (#4022, Karl's proposal).
+    assert_eq!(cmd::types::no_project_types_hint(true), None);
 
     // Outside a project, the list holds the built-in types only.
     let empty = tempfile::tempdir().unwrap();
@@ -25510,18 +25502,12 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         "{text}"
     );
     assert!(!text.contains("project"), "{text}");
-    // #4022: with no project type, stderr says how to define one.
-    let builtin_only = cmd::types::type_rows(&mfile::box_types::BoxTypes::default());
-    assert_eq!(
-        cmd::types::no_project_types_hint(&builtin_only, true),
-        Some(
-            "This project defines no box types. To define one, add a \
-             [box_types.<name>] table to minimal.toml, with extends set to the type it builds on."
-        )
-    );
+    // #4022's how-to moved to `min type list --help` (Karl's proposal):
+    // inside a project the list prints no tip on stderr.
+    assert_eq!(cmd::types::no_project_types_hint(true), None);
     // gominimal/minimal#4006: outside a project, the line says so.
     assert_eq!(
-        cmd::types::no_project_types_hint(&builtin_only, false),
+        cmd::types::no_project_types_hint(false),
         Some(
             "This folder is not in a project, so only the built-in types are listed. \
              Run `min init` to create a minimal.toml here."

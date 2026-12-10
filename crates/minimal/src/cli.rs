@@ -1271,6 +1271,9 @@ pub enum TypeCommand {
     /// The list has the built-in types and each type in the [box_types]
     /// table of minimal.toml. Each row shows where the type comes from and
     /// the type it extends.
+    ///
+    /// To define a type, add a [box_types.<name>] table to minimal.toml,
+    /// with extends set to the type it builds on.
     #[command(visible_alias = "ls")]
     List(TypeListArgs),
     /// Show the defaults and constraints of one Box Type
