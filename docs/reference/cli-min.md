@@ -1088,8 +1088,11 @@ and any other ended box dim. An exit code of 128 plus the number of a
 common signal names that signal: hangup, interrupted, quit, aborted,
 killed, broken pipe or terminated, such as `exited with code 129 (hangup)`
 or `exited with code 143 (terminated)`. Any other code prints as its number. `Disk` is the disk a stopped or exited
-box frees when `min box rm` removes it. `Network` reads as `NETWORK` in
-[`box list`](#box-list), and names the default too. A line prints only when
+box frees when `min box rm` removes it. `Network` sums up the box's network
+mode and what it can reach: `none` for a box with no network, `own IP` and
+its reach for a box with an address of its own, such as `own IP · allow
+list`, and the reach alone for a box on the host's address, such as `all
+hosts (the default)`. A line prints only when
 the box has its value. `Ports` lists the ports the box declared, then the
 ports it published at runtime, marked `(runtime)`. `Parent` names the box
 that created this one, and `Title` the title its terminal set. A box created
