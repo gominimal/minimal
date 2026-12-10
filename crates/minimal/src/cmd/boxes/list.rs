@@ -611,13 +611,13 @@ pub(crate) fn footer_lines(
 }
 
 /// The columns a table shows (gominimal/minimal#3937, #4006): the default
-/// view, which fits 80 columns, or the wide view that `-o wide` asks for.
+/// view, which aims to fit 80 columns, or the wide view that `-o wide` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxListView {
-    /// `NAME ENTRY TYPE STATE NETWORK`. NETWORK is empty for a box with
+    /// `NAME PROJECT ENTRY TYPE STATE NETWORK`. NETWORK is empty for a box with
     /// the host's default network.
     Default,
-    /// `NAME ENTRY TYPE STATE NETWORK ID ADDRESS PARENT PROVIDER HOST
+    /// `NAME PROJECT ENTRY TYPE STATE NETWORK ID ADDRESS PARENT PROVIDER HOST
     /// LAST ACTIVITY`, with every box's egress posture under NETWORK in
     /// `min box show --network`'s words.
     Wide,
@@ -835,6 +835,10 @@ impl RowCells {
     fn cells(&self, view: BoxListView, style: crate::human_output::Style) -> Vec<String> {
         let mut cells = vec![
             self.name.clone(),
+            self.project
+                .name
+                .clone()
+                .unwrap_or_else(|| NO_VALUE.to_string()),
             self.entry.clone(),
             self.box_type.clone(),
             style.marked(self.state.running, &self.state.words),
@@ -857,7 +861,7 @@ impl RowCells {
 }
 
 /// The column of the STATE cell, the one a row colours.
-const STATE_COLUMN: usize = 3;
+const STATE_COLUMN: usize = 4;
 
 /// The NETWORK cell (gominimal/minimal#4006): empty for a box with the
 /// host's default network, `none` for a box with no network, and for a
@@ -908,7 +912,9 @@ pub(crate) fn network_words(entry: &minimald_rpc::BoxListingEntry, long: bool) -
 
 /// The header of a table in `view`.
 fn box_list_header(view: BoxListView) -> Vec<&'static str> {
-    let mut header = vec!["NAME", "ENTRY", "TYPE", "STATE", "NETWORK"];
+    // arch.md: "Every row shows the box's project and entry beside its
+    // name", so PROJECT follows NAME, and the group line keeps the root.
+    let mut header = vec!["NAME", "PROJECT", "ENTRY", "TYPE", "STATE", "NETWORK"];
     if view == BoxListView::Wide {
         header.extend([
             "ID",
@@ -1594,14 +1600,14 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let expected = "\
 /home/dev/proj
-  NAME          ENTRY  TYPE     STATE                   NETWORK  ID                                    ADDRESS  PARENT                                PROVIDER  HOST    LAST ACTIVITY
-  kept-session  -      session  stopped (terminated)    -        0199e0a0-0000-7000-8000-000000000001  -        -                                     local     local0  -
-  -             -      task     exited 0                -        0199e0a0-0000-7000-8000-000000000002  -        0199e0a0-0000-7000-8000-000000000001  local     local0  -
-  big-build     -      task     exited (out of memory)  -        0199e0a0-0000-7000-8000-000000000003  -        -                                     local     local0  -
-  left-task     -      task     stopped                 -        0199e0b0-0000-7000-8000-000000000004  -        -                                     local     local0  -
+  NAME          PROJECT  ENTRY  TYPE     STATE                   NETWORK  ID                                    ADDRESS  PARENT                                PROVIDER  HOST    LAST ACTIVITY
+  kept-session  -        -      session  stopped (terminated)    -        0199e0a0-0000-7000-8000-000000000001  -        -                                     local     local0  -
+  -             -        -      task     exited 0                -        0199e0a0-0000-7000-8000-000000000002  -        0199e0a0-0000-7000-8000-000000000001  local     local0  -
+  big-build     -        -      task     exited (out of memory)  -        0199e0a0-0000-7000-8000-000000000003  -        -                                     local     local0  -
+  left-task     -        -      task     stopped                 -        0199e0b0-0000-7000-8000-000000000004  -        -                                     local     local0  -
 
 No project recorded
-  live          -      session  running                 -        0199e0c0-0000-7000-8000-000000000005  -        -                                     local     local0  -
+  live          -        -      session  running                 -        0199e0c0-0000-7000-8000-000000000005  -        -                                     local     local0  -
 
 5 boxes · 1 running
 ";
@@ -1883,9 +1889,9 @@ kept-session  session · stopped (terminated)
             text,
             "\
 ~/proj
-  NAME  ENTRY  TYPE     STATE    NETWORK
-  api   -      session  running  no hosts · per-box enforcement none
-  off   -      task     running  none
+  NAME  PROJECT  ENTRY  TYPE     STATE    NETWORK
+  api   -        -      session  running  no hosts · per-box enforcement none
+  off   -        -      task     running  none
 
 2 boxes · 2 running
 "
@@ -2093,9 +2099,9 @@ kept-session  session · stopped (terminated)
             String::from_utf8(out).unwrap(),
             "\
 /home/dev/proj
-  NAME   ENTRY  TYPE     STATE     NETWORK
-  dev    -      session  running
-  build  -      task     exited 0
+  NAME   PROJECT  ENTRY  TYPE     STATE     NETWORK
+  dev    -        -      session  running
+  build  -        -      task     exited 0
 
 2 boxes · 1 running
 "
@@ -2109,9 +2115,9 @@ kept-session  session · stopped (terminated)
             String::from_utf8(out).unwrap(),
             "\
 /home/dev/proj
-  NAME   ENTRY  TYPE     STATE     NETWORK  ID                                    ADDRESS  PARENT  PROVIDER      HOST                 LAST ACTIVITY
-  dev    -      session  running   -        0199e0a0-0000-7000-8000-000000000001  -        -       local-minvmd  local-minvmd0        -
-  build  -      task     exited 0  -        0199e0a0-0000-7000-8000-000000000002  -        -       local-minvmd  alpha.local-minvmd0  -
+  NAME   PROJECT  ENTRY  TYPE     STATE     NETWORK  ID                                    ADDRESS  PARENT  PROVIDER      HOST                 LAST ACTIVITY
+  dev    -        -      session  running   -        0199e0a0-0000-7000-8000-000000000001  -        -       local-minvmd  local-minvmd0        -
+  build  -        -      task     exited 0  -        0199e0a0-0000-7000-8000-000000000002  -        -       local-minvmd  alpha.local-minvmd0  -
 
 2 boxes · 1 running
 "
@@ -2290,14 +2296,14 @@ dev  session · running
             String::from_utf8(out).unwrap(),
             "\
 proj  /home/dev/proj
-  NAME       ENTRY    TYPE     STATE    NETWORK
-  proj-lint  lint     task     running
+  NAME       PROJECT  ENTRY    TYPE     STATE    NETWORK
+  proj-lint  proj     lint     task     running
 
 web  /home/dev/proj
-  mine       default  session  running
+  mine       web      default  session  running
 
 /home/dev/proj
-  old        -        session  stopped
+  old        -        -        session  stopped
 
 3 boxes · 2 running
 "
@@ -2612,24 +2618,27 @@ pub(crate) mod look_tests {
             marked(&text),
             "\
 {bold}ux-proj{/bold}  {dim}~/ux-proj{/dim}
-  NAME           ENTRY    TYPE     STATE               NETWORK
-  ux-proj        default  session  {green}● running{/green}
-  ux-proj-5      default  session  {green}● running{/green}           own IP · allow list
-  netold         default  session  {green}● running{/green}           none
-  web            web      session  {dim}○ stopped{/dim}
-  ux-proj-greet  greet    task     {dim}○ exited 0{/dim}
-  ux-proj-fail   fail     task     {red}○ exited 3{/red}
+  NAME           PROJECT    ENTRY    TYPE     STATE               NETWORK
+  ux-proj        ux-proj    default  session  {green}● running{/green}
+  ux-proj-5      ux-proj    default  session  {green}● running{/green}           own IP · allow list
+  netold         ux-proj    default  session  {green}● running{/green}           none
+  web            ux-proj    web      session  {dim}○ stopped{/dim}
+  ux-proj-greet  ux-proj    greet    task     {dim}○ exited 0{/dim}
+  ux-proj-fail   ux-proj    fail     task     {red}○ exited 3{/red}
 
 {bold}box-bench{/bold}  {dim}~/box-bench{/dim}
-  bench          default  session  {green}● running{/green}
+  bench          box-bench  default  session  {green}● running{/green}
 
 {bold}keep{/bold}  {dim}~/j3876-mac/keep{/dim}
-  keep           default  session  {dim}○ stopped (hangup){/dim}
+  keep           keep       default  session  {dim}○ stopped (hangup){/dim}
 
 {dim}8 boxes · 4 running · min ls -o wide for ids and addresses{/dim}
 "
         );
-        for line in text.lines() {
+        // The group lines and the footer fit 80 columns. A row can pass
+        // them: architecture.md line 519 puts the project on every row, and
+        // a long name or project widens its column.
+        for line in text.lines().filter(|line| !line.starts_with("  ")) {
             let plain = marked(line);
             let visible = plain
                 .split('{')
@@ -2646,7 +2655,7 @@ pub(crate) mod look_tests {
         let no_color = ls(NO_COLOR, Vec::new());
         assert!(!no_color.contains('\x1b'), "{no_color:?}");
         assert!(
-            no_color.contains("  ux-proj-fail   fail     task     ○ exited 3\n"),
+            no_color.contains("  ux-proj-fail   ux-proj    fail     task     ○ exited 3\n"),
             "{no_color}"
         );
         assert!(no_color.contains("● running"), "{no_color}");
@@ -2654,11 +2663,11 @@ pub(crate) mod look_tests {
         assert!(!piped.contains('\x1b'), "{piped:?}");
         assert!(!piped.contains('●') && !piped.contains('○'), "{piped}");
         assert!(
-            piped.contains("  ux-proj-fail   fail     task     exited 3\n"),
+            piped.contains("  ux-proj-fail   ux-proj    fail     task     exited 3\n"),
             "{piped}"
         );
         assert!(
-            piped.contains("  keep           default  session  stopped (hangup)\n"),
+            piped.contains("  keep           keep       default  session  stopped (hangup)\n"),
             "{piped}"
         );
     }

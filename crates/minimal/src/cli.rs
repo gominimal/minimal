@@ -945,7 +945,7 @@ pub enum BoxCommand {
     /// List this project's boxes
     ///
     /// The list has boxes in any state, grouped by project. The table shows
-    /// each box's name, entry, type and state, and its network when it is
+    /// each box's name, project, entry, type and state, and its network when it is
     /// not the host's default. The state of a stopped or exited box says how
     /// it ended.
     /// -o wide adds the id, address, parent, provider, host and last

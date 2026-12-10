@@ -608,14 +608,15 @@ line that names the project and its root folder. One header row prints
 above the first group, and a blank line separates the groups. The group
 `No project recorded` holds the boxes whose record lacks a project, such
 as the boxes of a stopped VM. A footer counts the boxes and the running
-ones, and names the `-o wide` command. The table fits in 80 columns:
+ones, and names the `-o wide` command. The table aims to fit 80 columns.
+A long name or project widens its column:
 
 ```text
 webapp  ~/src/webapp
-  NAME    ENTRY    TYPE     STATE       NETWORK
-  web     default  session  ● running
-  tests   test     task     ○ exited 0  own IP · allow list
-  fail    fail     task     ○ exited 3
+  NAME    PROJECT  ENTRY    TYPE     STATE       NETWORK
+  web     webapp   default  session  ● running
+  tests   webapp   test     task     ○ exited 0  own IP · allow list
+  fail    webapp   fail     task     ○ exited 3
 
 2 boxes · 1 running · min box list -o wide for ids and addresses
 ```
@@ -628,6 +629,7 @@ failed shows red. Piped, the same words print without the marks and the colour.
 | Column | Shows |
 |--------|-------|
 | `NAME` | The box's name |
+| `PROJECT` | The name of the box's project, or `-` when its record names none |
 | `ENTRY` | The entry of `minimal.toml` the box came from |
 | `TYPE` | The box's type, such as `session` or `task` |
 | `STATE` | The box's state, and how a stopped or exited box ended: `exited 3`, `stopped (hangup)`, `exited (timeout)` |
