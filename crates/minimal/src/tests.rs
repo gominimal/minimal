@@ -2986,7 +2986,8 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
     assert_eq!(
         assess_at_risk(Some(R::Vcs {
             uncommitted: vec![],
-            unpushed_commits: 0
+            unpushed_commits: 0,
+            commits: vec![]
         })),
         AtRiskState::Clean
     );
@@ -3000,6 +3001,7 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
     let lines = match assess_at_risk(Some(R::Vcs {
         uncommitted: vec!["M src/main.rs".to_string(), "A notes.md".to_string()],
         unpushed_commits: 2,
+        commits: vec![],
     })) {
         AtRiskState::Dirty { lines, .. } => lines,
         other => panic!("expected Dirty, got {other:?}"),
@@ -3016,6 +3018,7 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
     let lines = match assess_at_risk(Some(R::Vcs {
         uncommitted: vec![],
         unpushed_commits: 1,
+        commits: vec![],
     })) {
         AtRiskState::Dirty { lines, .. } => lines,
         other => panic!("expected Dirty, got {other:?}"),
@@ -12560,6 +12563,7 @@ async fn box_rm_without_force_gates_changed_files() {
     let unpushed = assess_at_risk(Some(minimald_rpc::SessionDeltaResponse::Vcs {
         uncommitted: vec![],
         unpushed_commits: 1,
+        commits: vec![],
     }));
     let err = rm_gate("web", false, &unpushed, &mut headless_rm()).expect_err("refused headless");
     assert_eq!(
@@ -12572,6 +12576,51 @@ async fn box_rm_without_force_gates_changed_files() {
                 .to_owned(),
             2
         ),
+    );
+
+    // gominimal/minimal#4179: a stopped box whose files match its start
+    // but which made a commit no remote has is refused headless, naming
+    // the commit, and asked about on a terminal.
+    let made_in_the_box = assess_at_risk(Some(
+        minimald_rpc::SessionDeltaResponse::ChangedWithCommits {
+            rows: vec![],
+            unpushed_commits: 1,
+            commits: vec!["side work".to_owned()],
+        },
+    ));
+    let err =
+        rm_gate("web", false, &made_in_the_box, &mut headless_rm()).expect_err("refused headless");
+    assert_eq!(
+        box_command_ending(&Err(err)),
+        (
+            "web has commits not pushed to any remote, so it was not removed. \
+             Removing it deletes them.\n\
+             1 commit not pushed to any remote:\n  side work\n\
+             Run min box rm web --force to remove it anyway."
+                .to_owned(),
+            2
+        ),
+    );
+    let mut asked = Vec::new();
+    let mut prompt = RmPrompt {
+        no_input: false,
+        stdin_is_terminal: true,
+        ask: Box::new(|lines, question| {
+            asked.push((lines.to_vec(), question.to_owned()));
+            Ok(false)
+        }),
+    };
+    rm_gate("web", false, &made_in_the_box, &mut prompt).expect_err("no aborts the removal");
+    drop(prompt);
+    assert_eq!(
+        asked,
+        [(
+            vec![
+                "1 commit not pushed to any remote:".to_owned(),
+                "  side work".to_owned()
+            ],
+            "Remove web? This permanently deletes its files.".to_owned()
+        )]
     );
 
     // A state that cannot be read is gated too: asked on a terminal, with
@@ -34629,6 +34678,7 @@ fn at_risk_rows_escape_control_characters() {
             R::Vcs {
                 uncommitted: rows.clone(),
                 unpushed_commits: 0,
+                commits: vec![],
             },
             "2 files with uncommitted changes:",
         ),
@@ -34650,6 +34700,38 @@ fn at_risk_rows_escape_control_characters() {
             ]
         );
     }
+}
+
+/// A box with changed files and commits no remote has lists both. The
+/// commits line names the subjects the daemon sent, escaped, and counts the
+/// rest.
+#[test]
+fn at_risk_lists_changed_files_and_the_commits_made_in_the_box() {
+    let AtRiskState::Dirty {
+        lines,
+        files_at_risk,
+    } = assess_at_risk(Some(
+        minimald_rpc::SessionDeltaResponse::ChangedWithCommits {
+            rows: vec!["M README.md".to_owned()],
+            unpushed_commits: 12,
+            commits: vec!["fix \u{1b}[2J".to_owned(), "start".to_owned()],
+        },
+    ))
+    else {
+        panic!("commits are at risk");
+    };
+    assert!(files_at_risk);
+    assert_eq!(
+        lines,
+        [
+            "1 file differs from activation (may include committed work):",
+            "  M README.md",
+            "12 commits not pushed to any remote:",
+            "  fix \\u{1b}[2J",
+            "  start",
+            "  ... and 10 more",
+        ]
+    );
 }
 
 /// A project whose `minimal.toml` is `toml`, with the file it loads.
