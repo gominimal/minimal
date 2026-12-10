@@ -1889,8 +1889,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// Whether a kill from the daemon waits in the mailbox. Called once the
     /// process is reaped and the loop ends, so it drains the mailbox: the
     /// loop takes no message after this. A run that asked for the
-    /// entrypoint's streams gets them, and the other messages drop as they
-    /// do when the host ends.
+    /// entrypoint's streams gets them, a launch's release or word that its
+    /// run comes moves the hold of the output as it does while the process
+    /// runs, and the other messages drop as they do when the host ends.
     fn kill_queued(&mut self) -> bool {
         let mut killed = false;
         while let Ok(msg) = self.receiver.try_recv() {
@@ -1906,10 +1907,39 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 }
                 Message::TakeEntrypointIo(reply) => self.answer_take_entrypoint_io(reply),
                 Message::BoxEnding(end, reply) => self.record_box_end(end, reply),
+                Message::ReleaseProgram(reply) => self.answer_release(reply),
+                Message::HoldOutputForRun(reply) => self.answer_hold_for_run(reply),
                 _ => {}
             }
         }
         killed
+    }
+
+    /// Answers the launch's release of the program, and starts the hold of
+    /// an entrypoint's output on pipes over from now
+    /// ([`pipes::FIRST_RELAY_WAIT`]). The caller opens the gate, if any.
+    fn answer_release(&mut self, reply: oneshot::Sender<()>) {
+        if let Some(pipes) = self.pipes.as_mut() {
+            pipes.restart_hold();
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a launch that went away needs no answer"
+        )]
+        let _ = reply.send(());
+    }
+
+    /// Answers the launch's word that its run takes the entrypoint's streams
+    /// next, and holds an output on pipes until then ([`pipes::RUN_WAIT`]).
+    fn answer_hold_for_run(&mut self, reply: oneshot::Sender<()>) {
+        if let Some(pipes) = self.pipes.as_mut() {
+            pipes.hold_for_run();
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a launch that went away needs no answer"
+        )]
+        let _ = reply.send(());
     }
 
     /// Hands the entrypoint's streams to the run that asked for them, or
@@ -1930,9 +1960,10 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// Holds an ended entrypoint's output for the run that started it, when
     /// the entrypoint ended before the run took its streams. The pipes keep
     /// what it wrote. The hold ends when the run takes the streams, when a
-    /// kill arrives, or at the hold's deadline ([`pipes::FIRST_RELAY_WAIT`]
-    /// from the program's release, [`pipes::RELEASE_WAIT`] from the build
-    /// before it). The process is reaped already, so every other message
+    /// kill arrives, or at the hold's deadline: [`pipes::RELEASE_WAIT`] from
+    /// the build, [`pipes::FIRST_RELAY_WAIT`] from the program's release, or
+    /// [`pipes::RUN_WAIT`] from the launch's word that its run takes the
+    /// streams next. The process is reaped already, so every other message
     /// drops as it does when the host ends.
     async fn hold_output_after_exit(&mut self) {
         loop {
@@ -1945,16 +1976,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         self.answer_take_entrypoint_io(reply);
                         return;
                     }
-                    Some(Message::ReleaseProgram(reply)) => {
-                        if let Some(pipes) = self.pipes.as_mut() {
-                            pipes.program_released();
-                        }
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "a launch that went away needs no answer"
-                        )]
-                        let _ = reply.send(());
-                    }
+                    Some(Message::ReleaseProgram(reply)) => self.answer_release(reply),
+                    Some(Message::HoldOutputForRun(reply)) => self.answer_hold_for_run(reply),
                     Some(Message::Kill(_)) | None => return,
                     Some(_) => {}
                 },
@@ -2304,17 +2327,15 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         if let Some(gate) = self.program_gate.take() {
                             gate.release();
                         }
-                        // The run takes the entrypoint's streams after the
+                        // A run takes the entrypoint's streams after the
                         // launch returns: its hold counts from here.
-                        if let Some(pipes) = self.pipes.as_mut() {
-                            pipes.program_released();
-                        }
-                        let _ = s.send(());
+                        self.answer_release(s);
                     }
                     Message::GetScreen(s) => {
                         let _ = s.send(self.screen_snapshot());
                     }
                     Message::TakeEntrypointIo(reply) => self.answer_take_entrypoint_io(reply),
+                    Message::HoldOutputForRun(reply) => self.answer_hold_for_run(reply),
                     // NET-045: forward the ask to the attached client, whose
                     // binding renders the exit prompt's own dialog. Nobody
                     // attached — no binding, or one whose mailbox is wedged —

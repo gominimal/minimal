@@ -10,13 +10,12 @@
 
 use super::*;
 
-/// How long a host whose entrypoint runs on pipes holds its output for the
-/// task run that started it, counted from when the launch releases the
-/// program ([`super::HostHandle::release_program`]). The run takes the
-/// streams right after the launch returns. Until it does, the output waits
-/// in the pipes, so the run gets every byte. A host that no run takes by
-/// then reads its output into the log only, and closes the entrypoint's
-/// stdin.
+/// How long a host whose entrypoint runs on pipes holds its output for a
+/// task run, counted from when the launch releases the program
+/// ([`super::HostHandle::release_program`]). Until a run takes the
+/// streams, the output waits in the pipes, so the run gets every byte. A
+/// host that no run takes by then reads its output into the log only, and
+/// closes the entrypoint's stdin.
 pub(super) const FIRST_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a host whose entrypoint runs on pipes holds its output before
@@ -25,6 +24,14 @@ pub(super) const FIRST_RELAY_WAIT: std::time::Duration = std::time::Duration::fr
 /// a loaded machine, so they do not count against it. A host that no
 /// launch releases lets go of its output at this bound.
 pub(super) const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a host whose entrypoint runs on pipes holds its output for the
+/// task run that launched it, from when the launch says the run takes the
+/// streams next ([`super::HostHandle::hold_output_for_run`]). The run
+/// takes them as soon as the launch has written the box's record, which can
+/// take longer than [`FIRST_RELAY_WAIT`] on a loaded machine. A run that
+/// never comes leaves the host to let go at this bound.
+pub(super) const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How often a host whose entrypoint runs on pipes checks for the
 /// entrypoint's exit. A pipe gives no hangup when the process ends while
@@ -145,12 +152,21 @@ impl HostPipes {
         self.stderr = None;
     }
 
-    /// The launch released the program: the hold for the first run lasts
+    /// The launch released the program: the hold for a run lasts
     /// [`FIRST_RELAY_WAIT`] from now. A hold that already ended stays
     /// ended.
-    pub(super) fn program_released(&mut self) {
+    pub(super) fn restart_hold(&mut self) {
         if let Some(deadline) = self.first_relay_deadline.as_mut() {
             *deadline = tokio::time::Instant::now() + FIRST_RELAY_WAIT;
+        }
+    }
+
+    /// The launch said the run that launched the host takes the streams
+    /// next: the hold lasts until it does, at most [`RUN_WAIT`] from now. A
+    /// hold that already ended stays ended.
+    pub(super) fn hold_for_run(&mut self) {
+        if let Some(deadline) = self.first_relay_deadline.as_mut() {
+            *deadline = tokio::time::Instant::now() + RUN_WAIT;
         }
     }
 
