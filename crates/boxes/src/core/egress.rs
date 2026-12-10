@@ -1,4 +1,4 @@
-//! The frame-level egress verdict (NET-062, NET-063, NET-064, NET-084).
+//! The frame-level egress verdict.
 //!
 //! One pure decision — admit or drop — over an owned frame summary and an
 //! owned rule set, deliberately separate from the relay loop that applies
@@ -12,7 +12,7 @@
 //! * **The source must be the box's lease** — a frame whose source address
 //!   (an IPv4 frame's IPv4 source, an ARP frame's sender protocol address)
 //!   is not the lease the relay was attached with is rejected before any
-//!   family or rule is consulted (NET-084). No box may speak from an
+//!   family or rule is consulted. No box may speak from an
 //!   address but its own.
 //! * **ARP is admitted** — address resolution on the shared L2 switch is a
 //!   declared path for every box; the gateway's MAC must be learnable for
@@ -20,7 +20,7 @@
 //!   sender address is a source like any other, and a foreign one is
 //!   rejected by the lease check above.
 //! * **IPv6 is dropped** — v1 declares no IPv6 admission path anywhere
-//!   (guest IPv6 disabled, NET-082; AAAA answered NODATA, NET-136), so an
+//!   (guest IPv6 disabled; AAAA answered NODATA), so an
 //!   IPv6 frame is dropped as a family rather than matched against rules.
 //! * **Every other `EtherType` is dropped** — an undeclared family, VLAN tags
 //!   included: admitting by default would hand any encapsulation a path
@@ -30,12 +30,12 @@
 //!   `Some([])` one allows nothing) — with two carve-outs and one drop
 //!   ahead of them, each granted by its own author: a UDP datagram to the
 //!   resolver Minimal owns for the box, at that resolver's address and
-//!   port, is admitted under any declaration including deny-all (NET-079,
-//!   NET-134), because a box that cannot resolve cannot use an allow list
+//!   port, is admitted under any declaration including deny-all,
+//!   because a box that cannot resolve cannot use an allow list
 //!   of names either; the Box Egress Proxy's **listener** — TCP to the
 //!   listener's own port, and TCP to port 443 for a `dns`-steered box's
-//!   direct TLS (BEP-080) — is admitted for a box that declared a
-//!   credentialed upstream (NET-134), because the proxy is that lane's
+//!   direct TLS — is admitted for a box that declared a
+//!   credentialed upstream, because the proxy is that lane's
 //!   infrastructure — the one destination a box reaches by declaring the
 //!   upstream, never by allowing its address; and every other frame to the
 //!   proxy's address is dropped ahead of the rules, for a laned box and a
@@ -53,12 +53,12 @@
 //! [`verdict`], both allocation-free.
 //!
 //! Beside the frame verdict sits its name-level counterpart, the DNS
-//! rebinding intersection (NET-066, NET-067): the pure decision of which
+//! rebinding intersection: the pure decision of which
 //! addresses a name *resolved to* may ever be admitted for a box, once the
 //! box's denies and the infrastructure deny set are subtracted. The
 //! admission table itself is not here — it is relay state, and there are
 //! two relays holding it, the host-side table that decides a box's
-//! destinations outside the VM (NET-081) and the in-VM precision copy —
+//! destinations outside the VM and the in-VM precision copy —
 //! so the numbers both tables are bounded by live here, as constants,
 //! that neither leg can drift from the other: the window, the per-name
 //! address cap and the used-pin retention. The host table's own bounds —
@@ -69,7 +69,7 @@
 //! arithmetic the window stores the results of, kept pure and free of
 //! resolver I/O so the NET-067 harness can exhaust it.
 //!
-//! The ingress half is the listen-publication decision (NET-016, NET-017):
+//! The ingress half is the listen-publication decision:
 //! whether a port a process in the box is *listening* on may be published
 //! on the box's address — the one ingress fact decided by what the box's
 //! processes do at runtime rather than by what its declaration says. It
@@ -96,11 +96,11 @@ const ETHERTYPE_IPV6: u16 = 0x86DD;
 /// record and reply arms: a gate that ends a retraction's records reads
 /// it here, so its purge keys by the number the recording keyed.
 pub const IPPROTO_UDP: u8 = 17;
-/// The port DNS is served on: the resolver carve-out's port (NET-079).
+/// The port DNS is served on: the resolver carve-out's port.
 const DNS_PORT: u16 = 53;
 
 /// The port the Box Egress Proxy's listener answers on — the listener a
-/// box's credentialed lane reaches (NET-134). The number is
+/// box's credentialed lane reaches. The number is
 /// `switch::bep_host::PROXY_PORT`'s, spelled here because the two crates
 /// cannot share one constant: the switch crate holds the listener itself
 /// and depends on nothing in-tree, while this crate — the relay leg's
@@ -123,7 +123,7 @@ pub const PROXY_LISTENER_PROTOCOL: u8 = 6;
 
 /// The port a `dns`-steered box opens TLS on at the proxy's address: the
 /// box resolver gives a credentialed name that address, and the box dials
-/// it as the upstream itself (BEP-080). The lane admits TCP at this port
+/// it as the upstream itself. The lane admits TCP at this port
 /// beside [`PROXY_LISTENER_PORT`], and only for a box that declared a
 /// credentialed upstream. UDP to it stays the address's drop, because the
 /// proxy has no QUIC listener.
@@ -142,7 +142,7 @@ pub const BOX_COHORT_DSCP: u8 = 0b11_0111;
 
 /// The Box Egress Proxy's listener on the switch this box attaches to —
 /// the destination a credentialed lane's frames are admitted to, and the
-/// only one (NET-134): the listener, never the address, because what a
+/// only one: the listener, never the address, because what a
 /// lane buys is the listener its credentials are redeemed through, not a
 /// host address. Every other frame to the proxy's address — another port
 /// over TCP, any other protocol, and the listener's own triple from a box
@@ -182,7 +182,7 @@ impl ProxyListener {
 /// four addresses of the switch this box attaches to that are the machine's
 /// control surface rather than destinations a box's `egress.allow_subnets`
 /// could ever admit — the gateway (where the resolver answers and gvproxy's
-/// API listens), the host alias (the deprecated host-reach literal, NET-004),
+/// API listens), the host alias (the deprecated host-reach literal),
 /// the node address (the daemon's own address on the switch), and the Box
 /// Egress Proxy's peer address — handed by the caller, which is the one
 /// place that knows the switch's subnet, the way the resolver and the
@@ -191,7 +191,7 @@ impl ProxyListener {
 /// The set subtracts those addresses from whatever the box's CIDR
 /// dimensions admit, with these port-scoped openings, and no others:
 ///
-/// * **The resolver's port on the gateway** (NET-079): TCP or UDP to
+/// * **The resolver's port on the gateway**: TCP or UDP to
 ///   [`DNS_PORT`] falls through to the box's own rules, which still decide
 ///   it — the UDP carve-out ahead of the set's arm already admits the query
 ///   under any declaration, and a TCP query keeps the verdict its rules
@@ -199,7 +199,7 @@ impl ProxyListener {
 ///   gateway without moving any floor. Every other port, and any protocol
 ///   with no port to name one by, points at the switch itself and is the
 ///   set's drop.
-/// * **The proxy's peer address on a credentialed lane** (NET-134): the
+/// * **The proxy's peer address on a credentialed lane**: the
 ///   [`ProxyListener`] arms ahead of the set's own already decide that
 ///   address — the
 ///   listener's whole triple for a box that declared the lane, and
@@ -236,14 +236,14 @@ pub struct SwitchOwnAddresses {
     /// handed again because the caller, not the rules, is what knows the
     /// switch's own layout.
     gateway: [u8; 4],
-    /// The host alias: the deprecated host-reach literal (NET-004),
+    /// The host alias: the deprecated host-reach literal,
     /// default-deny: reached only at the exposures the host configures,
     /// as local reach under the box's rules there.
     host_alias: [u8; 4],
     /// The node address — the daemon's own address on the switch: the
     /// machine's plane, opened only at the interim hostname proxy's port.
     node: [u8; 4],
-    /// The Box Egress Proxy's peer address (NET-134): the one member the
+    /// The Box Egress Proxy's peer address: the one member the
     /// listener arms decide when the rules carry a listener, and the set's
     /// own drop when they do not.
     bep_peer: [u8; 4],
@@ -255,7 +255,7 @@ pub struct SwitchOwnAddresses {
     /// the node's one opening (TCP only) while that proxy is served.
     /// `None` leaves the node address with no opening.
     hostname_proxy_port: Option<u16>,
-    /// Whether a gate past this leg decides the host alias (NET-160): the
+    /// Whether a gate past this leg decides the host alias: the
     /// VM host daemon's, against the current `[host-exposures]` table. Set
     /// only for a box that names the host, by `host.min.internal` in its
     /// `egress.allow_dns_hosts` or by an `allow_subnets` that covers the
@@ -282,8 +282,8 @@ impl SwitchOwnAddresses {
         }
     }
 
-    /// Passes a frame to the host alias on to the gate past this leg
-    /// (NET-160): the VM host daemon's gate, which decides the flow against
+    /// Passes a frame to the host alias on to the gate past this leg:
+    /// the VM host daemon's gate, which decides the flow against
     /// the current `[host-exposures]` table. This leg cannot read that
     /// table, so it opens the alias at every TCP and UDP port and admits it
     /// past an `allow_subnets` that does not cover it. The box's protocol
@@ -382,8 +382,8 @@ impl SwitchOwnAddresses {
 /// How long an address a DNS reply admitted stays admitted, from the
 /// instant of the reply the box's own lookup received. The two admission
 /// tables — the host-side one that decides a DNS-resolving box's
-/// destinations outside the VM (NET-081) and the in-VM precision copy
-/// (NET-066) — both hold exactly this window, reading it here, so a pin
+/// destinations outside the VM and the in-VM precision copy
+/// — both hold exactly this window, reading it here, so a pin
 /// can never outlive its window on one leg while it lives on in the other.
 ///
 /// It is a *fixed* window where design §5.3's is TTL-bounded — floored at
@@ -518,8 +518,7 @@ pub enum FrameFamily {
     Arp,
     /// IPv4: the one family the rules decide.
     Ipv4,
-    /// IPv6: no v1 admission path exists, so it is dropped as a family
-    /// (NET-082, NET-136).
+    /// IPv6: no v1 admission path exists, so it is dropped as a family.
     Ipv6,
     /// An `EtherType` v1 declares no admission path for, carried raw — VLAN
     /// tags (0x8100) included, since a VLAN-tagged IPv4 frame is not an
@@ -532,7 +531,7 @@ pub enum FrameFamily {
     /// sender protocol address at the `hlen` its header declares has no
     /// readable source. Never admitted — an unreadable frame
     /// cannot be a declared one, and an unattributable one cannot be the
-    /// lease's (NET-084).
+    /// lease's.
     Truncated,
 }
 
@@ -546,7 +545,7 @@ pub struct FrameSummary {
     /// The source address the frame carries: an IPv4 frame's header
     /// source, or an ARP frame's sender protocol address — read whatever
     /// protocol type the frame claims for it — the address the lease check
-    /// (NET-084) compares against the box's lease. `None` when the frame
+    /// compares against the box's lease. `None` when the frame
     /// carries no readable one: IPv6, an undeclared family, or a frame too
     /// short to read.
     src: Option<[u8; 4]>,
@@ -626,7 +625,7 @@ pub fn summarize(frame: &[u8]) -> FrameSummary {
     let family = match ethertype {
         ETHERTYPE_ARP => {
             // ARP: the sender protocol address is the frame's source — the
-            // address the lease check (NET-084) compares. It sits `hlen`
+            // address the lease check compares. It sits `hlen`
             // bytes of sender hardware into the ARP payload, behind 8 bytes
             // of fixed header, and the check reads four bytes of it, so the
             // offset is bounds-checked before it is used. The protocol type
@@ -760,8 +759,8 @@ pub struct EgressRules {
     /// gateway), which the carve-out admits at [`DNS_PORT`] under any
     /// declaration.
     resolver: [u8; 4],
-    /// The Box Egress Proxy's listener on the switch this box attaches to
-    /// (NET-134): the address it names is the machine's infrastructure,
+    /// The Box Egress Proxy's listener on the switch this box attaches to:
+    /// the address it names is the machine's infrastructure,
     /// carried for a lane-less box exactly as for a laned one — the drop
     /// at it is the relay's own, not the host-side gate's alone, because a
     /// native host runs no gate beside the relay — and the listener it
@@ -786,7 +785,7 @@ pub struct EgressRules {
     /// time the way the resolver above is.
     proxy: Option<ProxyListener>,
     /// Whether this box declared a credentialed upstream
-    /// ([`crate::CredentialedUpstream`], NET-134) — the box's own
+    /// ([`crate::CredentialedUpstream`]) — the box's own
     /// declaration, and the one thing that opens the listener the rules
     /// carry beside them. A lane is never an egress dimension: nothing a
     /// box says inside the VM grants one, and nothing an egress rule says
@@ -797,7 +796,7 @@ pub struct EgressRules {
     /// relay makes it: the frame is the address's own drop below.
     credentialed_upstream: bool,
     /// The box's lease on the switch — the one source address its frames
-    /// may carry, which the verdict rejects any other of (NET-084). Known
+    /// may carry, which the verdict rejects any other of. Known
     /// when the box is attached, the same moment the policy is compiled.
     lease: [u8; 4],
     /// The switch's own addresses, NET-062's sub-clause subtracts from
@@ -847,8 +846,7 @@ impl EgressRules {
     /// declared dimension keeps only the entries the launch-time validation
     /// already checked parse. `resolver` is the switch gateway's address,
     /// the resolver this box's carve-out is keyed to, and `lease` the box's
-    /// own address on the switch — the source its frames must carry
-    /// (NET-084).
+    /// own address on the switch — the source its frames must carry.
     #[must_use]
     pub fn from_policy(policy: Option<&EgressPolicy>, resolver: [u8; 4], lease: [u8; 4]) -> Self {
         let Some(policy) = policy else {
@@ -881,7 +879,7 @@ impl EgressRules {
     }
 
     /// Marks this rule set's switch as one carrying a node-local Box
-    /// Egress Proxy (NET-134): `proxy` is its address on the switch this
+    /// Egress Proxy: `proxy` is its address on the switch this
     /// box attaches to, an infrastructure address the relay knows by its
     /// own subnet — so the address is attached for a lane-less box exactly
     /// as for a laned one, and every frame to it the box's lane did not
@@ -905,7 +903,7 @@ impl EgressRules {
     }
 
     /// Marks this rule set's box as one that declared a credentialed
-    /// upstream (NET-134), beside the [`Self::with_box_egress_proxy`]
+    /// upstream, beside the [`Self::with_box_egress_proxy`]
     /// address the switch carries: a frame to that listener is admitted
     /// beside the rules — whatever they say about the address — because
     /// the proxy is that lane's infrastructure, the one destination a box
@@ -954,7 +952,7 @@ impl EgressRules {
 
     /// The compiled `allow_subnets`, `None` when the dimension allows all —
     /// the one dimension the rebinding intersection also reads, as the
-    /// RFC 1918 exemption's signal (NET-067): private space is admitted for
+    /// RFC 1918 exemption's signal: private space is admitted for
     /// a name only where the box's own address declaration covers it.
     #[must_use]
     pub fn allow_subnets(&self) -> Option<&[Ipv4Cidr]> {
@@ -963,7 +961,7 @@ impl EgressRules {
 
     /// The compiled `deny_subnets`, `None` when nothing is denied — the
     /// deny half the rebinding intersection subtracts from every resolved
-    /// answer before anything is admitted (NET-067).
+    /// answer before anything is admitted.
     #[must_use]
     pub fn deny_subnets(&self) -> Option<&[Ipv4Cidr]> {
         self.deny_subnets.as_deref()
@@ -1005,14 +1003,14 @@ pub enum FrameVerdict {
 pub enum DropReason {
     /// The frame's source is not the lease the relay was attached with — a
     /// spoofed or foreign source, rejected before any family or rule is
-    /// consulted (NET-084).
+    /// consulted.
     ForeignSource {
         /// The source address the frame carried.
         src: [u8; 4],
         /// The lease the frame's source had to be.
         lease: [u8; 4],
     },
-    /// IPv6: dropped as a family, no v1 admission path (NET-082, NET-136).
+    /// IPv6: dropped as a family, no v1 admission path.
     Ipv6,
     /// An `EtherType` no admission path is declared for, carried raw.
     UndeclaredFamily(u16),
@@ -1034,7 +1032,7 @@ pub enum DropReason {
     /// did not admit the frame — another port, another protocol, or the
     /// listener's own triple from a box that declared no upstream: the
     /// address is the machine's infrastructure and no egress rule of the
-    /// box's opens it (NET-134), so the frame is the relay's own drop —
+    /// box's opens it, so the frame is the relay's own drop —
     /// ahead of the rules, for a laned box and a lane-less one alike —
     /// under the same rule string the host-side gate refuses the address
     /// with.
@@ -1070,7 +1068,7 @@ pub enum DropReason {
 
 impl DropReason {
     /// The rule that dropped the frame: the rate-limit key and the
-    /// warning's `rule_matched` field (NET-062).
+    /// warning's `rule_matched` field.
     #[must_use]
     pub fn rule(&self) -> &'static str {
         match self {
@@ -1148,7 +1146,7 @@ pub fn foreign_source(summary: &FrameSummary, lease: [u8; 4]) -> Option<DropReas
 /// other port, over any other protocol, or from a box that declared no
 /// lane, is every other leg's refusal. The one other port is
 /// [`PROXY_DIRECT_TLS_PORT`], over the listener's protocol: the proxy takes
-/// a `dns`-steered box's direct TLS there (BEP-080).
+/// a `dns`-steered box's direct TLS there.
 #[must_use]
 pub fn proxy_lane_admits(declared: bool, listener: ProxyListener, summary: &FrameSummary) -> bool {
     declared
@@ -1163,11 +1161,11 @@ pub fn proxy_lane_admits(declared: bool, listener: ProxyListener, summary: &Fram
 ///
 /// Order of the checks is part of the contract: the lease check comes
 /// first, so a frame from a foreign source is rejected whatever family or
-/// destination it carries (NET-084); the resolver carve-out then comes
+/// destination it carries; the resolver carve-out then comes
 /// before the rules, so a box that denies the resolver's own subnet still
-/// resolves (NET-079); the credentialed lane's proxy listener comes with it,
+/// resolves; the credentialed lane's proxy listener comes with it,
 /// before every rule, so a box that declared the upstream reaches the
-/// listener whatever its rules say (NET-134); the proxy's address is then
+/// listener whatever its rules say; the proxy's address is then
 /// dropped at every frame the lane did not admit, ahead of the rules,
 /// laned or not, so no open dimension ever opens it and a lane-less box
 /// reaches no listener either; the switch's own addresses are then
@@ -1305,8 +1303,8 @@ fn verdict_ipv4(summary: &FrameSummary, rules: &EgressRules) -> FrameVerdict {
 ///
 /// * **Fixed** — link-local and the metadata services living in it, loopback
 ///   space, and the gateway's own two addresses: the answerer's (the
-///   resolver the box's carve-out is keyed to, NET-079) and the helper's (the
-///   deprecated host-alias literal, NET-004), each held as a `/32` so both
+///   resolver the box's carve-out is keyed to) and the helper's (the
+///   deprecated host-alias literal), each held as a `/32` so both
 ///   are named individually rather than only through the plane containing
 ///   them; and the four ranges that complete the set — this-host space
 ///   (`0.0.0.0/8`, where `0.0.0.0` names the host itself, so the range is
@@ -1314,14 +1312,14 @@ fn verdict_ipv4(summary: &FrameSummary, rules: &EgressRules) -> FrameVerdict {
 ///   (`255.255.255.255/32`), and the reserved block the broadcast address
 ///   ends in (`240.0.0.0/4`) — none of them a destination a name may name.
 ///   Refused under every declaration, for every name — a box-zone
-///   name included (NET-072): even a subverted zone answer must not become a
+///   name included: even a subverted zone answer must not become a
 ///   path to the metadata service or loopback, and `host.min.internal`
 ///   resolves for the box but is never pinned as reach.
 /// * **The plane** — the whole `100.64.0.0/10` space the switch fabric draws
 ///   its subnets from. Refused for answers to names outside the box zone,
 ///   so no ordinary name can ever name a box, the gateway, or the daemon;
 ///   carved out for box-zone answers, where naming a sibling's lease is the
-///   point (NET-072, NET-073).
+///   point.
 /// * **RFC 1918** — private space, refused *unless the box's
 ///   `egress.allow_subnets` covers the answer*: a developer who wants a name
 ///   to reach the LAN says so by allowing the range, so a name rule cannot
@@ -1335,7 +1333,7 @@ pub struct InfrastructureDenySet {
     /// Ranges refused under every declaration, for every name.
     fixed: Vec<Ipv4Cidr>,
     /// The switch-fabric plane, the one range a box-zone answer is admitted
-    /// in (NET-072): it refuses every answer outside the zone, and every
+    /// in: it refuses every answer outside the zone, and every
     /// zone answer outside it.
     plane: Ipv4Cidr,
     /// RFC 1918 space, refused unless `allow_subnets` covers the answer.
@@ -1404,8 +1402,8 @@ impl InfrastructureDenySet {
 /// cannot be spelled apart when the epoch comes.
 ///
 /// It decides nothing in v1, on purpose: no IPv6 admission path exists
-/// anywhere (guest IPv6 is disabled, NET-082; AAAA is answered NODATA,
-/// NET-136), so no IPv6 address is ever admitted and the rebinding
+/// anywhere (guest IPv6 is disabled; AAAA is answered NODATA),
+/// so no IPv6 address is ever admitted and the rebinding
 /// intersection above never sees one. It exists so the epoch that carries
 /// IPv6 answers finds the set's IPv6 half already spelled: the unspecified
 /// address (`::`, which names the host the way `0.0.0.0` does), loopback
@@ -1433,7 +1431,7 @@ pub enum RebindingRefusal {
 
 impl RebindingRefusal {
     /// The rule that refused the answer: the rate-limit key and the warning's
-    /// `rule_matched` field (NET-067).
+    /// `rule_matched` field.
     #[must_use]
     pub fn rule(&self) -> &'static str {
         match self {
@@ -1443,13 +1441,13 @@ impl RebindingRefusal {
     }
 }
 
-/// The DNS rebinding intersection's decision for one resolved address
-/// (NET-066, NET-067): admitted — `Ok(())` — exactly when nothing refuses
+/// The DNS rebinding intersection's decision for one resolved address:
+/// admitted — `Ok(())` — exactly when nothing refuses
 /// it, where RFC 1918 is the one infrastructure class an `allow_subnets`
 /// entry exempts.
 ///
 /// `box_zone` marks the answer as one to a name in the box zone
-/// (`*.min.internal`, NET-072). Such an answer is expected to name a
+/// (`*.min.internal`). Such an answer is expected to name a
 /// sibling's switch lease, so the fabric plane is carved out for it and no
 /// other range is — the one carve-out a zone name earns, and the reason a
 /// box *resolves* a sibling's name with no `allow_dns_hosts` entry. The
@@ -1541,7 +1539,7 @@ pub struct RebindingSplit {
 /// addresses that may be admitted for the admission window, and the
 /// refusals to log — each refused address with its reason, in the order the
 /// answer carried them. `box_zone` marks the name as a box-zone name
-/// (NET-072) and passes through to [`rebinding_admits`]. This is the
+/// and passes through to [`rebinding_admits`]. This is the
 /// set-shaped wrapper the daemon calls once per DNS reply; the decision
 /// itself stays per-address, which is the shape the harness proves.
 #[must_use]
@@ -1566,12 +1564,12 @@ pub fn rebinding_intersection(
 }
 
 // ---------------------------------------------------------------------------
-// The listen-publication decision (NET-016, NET-017).
+// The listen-publication decision.
 //
 // A declared port's forward is static: bound at publish, held until the
-// box stops (NET-121). The ports a process in the box *listens* on are the
-// runtime half of the same surface — published the moment a listener opens
-// (NET-016), withdrawn the moment it closes (NET-017) — and which of them
+// box stops. The ports a process in the box *listens* on are the
+// runtime half of the same surface — published the moment a listener opens,
+// withdrawn the moment it closes — and which of them
 // the rules permit is one pure decision, kept here beside the frame
 // verdict so the relay's inbound gate, the forwarder that publishes, and
 // any future surface read one answer rather than growing a second
@@ -1586,7 +1584,7 @@ pub fn rebinding_intersection(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngressRules {
     /// The internal ports the box's declaration names, each with its
-    /// transport — the ports its mappings publish (NET-121).
+    /// transport — the ports its mappings publish.
     declared: Vec<(IpProto, u16)>,
     /// The inclusive port range a listen-published port must fall in;
     /// `None` permits no port at all.
@@ -1644,7 +1642,7 @@ impl IngressRules {
 
     /// Whether the declaration names `port` on `proto`. The fact the listen
     /// verdict reads: a declared port's forward is the declaration's
-    /// (NET-121) — bound for the mapping's transport before the box's name
+    /// — bound for the mapping's transport before the box's name
     /// was even registered and held until the box stops — so a listener on
     /// one is never a listener the watcher has anything to publish, and never
     /// one whose closing could withdraw what the declaration holds
@@ -1661,8 +1659,8 @@ impl IngressRules {
             .any(|(declared, declared_port)| *declared == proto && *declared_port == port)
     }
 
-    /// What the box's dynamic stance and permit range say about one port
-    /// (NET-043/NET-047): the one derivation every runtime ingress surface
+    /// What the box's dynamic stance and permit range say about one port:
+    /// the one derivation every runtime ingress surface
     /// reads — the daemon's `min net expose` decision and the listen
     /// verdict below both call it, so a port one surface publishes is a
     /// port the other publishes too, for the same reason.
@@ -1688,7 +1686,7 @@ impl IngressRules {
     }
 
     /// The shared verdict for one port a process in the box is listening on,
-    /// on the transport it listens with (NET-016): whether the listener
+    /// on the transport it listens with: whether the listener
     /// watcher publishes it on the box's address, and what holds the port
     /// back when it does not.
     ///
@@ -1730,7 +1728,7 @@ impl IngressRules {
 }
 
 /// What the box's dynamic stance and permit range say about one port
-/// (NET-043/NET-047) — the shared derivation behind both runtime ingress
+/// — the shared derivation behind both runtime ingress
 /// surfaces, spelled out one fact per variant so each surface can render its
 /// own typed refusal from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1755,22 +1753,22 @@ pub enum DynamicPortVerdict {
     },
 }
 
-/// What the shared listen verdict says one listening port is (NET-016):
+/// What the shared listen verdict says one listening port is:
 /// published by the watcher and admitted at the box's gate, or held back —
 /// and by which half of the box's declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenVerdict {
     /// The rules permit the port and no declaration names it: the watcher
     /// publishes it on the box's address and admits it at the gate, for as
-    /// long as a process in the box keeps listening (NET-016, NET-017).
+    /// long as a process in the box keeps listening.
     Publish,
     /// A declaration names the port on the listener's transport: its
     /// forward was bound at publish for that transport and is held until
-    /// the box stops (NET-121), so the watcher neither publishes nor
+    /// the box stops, so the watcher neither publishes nor
     /// withdraws it — the port is published already, on that transport.
     Declared,
     /// The rules do not permit the port: it stays unpublished, and a
-    /// connection to it is refused at the box's address (NET-014) rather
+    /// connection to it is refused at the box's address rather
     /// than published by a listener the rules do not permit.
     Deny,
 }
@@ -2257,22 +2255,22 @@ impl Default for ReplyFlows {
 }
 
 // ---------------------------------------------------------------------------
-// Host exposures: the client's `[host-exposures]` table (NET-159).
+// Host exposures: the client's `[host-exposures]` table.
 // ---------------------------------------------------------------------------
 
 /// The client configuration table that holds the host exposures. Only the
-/// client `config.toml` sets it. A project cannot (NET-159).
+/// client `config.toml` sets it. A project cannot.
 pub const HOST_EXPOSURES_TABLE: &str = "host-exposures";
 
 /// The warning for a project `minimal.toml` with a `[host-exposures]`
-/// table (NET-159).
+/// table.
 pub const PROJECT_HOST_EXPOSURES_IGNORED: &str = "minimal.toml has a [host-exposures] table. \
      A project cannot open host ports to its boxes, so the table is ignored. Put the table in \
      your own config.toml instead. Run `min dirs` to find that file.";
 
 /// Whether a project file's unknown keys hold a `[host-exposures]` table,
-/// which the reader ignores with [`PROJECT_HOST_EXPOSURES_IGNORED`]
-/// (NET-159). Logs that warning once when they do.
+/// which the reader ignores with [`PROJECT_HOST_EXPOSURES_IGNORED`].
+/// Logs that warning once when they do.
 pub fn warn_project_host_exposures<'a>(keys: impl IntoIterator<Item = &'a str>) -> bool {
     let found = keys.into_iter().any(|key| key == HOST_EXPOSURES_TABLE);
     if found {
@@ -2307,12 +2305,12 @@ mod tests {
     const RESOLVER: [u8; 4] = [100, 64, 0, 1];
 
     /// The lease every rule set below is compiled with — the one source
-    /// address the frames below may carry (NET-084).
+    /// address the frames below may carry.
     const LEASE: [u8; 4] = [100, 64, 0, 9];
 
     /// The host alias on the switch these tests' resolver and lease are
     /// drawn from: broadcast - 1 of the default /16, the deprecated
-    /// host-reach literal (NET-004), the address the switch's `nat` table
+    /// host-reach literal, the address the switch's `nat` table
     /// maps to the host's loopback.
     const HOST_ALIAS: [u8; 4] = [100, 64, 255, 254];
 
@@ -2321,7 +2319,7 @@ mod tests {
     const NODE: [u8; 4] = [100, 64, 255, 253];
 
     /// The Box Egress Proxy's peer address on the same switch: broadcast -
-    /// 3, where a credentialed lane's listener answers (NET-134).
+    /// 3, where a credentialed lane's listener answers.
     const BEP_PEER: [u8; 4] = [100, 64, 255, 252];
 
     /// IPv4 protocol number for TCP, for the frames below.
@@ -2525,7 +2523,7 @@ mod tests {
     }
 
     /// The sender protocol address slot is an ARP frame's source whatever
-    /// protocol the frame claims for it (NET-084): an ARP announcing a
+    /// protocol the frame claims for it: an ARP announcing a
     /// foreign address under a protocol type other than IPv4 — or under an
     /// unexpected `hlen` or `plen` — is a foreign source like any other,
     /// rejected and named the same way; an ARP whose slot carries the lease
@@ -3143,7 +3141,7 @@ mod tests {
     }
 
     /// NET-064: UDP is dropped when only TCP is allowed — and TCP to a
-    /// declared subnet still completes (NET-063).
+    /// declared subnet still completes.
     #[test]
     fn udp_is_dropped_when_only_tcp_is_allowed() {
         let rules = EgressRules::new(
@@ -3236,9 +3234,9 @@ mod tests {
 
     /// `from_policy` compiles each declared dimension and keeps the absent
     /// ones allow-all; `allow_dns_hosts` is not a frame-level rule (it is
-    /// the proxy's, NET-066) and compiles to nothing here. The lease is
+    /// the proxy's) and compiles to nothing here. The lease is
     /// carried beside the rules: the box's own address on the switch, the
-    /// source the verdict checks every frame against (NET-084).
+    /// source the verdict checks every frame against.
     #[test]
     fn from_policy_compiles_the_declared_dimensions() {
         let policy = EgressPolicy {
@@ -3377,10 +3375,10 @@ mod tests {
             rebinding_admits(answer, false, allow, deny, &infrastructure)
         };
 
-        // A public answer is admitted with no declarations at all (NET-066).
+        // A public answer is admitted with no declarations at all.
         admit([140, 82, 121, 3], None, None).unwrap();
 
-        // The box's own denies are subtracted from every name (NET-067).
+        // The box's own denies are subtracted from every name.
         let deny = cidrs(&["203.0.113.0/24"]);
         assert_eq!(
             admit([203, 0, 113, 7], None, Some(deny.as_slice())),
@@ -3485,7 +3483,7 @@ mod tests {
         };
 
         // A sibling's lease — the plane address a zone name must resolve to
-        // — is admitted with no declarations at all (NET-072), and the
+        // — is admitted with no declarations at all, and the
         // admission holds across the plane's whole span, from its first
         // address to its last, whatever the box declares.
         let allow_all = cidrs(&["0.0.0.0/0"]);
@@ -3678,7 +3676,7 @@ mod tests {
             ListenVerdict::Deny
         );
         // `ask` and `deny` both hold the port back: listening alone is
-        // never the attached human's yes (NET-138).
+        // never the attached human's yes.
         for stance in [Some(DynamicIngress::Ask), Some(DynamicIngress::Deny)] {
             let held_back = IngressRules::from_policy(Some(&IngressPolicy {
                 dynamic_ingress: stance,
@@ -3727,8 +3725,8 @@ mod tests {
             dynamic_ingress: Some(DynamicIngress::Allow),
         };
         let rules = IngressRules::from_policy(Some(&policy));
-        // The declaration's own internal port is published already
-        // (NET-121): the watcher has nothing to publish and nothing to
+        // The declaration's own internal port is published already:
+        // the watcher has nothing to publish and nothing to
         // withdraw, whatever the range says.
         assert_eq!(
             rules.listen_verdict(IpProto::Tcp, 8080),
@@ -4133,15 +4131,15 @@ mod tests {
 /// one function at one bound rather than two proofs at two, and the half
 /// that regresses fails by itself.
 ///
-/// The module also carries the rebinding intersection's harness (NET-067,
-/// [`kani_rebinding_intersection_admits_no_denied_address`]), which shares
+/// The module also carries the rebinding intersection's harness
+/// ([`kani_rebinding_intersection_admits_no_denied_address`]), which shares
 /// [`two_cidrs`] and its pinning rationale and runs at the tighter bound 4
 /// its own doc explains.
 ///
 /// The scope is deliberate. This module's first form was exhaustive over a
 /// fully symbolic 40-byte header and rule lists of symbolic *length*, and
 /// its solve outlived the CI lane — one 60-minute job timeout, then two
-/// runs cancelled nine minutes in (gominimal/minimal#1700) — because CBMC
+/// runs cancelled nine minutes in — because CBMC
 /// unwound each rule scan without being able to see it end. The harness
 /// below pins what the decision never reads and keeps every list at a
 /// concrete length; what is pinned, and why each pin is sound, is
@@ -4237,8 +4235,8 @@ mod kani_proofs {
     /// proof, each restated over the same compiled rules so neither arm can
     /// silently become unreachable (the rcache harness pattern). The frame
     /// half is restated over the same summary and rules — the lease first
-    /// (NET-084: the source is the lease), then the resolver carve-out
-    /// (NET-079), then the credentialed lane's proxy listener (NET-134),
+    /// (NET-084: the source is the lease), then the resolver carve-out,
+    /// then the credentialed lane's proxy listener,
     /// then the proxy address's own drop, then the three declared
     /// dimensions conjunctively — so a verdict that checks in a different
     /// order, or that reads `None` as deny-all, fails here. The lane's
@@ -4247,7 +4245,7 @@ mod kani_proofs {
     /// address at any port or protocol fails here; and the drop's half
     /// holds for a lane-less box on a switch that carries the proxy as
     /// much as for a laned one, so a verdict that lets an open dimension
-    /// reach the address fails here too. The listen half (NET-016) is
+    /// reach the address fails here too. The listen half is
     /// restated over the same ingress rules, below.
     ///
     /// The unwind bound is 6, with one loop to spare over the longest
@@ -4325,7 +4323,7 @@ mod kani_proofs {
         // address a boolean chooses to attach, and a second boolean that
         // chooses whether the box declared the lane — so the proof covers a
         // lane-declaring box, a lane-less box whose switch carries the
-        // proxy, and a switch that carries none (NET-134). The port and
+        // proxy, and a switch that carries none. The port and
         // protocol the setters fill are the listener's fixed ones, so the
         // oracle below reads them off the rules the same way the verdict
         // does — over a fully symbolic frame, which is where the triple,
@@ -4391,7 +4389,7 @@ mod kani_proofs {
         // an iff over the three verdicts, so neither the published nor
         // the withheld arm can silently become unreachable, and a port
         // declared on the listener's transport can never be the listener
-        // watcher's to publish (NET-121) or to withdraw (NET-081's
+        // watcher's to publish or to withdraw (NET-081's
         // sub-requirement). A port declared on the *other* transport
         // alone is in the proof beside it — the one-transport declaration
         // against the both-transport listener — where the verdict must
@@ -4480,7 +4478,7 @@ mod kani_proofs {
             plane: kani::any(),
             rfc1918: two_cidrs().unwrap_or_default(),
         };
-        // Whether the answers below come for a box-zone name (NET-072) —
+        // Whether the answers below come for a box-zone name —
         // the one fact that decides which side of the fabric plane an
         // answer is admitted on.
         let box_zone: bool = kani::any();

@@ -1,12 +1,12 @@
 //! The GitHub sign-in item: the one host keychain item that holds the
-//! sign-in's token and refresh material (BEP-002), and its instance
+//! sign-in's token and refresh material, and its instance
 //! identifier.
 //!
 //! The item has two parts. The secret is the instance identifier, the token
 //! and the refresh token. The metadata is the account, the instance
 //! identifier, the flow and the two expiry times. The metadata is a
 //! token-free copy for `min auth status`, which reads it without reading the
-//! secret (BEP-004).
+//! secret.
 //!
 //! The token item under [`SERVICE`] carries its own instance identifier, so
 //! the item a reference resolves names its own instance. On Linux the two
@@ -217,14 +217,12 @@ pub enum Standing {
     Lapsed,
 }
 
-/// How long before the token expires the proxy renews it, in seconds
-/// (BEP-069).
+/// How long before the token expires the proxy renews it, in seconds.
 pub const RENEW_WITHIN_SECS: u64 = 5 * 60;
 
 impl Metadata {
     /// True when the token has expired at `now`, or expires within
-    /// [`RENEW_WITHIN_SECS`] of it, so the proxy renews it before use
-    /// (BEP-069).
+    /// [`RENEW_WITHIN_SECS`] of it, so the proxy renews it before use.
     #[must_use]
     pub fn needs_renewal(&self, now: u64) -> bool {
         self.token_expires_at <= now.saturating_add(RENEW_WITHIN_SECS)
@@ -351,8 +349,8 @@ pub trait Keychain {
         Ok(None)
     }
 
-    /// Replace both parts of the held item in place, and create no item
-    /// (BEP-069). The write happens only while the held item is the
+    /// Replace both parts of the held item in place, and create no item.
+    /// The write happens only while the held item is the
     /// instance that `metadata` names. A logout that removed the item, or a
     /// sign-in that replaced it with a new instance, gives
     /// [`Updated::Gone`].
@@ -450,7 +448,7 @@ pub enum RefreshError {
     Failed(String),
 }
 
-/// GitHub's token endpoint, as the proxy's renewal uses it (BEP-069).
+/// GitHub's token endpoint, as the proxy's renewal uses it.
 pub trait TokenEndpoint: Send + Sync {
     /// Exchange `refresh_token` for a new token and refresh token. `flow`
     /// is the flow that produced the sign-in: a browser-flow sign-in renews
@@ -506,7 +504,7 @@ pub enum RenewError {
 }
 
 /// Renew the sign-in `instance` from its refresh material, when its token
-/// has expired or expires within [`RENEW_WITHIN_SECS`] of `now` (BEP-069).
+/// has expired or expires within [`RENEW_WITHIN_SECS`] of `now`.
 ///
 /// The function reads the item again first. When another renewal already
 /// wrote a token with time to live, it gives that token and does not renew.
@@ -614,7 +612,7 @@ pub fn renew(
     }
 }
 
-/// Store a completed sign-in in the one sign-in item (BEP-002).
+/// Store a completed sign-in in the one sign-in item.
 ///
 /// A sign-in while no item is held, or to a different account, gets a new
 /// instance identifier. A sign-in to the held item's account replaces the

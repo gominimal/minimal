@@ -79,7 +79,7 @@ pub const DENY_SET: &[&str] = &[
     "min.internal",
     // Minimal's own infrastructure: the hosted tenant issuers, the
     // registry, the build cache (`cache.minimal.dev`) and the installer.
-    // A self-hosted issuer is not under this entry (#2441).
+    // A self-hosted issuer is not under this entry.
     "minimal.dev",
     // The build cache by the name the design gives it (architecture.md
     // line 844). Gatehouse §6.10 refuses an upstream that names it. Only
@@ -370,7 +370,7 @@ impl RootCertificate {
 }
 
 /// Issues the self-signed root certificate under the held `root_key`,
-/// constrained to `union` (BEP-013). The proxy issues it at each start, so
+/// constrained to `union`. The proxy issues it at each start, so
 /// a changed union gets a root under the same key and subject.
 ///
 /// # Errors
@@ -973,7 +973,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
-        // BEP-013
         #[test]
         fn prop_root_constraints_equal_registered_union(
             module_sets in prop::collection::vec(prop::collection::vec(host(), 0..4), 0..3),
@@ -1523,7 +1522,6 @@ mod tests {
         }
     }
 
-    // BEP-013
     #[test]
     fn root_recertified_under_same_key_and_subject() {
         let (root_key, signing_key) = keys();

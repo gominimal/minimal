@@ -1,4 +1,4 @@
-//! The redemption decision (BEP-019 to BEP-025, BEP-031, BEP-058, BEP-064).
+//! The redemption decision.
 //!
 //! The proxy decides whether to redeem a sealed value in one pure function,
 //! [`decide`], over owned values. The TLS and socket shell does the I/O. It
@@ -16,25 +16,24 @@
 //! failed, as a [`Check`]. [`Check::marker`] is the word the audit record
 //! carries for it:
 //!
-//! 1. The value decrypts under this host's proxy key (BEP-019).
-//! 2. The member carries a `mode` and a recognised `breadth` (BEP-058).
-//! 3. The connection's source is the box the value names (BEP-020). A source
+//! 1. The value decrypts under this host's proxy key.
+//! 2. The member carries a `mode` and a recognised `breadth`.
+//! 3. The connection's source is the box the value names. A source
 //!    in the `host_ip` cohort passes only when the named box is a live
 //!    `host_ip` box of this host. The admission then says
 //!    [`Attributed::Cohort`], and the audit records it `cohort_attributed`.
 //!    A value that [`crate::seal::open`] refuses as bound to another box id
 //!    is [`Unsealed::OtherBox`], and this check refuses it too.
-//! 4. The sending box's declared egress admits the connection authority
-//!    (BEP-022).
-//! 5. The clock is before the value's expiry (BEP-024). A value that
+//! 4. The sending box's declared egress admits the connection authority.
+//! 5. The clock is before the value's expiry. A value that
 //!    [`crate::seal::open`] refuses as past its expiry is
 //!    [`Unsealed::Expired`], and this check refuses it too.
-//! 6. No revocation in force covers the value's box id (BEP-024, BEP-071).
+//! 6. No revocation in force covers the value's box id.
 //! 7. The member's handle passes [`crate::handle::Handle::check`]: its
 //!    signature verifies under a registered client key, its `sub` and
 //!    `node_id` equal the value's box id and Box Host, the clock is before
 //!    its expiry, its `upstream` is within the current rule and its `inject`
-//!    equals the rule's (BEP-064). A sign-in reference's rule is the module.
+//!    equals the rule's. A sign-in reference's rule is the module.
 //!    The shell reads the handle from the opened member with
 //!    [`crate::handle::read_opened`], so the handle is sealed with the value.
 //!    The member gives the handle's kind: a `store` member is a store
@@ -43,20 +42,20 @@
 //!    reference.
 //!    For a store handle, the shell gives the handle's `upstream` as the
 //!    bound set and the rule's authorities as the current set, so checks 8
-//!    to 10 read them where they read a module's host sets (BEP-032).
+//!    to 10 read them where they read a module's host sets.
 //!    Check 9 also reads the handle's `upstream` itself, so a bound set
 //!    wider than the handle never widens where the value goes.
 //! 8. The connection's port is a declared port of the module's current host
-//!    set for that hostname (BEP-031). A hostname outside the current set is
+//!    set for that hostname. A hostname outside the current set is
 //!    not credentialed, so check 10 refuses it.
 //! 9. The connection authority is in the value's bound host set and in the
-//!    handle's `upstream` (BEP-021, BEP-064).
+//!    handle's `upstream`.
 //! 10. The connection authority is in the module's current host set
 //!     (BEP-021).
 //! 11. The request's `Host` header, and the authority of an absolute-form
 //!     request target, equal the connection authority (BEP-023).
 //!
-//! [`decide`] admits only when every check passes (BEP-025). The shell then
+//! [`decide`] admits only when every check passes. The shell then
 //! substitutes the member's credential and forwards the request to the
 //! connection authority. A request that carries no sealed value goes to
 //! [`decide_plain`], which makes checks 4 and 11 alone. So the egress and
@@ -81,13 +80,13 @@ pub enum Unsealed<B> {
     /// bound the open to. [`crate::seal::open`] reports this as
     /// [`OpenError::ContextMismatch`] with [`BoundField::BoxId`], before it
     /// reads the member, so no bounds come with it. [`decide`] refuses it
-    /// at the attribution check (BEP-020).
+    /// at the attribution check.
     OtherBox,
     /// The value decrypted for the box the shell bound the open to, but it
     /// is past its expiry, or its member is past the member's own expiry.
     /// [`crate::seal::open`] reports this as [`OpenError::Expired`] before
     /// it reads the member, so no bounds come with it. [`decide`] refuses
-    /// it at the expiry check (BEP-024), after the attribution check.
+    /// it at the expiry check, after the attribution check.
     Expired,
     /// The value decrypted.
     Opened {
@@ -159,7 +158,7 @@ impl Unsealed<String> {
     }
 }
 
-/// The bounds a sealed member carries (BEP-058).
+/// The bounds a sealed member carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Bounds {
     /// The mode, or `None` when the value carries none.
@@ -212,7 +211,7 @@ pub struct Redemption<B, H, I = Inject> {
     /// between `own_ip` boxes is then always refused.
     ///
     /// An un-enrolled node has an interim, until the per-box attachment
-    /// facts (NET-132, NET-133) are built. Every VM-hosted box, `own_ip`
+    /// facts are built. Every VM-hosted box, `own_ip`
     /// included, and the host shell send from one shared attachment. The
     /// shell gives such a source as [`Attribution::HostIpCohort`]. It sets
     /// this field when the named box is any live VM-hosted box of this
@@ -223,7 +222,7 @@ pub struct Redemption<B, H, I = Inject> {
     /// The clock reading for this request, in seconds since the Unix epoch.
     pub now: u64,
     /// The box ids that the revocations in force name. The shell selects
-    /// the revocations in force before it calls [`decide`] (BEP-071).
+    /// the revocations in force before it calls [`decide`].
     pub revoked: Vec<B>,
     /// The authority the connection arrived on.
     pub authority: Authority<H>,
@@ -233,15 +232,15 @@ pub struct Redemption<B, H, I = Inject> {
     pub current_set: Vec<Authority<H>>,
     /// The request's `Host` header and request target.
     pub request: RequestAuthority<H>,
-    /// The authorities the sending box's declared egress admits (BEP-022).
+    /// The authorities the sending box's declared egress admits.
     pub egress: Vec<Authority<H>>,
-    /// The member's handle, as [`crate::handle::read_opened`] found it
-    /// (BEP-064). The shell reads it from the same [`Opened`] that gave
+    /// The member's handle, as [`crate::handle::read_opened`] found it.
+    /// The shell reads it from the same [`Opened`] that gave
     /// [`Self::unsealed`], so it is the sealed member's own `jws`.
     pub handle: Handle<H, I>,
 }
 
-/// The authorities a request names, beside the one it arrived on (BEP-023).
+/// The authorities a request names, beside the one it arrived on.
 ///
 /// An authority written with no port is port 443.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -269,7 +268,7 @@ pub struct Plain<H> {
     pub authority: Authority<H>,
     /// The request's `Host` header and request target.
     pub request: RequestAuthority<H>,
-    /// The authorities the sending box's declared egress admits (BEP-022).
+    /// The authorities the sending box's declared egress admits.
     pub egress: Vec<Authority<H>>,
 }
 
@@ -285,7 +284,7 @@ pub enum Attributed {
 
 impl Attributed {
     /// The audit record's marker for this attribution, or `None` when the
-    /// source is the named box's own address (BEP-028).
+    /// source is the named box's own address.
     #[must_use]
     pub fn marker(self) -> Option<&'static str> {
         match self {
@@ -298,34 +297,33 @@ impl Attributed {
 /// The check that refused a redemption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Check {
-    /// The value does not decrypt under this host's proxy key (BEP-019).
+    /// The value does not decrypt under this host's proxy key.
     Undecryptable,
-    /// The member carries no `mode` or no recognised `breadth` (BEP-058).
+    /// The member carries no `mode` or no recognised `breadth`.
     UnboundedMember,
-    /// The source address resolves to no live box (BEP-020).
+    /// The source address resolves to no live box.
     NoLiveBox,
     /// The source is a box other than the one the value names, or the
-    /// `host_ip` cohort when the named box is not in it (BEP-020).
+    /// `host_ip` cohort when the named box is not in it.
     CrossBox,
-    /// The clock is at or after the value's expiry (BEP-024).
+    /// The clock is at or after the value's expiry.
     Expired,
-    /// A revocation in force names the value's box (BEP-024).
+    /// A revocation in force names the value's box.
     Revoked,
     /// The hostname is in the module's current host set, but not on the
-    /// connection's port (BEP-031).
+    /// connection's port.
     OffPort,
-    /// The authority is not in the value's bound host set (BEP-021).
+    /// The authority is not in the value's bound host set.
     OutsideBoundSet,
-    /// The authority is not in the module's current host set (BEP-021).
+    /// The authority is not in the module's current host set.
     OutsideCurrentSet,
-    /// The sending box's declared egress does not admit the authority
-    /// (BEP-022).
+    /// The sending box's declared egress does not admit the authority.
     OutsideDeclaredEgress,
     /// The `Host` header or the request target names an authority other
-    /// than the connection authority (BEP-023).
+    /// than the connection authority.
     HostMismatch,
     /// The member's handle does not verify under a registered client key,
-    /// is past its expiry, or disagrees with its current rule (BEP-064).
+    /// is past its expiry, or disagrees with its current rule.
     StoreHandleInvalid,
 }
 
@@ -385,7 +383,7 @@ impl Decision {
     }
 
     /// Whether this decision admits a `host_ip` sender for another live
-    /// `host_ip` box of this host (BEP-028). This is the cohort flag for the
+    /// `host_ip` box of this host. This is the cohort flag for the
     /// connection span: the forwarder records it as `cohort_attributed` on
     /// the `box_connection` span.
     #[must_use]
@@ -420,7 +418,7 @@ pub fn decide<B: PartialEq, H: PartialEq, I: PartialEq>(
         }
         // BEP-024: open refused the value as past its expiry. The open was
         // bound to the box the source resolves to, so only the source or the
-        // declared egress (BEP-022) can fail first.
+        // declared egress can fail first.
         Unsealed::Expired => {
             return Decision::Refuse(match redemption.attribution {
                 Attribution::NoLiveBox => Check::NoLiveBox,

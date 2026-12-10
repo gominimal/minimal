@@ -1,4 +1,4 @@
-//! The `bep` binary against a real TPM (BEP-088, BEP-089).
+//! The `bep` binary against a real TPM.
 //!
 //! * `bep_keeps_its_tpm_keys_across_restarts` starts `bep` twice against
 //!   the TPM that `BEP_TPM_TCTI` names, with no Secret Service. It checks
@@ -333,7 +333,6 @@ fn tpm_lane() -> Option<(String, PathBuf)> {
     Some((tcti, tools))
 }
 
-// BEP-088, BEP-089
 #[test]
 #[ignore = "needs a TPM: set BEP_TPM_TCTI"]
 fn bep_keeps_its_tpm_keys_across_restarts() {
@@ -412,7 +411,6 @@ fn bep_keeps_its_tpm_keys_across_restarts() {
     );
 }
 
-// BEP-088
 #[test]
 #[ignore = "needs tpm2-tools: set BEP_TPM_TCTI"]
 fn bep_without_a_tpm_or_keyring_keeps_its_keys_in_the_file_store() {

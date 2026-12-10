@@ -1,4 +1,4 @@
-//! Upstream connections, kept per box (BEP-077).
+//! Upstream connections, kept per box.
 //!
 //! The proxy reuses an idle upstream connection only for the box that opened
 //! it. A connection is never shared across boxes. If it were, one box's

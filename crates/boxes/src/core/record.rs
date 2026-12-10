@@ -1,5 +1,5 @@
-//! The five states a box record is held in (BOX-011) and the decision
-//! which records a daemon restart reaps (BOX-012).
+//! The five states a box record is held in and the decision
+//! which records a daemon restart reaps.
 //!
 //! A record is in exactly one [`RecordState`]. The ending of a `stopped`
 //! or `exited` record is a typed value, so the `reason`, `exit_code` and
@@ -18,17 +18,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::BoxState;
 
-/// The exit code an OOM kill gives a box (BOX-011): 128 + SIGKILL.
+/// The exit code an OOM kill gives a box: 128 + SIGKILL.
 pub const OOM_EXIT_CODE: i32 = 137;
 
-/// The `reason` a `stopped` or `exited` record carries (BOX-011).
+/// The `reason` a `stopped` or `exited` record carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
     /// The entrypoint exited on its own.
     Exit,
-    /// The box ran past its `timeout` (BOX-037).
+    /// The box ran past its `timeout`.
     Timeout,
     /// An OOM kill ended the box.
     Oom,
@@ -120,7 +120,7 @@ pub struct StoredState {
     pub signal: Option<i32>,
 }
 
-/// How a `stopped` box ended (BOX-011, BOX-013, BOX-154).
+/// How a `stopped` box ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum StopEnding {
@@ -129,18 +129,18 @@ pub enum StopEnding {
         /// The entrypoint's exit status.
         exit_code: i32,
     },
-    /// A stop whose signal ended the entrypoint (BOX-013).
+    /// A stop whose signal ended the entrypoint.
     Signalled {
         /// That signal's number.
         signal: i32,
     },
-    /// Set at daemon start for a running record with no process left
-    /// (BOX-154), and when the start of the box's first process failed
-    /// (BOX-245): no signal from this daemon ended it.
+    /// Set at daemon start for a running record with no process left,
+    /// and when the start of the box's first process failed:
+    /// no signal from this daemon ended it.
     AtDaemonStart,
 }
 
-/// How an `exited` box ended (BOX-011).
+/// How an `exited` box ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum ExitEnding {
@@ -149,13 +149,13 @@ pub enum ExitEnding {
         /// The entrypoint's exit status.
         exit_code: i32,
     },
-    /// The box ran past its `timeout` (BOX-037).
+    /// The box ran past its `timeout`.
     Timeout,
     /// An OOM kill ended the box.
     Oom,
 }
 
-/// The one state a box record is in (BOX-011).
+/// The one state a box record is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum RecordState {
@@ -220,7 +220,7 @@ impl RecordState {
         }
     }
 
-    /// Whether a daemon restart reaps a record in this state (BOX-012):
+    /// Whether a daemon restart reaps a record in this state:
     /// only `pending` and `materializing` records, whose in-flight
     /// composition the restart lost.
     #[must_use]
@@ -230,7 +230,7 @@ impl RecordState {
 }
 
 impl RecordState {
-    /// Reads the state from the stored fields (BOX-011). A `pending`,
+    /// Reads the state from the stored fields. A `pending`,
     /// `materializing` or `running` record carries no ending, and its
     /// stored `reason`, `exit_code` and `signal` are not read. A stored
     /// `active` record, an old session included, is `running`.
@@ -307,7 +307,7 @@ impl RecordState {
     }
 }
 
-/// What a daemon restart does to a store (BOX-012).
+/// What a daemon restart does to a store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartReap<T> {
     /// The records the restart keeps, in store order.

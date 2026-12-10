@@ -1,9 +1,9 @@
 //! Store handles: the wire format, the client-key registry, and the check
-//! against the current rule (BEP-063, BEP-064).
+//! against the current rule.
 //!
 //! A store handle is the signed reference a sealed member carries in its
 //! `jws`. The client signs it under its local key, and registers that key
-//! with the proxy. A sign-in reference (BEP-005) has the same wire format.
+//! with the proxy. A sign-in reference has the same wire format.
 //!
 //! The wire format is a compact JWS, `header.payload.signature`, each part in
 //! unpadded base64url:
@@ -55,7 +55,7 @@ pub const TYP: &str = "gatehouse-store-handle+jws";
 pub enum HandleKind {
     /// An item in a host store, under a `[secret-store-rules]` rule.
     Store,
-    /// The host's GitHub sign-in item (BEP-005). The GitHub module is its
+    /// The host's GitHub sign-in item. The GitHub module is its
     /// rule.
     SignIn,
 }
@@ -278,7 +278,7 @@ impl StoreRule {
     /// for a `deny` rule, which is never redeemed, and none for a rule with
     /// no single injection form. `bep serve` holds its rules in this form,
     /// and `min` checks a rule against it at mint, so the two decide
-    /// `inject` with this one function (BEP-032).
+    /// `inject` with this one function.
     #[must_use]
     pub fn from_config(id: &str, rule: &StoreRuleConfig) -> Option<Self> {
         if rule.action == Some(StoreAction::Deny) {
@@ -367,7 +367,7 @@ pub struct Handle<H, I> {
     pub rule: Option<Rule<H, I>>,
 }
 
-/// Why a handle is invalid (BEP-064). The audit marks each one
+/// Why a handle is invalid. The audit marks each one
 /// `store_handle_invalid`. The debug log names which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Invalid {
@@ -501,7 +501,7 @@ fn read<R: Rules + ?Sized>(
         Ok(claims) => (Some(claims), Ok(()), None),
         Err(error) => match unverified_claims(jws) {
             // An unknown key is named by the header's `kid`, so the line
-            // says which key the proxy does not hold (BEP-063).
+            // says which key the proxy does not hold.
             Ok((header, claims)) => (
                 Some(claims),
                 Err(error),
@@ -849,7 +849,7 @@ mod tests {
 
     /// A redemption from box `b1` to `authority`, which passes every check
     /// but the handle's. For a store handle the bound set is the handle's
-    /// `authorities` and the current set is the rule's (BEP-032).
+    /// `authorities` and the current set is the rule's.
     fn redemption(
         authority: Authority<String>,
         read: Read,

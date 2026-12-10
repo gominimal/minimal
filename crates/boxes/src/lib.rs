@@ -129,12 +129,12 @@ pub const NET068_TOOLCHAIN_EGRESS_HOSTS: &[&str] = &[
 ///
 /// `None` on a destination list (`allow_subnets`, `allow_dns_hosts`) grants
 /// nothing once the spec is expanded: under the in-force deny-all default
-/// (NET-074) [`effective_egress`] resolves it to present and empty on every
+/// [`effective_egress`] resolves it to present and empty on every
 /// declared section, whatever the box's network mode, and only the daemon's
-/// opt-out (NET-077) keeps the earlier allow-all reading of it. Allow-all is
+/// opt-out keeps the earlier allow-all reading of it. Allow-all is
 /// therefore written out, as `0.0.0.0/0` and `::/0` in `allow_subnets`; no
 /// absent list stands in for it. `::/0` is the forward-compatible spelling:
-/// v1 compiles IPv4 rules only and drops IPv6 as a family (NET-082), so it
+/// v1 compiles IPv4 rules only and drops IPv6 as a family, so it
 /// grants nothing today. `allow_protocols` filters the reach the two
 /// destination lists grant rather than granting any, so `None` there
 /// narrows nothing: every protocol passes. `deny_subnets: None` denies
@@ -206,7 +206,7 @@ impl EgressPolicy {
     /// [`EffectiveEgress::DenyAll`], built as a real section so the gate
     /// compiles the default through the same path a declared one takes.
     ///
-    /// The resolver carve-out (NET-079) is not in the section: it lives in
+    /// The resolver carve-out is not in the section: it lives in
     /// the verdict, which admits the resolver Minimal owns for a box at
     /// DNS's port whatever the rules say.
     #[must_use]
@@ -292,7 +292,7 @@ pub struct IngressPolicy {
     /// Inclusive port range within which dynamic port-mapping requests are
     /// accepted; `None` means dynamic mapping is disallowed.
     ///
-    /// Enforced on the listen-publication surface (NET-016, NET-017): under
+    /// Enforced on the listen-publication surface: under
     /// a [`DynamicIngress::Allow`] stance, a port a process in the box
     /// *listens* on is published on the box's address while it falls inside
     /// this range — inclusively at both ends — and withdrawn when the
@@ -304,7 +304,7 @@ pub struct IngressPolicy {
     /// How dynamic port-mapping requests from inside the box are decided.
     /// `None` means the default deny-all applies.
     ///
-    /// The gate on the whole listen-publication surface (NET-016, NET-138):
+    /// The gate on the whole listen-publication surface:
     /// only `allow` publishes a port because a process listens on it. `ask`
     /// routes the request to the attached human — listening alone is never
     /// the human's yes — and `deny`, like an absent setting, keeps every
@@ -326,7 +326,7 @@ impl IngressPolicy {
     }
 }
 
-/// A box's declaration of a credentialed upstream (NET-134): the fact that
+/// A box's declaration of a credentialed upstream: the fact that
 /// the Box Egress Proxy — the node-local listener a box's credentialed
 /// traffic is steered through — is this box's infrastructure, reached at the
 /// proxy's own address on the switch whatever the box's egress rules say.
@@ -356,7 +356,7 @@ pub struct CredentialedUpstream {
     /// The upstream authorities, each `host` or `host:port`, of the
     /// `[secret-store-rules]` rules the creation accepted for this box's
     /// store references. A `dns` or `both` box's lookups of their hosts are
-    /// steered to the proxy (BEP-062). Skipped when empty, so a box with no
+    /// steered to the proxy. Skipped when empty, so a box with no
     /// store reference serializes as it did before the field existed, and a
     /// daemon that predates the field still reads its policy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -380,7 +380,7 @@ impl CredentialedUpstream {
     }
 
     /// Whether a declared lane takes effect in a box of this network mode
-    /// on a host of this kind (BEP-085). An own-address box reaches the
+    /// on a host of this kind. An own-address box reaches the
     /// proxy through the switch's gate on every host. A host-address box
     /// reaches it only on a VM host, where the host-side gate admits the
     /// box's cohort to the proxy's listener. On a native host a
@@ -439,7 +439,7 @@ pub struct BoxPolicy {
     pub egress: Option<EgressPolicy>,
     /// Ingress policy; `None` when no explicit ingress config is present.
     pub ingress: Option<IngressPolicy>,
-    /// The box's declaration of a credentialed upstream (NET-134): `Some`
+    /// The box's declaration of a credentialed upstream: `Some`
     /// marks the Box Egress Proxy's listener as this box's infrastructure —
     /// the one destination its egress rules never decide — while `None`, the
     /// absent declaration every policy without one carries, is no lane: the
@@ -451,7 +451,7 @@ pub struct BoxPolicy {
     pub credentialed_upstream: Option<CredentialedUpstream>,
     /// The `[session.network] quic443` stance, `None` when the project
     /// declares none. `None` reads as `auto`. `block` and `allow` override
-    /// the `auto` resolution on the lane's grants and steering (BEP-018).
+    /// the `auto` resolution on the lane's grants and steering.
     /// It is a setting of every box, lane or not, so a declared `block`
     /// reaches the gate of a box with no credentialed upstream. Skipped when
     /// `None`, so a policy that declares none serializes as it did before.
@@ -461,7 +461,7 @@ pub struct BoxPolicy {
 
 impl BoxPolicy {
     /// Builds a policy from its egress and ingress halves, carrying no
-    /// credentialed-upstream declaration (NET-134): the lane a box asks the
+    /// credentialed-upstream declaration: the lane a box asks the
     /// proxy for is its declaration's own, never a default.
     #[must_use]
     pub fn new(egress: Option<EgressPolicy>, ingress: Option<IngressPolicy>) -> Self {
@@ -475,7 +475,7 @@ impl BoxPolicy {
 }
 
 // ---------------------------------------------------------------------------
-// The deny-all egress default's rollout (NET-074..NET-077).
+// The deny-all egress default's rollout.
 //
 // An absent `egress` section used to mean allow-all on every dimension
 // (03-spec R2.1). The deny-all default replaces that for an own-address box:
@@ -483,7 +483,7 @@ impl BoxPolicy {
 // earlier allow-all. The release before it only announced the change.
 // ---------------------------------------------------------------------------
 
-/// Which release the deny-all egress default is in (NET-074..NET-077): a
+/// Which release the deny-all egress default is in: a
 /// build-time fact, not configuration, because it is decided by which build
 /// is running. Every path that needs it — the session gate, the session-start
 /// log line, `min session policy`, the activate note — reads
@@ -496,22 +496,21 @@ impl BoxPolicy {
 /// falling into a wildcard arm that silently keeps the old answer.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EgressDefaultPhase {
-    /// The coming default is announced at activate (NET-076); an absent
+    /// The coming default is announced at activate; an absent
     /// `egress` section still allows all. The release before the default
     /// bound; kept so the cutover's arms stay named and tested, and no
     /// build ships it now.
     Announced,
     /// The default binds: an own-address box created with no `egress`
-    /// section reaches nothing outside itself (NET-074) and shows
-    /// `deny all` in `min session policy` (NET-075), the opt-out excepted
-    /// (NET-077).
+    /// section reaches nothing outside itself and shows
+    /// `deny all` in `min session policy`, the opt-out excepted.
     InForce,
 }
 
-/// The phase this build ships: the deny-all default is in force (NET-074),
+/// The phase this build ships: the deny-all default is in force,
 /// so an own-address box with no `egress` section reaches nothing outside
-/// itself unless its daemon opted out (NET-077), and the announcement
-/// (NET-076) is retired. This constant is the whole cutover — every reader
+/// itself unless its daemon opted out, and the announcement
+/// is retired. This constant is the whole cutover — every reader
 /// of it (the session gate, the session-start line, `min session policy`,
 /// the activate note) follows — and minvmd's own phase must match it (a
 /// build-time assertion there refuses a split).
@@ -526,17 +525,17 @@ pub const EGRESS_DEFAULT_PHASE: EgressDefaultPhase = EgressDefaultPhase::InForce
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectiveEgress {
-    /// An absent `egress` section under the in-force default (NET-074):
+    /// An absent `egress` section under the in-force default:
     /// nothing outside the box is reachable, the resolver Minimal owns for
-    /// it excepted (NET-079).
+    /// it excepted.
     DenyAll,
     /// The earlier default (03-spec R2.1): every dimension allows all. What
-    /// an absent section keeps behind the daemon's opt-out (NET-077), on any
+    /// an absent section keeps behind the daemon's opt-out, on any
     /// box without an address of its own, and under the announced phase.
     #[default]
     AllowAll,
     /// The box declared its own egress section, carried as declared except
-    /// that under the in-force default (NET-074, without the opt-out) a
+    /// that under the in-force default (without the opt-out) a
     /// destination list the section leaves absent is resolved to present
     /// and empty, on a box of any network mode: an absent list in the
     /// expanded spec grants nothing.
@@ -562,7 +561,7 @@ impl EffectiveEgress {
 }
 
 /// The answer `GetEffectiveSessionPolicy` serves and `min session policy`
-/// renders (NET-075) — the shape that can carry
+/// renders — the shape that can carry
 /// [`EffectiveEgress::DenyAll`] without rewriting the strict
 /// [`BoxPolicy`] declaration. The ingress half is carried verbatim:
 /// ingress has no rollout default.
@@ -580,7 +579,7 @@ impl EffectiveEgress {
 // rejects a key it has no field for, so a fact that did not exist when it was
 // built must ride its own reply (`GetSessionRuntimeFacts`, the way live
 // ingress rides `GetLiveIngress`) rather than a new field here. The
-// credentialed-upstream lane (NET-134) breaks that rule deliberately: a
+// credentialed-upstream lane breaks that rule deliberately: a
 // policy reply a client cannot read is a visible error, while a lane it
 // cannot see is a security fact this command exists to state, and
 // `min session policy` reads no other reply that carries it.
@@ -591,7 +590,7 @@ pub struct EffectiveBoxPolicy {
     pub egress: EffectiveEgress,
     /// Ingress policy; `None` when no explicit ingress config is present.
     pub ingress: Option<IngressPolicy>,
-    /// The box's credentialed-upstream lane (NET-134), carried verbatim
+    /// The box's credentialed-upstream lane, carried verbatim
     /// from the declaration: `Some` marks the Box Egress Proxy's listener
     /// as the box's infrastructure — the one destination its egress rules
     /// never decide — and `None` is no lane. Skipped when `None`, so a
@@ -601,7 +600,7 @@ pub struct EffectiveBoxPolicy {
     pub credentialed_upstream: Option<CredentialedUpstream>,
 }
 
-/// Resolves the effective egress of a box (NET-074/NET-077). An absent
+/// Resolves the effective egress of a box. An absent
 /// `egress` section is the default's to decide: deny-all once
 /// [`EgressDefaultPhase::InForce`], on an own-address box
 /// ([`NetworkMode::OwnIp`]) whose daemon has not opted out; the shipped
@@ -615,14 +614,14 @@ pub struct EffectiveBoxPolicy {
 /// `allow_dns_hosts` is resolved to present and empty, so it grants nothing
 /// in its dimension (an absent list in the expanded spec grants nothing; the
 /// arch's default-deny rule is not mode-qualified, and a host that decides
-/// per box reads the resolved shape, NET-079); before the default is in
+/// per box reads the resolved shape); before the default is in
 /// force, or behind the opt-out, the absent list keeps the earlier allow-all
 /// reading. Only the absent-*section* default is own-address scoped.
 /// `allow_protocols` is left as declared in every arm: it filters the reach
 /// the destination lists grant and grants none itself, so `allow_subnets =
 /// ["0.0.0.0/0"]` alone is the written-out IPv4 allow-all.
 ///
-/// `opt_out` is the daemon's deny-all opt-out flag (NET-077); the caller
+/// `opt_out` is the daemon's deny-all opt-out flag; the caller
 /// threads it in from the daemon's configuration, because it is the daemon —
 /// not the client asking about a session — that knows whether it set the
 /// flag.
@@ -647,7 +646,7 @@ pub fn effective_egress(
     }
 }
 
-/// Reads the deny-all opt-out (NET-077) off its raw environment spelling:
+/// Reads the deny-all opt-out off its raw environment spelling:
 /// the one parse the VM host daemon (`MINVMD_EGRESS_DENY_ALL_OPT_OUT`) and
 /// the guest daemon (the boot token it is handed) share, so the two can
 /// never read the same value differently. Only `1`, `true`, `yes` or `on`
@@ -762,7 +761,7 @@ pub enum PolicyError {
     /// its upper bound (e.g. `(8443, 8000)`). The range is inclusive, so a
     /// reversed pair describes no ports; rejected at launch so the misconfig is
     /// named where it can be fixed, rather than persisting on the `Record` as
-    /// a permit the listen-publication surface (NET-016) would silently read
+    /// a permit the listen-publication surface would silently read
     /// as permitting nothing.
     #[error(
         "ingress dynamic_allowed_range lower bound {lo} exceeds upper bound \
@@ -771,7 +770,7 @@ pub enum PolicyError {
     InvalidDynamicRange { lo: u16, hi: u16 },
     /// An ingress `dynamic_allowed_range` lower bound is a privileged host port
     /// (< 1024). The lower bound is the smallest host port a listen-published
-    /// port may publish (NET-016), so the same rootless-privilege constraint
+    /// port may publish, so the same rootless-privilege constraint
     /// that rejects a static mapping's privileged `external_port` applies.
     /// Rejected at launch so the misconfig is named where it can be fixed,
     /// rather than surfacing as a publication the forwarder cannot bind.
@@ -981,16 +980,16 @@ pub enum BoxState {
     Materializing,
     /// Composition complete and every side-channel upload is on
     /// disk; the record is ready to apply and the session is
-    /// attachable. This is the stored spelling of the `running` state
-    /// (BOX-011), and a record that spells it `running` loads as it.
+    /// attachable. This is the stored spelling of the `running` state,
+    /// and a record that spells it `running` loads as it.
     #[default]
     #[serde(alias = "running")]
     Active,
     /// A stop ended the box, or the daemon found it running with no
-    /// process left (BOX-011). The record's `reason`, `exit_code` and
+    /// process left. The record's `reason`, `exit_code` and
     /// `signal` say how it ended.
     Stopped,
-    /// The box ended on its own, by timeout, or by an OOM kill (BOX-011).
+    /// The box ended on its own, by timeout, or by an OOM kill.
     /// The record's `reason`, `exit_code` and `signal` say how it ended.
     Exited,
 }
@@ -1037,8 +1036,8 @@ where
 }
 
 /// A box's identity: one `UUIDv7`, the one id type every record, event and
-/// reply names a box by, with its random fields from the OS CSPRNG
-/// (BEP-070): never a counter, never a digest of the box's facts. The
+/// reply names a box by, with its random fields from the OS CSPRNG:
+/// never a counter, never a digest of the box's facts. The
 /// daemon's store mints a record's id ([`Record::id`]) at creation. On a
 /// VM host the host-side registration mints the box's id outside the VM,
 /// where no process inside the VM can predict or arrange it, and its row
@@ -1098,7 +1097,7 @@ impl BoxId {
     /// is not after the last mint millisecond takes the millisecond after
     /// the last one: see [`next_mint_ms`]. So the last mint millisecond
     /// never goes back, nothing waits for the clock, and ids minted in one
-    /// process sort in mint order, which is creation order (NET-129).
+    /// process sort in mint order, which is creation order.
     #[must_use]
     pub fn mint() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1282,7 +1281,7 @@ pub mod box_id_hex {
 }
 
 /// The pair of addresses a VM host daemon allocates for a box and hands
-/// back to its creator (T66): where the box lives on the switch, and where
+/// back to its creator: where the box lives on the switch, and where
 /// it is published on the guest's loopback.
 ///
 /// One type because the pair is one fact — handed together over the
@@ -1292,7 +1291,7 @@ pub mod box_id_hex {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoxAddresses {
     /// The box's address on the switch: the lease its frames must carry
-    /// (NET-084) and the key the host-side box table's row is filed under.
+    /// and the key the host-side box table's row is filed under.
     pub switch_address: Ipv4Addr,
     /// The box's address on the guest's loopback, from the slice the host
     /// switch publishes at.
@@ -1300,7 +1299,7 @@ pub struct BoxAddresses {
 }
 
 /// The per-box egress enforcement state a host-address session's verdict runs
-/// under (NET-079): `per_box` when the session's own launch placed its box in
+/// under: `per_box` when the session's own launch placed its box in
 /// a classifier leaf of the host's cgroup tree — the state a host that can
 /// decide per box gives the host-address boxes it launches — and `none` when
 /// the launch did not, because the host cannot decide per box at all, or
@@ -1340,7 +1339,7 @@ impl HostIpEnforcement {
     }
 }
 
-/// One grant's sealed value, delivered into the box (BEP-007): the box's
+/// One grant's sealed value, delivered into the box: the box's
 /// environment holds `sealed` in the variable `variable`. The value is
 /// sealed to this host's Box Egress Proxy key, so it is not a credential
 /// anywhere else. `Debug` prints the variable and never the value.
@@ -1409,7 +1408,7 @@ pub struct Record {
     #[serde(default)]
     pub status: BoxState,
 
-    /// The `reason` a `stopped` or `exited` record ended for (BOX-011),
+    /// The `reason` a `stopped` or `exited` record ended for,
     /// as written: a reason this build does not know loads and saves
     /// unchanged. `None` for every other state, and for records that
     /// predate the field. Write it with [`Self::set_state`] and read it
@@ -1422,8 +1421,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
 
-    /// The number of the signal that ended a `stopped` box's entrypoint
-    /// (BOX-013), else `None`.
+    /// The number of the signal that ended a `stopped` box's entrypoint,
+    /// else `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
 
@@ -1441,7 +1440,7 @@ pub struct Record {
     pub hooks_enabled: bool,
 
     /// The addresses the VM host daemon handed this box's registration at
-    /// activation (T66): the switch address the attach path configures the
+    /// activation: the switch address the attach path configures the
     /// tap with instead of drawing its own, and the published loopback
     /// address the host side names the box by. Persisted so a re-attach —
     /// including after a daemon restart — attaches with the same address
@@ -1451,11 +1450,11 @@ pub struct Record {
     /// predate the field (every pre-T66 session): on a VM-backed host such
     /// a box is refused at launch and must be re-activated, since the
     /// in-VM daemon draws no address of its own once its switch is the
-    /// host's (NET-138); a native host self-allocates as it always has.
+    /// host's; a native host self-allocates as it always has.
     #[serde(default)]
     pub box_addresses: Option<BoxAddresses>,
 
-    /// The task addresses the same registration handed (NET-138): the
+    /// The task addresses the same registration handed: the
     /// switch addresses this box's task runs attach at, one run per
     /// address at a time. Each is a row on the host carrying the box's id
     /// and egress, withdrawn with the box. Kept off [`BoxAddresses`] so
@@ -1466,7 +1465,7 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_addresses: Vec<std::net::Ipv4Addr>,
 
-    /// The box id the same registration handed back (BEP-070, NET-138):
+    /// The box id the same registration handed back:
     /// the id the host's row of this box holds. The in-VM daemon names it
     /// when it asks whether the box's row still stands, and the creator
     /// when it resumes the row, so a row the host handed another box at
@@ -1482,7 +1481,7 @@ pub struct Record {
     pub box_id: Option<BoxId>,
 
     /// The per-box egress enforcement this session's own launch placed its
-    /// host-address box under (NET-079): `per_box` when the launch placed the
+    /// host-address box under: `per_box` when the launch placed the
     /// box in a classifier leaf of the host's cgroup tree, `none` when it did
     /// not — the box's own record of its launch, kept on the session record
     /// rather than in `attrs` so no client can assert it, and daemon-owned
@@ -1505,7 +1504,7 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_enforcement: Option<HostIpEnforcement>,
 
-    /// Whether a launch has bound this box's host-side row (NET-138): set,
+    /// Whether a launch has bound this box's host-side row: set,
     /// and persisted, by the first host launch of a box that carries
     /// [`Self::box_addresses`]. The row lives exactly as long as that
     /// launch's switch attachment and is never registered again, so once
@@ -1517,7 +1516,7 @@ pub struct Record {
     pub host_row_bound: bool,
 
     /// The published loopback `address:port`s this box held, and so bound a
-    /// forward for, at its last host launch (NET-129). Read back at the
+    /// forward for, at its last host launch. Read back at the
     /// box's first publish after a daemon restart: several boxes can
     /// publish one port at a shared address, one of them holds it, and the
     /// box that was serving it before the restart takes it again whichever
@@ -1529,34 +1528,34 @@ pub struct Record {
     pub bound_ports: BTreeSet<SocketAddrV4>,
 
     /// Set on a box created for a single `min task run`, so the box dies
-    /// with its run even if the daemon that accepted it does not
-    /// (NET-131): a restart's resume destroys a marked box instead of
+    /// with its run even if the daemon that accepted it does not:
+    /// a restart's resume destroys a marked box instead of
     /// bringing it back, which is the same teardown a finished run's own
     /// box-end takes. Set by the create that mints the record (the
     /// client's `BoxConfig::ends_with_run`). The box's actor clears it
-    /// when a task run starts the box's entrypoint (T43), so from then on
-    /// a restart keeps the box's record (BOX-038). Read only by the resume
+    /// when a task run starts the box's entrypoint, so from then on
+    /// a restart keeps the box's record. Read only by the resume
     /// (`resume_active_sessions`, which runs on Linux only, so on other
     /// hosts the mark is written and never read). Defaults to `false` for
     /// every record that predates the field.
     ///
     /// The destroy of a run's `running` record at restart is an interim
     /// against architecture line 495: a restart sets an orphaned
-    /// `running` record to `stopped` and keeps it (spec 29 BOX-012,
-    /// BOX-154). gominimal/inbox#731 owns the flip. The flip sets the
+    /// `running` record to `stopped` and keeps it.
+    /// gominimal/inbox#731 owns the flip. The flip sets the
     /// record to `stopped` and keeps it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ends_with_run: bool,
 
     /// The sealed value of each of the box's GitHub grants, as the
-    /// creating client minted them (BEP-007). Every host launch places
+    /// creating client minted them. Every host launch places
     /// each one in its grant's environment variable. Empty for a box with
     /// no grant and a record that predates the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<SealedDelivery>,
 
-    /// The CAs the box's provider added that no stored spec holds
-    /// (BEP-011), each PEM-encoded: the Box Egress Proxy's interception
+    /// The CAs the box's provider added that no stored spec holds,
+    /// each PEM-encoded: the Box Egress Proxy's interception
     /// anchor of a box created with no spec, or of a record written while
     /// the anchor was the one string `root_certificate`. A box created
     /// with a spec holds them in the spec's `infrastructure_cas` instead.
@@ -1576,16 +1575,16 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_trusted_cas: Vec<String>,
 
-    /// The Box Type this box was created as (BOX-001): the type its
+    /// The Box Type this box was created as: the type its
     /// received spec names, such as a project type built on
     /// [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else the creating verb's
     /// type for a create that sends no spec. Daemon-owned: the create
-    /// stamps it, after admission checked the spec's built-in root
-    /// (BOX-160). `None` for a record that predates the field.
+    /// stamps it, after admission checked the spec's built-in root.
+    /// `None` for a record that predates the field.
     #[serde(default)]
     pub box_type: Option<String>,
 
-    /// The box whose workload created this one (BOX-001), stamped by the
+    /// The box whose workload created this one, stamped by the
     /// creating daemon from the caller's per-box identity and never from
     /// the request. `None` when the caller runs outside any box, which is
     /// every caller on a host with no nesting, and for a record that
@@ -1595,7 +1594,7 @@ pub struct Record {
     pub parent: Option<BoxId>,
 
     /// The root of the project whose `minimal.toml` this box's entry came
-    /// from (BOX-001): the resolved project directory the creating client
+    /// from: the resolved project directory the creating client
     /// named, as the daemon stamped it at creation. `None` for a record
     /// that predates the field.
     #[serde(default)]
@@ -1623,7 +1622,7 @@ pub struct Record {
     /// Whether a release before Minimal 0.8 created the box. Such a box
     /// has no stored spec. Daemon-owned: the daemon start sets it on a
     /// record that has no project root, when it fills that root from
-    /// [`Self::project_path`] (#3936), and no create sets it. `false` for
+    /// [`Self::project_path`], and no create sets it. `false` for
     /// every other record.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created_before_0_8: bool,
@@ -1661,20 +1660,20 @@ impl std::fmt::Display for NameOrigin {
     }
 }
 
-/// The Box Type of a box `min session activate` creates (BOX-001).
+/// The Box Type of a box `min session activate` creates.
 pub const SESSION_BOX_TYPE: &str = "session";
 
-/// The Box Type of a box `min task run` creates (BOX-001).
+/// The Box Type of a box `min task run` creates.
 pub const TASK_BOX_TYPE: &str = "task";
 
 /// The built-in Box Type of a `[boxes.<name>]` entry that sets no type. It
-/// supplies `loadout_mode = "open"` and no constraints (BOX-046, BOX-168).
+/// supplies `loadout_mode = "open"` and no constraints.
 pub const UNTYPED_BOX_TYPE: &str = "box";
 
-/// The Box Type of a box `min` expands from a Package Build Spec (BOX-209).
+/// The Box Type of a box `min` expands from a Package Build Spec.
 pub const BUILD_BOX_TYPE: &str = "build";
 
-/// The Box Spec of a box of the `build` type (BOX-209): the part a Package
+/// The Box Spec of a box of the `build` type: the part a Package
 /// Build Spec does not choose. Everything but the package, its dependencies,
 /// its parent and its egress is the type's own.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1723,7 +1722,7 @@ impl BuildBoxSpec {
 }
 
 impl Record {
-    /// The one state the record is in (BOX-011), read from its `status`
+    /// The one state the record is in, read from its `status`
     /// and its stored ending.
     ///
     /// # Errors
@@ -1781,8 +1780,8 @@ impl Record {
     /// network mode (R2.1/R2.3, as amended for host-address egress): an egress
     /// policy is accepted on an [`NetworkMode::OwnIp`] and on a
     /// [`NetworkMode::HostNet`] `PTask` — both carry a network their egress
-    /// rules can bound (NET-120) — and rejected only on `NoNet`, which has no
-    /// network to enforce it on (NET-065). An ingress policy stays
+    /// rules can bound — and rejected only on `NoNet`, which has no
+    /// network to enforce it on. An ingress policy stays
     /// `OwnIp`-only, since the switch's static forwarder is the only ingress
     /// surface minimald can apply per-session. Returns an error naming the
     /// first incompatible section.
@@ -1817,7 +1816,7 @@ impl Record {
             validate_port_mappings(&ingress.port_mappings)?;
         }
         // A none box has no network: there is nothing to enforce an egress or
-        // ingress declaration on, so both are configuration errors (NET-065).
+        // ingress declaration on, so both are configuration errors.
         if self.network == NetworkMode::NoNet {
             if self.policy.egress.is_some() {
                 return Err(PolicyError::EgressRequiresNetwork { mode: self.network });
@@ -1885,8 +1884,7 @@ impl Record {
     }
 }
 
-/// Box names on one host and across hosts (BOX-004, BOX-005, BOX-010,
-/// BOX-143).
+/// Box names on one host and across hosts.
 ///
 /// A name is an alias of a record. Many retained records can share one
 /// name: only a live box (pending, materializing or running) holds it, so
@@ -1913,7 +1911,7 @@ pub mod box_name {
     /// room under the 63-octet DNS label limit for a fresh instance's `-<n>`.
     pub const ENTRY_NAME_MAX: usize = 48;
 
-    /// The box name an entry gives (BOX-163), as one DNS label: ASCII letters
+    /// The box name an entry gives, as one DNS label: ASCII letters
     /// and digits lowercased, `-`, `_` and `.` as `-`, other characters
     /// dropped, at most [`ENTRY_NAME_MAX`] octets, and no `-` at either end.
     /// An entry with nothing left names the box `box`. A `[box] name` or a
@@ -1941,7 +1939,7 @@ pub mod box_name {
         }
     }
 
-    /// The longest box name: one DNS label (BOX-213).
+    /// The longest box name: one DNS label.
     pub const BOX_NAME_MAX: usize = 63;
 
     /// `text` as DNS label characters, uncapped: ASCII letters and digits
@@ -1980,7 +1978,7 @@ pub mod box_name {
     /// neither a project name nor a project root.
     pub const NO_PROJECT_NAME: &str = "box";
 
-    /// Whether `text` is one DNS label (BOX-216): 1 to [`BOX_NAME_MAX`]
+    /// Whether `text` is one DNS label: 1 to [`BOX_NAME_MAX`]
     /// ASCII letters, digits and `-`, with no `-` at either end.
     #[must_use]
     pub fn is_dns_label(text: &str) -> bool {
@@ -1990,7 +1988,7 @@ pub mod box_name {
             && !text.ends_with('-')
     }
 
-    /// The project name a directory name gives (BOX-215): its bytes with
+    /// The project name a directory name gives: its bytes with
     /// each ASCII letter lowercased and each run of bytes that are not
     /// ASCII letters or digits as one `-`, cut to [`BOX_NAME_MAX`]
     /// characters, with no `-` at either end. A name with nothing left
@@ -2012,7 +2010,7 @@ pub mod box_name {
         }
     }
 
-    /// The project name of a project root path (BOX-215): its last
+    /// The project name of a project root path: its last
     /// component, converted as [`project_name_from_dir_bytes`] converts it.
     #[must_use]
     pub fn project_name_of_dir(root: &str) -> String {
@@ -2021,7 +2019,7 @@ pub mod box_name {
 
     /// The project name a create derives its box name from: the project
     /// name the request carries, else the name of the project root
-    /// directory (BOX-215), else [`NO_PROJECT_NAME`]. A path never gives
+    /// directory, else [`NO_PROJECT_NAME`]. A path never gives
     /// the name when a project name is present.
     #[must_use]
     pub fn request_project_name(project_name: Option<&str>, project_root: Option<&str>) -> String {
@@ -2054,7 +2052,7 @@ pub mod box_name {
     }
 
     /// The name the Box Host derives for a box created with no requested
-    /// name (BOX-211, BOX-213): the project name for the default entry
+    /// name: the project name for the default entry
     /// (`entry` is `None`), else `<project>-<entry>`, and then `-<n>` for
     /// the `n`th fresh instance. The project is cleaned as
     /// [`project_label`] cleans it, and the entry to DNS label characters.
@@ -2089,7 +2087,7 @@ pub mod box_name {
     /// box of this entry takes the project name alone.
     pub const DEFAULT_ENTRY: &str = "default";
 
-    /// The name a create with no requested name gives its box (BOX-211):
+    /// The name a create with no requested name gives its box:
     /// [`derived_box_name`] of the `project` name and the `entry` of the
     /// stored `spec`. [`request_project_name`] gives the project name. A spec with no readable `entry`,
     /// a spec of [`DEFAULT_ENTRY`], or no spec takes the project name
@@ -2144,11 +2142,11 @@ pub mod box_name {
         BoxId::parse_str(name).is_ok()
     }
 
-    /// The exit code of a name that a written-name check refuses
-    /// (BOX-007): the code the BOX spec gives a name that breaks a rule.
+    /// The exit code of a name that a written-name check refuses:
+    /// the code the BOX spec gives a name that breaks a rule.
     pub const NAME_RULE_EXIT_CODE: i32 = 3;
 
-    /// The rule a written name breaks (BOX-007).
+    /// The rule a written name breaks.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum NameRule {
         /// The name is not one DNS label.
@@ -2172,7 +2170,7 @@ pub mod box_name {
     }
 
     /// The refusal of a written name, from a create's requested name or a
-    /// rename, that breaks a naming rule (BOX-007). It ends the command
+    /// rename, that breaks a naming rule. It ends the command
     /// with [`NAME_RULE_EXIT_CODE`].
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct NameRuleRefusal {
@@ -2229,7 +2227,7 @@ pub mod box_name {
     }
 
     /// Checks a name that a person wrote, as a create's requested name or
-    /// a rename's new name (BOX-007): it must be one DNS label, it must
+    /// a rename's new name: it must be one DNS label, it must
     /// not fold to a reserved name, and it must not parse as a box id.
     /// A derived name never comes here: a create walks past such a name.
     ///
@@ -2258,7 +2256,7 @@ pub mod box_name {
     /// The box of `boxes`, other than `except`, that has a name folding
     /// to `name`, in any state: the running one first, else the latest.
     /// A stopped or exited box keeps its name, so a written name cannot
-    /// take it (BOX-007).
+    /// take it.
     #[must_use]
     pub fn name_holder<'a>(
         boxes: &'a [NamedBox],
@@ -2277,7 +2275,7 @@ pub mod box_name {
     }
 
     /// What a name derived from a project and an entry is made of, so the
-    /// store can walk its candidates (BOX-211, BOX-213): the project name
+    /// store can walk its candidates: the project name
     /// and the entry, when the spec names one other than
     /// [`DEFAULT_ENTRY`].
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2439,7 +2437,7 @@ pub mod box_name {
 
         /// Whether the box holds its name: it is pending, materializing
         /// or running. A stopped or exited box keeps its name but does
-        /// not hold it, so a new box can reuse the name (BOX-004). A box
+        /// not hold it, so a new box can reuse the name. A box
         /// that is still starting holds it, so two creations of one name
         /// cannot both reach `running`.
         #[must_use]
@@ -2500,7 +2498,7 @@ pub mod box_name {
 
     /// The running box on this host, other than `except`, whose name
     /// folds to `name` under ASCII case: the box that blocks a creation,
-    /// a rename or a resume to `name` (BOX-004, BOX-010, BOX-025).
+    /// a rename or a resume to `name`.
     #[must_use]
     pub fn running_holder<'a>(
         boxes: &'a [NamedBox],
@@ -2519,7 +2517,7 @@ pub mod box_name {
         boxes.into_iter().max_by_key(|b| b.id)
     }
 
-    /// Resolves an unqualified name against one host (BOX-005): the
+    /// Resolves an unqualified name against one host: the
     /// running box of that name, else the most recently created box of
     /// that name, else `None`. Names match under ASCII case folding, so
     /// a running `dev` answers for `Dev` even when a stopped `Dev`
@@ -2558,7 +2556,7 @@ pub mod box_name {
     }
 
     /// An unqualified name that matches boxes on more than one host, so
-    /// resolution picks none (BOX-005).
+    /// resolution picks none.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AmbiguousName {
         /// The name that was asked for.
@@ -2605,7 +2603,7 @@ pub mod box_name {
     impl std::error::Error for AmbiguousName {}
 
     /// Resolves an unqualified name against every host the caller can
-    /// reach (BOX-005). `hosts` pairs each host's name with its records.
+    /// reach. `hosts` pairs each host's name with its records.
     ///
     /// The answer is the host and id of the one box the name selects, or
     /// `None` when no host has a box of that name. The name selects a box
@@ -2651,11 +2649,11 @@ pub mod box_name {
         }
     }
 
-    /// Why a rename was refused (BOX-010). The box, its name and its
+    /// Why a rename was refused. The box, its name and its
     /// events stay as they were.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum RenameRefusal {
-        /// The new name breaks a naming rule (BOX-007). Exit 3.
+        /// The new name breaks a naming rule. Exit 3.
         NameRule(NameRuleRefusal),
         /// Another box on the same host has the new name, in any state.
         /// Exit 2.
@@ -2733,7 +2731,7 @@ pub mod box_name {
         }
     }
 
-    /// The `data` of the `renamed` event a rename records (BOX-010): the
+    /// The `data` of the `renamed` event a rename records: the
     /// box's name before the rename under `old_name`, `null` when it had
     /// none, and its new name under `new_name`.
     #[must_use]
@@ -2748,8 +2746,8 @@ pub mod box_name {
     }
 
     /// Checks a rename of box `id` to `new_name` on the host whose
-    /// records are `boxes` (BOX-010). The naming rules come first
-    /// (BOX-007), then the other boxes.
+    /// records are `boxes`. The naming rules come first,
+    /// then the other boxes.
     ///
     /// # Errors
     ///
@@ -3283,8 +3281,8 @@ mod tests {
         // The address of the resolver Minimal owns for a box: the switch
         // gateway, whose value only shapes the carve-out's key.
         let resolver = [100, 64, 0, 1];
-        // The box's lease, whose value only shapes the source check
-        // (NET-084), proven in `core::egress`; what is asserted here is the
+        // The box's lease, whose value only shapes the source check,
+        // proven in `core::egress`; what is asserted here is the
         // egress dimensions the deny-all arm materializes to.
         let lease = [100, 64, 0, 9];
         let declared = EgressPolicy {
@@ -3322,7 +3320,7 @@ mod tests {
 
         // The one case the default rewrites: an own-address box with no
         // `egress` section, once the default is in force, unless the daemon
-        // opted out (NET-077) — and still allow-all while the default is
+        // opted out — and still allow-all while the default is
         // only announced (NET-076's other half).
         assert_eq!(
             effective_egress(None, NetworkMode::OwnIp, EgressDefaultPhase::InForce, false),
@@ -3443,7 +3441,7 @@ mod tests {
         );
         // The same on a host-address box: the half-open shape survives on
         // no mode. (A host that decides per box refuses the narrowing
-        // natively, NET-079; the resolved shape is what a VM host's cohort
+        // natively; the resolved shape is what a VM host's cohort
         // and an unenforced box are held to.)
         let (on_host_address, direct) = reach_on(&names_only, NetworkMode::HostNet, false);
         assert_eq!(
@@ -3458,7 +3456,7 @@ mod tests {
             "names-only on a host-address box grants no direct-to-address reach: {direct:?}",
         );
 
-        // Behind the opt-out (NET-077) the absent list keeps its earlier
+        // Behind the opt-out the absent list keeps its earlier
         // allow-all reading, so the same section still reaches the address.
         let (opted_out, direct) = reach(&names_only, true);
         assert_eq!(
@@ -4182,7 +4180,7 @@ mod tests {
 
         // An explicit `deny` is the default and is treated like `None` for
         // the "ingress only on own-address" rule: it is accepted on a
-        // host-address box and on a none box too (NET-065).
+        // host-address box and on a none box too.
         let deny_ingress = IngressPolicy {
             port_mappings: vec![],
             dynamic_allowed_range: None,
@@ -4272,7 +4270,7 @@ mod tests {
         assert_eq!(s, "\"pending\"");
     }
 
-    // ---- Box names across hosts (BOX-005) ----
+    // ---- Box names across hosts ----
 
     mod box_names {
         use super::super::box_name::{
@@ -4591,7 +4589,7 @@ mod tests {
             }
 
             // One host runs it and another keeps an exited box of it: the
-            // name is ambiguous in any state (BOX-007).
+            // name is ambiguous in any state.
             let one_running = vec![
                 hosts[0].clone(),
                 (

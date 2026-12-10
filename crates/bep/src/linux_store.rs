@@ -1,4 +1,4 @@
-//! The proxy's key store on Linux (BEP-088, BEP-089): the TPM and Secret
+//! The proxy's key store on Linux: the TPM and Secret
 //! Service together. On a host with no Secret Service, Minimal's encrypted
 //! file store ([`host_items`](crate::host_items)) stands where this module
 //! says Secret Service, and each key names the store that holds it.
@@ -185,7 +185,7 @@ impl<T: KeyStore, S: KeyStore> LinuxStore<T, S> {
     /// Whether Secret Service holds a key for `role` in `slot`, for a
     /// change to the stores. A locked keyring can hold the key, so its
     /// error stops the change. A Secret Service that this session cannot
-    /// reach holds none here, as on a headless host (BEP-088).
+    /// reach holds none here, as on a headless host.
     fn secret_service_holds(&self, role: Role, slot: Slot) -> Result<bool, KeyError> {
         match self.secret_service.holds_in(role, slot) {
             Err(err @ KeyError::Locked { .. }) => {
@@ -421,7 +421,6 @@ mod tests {
         Role::ALL.map(|role| keys.get(role).store()).to_vec()
     }
 
-    // BEP-088
     #[test]
     fn linux_key_store_is_the_tpm_where_usable_else_secret_service() {
         let usable = store();
@@ -466,7 +465,6 @@ mod tests {
         assert_eq!(HeldKey::store(&memory.sealing), None);
     }
 
-    // BEP-088
     #[test]
     fn no_tpm_and_no_secret_service_refuses_start() {
         let store = store();
@@ -623,7 +621,6 @@ mod tests {
         assert_eq!(Role::ALL.map(|role| second.get(role).public().kid()), kids);
     }
 
-    // BEP-089
     #[test]
     fn a_held_key_is_never_moved_to_another_store() {
         let all: &'static [Role] = &Role::ALL;
@@ -704,7 +701,6 @@ mod tests {
         assert!(tpm.tpm.holds_in(Role::Sealing, Slot::Held).unwrap());
     }
 
-    // BEP-089
     #[test]
     fn a_missing_role_key_refuses_start_and_names_replacement() {
         let store = store();
@@ -722,7 +718,6 @@ mod tests {
         assert_eq!(store.secret_service.inner.generated(), 0);
     }
 
-    // BEP-089
     #[test]
     fn a_missing_role_with_an_unreadable_store_refuses_start_and_keeps_the_key() {
         let cases = [

@@ -1,5 +1,5 @@
 //! Injection of a store value into a request, in the form its rule
-//! registers (BEP-065, BEP-066).
+//! registers.
 //!
 //! A store reference arrives as a sealed value in one header of the
 //! request. [`inject`] removes that header, and puts the value in the
@@ -31,7 +31,7 @@ use crate::handle::Inject;
 use crate::http::{Header, Request};
 
 /// The audit marker of a refused injection: the value or the prefix holds a
-/// line break, or the form cannot carry the value (BEP-066).
+/// line break, or the form cannot carry the value.
 pub const INJECTION_INVALID: &str = "injection_invalid";
 
 /// The `basic_auth` field that carries the value as the user.

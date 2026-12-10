@@ -196,7 +196,7 @@ pub enum PatchError {
 /// A POSIX-shaped environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.
 ///
 /// Lower-case letters are POSIX-shaped too, so `http_proxy` is a strict
-/// name (BOX-207).
+/// name.
 ///
 /// Stricter than what the kernel will accept, intentionally — the strict
 /// form catches typos at config-load time and matches the convention

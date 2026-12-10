@@ -1,4 +1,4 @@
-//! The publish-verb decision for the host-side egress gate (NET-081).
+//! The publish-verb decision for the host-side egress gate.
 //!
 //! The frame half of the gate decides every frame a box sends *out*;
 //! [`super::egress`] is that decision. The other half is what the in-VM
@@ -29,7 +29,7 @@
 //!   existed, which the in-guest relay still bounds — and everything
 //!   outside the block is refused under either phase. With the per-box
 //!   default in force, as this build ships it (the creator-side
-//!   registration, T66, #1711, supplies the rows), only row-held addresses
+//!   registration, supplies the rows), only row-held addresses
 //!   publish at all.
 //! * **A retract is decided by the row at its own address, against what the
 //!   row's runtime published** — the address a retraction's summary carries
@@ -38,7 +38,7 @@
 //!   carries only the listener. The row it lands on is read by a different
 //!   dimension than a publish's: a retraction is applied only when every
 //!   record it names is in the row's *runtime-published* set — the ports the
-//!   box's own listens published (NET-016, NET-017), which the guest may
+//!   box's own listens published, which the guest may
 //!   withdraw again — and refused with [`Refusal::Unheld`] otherwise. A
 //!   declared port is never in that set: its forward is a bind the host
 //!   holds for the session's lifetime, unbound only by host-side ingress
@@ -172,7 +172,7 @@ pub struct SwitchRow {
     /// The names the row declares, as dictionary indices.
     names: Vec<u8>,
     /// The ports the row's runtime published — the box's own listens
-    /// (NET-016, NET-017) — and so the only records a retraction at the
+    /// — and so the only records a retraction at the
     /// row's address is applied for. Disjoint in meaning from `ports`: a
     /// declared port's forward is held for the session's lifetime and no
     /// guest request withdraws it. Empty until listen-publishing lands.
@@ -273,7 +273,7 @@ pub enum Applied {
     /// The announced interim applied the request: the address it publishes
     /// at is one the plan could lease but no row holds, so no row's
     /// declaration was consulted. The relay says so, rate-limited, naming
-    /// T66 (#1711).
+    /// T66.
     Interim,
 }
 
@@ -372,7 +372,7 @@ pub fn applied(
             let Some(row) = table.row_at(addr) else {
                 // No row holds the address. Inside the plan's lease block
                 // the announced interim applied the publish, before the
-                // creator-side registration (T66, #1711) published each
+                // creator-side registration published each
                 // box's row. Outside that block, or with the default in
                 // force, the failure case: an address no namespace holds
                 // never gains a publication.

@@ -1,4 +1,4 @@
-//! The TPM key store against a real TPM (BEP-088).
+//! The TPM key store against a real TPM.
 //!
 //! * `a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization`
 //!   generates the proxy's three keys in the TPM that `BEP_TPM_TCTI` names,

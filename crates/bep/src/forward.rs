@@ -1,8 +1,8 @@
 //! The forwarder: what the proxy does with each request inside a terminated
-//! flow, and with each response (BEP-030, BEP-055, BEP-N01).
+//! flow, and with each response.
 //!
-//! - The upstream leg is validated before any request goes on it
-//!   (BEP-055). [`validate`] completes the upstream TLS handshake against the
+//! - The upstream leg is validated before any request goes on it.
+//!   [`validate`] completes the upstream TLS handshake against the
 //!   host trust store, and only a completed handshake gives a [`Validated`]
 //!   stream. A [`Flow`] needs the [`ValidatedUpstream`] proof that only a
 //!   [`Validated`] stream gives, and [`substitute`] needs it too. So no code
@@ -14,13 +14,13 @@
 //!   request authority. Then a request that carries a sealed value goes to
 //!   the [`Redeemer`]. On an admit, the forwarder puts the credential in
 //!   place of the sealed value. A request that carries no sealed value goes
-//!   upstream unchanged (BEP-030). Its audit record is marked
+//!   upstream unchanged. Its audit record is marked
 //!   [`FOREIGN_CREDENTIAL`] when it carries an `Authorization` header of its
 //!   own.
 //! - [`relay_responses`] reads each response head, removes every `Alt-Svc`
-//!   header (BEP-076), and writes the canonical head to the box. It writes
+//!   header, and writes the canonical head to the box. It writes
 //!   each part of the body to the box as it arrives, and flushes it. It does
-//!   not wait for the response to complete (BEP-N01).
+//!   not wait for the response to complete.
 //!
 //! [`Unwired`], the redeemer [`crate::proxy::Proxy::new`] installs, is the
 //! test default. It refuses every sealed value as [`Check::Undecryptable`],
@@ -51,11 +51,10 @@ use crate::redeem::{self, Authority, Check, Plain, RequestAuthority};
 use crate::seal;
 use crate::store::{ReadError, ValueReader};
 
-/// The audit marker of an upstream leg that failed validation (BEP-055).
+/// The audit marker of an upstream leg that failed validation.
 pub const UPSTREAM_TLS_INVALID: &str = "upstream_tls_invalid";
 
-/// The audit marker of an unsealed request that carries its own credential
-/// (BEP-030).
+/// The audit marker of an unsealed request that carries its own credential.
 pub const FOREIGN_CREDENTIAL: &str = "foreign_credential";
 
 /// The audit marker of a redeemed credential that holds a CR, LF or NUL
@@ -78,16 +77,16 @@ pub const SEALED_HEADER_MISSING: &str = "sealed_header_missing";
 /// and no credential is put in the request.
 pub const SEALED_HEADER_MISPLACED: &str = "sealed_header_misplaced";
 
-/// The audit marker of the record a sign-in renewal writes at the proxy
-/// (BEP-069). The record is its own line, beside the request's decision.
+/// The audit marker of the record a sign-in renewal writes at the proxy.
+/// The record is its own line, beside the request's decision.
 pub const SIGN_IN_RENEWED: &str = "github_sign_in_renewed";
 
 /// The audit marker of an admitted store reference whose item is no longer
-/// stored (BEP-045).
+/// stored.
 pub const STORE_ITEM_DELETED: &str = "store_item_deleted";
 
 /// The audit marker of an admitted store reference whose item does not let
-/// the proxy read it (BEP-045).
+/// the proxy read it.
 pub const STORE_ITEM_DISABLED: &str = "store_item_disabled";
 
 /// The audit marker of an admitted store reference whose store failed the
@@ -160,7 +159,7 @@ impl UpstreamError {
 
 impl UpstreamError {
     /// The audit marker, when the failure is an audited refusal. A leg whose
-    /// handshake did not complete did not validate either (BEP-055).
+    /// handshake did not complete did not validate either.
     #[must_use]
     pub fn marker(&self) -> Option<&'static str> {
         match self {
@@ -185,7 +184,7 @@ impl From<io::Error> for UpstreamError {
     }
 }
 
-/// Completes the upstream TLS handshake for `host` on `io` (BEP-055). The
+/// Completes the upstream TLS handshake for `host` on `io`. The
 /// connector's roots are the host trust store, with the interception root
 /// taken out.
 ///
@@ -234,7 +233,7 @@ pub enum Verdict {
         /// admission, `None` for an admission from the named box itself.
         marker: Option<&'static str>,
         /// Whether the admission is cohort-attributed, for the
-        /// `box_connection` span (BEP-028).
+        /// `box_connection` span.
         cohort_attributed: bool,
     },
     /// The decision refused the request. The text is the audit marker.
@@ -258,7 +257,7 @@ impl std::fmt::Debug for Verdict {
     }
 }
 
-/// An admitted store reference (BEP-032). The forwarder reads the value
+/// An admitted store reference. The forwarder reads the value
 /// from the store for this request and injects it in `inject`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreAdmit {
@@ -296,11 +295,10 @@ pub enum Redeemed {
 
 /// The per-request decision.
 pub trait Redeemer: Send + Sync {
-    /// The authorities the box's declared egress admits (BEP-022).
+    /// The authorities the box's declared egress admits.
     fn egress(&self, box_id: &str) -> Vec<Authority<String>>;
 
-    /// Decides one request that carries `sealed`, on a flow to `authority`
-    /// (BEP-025).
+    /// Decides one request that carries `sealed`, on a flow to `authority`.
     ///
     /// The forwarder applies [`redeem::decide_plain`]'s checks, the declared
     /// egress and the request authority, before it calls this. An
@@ -361,8 +359,8 @@ pub trait Redeemer: Send + Sync {
     /// Decides one request as [`Self::redeem_reference`] does, and gives the
     /// box id its audit record names as its subject, third. The default
     /// subject is the flow's own box. A redeemer gives another box where the
-    /// flow names no single box, as a `host_ip` cohort delivery does
-    /// (BEP-084). It decides the subject in the same step as the verdict,
+    /// flow names no single box, as a `host_ip` cohort delivery does.
+    /// It decides the subject in the same step as the verdict,
     /// so the record names the box the verdict was reached for.
     fn redeem_attributed(
         &self,
@@ -399,8 +397,8 @@ pub const FLIGHT_WAIT_LIMIT: Duration = Duration::from_secs(45);
 
 /// One run in flight per key, the other callers waiting for its outcome.
 ///
-/// The proxy renews a sign-in through it, keyed by the item's instance
-/// (BEP-069). GitHub's refresh grant is single-use, so a second renewal from
+/// The proxy renews a sign-in through it, keyed by the item's instance.
+/// GitHub's refresh grant is single-use, so a second renewal from
 /// the same refresh material fails. Each request that finds the renewal in
 /// flight waits for that renewal's outcome and does not renew again.
 pub struct SingleFlight<T> {
@@ -693,8 +691,8 @@ fn sealed_in(header: usize, value: &[u8]) -> Option<SealedAt> {
     })
 }
 
-/// Puts `credential` in place of the sealed value at `at` (BEP-025). The
-/// proof says the upstream leg validated (BEP-055).
+/// Puts `credential` in place of the sealed value at `at`. The
+/// proof says the upstream leg validated.
 ///
 /// # Errors
 ///
@@ -736,7 +734,7 @@ pub fn substitute(
 }
 
 /// The authorities a request names: its `Host` header and an absolute-form
-/// target (BEP-023).
+/// target.
 #[must_use]
 pub fn request_authority(request: &Request) -> RequestAuthority<String> {
     let mut hosts = request
@@ -883,8 +881,7 @@ impl Flow {
     }
 
     /// Reads the value of the admitted store reference `admit` for this
-    /// request, and injects it in place of the sealed value at `at`
-    /// (BEP-032, BEP-033, BEP-045, BEP-065, BEP-066).
+    /// request, and injects it in place of the sealed value at `at`.
     ///
     /// The value is read now, and dropped zeroized when the request is
     /// written. It goes to no file and no log.
@@ -960,7 +957,7 @@ impl Flow {
         match result {
             Ok(()) => {
                 // The connection span names the reference as the audit
-                // record does, and never the value (BEP-028). It is set
+                // record does, and never the value. It is set
                 // only for an injection that happened.
                 span.record("store", admit.store.as_str());
                 span.record("identifier", identifier.as_str());
@@ -1057,7 +1054,7 @@ impl Flow {
     fn decide_injected(&self, request: &mut Request) -> Result<Option<String>, &'static str> {
         let span = tracing::Span::current();
         // The egress and request-authority checks hold for every request,
-        // sealed or not, before any redeemer sees it (BEP-022, BEP-023).
+        // sealed or not, before any redeemer sees it.
         let plain = Plain {
             authority: self.authority.clone(),
             request: request_authority(request),
@@ -1078,7 +1075,7 @@ impl Flow {
             Carried::Sealed(at) => {
                 // The record's box is the one the redeemer names for the
                 // value: the flow's own, or for a cohort flow the box the
-                // value names (BEP-084).
+                // value names.
                 let header = request
                     .headers
                     .get(at.header)
@@ -1399,9 +1396,9 @@ fn read_head<R: Read>(mut buf: Vec<u8>, reader: &mut R) -> Result<(Request, Vec<
 }
 
 /// The response half of a flow. It reads each response head from the
-/// upstream, removes every `Alt-Svc` header (BEP-076), and writes the
+/// upstream, removes every `Alt-Svc` header, and writes the
 /// canonical head to the box. Then it relays the body by the response's
-/// framing, and writes and flushes each part as it arrives (BEP-N01). It
+/// framing, and writes and flushes each part as it arrives. It
 /// does this for each response on a kept-alive flow.
 ///
 /// A response to `HEAD`, a `1xx`, a `204` and a `304` have no body. A body
@@ -1507,7 +1504,7 @@ where
                 *current.get_or_insert_with(|| self.flow.sent.try_recv().unwrap_or_default());
             // A `101` leaves HTTP/1.1 only for a request that asked to. Any
             // other `101` would end the parse, and every later response
-            // would reach the box unread, with its `Alt-Svc` (BEP-076). So
+            // would reach the box unread, with its `Alt-Svc`. So
             // the flow closes before a byte of it reaches the box.
             if response.status == 101 && !request.switches {
                 return Err(self.broken("unsolicited_switch"));
@@ -1559,7 +1556,7 @@ where
 
     /// Sends what the box is owed, then reads more upstream bytes onto
     /// `buf`. So no byte waits in a buffer while the relay waits for the
-    /// upstream (BEP-N01).
+    /// upstream.
     async fn fill(&mut self) -> Result<(), Stop> {
         self.send().await?;
         let Self {

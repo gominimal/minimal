@@ -1,5 +1,5 @@
 //! The boxes this proxy serves: each box's declared egress and its address
-//! stance (BEP-020, BEP-022).
+//! stance.
 //!
 //! The box's creator registers the box over the control socket
 //! ([`crate::control`]) when it creates the box, and forgets it when it
@@ -9,7 +9,7 @@
 //! `outside_declared_egress`, and attributes it to no live box.
 //!
 //! The control socket keeps each registration in a file, so a restart does
-//! not take a running box's declared egress away (#4077). The registrations
+//! not take a running box's declared egress away. The registrations
 //! the file held at the start are restored as held, not registered: they
 //! decide no request until the box's creator names the box in its
 //! `live_boxes` list ([`Boxes::confirm`]). A box that ended while the proxy
@@ -187,13 +187,13 @@ impl Boxes {
     }
 
     /// The authorities the declared egress of `box_id` admits. None for a
-    /// box that is not registered (BEP-022).
+    /// box that is not registered.
     #[must_use]
     pub fn egress(&self, box_id: &str) -> Vec<Authority<String>> {
         self.get(box_id).map(|b| b.egress).unwrap_or_default()
     }
 
-    /// The box a connection from `box_id` is attributed to (BEP-020).
+    /// The box a connection from `box_id` is attributed to.
     #[must_use]
     pub fn attribution(&self, box_id: &str) -> Attribution<String> {
         match self.get(box_id).map(|b| b.stance) {
@@ -338,7 +338,7 @@ mod tests {
         }
     }
 
-    // #4077: a registration restored at the start decides no request until
+    // A registration restored at the start decides no request until
     // the live box list names its box. The list registers the boxes it names
     // and drops the rest, and a new registration or a forget of a held box
     // takes effect at once.

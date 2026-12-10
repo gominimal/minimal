@@ -1,4 +1,4 @@
-//! The proxy's published identity (BEP-072).
+//! The proxy's published identity.
 //!
 //! The file also carries the root certificate, PEM, that the proxy issued
 //! from its root CA key at its start or at a root key replacement. A box
@@ -13,8 +13,7 @@
 //! The file is JSON, one object per role:
 //! `{"sealing": {"public": ..., "kid": ..., "store": ...}, "root": {...}, "signing": {...}}`,
 //! beside `root_not_after` and `root_certificate`. `store` names the store
-//! that holds the key, so `min auth status` can report a software key
-//! (BEP-090).
+//! that holds the key, so `min auth status` can report a software key.
 //! `public` is the uncompressed SEC1 point in unpadded base64url. A role is
 //! read only when it is used, and [`Identity::key`] refuses a role whose
 //! entry is missing, does not parse as a P-256 key, or carries a `kid` that is
@@ -57,7 +56,7 @@ impl PublishedKey {
         }
     }
 
-    /// Whether a software key in Secret Service is the key (BEP-090).
+    /// Whether a software key in Secret Service is the key.
     #[must_use]
     pub fn in_secret_service(&self) -> bool {
         self.store.as_deref() == Some("secret-service")
@@ -89,7 +88,7 @@ impl PublishedKey {
 /// root is valid for ten years. The interception CA issues its root
 /// certificate with this validity (`ROOT_VALIDITY` in [`crate::ca`] is
 /// defined from it). Its end is the expiry of every sign-in reference a mint
-/// makes (BEP-005).
+/// makes.
 pub const ROOT_VALIDITY_SECS: u64 = 10 * 365 * 24 * 60 * 60;
 
 /// The published identity: one entry per key role.
@@ -107,11 +106,11 @@ pub struct Identity {
     pub signing: Option<PublishedKey>,
     /// When the root CA's validity ends, in seconds since the Unix epoch:
     /// the root key's creation time plus [`ROOT_VALIDITY_SECS`]. A mint
-    /// reads it as the expiry of each member (BEP-005).
+    /// reads it as the expiry of each member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_not_after: Option<u64>,
     /// The current root certificate, PEM: self-signed under the root key,
-    /// with the registered names as its constraints (BEP-013, BEP-072).
+    /// with the registered names as its constraints.
     /// `None` in a file that an older `bep` published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
@@ -332,7 +331,7 @@ impl Identity {
     /// left out, with a warning. The caller passes `None` only when no
     /// identity file exists, so the roles left out were never published. A replacement never needs the
     /// whole store to be usable, so a second refused key does not keep the
-    /// old public key published (BEP-060).
+    /// old public key published.
     pub fn after_replacement<S: KeyStore>(
         store: &S,
         role: Role,
@@ -597,7 +596,6 @@ mod tests {
         }
     }
 
-    // BEP-014
     #[test]
     fn signing_key_is_non_exportable_and_has_no_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -613,7 +611,6 @@ mod tests {
         assert_eq!(published.key(Role::Signing).unwrap(), keys.signing.public());
     }
 
-    // BEP-059
     #[test]
     fn sealing_and_root_keys_persist_non_exportable() {
         let dir = tempfile::tempdir().unwrap();
@@ -735,7 +732,6 @@ mod tests {
         assert_eq!(published.key(Role::Root).unwrap(), root.public());
     }
 
-    // BEP-072
     #[test]
     fn a_value_sealed_to_the_published_identity_unseals_under_the_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -833,7 +829,6 @@ mod tests {
         assert_eq!(alone.roles(), vec![Role::Sealing, Role::Signing]);
     }
 
-    // BEP-072
     #[test]
     fn a_published_identity_carrying_no_key_is_refused_by_role() {
         let store = MemoryStore::default();
@@ -879,7 +874,6 @@ mod tests {
         assert!(err.to_string().contains("root key"), "{err}");
     }
 
-    // BEP-060
     #[test]
     fn key_replacement_kills_outstanding_members() {
         let dir = tempfile::tempdir().unwrap();
@@ -936,7 +930,6 @@ mod tests {
         }
     }
 
-    // BEP-090
     #[test]
     fn the_published_identity_names_each_key_store() {
         let dir = tempfile::tempdir().unwrap();

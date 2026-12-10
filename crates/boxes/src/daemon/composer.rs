@@ -230,7 +230,7 @@ impl SessionComposer {
 }
 
 /// Composes the expanded entry the client sent into the daemon's
-/// `contribution`, every item tagged as the project's (BOX-068).
+/// `contribution`, every item tagged as the project's.
 ///
 /// A list the entry leaves out (`None`) leaves the daemon's own list of
 /// that kind as it is. A list it carries is applied as follows:
@@ -1340,7 +1340,7 @@ mod tests {
         assert_eq!(response.lifecycle_hooks.len(), 1);
     }
 
-    /// T136: `compose_entry` sets each variable of the entry's one
+    /// `compose_entry` sets each variable of the entry's one
     /// `env_vars` table over the project's, a lower-case name included,
     /// and a contribution's loadout variables travel under `env_vars`.
     #[test]

@@ -3,12 +3,12 @@
 //!
 //! The GitHub module's v1 host set is Gatehouse §6.10's (Module host sets).
 //! A sealed member binds the module's identifier and the version of its host
-//! set (BEP-006), so a change to the set is a new version. A member sealed
+//! set, so a change to the set is a new version. A member sealed
 //! under an old version still opens. The proxy admits it for an authority
 //! only when the authority is in both the bound set and the current set.
 //!
 //! This file carries no deny set. The fixed deny set that the root's name
-//! constraints subtract lands with the leaf-certificate work (BEP-013).
+//! constraints subtract lands with the leaf-certificate work.
 
 use std::fmt;
 

@@ -1,5 +1,5 @@
 //! The Service Library: the named external services a box may use, built
-//! into `min` (gominimal/arch#209, architecture D6, "Named services").
+//! into `min` (architecture D6, "Named services").
 //!
 //! Each entry has the hosts the service needs and at most one secret form:
 //! a stored secret's authorities and injection form, or the deep module
@@ -47,13 +47,13 @@ pub struct Service {
     pub name: &'static str,
     /// The service's un-credentialed hosts. A deep-module entry lists none
     /// of the module's own hosts: those are the module's (`bep::module`), and
-    /// the entry never restates them (gominimal/arch#209). It can list a
+    /// the entry never restates them. It can list a
     /// host the module does not hold, which no credential is sent to.
     pub hosts: &'static [&'static str],
     /// The service's secret form.
     pub secret: ServiceSecret,
     /// The variable the secret is delivered under in a box, a `[secrets]`
-    /// entry's name, for an entry that holds a secret (gominimal/arch#209).
+    /// entry's name, for an entry that holds a secret.
     /// Spec 24's roster names it. `None` for an entry with hosts only.
     pub env: Option<&'static str>,
     /// The other entries whose stored secret goes to an authority this
@@ -234,7 +234,7 @@ mod tests {
         assert!(service("openai").is_none());
     }
 
-    // gominimal/arch#209: an authority that two entries share is marked in
+    // An authority that two entries share is marked in
     // both as an alternate form of one provider, and no other entry is.
     #[test]
     fn service_library_marks_entries_that_share_an_authority() {
@@ -259,7 +259,7 @@ mod tests {
         }
     }
 
-    // gominimal/arch#209: `min` checks every entry's `env`. An entry that
+    // `min` checks every entry's `env`. An entry that
     // holds a secret names one, an entry with hosts only names none, and
     // each name is one a `[secrets]` entry may have (a shell identifier),
     // unique in the library, and no variable the box's runtime depends on:
@@ -315,7 +315,7 @@ mod tests {
         assert!(!identifier("1BAD") && !identifier("A-B"));
     }
 
-    // gominimal/arch#209: the library matches a reviewed list of each
+    // The library matches a reviewed list of each
     // name's host set, injection form and alternates, so a change to an
     // entry shows in review as a change to this list. Spec 24 has the
     // roster (Karl's owner rulings of 2026-12-01, 2026-12-02 and

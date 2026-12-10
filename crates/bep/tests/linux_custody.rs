@@ -1,5 +1,4 @@
-//! The `bep` binary on a Linux host with no TPM and no Secret Service
-//! (BEP-088).
+//! The `bep` binary on a Linux host with no TPM and no Secret Service.
 //!
 //! `bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_store`
 //! starts `bep` twice with no TPM tools on `PATH` and a session bus address
@@ -78,7 +77,6 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).expect("metadata").permissions().mode() & 0o777
 }
 
-// BEP-088
 #[test]
 fn bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_store() {
     if Path::new("/dev/tpmrm0").exists() {

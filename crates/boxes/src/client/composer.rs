@@ -157,7 +157,7 @@ impl UserComposer {
 
     /// The selected loadouts' layer of a box's spec: the keys that the
     /// `mfile` expansion folds in after the entry and before the
-    /// command-line overrides (BOX-064).
+    /// command-line overrides.
     ///
     /// Today the layer carries `packages`: every package the added
     /// loadouts ask for, in the order they were added, each once. It

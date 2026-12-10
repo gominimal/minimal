@@ -1,5 +1,5 @@
 //! The supervisor's lifeline: `bep serve` stops when the process that
-//! started it is gone (#2501).
+//! started it is gone.
 //!
 //! `minvmd` starts `bep serve` with a pipe on its standard input, writes the
 //! per-boot token, and keeps its end of the pipe open for as long as it

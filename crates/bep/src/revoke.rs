@@ -1,8 +1,8 @@
-//! Revocations by box id (BEP-043, BEP-071).
+//! Revocations by box id.
 //!
 //! A revocation names one box id, and nothing more. It covers a sealed value
 //! exactly when it names the value's box id. A box id is minted fresh for
-//! each creation and never returns (BEP-070), so a box created later, under
+//! each creation and never returns, so a box created later, under
 //! any name, is covered by no earlier revocation.
 //!
 //! The control socket records a revocation when a live box is destroyed
@@ -12,8 +12,8 @@
 //! sign-in ([`crate::redeemer`], step 4).
 //!
 //! At start, [`restore`] reads every revocation record in every retained
-//! audit segment, so a revocation stays in force across a restart
-//! (BEP-068). A segment that holds one is retained until every value
+//! audit segment, so a revocation stays in force across a restart.
+//! A segment that holds one is retained until every value
 //! naming its box has expired ([`crate::audit::prune`]).
 
 use std::io;
@@ -54,7 +54,7 @@ pub fn restore(dir: impl AsRef<Path>) -> io::Result<Restored> {
 }
 
 /// True when a revocation in `revoked` covers a value that names `box_id`:
-/// some revocation names exactly that id (BEP-071).
+/// some revocation names exactly that id.
 #[must_use]
 pub fn covers<B: PartialEq>(revoked: &[B], box_id: &B) -> bool {
     revoked.iter().any(|named| named == box_id)
