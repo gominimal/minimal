@@ -79,6 +79,12 @@ pub(crate) struct DeltaSource {
     /// remote has, so it is not read as clean. `None` when there was no
     /// `.git` directory to read, or the baseline predates it.
     start_refs: Option<blake3::Hash>,
+    /// A digest of the ref files of the repository's submodules, under
+    /// `.git/modules`, when the box started ([`modules_digest`]). A commit
+    /// made in a submodule changes only these: the file walk leaves `.git`
+    /// out, and the commit count reads the top repository. `None` when there
+    /// was nothing to read, or the baseline predates it.
+    start_modules: Option<blake3::Hash>,
 }
 
 impl DeltaSource {
@@ -94,13 +100,25 @@ impl DeltaSource {
             .ok()?
             .ok()?
             .ok()?;
-        let start_tips = start_tips(&root).await;
-        let start_refs = ref_digest_of(&root).await;
+        // The git state, under one deadline for all of it, so a git that
+        // hangs never stalls the activation for more than the walk's bound.
+        // A part that runs out is left unrecorded, which errs toward a
+        // refusal at removal.
+        let (start_tips, start_refs, start_modules) = tokio::time::timeout(WALK_TIMEOUT, async {
+            (
+                start_tips(&root).await,
+                ref_digest_of(&root).await,
+                modules_digest_of(&root).await,
+            )
+        })
+        .await
+        .unwrap_or((None, None, None));
         Some(Arc::new(Self {
             root,
             baseline,
             start_tips,
             start_refs,
+            start_modules,
         }))
     }
 
@@ -188,6 +206,9 @@ struct WireBaseline {
     /// [`DeltaSource::start_refs`]; absent reads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start_refs: Option<blake3::Hash>,
+    /// [`DeltaSource::start_modules`]; absent reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_modules: Option<blake3::Hash>,
 }
 
 /// One `(path, signature)` baseline row. A list of rows rather than a
@@ -210,6 +231,7 @@ pub(crate) fn to_sidecar_bytes(
 ) -> Result<Vec<u8>, std::io::Error> {
     let start_tips = delta.and_then(|d| d.start_tips.clone());
     let start_refs = delta.and_then(|d| d.start_refs);
+    let start_modules = delta.and_then(|d| d.start_modules);
     let baseline = delta.map(|d| {
         d.baseline
             .iter()
@@ -226,6 +248,7 @@ pub(crate) fn to_sidecar_bytes(
         baseline,
         start_tips,
         start_refs,
+        start_modules,
     })
     .map_err(|e| std::io::Error::other(format!("serializing delta baseline: {e}")))
 }
@@ -248,6 +271,7 @@ pub(crate) fn from_sidecar_bytes(
     }
     let start_tips = wire.start_tips;
     let start_refs = wire.start_refs;
+    let start_modules = wire.start_modules;
     Ok(wire.baseline.map(|rows| {
         let baseline = rows
             .into_iter()
@@ -267,6 +291,7 @@ pub(crate) fn from_sidecar_bytes(
             baseline,
             start_tips,
             start_refs,
+            start_modules,
         })
     }))
 }
@@ -322,6 +347,23 @@ pub(crate) async fn assess_baseline_first(
             Ok(rows) => rows,
             Err(unread) => return unread.into_response(),
         };
+        // A commit made in a submodule changes no file the walk reads and
+        // no ref the count reads. A box with submodules whose refs moved
+        // since the start, or that has no record of them, is not checked
+        // rather than clean (#4179).
+        if git_repository_at(&root).await.is_ok()
+            && has_submodules(&root).await
+            && (delta.start_modules.is_none()
+                || modules_digest_of(&root).await != delta.start_modules)
+        {
+            return Unread {
+                path: root.join(".git").join("modules"),
+                error: "a submodule's commits changed or cannot be compared, and this check \
+                        does not count them"
+                    .to_owned(),
+            }
+            .into_response();
+        }
         return match new_commits(&root, delta.start_tips.as_deref()).await {
             Ok(commits) if commits.count > 0 => {
                 minimald_rpc::SessionDeltaResponse::ChangedWithCommits {
@@ -332,7 +374,7 @@ pub(crate) async fn assess_baseline_first(
             }
             // A `.git` that git no longer reads as this box's repository,
             // in a box that started with one: its commits cannot be
-            // counted, so the box is not read as clean (#4201).
+            // counted, so the box is not read as clean (#4179).
             Err(VcsDecline::NoRepository)
                 if root.join(".git").exists()
                     && (delta
@@ -476,17 +518,14 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
     // Submodules are not read below, so their own config cannot run a
     // program either. That leaves their work unseen, so a repository with a
     // submodule is not one this check can read: the box is not checked,
-    // rather than clean (#4201). Listing the index's entries runs nothing.
-    let index = run_git(root, &["ls-files", "--stage", "-z"])
-        .await
-        .map_err(VcsDecline::GitFailed)?;
-    if index.split('\0').any(|entry| entry.starts_with("160000 ")) {
+    // rather than clean (#4179).
+    if has_submodules(root).await {
         return Err(VcsDecline::GitFailed(
             "it has git submodules, which this check does not read".to_owned(),
         ));
     }
     // `git status` hashes a changed file through its filter driver, a
-    // program the box's config names (#4201). Every driver the config
+    // program the box's config names (#4179). Every driver the config
     // defines is set to nothing for this command, and submodules, whose own
     // config could name more, are not read.
     let overrides = filters_off(root).await.map_err(VcsDecline::GitFailed)?;
@@ -551,6 +590,59 @@ fn ref_digest(root: &Path) -> Option<blake3::Hash> {
     Some(hasher.finalize())
 }
 
+/// A digest of the ref files of the submodules' git folders under
+/// `root/.git/modules`, read without git: each `HEAD`, `packed-refs` and
+/// file under a `refs` folder, with its path. `None` when there is no such
+/// folder, or reading it failed.
+fn modules_digest(root: &Path) -> Option<blake3::Hash> {
+    let modules = root.join(".git").join("modules");
+    if !modules.is_dir() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for entry in WalkDir::new(&modules).follow_links(false) {
+        let entry = entry.ok()?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(&modules).ok()?.to_path_buf();
+        let is_ref = rel
+            .file_name()
+            .is_some_and(|n| n == "HEAD" || n == "packed-refs")
+            || rel.components().any(|c| c.as_os_str() == "refs");
+        if is_ref {
+            files.push(rel);
+        }
+    }
+    files.sort();
+    let mut hasher = blake3::Hasher::new();
+    for rel in files {
+        let contents = std::fs::read(modules.join(&rel)).ok()?;
+        hasher.update(rel.as_os_str().as_encoded_bytes());
+        hasher.update(&[0]);
+        hasher.update(&(contents.len() as u64).to_le_bytes());
+        hasher.update(&contents);
+    }
+    Some(hasher.finalize())
+}
+
+/// [`modules_digest`] on the blocking pool, bounded by [`WALK_TIMEOUT`].
+async fn modules_digest_of(root: &Path) -> Option<blake3::Hash> {
+    let root = root.to_path_buf();
+    let read = crate::traced::spawn_blocking(move || modules_digest(&root));
+    tokio::time::timeout(WALK_TIMEOUT, read).await.ok()?.ok()?
+}
+
+/// Whether the index of the repository at `root` holds a submodule entry
+/// (mode 160000). Only the modes are read, which are ASCII whatever the
+/// file names are, and listing them runs nothing. When git cannot say, a
+/// submodule is assumed, which errs toward a refusal.
+async fn has_submodules(root: &Path) -> bool {
+    run_git(root, &["ls-files", "--format=%(objectmode)"])
+        .await
+        .map_or(true, |modes| modes.lines().any(|mode| mode == "160000"))
+}
+
 /// [`ref_digest`] on the blocking pool, bounded by [`WALK_TIMEOUT`].
 async fn ref_digest_of(root: &Path) -> Option<blake3::Hash> {
     let root = root.to_path_buf();
@@ -573,26 +665,14 @@ async fn refs_moved(root: &Path, start: Option<blake3::Hash>) -> bool {
 /// for each, and `required` off, so git runs none of them. Reading the
 /// config starts no program.
 async fn filters_off(root: &Path) -> Result<Vec<(String, String)>, String> {
-    let keys = match run_git(
-        root,
-        &[
-            "config",
-            "--name-only",
-            "--null",
-            "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process|required)$",
-        ],
-    )
-    .await
-    {
-        Ok(keys) => keys,
-        // Exit 1 with nothing on stderr: no key matched.
-        Err(why) if why == "git config failed" => String::new(),
-        Err(why) => return Err(why),
-    };
+    // The whole list, which a readable config gives with success even when
+    // it names no filter, so any failure declines the check rather than
+    // reading as "no filter".
+    let keys = run_git(root, &["config", "--list", "--name-only", "--null"]).await?;
     let mut drivers: Vec<&str> = keys
         .split('\0')
         .filter_map(|key| key.strip_prefix("filter.")?.rsplit_once('.'))
+        .filter(|(_, setting)| matches!(*setting, "clean" | "smudge" | "process" | "required"))
         .map(|(driver, _)| driver)
         .collect();
     drivers.sort_unstable();
@@ -609,6 +689,9 @@ async fn filters_off(root: &Path) -> Result<Vec<(String, String)>, String> {
         })
         .collect())
 }
+
+/// The most characters of a commit subject a report carries.
+const SUBJECT_CHARS: usize = 200;
 
 /// The most commit subjects a report names; the count covers the rest.
 const SUBJECTS_SHOWN: usize = 10;
@@ -697,7 +780,9 @@ async fn unpushed_commits(root: &Path, known: &[String]) -> Result<Commits, VcsD
     if has_head {
         revs.push("HEAD");
     }
-    revs.extend(["--branches", "--not", "--remotes"]);
+    // Every ref but the remote-tracking ones: a branch, a tag, a stash, a
+    // note. A commit only `git stash` names is as lost as one on a branch.
+    revs.extend(["--exclude=refs/remotes/*", "--all", "--not", "--remotes"]);
     let excluded: Vec<u8> = known
         .iter()
         .flat_map(|tip| format!("^{tip}\n").into_bytes())
@@ -719,11 +804,16 @@ async fn unpushed_commits(root: &Path, known: &[String]) -> Result<Commits, VcsD
     let shown = format!("--max-count={SUBJECTS_SHOWN}");
     let mut log_args = vec!["log", "--format=%s", shown.as_str()];
     log_args.extend(&revs);
+    // A subject is the box's text, of any length: each is cut to
+    // [`SUBJECT_CHARS`] characters.
     let subjects = run_git_with_input(root, &log_args, Some(excluded))
         .await
         .map_err(VcsDecline::GitFailed)?
         .lines()
-        .map(str::to_owned)
+        .map(|subject| match subject.char_indices().nth(SUBJECT_CHARS) {
+            Some((cut, _)) => format!("{}…", &subject[..cut]),
+            None => subject.to_owned(),
+        })
         .collect();
     Ok(Commits { count, subjects })
 }
@@ -753,7 +843,7 @@ async fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
 ///
 /// The repository is the box's: the box wrote its config and its objects,
 /// so git runs with nothing in them able to start another program as the
-/// daemon (#4201). No fsmonitor, no signature check (`gpg.program`), no
+/// daemon (#4179). No fsmonitor, no signature check (`gpg.program`), no
 /// transport (an `ext::` remote), no lazy fetch of a partial clone's
 /// missing object, and no pager.
 async fn run_git_with_input(
@@ -779,20 +869,40 @@ async fn run_git_overriding(
     cmd.args([
         "-c",
         "core.fsmonitor=false",
+        // A git that writes the index runs `post-index-change`, and the box
+        // wrote the hooks folder. No hook runs, and no command takes the
+        // index lock to write it.
+        "-c",
+        "core.hooksPath=/dev/null",
+        "--no-optional-locks",
         "-c",
         "log.showSignature=false",
+        // No transport: a per-protocol setting outranks `protocol.allow`,
+        // and the box's config can set any of them to `always`.
         "-c",
         "protocol.allow=never",
-        // A per-protocol setting outranks `protocol.allow`, and the box can
-        // set `protocol.ext.allow=always` in its own config.
         "-c",
         "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "protocol.ssh.allow=never",
+        "-c",
+        "protocol.git.allow=never",
+        "-c",
+        "protocol.http.allow=never",
+        "-c",
+        "protocol.https.allow=never",
         "--no-pager",
     ])
     .arg("-C")
     .arg(root)
     .args(args)
     .env("GIT_NO_LAZY_FETCH", "1")
+    // Outranks every `protocol.*` setting, on gits that predate
+    // `GIT_NO_LAZY_FETCH` too: only a protocol named here is allowed, and no
+    // protocol has this name.
+    .env("GIT_ALLOW_PROTOCOL", "none")
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_CONFIG_COUNT", overrides.len().to_string())
     .stdin(if input.is_some() {
@@ -1547,7 +1657,7 @@ mod tests {
     /// The repository is the box's, so nothing in its config starts a
     /// program as the daemon: not an fsmonitor hook when git reads the
     /// status, and not `gpg.program` when `log.showSignature` is set and a
-    /// commit made in the box carries a signature (#4201).
+    /// commit made in the box carries a signature (#4179).
     #[tokio::test]
     async fn git_runs_nothing_the_box_s_config_names() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1655,7 +1765,7 @@ mod tests {
 
     /// A repository with a submodule is not checked: the status leaves the
     /// submodule out, so work in it is unseen, and the answer is not clean
-    /// (#4201).
+    /// (#4179).
     #[tokio::test]
     async fn a_repository_with_a_submodule_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -1686,9 +1796,219 @@ mod tests {
         ));
     }
 
+    /// A hook the box wrote never runs: a `git status` that refreshes the
+    /// index after a file's stat data changed would write it and run
+    /// `post-index-change` (#4179).
+    #[tokio::test]
+    async fn git_runs_no_hook_the_box_wrote() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let marks = tempfile::tempdir().unwrap();
+        let ran = marks.path().join("hook-ran");
+        let hook = root.join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The same content with a new mtime: status refreshes the index.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        write(&root, "tracked.txt", "v1");
+        assert!(vcs_at_risk(&root).await.is_some(), "git answers");
+        assert!(!ran.exists(), "git ran the box's post-index-change hook");
+    }
+
+    /// No transport runs for a lazy fetch, whichever one the box's config
+    /// allows: a promisor remote on a local path with its own
+    /// `uploadpack`, and one over ssh with its own `core.sshCommand`
+    /// (#4179).
+    #[tokio::test]
+    async fn no_transport_the_box_allows_runs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let marks = tempfile::tempdir().unwrap();
+        let script = marks.path().join("transport.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch {}/ran\nexit 1\n", marks.path().display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = script.to_str().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for (protocol, url, program_key) in [
+            (
+                "file",
+                other.path().to_str().unwrap().to_owned(),
+                "remote.origin.uploadpack",
+            ),
+            (
+                "ssh",
+                "ssh://example.invalid/repo".to_owned(),
+                "core.sshCommand",
+            ),
+        ] {
+            let Some(dir) = repo() else {
+                eprintln!("skipping: git is not available");
+                return;
+            };
+            let root = dir.path().to_path_buf();
+            let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+            for (key, value) in [
+                ("core.repositoryformatversion", "1"),
+                ("extensions.partialClone", "origin"),
+                ("remote.origin.url", url.as_str()),
+                ("remote.origin.promisor", "true"),
+                (program_key, script),
+                (&format!("protocol.{protocol}.allow"), "always"),
+            ] {
+                assert!(git_in(&root, &["config", key, value]), "{key}");
+            }
+            write(
+                &root,
+                ".git/refs/heads/ghost",
+                &format!("{}\n", "1".repeat(40)),
+            );
+            let _ = assess_baseline_first(root.clone(), Some(delta)).await;
+            let _ = vcs_at_risk(&root).await;
+            assert!(
+                !marks.path().join("ran").exists(),
+                "git ran the {protocol} transport's program"
+            );
+        }
+    }
+
+    /// A commit only `git stash` names counts: the files go back to the
+    /// start, and the stash is as lost as a branch when the box goes
+    /// (#4179).
+    #[tokio::test]
+    async fn a_stash_counts_as_commits_no_remote_has() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        write(&root, "tracked.txt", "work in progress");
+        assert!(git_in(&root, &["stash", "-q"]));
+        let answer = assess_baseline_first(root.clone(), Some(delta)).await;
+        // The stash puts the content back with a new mtime, so the file can
+        // still read as changed: what matters is that the stash counts.
+        let minimald_rpc::SessionDeltaResponse::ChangedWithCommits { commits, .. } = &answer else {
+            panic!("a stash is work no remote has: {answer:?}");
+        };
+        assert!(
+            commits
+                .iter()
+                .any(|subject| subject.starts_with("WIP on main")),
+            "{commits:?}"
+        );
+    }
+
+    /// A commit subject is the box's text: each is cut to
+    /// [`SUBJECT_CHARS`] characters (#4179).
+    #[tokio::test]
+    async fn a_long_subject_is_cut() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        let long = "é".repeat(5000);
+        assert!(git_in(
+            &root,
+            &["commit", "-q", "--allow-empty", "-m", &long]
+        ));
+        let minimald_rpc::SessionDeltaResponse::ChangedWithCommits { commits, .. } =
+            assess_baseline_first(root.clone(), Some(delta)).await
+        else {
+            panic!("a commit no remote has");
+        };
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            commits[0].chars().count(),
+            SUBJECT_CHARS + 1,
+            "200 and the ellipsis"
+        );
+        assert!(commits[0].ends_with('…'));
+    }
+
+    /// With a baseline, a commit made in a submodule changes no file the
+    /// walk reads and no ref the count reads, so the submodules' refs are
+    /// compared with the start: moved, the box is not checked rather than
+    /// clean, and untouched, it reads by its baseline as before (#4179).
+    #[tokio::test]
+    async fn a_commit_in_a_submodule_is_not_read_as_clean() {
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path().to_path_buf();
+        let Some(sub) = repo() else { return };
+        assert!(git_in(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "sub",
+            ]
+        ));
+        assert!(git_in(&root, &["commit", "-qm", "add sub"]));
+        let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
+        assert!(
+            delta.start_modules.is_some(),
+            "the submodule's refs are recorded"
+        );
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(Arc::clone(&delta))).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "an untouched submodule reads by the baseline"
+        );
+        assert!(git_in(
+            &root.join("sub"),
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "work in the submodule"
+            ]
+        ));
+        let minimald_rpc::SessionDeltaResponse::Unchecked { path, .. } =
+            assess_baseline_first(root.clone(), Some(delta)).await
+        else {
+            panic!("a commit in a submodule is not clean");
+        };
+        assert_eq!(Path::new(&path), root.join(".git/modules"));
+    }
+
+    /// A tracked file whose name is not UTF-8 does not stop the check: the
+    /// submodule test reads the index's modes alone (#4179).
+    #[tokio::test]
+    async fn a_file_name_that_is_not_utf8_does_not_stop_the_check() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(dir) = repo() else {
+            eprintln!("skipping: git is not available");
+            return;
+        };
+        let root = dir.path();
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+        std::fs::write(root.join(name), "x").unwrap();
+        assert!(git_in(root, &["add", "-A"]));
+        assert!(git_in(root, &["commit", "-qm", "odd name"]));
+        assert!(!has_submodules(root).await);
+        assert!(vcs_at_risk(root).await.is_some(), "the VCS check answers");
+    }
+
     /// A filter driver the box's config names, through `.gitattributes` and
     /// through a config file the repository includes, never runs when git
-    /// reads the status of a changed file (#4201).
+    /// reads the status of a changed file (#4179).
     #[tokio::test]
     async fn git_status_runs_no_filter_driver_the_box_names() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1775,7 +2095,7 @@ mod tests {
 
     /// A box that breaks its `.git` inside an enclosing repository: git
     /// answers for the enclosing one, and the box's commits cannot be
-    /// counted, so the box is not read as clean (#4201).
+    /// counted, so the box is not read as clean (#4179).
     #[tokio::test]
     async fn a_broken_git_folder_is_not_read_as_clean() {
         let Some(outer) = repo() else {
@@ -1833,6 +2153,7 @@ mod tests {
             baseline: armed.baseline.clone(),
             start_tips: None,
             start_refs: armed.start_refs,
+            start_modules: armed.start_modules,
         });
         assert_eq!(
             assess_baseline_first(root.clone(), Some(untipped)).await,
@@ -1843,6 +2164,7 @@ mod tests {
             baseline: armed.baseline.clone(),
             start_tips: Some(vec!["0".repeat(40)]),
             start_refs: armed.start_refs,
+            start_modules: armed.start_modules,
         });
         assert_eq!(
             assess_baseline_first(root.clone(), Some(gone)).await,
@@ -1965,6 +2287,7 @@ mod tests {
             baseline: snapshot(root).unwrap(),
             start_tips: Some(vec!["0123abcd".to_owned()]),
             start_refs: Some(blake3::hash(b"refs")),
+            start_modules: Some(blake3::hash(b"modules")),
         });
         let bytes = to_sidecar_bytes(Some(&source)).unwrap();
         let loaded = from_sidecar_bytes(&bytes, root.to_path_buf())

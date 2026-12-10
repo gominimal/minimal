@@ -7863,8 +7863,8 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
     mnl box rm "$cm_sid" </dev/null >/dev/null 2>"$WORK/rm-commits-$cm_kind.rm.err"
     rc=$?
     listed="$(box_ids 2>/dev/null || true)"
-    # The daemon counts the commits with git, which the native host and the
-    # VM guest both carry (native and KVM lanes of #4201), so every lane
+    # The daemon counts the commits with git, so the leg needs git in the
+    # daemon's host on every lane, the VM guest included, and every lane
     # names the commit.
     if [ "$rc" -ne 2 ] \
       || ! grep -q -- "has commits not pushed to any remote" "$WORK/rm-commits-$cm_kind.rm.err" \
