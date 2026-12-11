@@ -437,6 +437,8 @@ fn every_create_session_asserts_the_daemon_build() {
     assert_eq!(
         create_site_inventory(env!("CARGO_MANIFEST_DIR")),
         [
+            // A unit test's request, never sent: the spec builder refuses it.
+            "cmd/boxes/create.rs::a_run_with_no_project_file_is_refused_as_not_found = asserts nothing",
             "cmd/boxes/create.rs::activate_box = asserts",
             // A unit test's request, never sent: it checks the box spec.
             "cmd/boxes/create.rs::activation_puts_the_spec_on_the_create_request = asserts nothing",
