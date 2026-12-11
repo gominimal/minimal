@@ -8664,8 +8664,8 @@ fi
 # ---------------------------------------------------------------------------
 # An attached `min box start` of a `[boxes.*]` entry reaches the box's shell
 # (gominimal/minimal#4277). The seed declares `e2e-bsa`, an entry of the
-# built-in `box` type with no run command, so its box gets a terminal and
-# its login shell. The start runs on a REAL pty with no --detach, so it
+# built-in `box` type with `pty_enabled = true` and no run command, so its
+# box gets a terminal and its login shell. The start runs on a REAL pty with no --detach, so it
 # chains into the attach. Before the fix that attach looked the box up
 # among session boxes only, and failed "No box named <id>" with exit 4.
 # The typed marker must come back through the terminal, the detach chord
@@ -8680,7 +8680,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   bsa_seed="$(hook_mktemp /tmp/mnlbsa.XXXXXX)"
   {
     hook_seed_preamble
-    printf '\n[boxes.e2e-bsa]\n'
+    printf '\n[boxes.e2e-bsa]\npty_enabled = true\n'
   } > "$bsa_seed/minimal.toml"
   mkdir "$bsa_seed/.git"
   # The id of the box named e2e-bsa-run, or nothing.
