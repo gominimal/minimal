@@ -108,26 +108,55 @@ task from the box's copy of `minimal.toml`, which any process in the box can
 edit. An edited task gains nothing, because a task that runs gets only what
 the box already has.
 
+The command's stdin is the helper's stdin when that is a pipe or a file.
+Otherwise the command reads an empty stdin.
+
+The run ends when the task's command exits. A job that the command leaves
+running in the background does not hold the run. The job runs on as a process
+of the box, and Minimal drops what it prints after the run ends.
+
+The box's `min` answers other requests while a task runs. A task can run
+`min add` or `min task run` itself.
+
 The helper refuses a task that sets something the box does not provide. It
 exits 2 and prints the reason and the command that runs the task in a box of
-its own: `min task run <task>` on the host. It refuses a task that:
+its own: `min task run <task>` on the host. On a VM-backed host that command
+refuses a task whose `network.mode` is `own_ip`. See
+[Networking](./tasks.md#networking). The helper refuses a task that:
 
 - lists a package that the box does not have. The message names the missing
   packages. Run `min add <package>` in the box, then run the task again.
+- lists a package that the project now defines differently from the package
+  the box can install. This happens when the package's definition changed
+  after the box started. `min add` in the box does not install the new
+  definition, so the message names only the host command.
 - sets a `network` key to a value other than the one the box runs with. The
   task's `network` is the one that its own table, its type and `[defaults]`
   give it. A task with no `network` from any of those runs. The helper
   compares the task with the `mode` and `egress` rules that the box started
   with. It does not read them from the box's copy of `minimal.toml`. A task
   that sets `egress` runs only in a box that has the same rules. Stricter
-  rules and wider rules are both refused.
+  rules and wider rules are both refused. A task that sets another `network`
+  key and no `egress` runs only in a box that has no egress rules.
 - sets `network.ingress`.
 - declares a secret that the box does not hold with the same settings.
 - declares a `patch.dir` or `patch.file` entry.
-- sets a `state_key` other than the box's.
+- sets a `state_key` other than the box's. An empty `state_key` asks for a
+  temporary `/state`, so the helper refuses it in a box that keeps its
+  `/state` under a key.
 
-A task's `timeout` applies to its command. When the command runs past it,
-Minimal stops the command and the helper exits 124.
+A task's `timeout` applies to its command. You can write it as `timeout` or
+as `execution.timeout`. When the command runs past it, Minimal stops the
+command and the helper exits 124.
+
+Three things stop a task's command before it exits: its `timeout`, a helper
+that goes away (Ctrl-C, or a signal that ends `min task run`), and a stop of
+the box. Each one sends SIGTERM to the command's process group and SIGKILL
+two seconds later to what is left of the group. The first two stop nothing
+else in the box. A process that the command moved out of its group with
+`setsid` runs on until the box stops. A stop of the box stops the task's
+command first and then every other process of the box, because the task is a
+process of the box.
 
 In the sandbox of a `mip run` task, the helper runs the task in a new
 sandbox.

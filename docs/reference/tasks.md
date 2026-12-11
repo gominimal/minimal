@@ -473,8 +473,8 @@ Where the task runs sets its network mode:
 - `min task run` runs the task in a box of its own. The box takes the mode
   from [`--network`](./cli-min.md#task-run), else from the task's
   `network.mode`, else `host_ip`. The command also takes the egress flags.
-- `min run <task>` inside a box runs the task beside that box. The task takes
-  that box's mode.
+- `min run <task>` inside a box runs the task as a process of that box. The
+  task has that box's network and mode.
 
 ```toml
 [tasks.offline_check]
