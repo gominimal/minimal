@@ -1,7 +1,7 @@
-//! Named VMs (NET-052..NET-055): a VM named with `--vm` gets its own state
+//! Named VMs: a VM named with `--vm` gets its own state
 //! directory, socket, and daemon under a per-name subdirectory of the host
 //! directory, the default VM's paths are unchanged, and stopping one VM leaves
-//! the other running. Reaping scoped to this checkout's VMs (NET-056) is a
+//! the other running. Reaping scoped to this checkout's VMs is a
 //! shell harness, `scripts/reap-vms_test.sh`.
 //!
 //! These tests run on hosts with or without libkrun — every lane. A VM's
@@ -67,7 +67,7 @@ impl BinRun {
     }
 }
 
-/// The state directory a VM named `vm` owns under `base` (NET-054): the
+/// The state directory a VM named `vm` owns under `base`: the
 /// per-name subdirectory of the host dir for a named VM, the host dir
 /// itself for the default VM.
 fn host_dir(base: &Path, vm: &str) -> PathBuf {
@@ -388,7 +388,7 @@ fn stop_one_vm_leaves_other_running() {
         stop.output()
     );
 
-    // The one-per-stop line (NET-055) belongs to the witness that observes
+    // The one-per-stop line belongs to the witness that observes
     // the VM die — the `run` supervisor, or a foreground `boot` — so a real
     // stop's line lands in that witness's log, never on the CLI's stdout.
     // This libkrun-less harness cannot run a supervisor, so what it pins

@@ -1,5 +1,5 @@
-//! The VM host daemon's box control socket (T66) — the one host-side door a
-//! client has to the box table ([`crate::box_registry`], NET-138).
+//! The VM host daemon's box control socket — the one host-side door a
+//! client has to the box table ([`crate::box_registry`]).
 //!
 //! On a minvmd-backed host, `min session activate` registers every
 //! own-address box here before it creates the session: it writes one
@@ -19,17 +19,17 @@
 //! session start and on `min ls`, read here rather than through the in-VM
 //! daemon because a guest relaying a host fact is forgeable from inside the
 //! escape boundary. The same read answers the hostname proxy's publish
-//! outcome (T93): when the supervisor reached a cause that names why the
+//! outcome: when the supervisor reached a cause that names why the
 //! proxy is not serving, the reply carries it (see
 //! [`ProxyPublishStatus`]), so the CLI's surfaces say *why*, not just that.
 //! The read touches no row and mutates nothing. The read-only row verb
-//! (`read_row`, NET-138) is the same shape again: one live box's row — its
+//! (`read_row`) is the same shape again: one live box's row — its
 //! switch address, its derived egress allow-list, its declared and
 //! runtime-admitted ports — answered for a name a live box holds, and the
 //! no-row marker for one nothing holds. A destroyed box's row answers
 //! nothing, because a withdrawn row is gone, not archived.
 //!
-//! Two doors, because two peers (NET-138). The host's control socket takes
+//! Two doors, because two peers. The host's control socket takes
 //! the registrations, their withdrawals, and both read-only verbs; the
 //! second door — [`GUEST_CONTROL_SOCK_FILE`] — is the in-VM daemon's
 //! control channel, bridged to the guest over vsock at
@@ -48,7 +48,7 @@
 //! host-side copy to the daemon's own audit log
 //! (`audit/box-admissions.log`, in the same state dir the sockets live in).
 //!
-//! The ask verbs (NET-045) split across the doors the same way. The guest
+//! The ask verbs split across the doors the same way. The guest
 //! door takes `admit_ask`, the in-VM daemon's report that an expose was
 //! decided `ask`: the ask is recorded pending under an id this daemon
 //! mints, and the connection is held until the ask ends. The host socket
@@ -68,7 +68,7 @@
 //! with them: a failed registration answers the client with the reason and
 //! keeps serving, and a client that never reaches the socket (a supervisor
 //! predating this module) still activates, handed no addresses — with the
-//! egress gate dropping its frames under the unregistered rule (NET-085).
+//! egress gate dropping its frames under the unregistered rule.
 //!
 //! The v1 posture, stated: the trust is the uid. The bind tightens the
 //! host dir to 0700 when the daemon owns it, refuses one it does not
@@ -87,7 +87,7 @@
 //! not a design endpoint.
 //!
 //! A box whose row is gone — never registered, or withdrawn at destroy —
-//! is dropped by the gate's unregistered rule unconditionally (NET-085);
+//! is dropped by the gate's unregistered rule unconditionally;
 //! the flip that lands with the last row source (T66's follow-up) decides
 //! only what the publish half admits, not a change this socket makes.
 
@@ -118,14 +118,14 @@ pub const CONTROL_SOCK_FILE: &str = "control.sock";
 
 /// The in-VM daemon's control channel's file name, beside the control
 /// socket in the same host dir: the door the port reports
-/// (NET-138) arrive on, bridged to the guest over vsock at
+/// arrive on, bridged to the guest over vsock at
 /// [`minimald_rpc::VM_HOST_BOX_REPORT_PORT`] — the one channel from inside
 /// the microVM that answers, because a report the grant refused must be
 /// refused *to the reporter* for the publish to unwind.
 pub const GUEST_CONTROL_SOCK_FILE: &str = "guest-control.sock";
 
 /// The env the supervisor hands the VMM child the guest report door's path
-/// under (T94): the child is the process that owns the libkrun context, so
+/// under: the child is the process that owns the libkrun context, so
 /// only it can register the door's vsock port — and it registers the port
 /// exactly when the env names a door the supervisor bound, which is how the
 /// door is bound only once the bridge is up. The name lives here, beside
@@ -152,7 +152,7 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Which socket a request arrived on (NET-138): the door is the verb's
+/// Which socket a request arrived on: the door is the verb's
 /// access control. [`ControlDoor::Host`] is the host's own control socket,
 /// whose owner-only file mode is every row operation's and the read-only
 /// row verb's gate; [`ControlDoor::GuestReports`] is the in-VM daemon's
@@ -165,8 +165,8 @@ enum ControlDoor {
     Host,
     /// The in-VM daemon's control channel: the port reports alone. Bound
     /// by the supervisor for the vsock bridge at
-    /// [`minimald_rpc::VM_HOST_BOX_REPORT_PORT`] (T94,
-    /// [`spawn_guest_reports_door`]); before the bridge hands the door
+    /// [`minimald_rpc::VM_HOST_BOX_REPORT_PORT`]
+    /// ([`spawn_guest_reports_door`]); before the bridge hands the door
     /// over, no report can reach it, and the tests drive it directly.
     GuestReports,
 }
@@ -212,7 +212,7 @@ const MAX_REQUEST_LINE: usize = 64 * 1024;
 const MAX_LOGGED_PARSE_ERROR: usize = 512;
 
 /// How many times one VM start may ask the guest to publish the hostname
-/// proxy (T93): the first boot plus every redraw an address-in-use publish
+/// proxy: the first boot plus every redraw an address-in-use publish
 /// forced. A constant, not a configuration: the bound exists to end a start
 /// whose every drawn port is taken — a host where a start cannot find one
 /// free port in three draws is a host whose problem the operator must see,
@@ -220,7 +220,7 @@ const MAX_LOGGED_PARSE_ERROR: usize = 512;
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 pub(crate) const PUBLISH_TRIES: usize = 3;
 
-/// How [`decide_publish`] names whoever kept a port from publishing (T93):
+/// How [`decide_publish`] names whoever kept a port from publishing:
 /// the one fact the host side can vouch for. The kernel says a bind is
 /// refused, not who refused it — the guest's own log tail is where the
 /// taker's own identity, if anywhere, is said.
@@ -228,7 +228,7 @@ pub(crate) const PUBLISH_TRIES: usize = 3;
 pub(crate) const HELD_BY_ANOTHER_PROCESS: &str = "another process on the host";
 
 /// What the supervisor learned about the publish of the hostname-proxy port
-/// it reserved (T93): the guest's report over the boot-marker channel — the
+/// it reserved: the guest's report over the boot-marker channel — the
 /// one control path from inside a microVM to the VM host daemon — or, when
 /// no report arrived inside the watch, the supervisor's own probe of the
 /// port. The guest's voice is the one that can say the port was *taken*
@@ -261,7 +261,7 @@ pub(crate) enum GuestPublish {
 }
 
 /// Who the supervisor found on the reserved port when the publish watch
-/// expired without the guest's report (T93) — the identification that lets
+/// expired without the guest's report — the identification that lets
 /// a missing report be decided instead of guessed at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
@@ -299,7 +299,7 @@ pub(crate) fn classify_no_report_holder(
     }
 }
 
-/// What the supervisor does with what it learned about the publish (T93):
+/// What the supervisor does with what it learned about the publish:
 /// [`decide_publish`]'s verdict, composed of facts the reservation and the
 /// port's origin already hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,7 +336,7 @@ pub(crate) enum PublishDecision {
     },
 }
 
-/// What one learned publish outcome means for the start (T93), given
+/// What one learned publish outcome means for the start, given
 /// whether the port was drawn or the operator's pin and how many publish
 /// tries the start has spent.
 ///
@@ -402,7 +402,7 @@ pub(crate) fn decide_publish(
     }
 }
 
-/// The hostname proxy's publish state for this VM (T93) — the host fact the
+/// The hostname proxy's publish state for this VM — the host fact the
 /// CLI's `min ls` row and session-start message read to *name why* the proxy
 /// is not serving, in the same read that already carries the answerer's
 /// state. Held by the supervisor, written when a start fails on the publish
@@ -415,7 +415,7 @@ pub(crate) fn decide_publish(
 /// read already serves under.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 ///
-/// The second cell is the host ports the proxy serves on (NET-154): the
+/// The second cell is the host ports the proxy serves on: the
 /// port the start handed, and the preferred port in front of it once the
 /// reclaim watcher took that port back ([`crate::net::proxy_reclaim`]).
 #[derive(Clone, Default)]
@@ -460,7 +460,7 @@ impl ProxyPublishStatus {
         }
     }
 
-    /// Clear any cause recorded on `port` (NET-022): the held-port watcher
+    /// Clear any cause recorded on `port`: the held-port watcher
     /// published the port, so the proxy serves there now. A cause on another
     /// port stays, because this publish does not answer it.
     pub(crate) fn clear_down(&self, port: u16) {
@@ -483,8 +483,8 @@ impl ProxyPublishStatus {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = vec![port];
     }
 
-    /// Record that the proxy also serves on its preferred port `preferred`
-    /// (NET-150): the reclaim watcher published it beside the substitute,
+    /// Record that the proxy also serves on its preferred port `preferred`:
+    /// the reclaim watcher published it beside the substitute,
     /// so the preferred port goes first and the substitute stays.
     pub(crate) fn add_preferred(&self, preferred: u16) {
         let mut ports = self
@@ -511,8 +511,8 @@ impl ProxyPublishStatus {
             .clone()
     }
 
-    /// The proxy-down fact to serve beside the read-only verb's answer
-    /// (T93): the port and the cause the supervisor wrote, for the reply
+    /// The proxy-down fact to serve beside the read-only verb's answer:
+    /// the port and the cause the supervisor wrote, for the reply
     /// to carry next to the answerer's own state — or `None`, to let the
     /// answerer's state answer alone as it always did.
     pub(crate) fn down(&self) -> Option<(u16, ProxyDownCause)> {
@@ -523,7 +523,7 @@ impl ProxyPublishStatus {
     }
 }
 
-/// Whether the Box Egress Proxy's listener is live (BEP-062): the fact the
+/// Whether the Box Egress Proxy's listener is live: the fact the
 /// guest report door answers [`BoxControlRequest::ProxyListening`] from.
 ///
 /// The doors are bound before the proxy starts, so the cell starts empty
@@ -624,7 +624,7 @@ pub fn spawn(
         })
 }
 
-/// Bind the in-VM daemon's report door (T94, NET-138) at
+/// Bind the in-VM daemon's report door at
 /// [`GUEST_CONTROL_SOCK_FILE`] beside `control_sock_path` and serve the
 /// port-report verbs on it against `boxes` on a dedicated thread, answering
 /// the door's bound path so the caller hands the VMM child the same socket
@@ -663,7 +663,7 @@ pub fn spawn_guest_reports_door(
 }
 
 /// [`spawn_guest_reports_door`], with the Box Egress Proxy's listener cell
-/// the door answers [`BoxControlRequest::ProxyListening`] from (BEP-062).
+/// the door answers [`BoxControlRequest::ProxyListening`] from.
 /// The supervisor binds the door through this, and attaches the proxy's
 /// flag to `bep_listening` once the proxy starts.
 pub fn spawn_guest_reports_door_with_proxy(
@@ -685,7 +685,7 @@ pub fn spawn_guest_reports_door_with_proxy(
     crate::sock::enforce_socket_permissions(&sock_path)?;
     let audit_path = audit_log_path(&sock_path);
     // The in-VM daemon's RPC bridge sits beside the control socket, as the
-    // stop path finds it (NET-085).
+    // stop path finds it.
     let reconcile = spawn_host_ip_reconcile(
         boxes.clone(),
         control_sock_path.with_file_name(paths::SSH_SOCK_FILE),
@@ -863,7 +863,7 @@ fn serve_connection(
         // answer, nothing to log past the connection level.
         return Ok(());
     };
-    // The read-only mirror-collisions verb (T126) is answered before the
+    // The read-only mirror-collisions verb is answered before the
     // shared verbs parse, on the host door only. A guest asking for it
     // falls through to the parse refusal, as any verb it may not ask does.
     if door == ControlDoor::Host
@@ -888,7 +888,7 @@ fn serve_connection(
         }
     };
     // A box event on the guest door asks the host_ip reconcile to read the
-    // in-VM daemon's session list (NET-085). The nudge carries nothing the
+    // in-VM daemon's session list. The nudge carries nothing the
     // guest says: the list it reads decides. Root in the VM controls that
     // list, so it can move the union, but only within the rules host clients
     // admitted, never past them. A false `running` can restore a set-aside
@@ -904,13 +904,13 @@ fn serve_connection(
         );
         return Ok(());
     }
-    // A listen notice is the fixed, size-bounded message (NET-138): a line
+    // A listen notice is the fixed, size-bounded message: a line
     // past its bound is refused before it reaches the mirror.
     if let Some(reply) = oversized_listen_notice(&request, &line) {
         return write_reply(&mut stream, &reply);
     }
     // The ask verbs hold their connection open for as long as the ask or
-    // the subscription lives (NET-045), so each runs on a thread of its
+    // the subscription lives, so each runs on a thread of its
     // own under its kind's cap, freeing this connection's door slot at
     // once: an ask waiting on a human must not hold a slot a report or a
     // registration needs.
@@ -1039,7 +1039,7 @@ fn is_guest_box_event(request: &BoxControlRequest) -> bool {
 }
 
 /// How often the `host_ip` reconcile reads the in-VM daemon's session list
-/// with no box event to prompt it (NET-085).
+/// with no box event to prompt it.
 const HOST_IP_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The least time between two reconcile reads, so a guest that floods its
@@ -1071,14 +1071,14 @@ impl HostIpReconcileNudge {
 }
 
 /// Starts the thread that keeps the resident `host_ip` boxes in line with
-/// the in-VM daemon (NET-085): on each nudge from the guest door and every
+/// the in-VM daemon: on each nudge from the guest door and every
 /// [`HOST_IP_RECONCILE_INTERVAL`], it reads the daemon's session list over
 /// `guest_rpc_sock` and hands it to
 /// [`BoxRegistry::reconcile_host_ip_boxes`]. A read that fails changes
 /// nothing: a failed read is no evidence that a box ended.
 ///
 /// The same list ends the requester build row of a box it no longer
-/// names (NET-169, [`BoxRegistry::requester_rows_without_a_box`]): the
+/// names ([`BoxRegistry::requester_rows_without_a_box`]): the
 /// box's destroy normally withdraws it, and its creator may never send
 /// one. The box's table and grants end with that row. The list also ends
 /// the grants and the tables of boxes it leaves out
@@ -1190,7 +1190,7 @@ where
                 while receiver.try_recv().is_ok() {}
                 last = Some(std::time::Instant::now());
                 // A kept box with no row is checked against the guest's
-                // list too (#3989), so a VM whose only boxes are kept ones
+                // list too, so a VM whose only boxes are kept ones
                 // still runs a pass.
                 if !boxes.holds_host_ip_boxes()
                     && !boxes.build_grants().holds_any()
@@ -1330,7 +1330,7 @@ fn root_may_ask(request: &BoxControlRequest) -> bool {
 /// 0600 socket plus the peer-credential check every connection passes
 /// before its line is read).
 ///
-/// The door is the verb's access control (NET-138): registrations,
+/// The door is the verb's access control: registrations,
 /// withdrawals and both reads answer only on the host's socket, whose
 /// owner-only file mode is the row read's gate, and the port reports
 /// answer only on the in-VM daemon's channel, where the grant the row's
@@ -1375,7 +1375,7 @@ fn serve_request(
                 // The box is gone: its audit window ends, and the count of
                 // the records it suppressed lands now, labelled with the
                 // name the host held the box under — not the one a session
-                // renamed since its registration presents (#1116).
+                // renamed since its registration presents.
                 if let Some(held) = held {
                     flush_guest_audit(audit_path, &held, GuestAuditKey::Switch(switch_address));
                 }
@@ -1388,7 +1388,7 @@ fn serve_request(
             write_reply(stream, &reply)
         }
         // A rename changes the zone the answerer answers from, so it takes
-        // its turn as a hold or a withdrawal does (#1116).
+        // its turn as a hold or a withdrawal does.
         (BoxControlRequest::RenameBox(request), ControlDoor::Host) => {
             let reply = order.apply(|| rename_box(boxes, &request));
             write_reply(stream, &reply)
@@ -1494,8 +1494,8 @@ fn serve_request(
         }
         // A read of the host's own proxy, like the row read: no ticket.
         // The proxy runs on the host, so the in-VM daemon asks here before
-        // its DNS gate answers a steered name with the proxy's address
-        // (BEP-062). A boot that runs no proxy answers `false`.
+        // its DNS gate answers a steered name with the proxy's address.
+        // A boot that runs no proxy answers `false`.
         (BoxControlRequest::ProxyListening, ControlDoor::GuestReports) => {
             let reply = BoxControlReply::ProxyListening {
                 listening: bep_listening.is_listening(),
@@ -1513,7 +1513,7 @@ fn serve_request(
             let reply = order.apply(|| {
                 let reply = release_box_name(boxes, &request.name, request.session_id);
                 // A box with no switch ends with its hold: its audit window,
-                // filed by its box id, ends here too (NET-046).
+                // filed by its box id, ends here too.
                 if let Some(session_id) = request.session_id {
                     flush_guest_audit(audit_path, &request.name, GuestAuditKey::Box(session_id));
                 }
@@ -1523,11 +1523,11 @@ fn serve_request(
         }
         // A `host_ip` box's policy changes no zone table, so it takes no
         // ticket. Its held name answers its node's address while it is
-        // resident (NET-129), but the answerer reads the holds and the
+        // resident, but the answerer reads the holds and the
         // resident set together each time it builds its view, so the order
         // of a hold and an admit cannot change the answer. Each change pings
         // the answerer. Only the host's door serves these verbs: the guest
-        // must never say what a marked frame may reach (NET-085), nor that
+        // must never say what a marked frame may reach, nor that
         // its box is running.
         (BoxControlRequest::AdmitHostIpBox(request), ControlDoor::Host) => {
             let resident = boxes.admit_host_ip_box_with_lane(
@@ -1550,7 +1550,7 @@ fn serve_request(
                 .unwrap_or_else(|| request.session_id.to_string());
             boxes.retire_host_ip_box(request.session_id, request.end);
             // A destroyed box's row, the one its builds attach under, goes
-            // with it (NET-169), in its turn as any withdrawal, and its
+            // with it, in its turn as any withdrawal, and its
             // published address returns to the range unless a live row or a
             // registration owns it. Its table ends with it too, and so does
             // every grant still open for it, as the guest's own drop ends
@@ -1567,7 +1567,7 @@ fn serve_request(
                 }
             }
             // A host-address box has no switch: its audit window, filed by
-            // its box id, ends with it (NET-046).
+            // its box id, ends with it.
             flush_guest_audit(
                 audit_path,
                 &box_name,
@@ -1583,7 +1583,7 @@ fn serve_request(
         }
         (BoxControlRequest::AnswererStatus, ControlDoor::Host) => {
             // The read-only status answers both host facts the CLI's
-            // surfaces read (T93): the answerer's own state, always —
+            // surfaces read: the answerer's own state, always —
             // never substituted away — and beside it, when the supervisor
             // reached one, the cause that names why the hostname proxy
             // is not serving. Two facts, one reply: the answerer's state
@@ -1602,7 +1602,7 @@ fn serve_request(
             write_reply(stream, &reply)
         }
         (BoxControlRequest::ProxyPorts, ControlDoor::Host) => {
-            // Every host port the hostname proxy serves on (NET-154), the
+            // Every host port the hostname proxy serves on, the
             // preferred first: `min ls` lists each one, so a person reads
             // where to point a browser while the proxy serves on two.
             let reply = BoxControlReply::ProxyPorts {
@@ -1729,7 +1729,7 @@ pub(crate) fn guest_infrastructure_ports(boxes: &BoxRegistry) -> std::collection
     ports
 }
 
-/// The guest door's answer to a listen notice (NET-138): the node's mirror
+/// The guest door's answer to a listen notice: the node's mirror
 /// binds or undoes the port at the node's own address. The mirror refuses a
 /// listening notice for one of [`guest_infrastructure_ports`] on this
 /// daemon's own authority, whatever the notice says. The outcome is the mirror's
@@ -1771,7 +1771,7 @@ fn listen_notice_reply(boxes: &BoxRegistry, notice: minimald_rpc::ListenNotice) 
     BoxControlReply::Error { error }
 }
 
-/// The mint verb's answer (BOX-002): the id of the box the in-VM daemon
+/// The mint verb's answer: the id of the box the in-VM daemon
 /// is about to create. A request that names a switch address takes the id
 /// the box's registration minted for its row there, so the record and the
 /// row name one id. A request that names none takes a fresh mint. A named
@@ -1808,7 +1808,7 @@ fn mint_box_id_reply(
         }
         (None, None) => {
             // A box with no row: keep it until its destroy, so a stopped
-            // VM's listing holds it even when it holds no name (#3988).
+            // VM's listing holds it even when it holds no name.
             let box_id = crate::bep_attach::mint_record_box_id();
             boxes.keep_minted_box(::boxes::BoxId::from_bytes(box_id.to_bytes()));
             (box_id, "fresh")
@@ -1858,7 +1858,7 @@ fn mint_box_id_reply(
     }
 }
 
-/// The row ids that already went to an in-VM create (BOX-002), each with
+/// The row ids that already went to an in-VM create, each with
 /// the token of the create that took it. Each id is a UUIDv7 that one
 /// registration minted, so one map serves every registry in the process.
 static CLAIMED_ROW_BOX_IDS: std::sync::Mutex<
@@ -1897,8 +1897,8 @@ fn claim_row_box_id(boxes: &BoxRegistry, box_id: minimald_rpc::BoxId, token: Opt
 /// Register a box in its door's apply order and build the reply: the one
 /// registration path the one-shot and the held verb share. `build_row`
 /// names the kind of build row the registration is, when it is one.
-/// The registration of the build row of the `host_ip` box `session_id`
-/// (NET-169), its egress from the rules this host holds for the box
+/// The registration of the build row of the `host_ip` box `session_id`,
+/// its egress from the rules this host holds for the box
 /// ([`BoxRegistry::host_ip_build_row_egress`]). `None` when it holds none
 /// that admit anything.
 fn build_row_request(
@@ -1926,7 +1926,7 @@ fn registration_reply(
     request: RegisterBoxRequest,
     build_row: Option<BuildRow>,
 ) -> BoxControlReply {
-    // A `host_ip` box leaves the VM from the node's own address (BEP-082):
+    // A `host_ip` box leaves the VM from the node's own address:
     // it gets a box id and no address, so the answerer is not asked.
     if request.host_ip {
         return order.apply(move || register_host_ip_box(boxes, &request));
@@ -1946,9 +1946,9 @@ fn registration_reply(
     }
 }
 
-/// Whether the row `request` asks about stands (NET-138): the box's own row
+/// Whether the row `request` asks about stands: the box's own row
 /// at its switch address, under the id it names, or, for a host-address
-/// box's build row (NET-169), a task row of that build row at the address.
+/// box's build row, a task row of that build row at the address.
 fn row_standing(boxes: &BoxRegistry, request: &minimald_rpc::RowStandingRequest) -> bool {
     let Some(record) = boxes.table().by_source(request.switch_address.octets()) else {
         return false;
@@ -1967,7 +1967,7 @@ fn row_standing(boxes: &BoxRegistry, request: &minimald_rpc::RowStandingRequest)
 const BUILD_GRANT_OPEN_WITHIN: std::time::Duration =
     minimald_rpc::BUILD_GRANT_ASK_DEADLINE.saturating_sub(std::time::Duration::from_secs(10));
 
-/// Opens the grant `request`, read at `asked_at`, asks for (NET-165): the
+/// Opens the grant `request`, read at `asked_at`, asks for: the
 /// table decides, and the build box gets a row of its own. A hash the table
 /// does not hold, or a grant past the cap, opens nothing, and the build
 /// follows the box's own rules. A grant that opens too late for its asker to
@@ -2109,7 +2109,7 @@ fn sweep_grant_deadlines(
     }
 }
 
-/// Withdraws the requester build row `name` (NET-169), in the caller's
+/// Withdraws the requester build row `name`, in the caller's
 /// turn: its published address returns to the range unless a live row or a
 /// registration owns it, and its audit window ends, as any box's
 /// withdrawal ends one.
@@ -2144,7 +2144,7 @@ fn withdraw_grant_row(
     reply
 }
 
-/// The hosts a grant's fetch reaches, read from this host (NET-167).
+/// The hosts a grant's fetch reaches, read from this host.
 fn grant_hosts(sources: &[String]) -> std::collections::BTreeSet<String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2158,8 +2158,8 @@ fn grant_hosts(sources: &[String]) -> std::collections::BTreeSet<String> {
     }
 }
 
-/// Resume a box's row for its creator ([`BoxRegistry::resume_client_box`],
-/// NET-138) and build the reply: the shape of a registration. A row that
+/// Resume a box's row for its creator ([`BoxRegistry::resume_client_box`])
+/// and build the reply: the shape of a registration. A row that
 /// stands is answered at once, with no ticket and nothing asked of the
 /// answerer: the resume changes nothing about it. A resume whose row was
 /// withdrawn is a registration — counted in flight under the creation's
@@ -2275,7 +2275,7 @@ fn serve_held_registration(
     // lease that ends late never removes a newer row under the same pair,
     // nor a newer registration's name. A `host_ip` registration has no
     // row: its lease withdraws its name, by the unspecified pair and the
-    // id, as its creator's own withdrawal does (BEP-082).
+    // id, as its creator's own withdrawal does.
     let withdrawal = match &reply {
         BoxControlReply::Registered(registered) => WithdrawBoxRequest {
             name,
@@ -2335,7 +2335,7 @@ fn serve_held_registration(
 /// Hold a registered box's lease connection: write the registration's
 /// `reply`, then wait, with no read bound, for the client's one
 /// [`minimald_rpc::REGISTRATION_COMMIT_LINE`]. The commit keeps the row:
-/// from then on its liveness is its switch attachment (NET-138) and its
+/// from then on its liveness is its switch attachment and its
 /// creator's withdrawal. Anything else first — the connection's close, a
 /// read error, any other line — is the activation ending before its
 /// session went active, so the row is withdrawn on the lease's word: the
@@ -2450,7 +2450,7 @@ fn withdraw_lease(boxes: &BoxRegistry, answerer: &AnswererStatus, withdrawal: Wi
     }
 }
 
-/// Refuse a verb that arrived on a door that does not serve it (NET-138):
+/// Refuse a verb that arrived on a door that does not serve it:
 /// one warn line and one error reply naming where the verb is served, so
 /// a client that dialed the wrong socket learns the door's rule rather
 /// than a generic refusal.
@@ -2687,8 +2687,8 @@ fn read_request_line(stream: &mut UnixStream) -> std::io::Result<Option<String>>
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(tag = "verb", rename_all = "snake_case")]
 pub enum HostReadRequest {
-    /// The node's mirrored ports that collided with a holder on the host
-    /// (NET-138). The reply is a [`MirrorCollisionsReply`].
+    /// The node's mirrored ports that collided with a holder on the host.
+    /// The reply is a [`MirrorCollisionsReply`].
     MirrorCollisions,
 }
 
@@ -2788,20 +2788,20 @@ fn register_box(
     // egress section. A plain struct of strings serialises infallibly.
     let declared_egress = serde_json_lenient::to_string(&request.egress).unwrap_or_default();
     // The request carries no id: the registry mints the box's own UUIDv7
-    // for this creation (BEP-070), and the reply hands back the id the
+    // for this creation, and the reply hands back the id the
     // published row holds — the one the client records.
     let spec = ClientBoxSpec {
         name: request.name.clone(),
         ingress_ports: request.ingress_ports,
         egress: request.egress,
         credentialed_upstream: request.credentialed_upstream,
-        // The dynamic-ingress grant (NET-045, NET-138), from the same
+        // The dynamic-ingress grant, from the same
         // create inputs the session record holds: the stance and range the
         // row holds every runtime port report against.
         dynamic_ingress: request.dynamic_ingress,
         dynamic_allowed_range: request.dynamic_allowed_range,
     };
-    // The box's task addresses are filed with it (NET-138), so the in-VM
+    // The box's task addresses are filed with it, so the in-VM
     // daemon draws nothing for a task run either.
     match boxes.register_client_box_since(
         spec,
@@ -2862,7 +2862,7 @@ fn register_box(
     }
 }
 
-/// Register a `host_ip` box (BEP-082): mint its id, with no switch address
+/// Register a `host_ip` box: mint its id, with no switch address
 /// and no row in the address table, and answer with the id alone. The id
 /// takes the collision check an own-address box's id takes. A held
 /// registration keeps its connection as the name's lease
@@ -2928,7 +2928,7 @@ fn allocate_box_address_keeping(
     })
 }
 
-/// Serves a renamed session's rename of its box (#1116): the registry
+/// Serves a renamed session's rename of its box: the registry
 /// re-keys the row, its task rows and its creation to the new name
 /// ([`BoxRegistry::rename_client_box`]) and pings the table, so the zone
 /// answers the box's address under the new name and nothing under the old
@@ -2988,7 +2988,7 @@ fn rename_box(boxes: &BoxRegistry, request: &RenameBoxRequest) -> BoxControlRepl
 /// already holding (already withdrawn, or the daemon restarted since) and
 /// is a debug line, not an error. Beside the reply, the name the host held
 /// the box under, on a withdrawal it accepted (`None` on a refusal): a
-/// session renamed since its registration presents another (#1116).
+/// session renamed since its registration presents another.
 fn withdraw_box(
     boxes: &BoxRegistry,
     answerer: &AnswererStatus,
@@ -3006,7 +3006,7 @@ fn withdraw_box(
             // flight under the name owns it: the answerer allocates per
             // name, so a release by name would free theirs. The name is
             // the one the host holds the box under, which a session
-            // renamed since its registration no longer presents (#1116).
+            // renamed since its registration no longer presents.
             boxes.release_withdrawn_unless_owned(&held, || {
                 answerer.release_address(&held);
             });
@@ -3046,8 +3046,8 @@ fn withdraw_box(
     }
 }
 
-/// The id a withdrawal names when it withdraws a `host_ip` registration
-/// (BEP-082): a `host_ip` box has no address pair, so its creator sends
+/// The id a withdrawal names when it withdraws a `host_ip` registration:
+/// a `host_ip` box has no address pair, so its creator sends
 /// the unspecified pair and the id the registration handed back.
 fn host_ip_withdrawal(request: &WithdrawBoxRequest) -> Option<minimald_rpc::BoxId> {
     (request.switch_address.is_unspecified() && request.loopback_address.is_unspecified())
@@ -3089,8 +3089,8 @@ fn withdraw_host_ip_name(boxes: &BoxRegistry, request: &WithdrawBoxRequest) -> B
 /// Hold a `host_ip` box's name in the host's zone with no row behind it,
 /// recorded against the node row for `session_id`. While that session is
 /// a resident `host_ip` box and the node's binds are mirrored, the name
-/// answers the node's address (NET-129). Otherwise it answers NODATA
-/// (NET-128). `held` true either way — a name the table already holds is
+/// answers the node's address. Otherwise it answers NODATA.
+/// `held` true either way — a name the table already holds is
 /// the goal state, not a refusal.
 fn hold_box_name(
     boxes: &BoxRegistry,
@@ -3144,7 +3144,7 @@ fn write_reply(stream: &mut UnixStream, reply: &BoxControlReply) -> std::io::Res
     stream.write_all(line.as_bytes())
 }
 
-/// Serve the in-VM daemon's admit report (NET-138, NET-045): record the
+/// Serve the in-VM daemon's admit report: record the
 /// reported port inside the grant the row's host-side registration holds,
 /// answer the row it recorded into, and write the host-side audit copy.
 /// One info line per recorded report and one warn line per refusal name
@@ -3200,7 +3200,7 @@ fn admit_report(
     }
 }
 
-/// Serve the in-VM daemon's withdrawal report (NET-138): remove the
+/// Serve the in-VM daemon's withdrawal report: remove the
 /// reported port from the row's runtime set. Never refused — the cap and
 /// the rate are the admit path's bounds — and answered with the same
 /// `PortRecorded` reply whether the port was held or not, because a row
@@ -3233,7 +3233,7 @@ fn withdraw_report(boxes: &BoxRegistry, request: &WithdrawPortRequest) -> BoxCon
     }
 }
 
-/// Serve the read-only row verb (NET-138): the live row the asked-for name
+/// Serve the read-only row verb: the live row the asked-for name
 /// resolves to under the alias rule — the name is matched in its canonical
 /// form ([`crate::box_registry::canonical_box_name`]), and liveness is
 /// the table's own fact ([`BoxRegistry::row_by_name`]) — answered with its
@@ -3285,7 +3285,7 @@ fn audit_log_path(sock_path: &Path) -> PathBuf {
     }
 }
 
-/// One recorded admission's host-side audit copy (NET-138): the same event
+/// One recorded admission's host-side audit copy: the same event
 /// the info line says, in the shape a tail and a diagnostic bundle's copy
 /// both parse — one JSON object per line, JSONL like the in-VM daemon's
 /// own audit log, so both ends of the report channel write the same form.
@@ -3370,7 +3370,7 @@ struct GuestAuditWindow {
 /// The key one box's audit window is filed under: the row's switch
 /// address, or the box id for a box with no switch. Every box with no switch
 /// shares the node's own address, so that address is never a key: one such
-/// box would spend the cap of all of them (NET-046).
+/// box would spend the cap of all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum GuestAuditKey {
     /// A box with a row, by the row's switch address.
@@ -3481,7 +3481,7 @@ fn admit_guest_audit(
 }
 
 /// The host's copy of one dynamic ingress decision the in-VM daemon
-/// reported (NET-046): the box named from the host's own row, never from
+/// reported: the box named from the host's own row, never from
 /// text the guest sent.
 #[derive(serde::Serialize)]
 struct ExposeDecisionAudit {
@@ -3536,7 +3536,7 @@ struct RefusedEgressAudit {
     proto: String,
     /// The rule that refused it, clamped.
     rule: String,
-    /// The name the box looked up, for a refused name (NET-172): its
+    /// The name the box looked up, for a refused name: its
     /// resolver answered NXDOMAIN, and no flow followed. Absent for a
     /// refused flow.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3634,7 +3634,7 @@ fn clamp_guest_text(text: &str) -> String {
         .collect()
 }
 
-/// Serves the in-VM daemon's expose decision report (NET-046): one record
+/// Serves the in-VM daemon's expose decision report: one record
 /// in the host's audit log. The box is named from the row at the report's
 /// switch address, or, for a box with no switch, from what the host holds
 /// under the report's box id ([`no_switch_box_name`]). A report that names
@@ -3730,8 +3730,8 @@ fn audit_expose_decision(
     BoxControlReply::Audited { audited }
 }
 
-/// The name of the box a report with no switch address names by `box_id`
-/// (NET-046): a row filed under the id, a name held for it (a named
+/// The name of the box a report with no switch address names by `box_id`:
+/// a row filed under the id, a name held for it (a named
 /// `host_ip` box), or a resident `host_ip` box, which has no name the host
 /// holds and is named by its id. `None` when the host holds nothing under
 /// the id.
@@ -3781,7 +3781,7 @@ fn audit_refused_egress(
     let destination = request
         .destination
         .map_or_else(|| "none".to_string(), |d| d.to_string());
-    // A refused name (NET-172) is clamped as a DNS name, and recorded once
+    // A refused name is clamped as a DNS name, and recorded once
     // a window under the same cap as a refused flow.
     let name = request.name.as_deref().map(|name| {
         name.chars()
@@ -3833,7 +3833,7 @@ fn audit_refused_egress(
     BoxControlReply::Audited { audited }
 }
 
-/// The size the host-side audit log may reach before it rotates (NET-046).
+/// The size the host-side audit log may reach before it rotates.
 /// The per-box caps bound the rate a guest can report at, not the total, so
 /// the file itself is bounded too: the append that would carry it past this
 /// size first renames it to `box-admissions.log.1`, replacing the generation
@@ -3917,7 +3917,7 @@ fn audit_log_rotated_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Run one ask verb's connection on a thread of its own (NET-045): the ask
+/// Run one ask verb's connection on a thread of its own: the ask
 /// or the subscription holds the connection open, so it must not hold the
 /// door's connection slot with it. A thread that cannot be spawned is
 /// answered on the spot with the reason, and the connection closes.
@@ -3951,7 +3951,7 @@ fn spawn_ask_thread(
 }
 
 /// Watch a held connection for its peer's close on a thread of its own and
-/// run `on_close` once it comes (NET-045): the close is how a guest
+/// run `on_close` once it comes: the close is how a guest
 /// withdraws its ask and how a host client detaches. Answers the receiving
 /// end of a signal sent when the close is seen. A connection with no read
 /// bound — the ask verbs hold theirs for as long as the human takes — is
@@ -3987,8 +3987,8 @@ fn watch_peer_close(
 /// in-VM daemon's report exchange gives up on an attempt whose reply is
 /// late, abandons that connection, and sends the unwinding withdrawal on a
 /// new one — and the abandoned admit, still on its way to the registry,
-/// could then apply after the withdrawal and re-open the port it withdrew
-/// (NET-012, NET-128). A registration racing its box's destroy has the same
+/// could then apply after the withdrawal and re-open the port it withdrew.
+/// A registration racing its box's destroy has the same
 /// shape.
 ///
 /// For the verbs that take their ticket right after the read — withdraw,
@@ -4098,12 +4098,12 @@ impl Drop for Ticket {
     }
 }
 
-/// How many guest-door ask connections are served at once (NET-045): the
+/// How many guest-door ask connections are served at once: the
 /// per-row queue bound across a generous number of rows. Each holds a
 /// serving thread and a watcher thread for the ask's life.
 pub(crate) const MAX_GUEST_ASK_CONNECTIONS: usize = crate::box_registry::PENDING_ASKS_PER_ROW * 32;
 
-/// How many host-client ask subscriptions are served at once (NET-045):
+/// How many host-client ask subscriptions are served at once:
 /// one per interactive attach, bounded the same way.
 pub(crate) const MAX_ASK_SUBSCRIPTIONS: usize = MAX_GUEST_ASK_CONNECTIONS;
 
@@ -4201,7 +4201,7 @@ fn refuse_past_cap(
 /// How long a graceful stop waits for the cancelled asks' audit lines.
 const STOP_AUDIT_BOUND: Duration = Duration::from_secs(5);
 
-/// Cancel every pending ask on a graceful stop (NET-045): each ends through
+/// Cancel every pending ask on a graceful stop: each ends through
 /// the book's one end path, by `minvmd-stopping`, its guest's serving
 /// thread writes its audit line, and this returns once every line is
 /// written (or the bound passed). The audit lines are plain appends, so
@@ -4231,7 +4231,7 @@ extern "C" fn on_stop_signal(signum: libc::c_int) {
     }
 }
 
-/// Make SIGTERM and SIGINT a graceful stop for the pending asks (NET-045):
+/// Make SIGTERM and SIGINT a graceful stop for the pending asks:
 /// service managers stop the supervisor with SIGTERM (`systemctl stop`,
 /// `launchctl bootout`, logout and shutdown), and a foreground run is
 /// stopped with SIGINT. The handler only wakes a watcher thread, which
@@ -4405,7 +4405,7 @@ static QUEUE_FULL_WARNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// The queue-full warn line's rate limit.
 const QUEUE_FULL_WARN_EVERY: Duration = Duration::from_secs(10);
 
-/// Serve the in-VM daemon's ask (NET-045) on its own thread: record it
+/// Serve the in-VM daemon's ask on its own thread: record it
 /// pending, hold the connection until the ask ends, and answer the end.
 ///
 /// The ask ends only by a recorded answer on the host door or by a
@@ -4511,7 +4511,7 @@ fn serve_guest_ask(
 }
 
 /// Serve an attached host client's subscription to one row's pending asks
-/// (NET-045) on its own thread: register it by the row's box id, answer the
+/// on its own thread: register it by the row's box id, answer the
 /// subscription, then write every offer and dismissal the book pushes until
 /// the client detaches. The detach — the client's close — ends the
 /// subscription, and the last detach for a box cancels its pending asks.
@@ -4598,7 +4598,7 @@ fn unsubscribe_and_log(boxes: &BoxRegistry, box_id: crate::bep_attach::BoxId, su
     }
 }
 
-/// Serve a host client's recorded answer (NET-045): end the pending ask it
+/// Serve a host client's recorded answer: end the pending ask it
 /// names with the answer, and answer the client. The ask's outcome line
 /// and audit record are the guest's serving thread's, which receives the
 /// end; this door logs the answer and audits the row's next offer when one
@@ -4623,8 +4623,8 @@ fn record_ask_answer(
                 dismissed = ended.dismissed,
                 "recorded the attached client's answer to a pending ask; the first answer wins"
             );
-            // A yes admits the port into the row (NET-045), so it gets the
-            // same admission record an allow-decided expose does (NET-046).
+            // A yes admits the port into the row, so it gets the
+            // same admission record an allow-decided expose does.
             if let minimald_rpc::AskAdmitOutcome::Admitted { port, proto, .. } = ended.outcome {
                 append_audit_line(
                     audit_path,
@@ -4759,7 +4759,7 @@ fn refused_text(reason: minimald_rpc::AskRefused) -> &'static str {
     }
 }
 
-/// One ask event's line in the daemon's owner-only audit log (NET-045):
+/// One ask event's line in the daemon's owner-only audit log:
 /// the record of the event, beside the admission copies, in the same JSONL
 /// form. It names the ask by its host-minted id and the box by its host
 /// row — its id and name — with the row key, the port and the protocol,
@@ -4854,7 +4854,7 @@ mod tests {
     use std::sync::OnceLock;
     use std::time::Duration;
 
-    /// Formerly BEP-047 (gominimal/inbox#1184): the guest door admits the
+    /// Formerly BEP-047: the guest door admits the
     /// `minimal-vmm` uid the VMM child dials as, and the daemon's own; the
     /// host door admits only its own.
     #[test]
@@ -4986,7 +4986,7 @@ mod tests {
     /// later shares — and the answerer status the read-only verb answers
     /// from, the same cell the daemon's acquisition loop writes). The
     /// proxy-publish cell is the same cell a supervisor writes a
-    /// proxy-down cause into (T93), empty at the bind. The thread
+    /// proxy-down cause into, empty at the bind. The thread
     /// outlives the test the way a daemon's does; the temp dir's drop after
     /// the test closes the test's view of the socket.
     fn spawn_server(
@@ -5955,12 +5955,12 @@ mod tests {
         );
     }
 
-    /// The withdrawal round-trip the destroyed session's client drives
-    /// (T66): it registers the box, presents the pair the registration
+    /// The withdrawal round-trip the destroyed session's client drives:
+    /// it registers the box, presents the pair the registration
     /// handed back to prove it is the row's creator, and the daemon removes
     /// the row from its table — at both addresses. What the gate then
     /// decides at the withdrawn switch address is unconditional: the
-    /// unregistered drop (NET-085) refuses the frame — the row's rules
+    /// unregistered drop refuses the frame — the row's rules
     /// ended with the row — so no flip of the per-box default changes it.
     #[tokio::test]
     async fn host_row_withdrawn_on_destroy() {
@@ -6106,7 +6106,7 @@ mod tests {
         // another box's name at this row's address, and the right name with
         // a loopback the registration did not hand back. Its egress admits
         // the destination the gate's marker frame below is sent to: a box
-        // with no egress section has the deny-all default (NET-074), so it
+        // with no egress section has the deny-all default, so it
         // could not carry the marker.
         let db = handed(
             register(
@@ -6309,7 +6309,7 @@ mod tests {
         );
 
         // The gate shares the registry's table, as production does: the
-        // unregistered drop (NET-085) refuses the withdrawn address's frame —
+        // unregistered drop refuses the withdrawn address's frame —
         // the row's rules ended with the row — while a published box's frame
         // is the marker that proves nothing else slipped. No phase reaches
         // this, so the shipped gate is the whole proof.
@@ -6614,7 +6614,7 @@ mod tests {
         assert!(in_zone("web"), "the hold the host door re-made stands");
     }
 
-    /// The drawn port's story (T93): a guest that reports its publish was
+    /// The drawn port's story: a guest that reports its publish was
     /// refused for address-in-use redraws the port under the reservation
     /// while tries remain, the tries are the constant's (the first boot
     /// plus every redraw), and the refusal that outlasts them fails the
@@ -6832,7 +6832,7 @@ mod tests {
         assert_eq!(proxy_publish.down(), None, "the publish clears the cause");
     }
 
-    /// The operator's pin's story (T93): the first address-in-use publish
+    /// The operator's pin's story: the first address-in-use publish
     /// fails the start — never a redraw, whatever the tries left — naming
     /// the port and the holder, and the cause the status read then serves
     /// over this socket is the held port's, so the CLI's surfaces name why
@@ -6969,7 +6969,7 @@ mod tests {
     /// and its declared and runtime-admitted ports, the report answers one
     /// info line naming the box, the port, the source and the outcome, and
     /// the recorded admission's host-side copy lands in the daemon's own
-    /// audit log (NET-138).
+    /// audit log.
     #[test]
     fn read_row_reports_switch_address_allow_list_and_ports() {
         let capture = server_capture();
@@ -7824,7 +7824,7 @@ mod tests {
         );
     }
 
-    /// The doors are the verb's access control (NET-138): the read-only row
+    /// The doors are the verb's access control: the read-only row
     /// verb is refused on the in-VM daemon's channel and an admit report is
     /// refused on the host's socket — each refusal naming the door that
     /// serves the verb — and neither refusal leaves a fact behind: the row
@@ -7920,7 +7920,7 @@ mod tests {
         );
     }
 
-    /// Liveness is the table's own fact (NET-138): a live box's name answers
+    /// Liveness is the table's own fact: a live box's name answers
     /// its row, and once the session that registered it is destroyed — its
     /// client's withdrawal, the pair proof — the same read answers no row,
     /// never the destroyed box's last row. A name nothing ever held answers
@@ -8013,7 +8013,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // Pending asks (NET-045)
+    // Pending asks
     // ---------------------------------------------------------------------
 
     use minimald_rpc::{
@@ -8999,7 +8999,7 @@ mod tests {
     /// A mutation whose request was read first applies first, even when its
     /// thread is held between taking its ticket and applying: the
     /// withdrawal read after it waits its turn, so the stale admit can
-    /// never re-open the port the withdrawal closed (NET-012, NET-128).
+    /// never re-open the port the withdrawal closed.
     #[test]
     fn earlier_ticket_applies_first_though_delayed_before_its_turn() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -9717,7 +9717,7 @@ mod tests {
                 .is_some()
         );
 
-        // #3938: a box this host held no rules for, as after an upgrade
+        // A box this host held no rules for, as after an upgrade
         // from 0.7, gets its row once the host door admits its rules, which
         // `min` does before it asks.
         let admitted = control(
@@ -10941,7 +10941,7 @@ mod tests {
         ));
     }
 
-    /// T126 (NET-138): the host door's read-only `mirror_collisions` verb
+    /// The host door's read-only `mirror_collisions` verb
     /// answers the node's mirrored ports that collided with a holder on the
     /// host, as ports alone. A port leaves the list when it binds. The guest
     /// door does not answer the verb.
@@ -11079,7 +11079,7 @@ mod tests {
         }
     }
 
-    /// #3988, #3989: a VM whose only box is a kept one, a minted id with no
+    /// A VM whose only box is a kept one, a minted id with no
     /// row and no `host_ip` rules, still runs a reconcile pass, and the pass
     /// forgets the box once its grace has passed and the guest does not list
     /// it, so a stopped VM's listing never shows it.
