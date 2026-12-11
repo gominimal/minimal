@@ -1474,6 +1474,15 @@ fn ended_at(events: &[BoxEvent]) -> Option<std::time::SystemTime> {
         .map(|event| std::time::UNIX_EPOCH + std::time::Duration::from_millis(event.ts))
 }
 
+/// The refusal of a stop of the box `id` while its create is still in
+/// flight: its record is `pending` or `materializing` (#4279).
+fn still_being_created_stop_refusal(id: SessionId) -> String {
+    format!(
+        "Box `{id}` is still being created, so it was not stopped. \
+         Run `min box stop {id}` again once `min ls` shows it running."
+    )
+}
+
 /// The refusal for an id no retained record names.
 fn unknown_box(id: SessionId) -> BoxManagerError {
     std::io::Error::new(
@@ -4341,6 +4350,22 @@ impl BoxManagerHandle {
             .ok_or_else(unknown)?;
         match record.state() {
             Ok(boxes::core::record::RecordState::Running) => {}
+            // #4279: the create is still in flight, and its client finishes
+            // it. A stop here would leave that create to bring the box up.
+            Ok(
+                state @ (boxes::core::record::RecordState::Pending
+                | boxes::core::record::RecordState::Materializing),
+            ) => {
+                tracing::info!(
+                    session_id = %id,
+                    state = state.name(),
+                    "stop refused: the box is still being created"
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    still_being_created_stop_refusal(id),
+                ));
+            }
             Ok(state) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
