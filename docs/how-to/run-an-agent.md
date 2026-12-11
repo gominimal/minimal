@@ -230,7 +230,7 @@ Second, add an entry for the gateway box to `minimal.toml`:
 packages = ["base", "agentgateway"]
 pty_enabled = true
 lifetime = "until_stopped"
-network = { mode = "own_ip", ingress = [{ proto = "tcp", port = 3000 }], egress = { allow_dns_hosts = ["mcp.linear.app"] } }
+network = { mode = "own_ip", uses = [], ingress = [{ proto = "tcp", port = 3000 }], egress = { allow_dns_hosts = ["mcp.linear.app"] } }
 
 [boxes.mcp-gateway.secrets.LINEAR_API_KEY]
 source = "store"
@@ -238,13 +238,20 @@ store = "keychain"
 id = "linear-mcp"
 ```
 
+The `agentgateway` package comes from the package registry. A project
+whose [registry pin](../guide/glossary.md#registry-pin) is older than the
+package cannot find it, and the start reports that no such package exists.
+[Update the registry pin](./build-packages.md#update-the-registry-pin) first
+in that case.
+
 `[boxes.<name>]` is the general form of an
 [entry](../reference/minimal-dot-toml.md#entries). `min box start` needs an
 entry with a terminal, and `pty_enabled` gives the box one. `lifetime` keeps
 the box until you stop it.
 
 `ingress` publishes port 3000 of the box. `egress` lets the box connect to
-`mcp.linear.app` and to nothing else. `LINEAR_API_KEY` in the box holds a
+`mcp.linear.app` and to nothing else. `uses = []` drops the services that
+the entry inherits from `[defaults.network]`, such as `github`. `LINEAR_API_KEY` in the box holds a
 [sealed secret](../guide/glossary.md#sealed-secret), and the
 [Box Egress Proxy](../guide/glossary.md#box-egress-proxy) replaces it with
 the key in each request to `mcp.linear.app`.
@@ -266,13 +273,18 @@ mcp:
     policies:
       backendAuth:
         key:
-          value: Bearer $LINEAR_API_KEY
+          value: $LINEAR_API_KEY
 ```
 
 When `agentgateway` reads the file, it replaces `$LINEAR_API_KEY` with the
-value of the variable. A box drops a connection that stays idle for five
-minutes. `sseKeepAlive` sends a comment line on each open stream every 15
-seconds, so a long tool call keeps its connection.
+value of the variable. It sends that value in the `Authorization` header
+after the prefix `Bearer `, so the file does not write the prefix.
+
+A box drops a connection that stays idle for five minutes. `sseKeepAlive`
+sends a comment line on each open stream every 15 seconds. That keeps the
+connection from an agent to the gateway open during a long tool call. The
+setting does not cover the connection from the gateway to `mcp.linear.app`.
+That connection still closes when Linear is silent for five minutes.
 
 Fourth, let the agent box reach the gateway. Name the gateway box in the
 `egress` of the agent's entry:
@@ -328,7 +340,8 @@ its authentication and authorization rules.
 
 Nothing restarts the gateway when it exits. A box keeps the copy of the
 project that it got when it started. After you edit `gateway.yaml`, remove
-the gateway box with `min box rm mcp-gateway` and start it again.
+the gateway box with `min box rm --force mcp-gateway` and start it again.
+`--force` removes a box that is running.
 
 ## Run the agent as a task
 
