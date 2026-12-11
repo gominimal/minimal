@@ -1838,7 +1838,7 @@ pub enum BoxExecRefusal {
 pub struct FinishedBox {
     /// The code its run exited with.
     pub exit_code: Option<i32>,
-    /// The command that runs its entry again, such as `min task run fail`.
+    /// The command that runs its entry again, such as `min box run fail`.
     pub rerun: Option<String>,
 }
 
@@ -1870,7 +1870,7 @@ impl BoxExecRefusal {
             crate::human_output::Problem::new(format!("{shown} has finished ({how})."))
                 .then(format!("min box logs {word}"), "what it printed");
         if let Some(rerun) = &finished.rerun {
-            problem = problem.then(rerun.clone(), "run the task again");
+            problem = problem.then(rerun.clone(), "run it again");
         }
         Some(problem)
     }

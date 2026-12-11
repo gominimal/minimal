@@ -37054,14 +37054,14 @@ fn proposal_refusals_read_as_the_proposal() {
         resumable: false,
         finished: Some(crate::cli::FinishedBox {
             exit_code: Some(3),
-            rerun: Some("min task run fail".to_owned()),
+            rerun: Some("min box run fail".to_owned()),
         }),
     };
     assert_eq!(
         finished.problem().expect("text").render(Style::plain()),
         "error: ux-proj-fail has finished (exited with code 3).\n\
          \x20 → min box logs ux-proj-fail    what it printed\n\
-         \x20 → min task run fail            run the task again\n"
+         \x20 → min box run fail             run it again\n"
     );
     // CodeRabbit on #4203: the rerun command of a box from another
     // project carries -C with that project's root, quoted for the shell.
@@ -37076,22 +37076,22 @@ fn proposal_refusals_read_as_the_proposal() {
         crate::cmd::finished_box(&task_box, Some(&here))
             .rerun
             .as_deref(),
-        Some("min task run fail")
+        Some("min box run fail")
     );
     assert_eq!(
         crate::cmd::finished_box(&task_box, Some(&other))
             .rerun
             .as_deref(),
-        Some("min -C '/work/my proj' task run fail")
+        Some("min -C '/work/my proj' box run fail")
     );
     assert_eq!(
         crate::cmd::finished_box(&task_box, None).rerun.as_deref(),
-        Some("min -C '/work/my proj' task run fail")
+        Some("min -C '/work/my proj' box run fail")
     );
-    // `min task run` finds the entry of a type built on `task` too. A box
-    // of any other type names `min box run`, which finds every entry.
+    // The command is `min box run` whatever the box's type or its root:
+    // it finds every entry.
     for (box_type, type_root, rerun) in [
-        ("ci", Some("task"), "min task run fail"),
+        ("ci", Some("task"), "min box run fail"),
         ("box", None, "min box run fail"),
         ("svc", Some("box"), "min box run fail"),
     ] {

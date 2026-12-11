@@ -390,9 +390,8 @@ async fn listed_entry(resolved: &ResolvedBox) -> Option<minimald_rpc::BoxListing
 }
 
 /// How the listed box `entry` ended: its exit code, and the command that
-/// runs its entry again: `min task run` for a box of the type `task` or of
-/// a type built on it, whose entry that command finds, and `min box run`
-/// for any other box that names its entry. When the box's project is
+/// runs its entry again: `min box run`, which finds every entry, for a box
+/// that names its entry. When the box's project is
 /// not `here`, the project of the command that prints it, the command
 /// carries `-C` with the box's project root, so it runs the box's own
 /// entry. A box whose listing gives no project root gets no command: the
@@ -406,16 +405,11 @@ pub(crate) fn finished_box(
         .as_deref()
         .zip(entry.project_root.as_ref())
         .map(|(name, root)| {
-            let verb = if entry.is_of_type_noun(boxes::TASK_BOX_TYPE) {
-                "task run"
-            } else {
-                "box run"
-            };
             let dir = match crate::cmd::root_elsewhere(Some(root), here) {
                 Some(root) => format!("-C {} ", crate::cmd::shell_word(root.as_str())),
                 None => String::new(),
             };
-            format!("min {dir}{verb} {}", crate::cmd::shell_word(name))
+            format!("min {dir}box run {}", crate::cmd::shell_word(name))
         });
     crate::cli::FinishedBox {
         exit_code: entry.exit_code,
