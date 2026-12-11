@@ -285,7 +285,7 @@ box that holds it returns to `running`. These terms follow the decision in
     <!-- state-driven; the pointer NET-122 owes an unfinished host, so a session start and `min finalize-install --show` agree on whether anything is left; the host line prints for the pointer alone when it has nothing else to say; a finished host has no pointer -->
   - WHEN `min ls -o wide` runs THE SYSTEM SHALL state the same naming surface and the same way to open a box as the start's result line and host line, on the box-names line that ends its footer, which gives the address of each port the hostname proxy serves and, where host-OS resolution answers box names, the address of the DNS service.
     tier:   T0
-    verify: cargo nextest run -p minimal ls_name_surface_matches_activate_host_line
+    verify: cargo nextest run -p minimal ls_footer_matches_activate_host_line
     <!-- event-driven; the listing is per daemon and names no box, so it states the surface for any box name; the two surfaces state one fact, so a reader of either learns the same path; the finish-setup pointer is shared with the host line while any item is missing; the footer of `-o wide` is the counts line, then each host's resources on a line of its own, then the box-names line (gominimal/minimal#4258); a listener failure (NET-020) is a warning line above the list, and the box-names line names no proxy that does not serve -->
 
 - **NET-019** WHERE host-OS resolution and published addresses are both deployed on the host THE SYSTEM SHALL keep the hostname proxy serving.

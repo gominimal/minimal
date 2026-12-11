@@ -869,8 +869,10 @@ pub fn box_names_lines(
 /// (NET-018), and through every port the hostname proxy serves on
 /// (NET-019, NET-151), with the install clause while this host's install
 /// is unfinished (NET-122). A proxy that is not serving is not named: the
-/// warning above the table says why (NET-020). `None` when nothing opens
-/// a name. Pure, so tests pin the wording.
+/// warning above the table says why (NET-020), and the DNS service is then
+/// said to resolve the name, not to open it, since a box at the shared
+/// `127.0.0.1` address opens only through the proxy. `None` when nothing
+/// opens a name. Pure, so tests pin the wording.
 #[must_use]
 pub fn box_names_line(
     resp: &minimald_rpc::ListSessionsResponse,
@@ -918,19 +920,30 @@ pub fn box_names_line(
         format!("the HTTP proxy on {}", addresses.join(" and "))
     });
     let dns_clause = dns.map(|port| format!("the DNS service on 127.0.0.1:{port}"));
-    let through = match (dns_clause, proxy_clause) {
-        (Some(dns), Some(proxy)) => format!("{dns} and {proxy}"),
-        (Some(one), None) | (None, Some(one)) => one,
+    let line = match (dns_clause, proxy_clause) {
+        (Some(dns), Some(proxy)) => {
+            format!("<box>.{} through {dns} and {proxy}", crate::resolver::ZONE)
+        }
+        // The DNS service resolves the name, but a box at the shared
+        // 127.0.0.1 address opens only through the proxy, which is down, so
+        // the line does not call the DNS service a way in.
+        (Some(dns), None) if not_serving || proxy_down.is_some() => format!(
+            "<box>.{} resolves through {dns}; the HTTP proxy is not serving",
+            crate::resolver::ZONE
+        ),
+        (Some(one), None) | (None, Some(one)) => {
+            format!("<box>.{} through {one}", crate::resolver::ZONE)
+        }
         (None, None) => return None,
     };
-    let line = format!("<box>.{} through {through}", crate::resolver::ZONE);
-    Some(match surface {
-        Some(surface) => crate::resolver::with_install_pointer(
-            line,
-            crate::resolver::install_unfinished(&surface, host),
-        ),
-        None => line,
-    })
+    // With no verdict on names yet, such as an answerer still starting,
+    // the line keeps the pointer for any other item left to do.
+    let unfinished = surface
+        .as_ref()
+        .map_or(host.other_items_unfinished, |surface| {
+            crate::resolver::install_unfinished(surface, host)
+        });
+    Some(crate::resolver::with_install_pointer(line, unfinished))
 }
 
 /// The lines `min ls` prints on stderr after the table for each declared
@@ -1038,10 +1051,11 @@ pub(crate) enum HostWarning {
     /// Another program holds the answerer's port.
     AnswererPortHeld { port: u16 },
     /// The VM host daemon's cause for a hostname proxy that is not serving,
-    /// in its own words.
-    ProxyDown(String),
-    /// The native daemon's cause for a hostname proxy that is not serving.
-    ProxyNotServing(String),
+    /// in its own words, with the VM named when several are listed.
+    ProxyDown { vm: Option<String>, cause: String },
+    /// The native daemon's cause for a hostname proxy that is not serving,
+    /// with the VM named when several are listed.
+    ProxyNotServing { vm: Option<String>, reason: String },
     /// A port a `host_ip` box listens on that another program on this
     /// machine holds, as a VM host daemon reports it (T126), with the VM
     /// named when several are listed. `min ls -o wide` only.
@@ -1068,14 +1082,20 @@ impl HostWarning {
                 ),
                 None,
             ),
-            Self::ProxyDown(cause) => (
-                format!("Box names may not open through the hostname proxy: {cause}."),
+            Self::ProxyDown { vm, cause } => (
+                vm_sentence(
+                    vm.as_deref(),
+                    &format!("Box names may not open through the hostname proxy: {cause}."),
+                ),
                 None,
             ),
-            Self::ProxyNotServing(reason) => (
-                format!(
-                    "Box names may not open through the hostname proxy: it isn't serving: \
-                     {reason}. Minimal retries on its own."
+            Self::ProxyNotServing { vm, reason } => (
+                vm_sentence(
+                    vm.as_deref(),
+                    &format!(
+                        "Box names may not open through the hostname proxy: it isn't serving: \
+                         {reason}. Minimal retries on its own."
+                    ),
                 ),
                 None,
             ),
@@ -1136,6 +1156,9 @@ pub(crate) fn host_warnings(
         if !listing.running {
             continue;
         }
+        // The VM is named when several are listed, so two proxy causes
+        // say whose port each is.
+        let vm = (listings.len() > 1).then(|| listing.vm.to_string());
         let reply = answerers.get(index).and_then(Option::as_ref);
         if let Some(reply) = reply {
             if let ZoneAnswererStatus::PortHeldNoChannel { port } = reply.answerer {
@@ -1150,22 +1173,27 @@ pub(crate) fn host_warnings(
                 }
             }
             if let Some(down) = &reply.proxy_down {
-                push(HostWarning::ProxyDown(crate::resolver::proxy_down_line(
-                    down,
-                )));
+                push(HostWarning::ProxyDown {
+                    vm: vm.clone(),
+                    cause: crate::resolver::proxy_down_line(down),
+                });
             } else if let ZoneAnswererStatus::ProxyNotServing { port, cause } = &reply.answerer {
-                push(HostWarning::ProxyDown(crate::resolver::proxy_down_line(
-                    &minimald_rpc::ProxyDown {
+                push(HostWarning::ProxyDown {
+                    vm: vm.clone(),
+                    cause: crate::resolver::proxy_down_line(&minimald_rpc::ProxyDown {
                         port: *port,
                         cause: cause.clone(),
-                    },
-                )));
+                    }),
+                });
             }
         }
         if reply.is_none_or(|reply| reply.proxy_down.is_none())
             && let Some(reason) = listing.resp.hostname_routing_unavailable.as_deref()
         {
-            push(HostWarning::ProxyNotServing(reason.to_owned()));
+            push(HostWarning::ProxyNotServing {
+                vm: vm.clone(),
+                reason: reason.to_owned(),
+            });
         }
     }
     warnings

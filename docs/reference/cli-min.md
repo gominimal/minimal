@@ -215,15 +215,20 @@ The footer of `-o wide` counts the boxes and the running ones, such as
 `8 boxes · 6 running`, and names no command. Each host's resources follow
 on a line of their own. The last line says how a `<box>.min.internal` name
 opens on this machine: through the DNS service, through the HTTP proxy, or
-both, with the address of each. While a setup step is left, the line ends
-with `finish setup: min finalize-install`. When more than one VM runs, each
-VM has a line of its own. `-o wide` prints this line when no box is listed,
+both, with the address of each. While the HTTP proxy is not serving, the
+line says that the DNS service resolves the names and that the proxy is not
+serving, since a box at `127.0.0.1` opens only through the proxy. While a
+setup step is left, the line ends with `finish setup: min finalize-install`.
+When more than one VM runs, each VM that serves the HTTP proxy or answers
+box names through the DNS service has a line of its own. A VM that does
+neither has no line. `-o wide` prints these lines when no box is listed,
 too.
 
 When the host's own status says that box names do not resolve or open,
 one line on standard error says why, above the list. It names
 `min finalize-install` when that command can fix the cause. The line
-appears only for a broken host. With `-o wide`, a line also names each port
+appears only for a broken host. When more than one VM is listed, a line
+about the hostname proxy names its VM. With `-o wide`, a line also names each port
 that another program on this machine holds, so a `host_ip` box cannot open
 it. [`host show`](#host-show) gives the details of a host.
 

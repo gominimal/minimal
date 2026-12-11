@@ -88,5 +88,6 @@ Prints a shell tab-completion script for `minimald`. The shells are `bash`,
 
 - `minimald` accepts the hidden `--stdlib-dir` flag but does not use it.
 - With `--zone-answerer-port 0`, the interim answerer listens on a port that
-  the OS chooses, but `min ls -o wide` names port `0` for the DNS service.
-  Set a port other than `0` for the host's resolver to use.
+  the OS chooses, but the daemon reports port `0`. Where `min ls -o wide` or
+  `min host show` names the DNS service's address, it names port `0`. Set a
+  port other than `0` for the host's resolver to use.

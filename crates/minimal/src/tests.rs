@@ -12219,7 +12219,7 @@ fn ls_native_routing_cause_on_proxy_row() {
         assert!(
             names
                 .as_deref()
-                .is_none_or(|line| !line.contains("HTTP proxy") && !line.contains(reason)),
+                .is_none_or(|line| !line.contains("HTTP proxy on") && !line.contains(reason)),
             "surface {surface:?}: {names:?}"
         );
     }
@@ -12241,6 +12241,157 @@ fn ls_native_routing_cause_on_proxy_row() {
              on 127.0.0.1:7654"
         )
     );
+}
+
+/// NET-020, gominimal/minimal#4316: while the proxy is not serving, the
+/// `Box names:` line says the DNS service resolves the names and that the
+/// proxy is not serving, never that the DNS service opens them: a box at
+/// the shared `127.0.0.1` address opens only through the proxy.
+#[test]
+fn ls_box_names_line_while_the_proxy_is_down() {
+    let mut resp = listing_of(&[("web", None, None)]);
+    resp.hostname_routing_unavailable = Some("could not bind 127.0.0.1:7654".to_owned());
+    resp.hostname_proxy_port = Some(7654);
+    resp.zone_answerer_port = Some(7656);
+    resp.answerer_bound = true;
+    let line = |surface| {
+        cmd::box_names_line(
+            &resp,
+            surface,
+            None,
+            &[],
+            crate::resolver::HostInstall::default(),
+        )
+    };
+    assert_eq!(
+        line(Some(crate::resolver::LiveSurface::Native)).as_deref(),
+        Some(
+            "<box>.min.internal resolves through the DNS service on 127.0.0.1:7656; \
+             the HTTP proxy is not serving"
+        )
+    );
+    assert_eq!(line(Some(crate::resolver::LiveSurface::Proxy)), None);
+}
+
+/// NET-122, gominimal/minimal#4316: with no verdict on names yet, such as
+/// an answerer that is still starting, a `Box names:` line through a
+/// serving proxy keeps the setup pointer while any other item is left.
+#[test]
+fn ls_box_names_line_keeps_the_pointer_without_a_verdict() {
+    let mut resp = listing_of(&[("web", None, None)]);
+    resp.hostname_proxy_port = Some(7654);
+    let line = |host| cmd::box_names_line(&resp, None, None, &[], host);
+    assert_eq!(
+        line(crate::resolver::HostInstall {
+            other_items_unfinished: true,
+            ..crate::resolver::HostInstall::default()
+        })
+        .as_deref(),
+        Some(
+            "<box>.min.internal through the HTTP proxy on 127.0.0.1:7654; finish setup: min finalize-install"
+        )
+    );
+    assert_eq!(
+        line(crate::resolver::HostInstall::default()).as_deref(),
+        Some("<box>.min.internal through the HTTP proxy on 127.0.0.1:7654")
+    );
+}
+
+/// gominimal/minimal#4316: when several VMs are listed, each proxy cause
+/// names its VM, so two causes say whose port each is. One VM's cause
+/// names none.
+#[test]
+fn ls_proxy_warnings_name_the_vm_when_several_are_listed() {
+    let listing = |vm: &str, port: u16| {
+        let mut resp = listing_of(&[("web", None, None)]);
+        resp.hostname_routing_unavailable = Some(format!("could not bind 127.0.0.1:{port}"));
+        cmd::VmListing {
+            vm: vm.to_owned(),
+            resp,
+            control_sock: None,
+            running: true,
+        }
+    };
+    let warnings = |listings: &[cmd::VmListing]| {
+        cmd::host_warnings(
+            listings,
+            &vec![None; listings.len()],
+            crate::resolver::DnsServiceState::default(),
+        )
+        .iter()
+        .map(|warning| warning.render(crate::human_output::Style::plain()))
+        .collect::<String>()
+    };
+    assert_eq!(
+        warnings(&[listing("default", 7654), listing("alpha", 7655)]),
+        "VM default: Box names may not open through the hostname proxy: it isn't serving: \
+         could not bind 127.0.0.1:7654. Minimal retries on its own.\n\
+         VM alpha: Box names may not open through the hostname proxy: it isn't serving: \
+         could not bind 127.0.0.1:7655. Minimal retries on its own.\n"
+    );
+    assert_eq!(
+        warnings(&[listing("default", 7654)]),
+        "Box names may not open through the hostname proxy: it isn't serving: \
+         could not bind 127.0.0.1:7654. Minimal retries on its own.\n"
+    );
+}
+
+/// NET-142's `min ls -o wide` clause: the `Box names:` line that ends the
+/// footer states the same path as the start's host line for a box at the
+/// shared `127.0.0.1` address. It names the HTTP proxy's address exactly
+/// when the host line does, names the DNS service only on the native
+/// surface, names nothing while the proxy is down on the proxy surface,
+/// and carries the setup pointer exactly when the host line does.
+#[test]
+fn ls_footer_matches_activate_host_line() {
+    use crate::resolver::{HostInstall, LiveSurface};
+    let held = LiveSurface::ProxyNotServing {
+        port: 7654,
+        cause: minimald_rpc::ProxyDownCause::PortHeld,
+    };
+    let mut resp = listing_of(&[("web", None, None)]);
+    resp.hostname_proxy_port = Some(7654);
+    resp.zone_answerer_port = Some(7656);
+    resp.answerer_bound = true;
+    for surface in [LiveSurface::Native, LiveSurface::Proxy, held] {
+        for host in [
+            HostInstall::default(),
+            HostInstall {
+                other_items_unfinished: true,
+                ..HostInstall::default()
+            },
+        ] {
+            let footer = cmd::box_names_line(&resp, Some(surface.clone()), None, &[], host);
+            let activate =
+                crate::resolver::host_line_beside(&surface, Some(7654), host, None, false)
+                    .unwrap_or_default();
+            let case = format!("{surface:?} {host:?}: {footer:?} / {activate:?}");
+            let Some(footer) = footer else {
+                assert!(
+                    matches!(surface, LiveSurface::ProxyNotServing { .. }),
+                    "{case}"
+                );
+                continue;
+            };
+            assert_eq!(
+                footer.contains("the HTTP proxy on 127.0.0.1:7654"),
+                activate.contains("HTTP proxy at 127.0.0.1:7654"),
+                "{case}"
+            );
+            assert_eq!(
+                footer.contains("the DNS service on 127.0.0.1:7656"),
+                surface == LiveSurface::Native,
+                "{case}"
+            );
+            assert_eq!(
+                footer.ends_with("finish setup: min finalize-install"),
+                activate
+                    .to_lowercase()
+                    .ends_with("finish setup: min finalize-install"),
+                "{case}"
+            );
+        }
+    }
 }
 
 /// NET-020: at activate the daemon's cause rides the line under the

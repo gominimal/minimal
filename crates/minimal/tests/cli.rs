@@ -3577,7 +3577,10 @@ fn ls_keeps_the_answerer_row_beside_a_down_proxy() {
     };
     assert_eq!(
         line(resolver::LiveSurface::Native).as_deref(),
-        Some("<box>.min.internal through the DNS service on 127.0.0.1:7656"),
+        Some(
+            "<box>.min.internal resolves through the DNS service on 127.0.0.1:7656; \
+             the HTTP proxy is not serving"
+        ),
         "the answerer stays while the proxy is down, and the down proxy is not named"
     );
     assert_eq!(
@@ -3628,8 +3631,8 @@ fn ls_across_vms_names_one_proxy_verdict_per_vm() {
         (
             resolver::LiveSurface::Native,
             Some(
-                "Box names on VM default: <box>.min.internal through the DNS service on \
-                 127.0.0.1:7656",
+                "Box names on VM default: <box>.min.internal resolves through the DNS \
+                 service on 127.0.0.1:7656; the HTTP proxy is not serving",
             ),
         ),
         (resolver::LiveSurface::Proxy, None),
