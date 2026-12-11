@@ -290,7 +290,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - IF a resume that restarts the processes of a stopped or exited box targets a box whose spec does not set `pty_enabled` THEN THE SYSTEM SHALL refuse the resume and leave the box's state unchanged.
     tier:   T0
     verify: cargo nextest run -p minimald resume_non_pty_box_refuses_keeps_state
-  - IF an attach targets a running box whose spec sets `pty_enabled` to `false` THEN THE SYSTEM SHALL refuse the attach with exit 2. The refusal SHALL say that the box runs without a terminal, and the box SHALL keep running.
+  - IF an attach targets a running box whose spec sets `pty_enabled` to `false` THEN THE SYSTEM SHALL refuse the attach with exit 2. The refusal SHALL say that the box runs without a terminal and SHALL name the command that shows the box's output. The box SHALL keep running.
     tier:   T0
     verify: cargo nextest run -p minimald attach_to_a_running_box_with_no_terminal_is_refused
     <!-- unwanted; an attach connects the caller's terminal to the box's, so the box host checks the box's spec at the attach, whatever the box's type and whatever the client checked (BCLI-068). A box with no stored spec has a terminal (BOX-001's sub-bullet). -->

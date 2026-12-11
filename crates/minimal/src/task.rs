@@ -69,10 +69,12 @@ fn entrypoint_run_request(task: &str, cwd: &str) -> minimald_rpc::exec::ExecRequ
 }
 
 /// The long flags of `min task run` and `min box run` that set the box's
-/// network: `--network` and the egress flags, read from their definitions.
+/// network: `--network`, `--ingress` and the egress flags, read from their
+/// definitions.
 fn run_network_flags() -> Vec<String> {
     let egress = <crate::EgressArgs as clap::Args>::augment_args(clap::Command::new("run"));
-    std::iter::once("network")
+    ["network", "ingress"]
+        .into_iter()
         .chain(egress.get_arguments().filter_map(clap::Arg::get_long))
         .map(|long| format!("--{long}"))
         .collect()
@@ -813,6 +815,15 @@ pub(crate) async fn detach_run(
     Ok(())
 }
 
+/// The text of a [`ProjectFileNotFound`] for a run in `dir`.
+pub(crate) fn project_file_not_found_message(dir: &camino::Utf8Path) -> String {
+    format!(
+        "no {name} found at {dir} (or any parent directory); \
+         run `min init` to create one",
+        name = mfile::MFILE_NAME,
+    )
+}
+
 /// `min task run` or `min box run` in a directory with no `minimal.toml`
 /// in it or above it. The run ends with exit 4 (`main.rs`), the
 /// architecture's code for a thing not found.
@@ -948,11 +959,7 @@ pub(crate) fn declared_task(
         Err(mfile::Error::NotFound) => {
             return Err(ProjectFileNotFound {
                 dir: dir.as_std_path().to_path_buf(),
-                message: format!(
-                    "no {name} found at {dir} (or any parent directory); \
-                     run `min init` to create one",
-                    name = mfile::MFILE_NAME,
-                ),
+                message: project_file_not_found_message(dir),
             }
             .into());
         }
@@ -984,6 +991,18 @@ pub(crate) fn declared_task(
         }),
     }
     .into())
+}
+
+/// The names of the `env_vars` that an echo `task` declares in its own
+/// table, and none for any other task. An echo task reads no variable
+/// ([`resolve_task_env`]), so the run keeps these names out of the box's
+/// composition: the compose would gate each one, and would fail the run
+/// over an inherited variable that this shell does not set.
+pub(crate) fn echo_unused_vars(task: &mfile::Task) -> impl Iterator<Item = String> + '_ {
+    task.action
+        .as_echo()
+        .into_iter()
+        .flat_map(|_| task.vars.keys().cloned())
 }
 
 /// Resolve a task's declared `env_vars` against the invoking shell, so the
@@ -1687,7 +1706,10 @@ pub(crate) async fn run_entry_with(
 
     // The box is created as every box the command line starts is created,
     // and ends with its run (NET-131).
-    let create = args.activation(command, &task_env, amended_policy, proxy);
+    let mut create = args.activation(command, &task_env, amended_policy, proxy);
+    if let Some(run) = create.run.as_mut() {
+        run.staged_vars.extend(echo_unused_vars(&declared));
+    }
     // BOX-243: a variable the box sets for its proxy or git credential
     // helper is refused here, before any create or approval.
     let vars = crate::run_box_connection_vars(global, &create, &utf8_path)?;
@@ -4136,6 +4158,14 @@ mod tests {
             )
             .as_deref(),
             Some("--network=none")
+        );
+        assert_eq!(
+            check(
+                &["min", "box", "run", "build", "foo", "--ingress", "8080:80"],
+                &["foo", "--ingress", "8080:80"]
+            )
+            .as_deref(),
+            Some("--ingress")
         );
         // After a `--` that clap dropped, before the first task argument.
         assert_eq!(
