@@ -7,6 +7,9 @@ __min_run_interrupted() {
     if [[ -n "${sock_pid:-}" ]]; then
         kill -TERM "$sock_pid" 2>/dev/null
     fi
+    if [[ -n "${sock_err:-}" ]]; then
+        rm -f -- "$sock_err"
+    fi
     exit "$1"
 }
 
@@ -23,14 +26,16 @@ __min_rpc() {
     # so the daemon would let the task run on. End socat, which closes the
     # connection, and the daemon then stops the task. The command exits
     # with 128 + signal, as the shell does.
-    local sock_out sock_pid=""
+    local sock_out sock_pid="" sock_err=""
     if [[ "$method" == "run" ]]; then
         trap '__min_run_interrupted 130' INT
         trap '__min_run_interrupted 143' TERM
         # socat is the process substitution itself, so `$!` is socat and
-        # the trap can end it. A signal that ends socat is not a failure
-        # of min, so socat's warning about it is noise.
-        exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>/dev/null <<<"${method}%${data}")
+        # the trap can end it. Its stderr is held back: a socat that the
+        # trap ended is not a failure of min, and one that failed on its
+        # own is reported below.
+        sock_err="$(mktemp)" || return 1
+        exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>"$sock_err" <<<"${method}%${data}")
         sock_pid=$!
     else
         exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock <<<"${method}%${data}")
@@ -79,6 +84,14 @@ __min_rpc() {
     exec {sock_out}<&-
     if [[ "$method" == "run" ]]; then
         trap - INT TERM
+        # A run's daemon closes the connection when the task ends and sends
+        # no end line, so a connection that failed reads the same as a run
+        # that ended. socat's status tells them apart.
+        if ! wait "$sock_pid"; then
+            cat -- "$sock_err" >&2
+            error="true"
+        fi
+        rm -f -- "$sock_err"
     fi
 
     if [[ ${#env_pairs[@]} -gt 0 ]]; then
