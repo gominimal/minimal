@@ -3384,7 +3384,29 @@ struct HangupStop {
 #[derive(Default)]
 struct HangupState {
     hung_up: bool,
-    containers: Vec<crate::box_runtime::TaskContainer>,
+    next: u64,
+    /// The containers of the run's live invocations, each under the key
+    /// its spawn guard removes it by.
+    containers: Vec<(u64, crate::box_runtime::TaskContainer)>,
+}
+
+/// Holds one invocation's container in its run's [`HangupStop`] while the
+/// invocation runs. The sandbox drops it once it reaped the invocation, and
+/// that releases the container's pidfd, so a run of many invocations does
+/// not keep one per finished invocation.
+struct HangupPin {
+    state: Arc<Mutex<HangupState>>,
+    key: u64,
+}
+
+impl Drop for HangupPin {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.containers.retain(|(key, _)| *key != self.key);
+    }
 }
 
 impl HangupStop {
@@ -3417,8 +3439,14 @@ impl HangupStop {
             let container = crate::box_runtime::pin_task_container(supervisor).map_err(|e| {
                 std::io::Error::other(crate::box_runtime::TaskContainerRefused::Unpinned(e))
             })?;
-            state.containers.push(container);
-            Ok(Box::new(record) as Box<dyn std::any::Any + Send>)
+            let key = state.next;
+            state.next += 1;
+            state.containers.push((key, container));
+            let pin = HangupPin {
+                state: stop.state.clone(),
+                key,
+            };
+            Ok(Box::new((record, pin)) as Box<dyn std::any::Any + Send>)
         })
     }
 
@@ -3426,7 +3454,7 @@ impl HangupStop {
     fn signal(&self, task_name: &str, signal: i32) {
         let mut state = self.state();
         state.hung_up = true;
-        let reached: usize = state.containers.iter().map(|c| c.signal(signal)).sum();
+        let reached: usize = state.containers.iter().map(|(_, c)| c.signal(signal)).sum();
         tracing::info!(
             task = %task_name,
             signal_number = signal,
@@ -7577,6 +7605,27 @@ exit $rc
             ),
             "{refused}"
         );
+        assert!(stop.state().containers.is_empty());
+    }
+
+    /// #4284: an invocation's container stays pinned while it runs, and the
+    /// sandbox's drop of its spawn guard releases it, so a run of many
+    /// invocations holds only the live one's pidfd.
+    #[test]
+    fn hangup_hook_releases_a_container_when_its_invocation_ends() {
+        let stop = HangupStop::default();
+        let mut hook = stop.hook(None);
+        // This test's own process stands in for an invocation's container.
+        let first = hook(std::process::id()).expect("pin this process");
+        let second = hook(std::process::id()).expect("pin it again");
+        assert_eq!(stop.state().containers.len(), 2);
+        drop(first);
+        assert_eq!(
+            stop.state().containers.len(),
+            1,
+            "the ended invocation is released"
+        );
+        drop(second);
         assert!(stop.state().containers.is_empty());
     }
 
