@@ -725,6 +725,13 @@ pub fn approve(
         } else {
             format!("Code in the box can then {}.", effect(credential))
         });
+        if spans_repositories(credential) {
+            lines.push(
+                "Its token carries every permission that these scopes name, on every \
+                 repository that they name."
+                    .to_owned(),
+            );
+        }
         if shown_root != &project.root {
             lines.push(format!(
                 "A remembered answer names {}, the root of this worktree's repository.",
@@ -844,6 +851,19 @@ fn is_github_sign_in(credential: &Credential) -> bool {
         credential,
         Credential::Broker { mode, scopes }
             if mode == "user" && scopes == &["github:user-token".to_owned()]
+    )
+}
+
+/// Whether `credential` is a GitHub grant whose scopes name more than one
+/// repository. Its token carries one permission set on all of them, which
+/// can be more than a scope names for its own repository.
+fn spans_repositories(credential: &Credential) -> bool {
+    let Credential::Broker { scopes, .. } = credential else {
+        return false;
+    };
+    matches!(
+        boxes::core::bep::github_scope::narrowing(scopes),
+        Ok(Some(narrowing)) if narrowing.repositories.len() > 1
     )
 }
 
@@ -1568,6 +1588,46 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("whole GitHub sign-in"), "{text}");
+        assert!(!text.contains("every permission"), "{text}");
+    }
+
+    // BEP-108: scopes that name two repositories give one token with every
+    // named permission on both, and the question says so.
+    #[test]
+    fn a_grant_of_several_repositories_is_asked_for_with_what_its_token_carries() {
+        let f = Fixture::new("", "");
+        let narrowed = SecretGrants::from([(
+            "GH_TOKEN".to_owned(),
+            SecretGrant {
+                source: GrantSource::Broker,
+                scopes: vec![
+                    "github:repo:acme/app:contents:ro".into(),
+                    "github:repo:acme/site:workflows:rw".into(),
+                ],
+                mode: None,
+            },
+        )]);
+        let mut text = String::new();
+        approve(
+            &narrowed,
+            &project("/work/app"),
+            &f.tables(),
+            None,
+            &std::collections::BTreeMap::new(),
+            &mut |q| {
+                text.clone_from(&q.text);
+                Ok(YES)
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(
+            text.contains(
+                "\n  Its token carries every permission that these scopes name, on every \
+                 repository that they name."
+            ),
+            "{text}"
+        );
     }
 
     #[test]
