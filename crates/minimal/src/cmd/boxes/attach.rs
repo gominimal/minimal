@@ -5,19 +5,15 @@
 use super::*;
 use minimal_client::box_registration::resume_box_row;
 
-/// Whether to announce the resolved or freshly created session on stderr
-/// before handing off to the interactive shell. Suppressed under `--no-input`
-/// and when stderr is not a terminal, so scripted and CI callers — which read
-/// the session id from stdout — see nothing extra.
+/// Whether to announce the session on stderr before handing off to the interactive shell. Off
+/// under `--no-input` and when stderr is not a terminal, so callers that read the session id from
+/// stdout see nothing extra.
 pub(crate) fn should_announce_box(global: &GlobalArgs) -> bool {
     !global.no_input && std::io::stderr().is_terminal()
 }
 
-/// A one-line identity for a session in an attach/create confirmation: the
-/// session name plus a short id in parentheses, or just the short id when the
-/// session is unnamed. The short id is the leading block of the UUID — enough
-/// to tell two same-named sessions built from the same directory apart without
-/// the full 36-character id.
+/// The session name plus a short id in parentheses, or just the short id when the session is
+/// unnamed. The short id is the first block of the UUID.
 pub(crate) fn box_announce_label(id: &boxes::SessionId, name: Option<&str>) -> String {
     let id = id.to_string();
     let short = id.split('-').next().unwrap_or(&id);
@@ -27,23 +23,14 @@ pub(crate) fn box_announce_label(id: &boxes::SessionId, name: Option<&str>) -> S
     }
 }
 
-/// Resolve a named box to its record and the socket the hand-off runs over:
-/// the target `min session attach`, `min session exec`, `min session run` and
-/// `min net forward` land in when the name alone decides where to look.
-/// `verb` leads the one line that says which VM the box was found
-/// on ("Attaching to", "Running in", ...).
+/// Resolve a named box to its record and the socket the hand-off runs over. `verb` leads the line
+/// that says which VM the box was found on ("Attaching to", "Running in", ...).
 ///
-/// The selected VM's daemon is asked first (`client`, reached over `sock`),
-/// and its answer is gated on the reply that lookup was already making. On a
-/// host with several VMs and no `--vm`, a hit there is checked against every
-/// VM, and a name a second VM also holds is an ambiguity
-/// ([`ensure_selected_holds_box_alone`]). When that daemon does
-/// not know the name, [`crate::attach::resolve_box_vm`] resolves the VM that owns it
-/// across every VM's socket, so no global flag is needed to reach a box on
-/// another VM — the resolution gates the owning daemon on the very reply that
-/// named the box, so a skewed VM cannot be reached through it. Nothing found
-/// anywhere returns the selected VM's own error — the "no session found" it
-/// computed, or its skew — as the more useful of the two answers.
+/// The selected VM's daemon is asked first, and a name a second VM also holds is ambiguous
+/// ([`ensure_selected_holds_box_alone`]). When that daemon does not know the name,
+/// [`crate::attach::resolve_box_vm`] resolves the VM that owns it across every VM's socket and
+/// gates the owning daemon on the reply that named the box, so a skewed VM cannot be reached
+/// through it. When nothing is found anywhere, the selected VM's own error is returned.
 pub(crate) async fn resolve_named_box_version_gated(
     global: &GlobalArgs,
     client: &mut client::Client,
@@ -54,18 +41,13 @@ pub(crate) async fn resolve_named_box_version_gated(
 ) -> Result<(boxes::Record, std::path::PathBuf), anyhow::Error> {
     match resolve_session_version_gated(client, name).await {
         Ok(record) => {
-            // A second VM that holds the name makes it ambiguous. The check
-            // runs before the attach touches the terminal.
             ensure_selected_holds_box_alone(global, name, &record).await?;
             Ok((record, sock))
         }
         Err(selected) => {
-            // Every refusal here — the miss, a box on a stopped VM, an
-            // ambiguous name — is made before the attach touches the
-            // terminal, so it prints on the terminal as the user left it.
+            // Every refusal here is made before the attach touches the terminal, so it prints on
+            // the terminal as the user left it.
             let resolved = resolve_box_on_another_vm(global, name, example, selected).await?;
-            // The operator never chose the VM the way they chose the
-            // session, so tell them which one they're landing in.
             if should_announce_box(global) {
                 eprintln!(
                     "{verb} session {} on VM {}",
@@ -83,11 +65,8 @@ pub(crate) async fn resolve_named_box_version_gated(
 /// working directory, and either attaches directly (unambiguous), opens the
 /// interactive picker (ambiguous), or errors (ambiguous but non-interactive).
 ///
-/// Takes the list rather than fetching it so its caller can assert the
-/// daemon's build off the `ListSessions` reply — before the picker blocks on a
-/// human, not after.
-///
-/// Returns [`SmartAttach::NoSessions`] when no sessions exist at all.
+/// Takes the list rather than fetching it so its caller can assert the daemon's build off the
+/// `ListSessions` reply before the picker blocks on a human, not after.
 pub(crate) fn resolve_smart_attach(
     sessions: &[minimald_rpc::ListSessionsEntry],
     global: &GlobalArgs,
@@ -96,9 +75,8 @@ pub(crate) fn resolve_smart_attach(
     match crate::attach::resolve_for_attach(sessions, &cwd) {
         crate::attach::SmartResolve::NoSessions => Ok(SmartAttach::NoSessions),
         crate::attach::SmartResolve::Attach(entry) => {
-            // Unambiguous auto-resolve: the operator never chose this session,
-            // so tell them which one they're landing in. The picker path below
-            // needs no such line — the selection is its own confirmation.
+            // Announce only the auto-resolved session. The picker needs no such line: the
+            // selection is its own confirmation.
             if should_announce_box(global) {
                 eprintln!(
                     "Attaching to session {}{}",
@@ -121,26 +99,17 @@ pub(crate) fn resolve_smart_attach(
     }
 }
 
-/// Outcome of smart attach resolution when the user gave no explicit session.
 pub(crate) enum SmartAttach {
-    /// Attach to this resolved or picked session. Boxed: the entry is far
-    /// larger than the other arms, which carry nothing.
+    /// Boxed: the entry is far larger than the other arms, which carry nothing.
     Attach(Box<minimald_rpc::ListSessionsEntry>),
-    /// The picker's create row was chosen: activate a fresh session for the
-    /// cwd and attach, exactly as `min session activate --attach .` would.
+    /// The picker's create row was chosen: activate a session for the cwd and attach.
     CreateForCwd,
-    /// No sessions exist at all.
     NoSessions,
 }
 
-/// Guard for the interactive attach path: the PTY-backed session shell must be
-/// driven from a real terminal. When stdin is not a TTY there is nothing to
-/// drive the remote shell and no EOF ever reaches it through the forced `-tt`
-/// PTY, so ssh blocks indefinitely (#953). Fail fast with an actionable message
-/// instead of hanging.
-///
-/// Pure in its `stdin_is_tty` input so both branches are unit-testable without
-/// a controlled terminal.
+/// Guard for the interactive attach path: the PTY-backed session shell must be driven from a real
+/// terminal. When stdin is not a TTY, no EOF ever reaches the remote shell through the forced `-tt`
+/// PTY, so ssh blocks indefinitely. Fail fast with an actionable message instead.
 pub(crate) fn ensure_interactive_attach_tty(stdin_is_tty: bool) -> Result<(), anyhow::Error> {
     if stdin_is_tty {
         Ok(())
@@ -154,25 +123,19 @@ pub(crate) fn ensure_interactive_attach_tty(stdin_is_tty: bool) -> Result<(), an
 
 /// Shell out to `ssh` to attach to `id` or run a command.
 ///
-/// Split from [`cmd_attach`] so the activate-then-attach chain and the
-/// smart-resolution picker can attach without re-resolving an entry they
-/// already hold.
+/// The interactive path (no `wire`) negotiates the configurable session keys from `config_dir` so
+/// the daemon adopts the user's detach/forward chord for that channel. The exec path (`wire` set)
+/// sends no keys.
 ///
-/// The interactive path (no `wire`) negotiates the configurable session
-/// keys from `config_dir` so the daemon adopts the user's detach/forward
-/// chord for that channel. The exec path (`wire` set) sends no keys.
+/// `host_asks_for` names the box whose pending asks the interactive attach answers on a VM-backed
+/// host: the attach subscribes on the VM host daemon's control socket beside `sock` and renders
+/// each ask's dialog while the relay is suspended. It is `None` on a native host, where the
+/// session's own binding asks, and for every exec channel. [`host_asks_target`] decides whether
+/// the subscription is made.
 ///
-/// `host_asks_for` names the box whose pending asks the interactive attach
-/// answers on a VM-backed host: the attach subscribes on the VM
-/// host daemon's control socket beside `sock` and renders each ask's dialog
-/// while the relay is suspended. `None` on a native host, where the
-/// session's own binding asks, and for every exec channel. The subscription
-/// is made for a box whose record carries an address pair, and for one whose
-/// record could not be read ([`host_asks_target`]).
-///
-/// Neither path returns normally: on success the error is a [`Handoff`]
-/// (exec ssh, or exit with the attach's status) that [`run`] finishes once
-/// the command's `cmd` span has ended, so callers return it untouched.
+/// Neither path returns normally: on success the error is a [`Handoff`] (exec ssh, or exit with
+/// the attach's status) that [`run`] finishes once the command's `cmd` span has ended, so callers
+/// return it untouched.
 pub(crate) async fn box_via_ssh(
     kind: paths::HostKind,
     sock: &std::path::Path,
@@ -181,10 +144,6 @@ pub(crate) async fn box_via_ssh(
     config_dir: Option<&std::path::Path>,
     host_asks_for: Option<&str>,
 ) -> Result<(), anyhow::Error> {
-    // The command itself lives in minimal-client, shared with the dash TUI's
-    // suspend-attach-resume flow. The interactive path resolves the
-    // session-key config from `config_dir` and forwards it per channel. The
-    // `wire` path sends no session keys.
     let session_keys = if wire.is_none() {
         Some(minimal_client::attach::resolve_session_keys(config_dir)?)
     } else {
@@ -193,11 +152,9 @@ pub(crate) async fn box_via_ssh(
     let mut ssh =
         minimal_client::attach::attach_command(sock, id, wire.as_deref(), session_keys.as_ref())?;
 
-    // The session's record, read before the attach or the exec on a
-    // VM-backed host — one with a VM host daemon's control socket beside
-    // `sock` — for the pair its box's row was registered with. A lookup
-    // that fails reads as no row, and says so: the row is then not asked
-    // back, and the in-VM daemon's own row check decides the launch.
+    // On a VM-backed host (a VM host daemon's control socket beside `sock`), read the session's
+    // record for the pair its box's row was registered with. A failed read reads as no row: the row
+    // is not asked back, and the in-VM daemon's own row check decides the launch.
     let mut record_unreadable = false;
     let record = match control_sock_beside(sock).filter(|control| control.exists()) {
         Some(_) => match attached_box_record(sock, id).await {
@@ -218,19 +175,17 @@ pub(crate) async fn box_via_ssh(
     // `main` prints before any terminal is taken, so it stays on screen.
     // One that answers late is a warn line, and the attach goes on.
     resume_box_row(sock, record.as_ref()).await?;
-    // The name hold a `host_ip` session without a row depends on may not
-    // have survived a VM host daemon restart; re-make it before the
-    // attach or the exec, idempotently.
+    // The name hold a `host_ip` session without a row depends on may not have survived a VM host
+    // daemon restart. Re-making it is idempotent.
     rehold_held_name_before_attach(kind, sock, id, record.as_ref()).await;
 
     if wire.is_none() {
         let stdin_is_tty = std::io::stdin().is_terminal();
-        // The pair the box's row was registered with, and the box id beside
-        // it, read before the attach: an attach that ends in a daemon-side
-        // destroy leaves no record to read them from, and the row is still
-        // this client's to withdraw. The id proves a box renamed since its
-        // registration; it goes only with a pair. A retried attach
-        // keeps them: the row comes back under the same id and pair.
+        // The pair the box's row was registered with, and the box id beside it, read before the
+        // attach: an attach that ends in a daemon-side destroy leaves no record to read them
+        // from, and the row is still this client's to withdraw. The id proves a box renamed since
+        // its registration, so it goes only with a pair. A retried attach keeps both, because the
+        // row comes back under the same id and pair.
         let box_row = match host_asks_for {
             Some(_) => record
                 .as_ref()
@@ -268,7 +223,7 @@ pub(crate) async fn box_via_ssh(
                             |ssh| {
                                 // A terminal the relay could not take was
                                 // never changed, so a failure here owes it
-                                // nothing; the marker tells
+                                // nothing. The marker tells
                                 // `interactive_attach` so.
                                 let real = minimal_client::tty_relay::RealTty::acquire()
                                     .context(crate::attach::TerminalNotTaken)?;
@@ -300,32 +255,26 @@ pub(crate) async fn box_via_ssh(
         if let Some(name) = host_asks_for {
             release_held_name_after_attach(sock, id, name, box_row).await;
         }
-        // Terminate with ssh's own status, exactly as the `exec()` this
-        // replaced did: `min` has nothing of its own left to say after an
-        // attach, and the unwind guard has already run. `run` exits once the
-        // command's `cmd` span has ended and been flushed.
+        // Exit with ssh's own status. `run` exits once the command's `cmd` span has ended and been
+        // flushed.
         return Err(Handoff::Exit(code).into());
     }
 
-    // The exec path spawns ssh with stdout piped so this process can relay
-    // it. When the local reader closes (e.g. `head -1`), the write to
-    // stdout fails with BrokenPipe; we kill ssh and exit 141 (128+SIGPIPE)
-    // rather than leaving the remote process running indefinitely (#815).
+    // The exec path spawns ssh with stdout piped so this process can relay it. When the local
+    // reader closes (e.g. `head -1`), the write to stdout fails with BrokenPipe. Then we kill ssh
+    // and exit 141 (128+SIGPIPE) rather than leave the remote process running indefinitely.
     //
-    // Unlike the `exec()` this replaced, `min` is now ssh's parent, so a
-    // signal sent only to this PID (`kill <pid>`, a supervisor reaping its
-    // direct child) would orphan ssh with its stdout closed and the remote
-    // command running on. Catch the termination signals and take ssh down
-    // with us. The handlers go in before the spawn so there is no window.
+    // `min` is ssh's parent, so a signal sent only to this PID (`kill <pid>`, a supervisor reaping
+    // its direct child) would orphan ssh with its stdout closed and the remote command running on.
+    // Catch the termination signals and take ssh down with us. The handlers go in before the spawn
+    // so there is no window.
     use tokio::signal::unix::{SignalKind, signal};
     let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
     let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
-    // `min` stays ssh's parent, so the `cmd` span covers the command: every
-    // way out below is a [`Handoff::Exit`], which `run` finishes once the
-    // span has ended and been flushed. The ssh command carries this
-    // process's TRACEPARENT (`attach_command`), which the daemon's `exec`
-    // span parents to.
+    // Every way out below is a [`Handoff::Exit`], which `run` finishes once the `cmd` span has
+    // ended and been flushed, so the span covers the command. The ssh command carries this
+    // process's TRACEPARENT (`attach_command`), which the daemon's `exec` span parents to.
     ssh.stdout(std::process::Stdio::piped());
     let mut child = tokio::process::Command::from(ssh)
         .spawn()
@@ -335,13 +284,10 @@ pub(crate) async fn box_via_ssh(
     let signo = tokio::select! {
         relayed = relay_exec_stdout(ssh_stdout, &mut local_stdout) => match relayed {
             Ok(()) => {
-                // ssh stdout closed cleanly; wait for the child and propagate
-                // its exit status.
                 let status = child.wait().await.context("ssh exited")?;
                 return Err(Handoff::Exit(exit_code_of(status)).into());
             }
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                // Local reader closed; kill ssh and exit 141.
                 kill_ssh(&mut child).await;
                 return Err(Handoff::Exit(141).into());
             }
@@ -360,25 +306,21 @@ pub(crate) async fn box_via_ssh(
     Err(Handoff::Exit(128 + signo).into())
 }
 
-/// The exit status an interactive attach ends with when the in-VM daemon
-/// refused it because the VM host withdrew the box's row. The
-/// daemon sends it only on an interactive attach's channel: an exec
-/// channel (`min session exec`, `min session run`, `min box exec`) ends
-/// the same refusal with 1, and a forward's channel does not open. The
-/// interactive attach reads it as a refusal only when the VM host holds no
-/// row of the box's own ([`attach_retrying_row_ended`]), and then `min`
-/// exits with [`ROW_ENDED_REFUSED`], or with 2 when another box holds the
-/// box's name ([`RowNotBack::NameHeld`]). `min` exits with 253 when the box's
-/// shell exited with it, and also when the session's record could not be
-/// read: no row is then checked, so a refusal cannot be told from the
-/// shell's own status. The dashboard's attach reads it the same way.
+/// The exit status the in-VM daemon ends an interactive attach with when the VM host withdrew the
+/// box's row. An exec channel (`min session exec`, `min session run`, `min box exec`) ends the
+/// same refusal with 1, and a forward's channel does not open. The interactive attach reads it as
+/// a refusal only when the VM host holds no row of the box's own ([`attach_retrying_row_ended`]),
+/// and then `min` exits with [`ROW_ENDED_REFUSED`], or with 2 when another box holds the box's
+/// name ([`RowNotBack::NameHeld`]). Otherwise it is the status the box's shell exited with, and
+/// `min` exits with 253. That includes an attach whose session record could not be read: no row is
+/// then checked, so a refusal cannot be told from the shell's own status. The dashboard's attach
+/// reads it the same way.
 pub(crate) const ROW_ENDED_ATTACH: i32 = 253;
 const _: () = assert!(ROW_ENDED_ATTACH as u32 == minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS);
 
-/// The status `min` exits with when an interactive attach was refused
-/// because the box's row ended and no retry attached the box: 1, the
-/// status of any other refused attach. The daemon's row-ended status
-/// ([`ROW_ENDED_ATTACH`]) is not in `min`'s exit table.
+/// The status `min` exits with when an interactive attach was refused because the box's row ended
+/// and no retry attached the box. It is 1, as for any other refused attach, because the daemon's
+/// row-ended status ([`ROW_ENDED_ATTACH`]) is not in `min`'s exit table.
 pub(crate) const ROW_ENDED_REFUSED: i32 = 1;
 
 /// Runs an interactive attach with `attach`. An attach that ends
@@ -453,24 +395,17 @@ pub(crate) async fn resume_after_row_ended(
     }
 }
 
-/// Why an interactive attach that found its box's row withdrawn could not
-/// get the row back. [`RowNotBack::NameHeld`] exits 2, as an
-/// operation a held name does not admit does when the message names the
-/// holder. [`RowNotBack::NotBack`] exits 1, as any other refused attach does.
+/// Why an interactive attach that found its box's row withdrawn could not get the row back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowNotBack {
     /// Another box holds the box's name now, in the spelling `held`.
     NameHeld {
-        /// The box's own name.
         name: String,
         /// The name in the spelling the other box holds it.
         held: String,
     },
     /// The VM host did not give the row back for another reason.
-    NotBack {
-        /// The box's own name.
-        name: String,
-    },
+    NotBack { name: String },
 }
 
 impl std::fmt::Display for RowNotBack {
@@ -493,8 +428,6 @@ impl std::fmt::Display for RowNotBack {
 }
 
 impl RowNotBack {
-    /// The status the attach ends with: 2 when another box holds the name,
-    /// 1 otherwise.
     pub fn exit_code(&self) -> u8 {
         match self {
             RowNotBack::NameHeld { .. } => 2,
@@ -508,7 +441,7 @@ impl std::error::Error for RowNotBack {}
 /// Where an interactive attach subscribes to its box's pending asks:
 /// the VM host daemon's control socket and the box's name, for a
 /// box whose record carries an address pair. Only such a box registered a
-/// row with the VM host daemon, and the subscription reads that row; a
+/// row with the VM host daemon, and the subscription reads that row. A
 /// `host_ip` or `none` box has none, so no subscription is attempted and
 /// nothing is said. A record that could not be read (`record_unreadable`)
 /// says neither: the subscription is then attempted by name, so a box that
@@ -558,10 +491,8 @@ pub(crate) fn host_asks_box(global: &GlobalArgs, name: Option<&str>) -> Option<S
         .map(str::to_string)
 }
 
-/// Kill the exec path's ssh child and reap it.
 async fn kill_ssh(child: &mut tokio::process::Child) {
-    // A failed kill means ssh has already exited, so there is nothing left
-    // to stop; record it and carry on to this process's own exit.
+    // A failed kill means ssh has already exited, so there is nothing left to stop.
     if let Err(e) = child.kill().await {
         tracing::debug!(error = %e, "ssh kill failed; it had already exited");
     }
@@ -575,7 +506,7 @@ async fn kill_ssh(child: &mut tokio::process::Child) {
 /// runs on the pty and the real terminal is in raw mode. Every failure of
 /// `Relay::start` comes before ssh's output can reach the real terminal, and
 /// the relay put back what it changed, so the attach owes the terminal no
-/// unwind. `inner` is the caller's own hook, if any, and runs as before.
+/// unwind. `inner` is the caller's own hook, if any.
 ///
 /// The hook runs on a thread of its own, so a relay that started and then
 /// failed at once can return before the hook records it. Then the guard
@@ -608,10 +539,9 @@ pub(crate) fn mark_relay_not_started(
 
 /// The interactive attach, from the terminal check to ssh's exit code.
 ///
-/// `-tt` over a *non-terminal* stdin is a trap: ssh still forces the remote
-/// PTY, yet the interactive shell reading it never sees an EOF from a
-/// redirected local stdin (`< /dev/null`, a pipe), so the command blocks
-/// forever (#953). So the refusal comes first, before the relay opens any
+/// `-tt` over a *non-terminal* stdin is a trap: ssh still forces the remote PTY, yet the
+/// interactive shell reading it never sees an EOF from a redirected local stdin (`< /dev/null`, a
+/// pipe), so the command blocks forever. So the refusal comes first, before the relay opens any
 /// pty or touches the terminal.
 ///
 /// Then `relay` runs ssh through the client-owned terminal relay
@@ -649,12 +579,6 @@ pub(crate) fn interactive_attach<W: std::io::Write>(
     let status = match relay(ssh) {
         Ok(status) => status,
         Err(e) => {
-            // The relay never took the terminal, or never started ssh's
-            // session on it, so nothing of the session reached it and there
-            // is nothing to put back. Any other failure came after the
-            // session started, and the session may have left its modes set:
-            // the guard writes the unwind as it drops, before the error is
-            // printed.
             if e.downcast_ref::<crate::attach::TerminalNotTaken>()
                 .is_some()
                 || e.downcast_ref::<crate::attach::RelayNotStarted>().is_some()
@@ -673,10 +597,6 @@ pub(crate) fn interactive_attach<W: std::io::Write>(
     Ok(code)
 }
 
-// `min box attach [<box>]`: find the box, refuse what cannot be
-// attached, hand the terminal to the box over ssh, and end with a code a
-// script can read.
-
 /// The exit status a daemon reports for an attach it ended: the box went
 /// away, another client took its terminal, or the daemon shut down. The
 /// daemon's binding sends it as `DAEMON_ENDED_EXIT_STATUS`.
@@ -688,25 +608,18 @@ pub(crate) const SSH_CONNECTION_FAILED: i32 = 255;
 /// Why `min box attach` attached to nothing, or how its attach failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxAttachRefusal {
-    /// stdin is not a terminal. Exit 2.
     NoTerminal,
-    /// The named box is running and has no terminal. Exit 2.
     NoTerminalInBox {
-        /// The box as the caller named it.
         address: String,
     },
-    /// With no box named, more than one of the project's boxes can be
-    /// attached. Exit 2.
+    /// With no box named, more than one of the project's boxes can be attached.
     Ambiguous {
-        /// Each box that can be attached.
         candidates: Vec<AddressCandidate>,
     },
-    /// With no box named, no box of the project has a terminal. Exit 4.
+    /// With no box named, no box of the project has a terminal.
     NoCandidate,
-    /// The named box is stopped or exited and has no terminal, so it
-    /// cannot resume. Exit 2.
+    /// The named box is stopped or exited and has no terminal, so it cannot resume.
     NoTerminalToResume {
-        /// The box as the caller named it.
         address: String,
         /// Whether the box's spec sets `lifetime = "until_stopped"`, so
         /// `min box restart` starts it again. Else `min box run` does.
@@ -721,22 +634,17 @@ pub enum BoxAttachRefusal {
         /// the hint runs the box's own entry.
         elsewhere: Option<paths::HostAbsPath>,
     },
-    /// `min box resume` named a box that is not stopped or exited. Exit 2.
+    /// `min box resume` named a box that is not stopped or exited.
     NotResumable {
-        /// The box as the caller named it.
         address: String,
-        /// The box's state.
         state: String,
         /// Whether the box has a terminal, so `min box attach` can attach
         /// a running box. Else `min box logs` shows its output.
         pty_enabled: bool,
     },
-    /// A running box on the same host holds the name of the stopped or
-    /// exited box to resume. Exit 2.
+    /// A running box on the same host holds the name of the stopped or exited box to resume.
     NameHeld {
-        /// The box as the caller named it.
         address: String,
-        /// The name both boxes have.
         name: String,
         /// The id of the running box that holds the name.
         holder: boxes::SessionId,
@@ -745,54 +653,40 @@ pub enum BoxAttachRefusal {
         /// The resume was `min box resume --detach`, so the hint names it.
         detach: bool,
     },
-    /// With no session named, more than one of the project's session boxes
-    /// can be attached. Exit 2.
+    /// With no session named, more than one of the project's session boxes can be attached.
     AmbiguousSessions {
-        /// Each session box that can be attached.
         candidates: Vec<AddressCandidate>,
     },
-    /// With no session named, no session box of the project has a
-    /// terminal. Exit 4.
+    /// With no session named, no session box of the project has a terminal.
     NoSessionCandidate,
-    /// With no box named, a host did not answer the lookup. Exit 7.
+    /// With no box named, a host did not answer the lookup.
     Unreachable {
-        /// Each host that did not answer.
         hosts: Vec<String>,
     },
-    /// With `--exec`, the box has no exec of that id, live or ended. Exit 4.
+    /// With `--exec`, the box has no exec of that id, live or ended.
     NoSuchExec {
-        /// The box as the caller named it.
         address: String,
-        /// The exec id as the caller gave it.
         exec_id: String,
     },
-    /// With `--exec`, the exec ended. Exit 4.
+    /// With `--exec`, the exec ended.
     ExecEnded {
-        /// The box as the caller named it.
         address: String,
-        /// The exec's id.
         exec_id: String,
     },
-    /// With `--exec`, the exec runs without a terminal. Exit 2.
+    /// With `--exec`, the exec runs without a terminal.
     NoTerminalInExec {
-        /// The box as the caller named it.
         address: String,
-        /// The exec's id.
         exec_id: String,
     },
-    /// The connection to the box's host failed during the attach. Exit 7.
+    /// The connection to the box's host failed during the attach.
     ConnectionLost {
-        /// The host of the box.
         host: String,
-        /// The box, as the messages name it.
         address: String,
     },
 }
 
 impl BoxAttachRefusal {
-    /// The exit code the command ends with, from the architecture's
-    /// reserved codes: 2 for a usage error, 4 for not found, 7 for an
-    /// unreachable host.
+    /// The exit code: 2 for a usage error, 4 for not found, 7 for an unreachable host.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::NoTerminal
@@ -840,7 +734,6 @@ impl BoxAttachRefusal {
         )
     }
 
-    /// The outcome the command's tracing event records.
     fn outcome(&self) -> &'static str {
         match self {
             Self::NoTerminal => "no client terminal",
@@ -919,7 +812,6 @@ impl std::fmt::Display for BoxAttachRefusal {
                 "No session box with a terminal in this project. \
                  Start one with min session start."
             ),
-            // BCLI-009: the exact wording the plan task fixes.
             Self::NoTerminalToResume {
                 address,
                 until_stopped,
@@ -954,8 +846,6 @@ impl std::fmt::Display for BoxAttachRefusal {
                     write!(f, "Only a stopped or exited box can resume.")
                 }
             }
-            // BCLI-007: names the running box, and the renames that free
-            // the name.
             Self::NameHeld {
                 address,
                 name,
@@ -982,7 +872,6 @@ impl std::fmt::Display for BoxAttachRefusal {
                     "A resume is also refused when another box holds a volume that this box declares."
                 )
             }
-            // BCLI-068: the exact wording the plan task fixes.
             Self::NoSuchExec { address, exec_id } => {
                 write!(f, "{address} has no exec {exec_id}.")
             }
@@ -1022,7 +911,6 @@ impl std::fmt::Display for BoxAttachRefusal {
 
 impl std::error::Error for BoxAttachRefusal {}
 
-/// One line for each candidate of an ambiguous bare attach.
 fn write_candidates(
     f: &mut std::fmt::Formatter<'_>,
     candidates: &[AddressCandidate],
@@ -1098,11 +986,8 @@ impl AttachVerb {
 /// The box `min box attach` attaches to, and the host that keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoxAttachTarget {
-    /// The host that keeps the box.
     pub host: crate::cmd::list::LocalHost,
-    /// The box's id.
     pub box_id: boxes::SessionId,
-    /// The box's name, when it has one.
     pub name: Option<String>,
     /// The box as the messages name it: the address the caller gave, else
     /// the box's name, else its id.
@@ -1117,7 +1002,7 @@ impl BoxAttachTarget {
     /// The box as the lines after an attach name it: the address the
     /// caller typed, except a full box id when the box has a name. A start
     /// that attaches goes by the id it created, and its lines then name the
-    /// box as `min box attach <name>` does (#4006).
+    /// box as `min box attach <name>` does.
     pub(crate) fn ended_label(&self) -> String {
         match self.name.as_deref() {
             Some(name) if !name.is_empty() && self.label == self.box_id.to_string() => {
@@ -1143,9 +1028,7 @@ impl BoxAttachTarget {
 /// stderr line that names why the daemon ended it, if it did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AttachEnding {
-    /// The exit code.
     pub code: i32,
-    /// The line printed before the exit.
     pub notice: Option<String>,
 }
 
@@ -1156,11 +1039,8 @@ pub(crate) struct AttachEnding {
     reason = "one value per attach, read once as it ends"
 )]
 pub(crate) enum BoxAfterAttach {
-    /// The host keeps the box, in this state.
     Listed(minimald_rpc::BoxListingEntry),
-    /// The host keeps no such box.
     Gone,
-    /// The host did not answer.
     HostSilent,
     /// The host answered with an error, or nobody asked it.
     Unread,
@@ -1259,8 +1139,8 @@ async fn resume_detached_command(global: &GlobalArgs, address: &str) -> Result<(
     resume_box_row(sock, record.as_ref()).await?;
     rehold_held_name_before_attach(kind, sock, target.box_id, record.as_ref()).await;
 
-    // NET-169: a box with no row for its builds gets one before it starts,
-    // as an attach's resume does, so a launch that needs a build can plan it.
+    // A box with no row for its builds gets one before it starts, as an attach's resume does, so
+    // a launch that needs a build can plan it.
     register_missing_build_row(&target.host, target.box_id).await;
 
     let mut client = gated_box_host_client(&target.host).await?;
@@ -1349,8 +1229,8 @@ async fn attach_command(
     target: Option<&str>,
 ) -> Result<(), anyhow::Error> {
     let stdin_is_tty = std::io::stdin().is_terminal();
-    // `min box resume <box>` without a terminal names a box that has none
-    // first: a terminal would not help it (#4006).
+    // `min box resume <box>` without a terminal names a box that has none first, since a terminal
+    // would not help it.
     if !stdin_is_tty
         && verb == AttachVerb::BoxResume
         && let Some(address) = target
@@ -1361,10 +1241,9 @@ async fn attach_command(
         let here = super::command_project_root(global);
         attach_target(verb, hosts, Some(address), None, here.as_ref()).await?;
     }
-    // An attach with no box named and no terminal says first that the
-    // project has several boxes to choose from: a terminal alone would
-    // not let it attach (#4006). The lookup only reads, so the box is not
-    // resumed (BCLI-068).
+    // An attach with no box named and no terminal says first that the project has several boxes to
+    // choose from: a terminal alone would not let it attach. The lookup only reads, so the box is
+    // not resumed.
     if !stdin_is_tty
         && target.is_none()
         && let Some(refusal) = ambiguous_without_terminal(global, verb).await
@@ -1403,7 +1282,6 @@ async fn attach_command(
         here.as_ref(),
         stdin_is_tty,
         async |target: &BoxAttachTarget| {
-            // NET-169: a box with no row for its builds gets one here.
             register_missing_build_row(&target.host, target.box_id).await;
             let host_asks = host_asks_box(global, target.name.as_deref());
             ssh_exit_code(
@@ -1457,7 +1335,6 @@ pub(crate) async fn named_attach_hosts(
         .context("Failed to connect to minimald")?;
     let sock = match resolve_session_version_gated(&mut client, name).await {
         Ok(record) => {
-            // A second VM that holds the name makes it ambiguous.
             ensure_selected_holds_box_alone(global, name, &record).await?;
             selected.sock
         }
@@ -1472,7 +1349,6 @@ pub(crate) async fn named_attach_hosts(
                     vm = %resolved.vm,
                     outcome = "resolved on another VM"
                 );
-                // The user did not choose the VM, so say which one it is.
                 if should_announce_box(global) {
                     eprintln!(
                         "{}",
@@ -1565,7 +1441,7 @@ pub(crate) fn exec_found(
 /// Every event the box `box_id` kept, read once. `address` names the box
 /// in the errors. A failed read is logged at info, not as a warning: a box
 /// removed while it was attached reads as "no session", and the line after
-/// the shell says the box was removed (N101).
+/// the shell says the box was removed.
 async fn read_kept_events(
     client: &mut client::Client,
     box_id: boxes::SessionId,
@@ -1899,7 +1775,7 @@ where
         host = %target.host.host,
         outcome = "attaching"
     );
-    // BOX-204: a box that ended before the attach resumes in it. The
+    // A box that ended before the attach resumes in it. The
     // attach then copies only a later end, never the end it resumed from.
     let ends_before = ended_box_end_count(&target).await;
     let code = attach(&target).await.inspect_err(|err| {
@@ -1912,7 +1788,7 @@ where
         }
         _ => BoxAfterAttach::Unread,
     };
-    // BOX-185: an attach that saw the box end copies its declared exports,
+    // An attach that saw the box end copies its declared exports,
     // whatever code the entrypoint ended with. A detach leaves the box
     // running, and copies nothing. An entrypoint's own nonzero
     // code is not read above, so the box is read here for the copy only.
@@ -1953,7 +1829,7 @@ where
         let exited_clean = entry.state == "exited" && entry.exit_code == Some(0);
         copied = Some((exited_clean, outcomes));
     }
-    // BCLI-068: a box that runs again after the host ended the attach, and
+    // A box that runs again after the host ended the attach, and
     // whose count of ends rose, was restarted, not taken by another terminal.
     // A box that reads stopped was restarted when its new end names the
     // restart: the read fell between the restart's stop and its start.
@@ -1966,7 +1842,7 @@ where
     let restarted = attach_restart(code, &after, ends_before, ends_after);
     // An attach that went by the id names the box by its name after the
     // shell. Its commands keep the id when boxes on two hosts have the
-    // name, as `min box wait`'s steps do (#4006).
+    // name, as `min box wait`'s steps do.
     if target.label == target.box_id.to_string() && target.name.is_some() {
         target.name_ambiguous =
             !super::wait::name_addresses_only(every_host, target.name.as_deref(), target.box_id)
@@ -2207,7 +2083,7 @@ pub(crate) fn box_attach_ending(
     let running = matches!(after, BoxAfterAttach::Listed(entry) if entry.state == "running");
     let stopped = matches!(after, BoxAfterAttach::Listed(entry) if entry.state == "stopped");
     // A detach leaves the box running: the line after the shell says so,
-    // and how to go back (#4006).
+    // and how to go back.
     if code == 0 && running {
         return Ok(AttachEnding {
             code,
@@ -2419,7 +2295,7 @@ pub(crate) async fn attach_target(
         };
         return Err(refuse(refusal, Some(box_id)));
     }
-    // BCLI-009: a stopped or exited box with no terminal cannot resume.
+    // A stopped or exited box with no terminal cannot resume.
     // The hint follows the spec's lifetime, not the Box Type.
     if !record.pty_enabled && retained {
         let refusal = BoxAttachRefusal::NoTerminalToResume {
@@ -2691,11 +2567,9 @@ pub(crate) fn attach_ending(
                 && entry.reason.as_deref() == Some("exit")
                 && entry.type_root.as_deref().or(entry.box_type.as_deref()) == Some("session") =>
         {
-            // The attach ended with the session's shell, which ended the
-            // box (BOX-038). The shell is the session's entrypoint, and an
-            // entrypoint's own exit ends the attach with 0, whatever the
-            // shell's code. The box keeps its files, and an attach starts
-            // it again (BCLI-007).
+            // The attach ended with the session's shell, which ended the box. The shell is the
+            // session's entrypoint, and an entrypoint's own exit ends the attach with 0, whatever
+            // the shell's code. The box keeps its files, and an attach starts it again.
             Ok(AttachEnding {
                 code: 0,
                 notice: Some(shell_exited_lines(
@@ -2749,10 +2623,6 @@ mod tests {
     use boxes::{DynamicIngress, IngressPolicy, NetworkMode};
     use minimal_client::box_registration::{RegisteredWithVmHost, register_box_for_activation};
 
-    /// A box whose record was read and carries no address pair registered no
-    /// row with the VM host daemon: the attach gets no subscription target,
-    /// so no control-socket request is made. That covers a `host_ip` or
-    /// `none` box.
     #[test]
     fn host_asks_target_is_none_for_a_box_with_no_address_pair() {
         let control = std::path::PathBuf::from("/run/vm/control.sock");
@@ -2762,10 +2632,6 @@ mod tests {
         );
     }
 
-    /// A record that could not be read does not say the box has no row: the
-    /// subscription is still attempted, at the control socket and under the
-    /// box's name, so an `own_ip` box keeps its port prompts. A native host
-    /// (no box named) or a missing control socket still yields none.
     #[test]
     fn host_asks_target_names_the_box_when_its_record_is_unreadable() {
         let control = std::path::PathBuf::from("/run/vm/control.sock");
@@ -2777,9 +2643,6 @@ mod tests {
         assert_eq!(host_asks_target(None, Some("web"), None, true), None);
     }
 
-    /// A box whose record carries its address pair on a VM-backed host is
-    /// subscribed for, at the control socket and under its name; a native
-    /// host (no box named) or a missing control socket still yields none.
     #[test]
     fn host_asks_target_names_the_control_socket_and_box_with_an_address_pair() {
         let control = std::path::PathBuf::from("/run/vm/control.sock");
@@ -2801,9 +2664,8 @@ mod tests {
         );
     }
 
-    /// A host-side ask stand: the real VM host daemon's control server and
-    /// guest door over a real registry, in a host dir the CLI resolves
-    /// the control socket in.
+    /// The real VM host daemon's control server and guest door over a real registry, in a host dir
+    /// where the CLI resolves the control socket.
     struct AskStand {
         _dir: tempfile::TempDir,
         global: GlobalArgs,
@@ -2945,10 +2807,6 @@ mod tests {
 
     const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-    /// An ask create stands on a VM-backed host: T94's refusal is
-    /// gone, and the registration hands the host row the ask stance — as it
-    /// does allow and deny — so the host holds the stance the human is
-    /// asked under.
     #[tokio::test]
     async fn vm_backed_dynamic_ask_create_accepted() {
         let stand = AskStand::start();
@@ -2982,9 +2840,6 @@ mod tests {
         );
     }
 
-    /// The attached client renders the offer the host pushed — built from
-    /// the host row — suspends the relay for it, records the yes through
-    /// the host door, and resumes; the guest's held ask is admitted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn client_records_ask_yes_through_host_door() {
         let stand = AskStand::start();
@@ -3024,9 +2879,6 @@ mod tests {
         assert_eq!(row.runtime_port_numbers(), vec![3000]);
     }
 
-    /// Two attaches are offered one ask; the first records a no while the
-    /// second's dialog is still up. The second's late yes is told the ask
-    /// was already denied, and admits nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn late_attach_answer_admits_nothing() {
         let stand = AskStand::start();
@@ -3045,8 +2897,6 @@ mod tests {
             .await
             .unwrap()
             .expect("the second attach subscribes");
-        // The second dialog is up before the first answers, and answers
-        // only once the first's no is recorded.
         let (shown, shown_rx) = std::sync::mpsc::channel::<()>();
         let (first_done, first_done_rx) = std::sync::mpsc::channel::<()>();
         let (first_offers, first_offers_rx) = std::sync::mpsc::channel();
@@ -3100,10 +2950,6 @@ mod tests {
         );
     }
 
-    /// Two attaches are offered one ask; the first answers yes while the
-    /// second's dialog is still up and unanswered. The host's dismissal takes
-    /// the second dialog down by itself: it records nothing, and its relay
-    /// resumes without anyone pressing a key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn overtaken_dialog_is_dismissed_and_relay_resumes() {
         let stand = AskStand::start();
@@ -3122,7 +2968,6 @@ mod tests {
             .await
             .unwrap()
             .expect("the second attach subscribes");
-        // The first answers only once the second's dialog is up.
         let (shown, shown_rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             let (events, _) = std::sync::mpsc::channel();
@@ -3174,9 +3019,6 @@ mod tests {
         );
     }
 
-    /// Ctrl-C at the dialog is a no: the client records no through the host
-    /// door, nothing is admitted, and the relay resumes. Escape and a closed
-    /// input are a no the same way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ctrl_c_at_ask_dialog_records_no_and_relay_resumes() {
         let keys = |keys: &[u8]| minimal_client::ask_dialog::AskSelector::default().feed(keys);

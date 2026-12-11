@@ -1,39 +1,26 @@
-//! `min box wait`: waits until a box ends and gives back its exit code.
-//! A box that its own timeout ended, and a wait that its
-//! `--timeout` ran out on, end with 124. The machine-mode error is
-//! `timeout` for the first and `wait_timeout` for the second.
+//! `min box wait`: waits until a box ends and gives back its exit code. A box ended by its own
+//! timeout and a wait that `--timeout` ran out on both end with 124.
 
 use super::*;
 
-/// How often the wait reads the box's record again while the box runs.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The exit code a `stopped` record with neither an exit code nor a signal
-/// gives: 128 plus SIGKILL, the shell's code for a killed process.
+/// 128 plus SIGKILL, the shell's code for a killed process.
 pub(crate) const ORPHANED_STOP_EXIT_CODE: i32 = 137;
 
-/// A box that ran past its own timeout, or a `min box wait
-/// --timeout` that ran out before the box ended. Both end the
-/// command with exit 124. A machine-mode run answers the first with `code =
-/// "timeout"` and the second with `code = "wait_timeout"`.
+/// Ends the command with exit 124. The machine-mode `code` is `timeout` for a box's own timeout
+/// and `wait_timeout` for a `--timeout` that ran out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxTimedOut {
     code: &'static str,
     message: String,
     hint: String,
-    /// The command already printed this fact on stderr, so a human-mode
-    /// run prints no `error:` line for it.
+    /// The command already printed this on stderr, so human mode adds no `error:` line.
     printed: bool,
-    /// The person's text of a wait that ran out
-    /// ([`crate::human_errors`]): the box by its name, never by its id,
-    /// when its record holds one.
     problem: Option<Box<crate::human_output::Problem>>,
-    /// What the person's text of a wait that ran out is made of: the
-    /// box's name, its id, the exec and the time waited.
     parts: Option<Box<WaitParts>>,
 }
 
-/// What [`wait_problem`] makes the person's text of a wait from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WaitParts {
     name: Option<String>,
@@ -46,8 +33,6 @@ impl BoxTimedOut {
     /// The exit code, as `timeout(1)` gives it.
     pub const EXIT_CODE: u8 = 124;
 
-    /// The box `target` ran for longer than its own timeout, and its host
-    /// stopped it.
     #[must_use]
     pub fn ended(target: &str) -> Self {
         Self {
@@ -60,9 +45,6 @@ impl BoxTimedOut {
         }
     }
 
-    /// The wait stopped after `after`, before the box ended. `name` is the
-    /// name the box's record holds, and `id` is the box id the wait
-    /// resolved, so that a script can address the box by it.
     #[must_use]
     pub fn waited(name: Option<&str>, id: &str, after: &str) -> Self {
         let named = box_label(name, id);
@@ -83,10 +65,6 @@ impl BoxTimedOut {
         }
     }
 
-    /// The wait for the exec `exec_id` stopped after `after`, before the
-    /// exec ended. `name` is the name the box's record holds,
-    /// and `id` is the box id the wait resolved. The hint gives the
-    /// `--exec` forms, so that neither command acts on the whole box.
     #[must_use]
     pub fn waited_exec(name: Option<&str>, id: &str, exec_id: &str, after: &str) -> Self {
         let named = box_label(name, id);
@@ -110,9 +88,8 @@ impl BoxTimedOut {
         }
     }
 
-    /// The same wait, whose next steps name the box by its id: its name is
-    /// ambiguous across the local hosts, so `min box wait <name>` would be
-    /// refused (Karl, #4006). The sentence still names the box.
+    /// The next steps name the box by its id, because its name is ambiguous across the local hosts
+    /// and `min box wait <name>` would be refused.
     #[must_use]
     pub fn steps_by_id(mut self) -> Self {
         if let Some(parts) = &self.parts {
@@ -127,36 +104,26 @@ impl BoxTimedOut {
         self
     }
 
-    /// The `code` of the machine-mode error object: `timeout` for a box
-    /// that its own timeout ended, `wait_timeout` for a wait that ran out.
     #[must_use]
     pub fn code(&self) -> &'static str {
         self.code
     }
 
-    /// Marks that the command already printed this fact on stderr, as a
-    /// run prints its timeout line. A human-mode run then ends with 124
-    /// and prints nothing more. A machine-mode run still answers the
-    /// error object.
     #[must_use]
     pub fn already_printed(mut self) -> Self {
         self.printed = true;
         self
     }
 
-    /// Whether the command already printed this fact on stderr.
     #[must_use]
     pub fn is_printed(&self) -> bool {
         self.printed
     }
 
-    /// The person's text of a wait that ran out, `None` for a box that
-    /// its own timeout ended ([`crate::human_errors`]).
     pub fn problem(&self) -> Option<crate::human_output::Problem> {
         self.problem.as_deref().cloned()
     }
 
-    /// The hint of the machine-mode error object.
     #[must_use]
     pub fn hint(&self) -> &str {
         &self.hint
@@ -171,8 +138,6 @@ impl std::fmt::Display for BoxTimedOut {
 
 impl std::error::Error for BoxTimedOut {}
 
-/// The box as a wait-timeout line names it after the word box:
-/// `<name> (<id>)`, or `<id>` when its record holds no name.
 fn box_label(name: Option<&str>, id: &str) -> String {
     match name {
         Some(name) if !name.is_empty() => format!("{name} ({id})"),
@@ -180,10 +145,6 @@ fn box_label(name: Option<&str>, id: &str) -> String {
     }
 }
 
-/// The person's text of a wait that stopped after `after`: the box by its
-/// name when its record holds one, else by its id, and the commands that
-/// wait again and stop it. The commands name the box as the sentence does
-/// when `steps_by_name`, else by its id.
 fn wait_problem(
     name: Option<&str>,
     id: &str,
@@ -212,11 +173,8 @@ fn wait_problem(
         .then(format!("min box stop {step}{exec}"), "stop it")
 }
 
-/// Whether `name` addresses the box `id` and no other on the local
-/// `hosts`, by the lookup every `min box` verb makes: a name that boxes on
-/// two hosts have is ambiguous. A lookup that fails, or does not answer
-/// inside [`NAME_LOOKUP_LIMIT`], counts as ambiguous, so the steps fall
-/// back to the id.
+/// A lookup that fails or does not answer inside [`NAME_LOOKUP_LIMIT`] counts as ambiguous, so the
+/// steps fall back to the id.
 pub(crate) async fn name_addresses_only(
     hosts: Vec<crate::cmd::list::LocalHost>,
     name: Option<&str>,
@@ -231,13 +189,9 @@ pub(crate) async fn name_addresses_only(
     )
 }
 
-/// How long the lookup of a box's name can take after a wait ran out. The
-/// wait's own deadline already passed, so the lookup must not hold the exit.
+/// The wait's own deadline already passed, so the name lookup must not hold the exit.
 const NAME_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The name the record of the box `id` on `host` holds. A host that does
-/// not answer, or does not answer inside [`NAME_LOOKUP_LIMIT`], gives
-/// `None`, and the line then names the box by its id.
 async fn box_name_on(host: &crate::cmd::list::LocalHost, id: boxes::SessionId) -> Option<String> {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
@@ -254,14 +208,8 @@ async fn box_name_on(host: &crate::cmd::list::LocalHost, id: boxes::SessionId) -
         .flatten()
 }
 
-/// How the box `record` ended, as `min box wait` answers it, or `None`
-/// while the box has not ended. `target` is the box as the user named it.
-///
-/// The record keeps what the box's `exited` event stored: a
-/// `timeout` reason is [`BoxTimedOut`], an exit code is that code, and a
-/// signal is 128 plus the signal. A `stopped` record with neither is an
-/// orphaned stop and gives 137. An `exited` record with neither
-/// is not one the daemon writes, and gives 1, the unspecified error.
+/// A `stopped` record with neither exit code nor signal gives 137. An `exited` record with neither
+/// is not one the daemon writes and gives 1.
 pub(crate) fn wait_exit(
     record: &minimald_rpc::BoxListingEntry,
     target: &str,
@@ -282,9 +230,6 @@ pub(crate) fn wait_exit(
     }))
 }
 
-/// `after` as the timeout message prints it: whole seconds as `30s`, and
-/// anything shorter than a second, or not a whole number of seconds, in
-/// milliseconds.
 fn wait_label(after: std::time::Duration) -> String {
     if after.subsec_nanos() == 0 {
         format!("{}s", after.as_secs())
@@ -293,8 +238,6 @@ fn wait_label(after: std::time::Duration) -> String {
     }
 }
 
-/// Reads the record of box `id` over `client`. A box that its host no
-/// longer keeps is the not-found refusal for `target`.
 async fn show_box(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -323,9 +266,6 @@ async fn show_box(
     }
 }
 
-/// Copies the declared exports of the box `id`, which `shown` shows ended,
-/// and gives the code of the end as [`wait_exit`] gives it, after the
-/// exports. `here` is the command's own project root.
 async fn copy_after_end(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -334,17 +274,9 @@ async fn copy_after_end(
     target: &str,
     here: Option<&paths::HostAbsPath>,
 ) -> Result<i32, BoxTimedOut> {
-    // BOX-185: the wait copies the box's declared exports, on every end,
-    // before it gives back the box's code. It copies only into its own
-    // project.
-    //
-    // A skipped export turns the code 0 of an entrypoint that exited by
-    // itself into 125. A stop, a timeout and any other code
-    // stand.
-    //
-    // `copy_box_exports` claims each export first. So a later
-    // wait copies, and returns 125, only for an export with no result on
-    // the record.
+    // Copies only into the command's own project. A skipped export turns the code 0 of an
+    // entrypoint that exited by itself into 125. `copy_box_exports` claims each export first, so a
+    // later wait returns 125 only for an export with no result on the record.
     let root = shown.record.project_root.as_ref();
     let outcomes = copy_box_exports(
         client,
@@ -369,18 +301,13 @@ async fn copy_after_end(
     }
 }
 
-/// The ends on the record of a box, as its `exited` events give them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct BoxEnds {
-    /// How many times the box ended: the count of its `exited` events.
     pub count: u64,
-    /// When the last end was written, in milliseconds since the Unix
-    /// epoch. `None` for a box that never ended.
+    /// In milliseconds since the Unix epoch.
     pub last_at: Option<u64>,
 }
 
-/// The ends on the record of box `id`, read from its events over
-/// `client`. `None` when the host does not give every event.
 pub(crate) async fn box_ends(client: &mut client::Client, id: boxes::SessionId) -> Option<BoxEnds> {
     use minimald_rpc::ReadEventsUpdate;
 
@@ -424,13 +351,6 @@ pub(crate) async fn box_ends(client: &mut client::Client, id: boxes::SessionId) 
     }
 }
 
-/// Waits until the box `target` names on `hosts` ends, copies its declared
-/// file exports into its project when `here`, the command's own project
-/// root, is the one the box's record names, and returns its exit code as
-/// [`wait_exit`] gives it. With `timeout`, the wait stops when the
-/// box still runs after it, with a [`BoxTimedOut`], and leaves the box
-/// running. The record is read again every `poll`. `min box wait` itself
-/// calls [`box_wait_all_on_hosts`], for the record its `-o json` writes.
 #[cfg(test)]
 pub(crate) async fn box_wait_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
@@ -445,33 +365,21 @@ pub(crate) async fn box_wait_on_hosts(
     one.ended.map_err(Into::into)
 }
 
-/// One box of a wait on several boxes, after it ended and its exports
-/// were copied.
 #[derive(Debug)]
 pub(crate) struct BoxWaited {
-    /// The box's id.
     pub box_id: boxes::SessionId,
-    /// The code of its end after its exports, as [`box_wait_on_hosts`]
-    /// gives it.
     pub ended: Result<i32, BoxTimedOut>,
-    /// The box's record as the wait last read it, after it ended.
     pub record: minimald_rpc::BoxListingEntry,
 }
 
-/// The `schema` of the object `min box wait -o json` writes.
 pub(crate) const WAIT_SCHEMA: &str = "min/v1/wait";
 
-/// The object `min box wait -o json` writes when the box ends: how each
-/// box it waited on ended.
 #[derive(Debug, serde::Serialize)]
 struct WaitObject<'a> {
     schema: &'static str,
     boxes: Vec<WaitedBoxObject<'a>>,
 }
 
-/// How one box ended, in the `min/v1/wait` object. `state`, `reason`,
-/// `exit_code` and `signal` are what the box's record keeps. `code` is the
-/// exit code of the wait for this box.
 #[derive(Debug, serde::Serialize)]
 struct WaitedBoxObject<'a> {
     box_id: String,
@@ -483,8 +391,6 @@ struct WaitedBoxObject<'a> {
     code: i32,
 }
 
-/// The exit code of the wait for one box: its code, or 124 for a box that
-/// its own timeout ended.
 fn waited_code(ended: &Result<i32, BoxTimedOut>) -> i32 {
     match ended {
         Ok(code) => *code,
@@ -492,9 +398,6 @@ fn waited_code(ended: &Result<i32, BoxTimedOut>) -> i32 {
     }
 }
 
-/// Writes how the boxes in `waited` ended on `out`, in `format`. A text
-/// run writes nothing, and the exit code says how the box ended. A `json`
-/// run writes one `min/v1/wait` object on one line.
 pub(crate) fn write_wait_output(
     out: &mut impl std::io::Write,
     format: Option<BoxWaitOutputFormat>,
@@ -523,12 +426,8 @@ pub(crate) fn write_wait_output(
     out.flush()
 }
 
-/// Waits until every box `targets` names on `hosts` ended, then copies the
-/// declared exports of each box in the order the boxes ended, so the file
-/// of the later end stays where two boxes export one path. The
-/// result is in the same order. `here`, `timeout` and `poll` are as
-/// [`box_wait_on_hosts`] takes them. A wait that runs out names the first
-/// box that still runs, and copies nothing.
+/// Exports are copied in the order the boxes ended, so the later end's file stays where two boxes
+/// export one path. A wait that runs out copies nothing.
 pub(crate) async fn box_wait_all_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     targets: &[String],
@@ -589,9 +488,8 @@ pub(crate) async fn box_wait_all_on_hosts(
         }
         tokio::time::sleep(pause).await;
     }
-    // BOX-203: the order of the ends, as the time of each box's last
-    // `exited` event gives it. A box whose events are not readable goes
-    // last, and boxes with one time keep the order of `targets`.
+    // A box whose events are not readable goes last, and boxes with one time keep the order of
+    // `targets`.
     let several = waiting.len() > 1;
     let mut ordered = Vec::with_capacity(waiting.len());
     for mut one in waiting {
@@ -616,12 +514,6 @@ pub(crate) async fn box_wait_all_on_hosts(
     Ok(waited)
 }
 
-/// Waits until the exec `exec_text` names in the box `target` names on
-/// `hosts` ends, and returns its retained exit code as BOX-149's wait gives
-/// it. An exec that its own timeout ended is a
-/// [`BoxExecTimedOut`]. With `timeout`, the wait stops when the exec still
-/// runs after it, with a [`BoxTimedOut`], and leaves the exec running. The
-/// daemon's other words go to `err`.
 pub(crate) async fn box_wait_exec_on_hosts<E>(
     hosts: Vec<crate::cmd::list::LocalHost>,
     target: &str,
@@ -670,10 +562,6 @@ where
     result
 }
 
-/// The result line of a text `min box wait` on a terminal for the box
-/// `one`, which the person named `target`: how the box ended, by its
-/// name, marked by the wait's exit code. `None` for a box that its own
-/// timeout ended: the error that ends the command says so.
 pub(crate) fn wait_result_line(
     style: crate::human_output::Style,
     one: &BoxWaited,
@@ -696,8 +584,6 @@ pub(crate) fn wait_result_line(
     Some(style.status_line(status, &words))
 }
 
-/// `min box wait <box> [--timeout <d>] [--exec <id>]`: waits until the box,
-/// or the one exec `--exec` names, ends, then exits with its exit code.
 pub async fn cmd_box_wait(global: &GlobalArgs, args: BoxWaitArgs) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
@@ -708,8 +594,6 @@ pub async fn cmd_box_wait(global: &GlobalArgs, args: BoxWaitArgs) -> Result<(), 
             box_wait_exec_on_hosts(hosts, &args.target, exec, timeout, &mut err).await?
         }
         None => {
-            // The command's own project root, found from its folder as a
-            // create finds it. With none, nothing is copied.
             let here = crate::attach::cwd_host_path(global)
                 .and_then(|cwd| box_list_scope_quiet(cwd.as_ref()))
                 .inspect_err(|e| tracing::info!("box wait: no project root here: {e:#}"))
@@ -718,12 +602,8 @@ pub async fn cmd_box_wait(global: &GlobalArgs, args: BoxWaitArgs) -> Result<(), 
             let waited =
                 box_wait_all_on_hosts(hosts, &target, here.as_ref(), timeout, POLL_INTERVAL)
                     .await?;
-            // BCLI-013: under `-o json`, how the box ended goes on stdout
-            // before the command exits with its code.
             write_wait_output(&mut std::io::stdout().lock(), args.output, &waited)
                 .context(OutputWriteError)?;
-            // A text run on a terminal says how the box ended (rule 1). Piped,
-            // the exit code says it, and nothing prints (#4006).
             if args.output.is_none() && std::io::stderr().is_terminal() {
                 for one in &waited {
                     if let Some(line) = wait_result_line(

@@ -1,23 +1,7 @@
-//! Interactive policy prompts for `min session activate`.
+//! Policy prompts for `min session activate`.
 //!
-//! When the daemon returns a pending item (a Project or Package
-//! contribution the user's [`UserPolicy`] can't auto-decide), the
-//! composer asks a [`PolicyHooks`] implementation what to do. This
-//! module provides two:
-//!
-//! - [`InteractivePrompt`] — the default: shows an `inquire::Select`
-//!   for each item with six actions (Allow once, Allow permanent,
-//!   Ignore once, Ignore permanent, Abort, Deny permanent). The
-//!   permanent actions mutate the passed-in narrow policy so
-//!   `handle_response` / `UserComposer::compose` return a policy the
-//!   caller can persist.
-//! - [`NoPromptHook`] — the `--no-prompt` (or non-TTY) variant:
-//!   never prompts, always aborts on any unapproved item with an
-//!   error message that includes a `user_policy.toml` snippet
-//!   showing every item the user would need to allowlist.
-//!
-//! [`UserPolicy`]: boxes::core::policy::UserPolicy
-//! [`PolicyHooks`]: boxes::core::hooks::PolicyHooks
+//! [`InteractivePrompt`] asks the user about each unapproved item. [`NoPromptHook`] never asks and
+//! records every unapproved item so the caller can print a `user_policy.toml` snippet.
 
 use std::cell::RefCell;
 #[cfg(test)]
@@ -30,29 +14,17 @@ use boxes::core::hooks::{HookResult, PolicyHooks, Unapproved};
 use boxes::core::policy::{HooksPolicy, PatchesPolicy, VarNameGlobs, VarsPolicy};
 use boxes::core::source::Source;
 
-/// One choice a user makes at a prompt. Names carry both intent
-/// ("allow/ignore/deny") and scope ("once" vs. "permanent").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UserChoice {
-    /// Approve this item for this activation only.
     AllowOnce,
-    /// Approve this item and append its name/path to `policy.allow`.
     AllowPermanent,
-    /// Silently drop this item for this activation only.
     IgnoreOnce,
-    /// Silently drop this item and append its name/path to
-    /// `policy.ignore`.
     IgnorePermanent,
-    /// Halt this activation without recording anything.
     Abort,
-    /// Halt this activation *and* append the item to `policy.deny`
-    /// so future activations reject it before even reaching the
-    /// prompt.
     DenyPermanent,
 }
 
 impl UserChoice {
-    /// Label rendered as the `inquire::Select` option.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::AllowOnce => "Allow once",
@@ -64,8 +36,6 @@ impl UserChoice {
         }
     }
 
-    /// The six choices in display order. Grouped by intent: each
-    /// once/permanent pair stays together, safe defaults on top.
     pub(crate) fn all() -> &'static [Self] {
         &[
             Self::AllowOnce,
@@ -77,9 +47,6 @@ impl UserChoice {
         ]
     }
 
-    /// Choices available when `user_policy.toml` isn't writable —
-    /// the three permanent actions require a policy edit and are
-    /// filtered out.
     pub(crate) fn readonly_only() -> &'static [Self] {
         &[Self::AllowOnce, Self::IgnoreOnce, Self::Abort]
     }
@@ -91,27 +58,15 @@ impl std::fmt::Display for UserChoice {
     }
 }
 
-/// Abstraction over "ask the user for one choice." Real code uses
-/// `inquire`; tests inject a scripted answer stream.
 pub(crate) trait Prompter {
-    /// Show `message` and let the user pick one of `options`.
-    /// Returns the chosen [`UserChoice`] or an IO error if the
-    /// terminal can't be driven (e.g. stdin closed mid-prompt).
     fn ask(&self, message: &str, options: &[UserChoice]) -> io::Result<UserChoice>;
 }
 
-/// Real `inquire`-backed prompter. Only used by the default
-/// [`InteractivePrompt::new`] constructor.
 pub(crate) struct InquirePrompter;
 
 impl Prompter for InquirePrompter {
     fn ask(&self, message: &str, options: &[UserChoice]) -> io::Result<UserChoice> {
-        // Six fixed choices: type-to-filter would be noise, so filtering
-        // stays off. The cursor starts on index 0 ("Allow once", the
-        // safest one-shot action), giving a habitual user fast
-        // Enter-through. Esc (OperationCanceled) and Ctrl-C
-        // (OperationInterrupted) surface as errors so a dismissed prompt
-        // fails the activation, which then runs its abort cleanup.
+        // Esc and Ctrl-C come back as errors, so a dismissed prompt fails the activation.
         inquire::Select::new(message, options.to_vec())
             .without_filtering()
             .prompt()
@@ -119,11 +74,6 @@ impl Prompter for InquirePrompter {
     }
 }
 
-/// Test-only prompter that drains a pre-baked answer queue.
-///
-/// `next_choice()` returns the front of the queue for each `ask`
-/// call. Panics if the queue empties before all prompts complete —
-/// a test that requests more prompts than answers is buggy.
 #[cfg(test)]
 pub(crate) struct ScriptedPrompter {
     answers: RefCell<VecDeque<UserChoice>>,
@@ -148,42 +98,19 @@ impl Prompter for ScriptedPrompter {
     }
 }
 
-/// A [`PolicyHooks`] implementation that walks the user through each
-/// unapproved item interactively.
-///
-/// Construct via [`Self::new`] (uses `inquire` + resolves the
-/// read-only bit from the on-disk `user_policy.toml`) or, in tests,
-/// via [`Self::with_prompter`].
-///
-/// Policy mutations from the "permanent" choices live in interior
-/// [`RefCell`]s so a `DenyPermanent` — which returns
-/// [`HookResult::Abort`] and thus can't send an `updated_policy` back
-/// through the composer — still survives to
-/// [`Self::into_final_policy`]. The caller reads final state from the
-/// hook regardless of whether activation succeeded or aborted.
+/// The permanent choices mutate the interior `RefCell` policies instead of the policy the composer
+/// receives back, because `DenyPermanent` returns [`HookResult::Abort`], which carries no updated
+/// policy. [`Self::into_final_policy`] reads them after either outcome.
 pub struct InteractivePrompt {
     prompter: Box<dyn Prompter>,
-    /// True when `user_policy.toml` (or the parent directory, if the
-    /// file doesn't exist yet) is writable. Filters permanent choices
-    /// when false — a rule the user picks would fail to persist, so
-    /// don't offer it.
+    /// False when `user_policy.toml` cannot be replaced, so the permanent choices are not offered.
     can_persist: bool,
-    /// Accumulated vars-side mutations. Starts at the initial
-    /// [`VarsPolicy`] passed to [`Self::new`]; each
-    /// `on_var_unapproved` call reads from and writes back to this
-    /// cell. Extracted by [`Self::into_final_policy`].
     vars_policy: RefCell<VarsPolicy>,
-    /// Same shape as `vars_policy`, for the patches side.
     patches_policy: RefCell<PatchesPolicy>,
-    /// Same shape again, for the lifecycle-hooks side.
     hooks_policy: RefCell<HooksPolicy>,
 }
 
 impl InteractivePrompt {
-    /// Real constructor: `inquire` prompter + read-only detection
-    /// against `policy_path`. `initial` seeds the internal policy
-    /// state so the first hook call sees the same view as the
-    /// composer.
     #[must_use]
     pub fn new(policy_path: &Path, initial: boxes::core::policy::UserPolicy) -> Self {
         let (vars, patches, hooks) = initial.into_parts();
@@ -196,12 +123,6 @@ impl InteractivePrompt {
         }
     }
 
-    /// Consume the hook and return the accumulated [`UserPolicy`].
-    /// Reassembles the two narrow policies into the wire form
-    /// [`crate::config::save_user_policy`] expects. Safe to call
-    /// after either an `Ok` or an `Err` return from
-    /// `drive_pending_to_active`; the mutations live in
-    /// [`RefCell`]s that don't care which happened.
     #[must_use]
     pub fn into_final_policy(self) -> boxes::core::policy::UserPolicy {
         boxes::core::policy::UserPolicy::empty()
@@ -210,8 +131,6 @@ impl InteractivePrompt {
             .with_hooks(self.hooks_policy.into_inner())
     }
 
-    /// Test seam: injectable prompter + explicit `can_persist`.
-    /// Starts with an empty policy so per-test setup is minimal.
     #[cfg(test)]
     fn with_prompter(prompter: Box<dyn Prompter>, can_persist: bool) -> Self {
         Self {
@@ -223,8 +142,6 @@ impl InteractivePrompt {
         }
     }
 
-    /// Available choices for the current filesystem state — drops
-    /// permanent actions when `can_persist` is false.
     fn choices(&self) -> &'static [UserChoice] {
         if self.can_persist {
             UserChoice::all()
@@ -234,12 +151,7 @@ impl InteractivePrompt {
     }
 }
 
-/// Human-readable name for a provenance source, e.g. `Project /foo`
-/// or `Package "go"`. Fed into the prompt message so the user knows
-/// who's asking.
 fn source_label(source: &Source) -> String {
-    // `Source` is `#[non_exhaustive]`; the wildcard covers future
-    // variants without silently mislabelling them.
     match source {
         Source::Project { path } => format!("Project at {}", path.as_utf8_path().as_str()),
         Source::Package { name } => format!("Package `{name}`"),
@@ -254,12 +166,6 @@ impl PolicyHooks for InteractivePrompt {
         _policy: VarsPolicy,
         items: &[Unapproved<'_, str>],
     ) -> HookResult<VarsPolicy> {
-        // Ignore the passed-in `policy` — we track the mutated view
-        // in `self.vars_policy`, which starts at the initial policy
-        // and folds in mutations across every hook call. This is what
-        // lets `DenyPermanent` (which returns `Abort` and thus can't
-        // send `updated_policy` back through the composer) still
-        // survive to `into_final_policy`.
         let choices = self.choices();
         let mut decisions = Vec::with_capacity(items.len());
         let mut policy_touched = false;
@@ -272,8 +178,6 @@ impl PolicyHooks for InteractivePrompt {
             );
             let choice = match self.prompter.ask(&msg, choices) {
                 Ok(c) => c,
-                // Prompter I/O failure surfaces as Abort — safer than
-                // silently allowing.
                 Err(_) => return HookResult::Abort,
             };
             match apply_var_choice(&mut policy, name, choice, &mut policy_touched) {
@@ -331,10 +235,7 @@ impl PolicyHooks for InteractivePrompt {
         let mut policy = self.hooks_policy.borrow_mut();
         for item in items {
             let root = item.item();
-            // Worded to say what approval actually grants. The other
-            // two domains move data; this one runs code, and a prompt
-            // that read like "wants to use lifecycle hooks" would
-            // understate what the user is agreeing to.
+            // The wording says approval runs code, which the other two domains do not.
             let msg = format!(
                 "The project at `{}` wants to run its own scripts inside the session \
                  (lifecycle hooks). This executes arbitrary code from that project.",
@@ -357,44 +258,25 @@ impl PolicyHooks for InteractivePrompt {
     }
 }
 
-// =====================================================================
-// Per-choice → per-decision + policy-mutation logic
-// =====================================================================
-
-/// Outcome of applying a var-side [`UserChoice`]: either a per-item
-/// decision or a batch abort.
 enum VarStep {
     Decision(ItemDecision),
     Abort,
 }
 
-/// Outcome of applying a patch-side [`UserChoice`]: same shape as
-/// [`VarStep`], separated so the two callers can't accidentally
-/// swap them.
 enum PatchStep {
     Decision(ItemDecision),
     Abort,
 }
 
-/// Fold a [`UserChoice`] into a [`VarStep`] + policy mutation. The
-/// `touched` flag flips to true whenever `policy` is mutated so the
-/// caller can decide whether to send an `updated_policy` back to the
-/// composer.
 fn apply_var_choice(
     policy: &mut VarsPolicy,
     name: &str,
     choice: UserChoice,
     touched: &mut bool,
 ) -> VarStep {
-    // Any of the `Permanent` arms can hit
-    // [`append_var_pattern`]'s glob-parse failure — a var name
-    // containing `[` / `\` etc. doesn't compile into `VarNameGlobs`.
-    // Falling through to `UseRule` then dead-ends the composer with
-    // `use_rule_undecided` because the reclassification can't
-    // possibly find a rule that isn't there. Instead, when the
-    // allow/ignore permanent pattern can't be persisted, downgrade
-    // to the closest `Once` decision so the current activation still
-    // proceeds and warn the operator that the rule didn't stick.
+    // A name that does not parse as a glob cannot be stored as a rule. `UseRule` for it would leave
+    // the composer with `use_rule_undecided`, so the permanent arms fall back to the `Once`
+    // decision.
     let downgrade_once = |name: &str, bucket: &'static str| {
         eprintln!(
             "warning: could not persist {bucket} rule for `{name}` — \
@@ -426,14 +308,8 @@ fn apply_var_choice(
         }
         UserChoice::Abort => VarStep::Abort,
         UserChoice::DenyPermanent => {
-            // `deny` always aborts the activation regardless of
-            // persistence outcome. `touched` only flips when we
-            // actually saved a rule. On persistence failure, the
-            // *deny for this activation* is still delivered (via
-            // `Abort`), so the warning here has to be about the
-            // *rule not sticking* — not about "applying to this
-            // activation only" like the allow/ignore downgrade
-            // messages, which would imply the session came up.
+            // Deny aborts whether or not the rule was saved, so the failure warning says the rule
+            // did not stick, not that the choice applied to this activation only.
             if append_var_pattern(policy, VarBucket::Deny, name) {
                 *touched = true;
             } else {
@@ -449,10 +325,6 @@ fn apply_var_choice(
     }
 }
 
-/// Fold a [`UserChoice`] into a [`PatchStep`] + policy mutation.
-/// Patch patterns are stored raw: we push the exact resolved
-/// absolute path the walker produced. Fancier pattern editing
-/// (glob-ification, `~/` conversion) is a future feature.
 fn apply_patch_choice(
     policy: &mut PatchesPolicy,
     path: &str,
@@ -481,20 +353,13 @@ fn apply_patch_choice(
     }
 }
 
-/// Outcome of applying a hooks-side [`UserChoice`]. Same shape as
-/// [`VarStep`] and [`PatchStep`].
 enum HookStep {
     Decision(ItemDecision),
     Abort,
 }
 
-/// Apply one [`UserChoice`] to the hooks policy for a project root.
-///
-/// The permanent variants record the project root verbatim, so
-/// approving once covers every hook that project declares now and
-/// later. That is the intended grain: the user is trusting the
-/// project, not auditing individual scripts, and a per-script rule
-/// would silently lapse the moment the project added another.
+/// A permanent choice records the project root, which covers every hook the project declares, now
+/// or later.
 fn apply_hook_choice(
     policy: &mut HooksPolicy,
     root: &str,
@@ -529,14 +394,9 @@ enum HookBucket {
     Ignore,
 }
 
-/// Append `root` as a pattern into the requested hooks-policy bucket.
 fn append_hook_pattern(policy: HooksPolicy, bucket: HookBucket, root: &str) -> HooksPolicy {
-    // Stored as a literal, not as the pattern it would otherwise be
-    // read as. The user picked one project at the prompt; a raw path
-    // containing glob metacharacters would either match its siblings
-    // too — approving code execution nobody was asked about — or match
-    // nothing, leaving a rule that silently never fires. See
-    // [`literal_policy_pattern`].
+    // Stored as a literal. A raw path with glob metacharacters would match sibling projects, which
+    // approves code nobody was asked about, or match nothing. See `literal_policy_pattern`.
     let root = boxes::core::expansion::literal_policy_pattern(root);
     let extend = |existing: &[String]| -> Vec<String> {
         existing
@@ -573,14 +433,8 @@ enum PatchBucket {
     Ignore,
 }
 
-/// Append `name` as a glob pattern into the requested `bucket`.
-/// Returns `true` on success, `false` if the glob failed to parse —
-/// the caller has to decide what to do about that (the permanent
-/// rule wasn't persisted).
+/// Returns false when `name` is not a valid glob, and the rule is not recorded.
 fn append_var_pattern(policy: &mut VarsPolicy, bucket: VarBucket, name: &str) -> bool {
-    // Var names are trivial globs (no metacharacters expected in
-    // practice, but the append path is glob-typed). `with_pattern`
-    // parses and rebuilds the compiled set.
     let (current, take_bucket): (&VarNameGlobs, fn(&mut VarsPolicy, VarNameGlobs)) = match bucket {
         VarBucket::Allow => (policy.allow(), |p, g| {
             let old = std::mem::take(p);
@@ -605,10 +459,7 @@ fn append_var_pattern(policy: &mut VarsPolicy, bucket: VarBucket, name: &str) ->
 }
 
 fn append_patch_pattern(policy: PatchesPolicy, bucket: PatchBucket, path: &str) -> PatchesPolicy {
-    // Same literal-not-pattern reasoning as `append_hook_pattern`. A
-    // patch moves data rather than running it, so the stakes are lower
-    // — but a rule that silently never matches is the same bug either
-    // way, and the user picked one file.
+    // Literal pattern, as in `append_hook_pattern`.
     let path = &boxes::core::expansion::literal_policy_pattern(path);
     match bucket {
         PatchBucket::Allow => {
@@ -641,27 +492,11 @@ fn append_patch_pattern(policy: PatchesPolicy, bucket: PatchBucket, path: &str) 
     }
 }
 
-// =====================================================================
-// --no-prompt / non-TTY variant
-// =====================================================================
-
-/// A [`PolicyHooks`] impl that never prompts. Aborts on any
-/// unapproved item after building a `user_policy.toml` snippet the
-/// operator can paste to make the activation succeed.
-///
-/// Selected when `--no-prompt` is passed or when stdin isn't a TTY.
 pub struct NoPromptHook {
-    /// Accumulates var names and patch paths that would have been
-    /// prompted, so the error message can enumerate them.
-    ///
-    /// `RefCell` because [`PolicyHooks`] takes `&self`. Only touched
-    /// on the hook's own thread; no cross-thread hazard.
+    /// `RefCell` because [`PolicyHooks`] methods take `&self`.
     seen: RefCell<UnapprovedSummary>,
 }
 
-/// The names/paths a [`NoPromptHook`] pass would have prompted for,
-/// separated so the emitted TOML snippet groups them under
-/// `[vars] allow` vs `[patches] allow`.
 #[derive(Default)]
 pub struct UnapprovedSummary {
     vars: Vec<String>,
@@ -670,13 +505,8 @@ pub struct UnapprovedSummary {
 }
 
 impl UnapprovedSummary {
-    /// Format the accumulated items as a `user_policy.toml` snippet
-    /// the operator can paste. Empty sections are omitted so the
-    /// snippet stays minimal. Strings are emitted through
-    /// [`toml_edit`] so bytes that need TOML escaping (`"`, `\`,
-    /// newline, control chars) come out as valid TOML — patch paths
-    /// can carry any of those on Unix and a naive `push_str` would
-    /// hand the operator a snippet that no longer parses.
+    /// Values go through `toml_edit` so characters that need TOML escaping stay valid. Patch paths
+    /// can hold any of them on Unix.
     #[must_use]
     pub fn as_toml_snippet(&self) -> String {
         let mut doc = toml_edit::DocumentMut::new();
@@ -710,8 +540,6 @@ impl UnapprovedSummary {
         doc.to_string()
     }
 
-    /// Total items seen — used to size the error message ("N items
-    /// would require approval").
     #[must_use]
     pub fn count(&self) -> usize {
         self.vars.len() + self.patches.len() + self.hooks.len()
@@ -726,9 +554,6 @@ impl NoPromptHook {
         }
     }
 
-    /// Consume the hook after `handle_response` / `compose` has run
-    /// and yield the summary. Callers use this to build the final
-    /// error message.
     #[must_use]
     pub fn into_summary(self) -> UnapprovedSummary {
         self.seen.into_inner()
@@ -741,12 +566,7 @@ impl Default for NoPromptHook {
     }
 }
 
-/// Insert `item` into `seen` iff it isn't already present. Keeps
-/// `--no-prompt` summaries stable when two packages want the same
-/// var or patch: without this, a snippet like
-/// `allow = ["DIAGRAM", "DIAGRAM"]` would go into `user_policy.toml`
-/// and either fail to parse cleanly or leave duplicate entries in
-/// the resulting `VarNameGlobs::raw_patterns()`.
+/// Skips duplicates, so two packages wanting one var do not produce `allow = ["X", "X"]`.
 fn insert_unique(seen: &mut Vec<String>, item: String) {
     if !seen.iter().any(|existing| existing == &item) {
         seen.push(item);
@@ -759,13 +579,9 @@ impl PolicyHooks for NoPromptHook {
         _policy: VarsPolicy,
         items: &[Unapproved<'_, str>],
     ) -> HookResult<VarsPolicy> {
-        // Fake-approve every item so `handle_response` keeps going
-        // and the patch hook fires too — otherwise the operator's
-        // `--no-prompt` snippet would only list the vars and hide
-        // half the required policy edits. The caller (cmd_activate)
-        // is responsible for checking `into_summary().count() > 0`
-        // *before* actually submitting the verdict, so a fake
-        // approval here never reaches the daemon as a real one.
+        // Approves every item so the composer goes on to the other hooks and the snippet lists all
+        // of them. The caller checks `into_summary().count()` before it submits a verdict, so this
+        // approval never reaches the daemon.
         let mut seen = self.seen.borrow_mut();
         for item in items {
             insert_unique(&mut seen.vars, item.item().to_owned());
@@ -785,10 +601,6 @@ impl PolicyHooks for NoPromptHook {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
 
-    /// Records each project whose hooks would need approval and
-    /// fake-approves, exactly as the other two domains do — the caller
-    /// checks `into_summary().count()` and aborts before any verdict
-    /// reaches the daemon, so this never grants execution.
     fn on_hook_unapproved(
         &self,
         _policy: HooksPolicy,
@@ -802,32 +614,8 @@ impl PolicyHooks for NoPromptHook {
     }
 }
 
-// =====================================================================
-// Persistence
-// =====================================================================
-
-/// Serialize `policy` to TOML and write it atomically to
-/// `policy_path`, **preserving** any comments and formatting the
-/// user had in the existing file. The write is `write-tmp` +
-/// `rename` so an interrupted process doesn't leave a half-written
-/// policy on disk, and the previous contents survive as
-/// `policy_path.bak` for one activation's worth of undo.
-///
-/// Uses `toml_edit` under the hood: parses the existing file into a
-/// format-preserving document, upserts each allow/deny/ignore array
-/// under `[vars]` and `[patches]`, and leaves untouched sections
-/// (plus every comment) intact. A fresh install (no existing file)
-/// starts with an empty document.
-///
-/// Empty rule lists are omitted rather than written as `allow = []`
-/// — that behavior matches the serde `skip_serializing_if` default
-/// and keeps a minimal policy from bloating with empty sections.
-///
-/// # Errors
-///
-/// Any I/O failure during backup, tempfile, or rename; or a parse
-/// failure on the existing file (which shouldn't happen unless the
-/// user hand-broke it since the last load).
+/// Writes `policy` to `policy_path`, keeping the comments and formatting of an existing file. The
+/// previous file is copied to `policy_path.bak` first.
 pub fn save_user_policy(
     policy_path: &Path,
     policy: &boxes::core::policy::UserPolicy,
@@ -839,9 +627,6 @@ pub fn save_user_policy(
             cause,
         })
     };
-    // Parse the existing file if present. A missing file yields an
-    // empty document, which the merge logic treats identically to a
-    // freshly-created file.
     let existing = match std::fs::read_to_string(policy_path) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -855,13 +640,10 @@ pub fn save_user_policy(
 
     let serialized = doc.to_string();
 
-    // CFW-001: a file that cannot be replaced is left as it is, with no
-    // backup written beside it either.
+    // A file that cannot be replaced is left as it is, with no backup beside it.
     client_file::can_replace(policy_path).map_err(anyhow::Error::new)?;
 
-    // CFW-013, CFW-014: the backup goes through a temporary file, and a
-    // backup that fails does not stop the save, which is one rename that
-    // keeps the old file when it fails.
+    // A failed backup does not stop the save. `replace` keeps the old file if it fails.
     if let Err(why) = client_file::write_backup(policy_path) {
         tracing::warn!(file = %policy_path.display(), %why, "user policy backup not written");
     }
@@ -869,10 +651,8 @@ pub fn save_user_policy(
     client_file::replace(policy_path, serialized.as_bytes()).map_err(anyhow::Error::new)
 }
 
-/// What the person reads when [`save_user_policy`] did not save `policy` to
-/// `policy_path`, built from `error`. The lines
-/// are the rule arrays the policy holds, which come from rule patterns and
-/// never from a secret value.
+/// The text shown when [`save_user_policy`] failed. Its lines are the rule arrays of `policy`,
+/// which hold patterns and never a secret value.
 #[must_use]
 pub fn policy_save_report(
     policy_path: &Path,
@@ -899,12 +679,8 @@ pub fn policy_save_report(
     report
 }
 
-/// Upsert the nine rule arrays (`vars`, `patches`, and `hooks`, each
-/// with `allow`/`deny`/`ignore`) from `policy` into `doc`, replacing
-/// each in place while leaving surrounding structure, comments, and
-/// unrelated keys intact. Empty arrays are removed rather than
-/// written as `[]` so a minimal policy doesn't render bloated
-/// sections.
+/// Upserts the nine rule arrays in place, keeping comments and unrelated keys. Empty arrays are
+/// removed.
 fn merge_policy_into_document(
     doc: &mut toml_edit::DocumentMut,
     policy: &boxes::core::policy::UserPolicy,
@@ -924,10 +700,6 @@ fn merge_policy_into_document(
     upsert_string_array(doc, "hooks", "deny", hooks.deny());
     upsert_string_array(doc, "hooks", "ignore", hooks.ignore());
 
-    // Drop sections that end up empty. Keeps the file minimal after a
-    // rule the user hand-added gets emptied by some future policy
-    // operation (defensive — today's flow only appends, never
-    // removes).
     remove_empty_section(doc, "vars");
     remove_empty_section(doc, "patches");
     remove_empty_section(doc, "hooks");
@@ -940,30 +712,19 @@ fn upsert_string_array(
     values: &[String],
 ) {
     if values.is_empty() {
-        // Remove the key entirely — matches serde
-        // `skip_serializing_if = "Vec::is_empty"` semantics.
         if let Some(table) = doc.get_mut(section).and_then(|item| item.as_table_mut()) {
             table.remove(key);
         }
         return;
     }
-    // Ensure the [section] table exists. A freshly-created table
-    // gets an empty decor, so headings/comments above the section
-    // header stay attached to whatever was written before (if any).
     if doc.get(section).is_none() {
         doc.insert(section, toml_edit::Item::Table(toml_edit::Table::new()));
     }
     let Some(table) = doc.get_mut(section).and_then(|item| item.as_table_mut()) else {
-        // Existing entry for `section` isn't a table — the user
-        // hand-edited it into something weird. Skip rather than
-        // clobber; the composition still runs, they just don't
-        // get their new rule persisted.
+        // `section` is not a table. Leave the user's edit alone.
         return;
     };
-    // Prefer mutating an existing array in place so the key's
-    // surrounding decor (comments above it, spacing, inline
-    // whitespace) survives. Fall back to insert only when the key
-    // is brand new — there's no existing decor to preserve.
+    // Mutating an existing array keeps its comments and spacing.
     if let Some(existing) = table.get_mut(key).and_then(toml_edit::Item::as_array_mut) {
         existing.clear();
         for v in values {
@@ -987,10 +748,6 @@ fn remove_empty_section(doc: &mut toml_edit::DocumentMut, section: &str) {
     }
 }
 
-// =====================================================================
-// Tests
-// =====================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,12 +770,6 @@ mod tests {
         InteractivePrompt::with_prompter(Box::new(ScriptedPrompter::new(answers)), can_persist)
     }
 
-    /// "Allow permanent" on a project whose path contains glob
-    /// metacharacters must store something that means *that* project.
-    /// Stored raw, `/tmp/build*` would grant every sibling `build…`
-    /// project the right to run code in the user's sessions — an
-    /// approval nobody was asked for. Asserted here as well as on the
-    /// expander so the escaping cannot be dropped at the call site.
     #[test]
     fn allowing_a_project_with_glob_chars_stores_a_literal_not_a_pattern() {
         let policy = append_hook_pattern(HooksPolicy::empty(), HookBucket::Allow, "/tmp/build*");
@@ -1029,7 +780,6 @@ mod tests {
             "the raw path would be read back as a wildcard",
         );
 
-        // What matters is the behaviour after expansion, not the spelling.
         let vars: [boxes::core::primitives::ResolvedVar; 0] = [];
         let fs = boxes::core::expansion::expand_policy_pattern(&stored[0], vars.as_slice(), None)
             .expect("the stored entry should expand");
@@ -1043,25 +793,18 @@ mod tests {
         );
     }
 
-    // ---- UserChoice option filtering ----
-
-    /// Writable policy file → all six choices offered.
     #[test]
     fn choices_full_set_when_writable() {
         let hook = scripted(vec![], true);
         assert_eq!(hook.choices().len(), 6);
     }
 
-    /// Read-only policy file → only the three "once" / abort choices.
     #[test]
     fn choices_restricted_when_readonly() {
         let hook = scripted(vec![], false);
         assert_eq!(hook.choices(), UserChoice::readonly_only());
     }
 
-    // ---- Per-choice var behavior ----
-
-    /// `AllowOnce` → decision without policy mutation.
     #[test]
     fn var_allow_once_leaves_policy_untouched() {
         let hook = scripted(vec![UserChoice::AllowOnce], true);
@@ -1080,7 +823,6 @@ mod tests {
         }
     }
 
-    /// `AllowPermanent` → `UseRule` + policy allow-list gains the name.
     #[test]
     fn var_allow_permanent_appends_to_allow() {
         let hook = scripted(vec![UserChoice::AllowPermanent], true);
@@ -1100,7 +842,6 @@ mod tests {
         }
     }
 
-    /// `IgnorePermanent` → `UseRule` + policy ignore-list gains the name.
     #[test]
     fn var_ignore_permanent_appends_to_ignore() {
         let hook = scripted(vec![UserChoice::IgnorePermanent], true);
@@ -1120,7 +861,6 @@ mod tests {
         }
     }
 
-    /// `Abort` → `HookResult::Abort`, no mutation.
     #[test]
     fn var_abort_returns_hook_abort() {
         let hook = scripted(vec![UserChoice::Abort], true);
@@ -1130,16 +870,9 @@ mod tests {
         assert!(matches!(out, HookResult::Abort), "expected Abort");
     }
 
-    /// `DenyPermanent` → abort *and* policy deny-list gains the name.
-    /// We can observe the policy mutation only when it's the last
-    /// item and Abort still fires — inspect the hook's policy after.
     #[test]
     fn var_deny_permanent_aborts_but_records_rule() {
-        // Two items: first allow-once, second deny-permanent. The
-        // hook aborts on the second, but the mutated policy state is
-        // observable only via the mutation of the passed-in `policy`.
-        // Since Abort discards the policy, we instead assert the
-        // apply_var_choice helper mutates directly.
+        // Abort discards the policy, so the helper is called directly.
         let mut policy = VarsPolicy::empty();
         let mut touched = false;
         let step = apply_var_choice(
@@ -1153,9 +886,6 @@ mod tests {
         assert_eq!(policy.deny().raw_patterns(), &["SECRET"]);
     }
 
-    /// A batch where some items pick `AllowOnce` and one picks
-    /// `Abort` returns `HookResult::Abort` immediately — the prompt
-    /// loop bails on the first Abort without processing later items.
     #[test]
     fn var_batch_aborts_on_first_abort() {
         let hook = scripted(
@@ -1176,10 +906,6 @@ mod tests {
         assert!(matches!(out, HookResult::Abort));
     }
 
-    // ---- Per-choice patch behavior ----
-
-    /// `AllowPermanent` for a patch appends the exact absolute path
-    /// to the policy's allow list.
     #[test]
     fn patch_allow_permanent_appends_absolute_path() {
         let hook = scripted(vec![UserChoice::AllowPermanent], true);
@@ -1200,14 +926,6 @@ mod tests {
         }
     }
 
-    // ---- NoPromptHook ----
-
-    /// `NoPromptHook` fake-approves every unapproved var
-    /// (so `handle_response` keeps going and the patch hook fires
-    /// too — otherwise the operator's `--no-prompt` snippet would
-    /// only list vars) and records them in the summary. The caller
-    /// (cmd_activate) is responsible for checking `summary.count()`
-    /// and aborting before actually shipping the verdict.
     #[test]
     fn no_prompt_hook_fake_approves_and_records_var() {
         let hook = NoPromptHook::new();
@@ -1229,11 +947,6 @@ mod tests {
         assert_eq!(summary.vars, vec!["DIAGRAM", "GOCACHE"]);
     }
 
-    /// `NoPromptHook` collects both vars and patches when both hooks
-    /// fire — the `--no-prompt` snippet has to list every item the
-    /// operator needs to approve, not just whichever hook fired
-    /// first. Duplicates across calls dedupe so the snippet doesn't
-    /// render `allow = ["X", "X"]`.
     #[test]
     fn no_prompt_hook_collects_across_var_and_patch_hooks_and_dedupes() {
         let hook = NoPromptHook::new();
@@ -1245,8 +958,6 @@ mod tests {
         ];
         let _ = hook.on_var_unapproved(VarsPolicy::empty(), &vars_a);
 
-        // A second var hook batch: `DIAGRAM` repeats (a second
-        // package wanted it too) and `LOG_LEVEL` is new.
         let vars_b = [
             Unapproved::new("DIAGRAM", &source),
             Unapproved::new("LOG_LEVEL", &source),
@@ -1262,14 +973,6 @@ mod tests {
         assert_eq!(summary.patches, vec!["/etc/foo"]);
     }
 
-    /// `--no-prompt` records the projects whose hooks would need
-    /// approval and renders them into the `[hooks]` section of the
-    /// pasteable snippet.
-    ///
-    /// Without this the snippet would tell an operator how to unblock
-    /// the vars and patches but stay silent about the hooks, so the
-    /// activation would fail again on the next run for a reason the
-    /// error never mentioned.
     #[test]
     fn no_prompt_hook_collects_projects_and_renders_hooks_section() {
         let hook = NoPromptHook::new();
@@ -1278,7 +981,6 @@ mod tests {
 
         let items = [Unapproved::new(root, &source)];
         let _ = hook.on_hook_unapproved(HooksPolicy::empty(), &items);
-        // A second batch naming the same project must not duplicate.
         let _ = hook.on_hook_unapproved(HooksPolicy::empty(), &items);
 
         let summary = hook.into_summary();
@@ -1288,15 +990,11 @@ mod tests {
         let snippet = summary.as_toml_snippet();
         assert!(snippet.contains("[hooks]"), "got: {snippet}");
         assert!(snippet.contains("\"/repo\""), "got: {snippet}");
-        // The snippet must parse — it is meant to be pasted verbatim.
         let parsed: boxes::core::policy::UserPolicy =
             toml::from_str(&snippet).expect("snippet must be valid user_policy.toml");
         assert_eq!(parsed.hooks().allow(), &["/repo".to_string()]);
     }
 
-    /// A project the user permanently allows lands in the hooks
-    /// policy's `allow` list, so the next activation of that project
-    /// runs its hooks without asking again.
     #[test]
     fn allow_permanent_appends_project_to_hooks_allow() {
         let mut policy = HooksPolicy::empty();
@@ -1313,8 +1011,6 @@ mod tests {
         assert!(policy.deny().is_empty());
     }
 
-    /// A permanent denial records the rule *and* aborts, matching the
-    /// patch domain: the user is saying "never" and "not now" at once.
     #[test]
     fn deny_permanent_records_rule_and_aborts() {
         let mut policy = HooksPolicy::empty();
@@ -1330,8 +1026,6 @@ mod tests {
         assert_eq!(policy.deny(), &["/repo".to_string()]);
     }
 
-    /// The TOML snippet builder groups by domain, quotes correctly,
-    /// and omits empty sections.
     #[test]
     fn no_prompt_summary_toml_snippet_groups_and_quotes() {
         let mut summary = UnapprovedSummary::default();
@@ -1349,18 +1043,12 @@ allow = [\"/etc/foo\"]
         assert_eq!(s, expected);
     }
 
-    /// Empty summary produces empty snippet — a caller can join it
-    /// unconditionally without emitting spurious sections.
     #[test]
     fn no_prompt_summary_empty_yields_empty_snippet() {
         let summary = UnapprovedSummary::default();
         assert_eq!(summary.as_toml_snippet(), "");
     }
 
-    // ---- Persistence round-trip ----
-
-    /// `save_user_policy` writes a valid TOML that round-trips back
-    /// to the same [`UserPolicy`] via [`read_user_policy_file`].
     #[test]
     fn save_user_policy_round_trips() {
         let tmp = TempDir::new().unwrap();
@@ -1376,7 +1064,6 @@ allow = [\"/etc/foo\"]
         assert_eq!(round, policy);
     }
 
-    /// A pre-existing file gets copied to `.bak` before overwrite.
     #[test]
     fn save_user_policy_backs_up_existing_file() {
         let tmp = TempDir::new().unwrap();
@@ -1390,16 +1077,10 @@ allow = [\"/etc/foo\"]
         assert_eq!(bak_contents, "# old contents\n");
     }
 
-    /// Comments and unrelated formatting survive a policy save.
-    /// Guards the toml_edit-based path against a regression back to
-    /// the plain `toml::to_string` reserialization that lost every
-    /// comment.
     #[test]
     fn save_user_policy_preserves_comments_and_formatting() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("user_policy.toml");
-        // Existing file has a heading comment, an inline comment,
-        // and a rule the caller isn't modifying.
         let original = "\
 # User policy for minimal
 # Edit by hand or via `min session activate`.
@@ -1410,7 +1091,6 @@ allow = [\"DIAGRAM\"]
 ";
         std::fs::write(&path, original).unwrap();
 
-        // Add `GOCACHE` to the allow list via a save call.
         let policy = UserPolicy::empty().with_vars(
             VarsPolicy::empty()
                 .try_with_allow(["DIAGRAM", "GOCACHE"])
@@ -1437,10 +1117,6 @@ allow = [\"DIAGRAM\"]
         );
     }
 
-    /// An empty rule list is omitted rather than written as `[]`.
-    /// Matches the serde `skip_serializing_if = "Vec::is_empty"`
-    /// behavior — a policy with no denies shouldn't produce
-    /// `deny = []` noise in the saved file.
     #[test]
     fn save_user_policy_omits_empty_arrays() {
         let tmp = TempDir::new().unwrap();
@@ -1461,8 +1137,6 @@ allow = [\"DIAGRAM\"]
         );
     }
 
-    /// A read-only policy file is left as it is, with no backup beside it,
-    /// and the error says the file cannot be replaced.
     #[test]
     fn unwritable_policy_file_is_left_unchanged_and_not_backed_up() {
         if nix::unistd::Uid::effective().is_root() {
@@ -1487,7 +1161,6 @@ allow = [\"DIAGRAM\"]
         assert!(report.contains("FOO"), "{report}");
     }
 
-    /// A symlinked policy file keeps its link.
     #[test]
     fn save_user_policy_keeps_a_symlink() {
         let tmp = TempDir::new().unwrap();
@@ -1507,7 +1180,6 @@ allow = [\"DIAGRAM\"]
         assert!(std::fs::read_to_string(&real).unwrap().contains("FOO"));
     }
 
-    /// A backup that cannot be written does not stop the save.
     #[test]
     fn failed_backup_write_does_not_stop_client_file_save() {
         let tmp = TempDir::new().unwrap();

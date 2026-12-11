@@ -1,8 +1,6 @@
 use super::*;
 
-/// Interactive attach over a non-terminal stdin must fail fast rather than
-/// force `ssh -tt` into an indefinite block (#953). A real terminal (or a
-/// pty driver) passes the guard so the shell can open.
+/// A non-terminal stdin is refused, because `ssh -tt` would block on it indefinitely.
 #[test]
 fn interactive_attach_requires_a_tty_on_stdin() {
     let err = ensure_interactive_attach_tty(false)
@@ -15,9 +13,6 @@ fn interactive_attach_requires_a_tty_on_stdin() {
     ensure_interactive_attach_tty(true).expect("a real terminal must pass the guard");
 }
 
-/// The #953 refusal still comes first: a non-terminal stdin is turned away
-/// before the unwind guard arms or the relay opens a pty or touches the
-/// terminal.
 #[test]
 fn non_terminal_stdin_still_refused_before_relay() {
     let armed = std::cell::Cell::new(false);
@@ -41,11 +36,7 @@ fn non_terminal_stdin_still_refused_before_relay() {
     assert!(!relayed.get(), "the relay ran before the refusal");
 }
 
-/// The termios the relay put back must be in force before the blind unwind
-/// writes a byte, and the unwind goes to the real terminal (what the user
-/// sees), not to the session's pty. Driven over a pty that stands in for
-/// the user's terminal, through the real relay, with a session that ends
-/// the way a dropped transport does (255) so the guard fires.
+/// The unwind codes go to the user's terminal, not to the session's pty.
 #[test]
 fn relay_restores_termios_before_unwind_codes() {
     use nix::sys::termios::{LocalFlags, Termios, tcgetattr};
@@ -83,8 +74,6 @@ fn relay_restores_termios_before_unwind_codes() {
         )
     }
 
-    /// Writes to the user's terminal, noting the termios it found there
-    /// at the moment of the first write.
     struct RealTerminal {
         tty: std::fs::File,
         termios_at_write: Arc<Mutex<Option<String>>>,
@@ -158,8 +147,6 @@ fn relay_restores_termios_before_unwind_codes() {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let seen = screen.lock().unwrap().clone();
-        // The session's output, then the unwind's codes, on the user's
-        // terminal.
         if seen.starts_with(b"R") && seen.ends_with(b"\x1b[?1004l") {
             break;
         }
@@ -172,9 +159,6 @@ fn relay_restores_termios_before_unwind_codes() {
     }
 }
 
-/// The interactive attach no longer `exec()`s ssh — it waits on it so the
-/// terminal can be put back afterwards — so the status ssh reports
-/// has to become this process's own, signalled children included.
 #[test]
 fn ssh_status_becomes_the_clients_exit_code() {
     use std::os::unix::process::ExitStatusExt as _;
@@ -187,14 +171,10 @@ fn ssh_status_becomes_the_clients_exit_code() {
     assert_eq!(exit_code_of(std::process::ExitStatus::from_raw(9)), 137);
 }
 
-/// The exec-path stdout relay copies data from a reader to a writer and
-/// returns `BrokenPipe` when the writer's far end closes (#815).
 #[tokio::test]
 async fn exec_stdout_relay_copies_and_detects_broken_pipe() {
     use tokio::io::AsyncWriteExt as _;
 
-    // Clean EOF: write "hello\n" then drop the write half, so the read half
-    // yields the bytes and then EOF. The relay should copy and return Ok.
     let (mut src, mut rx) = tokio::io::duplex(64);
     src.write_all(b"hello\n").await.unwrap();
     drop(src);
@@ -203,7 +183,6 @@ async fn exec_stdout_relay_copies_and_detects_broken_pipe() {
         .await
         .expect("relay should succeed on clean EOF");
 
-    // BrokenPipe: the writer's far end is closed, so the first write fails.
     let (mut src, mut rx) = tokio::io::duplex(64);
     src.write_all(b"world\n").await.unwrap();
     drop(src);
@@ -219,10 +198,6 @@ async fn exec_stdout_relay_copies_and_detects_broken_pipe() {
     );
 }
 
-/// A CLI upgraded past its daemon must be refused up front, naming both
-/// builds and the recovery. Before #1251 the skew surfaced only at
-/// `FinalizeSession`, by which point the activation's cleanup had already
-/// destroyed the session it had just created.
 #[test]
 fn version_skew_is_reported_with_both_builds_and_a_recovery() {
     let msg = client::version_skew_message("0.6.0", "0.5.0-dev.12.g86ce5c3a")
@@ -242,24 +217,16 @@ fn version_skew_is_reported_with_both_builds_and_a_recovery() {
     );
 }
 
-/// Every direct daemon connection in this crate is either version-gated or
-/// deliberately not, and this test is where that decision is recorded.
-///
-/// #1251 shipped the gate but wired it to two call sites; the rest reached
-/// activations and live-session hand-offs ungated. A new connection is easy
-/// to add and easy to forget, so the inventory is asserted rather than
-/// documented: adding, removing, or un-gating one fails here and forces the
-/// same judgement — can this path leave daemon state half-built (gate it),
-/// or must it work *because* the pair is skewed (leave it, with a comment
-/// saying why)?
+/// Every direct daemon connection in this crate is classified as gated or ungated. A path that can
+/// leave daemon state half-built is gated. A path that must work when the pair is skewed is not,
+/// and a comment in the list says why.
 #[test]
 fn every_daemon_connection_is_classified() {
     assert_eq!(
         connect_site_inventory(env!("CARGO_MANIFEST_DIR")),
         [
-            // A box-name resolution probe: ungated while it finds nothing, but
-            // the VM that owns the name is gated on the reply that named it —
-            // the same ride-along shape `resolve_session_version_gated` uses.
+            // A box-name resolution probe. The VM that owns the name is gated on the reply that named it,
+            // as in `resolve_session_version_gated`.
             "attach.rs::box_record_on = gated",
             "cmd/admin.rs::cmd_version = ungated",
             // Not a daemon connection: `min box audit` reads the audit
@@ -286,31 +253,29 @@ fn every_daemon_connection_is_classified() {
             // looks at other VMs. That lookup goes through
             // `resolve_session_version_gated`, so a skewed host is refused.
             "cmd/boxes/attach.rs::named_attach_hosts = gated",
-            // Test-only: the BEP-032 store mint test registers a box with a
-            // proxy control socket it serves itself, so no daemon is involved.
+            // Test-only: the store mint test registers a box with a proxy control socket it serves itself,
+            // so no daemon is involved.
             "cmd/boxes/create.rs::box_creation_seals_a_store_member_per_accepted_rule = ungated",
             // Not a daemon connection: `min` registers a GitHub grant box
             // with the Box Egress Proxy over its control socket. The proxy is
             // not the daemon, and the daemon's build is not in question here.
             "cmd/boxes/create.rs::mint_grants = ungated",
-            // `min box prune` probes each host it did not select and checks
-            // its build before the prune, so a daemon outside the supported
-            // window removes nothing.
             // Not a product path: the stop and remove tests' own connection
             // to the harness daemon, the same as the destroy-race test.
             "cmd/boxes/lifecycle.rs::daemon_with_boxes = ungated",
+            // `min box prune` probes each host it did not select and checks its build before the prune, so
+            // a daemon outside the supported window removes nothing.
             "cmd/boxes/lifecycle.rs::prune_hosts = gated",
-            // A read-only lookup around an attach the gated `cmd_attach`
-            // already made: it reads the box's pair before, and asks whether
-            // the session is gone after, to withdraw its row or release a
-            // `host_ip` name hold, and which live session holds a name a
-            // re-hold took over; it builds nothing a skew could half-make.
             // `min box list` reaches every local host, split as `min ls`
             // splits it: the selected host is the one this process ensured,
             // so it keeps the gate. The others are probed ungated, so a
             // skewed host still lists the boxes an operator needs to see.
             "cmd/boxes/list.rs::list_other_host = ungated",
             "cmd/boxes/list.rs::list_selected_host = gated",
+            // A read-only lookup around an attach the gated `cmd_attach` already made: it reads the box's
+            // pair before, and asks whether the session is gone after, to withdraw its row or release a
+            // `host_ip` name hold, and which live session holds a name a re-hold took over. It builds
+            // nothing a skew could half-make.
             "cmd/boxes/vm_host.rs::box_record_by = ungated",
             // `min host list|show` probes each local host for its state and
             // daemon version. It only reads, and it must show a skewed
@@ -351,8 +316,8 @@ fn every_daemon_connection_is_classified() {
             "dash/rpc.rs::connect_missing_gated = gated",
             "dash/rpc.rs::discover_gated = gated",
             "diag/net.rs::probe_socket = ungated",
-            // Test-only: the BEP-063 mint tests register keys with a proxy
-            // control socket they serve themselves, so no daemon is involved.
+            // Test-only: the mint tests register keys with a proxy control socket they serve themselves,
+            // so no daemon is involved.
             "mint.rs::a_refused_client_key_is_replaced_and_registered_before_the_mint = ungated",
             "mint.rs::a_replaced_client_key_is_revoked_at_the_proxy_after_a_failed_revoke = ungated",
             "mint.rs::a_replaced_client_key_is_revoked_at_the_proxy_once_for_two_creations = ungated",
@@ -365,17 +330,13 @@ fn every_daemon_connection_is_classified() {
             // The proxy's control socket, not the daemon: a replaced client
             // key is revoked there, and no daemon version applies to it.
             "mint.rs::local_client_key_at = ungated",
-            // Test-only: the #4077 owner test registers a box with a proxy
-            // control socket it serves itself, so no daemon is involved.
+            // Test-only: the owner test registers a box with a proxy control socket it serves itself, so
+            // no daemon is involved.
             "mint.rs::register_box_keeps_the_owner_the_client_names = ungated",
             "mint.rs::revoke_others = ungated",
             "mint.rs::store_handle_signed_and_key_registered = ungated",
             "mint.rs::store_handle_signed_and_key_registered = ungated",
             "task.rs::arm_task_run_interrupt = ungated",
-            // Not a product path: the fall-through tests' own connections to
-            // the selected daemon — but connections all the same, and the
-            // paths they drive are the gated ones above, so the label records
-            // what the tests assert rather than a decision they make.
             // Not a product path, and not the daemon: the mint tests' own
             // connections to a test Box Egress Proxy's control socket.
             "tests.rs::a_failed_box_reply_forgets_the_box_again = ungated",
@@ -388,6 +349,9 @@ fn every_daemon_connection_is_classified() {
             // from an in-process daemon of the same build.
             "tests.rs::address_state = ungated",
             "tests.rs::an_identity_with_no_root_validity_mints_nothing = ungated",
+            // Not a product path: the fall-through tests' own connections to the selected daemon. The paths
+            // they drive are the gated ones above, so the label records what the tests assert, not a
+            // decision they make.
             "tests.rs::attach_fall_through_hands_off_the_owning_vm = gated",
             "tests.rs::attach_refuses_a_box_name_two_vms_know = gated",
             // Test-only: the audit read test serves its own proxy control
@@ -414,8 +378,7 @@ fn every_daemon_connection_is_classified() {
             // Not a product path, and not the daemon: the audit test submits
             // a revocation to a test Box Egress Proxy's control socket.
             "tests.rs::mint_and_destroy_append_audit_records = ungated",
-            // Test-only: the NET-058 and NET-152 tests' client on the selected
-            // harness daemon, which is this build.
+            // Test-only: the egress tests' client on the selected harness daemon, which is this build.
             "tests.rs::selected_client = ungated",
             // Not a client path: the run tests' stand-in for a box's
             // entrypoint, which answers no version.
@@ -424,52 +387,31 @@ fn every_daemon_connection_is_classified() {
     );
 }
 
-/// Every `CreateSession` this crate sends states, in the request itself,
-/// whether it asserts the daemon's build.
+/// Every `CreateSession` this crate sends states in the request itself whether it asserts the
+/// daemon's build.
 ///
-/// The constructor leaves the assertion off, so each site sets
-/// `must_match_version` itself; this makes a site that does not set it a
-/// visible one. Every session-creating path
-/// asserts — they are the ones #1251 is about — and the inventory is what
-/// stops another from quietly passing `None`.
+/// The constructor leaves the assertion off, so each site sets `must_match_version` itself. Every
+/// session-creating path asserts, and the inventory stops another from passing `None`.
 #[test]
 fn every_create_session_asserts_the_daemon_build() {
     assert_eq!(
         create_site_inventory(env!("CARGO_MANIFEST_DIR")),
         [
             "cmd/boxes/create.rs::activate_box = asserts",
-            // A unit test's request, never sent: it checks the box spec.
+            // The sites that assert nothing are unit-test requests that are never sent, except where a
+            // comment says otherwise.
             "cmd/boxes/create.rs::activation_puts_the_spec_on_the_create_request = asserts nothing",
-            // A unit test's request, never sent: it checks the project root.
             "cmd/boxes/create.rs::create_from_a_subdirectory_sends_the_project_root = asserts nothing",
-            // A unit test's request, never sent: it checks that the client
-            // digest of a spec with secrets equals the daemon's.
             "cmd/boxes/create.rs::create_stores_a_client_digest_equal_to_the_daemon_digest = asserts nothing",
-            // A unit test's request, never sent: it checks the creation key
-            // a fresh-instance grant box registers under.
             "cmd/boxes/create.rs::fresh_instance_grant_box_registers_under_a_creation_key = asserts nothing",
-            // A unit test's request, never sent: it checks what a run
-            // prints once its box exists.
             "cmd/boxes/create.rs::run_notices = asserts nothing",
-            // A unit test's request, never sent: it checks the row withdrawal.
             "cmd/boxes/create.rs::unnamed_activation_withdraws_its_row_when_the_grant_mint_fails = asserts nothing",
-            // A unit test's request, never sent: it checks that the vpn
-            // network names keep the client digest equal to the daemon's.
             "cmd/boxes/create.rs::vpn_network_names_keep_the_client_digest_equal_to_the_daemon_digest = asserts nothing",
-            // A unit test's request, never sent: it checks the list's scope.
             "cmd/boxes/list.rs::box_list_and_show_render_retained_records = asserts nothing",
-            // A unit test's config, never sent: it checks that the create
-            // relays no box id.
             "cmd/boxes/vm_host.rs::activation_relays_no_box_id = asserts nothing",
-            // The dashboard's activation: the same create, the same assertion.
             "dash/rpc.rs::activate = asserts",
-            // A unit test's request, never sent: it checks the project root.
             "dash/rpc.rs::dashboard_create_from_a_subdirectory_sends_the_project_root = asserts nothing",
-            // A unit test's request, never sent: it checks that a dashboard
-            // create stores the spec `min box start` stores.
             "dash/rpc.rs::dashboard_create_with_a_named_entry_stores_the_box_start_spec = asserts nothing",
-            // A unit test's request, never sent: it checks the network and
-            // policy a dashboard create takes from an entry.
             "dash/rpc.rs::dashboard_request_for_entry_with = asserts nothing",
             // Not a create: the request only carries a config to the grant
             // mint. The create `activate` sends asserts the build.
@@ -477,63 +419,33 @@ fn every_create_session_asserts_the_daemon_build() {
             // Not a create the dashboard sends: the unit tests' own-address
             // config, which only a fake create closure receives.
             "dash/rpc.rs::own_ip_config = asserts nothing",
-            // A unit test's request, never sent: it checks the lifetime
-            // refusal of the spec a run sends.
             "task.rs::a_run_refuses_the_lifetime_of_the_spec_it_sends = asserts nothing",
-            // A unit test's request, never sent: it reads the run's argv
-            // from the stored spec.
             "task.rs::run_spec_exec_keeps_each_word_as_written = asserts nothing",
-            // A unit test's request, never sent: it checks the task box's
-            // network and egress.
             "task.rs::task_box_network_flags_reach_the_create_request = asserts nothing",
-            // A unit test's request, never sent: it checks the stored spec.
             "task.rs::task_type_entry_run_takes_its_type_network = asserts nothing",
-            // A unit test's request, never sent: the start refuses the
-            // entry's run command before it stores a spec on it.
             "tests.rs::a_start_refuses_an_entry_whose_run_command_does_not_resolve = asserts nothing",
-            // A unit test's request, never sent: it checks that a task run
-            // puts no box patches on its create request.
             "tests.rs::a_task_run_sends_no_patches_on_its_create_request = asserts nothing",
-            // A unit test's request, never sent: it reads the spec a
-            // `min box start` stores, and only that spec reaches the daemon.
             "tests.rs::box_start_detach_then_wait_copies_declared_file_exports = asserts nothing",
             // Not a client path: the two-VM fixture's own create. It asserts
             // like the real ones, so the inventory stays "every site asserts".
             "tests.rs::create_box_on = asserts",
             // Not a client path: the mint unit tests' create-request fixture.
             "tests.rs::create_request = asserts",
-            // Unit test requests, never sent: they check what a start puts
-            // on its create request.
             "tests.rs::create_request_carries_project_name_and_entry = asserts nothing",
             "tests.rs::create_request_carries_project_name_and_entry = asserts nothing",
-            // A test's request, sent only to the in-process test daemon,
-            // which is this build: it checks the stored projection digests.
+            // A request sent only to the in-process test daemon, which is this build.
             "tests.rs::create_stores_client_digest_equal_to_daemon_digest = asserts nothing",
-            // Two unit test requests, never sent: they check the name a
-            // start's `--name` and entry give the box.
             "tests.rs::create_verbs_name_flag_overrides_box_name = asserts nothing",
             "tests.rs::create_verbs_name_flag_overrides_box_name = asserts nothing",
-            // A unit test's request, never sent: it checks the box's name.
             "tests.rs::created_box_name_is_the_request_name_else_derived = asserts nothing",
-            // A unit test's request, never sent: it checks the cleaned entry name.
             "tests.rs::entry_name_registers_and_creates_under_one_cleaned_name = asserts nothing",
-            // A unit test's request, never sent: it checks the session spec's packages.
             "tests.rs::init_scaffolds_entry_shape_loads_and_starts_with_its_packages = asserts nothing",
-            // A test's request, sent only to the in-process test daemon,
-            // which is this build: it checks the start's override flags.
+            // A request sent only to the in-process test daemon, which is this build.
             "tests.rs::planned_session_request_checked = asserts nothing",
-            // A unit test's request, never sent: it checks the run path's
-            // `--quic443` and `--vpn-network-names` on the spec.
             "tests.rs::start_and_run_take_every_network_key_flag = asserts nothing",
             "tests.rs::start_attach_resume_end_to_end = asserts",
-            // A unit test's request, never sent: it checks the run path's
-            // `--no-hooks` on the stored spec.
             "tests.rs::start_no_hooks_stores_no_hooks = asserts nothing",
-            // A unit test's request, never sent: it checks the name a
-            // task-entry run requests and the spec it stores.
             "tests.rs::task_create = asserts nothing",
-            // A unit test's request, never sent: it checks that
-            // `--vpn-network-names` is refused when the request has no spec.
             "tests.rs::vpn_network_names_without_a_spec_is_refused = asserts nothing",
         ]
     );
@@ -541,12 +453,9 @@ fn every_create_session_asserts_the_daemon_build() {
 
 /// The activation path must not spend a round trip on the version.
 ///
-/// That was the cost of #1251's first fix: a `GetVersion` ahead of the
-/// create, on the one path where an extra RTT is felt. The check now rides
-/// on the `CreateSession` the path was already sending, so the marks of
-/// the old mechanism — `GetVersion`, `ensure_version_match`, or the
-/// `connect_daemon` that issues it — must be absent from both creators,
-/// and the marks of the new one present.
+/// The check rides on the `CreateSession` the path already sends, so `GetVersion`,
+/// `ensure_version_match` and the `connect_daemon` that issues it must be absent from the creator,
+/// and the marks of the in-reply check present.
 #[test]
 fn the_activation_path_makes_no_version_round_trip() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -609,7 +518,6 @@ fn fn_decl_lines(lines: &[&str]) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// Every `.rs` file under `<crate>/src`, sorted.
 fn crate_sources(manifest_dir: &str) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
     let src = std::path::Path::new(manifest_dir).join("src");
     let mut files = Vec::new();
@@ -675,9 +583,6 @@ fn source_inventory(
     sites
 }
 
-/// Attributes every `CreateSessionRequest` construction under
-/// `<crate>/src` to its function, and reports whether it asserts this
-/// build.
 fn create_site_inventory(manifest_dir: &str) -> Vec<String> {
     // Built by concatenation so this scanner does not match itself.
     const NEEDLE: &str = concat!("CreateSession", "Request::new(");
@@ -740,10 +645,8 @@ fn create_literal_sites(manifest_dir: &str) -> Vec<String> {
     sites
 }
 
-/// Every create request this crate builds, product path or test, goes
-/// through `CreateSessionRequest::new`. A literal spells out every field the
-/// constructor already fills, so a new field means editing each copy; the
-/// constructor keeps that to one place.
+/// Every create request this crate builds goes through `CreateSessionRequest::new`. A literal
+/// spells out every field the constructor already fills, so a new field means editing every copy.
 #[test]
 fn cli_create_requests_use_the_constructor() {
     assert_eq!(
@@ -753,22 +656,14 @@ fn cli_create_requests_use_the_constructor() {
     );
 }
 
-/// Attributes every direct `Client` connection under `<crate>/src` to the
-/// function that opens it, and reports whether that function also applies
-/// the version gate. Source-level on purpose: the alternative is a live
-/// daemon per call site.
+/// Attributes every direct `Client` connection under `<crate>/src` to the function that opens it,
+/// and reports whether that function also applies the version gate. Source-level, because the
+/// alternative is a live daemon per call site.
 ///
-/// A path counts as gated whichever way it gets its answer: the
-/// `GetVersion` round trip (`ensure_version_match`), a build a reply it was
-/// already making carried (`ensure_version_reported`, directly or through a
-/// `*_version_gated` lookup helper), or the assertion it puts on its own
-/// `CreateSession`. What the inventory records is that the decision was
-/// made, not which mechanism made it.
-///
-/// A probe is a connection too — one attempt at a VM this process did not
-/// select — so both verbs the client opens are needles. That is what keeps
-/// a probe path from carrying a gate (or not) without this test noticing:
-/// the judgement is the same one, and the inventory is where it is recorded.
+/// A path counts as gated by the `GetVersion` round trip (`ensure_version_match`), by a build that
+/// a reply it already made carried (`ensure_version_reported`, directly or through a
+/// `*_version_gated` helper), or by the assertion on its own `CreateSession`. Probes are
+/// connections too, so both `connect` and `probe` are needles.
 fn connect_site_inventory(manifest_dir: &str) -> Vec<String> {
     // Both built by concatenation so this scanner does not match itself.
     const CONNECT_NEEDLE: &str = concat!("Client", "::connect(");
@@ -786,8 +681,6 @@ fn connect_site_inventory(manifest_dir: &str) -> Vec<String> {
     )
 }
 
-/// Matching builds are the overwhelmingly common case and must cost the
-/// operator nothing.
 #[test]
 fn matching_versions_are_not_a_skew() {
     assert!(client::version_skew_message(version::VERSION, version::VERSION).is_none());
@@ -808,10 +701,7 @@ fn host_cache_warmup_skips_vm_backed_hosts() {
     assert_eq!(should_warm_host_cache(false), !cfg!(target_os = "macos"));
 }
 
-/// The `Cli` command tree must stay well-formed: a malformed clap
-/// definition panics in `debug_assert`/render, not at parse time, so
-/// `min --help` (which bare `min` no longer prints, but which must keep
-/// working unchanged) stays renderable.
+/// A malformed clap definition panics in `debug_assert` or render, not at parse time.
 #[test]
 fn cli_command_tree_stays_renderable() {
     use clap::CommandFactory as _;
@@ -853,10 +743,8 @@ fn top_level_help_commands(help: &str) -> Vec<String> {
     named
 }
 
-/// `min -h` and `min --help` are a template written by hand in `cli.rs`,
-/// because clap cannot group subcommands. The template lists every visible
-/// top-level command once and names no command that does not exist, so a
-/// new command cannot be left out of the help. Hidden commands stay out.
+/// `min -h` and `min --help` print a template written by hand in `cli.rs`, because clap cannot
+/// group subcommands, so the test checks it against the command tree.
 #[test]
 fn top_level_help_names_every_visible_command() {
     use clap::CommandFactory as _;
@@ -933,8 +821,6 @@ fn top_level_help_names_every_visible_command() {
         }
     }
 
-    // `-h` and `--help` print the same lines, one per visible option, each
-    // with the option's short help. The directory overrides are hidden.
     assert_eq!(short, long, "min -h and min --help print the same help");
     let (_, options) = short
         .split_once("\nOptions:\n")
@@ -988,8 +874,6 @@ fn top_level_help_names_every_visible_command() {
         assert!(!short.contains(flag), "min -h hides {flag}:\n{short}");
     }
 
-    // A subcommand's --help lists the global options under their own
-    // heading, after its own options, with the long help of -C.
     let list = rendered_help(&["box", "list"]);
     let (own, global) = list
         .split_once("\nGlobal options:\n")
@@ -1018,9 +902,6 @@ fn top_level_help_names_every_visible_command() {
     );
 }
 
-/// The paragraphs the global options do not carry live in the help of the
-/// command they belong to: the directory overrides in `min dirs --help`,
-/// the provider and VM choice in `min provider --help`.
 #[test]
 fn global_option_paragraphs_live_with_their_commands() {
     let flat = |argv: &[&str]| {
@@ -1096,8 +977,6 @@ fn provider_help_line_lists_every_offered_provider() {
     }
 }
 
-/// The directory overrides stay out of every help but shell completion
-/// still offers them with the other options.
 #[test]
 fn directory_overrides_complete_but_stay_out_of_help() {
     use clap::Parser as _;
@@ -1133,13 +1012,8 @@ fn directory_overrides_complete_but_stay_out_of_help() {
     }
 }
 
-/// The CLI reference documents no retired command: the reference
-/// is the page a person reads to learn what the CLI offers, so a command
-/// the tree no longer parses must not survive there. `min login` survives
-/// as a verb, so the guard is on what it must never document again — the
-/// minted key and CA — not on the verb's name. And the tree agrees with
-/// the page: the retired verb is refused by the argument parser, with its
-/// usage, rather than parsing into nothing.
+/// `min login` survives as a verb, so the guard is on the minted key and CA it must never document
+/// again, not on the verb's name.
 #[test]
 fn cli_reference_has_no_retired_commands() {
     let reference = std::fs::read_to_string(
@@ -1172,7 +1046,6 @@ fn cli_reference_has_no_retired_commands() {
         "the refusal must carry the usage, got: {rendered}"
     );
 
-    // The refusal `min` prints names the verb that replaced the retired one.
     let rendered = with_retired_command_hint(
         err,
         &[
@@ -1189,9 +1062,6 @@ fn cli_reference_has_no_retired_commands() {
     );
 }
 
-/// BCLI-042 (owner ruling, Karl, 2026-12-02): each removed spelling still
-/// fails as an unknown command or flag, with exit code 2, and the refusal
-/// `min` prints names the command that replaced it.
 #[test]
 fn removed_spellings_name_their_replacement() {
     let hint = |argv: &[&str]| -> String {
@@ -1266,8 +1136,6 @@ fn removed_spellings_name_their_replacement() {
             &["box", "start", "--detach", "--new"],
             "run `min box start <ENTRY>`",
         ),
-        // A global option and its value, before or after the noun, are
-        // never read as the command.
         (
             &["session", "-C", "/tmp", "activate"],
             "`min session start`",
@@ -1295,8 +1163,7 @@ fn removed_spellings_name_their_replacement() {
             assert!(rendered.contains("was removed"), "{argv:?}: {rendered}");
         }
     }
-    // 0.7 had no `min task list`, so its `--raw`
-    // tip says the flag is not taken, not that it was removed.
+    // `min task list` never had `--raw`, so the tip says the flag is not taken, not removed.
     let rendered = hint(&["min", "task", "list", "--raw"]);
     assert!(
         rendered.contains(
@@ -1305,8 +1172,6 @@ fn removed_spellings_name_their_replacement() {
         ),
         "{rendered}"
     );
-    // A word that was never a verb, and a verb another noun never had, get
-    // the parser's refusal alone.
     for argv in [
         &["min", "session", "bogus"][..],
         &["min", "net", "stop"],
@@ -1325,17 +1190,12 @@ fn removed_spellings_name_their_replacement() {
     }
 }
 
-/// The `min session` verbs that BCLI-042 removes.
 const REMOVED_SESSION_VERBS: [&str; 7] = [
     "activate", "destroy", "exec", "rename", "policy", "hooks", "run",
 ];
 
-// BCLI-042: the removed `min session` verbs, bare `min stop`, `min task
-// run --path` and `--new` on the start verbs fail as the parser fails for
-// any unknown command or flag.
-// The exit is 2, and nothing runs, because the parse gives no command.
-// A `--path` after the task's name parses as a task argument, so the run
-// refuses it with exit 2 before it creates a box.
+// A `--path` after the task's name parses as a task argument, so the run refuses it with exit 2
+// before it creates a box.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removed_session_verbs_fail_as_unknown_commands() {
     use clap::CommandFactory as _;
@@ -1351,7 +1211,6 @@ async fn removed_session_verbs_fail_as_unknown_commands() {
         err.to_string()
     };
 
-    // The parser's own refusal for a word it does not know, for comparison.
     let unknown = refused(&["min", "session", "bogus"], ErrorKind::InvalidSubcommand);
     assert!(
         unknown.contains("unrecognized subcommand 'bogus'"),
@@ -1393,7 +1252,6 @@ async fn removed_session_verbs_fail_as_unknown_commands() {
         );
     }
 
-    // `--sync` left with `min session activate`: no start takes it.
     for argv in [
         &["min", "session", "start", "--sync", "none"][..],
         &["min", "box", "start", "--sync", "none"],
@@ -1405,7 +1263,6 @@ async fn removed_session_verbs_fail_as_unknown_commands() {
         );
     }
 
-    // `--new` left `min box start` and `min session start`, hidden or not.
     for noun in ["box", "session"] {
         for argv in [
             &["min", noun, "start", "--new"][..],
@@ -1427,8 +1284,6 @@ async fn removed_session_verbs_fail_as_unknown_commands() {
         );
     }
 
-    // The command model has none of them, hidden or not, so neither help
-    // nor completions offer them.
     let cli = Cli::command();
     assert!(cli.find_subcommand("stop").is_none(), "no bare `min stop`");
     let session = cli.find_subcommand("session").expect("`min session` stays");
@@ -1449,8 +1304,6 @@ async fn removed_session_verbs_fail_as_unknown_commands() {
         "no `min task run --path`"
     );
 
-    // `--path` after the task's name reaches the run as a task argument.
-    // The run refuses it with exit 2, and the daemon has no box after it.
     let project = tempfile::tempdir().expect("a temp project dir");
     std::fs::write(
         project.path().join(mfile::MFILE_NAME),
@@ -1469,8 +1322,6 @@ async fn removed_session_verbs_fail_as_unknown_commands() {
         no_input: true,
         ..Default::default()
     };
-    // BCLI-026: the box verb refuses a `--path` after the entry's name the
-    // same way, and its refusal names the box verb.
     for (argv, flag, verb) in [
         (
             &["min", "task", "run", "build", "--path", "sub/dir"][..],
@@ -1529,9 +1380,6 @@ async fn removed_session_verbs_fail_as_unknown_commands() {
     );
 }
 
-// BCLI-042, BCLI-030, BCLI-032: `min session list` and `min session attach`
-// stay when the old verbs go. Each parses to its verb, the list shows the
-// session box, and the attach reaches it.
 #[tokio::test]
 async fn kept_session_list_and_attach_still_work() {
     use clap::Parser as _;
@@ -1565,8 +1413,6 @@ async fn kept_session_list_and_attach_still_work() {
         }
     }
 
-    // `min session list` lists the session box, through the in-process
-    // daemon.
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
     let state = tempfile::tempdir().expect("a temp daemon state dir");
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
@@ -1589,7 +1435,6 @@ async fn kept_session_list_and_attach_still_work() {
         "the session box is listed:\n{text}"
     );
 
-    // `min session attach <box>` reaches the session box.
     let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
     let dev = alpha.create("dev", None).await;
     let hosts = [alpha.host.clone()];
@@ -1599,8 +1444,6 @@ async fn kept_session_list_and_attach_still_work() {
     assert_eq!(attached.box_id, dev);
 }
 
-/// One `min` command line the box grammar end-to-end test ran, with
-/// its stdout, its stderr and its exit code.
 struct GrammarRun {
     argv: Vec<String>,
     stdout: String,
@@ -1617,11 +1460,8 @@ impl std::fmt::Display for GrammarRun {
     }
 }
 
-/// Runs `argv` as `main` does: a parse failure ends with clap's exit code
-/// and runs nothing. A parsed command goes through [`run`], with fd 1 and
-/// fd 2 captured. The exit code of a failed run is the one
-/// [`box_command_ending`] gives. Under nextest every test owns its
-/// process, so the redirect reaches no other test.
+/// Runs `argv` as `main` does, with fd 1 and fd 2 captured. A parse failure ends with clap's exit
+/// code. Under nextest every test owns its process, so the redirect reaches no other test.
 async fn run_min_captured(argv: &[&str]) -> GrammarRun {
     use clap::Parser as _;
     use std::io::{Read as _, Seek as _, Write as _};
@@ -1681,19 +1521,10 @@ async fn run_min_captured(argv: &[&str]) -> GrammarRun {
     }
 }
 
-// T34 (S8): the box grammar and
-// its migration, end to end. Every `min box` verb and its session and task
-// forms parse to their own verb. The verbs a harness daemon can answer run
-// through the CLI's dispatch against it. The harness cannot start a box, so
-// start, run, attach, resume, restart, exec, cp and wait are proved at the
-// parser here, and through stand-ins in their own end-to-end tests. Each
-// spelling BCLI-042 removed fails with exit 2 and leaves the daemon's boxes
-// as they were. A failure prints every command run so far.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn box_grammar_and_migration_end_to_end() {
     use clap::CommandFactory as _;
 
-    // Each form parses to the verb it names (an alias to its verb).
     for (argv, path) in [
         (&["min", "box", "start", "--detach"][..], "box start"),
         (&["min", "box", "run", "check"], "box run"),
@@ -1736,8 +1567,6 @@ async fn box_grammar_and_migration_end_to_end() {
         assert_eq!(format!("{noun} {verb}"), path, "`{}`", argv.join(" "));
     }
 
-    // A session box and a task box in one project, on a harness daemon
-    // that the native host's socket serves.
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
     let config_dir = tempfile::tempdir().expect("a temp config dir");
     let state = tempfile::tempdir().expect("a temp daemon state dir");
@@ -1779,7 +1608,7 @@ async fn box_grammar_and_migration_end_to_end() {
     // (argv after `min`, exit, text stdout must hold)
     let (web, check) = (web.to_string(), check.to_string());
     let steps: &[(&[&str], u8, &str)] = &[
-        // The ids are in the wide view (gominimal/minimal#4006).
+        // The ids are in the wide view.
         (&["box", "list", "--all", "-o", "wide"], 0, &web),
         (&["box", "list", "--all", "-o", "wide"], 0, &check),
         (&["session", "list", "--all", "-o", "wide"], 0, &web),
@@ -1809,16 +1638,12 @@ async fn box_grammar_and_migration_end_to_end() {
         let ran = runs.last().expect("the run just pushed");
         assert_eq!(ran.exit, *exit, "{}", transcript(&runs));
         assert!(ran.stdout.contains(shows), "{}", transcript(&runs));
-        // Each rm form refuses a box it cannot remove unasked as
-        // `min box rm` does, and the refusal names `--force`.
         if args.contains(&"rm") && *exit == 2 {
             assert!(ran.stderr.contains("--force"), "{}", transcript(&runs));
         }
     }
     assert!(boxes_now().await.is_empty(), "{}", transcript(&runs));
 
-    // Each spelling BCLI-042 removed fails as an unknown command or flag,
-    // with exit 2, and the daemon's boxes are as they were.
     let kept = minimald::test_harness::create_configured_session(&mut daemon, "web", project).await;
     let before = boxes_now().await;
     let mut removed: Vec<Vec<&str>> = REMOVED_SESSION_VERBS
@@ -1852,9 +1677,7 @@ async fn box_grammar_and_migration_end_to_end() {
     );
 }
 
-/// The clap command of [`ActivateArgs`], built, so its flags and help are
-/// what a parse sees. A bare `min` still takes these flags' defaults after
-/// BCLI-042 removed `min session activate`.
+/// The clap command of [`ActivateArgs`], built, so its flags and help are what a parse sees.
 fn activate_command() -> clap::Command {
     use clap::Args as _;
     let mut command = ActivateArgs::augment_args(clap::Command::new("activate"));
@@ -1862,8 +1685,7 @@ fn activate_command() -> clap::Command {
     command
 }
 
-/// [`ActivateArgs`] parsed from `argv`. `argv` starts `min session
-/// activate`, the spelling these flags had before BCLI-042.
+/// [`ActivateArgs`] parsed from `argv`, which starts `min session activate`.
 fn parse_activate_args(argv: &[&str]) -> Result<ActivateArgs, clap::Error> {
     use clap::FromArgMatches as _;
     assert_eq!(argv.get(..3), Some(&["min", "session", "activate"][..]));
@@ -1905,7 +1727,6 @@ fn removed_spellings_in_line(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// The removed spellings in one command of a line.
 fn removed_spellings_in_command(command: &str) -> Vec<String> {
     let spaced: String = command
         .chars()
@@ -1929,8 +1750,6 @@ fn removed_spellings_in_command(command: &str) -> Vec<String> {
         if !MIN_INVOKERS.contains(word) {
             continue;
         }
-        // Skip the global options, and the value of each one that takes a
-        // value, to reach the subcommand.
         let mut j = i + 1;
         while let Some(next) = words.get(j) {
             if MIN_VALUE_FLAGS.contains(next) {
@@ -1992,9 +1811,6 @@ fn min_wrappers_in_script(text: &str) -> Vec<(usize, String)> {
     wrappers
 }
 
-// BCLI-042: the session e2e, the smaller scripts and every CLI reference
-// page use none of the removed spellings, so no caller meets an unknown
-// command when the parser drops them.
 #[test]
 fn scripts_and_cli_reference_use_no_removed_session_verb() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -2069,8 +1885,6 @@ fn scripts_and_cli_reference_use_no_removed_session_verb() {
     );
 }
 
-/// The wrapper finder names each function that runs `min` or `"$MIN"` with
-/// `"$@"`, on one line or several, and skips a function that does not.
 #[test]
 fn min_wrappers_in_script_finds_each_form() {
     let script = "mnl() {\n  # min \"$@\" in a comment\n  min ${E2E_MINIMAL_ARGS:-} \"$@\"\n}\n\
@@ -2085,8 +1899,6 @@ fn min_wrappers_in_script_finds_each_form() {
     assert_eq!(names, ["mnl", "two", "three", "<no function>"]);
 }
 
-/// The line reader finds each removed spelling, and passes the verbs that
-/// stay and the marked NET-058 lines.
 #[test]
 fn removed_spellings_in_line_reads_each_form() {
     for (line, want) in [
@@ -2128,7 +1940,6 @@ fn removed_spellings_in_line_reads_each_form() {
     }
 }
 
-/// Entry constructor for the bare-`min` state-report tests.
 fn twin_entry(
     id: &str,
     name: Option<&str>,
@@ -2147,8 +1958,6 @@ fn twin_entry(
     }
 }
 
-/// One session in the folder: the report names it with its status, and
-/// the step lists every box.
 #[test]
 fn bare_status_renders_a_cwd_session_verbatim() {
     let entries = vec![twin_entry(
@@ -2165,8 +1974,6 @@ fn bare_status_renders_a_cwd_session_verbatim() {
     );
 }
 
-/// No boxes anywhere and no minimal.toml: the report says so, and the
-/// steps create one and list every box.
 #[test]
 fn bare_status_renders_the_empty_state_verbatim() {
     let cwd = paths::HostAbsPath::try_new("/w").unwrap();
@@ -2178,8 +1985,6 @@ fn bare_status_renders_the_empty_state_verbatim() {
     );
 }
 
-/// Boxes exist but none in this folder: they are counted as in other
-/// projects, and the steps start one without attaching.
 #[test]
 fn bare_status_counts_elsewhere_sessions() {
     let entries = vec![
@@ -2206,9 +2011,6 @@ fn bare_status_counts_elsewhere_sessions() {
     );
 }
 
-/// More than two boxes in the folder: the count is the full total, the
-/// listing stops at two and counts the rest, boxes elsewhere are counted
-/// too, and an unnamed box shows its short id.
 #[test]
 fn bare_status_lists_at_most_two_cwd_sessions() {
     let entries = vec![
@@ -2252,8 +2054,6 @@ fn bare_status_lists_at_most_two_cwd_sessions() {
     );
 }
 
-/// `~` abbreviation: exactly under home, home itself, and a path outside
-/// home (which renders absolute, untouched).
 #[test]
 fn display_with_home_tilde_abbreviates_only_under_home() {
     fn p(s: &str) -> &camino::Utf8Path {
@@ -2274,10 +2074,7 @@ fn display_with_home_tilde_abbreviates_only_under_home() {
     assert_eq!(display_with_home_tilde(p("/srv/app"), None), "/srv/app");
 }
 
-/// The attach/create confirmation prefers the session name and appends a
-/// short id so two same-named sessions built from the same directory are
-/// still distinguishable; an unnamed session falls back to the short id
-/// alone rather than the full 36-character UUID.
+/// The short id tells apart two sessions with the same name built from the same directory.
 #[test]
 fn box_announce_label_prefers_name_with_short_id() {
     let id = boxes::SessionId::parse_str("a1b2c3d4-0000-0000-0000-000000000000").unwrap();
@@ -2285,9 +2082,8 @@ fn box_announce_label_prefers_name_with_short_id() {
     assert_eq!(box_announce_label(&id, None), "a1b2c3d4");
 }
 
-/// BOX-163: a create refused because a running box holds its name ends
-/// `min` with exit 2, and the error names the holder and the next step.
-/// Any other refusal keeps the daemon's text and is not exit 2.
+/// A refusal because a running box holds the name exits 2 and names the holder. Any other refusal
+/// keeps the daemon's text and is not exit 2.
 #[test]
 fn held_name_refusal_exits_2_and_names_the_holder() {
     let holder = boxes::SessionId::parse_str("0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b").unwrap();
@@ -2329,10 +2125,9 @@ fn held_name_refusal_exits_2_and_names_the_holder() {
     assert_eq!(format!("{other:#}"), "the project path is not a directory");
 }
 
-/// BOX-007, BOX-163: a create refused because a box the person may not
-/// read has the name says only that the name is taken, and exits 2. A
-/// `--name` that breaks a naming rule exits 2 too, a usage error, from a
-/// daemon that sends the old 3, the new 2 or no exit code (Karl, #4006).
+/// A create refused because a box the person may not read has the name says only that the name is
+/// taken, and exits 2. A `--name` that breaks a naming rule also exits 2, whether the daemon sends
+/// the old 3, the new 2 or no exit code.
 #[test]
 fn held_name_refusal_hides_the_holder_and_a_bad_name_exits_2() {
     let hidden = minimald_rpc::HeldNameRefusal {
@@ -2373,10 +2168,9 @@ fn held_name_refusal_hides_the_holder_and_a_bad_name_exits_2() {
     }
 }
 
-/// BOX-163: an own-address create whose VM host registration is refused
-/// because a live row holds the name ends `min` with exit 2. The error names
-/// the holder's id and state, read from the daemon. When the holder cannot
-/// be read, it is still exit 2 and names the held spelling, with no state.
+/// An own-address create whose VM host registration is refused because a live row holds the name
+/// exits 2 and names the holder's id and state, read from the daemon. When the holder cannot be
+/// read, it still exits 2 and names the held spelling, with no state.
 #[test]
 fn own_address_held_name_refusal_exits_2_and_names_the_holder() {
     let holder = boxes::SessionId::parse_str("0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b").unwrap();
@@ -2432,10 +2226,8 @@ fn own_address_held_name_refusal_exits_2_and_names_the_holder() {
     );
 }
 
-/// BOX-211: the name the client registers a box under is the request's
-/// name, which carries `--name` or the spec's `[box] name`, else the name
-/// the daemon derives from the project and the spec's entry. Nothing mints
-/// `<dir>-<hex>`.
+/// The name a box is registered under is the request's name (`--name` or the spec's `[box] name`),
+/// else the name the daemon derives from the project and the spec's entry.
 #[test]
 fn created_box_name_is_the_request_name_else_derived() {
     let mut request = minimald_rpc::CreateSessionRequest::new(
@@ -2464,8 +2256,7 @@ fn created_box_name_is_the_request_name_else_derived() {
     assert_eq!(created_box_name(&request).as_deref(), Some("api"));
 }
 
-/// BOX-211: the VM host row and the box carry one name. For an entry such
-/// as `My App`, the client registers the row under the name the daemon
+/// For an entry such as `My App`, the client registers the VM host row under the name the daemon
 /// gives the box, because both sides derive it with one function.
 #[test]
 fn entry_name_registers_and_creates_under_one_cleaned_name() {
@@ -2492,11 +2283,8 @@ fn entry_name_registers_and_creates_under_one_cleaned_name() {
     );
 }
 
-/// BOX-211, BOX-214: a start's create request carries the project name and
-/// the entry, and the box name only when one is written: `--name`, else
-/// the entry's `[box] name`. The stored spec never carries a name, so a
-/// box with no written name in a project with `[project] name = "web"` is
-/// named `web`, or `web-<entry>` for an entry other than the default.
+/// A start's create request carries the project name and the entry, and the box name only when
+/// one is written: `--name`, else the entry's `[box] name`. The stored spec never carries a name.
 #[test]
 fn create_request_carries_project_name_and_entry() {
     let project = tempfile::tempdir().unwrap();
@@ -2537,7 +2325,6 @@ fn create_request_carries_project_name_and_entry() {
     assert_eq!(spec.entry, "dev");
     assert_eq!(created_box_name(&dev).as_deref(), Some("web-dev"));
 
-    // `--name` goes on the request as written.
     let flagged = request(named, Some("dev"), Some("X"));
     assert_eq!(flagged.config.name.as_deref(), Some("X"));
     assert_eq!(flagged.config.project_name.as_deref(), Some("web"));
@@ -2741,10 +2528,7 @@ fn no_provider_defaults_to_the_host_backend() {
     assert!(!cli.global_args.use_minvmd());
 }
 
-/// `min session list` is `min box list` filtered to session boxes,
-/// and `min session ls` is its visible alias. They take the
-/// flags of `min box list`. The bare `min ls` keeps its own `--raw` and
-/// `--json` flags.
+/// `min session list` and its visible alias `min session ls` take the flags of `min box list`.
 #[test]
 fn session_list_spellings_reach_box_list() {
     use clap::Parser as _;
@@ -2762,8 +2546,7 @@ fn session_list_spellings_reach_box_list() {
     }
     let a = list_args(&["min", "session", "list", "--all", "-o", "json"]);
     assert!(a.all && a.output == Some(BoxListOutputFormat::Json));
-    // `--json` is `-o json`, as on `min ls`, so a
-    // 0.7 script's `min session list --json` still runs.
+    // `--json` is `-o json`, as on `min ls`.
     let a = list_args(&["min", "session", "list", "--json"]);
     assert_eq!(a.output(), Some(BoxListOutputFormat::Json));
     assert!(
@@ -2798,8 +2581,7 @@ fn session_list_spellings_reach_box_list() {
         }
         _ => panic!("expected `min ls`"),
     }
-    // `min ls` takes `-o json|wide` as `min box list`
-    // does, and `--raw` is gone.
+    // `min ls` takes `-o json|wide` as `min box list` does, and takes no `--raw`.
     match Cli::try_parse_from(["min", "ls", "-o", "wide"])
         .unwrap()
         .command
@@ -2813,9 +2595,8 @@ fn session_list_spellings_reach_box_list() {
     }
 }
 
-/// `setup-zed` takes the session the way every other session verb does —
-/// `min session <verb> <session>`. The project path is not an option: it is
-/// always the in-box workspace root.
+/// `setup-zed` takes the session as every other session verb does, as `min session <verb>
+/// <session>`. The project path is not an option: it is always the in-box workspace root.
 #[test]
 fn setup_zed_parses_as_a_session_verb() {
     use clap::Parser as _;
@@ -2836,7 +2617,6 @@ fn setup_zed_parses_as_a_session_verb() {
     let printing = setup_zed_args(&["min", "session", "setup-zed", "my-box", "--print"]);
     assert!(printing.print);
 
-    // The project path is fixed, so there is no flag to set it.
     assert!(
         Cli::try_parse_from([
             "min",
@@ -2851,8 +2631,8 @@ fn setup_zed_parses_as_a_session_verb() {
     );
 }
 
-/// Hidden for now: absent from `min session --help` and from the
-/// completions clap generates, while still parsing and running.
+/// Absent from `min session --help` and from the completions clap generates, while it still
+/// parses and runs.
 #[test]
 fn setup_zed_is_hidden() {
     use clap::CommandFactory as _;
@@ -2862,7 +2642,6 @@ fn setup_zed_is_hidden() {
         .find_subcommand("setup-zed")
         .expect("setup-zed subcommand");
     assert!(setup_zed.is_hide_set(), "setup-zed must stay hidden");
-    // The visible siblings are unaffected.
     assert!(!session.find_subcommand("attach").unwrap().is_hide_set());
 }
 
@@ -2898,8 +2677,7 @@ fn ls_json_conflicts_with_output() {
     assert!(Cli::try_parse_from(["min", "ls", "--json"]).is_ok());
 }
 
-/// `repo_dir` and `minimal_dir` are global, so they must be accepted after
-/// the subcommand — not just before it.
+/// `repo_dir` and `minimal_dir` are global, so they are accepted after the subcommand too.
 #[test]
 fn repo_and_minimal_dir_are_accepted_after_the_subcommand() {
     use clap::Parser as _;
@@ -2910,10 +2688,9 @@ fn repo_and_minimal_dir_are_accepted_after_the_subcommand() {
     assert_eq!(cli.global_args.minimal_dir.as_deref(), Some(p("/tmp/y")));
 }
 
-/// The single-session destroy gate is dirty-only: `--force` and a
-/// proven-clean session proceed promptless in every mode (including
-/// headless); dirty and unknowable states prompt interactively and
-/// refuse headless, naming `--force` — EOF must never read as consent.
+/// The destroy gate is dirty-only. `--force` and a proven-clean session proceed without a prompt
+/// in every mode. Dirty and unknowable states prompt interactively and refuse headless, naming
+/// `--force`, because EOF must never read as consent.
 #[test]
 fn destroy_gate_fires_only_for_dirty_or_unknowable_state() {
     let dirty = || AtRiskState::Dirty {
@@ -2921,7 +2698,6 @@ fn destroy_gate_fires_only_for_dirty_or_unknowable_state() {
         files_at_risk: true,
     };
 
-    // --force proceeds promptless regardless of state or mode.
     for state in [AtRiskState::Clean, dirty(), AtRiskState::Unknowable] {
         assert_eq!(
             destroy_gate(true, &state, true, false).unwrap(),
@@ -2929,7 +2705,6 @@ fn destroy_gate_fires_only_for_dirty_or_unknowable_state() {
         );
     }
 
-    // Proven clean proceeds without --force — even headless.
     for (no_input, tty) in [(false, true), (true, true), (false, false)] {
         assert_eq!(
             destroy_gate(false, &AtRiskState::Clean, no_input, tty).unwrap(),
@@ -2937,7 +2712,6 @@ fn destroy_gate_fires_only_for_dirty_or_unknowable_state() {
         );
     }
 
-    // Dirty and unknowable prompt interactively...
     assert_eq!(
         destroy_gate(false, &dirty(), false, true).unwrap(),
         DestroyGate::Confirm
@@ -2947,7 +2721,6 @@ fn destroy_gate_fires_only_for_dirty_or_unknowable_state() {
         DestroyGate::Confirm
     );
 
-    // ...and refuse headless (no tty, or --no-input), naming --force.
     for state in [dirty(), AtRiskState::Unknowable] {
         for (no_input, tty) in [(true, true), (false, false), (true, false)] {
             let err = destroy_gate(false, &state, no_input, tty)
@@ -2958,11 +2731,6 @@ fn destroy_gate_fires_only_for_dirty_or_unknowable_state() {
     }
 }
 
-/// Classification of the daemon's at-risk report: proven-clean VCS
-/// state and an empty activation delta are `Clean`; uncommitted or
-/// unpushed work is `Dirty` with truthful headers; the fallback header
-/// admits it may include committed work; absent or `Unavailable`
-/// responses are `Unknowable`.
 #[test]
 fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
     use minimald_rpc::SessionDeltaResponse as R;
@@ -2984,7 +2752,6 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
         })
     );
 
-    // Committed and pushed: proven clean.
     assert_eq!(
         assess_at_risk(Some(R::Vcs {
             uncommitted: vec![],
@@ -2993,13 +2760,11 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
         })),
         AtRiskState::Clean
     );
-    // Nothing changed since activation: clean in fallback mode too.
     assert_eq!(
         assess_at_risk(Some(R::ChangedSinceActivation { rows: vec![] })),
         AtRiskState::Clean
     );
 
-    // Uncommitted files and unpushed commits both render.
     let lines = match assess_at_risk(Some(R::Vcs {
         uncommitted: vec!["M src/main.rs".to_string(), "A notes.md".to_string()],
         unpushed_commits: 2,
@@ -3016,7 +2781,6 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
         "{lines:?}"
     );
 
-    // Unpushed commits alone still gate, without a files header.
     let lines = match assess_at_risk(Some(R::Vcs {
         uncommitted: vec![],
         unpushed_commits: 1,
@@ -3043,9 +2807,8 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
     );
 }
 
-/// The task reaches the daemon as a named form, so a task whose name
-/// collides with a program on the session's `PATH` is still a task —
-/// nothing is inferred from the text.
+/// The task reaches the daemon as a named form, so a task whose name collides with a program on
+/// the session's `PATH` is still a task.
 #[test]
 fn session_run_encodes_a_task_form_not_a_command() {
     let request = minimald_rpc::exec::ExecRequest::TaskRun {
@@ -3062,9 +2825,6 @@ fn session_run_encodes_a_task_form_not_a_command() {
     );
 }
 
-/// `min task run <task>` parses its task name, every positional after the
-/// task name is a task argument, never a project path, and it has no
-/// `--keep` flag.
 #[test]
 fn task_run_parses_task_and_path() {
     use clap::Parser as _;
@@ -3084,19 +2844,17 @@ fn task_run_parses_task_and_path() {
     // `min task run` has no `--keep`: every box keeps its record.
     assert!(Cli::try_parse_from(["min", "task", "run", "--keep", "build"]).is_err());
 
-    // A positional after the task name is a task argument, not a path.
     let a = run_args(&["min", "task", "run", "greet", "Alice"]);
     assert_eq!(a.task, "greet");
     assert_eq!(a.args, ["Alice"]);
 
-    // A declared task arg is a `--<name>` flag; it passes through as-is.
     let a = run_args(&["min", "task", "run", "greet", "--who", "Alice"]);
     assert_eq!(a.task, "greet");
     assert_eq!(a.args, ["--who", "Alice"]);
     assert_eq!(a.name, None);
 
-    // BCLI-069: `--name` is `min`'s own flag and names the box, as
-    // `--detach` is. A task arg called `--name` goes after `--`.
+    // `--name` is `min`'s own flag and names the box, as `--detach` is. A task arg called `--name`
+    // goes after `--`.
     let a = run_args(&["min", "task", "run", "greet", "--name", "Alice"]);
     assert_eq!(a.name.as_deref(), Some("Alice"));
     assert!(a.args.is_empty());
@@ -3104,17 +2862,14 @@ fn task_run_parses_task_and_path() {
     assert_eq!(a.name, None);
     assert_eq!(a.args, ["--name", "Alice"]);
 
-    // `--` ends `min`'s own options: what follows is the task's.
     let a = run_args(&["min", "task", "run", "deploy", "--", "--path", "prod"]);
     assert_eq!(a.task, "deploy");
     assert_eq!(a.args, ["--path", "prod"]);
 
-    // The task name is required.
     assert!(Cli::try_parse_from(["min", "task", "run"]).is_err());
     assert!(Cli::try_parse_from(["min", "task"]).is_err());
 }
 
-/// `min <noun> run <args>…` parsed into the run it starts.
 fn parse_run(noun: &str, args: &[&str]) -> Result<task::RunEntry, clap::Error> {
     use clap::Parser as _;
     let line = ["min", noun, "run"].into_iter().chain(args.iter().copied());
@@ -3129,18 +2884,14 @@ fn parse_run(noun: &str, args: &[&str]) -> Result<task::RunEntry, clap::Error> {
     }
 }
 
-/// NET-060: `min task run` and `min box run` take `min session
-/// activate`'s `--network` flag and egress flags from the same definitions:
-/// they parse before or after the entry name, `--deny-all-egress` refuses
-/// the two allow flags, and a flag after `--` is the
-/// entry's argument. A network flag after an entry argument is refused
+/// `min task run` and `min box run` share one definition of the `--network` and egress flags. A
+/// flag after `--` is the entry's argument, and a network flag after an entry argument is refused
 /// before the run creates anything.
 fn run_parses_network_and_egress_flags(noun: &str) {
     let run_args = |args: &[&str]| {
         parse_run(noun, args).unwrap_or_else(|error| panic!("{args:?} must parse: {error}"))
     };
 
-    // No flag: no mode of the flag's own, and no egress flag.
     let a = run_args(&["build"]);
     assert_eq!(a.network, None);
     assert_eq!(a.egress, EgressArgs::default());
@@ -3168,14 +2919,11 @@ fn run_parses_network_and_egress_flags(noun: &str) {
     assert_eq!(a.egress.deny_subnets, ["169.254.169.254/32"]);
     assert!(a.args.is_empty());
 
-    // After the entry name, before its arguments.
     let a = run_args(&["build", "--network", "none", "--deny-all-egress"]);
     assert_eq!(a.network, Some(CliNetworkMode::NoNet));
     assert!(a.egress.deny_all_egress);
     assert!(a.args.is_empty());
 
-    // `--deny-all-egress` combines with the flags that only narrow, and
-    // refuses the two that would widen it.
     let a = run_args(&[
         "--deny-all-egress",
         "--allow-protocols",
@@ -3201,7 +2949,6 @@ fn run_parses_network_and_egress_flags(noun: &str) {
         );
     }
 
-    // After `--`, a flag's name is the entry's argument.
     let a = run_args(&["build", "--", "--network", "x"]);
     assert_eq!(a.network, None);
     assert_eq!(a.args, ["--network", "x"]);
@@ -3235,7 +2982,6 @@ fn run_parses_network_and_egress_flags(noun: &str) {
             "{line:?}"
         );
     }
-    // A `--` among the arguments passes everything after it through.
     let line = ["build", "foo", "--", "--deny-all-egress"];
     let a = run_args(&line);
     assert_eq!(task::misplaced_run_flag(&typed(&line), &a.args), None);
@@ -3256,8 +3002,6 @@ fn box_run_parses_network_and_egress_flags() {
     run_parses_network_and_egress_flags("box");
 }
 
-// BCLI-011: `min task run` is the task noun's run verb, `min box run` runs
-// an entry, and the hidden top-level `min run` that only errored is gone.
 #[test]
 fn task_run_provided_hidden_run_removed() {
     use clap::CommandFactory as _;
@@ -3310,12 +3054,10 @@ fn task_run_provided_hidden_run_removed() {
 /// What the stand-in entrypoint saw of a run: each step, in order.
 type RunLog = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// A stand-in for a box's entrypoint, behind the daemon's exec channel.
-/// It acks the run's exec request as the daemon does, and keeps the run's
-/// stdin. When the stdin closes, it writes `got:<stdin>` on stdout and
-/// `diag` on stderr, and ends with `exit`. `minimald`'s mock launcher is
-/// `cfg(test)` inside `minimald`, so a test here cannot start a real
-/// entrypoint. `minimald`'s own T43 tests cover the daemon half of a run.
+/// A stand-in for a box's entrypoint, behind the daemon's exec channel. It acks the run's exec
+/// request as the daemon does, and keeps the run's stdin. When the stdin closes, it writes
+/// `got:<stdin>` on stdout and `diag` on stderr, and ends with `exit`. `minimald`'s mock launcher is
+/// `cfg(test)` inside `minimald`, so a test here cannot start a real entrypoint.
 struct StandInEntrypoint {
     exit: u32,
     stdin: Vec<u8>,
@@ -3388,8 +3130,6 @@ impl russh::server::Handler for StandInEntrypoint {
     }
 }
 
-/// A `min` client connected to a [`StandInEntrypoint`] that ends with
-/// `exit`, and the log of what the stand-in saw.
 async fn stand_in_daemon(exit: u32) -> (tempfile::TempDir, client::Client, RunLog) {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("ssh.sock");
@@ -3422,9 +3162,6 @@ async fn stand_in_daemon(exit: u32) -> (tempfile::TempDir, client::Client, RunLo
     (dir, client, log)
 }
 
-/// Runs the stand-in's entrypoint as a run does, with `stdin` as this
-/// command's stdin, and returns the run's stdout, its stderr and the exit
-/// status the channel reported.
 async fn run_stand_in(
     client: &mut client::Client,
     stdin: &'static [u8],
@@ -3458,9 +3195,6 @@ async fn run_stand_in(
     )
 }
 
-// BCLI-010: a run connects this command's stdin, stdout and stderr to the
-// entrypoint of its box, writes nothing else to stdout, and ends with the
-// entrypoint's exit code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_entry_wires_stdio_and_exit_code() {
     let (_dir, mut client, log) = stand_in_daemon(7).await;
@@ -3483,9 +3217,6 @@ async fn run_entry_wires_stdio_and_exit_code() {
     );
 }
 
-// BCLI-010 `--detach`: a detached run prints only the box's id on stdout
-// and returns. The box's stdin is closed with no input, so an entrypoint
-// that reads its stdin to the end ends by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_detach_prints_id_closes_stdin() {
     let (_dir, mut client, log) = stand_in_daemon(0).await;
@@ -3525,9 +3256,6 @@ async fn run_detach_prints_id_closes_stdin() {
     );
 }
 
-// BCLI-010: `min box run` and `min task run` of an entry with a terminal
-// fail with exit 2 and a hint naming `min box start <entry>`, before they
-// create anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_pty_entry_exit2_hints_box_start() {
     let project = tempfile::tempdir().unwrap();
@@ -3601,8 +3329,6 @@ async fn run_pty_entry_exit2_hints_box_start() {
     );
 }
 
-// BCLI-035: a run-style command's exit code is its entrypoint's, a zero
-// code and a non-zero one alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_style_propagates_entrypoint_exit() {
     for code in [0u8, 3, 125, 255] {
@@ -3621,7 +3347,6 @@ async fn run_style_propagates_entrypoint_exit() {
     assert!(task::exit_outcome(None).is_err());
 }
 
-// BCLI-010: `min task run` and `min box run` share one run path.
 #[test]
 fn run_verbs_share_one_run_path() {
     let egress = EgressArgs {
@@ -3648,20 +3373,16 @@ fn run_verbs_share_one_run_path() {
     });
     assert_eq!(task_run.entry, box_run.entry);
     assert_eq!(task_run.args, box_run.args);
-    // BCLI-069: both carry `--name` as the requested name.
     assert_eq!(task_run.box_name.as_deref(), Some("ci-build"));
     assert_eq!(box_run.box_name.as_deref(), Some("ci-build"));
-    // Both carry the network and egress flags to the one run path.
     assert_eq!(task_run.network, box_run.network);
     assert_eq!(task_run.egress, box_run.egress);
 }
 
-/// The entries of a `minimal.toml` that holds `toml`.
 fn start_entries(toml: &str) -> Vec<mfile::entry::BoxEntry> {
     mfile::entry::read_entries(toml.as_bytes()).expect("the test file loads")
 }
 
-/// A start of `entry` (none when `None`) by `verb`, with no flag.
 fn typed_start(verb: StartVerb, entry: Option<&str>) -> StartEntry {
     StartEntry {
         verb,
@@ -3672,7 +3393,6 @@ fn typed_start(verb: StartVerb, entry: Option<&str>) -> StartEntry {
     }
 }
 
-/// The entry a start with no entry picks from `toml`, or its refusal.
 fn picked(verb: StartVerb, toml: &str) -> Result<String, StartEntryRefusal> {
     let entries = start_entries(toml);
     match verb {
@@ -3687,9 +3407,6 @@ fn picked(verb: StartVerb, toml: &str) -> Result<String, StartEntryRefusal> {
     })
 }
 
-// BCLI-029: a start creates the box. A session box has a terminal, so the
-// start attaches this terminal to it, unless `--detach` is given. A task
-// box has none, so the start prints its id and returns.
 #[test]
 fn start_attaches_pty_box_unless_detached() {
     for verb in [StartVerb::Box, StartVerb::Session] {
@@ -3714,7 +3431,6 @@ fn start_attaches_pty_box_unless_detached() {
             detach: true,
             ..start
         };
-        // `--detach` works off a terminal too.
         for has_terminal in [true, false] {
             let StartPlan::Session { args, .. } =
                 plan_start(&detached, &[], has_terminal).expect("the start is planned");
@@ -3727,7 +3443,6 @@ fn start_attaches_pty_box_unless_detached() {
         .expect_err("a start refuses an entry with a run command");
     assert_start_refuses_run_command(&error, "[tasks.build]", "build", "echo");
 
-    // Both verbs parse, with `--detach`.
     let cli = Cli::try_parse_from(["min", "box", "start", "--detach"]).unwrap();
     assert!(matches!(
         cli.command,
@@ -3752,10 +3467,6 @@ fn start_attaches_pty_box_unless_detached() {
     ));
 }
 
-// BCLI-029: off a terminal and without `--detach`, the start of an entry
-// whose box has a terminal fails with exit 2, names `--detach`, and creates
-// nothing.
-// On a terminal, this test checks only the plan-level half.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_off_tty_exit2_names_detach() {
     for verb in [StartVerb::Box, StartVerb::Session] {
@@ -3803,7 +3514,6 @@ async fn start_off_tty_exit2_names_detach() {
         cmd_session_start(
             &global,
             SessionStartArgs {
-                // A bare start picks the only session entry, `dev`.
                 entry: None,
                 name: None,
                 detach: false,
@@ -3834,12 +3544,6 @@ async fn start_off_tty_exit2_names_detach() {
     );
 }
 
-// #4006: a start reads the selected host's boxes for the name it writes
-// (`--name`, else the entry's `[box] name`) before it asks about a
-// credential. A name another box visibly has is refused there, with the
-// host's held-name refusal. A free name goes on to the create, and a name
-// that breaks a naming rule is refused with exit 2 whichever of the two
-// wrote it. The read starts no daemon.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     let project = tempfile::tempdir().unwrap();
@@ -3852,7 +3556,6 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
         no_input: true,
         ..Default::default()
     };
-    // No daemon runs: the read gives nothing and starts none.
     assert_eq!(visibly_taken_name(&global, "web").await, None);
     let sock = state.path().join("providers/local-minimald0/ssh.sock");
     assert!(!sock.exists(), "the read started no daemon");
@@ -3891,7 +3594,6 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     );
     assert_eq!(visibly_taken_name(&global, "free").await, None);
 
-    // `--name web`: the held-name refusal, before the create.
     let error = Box::pin(cmd_session_start(&global, start(Some("web"))))
         .await
         .expect_err("web is taken");
@@ -3901,8 +3603,6 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     assert_eq!(held.refusal.holder_name.as_deref(), Some("web"));
     assert_eq!(listed(&server).await, 1, "the refused start created no box");
 
-    // The entry's `[box] name` is the name the box is created under: the
-    // same refusal, and the naming rules apply to it as to `--name`.
     std::fs::write(&file, b"[sessions.dev.box]\nname = \"web\"\n").unwrap();
     let error = Box::pin(cmd_session_start(&global, start(None)))
         .await
@@ -3932,9 +3632,6 @@ async fn start_refuses_a_visibly_taken_name_before_it_asks() {
     assert!(check < activate, "the name is read before the activation");
 }
 
-// BCLI-029, BCLI-070: a start for a path that already has a box creates
-// another box and prints only its id. It lists no boxes first and prints no
-// warning about the box that the path already has.
 // The attached start runs the same `activate_box` path, and this test cannot
 // attach off a terminal, so the source check below covers that half.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3964,7 +3661,6 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let server = minimald::test_harness::TestServer::new().await;
     server.listen_on_uds(&sock).await;
-    // The box that the path already has.
     let existing = minimald::test_harness::create_configured_session(
         &mut server.connect().await,
         "other",
@@ -3978,8 +3674,6 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
         ..Default::default()
     };
 
-    // `min box start --detach`, `min session start --detach` and a second
-    // `min box start --detach`, whose derived name takes a number.
     for (round, verb) in [StartVerb::Box, StartVerb::Session, StartVerb::Box]
         .into_iter()
         .enumerate()
@@ -4044,11 +3738,6 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
         let (stdout, stderr) = (read(out), read(err));
         result
             .unwrap_or_else(|e| panic!("{verb:?} round {round}: the start fails: {e:#}\n{stderr}"));
-        // The first start takes the derived name. The later two take a
-        // number, and an unattached start says so in one line.
-        // Nothing else reaches stderr.
-        // Each start ends with its one result line, which says so when the
-        // box took a number (#4006).
         if round == 0 {
             assert!(
                 stderr.starts_with("Started ")
@@ -4057,8 +3746,6 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
                 "{verb:?} round {round}: the start prints only its result line: {stderr:?}"
             );
         } else {
-            // The box that has the name runs. The steps name the verb back
-            // and `min box prune` (architecture.md line 412).
             assert!(
                 stderr.starts_with("Started ")
                     && stderr.contains(" is in use by a running box, so this one is ")
@@ -4080,8 +3767,6 @@ async fn start_with_a_box_for_the_path_prints_no_warning() {
     }
 }
 
-/// Asserts that `error` is a start's refusal of the entry `entry`, from the
-/// table `table`, for its run command `key`, with exit 2.
 #[track_caller]
 fn assert_start_refuses_run_command(error: &anyhow::Error, table: &str, entry: &str, key: &str) {
     let refused = error
@@ -4099,14 +3784,11 @@ fn assert_start_refuses_run_command(error: &anyhow::Error, table: &str, entry: &
     );
 }
 
-/// Whether `plan` is a start's refusal of an entry with a run command.
 fn start_refuses_run_command(plan: &anyhow::Result<StartPlan>) -> bool {
     plan.as_ref()
         .is_err_and(|error| error.downcast_ref::<crate::EntryVerbRefusal>().is_some())
 }
 
-// BCLI-029: a session box started with `--detach` is not attached, and
-// nothing closes its terminal input.
 #[test]
 fn detached_session_start_keeps_terminal_input() {
     let detached = StartEntry {
@@ -4119,9 +3801,6 @@ fn detached_session_start_keeps_terminal_input() {
     ));
 }
 
-// BCLI-069: `--name` on `min box start` and `min session start` becomes the
-// box's `[box] name`, which names the box. BCLI-042: no start asks for a
-// fresh instance, so the name is never a base for `<name>-<n>`.
 #[test]
 fn create_verbs_name_flag_overrides_box_name() {
     for (verb, argv) in [
@@ -4167,7 +3846,6 @@ fn create_verbs_name_flag_overrides_box_name() {
         .unwrap();
         assert_eq!(created_box_name(&request).as_deref(), Some("api"));
 
-        // The stored spec carries no name.
         let spec: mfile::spec::BoxSpec =
             serde_json_lenient::from_value(request.spec.clone().unwrap()).unwrap();
         assert_eq!(spec.name, None);
@@ -4176,7 +3854,6 @@ fn create_verbs_name_flag_overrides_box_name() {
             "{verb:?}: a written name takes no number"
         );
     }
-    // The activation never marks its create request as a fresh instance.
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(manifest.join("src/cmd/boxes/create.rs")).unwrap();
     let body = function_body(&text, "activate_box").expect("create.rs defines activate_box");
@@ -4189,8 +3866,6 @@ fn create_verbs_name_flag_overrides_box_name() {
         "the activation does not mark its create as a fresh instance"
     );
 
-    // Without `--name` or a `[box] name`, the box takes the name the
-    // daemon derives from the project and the entry.
     let entries = start_entries("[sessions.dev]\n");
     let StartPlan::Session { options, .. } =
         plan_start(&typed_start(StartVerb::Session, None), &entries, true).unwrap();
@@ -4213,14 +3888,11 @@ fn create_verbs_name_flag_overrides_box_name() {
     assert_eq!(created_box_name(&request), Some(derived));
 }
 
-/// A project whose task `build` sets `[box] name` to `builder`.
 const NAMED_TASK_FILE: &str =
     "[tasks.build]\nexec = [\"make\"]\n\n[tasks.build.box]\nname = \"builder\"\n";
 
-/// A project whose task `build` sets no `[box] name`.
 const UNNAMED_TASK_FILE: &str = "[tasks.build]\nexec = [\"make\"]\n";
 
-/// The run that `argv`, a `min box run` of a task entry, plans.
 fn planned_task_run(argv: &[&str], _toml: &str) -> task::RunEntry {
     let cli = Cli::try_parse_from(argv).unwrap();
     let Some(Command::Box(BoxArgs {
@@ -4232,19 +3904,12 @@ fn planned_task_run(argv: &[&str], _toml: &str) -> task::RunEntry {
     task::RunEntry::from(args)
 }
 
-/// The create request of a task run.
 type TaskCreate = minimald_rpc::CreateSessionRequest;
 
-/// The create request of `run` in the project at `project`, built as
-/// `activate_box` builds it from `task::RunEntry::activation`: the run's
-/// box name on the request, then `put_session_entry` with the run, and the
-/// run's `--vpn-network-names` values.
 fn task_create_request(project: &std::path::Path, run: &task::RunEntry) -> TaskCreate {
     task_create(project, run).0
 }
 
-/// [`task_create_request`], with the contribution the create sends beside
-/// its request.
 fn task_create(
     project: &std::path::Path,
     run: &task::RunEntry,
@@ -4293,17 +3958,12 @@ fn task_create(
     (request, contribution)
 }
 
-/// A temp project with `toml` as its `minimal.toml`.
 fn task_project(toml: &str) -> tempfile::TempDir {
     let project = tempfile::tempdir().expect("a temp project dir");
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
     project
 }
 
-// BCLI-069: `min box run --name api build` of a task entry
-// sends `api` as the requested name, in place of the entry's `[box] name`.
-// The create is not a fresh instance, so the daemon names the box exactly
-// `api`, or refuses it when the name is taken.
 #[test]
 fn task_entry_run_sends_name_flag_as_requested_name() {
     let project = task_project(NAMED_TASK_FILE);
@@ -4316,8 +3976,6 @@ fn task_entry_run_sends_name_flag_as_requested_name() {
     assert_eq!(request.config.name.as_deref(), Some("api"));
     assert!(!request.fresh_instance, "a written name takes no number");
 
-    // The run's create carries the name as `--name` does for a start, and
-    // ends with the run, filed under the task verb.
     let declared = task::declared_task(
         camino::Utf8Path::from_path(project.path()).unwrap(),
         &run.entry,
@@ -4341,8 +3999,6 @@ fn task_entry_run_sends_name_flag_as_requested_name() {
     assert_eq!(entrypoint.command.argv, vec!["/bin/make".to_owned()]);
 }
 
-// BCLI-079: a run of a task entry without `--name` sends the entry's
-// `[box] name` as the requested name.
 #[test]
 fn task_entry_run_sends_box_name_from_entry() {
     let project = task_project(NAMED_TASK_FILE);
@@ -4353,8 +4009,6 @@ fn task_entry_run_sends_box_name_from_entry() {
     assert!(!request.fresh_instance, "a written name takes no number");
 }
 
-// BCLI-080: a run of a task entry without `--name`, whose entry sets no
-// `[box] name`, sends no requested name, so the daemon derives the name.
 #[test]
 fn task_entry_run_without_name_sends_no_requested_name() {
     let project = task_project(UNNAMED_TASK_FILE);
@@ -4368,8 +4022,6 @@ fn task_entry_run_without_name_sends_no_requested_name() {
     assert!(!request.fresh_instance);
 }
 
-// BCLI-069, BOX-211: the stored spec of a task box carries no box name, so
-// `--name` changes neither the spec nor its projection digest.
 #[test]
 fn task_spec_stores_no_box_name() {
     let project = task_project(NAMED_TASK_FILE);
@@ -4395,9 +4047,6 @@ fn task_spec_stores_no_box_name() {
     );
 }
 
-/// The egress that `argv`, a `min session start` in a project with
-/// `toml` as its `minimal.toml`, puts on its create request. No egress flag
-/// is set, so the request carries the project's egress as read here.
 fn session_start_egress(argv: &[&str], toml: &str) -> anyhow::Result<Option<boxes::EgressPolicy>> {
     let cli = Cli::try_parse_from(argv).unwrap();
     let Some(Command::Session(SessionArgs {
@@ -4414,8 +4063,6 @@ fn session_start_egress(argv: &[&str], toml: &str) -> anyhow::Result<Option<boxe
     Ok(project_egress(root, options.entry.as_deref())?.policy)
 }
 
-/// The egress the activation reads for the session entry `entry` of a
-/// project with `toml` as its `minimal.toml`.
 fn entry_egress(toml: &str, entry: &str) -> Option<boxes::EgressPolicy> {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
@@ -4423,9 +4070,6 @@ fn entry_egress(toml: &str, entry: &str) -> Option<boxes::EgressPolicy> {
     project_egress(root, Some(entry)).unwrap().policy
 }
 
-// BCLI-069: a session entry starts with its own egress, not with the egress
-// of the `default` entry. The activation's egress lookup of a named entry
-// is checked directly.
 #[test]
 fn session_start_typed_entry_reads_its_own_egress() {
     let with_default = "[sessions.default]\n\
@@ -4457,7 +4101,6 @@ fn session_start_typed_entry_reads_its_own_egress() {
     let a = entry_egress(no_default, "a").expect("a declares egress");
     assert_eq!(a.allow_dns_hosts, Some(vec!["a.example".to_owned()]));
 
-    // The only session entry, picked by a bare start, reads its own egress.
     let sole = "[sessions.a.network.egress]\nallow_dns_hosts = [\"a.example\"]\n";
     let a = session_start_egress(&["min", "session", "start"], sole)
         .expect("the only session entry starts")
@@ -4465,9 +4108,6 @@ fn session_start_typed_entry_reads_its_own_egress() {
     assert_eq!(a.allow_dns_hosts, Some(vec!["a.example".to_owned()]));
 }
 
-/// A project with a typed session entry `dev` that declares its own
-/// packages, secret, hook and lifetime, beside a `default` entry that
-/// declares others.
 const TYPED_DEV_PROJECT: &str = "[sessions.default]\n\
      packages = [\"from-default\"]\n\n\
      [sessions.dev]\n\
@@ -4481,9 +4121,6 @@ const TYPED_DEV_PROJECT: &str = "[sessions.default]\n\
      [[sessions.dev.lifecycle_hooks]]\n\
      on_activate = { type = \"inline\", value = \"echo dev\" }\n";
 
-/// The spec a planned start of `entry` by `verb` stores, for the project
-/// in `root`, with the expanded entry's hooks put on it as the activation
-/// puts them.
 fn planned_entry_spec(
     verb: StartVerb,
     entry: &str,
@@ -4510,11 +4147,6 @@ fn planned_entry_spec(
     (request, spec)
 }
 
-// BCLI-029, BCLI-071: both verbs start a typed session entry other than
-// `default`. Its stored spec names the entry and carries the entry's own
-// packages, hook and lifetime, not the `default` entry's. The activation
-// grants the entry's own secrets. The box the daemon creates stores that
-// spec, and `min box spec <box>` renders it.
 #[tokio::test]
 async fn start_typed_session_entry_stores_its_own_body() {
     let project = tempfile::tempdir().unwrap();
@@ -4543,7 +4175,6 @@ async fn start_typed_session_entry_stores_its_own_body() {
     }
     assert_eq!(specs[0].1, specs[1].1, "both verbs store the same spec");
 
-    // The activation grants dev's own secret.
     let (_, secrets, _, _) =
         crate::project_bep_and_grants(root, Some("dev"), &crate::SelectedLoadouts::default())
             .expect("the project loads");
@@ -4556,14 +4187,11 @@ async fn start_typed_session_entry_stores_its_own_body() {
             .expect("the project loads");
     assert!(secrets.is_empty(), "default has no secret: {secrets:?}");
 
-    // The `default` entry keeps its own body.
     let (_, default) = planned_entry_spec(StartVerb::Session, "default", root);
     assert_eq!(default.entry, "default");
     assert_eq!(default.packages, vec!["from-default".to_owned()]);
     assert_eq!(default.lifetime, mfile::spec::Lifetime::UntilComplete);
 
-    // The daemon stores the spec with the box, and `min box spec` renders
-    // it.
     let (_state, mut global, server) = show_network_daemon().await;
     global.repo_dir = Some(project.path().to_path_buf());
     // dev grants the GitHub secret DEV_TOKEN, so the daemon creates the box
@@ -4583,8 +4211,6 @@ async fn start_typed_session_entry_stores_its_own_body() {
     assert_eq!(doc["spec"]["entry"], "dev", "{stored}");
     assert_eq!(doc["spec"]["box"]["lifetime"], "until_stopped", "{stored}");
 
-    // The plan no longer refuses a typed session entry, and a bare start of
-    // the only session entry still picks it.
     let entries = start_entries("[boxes.dev]\ntype = \"session\"\n");
     assert!(matches!(
         plan_start(&typed_start(StartVerb::Session, None), &entries, true),
@@ -4592,15 +4218,10 @@ async fn start_typed_session_entry_stores_its_own_body() {
     ));
 }
 
-/// The project of gominimal/minimal#3990's test plan (N176): a project Box
-/// Type that extends `session` and gives an egress default, and one entry
-/// of that type.
 const NETSESS_PROJECT: &str = "[box_types.netsess]\nextends = \"session\"\n\n\
     [box_types.netsess.defaults.network.egress]\nallow_dns_hosts = [\"t.example\"]\n\n\
     [boxes.web]\ntype = \"netsess\"\n";
 
-/// The text of `error`, a refusal of an entry whose type does not resolve:
-/// an invalid `minimal.toml` that carries the Box Type error, exit 3.
 fn box_type_refusal(error: &anyhow::Error) -> String {
     let invalid = error
         .downcast_ref::<crate::ProjectFileInvalid>()
@@ -4613,7 +4234,6 @@ fn box_type_refusal(error: &anyhow::Error) -> String {
     invalid.to_string()
 }
 
-/// The refusal of a start by `verb` of `entry` in the project `toml`.
 fn refused_start(verb: StartVerb, toml: &str, entry: &str) -> StartEntryRefusal {
     let error = plan_start(&typed_start(verb, Some(entry)), &start_entries(toml), true)
         .expect_err("the start is refused");
@@ -4622,11 +4242,6 @@ fn refused_start(verb: StartVerb, toml: &str, entry: &str) -> StartEntryRefusal 
         .unwrap_or_else(|e| panic!("a start refusal: {e:#}"))
 }
 
-// BCLI-089: an entry of a project Box Type starts through the verbs of its
-// type's built-in root. A `session`-rooted entry starts with `min box
-// start` and `min session start`, typed or picked as the only session
-// entry, and plans the session start. Any other root is refused before
-// anything is created, and the refusal names the roots that start.
 #[test]
 fn project_type_entry_starts_by_its_root() {
     let entries = start_entries(NETSESS_PROJECT);
@@ -4643,7 +4258,6 @@ fn project_type_entry_starts_by_its_root() {
             );
         }
     }
-    // A derived type of a derived type keeps the root.
     let entries = start_entries(&format!(
         "{NETSESS_PROJECT}\n[box_types.web-dev]\nextends = \"netsess\"\n\n\
          [boxes.api]\ntype = \"web-dev\"\n"
@@ -4652,7 +4266,6 @@ fn project_type_entry_starts_by_its_root() {
         plan_start(&typed_start(StartVerb::Session, Some("api")), &entries, true),
         Ok(StartPlan::Session { ref entry, .. }) if entry == "api"
     ));
-    // Off a terminal, the session root's terminal needs `--detach`.
     let error = plan_start(&typed_start(StartVerb::Box, Some("api")), &entries, false)
         .expect_err("a terminal is needed");
     assert!(
@@ -4660,9 +4273,6 @@ fn project_type_entry_starts_by_its_root() {
         "{error:#}"
     );
 
-    // A `task`-rooted project type: `min box start` refuses the
-    // entry's run command, as for a `[tasks.<name>]` entry. `min session
-    // start` finds no session entry by that name.
     let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\necho = 'x'\n";
     let plan = plan_start(
         &typed_start(StartVerb::Box, Some("check")),
@@ -4677,8 +4287,6 @@ fn project_type_entry_starts_by_its_root() {
         "Cannot start check as a session. Its entry in minimal.toml has the type \"ci\"."
     );
 
-    // BOX-063: another built-in root is refused by `min box start` as
-    // invalid configuration, exit 3, with the text `min box spec` gives.
     for (toml, text) in [
         (
             "[box_types.helper]\nextends = \"agent\"\n\n[boxes.bot]\ntype = \"helper\"\n",
@@ -4712,11 +4320,6 @@ fn project_type_entry_starts_by_its_root() {
         assert_eq!(invalid.error.to_string(), text, "{toml}");
     }
 
-    // A type that does not resolve is invalid
-    // configuration: both verbs refuse with the Box Type error, exit 3. A
-    // broken `[box_types]` refuses the entries of every type that is not
-    // built in with its first error: `web`, of the valid type `netsess`
-    // beside the broken `loop`, too. Built-in entries still start.
     let cycle = "Cannot start the box: the project's minimal.toml does not load: \
                  `[box_types.loop]` extends itself through `loop` -> `loop`. Change one \
                  `extends` so that the chain ends at a built-in type.";
@@ -4750,9 +4353,6 @@ fn project_type_entry_starts_by_its_root() {
             assert_eq!(box_type_refusal(&error), text, "{verb:?} {entry}");
         }
     }
-    // An entry with no type has the type `box`, which resolves:
-    // a start judges it by its attributes, so one with no terminal is
-    // refused as a usage error, not as invalid configuration.
     let error = planned_with(
         StartVerb::Box,
         "[sessions.default]\n\n[boxes.bare]\n",
@@ -4780,11 +4380,6 @@ fn project_type_entry_starts_by_its_root() {
     );
 }
 
-// BCLI-089, BOX-233 (N176 of gominimal/minimal#3990): a start of an entry
-// of a project Box Type that extends `session` and gives a
-// `defaults.network` egress sends that egress, by both verbs: on the
-// create request's policy and in the spec it stores. The daemon creates
-// the box and stores that spec.
 #[tokio::test]
 async fn project_type_entry_start_takes_its_type_network() {
     let project = tempfile::tempdir().unwrap();
@@ -4834,9 +4429,6 @@ async fn project_type_entry_start_takes_its_type_network() {
     assert!(stored.contains("t.example"), "{stored}");
 }
 
-// BCLI-029: a session entry whose `[box]` sets `lifetime = "until_stopped"`
-// stores `until_stopped` in its spec, by both verbs. One that sets none
-// stores `until_complete`.
 #[test]
 fn session_entry_until_stopped_stores_until_stopped() {
     for (toml, lifetime) in [
@@ -4861,8 +4453,6 @@ fn session_entry_until_stopped_stores_until_stopped() {
     }
 }
 
-// BCLI-069: a start whose name a running box holds exits 2, names the
-// holder, and names `--name`.
 #[test]
 fn create_name_held_exit2_names_holder_hints_name_flag() {
     let holder = boxes::SessionId::parse_str("0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b").unwrap();
@@ -4909,8 +4499,6 @@ fn create_name_held_exit2_names_holder_hints_name_flag() {
     assert!(other.downcast_ref::<StartNameHeld>().is_none());
     assert_eq!(format!("{other:#}"), "boom");
 
-    // NET-144: both verbs print a host port in use as the port and its
-    // holder, not the raw error chain.
     let port = minimald_rpc::PortInUseRefusal {
         port: 8080,
         box_port: 80,
@@ -4924,13 +4512,10 @@ fn create_name_held_exit2_names_holder_hints_name_flag() {
     }
 }
 
-/// The id of the box that has a name, in the held-name tests.
 fn held_name_holder() -> boxes::SessionId {
     boxes::SessionId::parse_str("0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b").unwrap()
 }
 
-/// A create reply for a box that took `took`, because it did not get
-/// `not_taken`.
 fn numbered_reply(
     took: &str,
     not_taken: minimald_rpc::NameNotTaken,
@@ -4943,7 +4528,6 @@ fn numbered_reply(
     reply
 }
 
-/// The reason a derived name was taken by the box `holder`, in `state`.
 fn held_by(name: &str, state: &str) -> minimald_rpc::NameTakenReason {
     minimald_rpc::NameTakenReason::Held {
         holder: Some(minimald_rpc::NameHolder {
@@ -4954,9 +4538,6 @@ fn held_by(name: &str, state: &str) -> minimald_rpc::NameTakenReason {
     }
 }
 
-// BCLI-069: a written name that a box has refuses the create with exit
-// 2. To a caller who may read that box, the refusal names it, its state,
-// the verb that goes back into it, `min box rm` and `--name`.
 #[test]
 fn create_written_name_held_exit2_names_holder_and_next_steps() {
     let refusal = |state: &str| minimald_rpc::HeldNameRefusal {
@@ -5029,9 +4610,6 @@ fn create_written_name_held_exit2_names_holder_and_next_steps() {
     }
 }
 
-// #4006 review (arch C1): the person's text of the held-name refusal gives
-// the three remedies the architecture fixes: the verb back, `min box rm`,
-// with `--force` for a running box, and `--name`.
 #[test]
 fn held_name_problem_gives_the_three_fixed_remedies() {
     let refusal = |state: &str| minimald_rpc::HeldNameRefusal {
@@ -5067,8 +4645,6 @@ fn held_name_problem_gives_the_three_fixed_remedies() {
     assert_eq!(render("exited", None).matches('→').count(), 2);
 }
 
-// BCLI-069: a caller who may not read the box that has the name learns
-// only that the name is taken, and `--name`.
 #[test]
 fn create_written_name_held_without_box_read_names_no_box() {
     let hidden = minimald_rpc::HeldNameRefusal {
@@ -5085,7 +4661,6 @@ fn create_written_name_held_without_box_read_names_no_box() {
     let held = error
         .downcast_ref::<StartNameHeld>()
         .expect("main.rs maps this error to exit 2");
-    // Even a verb read by mistake does not print without the box.
     let held = StartNameHeld {
         verb: Some(HolderVerb::Attach),
         ..held.clone()
@@ -5101,7 +4676,6 @@ fn create_written_name_held_without_box_read_names_no_box() {
     }
 }
 
-/// The result a start that does not attach prints for `reply`, piped.
 fn numbered_result(
     reply: &minimald_rpc::CreateSessionResponse,
     verb: Option<HolderVerb>,
@@ -5117,10 +4691,6 @@ fn numbered_result(
     )
 }
 
-// BCLI-081: an unattached start whose box took a number says so in its
-// result: the name the box took, the name it did not get, the state of the
-// box that has that name, and on the lines under it the verb that fits and
-// `min box prune`.
 #[test]
 fn unattached_create_numbered_prints_one_stderr_line() {
     let cases = [
@@ -5154,9 +4724,8 @@ fn unattached_create_numbered_prints_one_stderr_line() {
         assert_eq!(numbered_result(&reply, verb), text, "{verb:?}");
     }
 
-    // A running box that runs until stopped still gets the restart
-    // step: the verb follows the stored spec, not the state. Every
-    // announcement names `min box prune` (architecture.md line 412).
+    // The verb follows the stored spec, not the state: a running box that runs until stopped
+    // still gets the restart step.
     let running = numbered_reply(
         "dev-1",
         minimald_rpc::NameNotTaken {
@@ -5171,14 +4740,11 @@ fn unattached_create_numbered_prints_one_stderr_line() {
          \x20 → min box prune          to remove stopped boxes\n"
     );
 
-    // A box that took the name it derived gets no numbered note.
     let mut first = reply.clone();
     first.name_not_taken = None;
     assert_eq!(numbered_line_for_start(false, &first, None), None);
 }
 
-// BCLI-081: a derived name that the form rule excludes is named as such,
-// and the result names no box and no `min box prune`, which cannot free it.
 #[test]
 fn unattached_create_numbered_excluded_name_names_no_box() {
     use minimald_rpc::NameTakenReason;
@@ -5211,9 +4777,6 @@ fn unattached_create_numbered_excluded_name_names_no_box() {
     }
 }
 
-// BCLI-081: a caller who may not read the box that has the derived name
-// learns that the name is taken, the name the box took, and
-// `min box prune`, and nothing about the other box.
 #[test]
 fn unattached_create_numbered_without_box_read_names_no_box() {
     let reply = numbered_reply(
@@ -5234,11 +4797,6 @@ fn unattached_create_numbered_without_box_read_names_no_box() {
     }
 }
 
-// Rule 1 of the output guide (#4006): a start that does not attach ends
-// with `✓ Started <name>`, its Box Type and its address dim, or the
-// numbered note, or the short id of a box with no name. The bare id goes
-// to stdout only when the start does not attach or stdout is not a
-// terminal.
 #[test]
 fn unattached_start_ends_with_one_result_line_and_the_id_for_a_script() {
     use crate::human_output::Style;
@@ -5256,13 +4814,11 @@ fn unattached_start_ends_with_one_result_line_and_the_id_for_a_script() {
         start_result_lines(plain, &id, Some("web\u{1b}[2J"), None, None, None),
         "Started web\\u{1b}[2J  web\\u{1b}[2J.min.internal\n"
     );
-    // On a colour terminal: a green mark, the name bold, the detail dim.
     let tty = Style::detect(true, |_| None);
     assert_eq!(
         start_result_lines(tty, &id, Some("web"), Some("session"), None, None),
         "\x1b[32m✓\x1b[0m Started \x1b[1mweb\x1b[0m  \x1b[2msession · web.min.internal\x1b[0m\n"
     );
-    // NO_COLOR keeps the mark and drops the colour.
     let no_colour = Style::detect(true, |name| {
         (name == "NO_COLOR").then(|| std::ffi::OsString::from("1"))
     });
@@ -5270,9 +4826,6 @@ fn unattached_start_ends_with_one_result_line_and_the_id_for_a_script() {
         start_result_lines(no_colour, &id, Some("web"), Some("session"), None, None),
         "✓ Started web  session · web.min.internal\n"
     );
-    // NET-142: where the hostname proxy is the path that opens the name, a
-    // dim line under the result line gives its port, and no `names:` line
-    // prints. Where the name opens at its address, the result line is all.
     let proxy = crate::resolver::host_line(
         &crate::resolver::LiveSurface::Proxy,
         Some(7654),
@@ -5320,16 +4873,12 @@ fn unattached_start_ends_with_one_result_line_and_the_id_for_a_script() {
         ),
         "Started web  session · web.min.internal\n"
     );
-    // --detach, piped or not, prints the id.
     assert!(start_prints_id(false, true));
     assert!(start_prints_id(false, false));
-    // An attached start prints it only when stdout is not a terminal.
     assert!(!start_prints_id(true, true));
     assert!(start_prints_id(true, false));
 }
 
-// BCLI-082: a start that attaches this terminal prints nothing about the
-// box's name before the shell, whatever the reason the box took a number.
 #[test]
 fn attached_start_numbered_prints_nothing_before_shell() {
     use minimald_rpc::NameTakenReason;
@@ -5358,9 +4907,6 @@ fn attached_start_numbered_prints_nothing_before_shell() {
     }
 }
 
-// BCLI-069, BCLI-081: the verb that goes back into a box comes from its
-// stored spec: `attach` for `pty_enabled`, `restart` for
-// `lifetime = "until_stopped"`, else none.
 #[test]
 fn holder_verb_reads_the_stored_spec() {
     let spec =
@@ -5384,12 +4930,9 @@ fn holder_verb_reads_the_stored_spec() {
     for (text, verb) in cases {
         assert_eq!(holder_verb(Some(&spec(text))), verb, "{text}");
     }
-    // A box with no stored spec has no verb.
     assert_eq!(holder_verb(None), None);
 }
 
-// BCLI-071: a bare `min session start` starts the `default` session entry,
-// else the only session entry. The implicit `default` counts.
 #[test]
 fn session_start_without_entry_picks_default_else_sole() {
     let session = StartVerb::Session;
@@ -5411,8 +4954,6 @@ fn session_start_without_entry_picks_default_else_sole() {
     );
 }
 
-// BCLI-071: several session entries and none named `default`: exit 2,
-// listing them, with a hint naming `min session start <entry>`.
 #[test]
 fn session_start_without_entry_ambiguous_exit2_lists_entries() {
     let refusal = picked(
@@ -5436,9 +4977,6 @@ fn session_start_without_entry_ambiguous_exit2_lists_entries() {
     );
 }
 
-// BOX-165, BCLI-071, BCLI-072: a `[boxes.default]` entry of the type `box`
-// takes the implicit session's place. A bare `min box start` starts it, and
-// a bare `min session start` refuses, naming the entry's type.
 #[test]
 fn boxes_default_of_type_box_replaces_the_implicit_default() {
     let toml = "[boxes.default]\npty_enabled = true\n";
@@ -5461,8 +4999,6 @@ fn boxes_default_of_type_box_replaces_the_implicit_default() {
     );
 }
 
-// BCLI-071: no session entry, and a task named `default` blocks the
-// implicit default: exit 2, naming that entry and both fixes.
 #[test]
 fn session_start_without_entry_blocked_default_exit2_names_fix() {
     let refusal = picked(StartVerb::Session, "[tasks.default]\necho = 'x'\n")
@@ -5482,10 +5018,7 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
          to minimal.toml, or rename the entry \"default\"."
     );
 
-    // An entry whose type does not resolve could be a session, so it can
-    // block the implicit default too. It is invalid configuration, so both
-    // verbs refuse with its Box Type error, exit 3, and neither starts
-    // `default`.
+    // An entry whose type does not resolve could be a session, so it blocks the implicit default.
     let entries = start_entries("[boxes.dev]\ntype = \"mydev\"\n");
     for verb in [StartVerb::Session, StartVerb::Box] {
         for typed in [None, Some("default")] {
@@ -5498,8 +5031,6 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
         }
     }
 
-    // The refusal applies only when the pick must count the entries. An
-    // explicit `default` entry, or a typed entry, needs no unresolved type.
     let entries = start_entries("[sessions.default]\n\n[boxes.dev]\ntype = \"mydev\"\n");
     assert_eq!(
         pick_box_start_entry(&entries, None)
@@ -5513,8 +5044,6 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
             .name,
         "default"
     );
-    // The whole plan of each start, not only its pick: `min session start`
-    // and `min box start` start the explicit `default` session entry.
     for verb in [StartVerb::Session, StartVerb::Box] {
         assert!(
             matches!(
@@ -5531,13 +5060,11 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
             .name,
         "build"
     );
-    // `min box start build` refuses the task's run command.
     assert!(start_refuses_run_command(&plan_start(
         &typed_start(StartVerb::Box, Some("build")),
         &entries,
         false
     )));
-    // A typed name that names no project entry is unknown, exit 4.
     let error = pick_session_start_entry(&entries, Some("nope")).expect_err("no such entry");
     let refusal = error
         .downcast_ref::<StartEntryRefusal>()
@@ -5547,7 +5074,6 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
         "{refusal:?}"
     );
     assert_eq!(refusal.exit_code(), 4);
-    // A typed entry whose own type is unresolved still refuses, exit 3.
     let error = pick_session_start_entry(&entries, Some("dev")).expect_err("type unresolved");
     assert!(
         box_type_refusal(&error).contains("`[boxes.dev]` has the type `mydev`"),
@@ -5555,8 +5081,6 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
     );
 }
 
-// BCLI-072: a bare `min box start` starts the `default` entry of any type,
-// else the only entry. The implicit `default` counts.
 #[test]
 fn box_start_without_entry_picks_default_else_sole() {
     let verb = StartVerb::Box;
@@ -5577,7 +5101,6 @@ fn box_start_without_entry_picks_default_else_sole() {
         "the only entry"
     );
 
-    // The picked task entry is refused for its run command.
     let entries = start_entries("[tasks.default]\necho = 'x'\n");
     assert!(start_refuses_run_command(&plan_start(
         &typed_start(verb, None),
@@ -5585,7 +5108,6 @@ fn box_start_without_entry_picks_default_else_sole() {
         false
     )));
 
-    // A task entry declared under `[boxes]` is refused too.
     let entries = start_entries("[boxes.build]\ntype = \"task\"\necho = 'x'\n");
     assert!(start_refuses_run_command(&plan_start(
         &typed_start(verb, Some("build")),
@@ -5594,12 +5116,6 @@ fn box_start_without_entry_picks_default_else_sole() {
     )));
 }
 
-// BOX-165: with no session entry and no entry named `default`, the only
-// entry that a start admits takes the place of the implicit `default`
-// session for a start with no entry name: `min box start`, `min session
-// start`, a bare `min` and the `min dash` create form. With two such
-// entries, or with one that only runs a command, the implicit `default`
-// session stays the pick.
 #[test]
 fn start_without_entry_picks_the_only_startable_entry() {
     let planned = |verb: StartVerb, toml: &str| {
@@ -5614,7 +5130,6 @@ fn start_without_entry_picks_the_only_startable_entry() {
         let StartPlan::Session { entry, .. } = plan;
         entry
     };
-    // The bare `min` pick, which the activation expands.
     let bare = |toml: &str| {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
@@ -5661,8 +5176,6 @@ fn start_without_entry_picks_the_only_startable_entry() {
     }
 }
 
-// BCLI-072: several entries and none named `default`: exit 2, listing
-// them, with a hint naming `min box start <entry>`.
 #[test]
 fn box_start_without_entry_ambiguous_exit2_lists_entries() {
     let refusal = picked(
@@ -5685,8 +5198,6 @@ fn box_start_without_entry_ambiguous_exit2_lists_entries() {
          with one of them."
     );
 
-    // An entry the start does not find exits 4, not found. For `min
-    // session start`, an entry that is not a session is not found too.
     let entries = start_entries("[sessions.dev]\n[tasks.build]\necho = 'x'\n");
     for (verb, typed) in [
         (StartVerb::Box, "web"),
@@ -5761,9 +5272,6 @@ fn ingress_spec_rejects_box_port_zero() {
     );
 }
 
-/// Regression: a config in the `.minimal/` layout must be detected so
-/// `activate` returns without prompting and never scaffolds over it.
-/// The old naive `join(MFILE_NAME)` check missed this path.
 #[test]
 fn project_has_mfile_detects_dot_minimal_layout() {
     let dir = tempfile::tempdir().unwrap();
@@ -5782,9 +5290,6 @@ fn project_has_mfile_detects_dot_minimal_layout() {
     );
 }
 
-/// A project with no config in either layout is genuinely missing an
-/// mfile, so detection reports false and the caller falls through to
-/// the (tty-gated) prompt.
 #[test]
 fn project_has_mfile_false_when_absent() {
     let dir = tempfile::tempdir().unwrap();
@@ -5792,14 +5297,9 @@ fn project_has_mfile_false_when_absent() {
     assert!(!project_has_mfile(path));
 }
 
-/// With no mfile anywhere up the tree, `resolve_upload_root` returns the
-/// input directory unchanged — the original activate behaviour.
-///
-/// The temp dir is rooted directly in `$HOME` rather than `$TMPDIR`: the
-/// upward walk stops at `$HOME`, so this is the only placement where "no
-/// mfile up the tree" is guaranteed. Under `$TMPDIR` the walk escapes to
-/// whatever encloses it — with `TMPDIR` inside a checkout of this repo it
-/// finds the repo's own `minimal.toml` and the test fails.
+/// The temp dir is rooted in `$HOME` rather than `$TMPDIR`: the upward walk stops at `$HOME`, so
+/// only there is no mfile up the tree guaranteed. Under `$TMPDIR` the walk can escape to an
+/// enclosing checkout and find its own `minimal.toml`.
 #[test]
 fn resolve_upload_root_returns_input_when_no_mfile() {
     let Some(home) = std::env::home_dir() else {
@@ -5812,10 +5312,6 @@ fn resolve_upload_root_returns_input_when_no_mfile() {
     assert_eq!(resolve_upload_root(path).unwrap(), path);
 }
 
-/// `resolve_upload_root` walks up to the nearest mfile and returns its
-/// repo root, so activating from a subdir still uploads the whole
-/// project. Covers both the root (`./minimal.toml`) and `.minimal/`
-/// layouts.
 #[test]
 fn resolve_upload_root_walks_up_to_mfile_root_layout() {
     let dir = tempfile::tempdir().unwrap();
@@ -5848,9 +5344,6 @@ fn resolve_upload_root_walks_up_to_mfile_dot_minimal_layout() {
     assert_eq!(resolve_upload_root(&subdir).unwrap(), root);
 }
 
-/// A malformed mfile is a real error, not a "not found": propagate it
-/// so the user sees the parse failure instead of silently uploading a
-/// subdir with no config and letting the daemon fabricate a default.
 #[test]
 fn resolve_upload_root_errors_on_malformed_mfile() {
     let dir = tempfile::tempdir().unwrap();
@@ -5859,12 +5352,8 @@ fn resolve_upload_root_errors_on_malformed_mfile() {
     assert!(resolve_upload_root(path).is_err());
 }
 
-/// The pure upload decision over its whole domain: the empty/`$HOME`
-/// carve-out and the VCS / blueprint /
-/// headless gate, with no TTY and no daemon in sight.
 #[test]
 fn decide_workspace_upload_covers_empty_vcs_blueprint_and_headless() {
-    // An empty directory skips silently.
     let empty = tempfile::tempdir().unwrap();
     let empty = camino::Utf8Path::from_path(empty.path()).expect("temp path is UTF-8");
     assert_eq!(
@@ -5876,8 +5365,6 @@ fn decide_workspace_upload_covers_empty_vcs_blueprint_and_headless() {
         UploadDecision::SkipEmptyOrHome
     );
 
-    // A non-empty, undeclared, non-VCS root: a headless caller skips with
-    // the shared warning, an interactive one is asked first.
     let plain = tempfile::tempdir().unwrap();
     std::fs::write(plain.path().join("notes.txt"), "x").unwrap();
     let plain = camino::Utf8Path::from_path(plain.path()).expect("temp path is UTF-8");
@@ -5890,7 +5377,6 @@ fn decide_workspace_upload_covers_empty_vcs_blueprint_and_headless() {
         UploadDecision::Confirm
     );
 
-    // A VCS root or a declared project uploads unconditionally.
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join("notes.txt"), "x").unwrap();
     std::fs::create_dir(repo.path().join(".git")).unwrap();
@@ -5909,10 +5395,8 @@ fn decide_workspace_upload_covers_empty_vcs_blueprint_and_headless() {
         UploadDecision::Upload
     );
 
-    // A declared project that is `$HOME` keeps the carve-out — home is never
-    // bulk-uploaded on a stray activation — so its hooks are the count the
-    // gate below refuses over. This is the one state a skip can drop hooks
-    // from: an undeclared root has no `minimal.toml` to lose (the case above).
+    // A declared project that is `$HOME` keeps the carve-out, so its hooks are the count the gate
+    // below refuses over.
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join(mfile::MFILE_NAME),
@@ -5939,10 +5423,6 @@ fn decide_workspace_upload_covers_empty_vcs_blueprint_and_headless() {
     );
 }
 
-/// The refusal a hook-dropping skip raises names the root, the count, and
-/// `--no-hooks`, the flag that starts the box without them. It is shared by both CLI callers and by the
-/// dashboard's own gate, so the wording cannot drift between them; the remedy
-/// clause is the caller's, and each caller's names what it can do.
 #[test]
 fn dropped_hooks_error_names_root_count_and_no_hooks() {
     let err = dropped_hooks_error(
@@ -5960,8 +5440,6 @@ fn dropped_hooks_error_names_root_count_and_no_hooks() {
     );
     assert!(!text.contains("--sync"), "{text}");
 
-    // The dashboard has no `--no-hooks`, so its refusal names the command
-    // that does rather than advice no key on the screen can follow.
     let dashboard = dropped_hooks_error(
         camino::Utf8Path::new("/home/dev"),
         2,
@@ -5977,9 +5455,6 @@ fn dropped_hooks_error_names_root_count_and_no_hooks() {
     assert!(!dashboard.contains("--sync"), "{dashboard}");
 }
 
-/// The resolved-root notice appears only when the upload walked above the
-/// invocation directory, so `min activate` from inside a project says which
-/// root it used while a root at the invocation directory stays quiet.
 #[test]
 fn resolved_upload_root_notice_only_when_they_differ() {
     let root = camino::Utf8Path::new("/proj");
@@ -5992,11 +5467,8 @@ fn resolved_upload_root_notice_only_when_they_differ() {
     );
 }
 
-/// A skip that would drop lifecycle hooks is the caller's call: the refusing
-/// caller gets an error, and one with no hooks dropped never does. The skip
-/// that costs them is the `$HOME` that is itself a declared project — an
-/// undeclared root has no `minimal.toml` to lose — and the user's own decline
-/// is never refused, whatever it costs: it is an answer, not an accident.
+/// The user's own decline is never refused, whatever it costs, because it is an answer, not an
+/// accident.
 #[test]
 fn report_upload_outcome_refuses_dropped_hooks_only() {
     let root = camino::Utf8Path::new("/srv/data/run42");
@@ -6023,9 +5495,6 @@ fn report_upload_outcome_refuses_dropped_hooks_only() {
     }
 }
 
-/// The non-refusing caller (`min task run`) proceeds, but its warning names
-/// the hooks the skipped upload loses: the empty-box line alone would read as
-/// a healthy start.
 #[test]
 fn report_upload_outcome_warns_when_a_home_skip_drops_hooks() {
     let root = camino::Utf8Path::new("/srv/data/run42");
@@ -6045,8 +5514,6 @@ fn report_upload_outcome_warns_when_a_home_skip_drops_hooks() {
     );
 }
 
-/// `--no-hooks` already disabled the project's hooks, so the activation
-/// proceeds without a hook warning: only the empty-box line remains.
 #[test]
 fn report_upload_outcome_ignores_hooks_the_caller_disabled() {
     let root = camino::Utf8Path::new("/srv/data/run42");
@@ -6063,9 +5530,6 @@ fn report_upload_outcome_ignores_hooks_the_caller_disabled() {
     assert!(!err.contains("lifecycle hook"), "{err:?}");
 }
 
-/// The rule `min dash` applies in place of the stderr wording refuses exactly
-/// the skip that would drop hooks: the skips that cost nothing, and the user's
-/// own decline, still create their box.
 #[test]
 fn refuse_dropped_hooks_gates_only_the_hook_dropping_skip() {
     let root = camino::Utf8Path::new("/srv/data/run42");
@@ -6089,10 +5553,6 @@ fn refuse_dropped_hooks_gates_only_the_hook_dropping_skip() {
     assert!(err.to_string().contains("2 lifecycle hook(s)"), "{err}");
 }
 
-/// A create that plans its upload refuses the hook-dropping `$HOME` skip
-/// from the decision alone, before the daemon holds a session or a row: only
-/// the empty/`$HOME` skip can cost hooks, and only when the root declares
-/// some.
 #[test]
 fn refuse_dropped_hooks_before_create_refuses_the_home_skip() {
     let home = tempfile::tempdir().unwrap();
@@ -6123,12 +5583,6 @@ fn refuse_dropped_hooks_before_create_refuses_the_home_skip() {
     assert!(err.to_string().contains("1 lifecycle hook(s)"), "{err}");
 }
 
-/// A refused composition is reported in the user's terms — the
-/// directory the activation ran from — with the daemon's own text kept
-/// as subordinate detail rather than as the headline (#581).
-///
-/// The daemon error below is the one from the report: it names an
-/// internal package server the caller never asked for and cannot reach.
 #[test]
 fn composition_failure_leads_with_the_directory_not_the_daemon_step() {
     let daemon_error = "init of minimal context: other: git command 'fetch' failed \
@@ -6152,10 +5606,6 @@ fn composition_failure_leads_with_the_directory_not_the_daemon_step() {
     );
 }
 
-/// A transient git failure — the concurrent `min session activate`
-/// `index.lock` race — is not the user's configuration, so the message must
-/// not instruct them to fix "the configuration there". The remedy is to
-/// re-run, and the directory still leads.
 #[test]
 fn composition_failure_does_not_blame_config_for_git_lock() {
     let daemon_error = "init of minimal context: other: git command 'checkout' failed \
@@ -6179,8 +5629,6 @@ fn composition_failure_does_not_blame_config_for_git_lock() {
     );
 }
 
-/// The approval refusal names the one fact that made the start
-/// non-interactive, in the order the two creators test them.
 #[test]
 fn approval_refusal_names_the_cause_that_applies() {
     let path = std::path::Path::new("/home/dev/.config/minimal/user_policy.toml");
@@ -6219,13 +5667,8 @@ fn approval_refusal_names_the_cause_that_applies() {
     }
 }
 
-/// Every site that reports an uncomposable session goes through the one
-/// helper: the refused `ConfigureLoadout` and the headless gating bail in
-/// each creator, plus the interactive gating bail they share via
-/// [`drive_pending_to_active`]. Asserted rather than documented — the
-/// wording was already duplicated across the creators once, and the
-/// interactive site was missed the first time precisely because it lives
-/// in a third function.
+/// Every site that reports an uncomposable session goes through the one helper, including the
+/// interactive gating bail shared via [`drive_pending_to_active`].
 #[test]
 fn both_creators_share_the_composition_failure_message() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -6250,12 +5693,9 @@ fn both_creators_share_the_composition_failure_message() {
     }
 }
 
-/// A daemon refusal is printed in the daemon's own words. The RPC's name
-/// is the wire's vocabulary, not the person's, so no creator, verdict
-/// submitter or finalizer may prefix the daemon's error with
-/// it. Asserted over the function bodies, the way the composition
-/// message is, because the prefix had crept into five sites across three
-/// files before anyone noticed it on a terminal.
+/// A daemon refusal is printed in the daemon's own words: no creator, verdict submitter or
+/// finalizer prefixes the daemon's error with the name of the RPC. Asserted over the function
+/// bodies.
 #[test]
 fn daemon_refusals_print_without_rpc_names() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -6281,17 +5721,9 @@ fn daemon_refusals_print_without_rpc_names() {
         }
     }
 
-    // The daemon's side of the same surface: its refusals are printed
-    // verbatim, at finalize through `upload_and_finalize` and at attach,
-    // so none of them may name the RPC a person would have to retry. The
-    // scan is over the string literals of the daemon's session module,
-    // which covers the refusals and the log lines alike; the module has
-    // no log-only RPC name left to exempt. The RPC names stay legitimate
-    // in type paths and comments, which the scan does not read. A literal
-    // is tracked across lines — the refusals are wrapped with `\` — so a
-    // continuation line with no quote of its own is still read. The
-    // module is `box_actor.rs` and its `box_actor/` files. `kind.rs` holds
-    // span names, not refusals, and `tests.rs` is the module's tests.
+    // The daemon's refusals are printed verbatim, so no string literal in its session module may
+    // name an RPC. A literal is tracked across lines because the refusals are wrapped with `\`.
+    // `kind.rs` holds span names and `tests.rs` is the module's tests.
     let actor_dir = manifest.join("../minimald/src/box_actor");
     let mut sources = vec![manifest.join("../minimald/src/box_actor.rs")];
     for entry in std::fs::read_dir(&actor_dir).expect("readable daemon module dir") {
@@ -6354,11 +5786,6 @@ fn daemon_refusals_print_without_rpc_names() {
     }
 }
 
-/// A project outside a VCS root that declares lifecycle hooks must be
-/// detected as hook-carrying, so the headless activation path refuses
-/// rather than silently dropping the hooks with the skipped tree
-/// upload. A project with no `[session]` hooks reports zero and keeps
-/// the quiet skip-and-warn behaviour.
 #[test]
 fn project_lifecycle_hook_count_detects_declared_hooks() {
     let with_hook = tempfile::tempdir().unwrap();
@@ -6381,9 +5808,8 @@ fn project_lifecycle_hook_count_detects_declared_hooks() {
     assert_eq!(project_lifecycle_hook_count(root), 0);
 }
 
-/// The wait a host-side stop ends on is the alive lock, not the lifecycle
-/// file: it fails while a minvmd still holds the lock, even over a `Stopped`
-/// state, and passes once the lock is released.
+/// The wait a host-side stop ends on is the alive lock, not the lifecycle file: it fails while a
+/// minvmd holds the lock, even over a `Stopped` state, and passes once the lock is released.
 #[test]
 fn host_stop_waits_for_the_alive_lock_not_the_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
@@ -6408,10 +5834,8 @@ fn host_stop_waits_for_the_alive_lock_not_the_lifecycle() {
         .expect("a released alive lock is a finished stop");
 }
 
-/// A `min proxy` bridge must not outlive the daemon socket: when the daemon
-/// tears the connection down, the proxy exits even though its stdin — held
-/// open by the driving `ssh` — never closes. Otherwise the proxy, and the
-/// `ssh` process feeding it, orphan against a dead socket.
+/// A `min proxy` bridge exits when the daemon tears the connection down, even though its stdin,
+/// held open by the driving `ssh`, never closes.
 #[tokio::test]
 async fn proxy_exits_when_the_daemon_closes_the_socket() {
     use std::time::Duration;
@@ -6420,8 +5844,6 @@ async fn proxy_exits_when_the_daemon_closes_the_socket() {
     let sock = dir.path().join("proxy.sock");
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
 
-    // Stand in for the daemon: accept the proxy's connection, then drop it,
-    // the way `min stop` tears the socket down under a live proxy.
     tokio::spawn(async move {
         let (conn, _) = listener.accept().await.unwrap();
         drop(conn);
@@ -6442,13 +5864,6 @@ async fn proxy_exits_when_the_daemon_closes_the_socket() {
     .expect("a bridge that ends on a closed socket is not an error");
 }
 
-/// `min task run --network` and `min box run --network` have their own
-/// help, worded for a task box: it names neither a session nor
-/// `--ingress`, which neither verb takes yet, and says the box
-/// takes the task's `network.mode` with no flag. Both verbs' help says a
-/// list egress flag adds to minimal.toml's list and `--deny-all-egress`
-/// refuses the three allow flags. `min session activate --network` keeps
-/// the session wording.
 #[test]
 fn task_run_help_describes_the_task_box_network() {
     use clap::CommandFactory as _;
@@ -6521,9 +5936,6 @@ fn task_run_help_describes_the_task_box_network() {
     );
 }
 
-/// `--network` and `--ingress` are visible in `min session start --help`,
-/// with the `--network` value advertising the current
-/// `none|host_ip|own_ip` spellings.
 #[test]
 fn activate_help_shows_network_flags() {
     use clap::CommandFactory as _;
@@ -6547,10 +5959,6 @@ fn activate_help_shows_network_flags() {
 
 /// Runs `f` with the process's stderr redirected into a pipe and returns
 /// what it wrote alongside `f`'s result.
-///
-/// The capture watches the real fd 2, so it observes what `eprintln!` prints
-/// while it prints — a dropped or rerouted diagnostic fails the caller's
-/// assertion instead of only going missing for users.
 ///
 /// Serialized by a process-wide lock: plain `cargo test` shares fd 2 across
 /// test threads, so two captures must never overlap. Under nextest — the lane
@@ -6588,11 +5996,6 @@ fn capture_stderr<T>(f: impl FnOnce() -> T) -> (String, T) {
     (captured, result)
 }
 
-/// Every legacy `--network` spelling still parses to the mode its current
-/// spelling names, and the parser prints the hint to the process's
-/// stderr — exactly one line naming both spellings, captured around the real
-/// clap parse so the print itself is under test. The current spellings and
-/// the default print nothing, and anything else is refused.
 #[test]
 fn legacy_network_spellings_parse_with_hint() {
     let activate_args = |args: &[&str]| -> ActivateArgs { parse_activate_args(args).unwrap() };
@@ -6657,9 +6060,6 @@ fn legacy_network_spellings_parse_with_hint() {
     );
 }
 
-/// The `--network` parser accepts every [`boxes::NetworkMode::word`] and
-/// maps it back to the same mode, so the word the daemon logs and the
-/// refusals print is always one a person can type.
 #[test]
 fn network_parser_round_trips_every_mode_word() {
     for mode in [
@@ -6672,13 +6072,6 @@ fn network_parser_round_trips_every_mode_word() {
     }
 }
 
-/// `--deny-all-egress` can only narrow: at parse it
-/// refuses `--allow-subnets` and `--allow-dns-hosts`, naming both flags,
-/// and combines with `--deny-subnets` and `--allow-protocols`, on `min
-/// session activate`, `min task run` and `min box run` alike. It also
-/// combines with `--credentialed-upstream`: the proxy listener
-/// is infrastructure, the machine-internal analogue of the fabric pin's
-/// infrastructure set, so a deny-all box may still declare the lane.
 #[test]
 fn deny_all_egress_refuses_the_allow_flags() {
     use clap::Parser as _;
@@ -6719,8 +6112,6 @@ fn deny_all_egress_refuses_the_allow_flags() {
         }
     }
 
-    // The flag on its own parses, and it carries one meaning wherever the
-    // egress flags appear: a boolean declaration with no value to validate.
     let args = Cli::try_parse_from(["min", "session", "start", "--deny-all-egress"])
         .expect("--deny-all-egress alone must parse");
     match args.command {
@@ -6744,10 +6135,6 @@ fn deny_all_egress_refuses_the_allow_flags() {
     .expect("--deny-all-egress must combine with --credentialed-upstream");
 }
 
-/// The dynamic ingress flags parse at the flag: a mode with a
-/// range lands as both, a mode alone lands with no range, an unknown mode
-/// is refused by the mode's parser, and a privileged range is refused by
-/// the range's parser in the launch check's own words.
 #[test]
 fn dynamic_ingress_flags_parse() {
     let activate = |argv: &[&str]| -> ActivateArgs {
@@ -6799,9 +6186,6 @@ fn dynamic_ingress_flags_parse() {
     );
 }
 
-/// The CLI reference documents the network flags on `session start`,
-/// read from the real file so a docs edit cannot silently drop
-/// either row.
 #[test]
 fn cli_reference_documents_network_flags() {
     let path =
@@ -6829,14 +6213,9 @@ fn cli_reference_documents_network_flags() {
     }
 }
 
-/// Stand up the two-VM shape the named-VM tests below need:
-/// a minimal state dir laid out as the minvmd host nests a named VM
-/// — the default VM serving `providers/local-minvmd0/ssh.sock`,
-/// `alpha` serving `providers/local-minvmd0/alpha/ssh.sock` — with a real
-/// daemon behind each socket. Real daemons, not stub sockets, because both
-/// tests drive the real client transport: the listing connects to each VM to
-/// take its `ListSessions`, and the box-name resolution looks the name up on
-/// each VM's daemon.
+/// Two VMs laid out as minvmd nests a named VM: the default VM serves
+/// `providers/local-minvmd0/ssh.sock` and `alpha` serves `providers/local-minvmd0/alpha/ssh.sock`,
+/// each with a real daemon behind it, because the tests drive the real client transport.
 async fn two_vms() -> (
     tempfile::TempDir,
     minimald::test_harness::TestServer,
@@ -6855,13 +6234,8 @@ async fn two_vms() -> (
     (state, default_vm, alpha)
 }
 
-/// Create a named box on one VM's daemon — the CLI's own
-/// create/configure/finalize sequence, so the record is durable (an
-/// unfinalized one is reaped when the connection that created it drops) and
-/// therefore listed under the name given. The create asserts this build the
-/// way every other `CreateSession` in the crate does: the harness daemon is
-/// the same build, so the assertion holds, and the inventory test that stops
-/// a third client path from quietly passing `None` keeps reading "asserts".
+/// Creates a named box through the CLI's own create, configure and finalize sequence, so the record
+/// is durable: an unfinalized one is reaped when its creating connection drops.
 async fn create_box_on(
     server: &minimald::test_harness::TestServer,
     name: &str,
@@ -6888,8 +6262,6 @@ async fn create_box_on(
             panic!("CreateSession failed: {error}")
         }
     };
-    // The empty composition needs no workspace and no gating, so both steps
-    // take their happy paths and leave an `Active`, durable record.
     match client
         .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
             session_id: id,
@@ -6912,10 +6284,8 @@ async fn create_box_on(
     }
 }
 
-/// The `GlobalArgs` that select the minvmd backend for `state`, pinning `vm`
-/// when given: what a `min --provider local-minvmd [--vm NAME] …` invocation
-/// resolves to. (Published `--vm` names are not set here: the process-global
-/// is first-call-wins, and these tests must not perturb it for others.)
+/// Published `--vm` names are not set here: the process-global is first-call-wins, and these tests
+/// must not perturb it for others.
 fn vm_globals(state: &std::path::Path, vm: Option<String>) -> GlobalArgs {
     GlobalArgs {
         repo_dir: None,
@@ -6928,7 +6298,6 @@ fn vm_globals(state: &std::path::Path, vm: Option<String>) -> GlobalArgs {
     }
 }
 
-/// The box names a listing's VM carries, `-`-free and in order.
 fn listed_names(listing: &VmListing) -> Vec<&str> {
     listing
         .resp
@@ -6938,11 +6307,6 @@ fn listed_names(listing: &VmListing) -> Vec<&str> {
         .collect()
 }
 
-/// NET-057: with two VMs running, `min ls` reads every VM's listing, prints
-/// each VM's host rows named by that VM, and `min box list --all` names the
-/// host each box lives on: in `-o wide`, and always in the JSON (Karl's
-/// ruling on gominimal/minimal#3937). Each daemon knows only its own boxes,
-/// so the host is filled in client-side.
 #[tokio::test]
 async fn ls_shows_vm_per_box() {
     let (state, default_vm, alpha) = two_vms().await;
@@ -6958,20 +6322,8 @@ async fn ls_shows_vm_per_box() {
     assert_eq!(listed_names(&listings[0]), ["api"], "the default VM's box");
     assert_eq!(listed_names(&listings[1]), ["web"], "the named VM's box");
 
-    // The VM is a column, and each box's row carries its own. NET-018's
-    // verdict is per VM for the same reason: the host's resolver hook
-    // routes the zone to one VM's answerer, so each VM's fact
-    // line says which surface its own names answer through — here fed
-    // straight to the formatter, the way the verdict a configured host's
-    // reads decide arrives at it, with the host daemon answering through
-    // its proxy and the named VM through native DNS. NET-138's answerer row
-    // is per VM for the same reason's host half: each VM's own control
-    // socket read decides its own row, so a VM whose minvmd holds the
-    // machine's port says so while a sibling registered with another
-    // daemon names that holder instead — one `Holder` and one `Registered`
-    // here, fed the same way.
-    // The named VM's box reports its own range address, as a published box
-    // does, so its BOX NAMES row can read the own-address form.
+    // The named VM's box reports its own range address, so its BOX NAMES row reads the own-address
+    // form. The per-VM surface and answerer facts are fed straight to the formatter.
     listings[1].resp.box_networks.insert(
         web,
         minimald_rpc::BoxNetworkFacts {
@@ -7043,10 +6395,6 @@ async fn ls_shows_vm_per_box() {
         "a holder must not be named as a sibling's registration:\n{table}"
     );
 
-    // One VM listed renders exactly the single-VM listing `min ls` has always
-    // printed — the surface line included, verdict and all, and the VM's own
-    // answerer row with it: the column is a fact about a multi-VM host, not a
-    // new format.
     let single = &listings[1..];
     let mut delegated = Vec::new();
     format_ls_across_vms(&mut delegated, single, &surfaces[1..], &answerers[1..])
@@ -7065,8 +6413,6 @@ async fn ls_shows_vm_per_box() {
         "one VM listed must render as the single-VM listing"
     );
 
-    // The boxes: `min box list --all` over both VMs names each box's host
-    // in `-o wide` and in the JSON.
     let global = vm_globals(state.path(), None);
     let mut err = Vec::new();
     let listed = cmd::listed_boxes_on_hosts(local_hosts(&global).unwrap(), None, &mut err)
@@ -7109,13 +6455,9 @@ async fn ls_shows_vm_per_box() {
     assert!(hosts.contains(&("api", "local-minvmd0")), "{json}");
 }
 
-/// The selected VM's socket can appear a beat after the listing starts: on
-/// the VM backend the bridge UDS shows up slightly after the `vm-up` line —
-/// the race [`client::Client::connect`]'s retry window exists to absorb — so
-/// the not-running skip must exempt the selected VM. It is up
-/// ([`cmd::ensure_daemon`] saw to that before the listing ran); skipping it on
-/// a path that was merely late would drop the operator's own boxes and print
-/// another VM's as the whole picture.
+/// The selected VM's socket can appear a beat after the listing starts, because on the VM backend
+/// the bridge UDS shows up slightly after the `vm-up` line. The not-running skip must exempt the
+/// selected VM, which [`cmd::ensure_daemon`] has already brought up.
 #[tokio::test]
 async fn ls_keeps_the_selected_vm_when_its_socket_appears_late() {
     let state = tempfile::tempdir().expect("a temp minimal state dir for two VMs");
@@ -7124,9 +6466,8 @@ async fn ls_keeps_the_selected_vm_when_its_socket_appears_late() {
     let default_sock =
         client::resolve_socket_path_named(Some(state.path()), true, paths::DEFAULT_VM_NAME)
             .expect("the default VM's socket path");
-    // Both daemons are real. The selected VM's socket is not bound yet — its
-    // box is created over the harness's in-memory pair, the way a booting
-    // VM's daemon is up before its bridge socket exists.
+    // The selected VM's socket is not bound yet: its box is created over the harness's in-memory
+    // pair.
     let default_vm = minimald::test_harness::TestServer::new().await;
     create_box_on(&default_vm, "api").await;
     let alpha = minimald::test_harness::TestServer::new().await;
@@ -7135,11 +6476,8 @@ async fn ls_keeps_the_selected_vm_when_its_socket_appears_late() {
 
     let global = vm_globals(state.path(), None);
     let listing = tokio::spawn(async move { cmd::ls_listings(&global).await });
-    // The listing is now watching the selected VM's not-yet-bound path; the
-    // socket lands mid-retry — later than the listing started, earlier than
-    // the retry window closes. (The current-thread test runtime only polls
-    // the spawned listing where this sleep yields, so the socket is bound
-    // while the listing is provably inside that window.)
+    // The socket lands mid-retry. The current-thread runtime polls the spawned listing only where
+    // this sleep yields, so the listing is inside its retry window when the socket is bound.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     default_vm.listen_on_uds(&default_sock).await;
 
@@ -7158,13 +6496,9 @@ async fn ls_keeps_the_selected_vm_when_its_socket_appears_late() {
     assert_eq!(listed_names(&listings[1]), ["web"]);
 }
 
-/// The VMs a listing reaches past must not be waited on: a stopped VM's
-/// stale `ssh.sock` — the path a dead listener left behind — is "not
-/// running", one probe attempt with no retry and no warning, and a wedged
-/// one — the socket accepts, the daemon never speaks SSH — is bounded by the
-/// probe's short leash rather than the stacked connect, handshake and RPC
-/// deadlines that held a listing for ~72 s per wedged VM before the probe
-/// existed.
+/// A stopped VM's stale `ssh.sock` is "not running" after one probe attempt with no retry and no
+/// warning, and a wedged VM, whose socket accepts and never speaks SSH, is bounded by the probe's
+/// short leash.
 #[tokio::test]
 async fn ls_leashes_the_vms_it_did_not_select() {
     let state = tempfile::tempdir().expect("a temp minimal state dir");
@@ -7172,7 +6506,6 @@ async fn ls_leashes_the_vms_it_did_not_select() {
     std::fs::create_dir_all(host_dir.join("alpha")).expect("the wedged VM's dir");
     std::fs::create_dir_all(host_dir.join("beta")).expect("the stopped VM's dir");
 
-    // The selected VM, running, with its box.
     let default_sock =
         client::resolve_socket_path_named(Some(state.path()), true, paths::DEFAULT_VM_NAME)
             .expect("the default VM's socket path");
@@ -7180,8 +6513,7 @@ async fn ls_leashes_the_vms_it_did_not_select() {
     default_vm.listen_on_uds(&default_sock).await;
     create_box_on(&default_vm, "api").await;
 
-    // A wedged VM: the socket accepts and never speaks SSH — the shape a
-    // suspended microVM presents behind an always-accepting bridge.
+    // A wedged VM: the socket accepts and never speaks SSH.
     let wedged = tokio::net::UnixListener::bind(host_dir.join("alpha/ssh.sock"))
         .expect("the wedged VM's socket binds");
     tokio::spawn(async move {
@@ -7193,7 +6525,6 @@ async fn ls_leashes_the_vms_it_did_not_select() {
         }
     });
 
-    // A stopped VM: the listener died and left its socket path behind.
     let stale = std::os::unix::net::UnixListener::bind(host_dir.join("beta/ssh.sock"))
         .expect("the stopped VM's socket path binds");
     drop(stale);
@@ -7260,11 +6591,6 @@ async fn a_stopped_vm_does_not_hold_a_listing() {
     );
 }
 
-/// NET-058: a box name resolves to the VM that owns it with no global flag —
-/// across every VM's socket, since the selected VM's daemon has just said it
-/// does not know the name. The resolution covers the selected VM too (a
-/// caller that asks once gets one answer), refuses nothing but an ambiguous
-/// name, and stays out of the way of an explicit `--vm`.
 #[tokio::test]
 async fn box_name_resolves_vm_without_flag() {
     let (state, default_vm, alpha) = two_vms().await;
@@ -7288,16 +6614,12 @@ async fn box_name_resolves_vm_without_flag() {
         "the owning VM's socket, ready for the hand-off"
     );
 
-    // A box on the selected VM resolves to it: the resolution spans every
-    // VM's socket, so one ask has one answer wherever the box lives.
     let on_selected = attach::resolve_box_vm(&global, "api")
         .await
         .expect("resolving a name the default VM owns succeeds")
         .expect("'api' lives on the default VM");
     assert_eq!(on_selected.vm, "default");
 
-    // A name no VM owns resolves to nothing — the caller reports its own
-    // original error.
     assert!(
         attach::resolve_box_vm(&global, "no-such-box")
             .await
@@ -7305,8 +6627,6 @@ async fn box_name_resolves_vm_without_flag() {
             .is_none()
     );
 
-    // An explicit `--vm` pins where to look; the resolution must not override
-    // the operator's choice by looking elsewhere.
     let pinned = vm_globals(state.path(), Some("alpha".to_string()));
     assert!(
         attach::resolve_box_vm(&pinned, "web")
@@ -7316,8 +6636,6 @@ async fn box_name_resolves_vm_without_flag() {
         "a pinned run resolves nothing on its own"
     );
 
-    // Two VMs owning the same name is a tie the name cannot settle: refuse
-    // it, name both, and point at the flag that disambiguates.
     create_box_on(&alpha, "shared").await;
     create_box_on(&default_vm, "shared").await;
     let err = attach::resolve_box_vm(&global, "shared")
@@ -7334,12 +6652,6 @@ async fn box_name_resolves_vm_without_flag() {
     );
 }
 
-/// NET-058's attach half: `min session attach <box>` asks the selected VM's
-/// daemon first and, when that daemon does not know the name, falls through
-/// to the VM that owns it — the record *and* the socket the SSH hand-off runs
-/// over are the owning VM's, not the selected one's. The helper is driven
-/// directly, without the live session shell behind the hand-off: what the
-/// hand-off consumes is exactly what it returns.
 #[tokio::test]
 async fn attach_fall_through_hands_off_the_owning_vm() {
     let (state, default_vm, alpha) = two_vms().await;
@@ -7353,8 +6665,6 @@ async fn attach_fall_through_hands_off_the_owning_vm() {
         .await
         .expect("connect to the selected VM's daemon");
 
-    // A name only alpha knows: the selected VM's daemon has just said so, so
-    // the target is alpha's record over alpha's socket.
     let (record, handed_off) =
         resolve_attach_target_version_gated(&global, &mut client, selected.clone(), "web")
             .await
@@ -7370,7 +6680,6 @@ async fn attach_fall_through_hands_off_the_owning_vm() {
         "the hand-off runs over the owning VM's socket"
     );
 
-    // A name the selected VM itself knows never leaves it.
     let (on_selected, its_sock) =
         resolve_attach_target_version_gated(&global, &mut client, selected.clone(), "api")
             .await
@@ -7378,8 +6687,6 @@ async fn attach_fall_through_hands_off_the_owning_vm() {
     assert_eq!(on_selected.id, api);
     assert_eq!(its_sock, selected, "the selected VM's own socket");
 
-    // A name nothing owns reports the selected VM's own miss: it is the
-    // more useful of the two answers.
     let err = resolve_attach_target_version_gated(&global, &mut client, selected, "no-such-box")
         .await
         .expect_err("an unowned name is the selected VM's error");
@@ -7389,11 +6696,6 @@ async fn attach_fall_through_hands_off_the_owning_vm() {
     );
 }
 
-/// NET-058's exec half, and `session run` and `net forward` with it: the
-/// three go through the same resolution attach does, so a box activated with
-/// `--vm` is reached by name alone, over the owning VM's socket. Before this,
-/// `min ls` and attach found such a box and `min session exec` answered "No
-/// session found" (lab scenario 720).
 #[tokio::test]
 async fn exec_fall_through_hands_off_the_owning_vm() {
     let (state, default_vm, alpha) = two_vms().await;
@@ -7427,9 +6729,6 @@ async fn exec_fall_through_hands_off_the_owning_vm() {
     }
 }
 
-/// NET-058's forward half: `min net forward` on a box another VM holds polls
-/// that VM for its session, not the selected one. The selected VM does not
-/// hold the box, so a poll there closed the forward on its first tick.
 #[tokio::test]
 async fn forward_polls_owning_vm() {
     let (state, default_vm, alpha) = two_vms().await;
@@ -7453,7 +6752,6 @@ async fn forward_polls_owning_vm() {
         "the poll does not ask the selected VM"
     );
 
-    // A box on the selected VM keeps the selected VM's connection.
     let (client, selected) = selected_client(state.path()).await;
     let mut poll = cmd::poll_client_for(client, &selected, &selected)
         .await
@@ -7464,10 +6762,8 @@ async fn forward_polls_owning_vm() {
     assert!(listed.sessions.iter().any(|s| s.id == api));
 }
 
-/// The resolution path gets the same treatment as the listing: a stopped
-/// VM's stale `ssh.sock` is probed once — "not running", not a fault to retry
-/// for — so a name resolution across every VM costs the VMs that are up, not
-/// the stopped ones' retry windows.
+/// A stopped VM's stale `ssh.sock` is probed once, so a name resolution across every VM does not
+/// wait out the stopped VMs' retry windows.
 #[tokio::test]
 async fn a_stopped_vm_does_not_hold_a_box_name_resolution() {
     let state = tempfile::tempdir().expect("a temp minimal state dir");
@@ -7481,7 +6777,6 @@ async fn a_stopped_vm_does_not_hold_a_box_name_resolution() {
     default_vm.listen_on_uds(&default_sock).await;
     create_box_on(&default_vm, "api").await;
 
-    // The stopped VM: a dead listener's socket path, still enumerable.
     let stale = std::os::unix::net::UnixListener::bind(host_dir.join("beta/ssh.sock"))
         .expect("the stopped VM's socket path binds");
     drop(stale);
@@ -7502,24 +6797,8 @@ async fn a_stopped_vm_does_not_hold_a_box_name_resolution() {
     );
 }
 
-/// NET-058's ambiguous half, on the path attach itself runs: when the
-/// selected VM does not know the name and the fall-through finds it on two
-/// VMs, the attach must refuse rather than take the first VM that answers —
-/// an attach that lands in a project the operator did not choose is worse
-/// than one that asks. The refusal names every VM that knows the name and
-/// points at the flag that disambiguates, and it stops the hand-off: the
-/// resolution itself fails, so no record and no socket come back for ssh to
-/// run over.
-///
-/// The selected VM has to be a third VM that does *not* know the name — that
-/// is what sends attach through the fall-through. A name the selected VM
-/// knows is its fast path, never ambiguous, and an explicit `--vm` is the
-/// operator's own answer. The share this pins is the exposed verb's too: the
-/// resolution the two verbs share carries the refusal for both.
 #[tokio::test]
 async fn attach_refuses_a_box_name_two_vms_know() {
-    // Three VMs: the selected one, plus alpha and beta, which both own the
-    // ambiguous name.
     let state = tempfile::tempdir().expect("a temp minimal state dir for three VMs");
     let host_dir = state.path().join("providers/local-minvmd0");
     for vm in ["alpha", "beta"] {
@@ -7535,8 +6814,8 @@ async fn attach_refuses_a_box_name_two_vms_know() {
     let beta = minimald::test_harness::TestServer::new().await;
     beta.listen_on_uds(&host_dir.join("beta/ssh.sock")).await;
 
-    // The selected VM knows a box of its own — so the connection, and the
-    // version gate the lookup carries, are real — but not this name.
+    // The selected VM owns another box, so its connection and version gate are real. It does not
+    // know `shared`, so the attach goes through the fall-through.
     create_box_on(&selected_vm, "api").await;
     create_box_on(&alpha, "shared").await;
     create_box_on(&beta, "shared").await;
@@ -7568,30 +6847,10 @@ async fn attach_refuses_a_box_name_two_vms_know() {
     );
 }
 
-/// NET-059's report, and NET-025's: a proxy that is *not* where the recipes
-/// assume — a VM whose proposed host port the host already held, publishing on
-/// a host port of its own; a native daemon whose default was busy, asking the
-/// OS for a free one — must tell the operator the port it is reachable on, on
-/// the two surfaces the operator points a PAC file or an `HTTP(S)_PROXY`
-/// export at. A log line alone is not the report.
-///
-/// Both surfaces render the daemon's *reported* port, the one its
-/// `ListSessions`/`CreateSession` replies carry — which is what makes the walk
-/// visible client-side at all. The daemon-side half — a publication refused on
-/// the proposed port walking to the next rung, and that rung landing in the
-/// reported field the replies read — is pinned by
-/// `two_vms_hostnames_route_concurrently` in minimald, whose second VM's rung
-/// is the port this test puts in alpha's reply. Here the fact under test is the
-/// rendering: each VM's routing line names the VM and the real port, the two
-/// surfaces agree on the address, and the port the recipes assume appears
-/// nowhere on the walked VM.
 #[tokio::test]
 async fn walked_proxy_port_reported_at_start_and_in_ls() {
     use minimald_rpc::ListSessions;
 
-    // A real listing reply for the shape, so the lines render beside the facts
-    // they render beside in production; the proxy port is the only thing that
-    // differs per VM here.
     let server = minimald::test_harness::TestServer::new().await;
     let mut reply_client = server.connect().await;
     let reply = reply_client.call::<ListSessions>(&()).await;
@@ -7601,17 +6860,13 @@ async fn walked_proxy_port_reported_at_start_and_in_ls() {
         VmListing {
             vm: vm.to_owned(),
             resp,
-            // A synthetic listing: no VM host daemon sits behind it, so
-            // there is no control socket to read a state from — the shape
-            // this render is fed, same as a listing that read none.
+            // No VM host daemon sits behind this listing, so there is no control socket to read
+            // a state from.
             control_sock: None,
             running: true,
         }
     };
 
-    // The walked shape: the first VM holds the port the recipes name; the
-    // second's publication took the next rung — one stride up, the daemon's
-    // own walk when a host port is refused.
     const RECIPES_PORT: u16 = 7654;
     const NEXT_RUNG: u16 = RECIPES_PORT + 1_000;
     let listings = vec![
@@ -7619,9 +6874,6 @@ async fn walked_proxy_port_reported_at_start_and_in_ls() {
         listing_for("alpha", NEXT_RUNG),
     ];
 
-    // `min ls`: alpha's routing line names alpha and the port the host
-    // reaches it on — the real port, not the one the recipes assume. The
-    // surface verdict is not this test's fact, so none is fed.
     let mut out = Vec::new();
     format_ls_across_vms(&mut out, &listings, &[], &[]).expect("rendering the two-VM listing");
     let ls = String::from_utf8(out).expect("the listing is UTF-8");
@@ -7648,9 +6900,6 @@ async fn walked_proxy_port_reported_at_start_and_in_ls() {
         routing("default")
     );
 
-    // Session start: the one host line names the same port as the routing
-    // line's `via 127.0.0.1:<port>`, so the two surfaces agree on the
-    // address to point at (NET-026 on the activate surface).
     let start = crate::resolver::host_line(
         &crate::resolver::LiveSurface::Proxy,
         Some(NEXT_RUNG),
@@ -7670,8 +6919,6 @@ async fn walked_proxy_port_reported_at_start_and_in_ls() {
     );
 }
 
-/// Two listed sessions for the id-prefix tests: an unnamed `01a0fe9d…` and
-/// `a1b2c3d4…` named `web`.
 fn prefix_entries() -> Vec<minimald_rpc::ListSessionsEntry> {
     use boxes::BoxState::Active;
     vec![
@@ -7685,9 +6932,6 @@ fn prefix_entries() -> Vec<minimald_rpc::ListSessionsEntry> {
     ]
 }
 
-/// The short id `min ls` prints resolves as a unique id prefix, with or
-/// without dashes and in either case; a prefix nothing matches resolves to
-/// nothing, leaving the caller's "no session found".
 #[test]
 fn a_unique_id_prefix_resolves_to_its_session() {
     let entries = prefix_entries();
@@ -7701,9 +6945,6 @@ fn a_unique_id_prefix_resolves_to_its_session() {
     assert_eq!(match_id_prefix(&entries, "ffff").unwrap(), None);
 }
 
-/// A prefix several sessions share is refused, naming each candidate by its
-/// short id and its session name; one more character that tells them apart
-/// resolves.
 #[test]
 fn an_ambiguous_id_prefix_names_the_candidates() {
     use boxes::BoxState::Active;
@@ -7733,9 +6974,6 @@ fn an_ambiguous_id_prefix_names_the_candidates() {
     );
 }
 
-/// Candidates that share more than eight hex digits are cut only as far as
-/// needed to be told apart: each rendered id is distinct and exactly as long
-/// as the first differing digit.
 #[test]
 fn an_ambiguous_id_prefix_cuts_at_the_first_differing_digit() {
     use boxes::BoxState::Active;
@@ -7743,14 +6981,12 @@ fn an_ambiguous_id_prefix_cuts_at_the_first_differing_digit() {
         twin_entry("a1b2c3d4-e50f-78b1-9165-0809440f0052", None, None, Active),
         twin_entry("a1b2c3d4-e51f-78b1-9165-0809440f0052", None, None, Active),
     ];
-    // The two ids share their first ten hex digits; the eleventh diverges.
     let err = match_id_prefix(&entries, "a1b2c3d4e5").unwrap_err();
     assert!(err.downcast_ref::<AmbiguousIdPrefix>().is_some());
     assert_eq!(
         err.to_string(),
         "'a1b2c3d4e5' matches sessions a1b2c3d4e50…, a1b2c3d4e51…; use more characters"
     );
-    // Each rendered candidate resolves back to exactly its own session.
     assert_eq!(
         match_id_prefix(&entries, "a1b2c3d4e50").unwrap(),
         Some(entries[0].id)
@@ -7761,8 +6997,6 @@ fn an_ambiguous_id_prefix_cuts_at_the_first_differing_digit() {
     );
 }
 
-/// Only 4 to 32 hex digits (dashes allowed) are tried as a prefix: anything
-/// else stays a plain name, so a miss is the usual "no session found".
 #[test]
 fn a_non_hex_or_short_input_is_not_an_id_prefix() {
     let (max, over) = ("0".repeat(32), "0".repeat(33));
@@ -7779,8 +7013,6 @@ fn a_non_hex_or_short_input_is_not_an_id_prefix() {
     );
 }
 
-/// A session named with a string that is also another session's id prefix
-/// resolves by its name: an exact name wins over a prefix.
 #[test]
 fn an_exact_name_wins_over_an_id_prefix() {
     use boxes::BoxState::Active;
@@ -7797,10 +7029,9 @@ fn an_exact_name_wins_over_an_id_prefix() {
     );
 }
 
-/// A name resolves in any casing, matching how names are made unique: a
-/// session named `Beef-Cafe` is found by `beef-cafe` (and vice versa). The
-/// names are hex-shaped, because only those reach this match on a name miss,
-/// and a folded name wins over a session whose id starts with the same hex.
+/// A name resolves in any casing: a session named `Beef-Cafe` is found by `beef-cafe` and vice
+/// versa. The names are hex-shaped because only those reach this match on a name miss, and a
+/// folded name wins over a session whose id starts with the same hex.
 #[test]
 fn a_name_resolves_case_insensitively() {
     use boxes::BoxState::Active;
@@ -7823,10 +7054,6 @@ fn a_name_resolves_case_insensitively() {
     );
 }
 
-/// An exact name wins over a case-folded one, and a casing that folds to two
-/// sessions (case-only duplicates written before names were made unique
-/// under case folding) resolves to neither rather than picking one, nor
-/// falls through to a session whose id starts with that prefix.
 #[test]
 fn an_exact_name_wins_and_an_ambiguous_fold_resolves_to_none() {
     use boxes::BoxState::Active;
@@ -7854,7 +7081,6 @@ fn an_exact_name_wins_and_an_ambiguous_fold_resolves_to_none() {
         Some(entries[0].id)
     );
     assert_eq!(match_id_prefix(&entries, "BEEF-CAFE").unwrap(), None);
-    // The id prefix alone, with no name folding to it, still resolves.
     assert_eq!(
         match_id_prefix(&entries, "beefcafe").unwrap(),
         Some(entries[2].id)
@@ -7971,10 +7197,6 @@ mod mint_tests {
         }
     }
 
-    // BEP-072, BEP-011: a grant box's create request carries the root
-    // certificate the proxy published, beside each grant's sealed value. A
-    // grant box whose proxy publishes none is refused with a message that
-    // names `bep`, and a box with no grant carries no root.
     #[test]
     fn grant_box_create_request_carries_the_published_root_certificate() {
         use crate::cmd::{grant_root_certificate, hand_grants};
@@ -8008,9 +7230,6 @@ mod mint_tests {
         assert_eq!(request.config.sealed_deliveries.len(), 1);
         assert_eq!(request.config.sealed_deliveries[0].variable, "GH_TOKEN");
 
-        // An identity that an older `bep` published has no certificate, one
-        // with a broken certificate has none that the box can trust, and a
-        // certificate under another key is not the published root's.
         let foreign = ProxyKey::generate().unwrap().public().to_sec1_bytes();
         let foreign = bep::publish::certificate_pem(&certificate_der(&foreign));
         for root_certificate in [None, Some("not a certificate".to_string()), Some(foreign)] {
@@ -8030,7 +7249,6 @@ mod mint_tests {
         assert_eq!(refused.config.root_certificate, None);
         assert!(refused.config.sealed_deliveries.is_empty());
 
-        // A box with no GitHub grant carries no root.
         let mut plain = create_request();
         hand_grants(&mut plain, &[], &[], None).unwrap();
         assert_eq!(plain.config.root_certificate, None);
@@ -8109,11 +7327,6 @@ mod mint_tests {
         }
     }
 
-    // The acceptance of a task box's grant, mint half: the create request
-    // of `min task run ci`, whose task declares a brokered GitHub secret,
-    // registers with the VM host under a creation key and is minted as any
-    // grant box's request is. It carries the proxy's root certificate and a
-    // sealed GH_TOKEN, and the proxy holds the box.
     #[test]
     fn a_run_request_is_registered_and_minted_with_its_grant() {
         use minimal_client::box_registration::register_box_for_activation;
@@ -8148,8 +7361,6 @@ mod mint_tests {
             args: Vec::new(),
         };
         let mut request = super::task_create_request(project.path(), &run);
-        // As the activation sets them for a box with a GitHub grant and no
-        // written name.
         request.config.policy.credentialed_upstream = Some(boxes::CredentialedUpstream::default());
         request.config.name = None;
         request.fresh_instance = true;
@@ -8218,7 +7429,6 @@ mod mint_tests {
             );
             drop(registration);
 
-            // A removed run leaves no registration on the VM host.
             crate::task::release_task_box_holds(
                 crate::task::TaskBoxEnd::Remove,
                 Some(sock_path.clone()),
@@ -8234,8 +7444,6 @@ mod mint_tests {
         });
     }
 
-    // A run whose grant mint fails withdraws the row its registration under
-    // a creation key bought, as a session's activation does.
     #[test]
     fn a_run_whose_mint_fails_withdraws_its_registration() {
         use minimal_client::box_registration::register_box_for_activation;
@@ -8319,9 +7527,6 @@ mod mint_tests {
         });
     }
 
-    // BEP-005: the member is a sign-in reference under the client's key,
-    // with no token, the module's authorities, no injection form, and the
-    // root's validity end as its expiry.
     #[test]
     fn local_member_is_a_sign_in_reference_expiring_with_the_root() {
         let (sealing, identity) = proxy();
@@ -8344,11 +7549,9 @@ mod mint_tests {
         assert_eq!(minted.len(), 1);
         assert_eq!(minted[0].grant, "GH_TOKEN");
         assert_eq!(minted[0].expiry, ROOT_END);
-        // The sealed value carries no token, in any part.
         assert!(!minted[0].sealed.contains("ghu_"));
         assert!(!minted[0].sealed.contains("ghr_"));
 
-        // The value opens for this box on the proxy that publishes the key.
         let node = sealing.public().kid();
         let opened = bep::seal::open(
             &sealing,
@@ -8372,7 +7575,6 @@ mod mint_tests {
         assert_eq!(opened.member.breadth, Breadth::Full);
         assert_eq!(opened.member.exp, Some(ROOT_END));
 
-        // The handle verifies under the client key the mint registered.
         let registered = served.clients.read().unwrap().clone();
         assert!(registered.contains(&key.kid()));
         let claims = bep::handle::verify(&opened.member.jws, &registered).unwrap();
@@ -8388,14 +7590,10 @@ mod mint_tests {
         assert_eq!(claims.jti.len(), 32);
         assert!(!opened.member.jws.contains("ghu_"));
 
-        // A handle signed under a key the proxy never registered does not
-        // verify.
         let other = bep::handle::ClientKeys::new();
         assert!(bep::handle::verify(&opened.member.jws, &other).is_err());
     }
 
-    // BEP-005: an identity with no root validity end mints nothing, and
-    // registers nothing.
     #[test]
     fn an_identity_with_no_root_validity_mints_nothing() {
         let (_, identity) = proxy();
@@ -8419,8 +7617,6 @@ mod mint_tests {
         assert!(served.boxes.get(BOX_HEX).is_none());
     }
 
-    // BEP-003: the proxy holds the box's declared egress and its stance
-    // after the mint. With no sign-in held, nothing is registered.
     #[test]
     fn grant_box_registers_its_declared_egress_with_the_proxy() {
         let (_, identity) = proxy();
@@ -8454,8 +7650,6 @@ mod mint_tests {
         );
         assert_eq!(held.stance, Stance::HostIp);
 
-        // With no sign-in held the creation fails with the defined error's
-        // text, and the proxy gets no registration.
         let other = "0192f0c17a2b7c3d8e4fa0b1c2d3e4f6";
         let err = mint_and_register(
             &MemoryKeychain::default(),
@@ -8474,8 +7668,6 @@ mod mint_tests {
         assert!(err.to_string().contains("Run `min auth login`"), "{err}");
         assert!(served.boxes.get(other).is_none());
 
-        // A box registration the proxy refuses leaves no client key
-        // registered.
         let refused_key = ClientKey::generate().unwrap();
         let err = mint_and_register(
             &signed_in(),
@@ -8495,14 +7687,11 @@ mod mint_tests {
         assert!(served.boxes.get(other).is_none());
         assert!(!served.clients.read().unwrap().contains(&refused_key.kid()));
 
-        // Nothing answers on a socket no proxy serves.
         let gone = served.path.with_file_name("none.sock");
         let err = ControlClient::connect(&gone).err().unwrap();
         assert!(matches!(err, MintError::NotRunning { .. }), "{err}");
     }
 
-    // BEP-003: a creation that fails after the mint leaves no declared
-    // egress at the proxy. A creation that finishes keeps it.
     #[test]
     fn grant_box_registers_its_declared_egress_with_the_proxy_until_the_creation_fails() {
         use crate::mint::ProxyRegistration;
@@ -8525,14 +7714,11 @@ mod mint_tests {
             .unwrap();
         };
 
-        // A failed creation drops its registration, and the proxy forgets
-        // the box.
         mint(BOX_HEX);
         assert!(served.boxes.get(BOX_HEX).is_some());
         drop(ProxyRegistration::new(served.path.clone(), BOX_HEX).unwrap());
         assert!(served.boxes.get(BOX_HEX).is_none());
 
-        // A finished creation keeps its registration.
         let kept = "0192f0c17a2b7c3d8e4fa0b1c2d3e4f7";
         mint(kept);
         ProxyRegistration::new(served.path.clone(), kept)
@@ -8549,15 +7735,10 @@ mod mint_tests {
         drop(runtime);
         assert!(served.boxes.get(kept).is_none());
 
-        // A drop with no proxy to tell does not panic.
         let gone = served.path.with_file_name("none.sock");
         drop(ProxyRegistration::new(gone, kept).unwrap());
     }
 
-    // BEP-067, BEP-043: a mint appends one `mint` record per member, and a
-    // live box's destroy appends one `revocation` record, to the one audit
-    // log, through the proxy's control socket. The records chain, and the
-    // revocation is in force for the box id alone.
     #[test]
     fn mint_and_destroy_append_audit_records() {
         use bep::audit::{AuditLog, Kind, LogReader, Outcome, line_hash, segment_name};
@@ -8616,23 +7797,18 @@ mod mint_tests {
         }
         assert!(revocations.read().unwrap().is_empty());
 
-        // The destroy of the live box, as `minvmd` sends it: the revocation,
-        // then the forget. The hyphenated id names the same box.
         client.revoke_box(BOX_ID).unwrap();
         client.forget_box(BOX_ID).unwrap();
-        // A second revocation of the box records nothing new.
         client.revoke_box(BOX_HEX).unwrap();
         let revoked = reader.read_new().unwrap().entries;
         assert_eq!(revoked.len(), 1, "one revocation record: {revoked:?}");
         assert_eq!(revoked[0].record.kind, Kind::Revocation);
         assert_eq!(revoked[0].record.subject, BOX_HEX);
         assert_eq!(revoked[0].record.identifier, bep::audit::NONE);
-        // One chain: the revocation follows the client's mints.
         assert_eq!(revoked[0].record.previous_hash, line_hash(&mints[1].line));
         assert_eq!(mints[1].record.previous_hash, line_hash(&mints[0].line));
         assert_eq!(revocations.read().unwrap().as_slice(), [BOX_HEX.to_owned()]);
 
-        // A request with no box id is refused, and records nothing.
         assert!(client.revoke_box("web").is_err());
         assert!(client.record_mint(BOX_HEX, " ").is_err());
         assert!(reader.read_new().unwrap().entries.is_empty());
@@ -8660,7 +7836,6 @@ mod mint_tests {
                     return;
                 };
                 served_ops.lock().unwrap().push("connect".to_owned());
-                // The proxy serves each connection on its own task.
                 let (clients, served_boxes, served_ops) = (
                     Arc::clone(&clients),
                     Arc::clone(&served_boxes),
@@ -8715,9 +7890,6 @@ mod mint_tests {
         (dir, path, boxes, ops)
     }
 
-    // BEP-063: a client key the proxy refuses leaves no box registered
-    // either. The box is registered first and forgotten again, over a new
-    // connection.
     #[test]
     fn a_refused_client_key_forgets_the_box_again() {
         let (_, identity) = proxy();
@@ -8811,9 +7983,6 @@ mod mint_tests {
         (dir, path, boxes, ops)
     }
 
-    // BEP-003: a registration whose reply fails can still leave the box
-    // stored at the proxy. The mint forgets it again over a new connection,
-    // and registers no client key.
     #[test]
     fn a_failed_box_reply_forgets_the_box_again() {
         let (_, identity) = proxy();
@@ -8850,9 +8019,6 @@ mod mint_tests {
             .unwrap_or_else(|| panic!("not a refused box spec: {err}"))
     }
 
-    // D3572: a control socket that a stopped `bep serve` left behind is no
-    // proxy. The refusal at creation and the mint at activation both name
-    // bep.log, its last error line, and the restart step.
     #[test]
     fn a_stale_control_socket_names_the_proxy_log() {
         use boxes::core::bep::ProxyAbsence;
@@ -8863,8 +8029,6 @@ mod mint_tests {
         let log = dir.path().join("bep.log");
         std::fs::write(&identity, "{}").unwrap();
         std::fs::write(&binary, "").unwrap();
-        // A `bep serve` that stopped leaves its socket file, and nothing
-        // answers on it.
         drop(std::os::unix::net::UnixListener::bind(&control).unwrap());
         assert!(control.exists());
         assert!(!crate::cmd::proxy_present(Some(&identity), Some(&control)));
@@ -8928,8 +8092,6 @@ mod mint_tests {
             )
         );
 
-        // The mint at activation: the refused connection names the same
-        // log, error line and restart step.
         let err = ControlClient::connect(&control)
             .err()
             .expect("nothing answers on a stale socket")
@@ -8952,7 +8114,6 @@ mod mint_tests {
             "{text}"
         );
 
-        // A line that is no log record is what `bep` printed as it stopped.
         std::fs::write(
             &log,
             "bep did not start, because it did not find your home directory.\n",
@@ -8962,8 +8123,6 @@ mod mint_tests {
             crate::mint::last_error_line(&log, None).as_deref(),
             Some("bep did not start, because it did not find your home directory.")
         );
-        // The log keeps earlier runs. An error that a later record follows
-        // did not stop the proxy, and is not quoted.
         std::fs::write(
             &log,
             "2026-11-19T09:00:00Z ERROR bep::serve: an old failure\n\
@@ -8971,8 +8130,6 @@ mod mint_tests {
         )
         .unwrap();
         assert_eq!(crate::mint::last_error_line(&log, None), None);
-        // Lines with no level after a record: the first one is quoted, not
-        // the tail of a backtrace.
         std::fs::write(
             &log,
             "2026-11-19T10:00:00Z  INFO bep::serve: listening\n\
@@ -8984,8 +8141,6 @@ mod mint_tests {
             crate::mint::last_error_line(&log, None).as_deref(),
             Some("bep stopped serving: the listener closed")
         );
-        // An ERROR record takes the lines with no level after it as part
-        // of it, so a multi-line error is quoted whole.
         std::fs::write(
             &log,
             "2026-11-19T10:00:00Z ERROR bep::serve: the TPM key was not read\n\
@@ -9000,8 +8155,6 @@ mod mint_tests {
                  at crates/bep/src/tpm.rs:10"
             )
         );
-        // Only the run that left the socket counts. An ERROR from an earlier
-        // run, followed by INFO lines from a later start, is not quoted.
         std::fs::write(
             &log,
             format!(
@@ -9014,8 +8167,6 @@ mod mint_tests {
         )
         .unwrap();
         assert_eq!(crate::mint::last_error_line(&log, Some(&control)), None);
-        // An ERROR from an earlier run that ends the log, with nothing from
-        // this run after it, is not quoted either.
         std::fs::write(
             &log,
             format!(
@@ -9030,8 +8181,6 @@ mod mint_tests {
             Some("bep::serve: an earlier run's failure caused by: an old cause"),
             "with no socket the start is not known"
         );
-        // With no log file, the text names no log and still gives the
-        // restart step.
         let text = ControlClient::connect(&control)
             .err()
             .unwrap()
@@ -9044,10 +8193,6 @@ mod mint_tests {
         );
     }
 
-    // Gatehouse §6.2: where no node-local proxy exists, a GitHub grant is
-    // refused with `gatehouse_unenrolled_node` and exit 5, even with a
-    // sign-in held. `github_sign_in_required` is only for a host that has a
-    // proxy.
     #[test]
     fn a_grant_box_with_no_proxy_is_refused_as_an_unenrolled_node() {
         use boxes::core::bep::ProxyAbsence;
@@ -9059,7 +8204,6 @@ mod mint_tests {
         assert!(!crate::cmd::proxy_present(Some(&identity), Some(&control)));
         assert!(!crate::cmd::proxy_present(None, None));
 
-        // No `bep` program: the proxy is not installed.
         let absence = crate::cmd::proxy_absence(
             Some(&identity),
             Some(&control),
@@ -9099,7 +8243,6 @@ mod mint_tests {
                 binary.display()
             )
         );
-        // No path resolved for the program: the text names none.
         let err = crate::cmd::check_github_grants(
             &github_secrets(),
             crate::cmd::proxy_absence(
@@ -9120,8 +8263,6 @@ mod mint_tests {
              minimal.toml."
         );
 
-        // A relative MINVMD_BEP_BIN: the text names the variable and its
-        // value, not a missing program.
         let absence = crate::cmd::proxy_absence(
             Some(&identity),
             Some(&control),
@@ -9152,8 +8293,6 @@ mod mint_tests {
              minimal.toml."
         );
 
-        // A `bep` program that published nothing: installed, and not
-        // answering. With no log file written, the text names no log.
         std::fs::write(&binary, "").unwrap();
         let absence = crate::cmd::proxy_absence(
             Some(&identity),
@@ -9189,7 +8328,6 @@ mod mint_tests {
                 binary.display()
             )
         );
-        // With the log file written, the text names it.
         std::fs::write(&log, "").unwrap();
         let absence = crate::cmd::proxy_absence(
             Some(&identity),
@@ -9226,7 +8364,6 @@ mod mint_tests {
                 log.display()
             )
         );
-        // With no sign-in held either, the missing proxy is what is refused.
         let err = crate::cmd::check_github_grants(
             &github_secrets(),
             Some(ProxyAbsence::NotInstalled { path: None }),
@@ -9239,8 +8376,6 @@ mod mint_tests {
             Some(boxes::core::bep::GATEHOUSE_UNENROLLED_NODE)
         );
 
-        // With a proxy, no sign-in held is refused with its own error. The
-        // proxy is one that answers on its control socket.
         std::fs::write(&identity, "{}").unwrap();
         let _listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
         assert!(crate::cmd::proxy_present(Some(&identity), Some(&control)));
@@ -9261,8 +8396,6 @@ mod mint_tests {
             Some(boxes::core::bep::GITHUB_SIGN_IN_REQUIRED)
         );
         assert_eq!(refused.exit_code(), 3);
-        // With a proxy and a sign-in, the grants pass. A box with no GitHub
-        // grant is never refused.
         assert_eq!(
             crate::cmd::check_github_grants(
                 &github_secrets(),
@@ -9285,9 +8418,6 @@ mod mint_tests {
         );
     }
 
-    // Gatehouse §6.2: a grant box with no box id or no stance is refused
-    // with `gatehouse_unenrolled_node`, and does not start with a grant that
-    // resolves to nothing.
     #[test]
     fn a_grant_box_with_no_box_id_or_stance_is_refused_as_an_unenrolled_node() {
         let grants = vec!["GH_TOKEN".to_owned()];
@@ -9308,16 +8438,11 @@ mod mint_tests {
                 .unwrap(),
             Some((BOX_ID.to_owned(), Stance::HostIp))
         );
-        // A box with no GitHub grant needs neither.
         assert_eq!(
             crate::cmd::grant_box_facts(&[], None, boxes::NetworkMode::NoNet).unwrap(),
             None
         );
     }
-    // BEP-042: un-enrolled, `min box audit <box-id>` reads the records that
-    // `bep serve` wrote for the box over the proxy's control socket. The
-    // box is in no listing, as after a reap. The command is given the
-    // socket only, never the log's directory, so it opens no log file.
     #[test]
     fn box_audit_reads_over_the_proxy_socket() {
         use bep::audit::{AuditLog, Rotation};
@@ -9346,7 +8471,6 @@ mod mint_tests {
             .unwrap();
         runtime.spawn(control.run());
 
-        // The proxy writes the records, as at the box's mints.
         let mut client = ControlClient::connect(&path).unwrap();
         client.record_mint(BOX_HEX, "github:one").unwrap();
         client.record_mint(OTHER_HEX, "github:other").unwrap();
@@ -9376,7 +8500,6 @@ mod mint_tests {
         assert!(lines[1].contains("github:two"), "{out}");
         assert!(!out.contains("github:other"), "{out}");
 
-        // -o jsonl gives the proxy's lines as its log holds them.
         let (out, _) = read(Some(BoxAuditOutputFormat::Jsonl));
         let segments = bep::audit::segments(&audit).unwrap();
         let on_disk: String = segments
@@ -9389,7 +8512,6 @@ mod mint_tests {
             .collect();
         assert_eq!(out.lines().collect::<Vec<_>>(), expected);
 
-        // With the proxy gone, the command says so and reads no file.
         drop(runtime);
         let args = BoxAuditArgs {
             target: Some(BOX_ID.to_owned()),
@@ -9410,14 +8532,6 @@ mod mint_tests {
     }
 }
 
-/// BEP-070: on a host that is not enrolled, each box creation gets a box id
-/// that the host-side creator mints outside the VM: a UUIDv7 whose timestamp
-/// comes from the clock and whose random fields come from the OS CSPRNG.
-/// The test drives the CLI's own registration against the real VM host
-/// tables and control server, and creates the box again and again under one
-/// name. Each creation gets a new id. The CLI presents no id, so the id the
-/// reply returns is the one the host's row holds. A friendly name is an
-/// alias, so a re-created box never inherits the id of its predecessor.
 #[tokio::test]
 async fn box_id_is_a_csprng_uuidv7_per_creation() {
     use minimal_client::box_registration::{register_box_for_activation, withdraw_box_row};
@@ -9487,8 +8601,6 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
             .expect("the reply returns the id the host minted for this creation");
         let bytes = id.to_bytes();
 
-        // The host minted it: the row and the attachment that the
-        // registration published hold the id that the reply returned.
         let row = registry
             .table()
             .by_source(registered.addresses.switch_address.octets())
@@ -9507,7 +8619,6 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
             "creation {creation}: the CLI holds the id the host's attachment holds"
         );
 
-        // A UUIDv7: version 7 and the RFC 9562 variant.
         assert_eq!(
             bytes[6] >> 4,
             7,
@@ -9546,15 +8657,13 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
         );
     }
 
-    // One id per creation: no id returns under the name it was minted for.
     let distinct: std::collections::BTreeSet<[u8; 16]> = ids.iter().copied().collect();
     assert_eq!(
         distinct.len(),
         CREATIONS,
         "each creation under one name gets an id of its own, got {ids:02x?}"
     );
-    // The ids sort in creation order: each mint takes a later millisecond
-    // than the one before it.
+    // Each mint takes a later millisecond than the one before it.
     assert!(
         ids.windows(2).all(|pair| pair[0] < pair[1]),
         "the ids sort in creation order, got {ids:02x?}"
@@ -9600,17 +8709,10 @@ async fn box_id_is_a_csprng_uuidv7_per_creation() {
     );
 }
 
-/// BEP-070: a minted box id that a retained record already names refuses
-/// the creation. This test proves the CLI half only: when the host refuses
-/// a registration for a colliding id, the CLI refuses the creation. It does
-/// not prove that the host detects a collision. The host half — the
-/// registry refuses the colliding mint before it spends an address — is
-/// `minvmd`'s `colliding_box_id_refused`, which the spec names as a second
-/// verify line. A real mint does not collide, and no public door fixes the
-/// id the host mints. So this test stands in for the host on the control
-/// socket and answers the CLI's registration with the exact refusal the
-/// host sends for a collision. The activation fails with the refusal, which
-/// names the colliding id, and no box id comes back.
+/// Pins the CLI half only: when the host refuses a registration for a colliding id, the CLI refuses
+/// the creation. The host half is `minvmd`'s `colliding_box_id_refused`. A real mint does not
+/// collide, so this test answers the registration on the control socket with the host's collision
+/// refusal.
 #[tokio::test]
 async fn colliding_box_id_refuses_creation() {
     use minimal_client::box_registration::register_box_for_activation;
@@ -9627,8 +8729,6 @@ async fn colliding_box_id_refuses_creation() {
     std::fs::create_dir_all(&host_dir).unwrap();
     let listener = tokio::net::UnixListener::bind(host_dir.join("control.sock")).unwrap();
 
-    // The id a retained record already holds, and the refusal the host's
-    // control server replies with when a mint lands on it.
     let held = minvmd::bep_attach::mint_box_id();
     let refusal = minvmd::box_registry::AllocationError::CollidingBoxId { id: held }.to_string();
     let held_text = minimald_rpc::BoxId::from_bytes(held).to_string();
@@ -9810,12 +8910,6 @@ fn ls_shows_box_loopback_address_names_row_follows_any_fallback_box() {
     );
 }
 
-/// T110, NET-146: the EGRESS cell `min box list` prints for a box (and so
-/// `min ls`) is the posture `min session policy` prints for the same box, in
-/// the same words: the named
-/// verdict, `declared rules` for a section listed as rows, and the per-box
-/// enforcement note for a host-address box this host cannot decide per
-/// box.
 #[test]
 fn box_list_egress_matches_session_policy() {
     use boxes::{EffectiveEgress, EgressPolicy, HostIpEnforcement, NetworkMode};
@@ -9880,7 +8974,6 @@ fn box_list_egress_matches_session_policy() {
         })
         .collect();
     let mut out = Vec::new();
-    // The wide view shows every box's posture (gominimal/minimal#4006).
     cmd::render_box_list(&mut out, &listed, false, cmd::BoxListView::Wide, None)
         .expect("rendering the listing");
     let table = String::from_utf8(out).expect("the listing is UTF-8");
@@ -9991,15 +9084,11 @@ async fn selected_client(state: &std::path::Path) -> (client::Client, std::path:
     (client, selected)
 }
 
-/// NET-058: a box name no running VM holds, on a host with two VMs, is
-/// refused with the flag that names a box on another VM, shown on the
-/// command the user ran.
 #[tokio::test]
 async fn unknown_box_names_vm_flag() {
     let (state, _default_vm, _alpha) = two_vms().await;
     let global = vm_globals(state.path(), None);
 
-    // The hand-off verbs name the flag, on their own command.
     let (mut client, sock) = selected_client(state.path()).await;
     let err = cmd::resolve_named_box_version_gated(
         &global,
@@ -10018,10 +9107,6 @@ async fn unknown_box_names_vm_flag() {
     );
 }
 
-/// NET-152: a box only a stopped VM holds is named with that VM and the
-/// command that starts it, on every verb that resolves a box by name. A
-/// running VM's box of the same name and the stopped VM's record are an
-/// ambiguity that names both VMs.
 #[tokio::test]
 async fn box_on_stopped_vm_names_start_command() {
     let (state, default_vm) = running_default_vm().await;
@@ -10037,17 +9122,12 @@ async fn box_on_stopped_vm_names_start_command() {
         .expect_err("a box on a stopped VM is refused");
     assert_eq!(format!("error: {err:#}"), format!("error: {expected}"));
 
-    // The attach path itself: the selected VM's miss falls through to the
-    // stopped VM's records.
     let (mut client, sock) = selected_client(state.path()).await;
     let err = resolve_attach_target_version_gated(&global, &mut client, sock, "beta")
         .await
         .expect_err("attach refuses a box on a stopped VM");
     assert_eq!(err.to_string(), expected);
 
-    // A name a running VM owns and a stopped VM's records hold is ambiguous,
-    // though the running box is active: the error lists both VMs, marks the
-    // stopped one, and names --vm.
     stopped_vm_with_boxes(state.path(), "gamma", &[("api", boxes::SessionId::mint())]);
     let err = attach::resolve_box_vm(&global, "api")
         .await
@@ -10059,9 +9139,6 @@ async fn box_on_stopped_vm_names_start_command() {
     );
     assert!(err.downcast_ref::<cmd::AmbiguousBoxName>().is_some());
 
-    // A stopped record on the running VM and a stopped VM that holds the
-    // name are ambiguous: the error lists both VMs, marks the stopped one,
-    // and names --vm.
     let web = create_box_on(&default_vm, "web").await;
     stopped_vm_with_boxes(state.path(), "zeta", &[("web", boxes::SessionId::mint())]);
     let mut rpc = default_vm.connect().await;
@@ -10085,9 +9162,6 @@ async fn box_on_stopped_vm_names_start_command() {
     );
     assert!(err.downcast_ref::<cmd::AmbiguousBoxName>().is_some());
 
-    // A name wins over an id prefix across VMs, as on one daemon: a running
-    // box named 'cafe' resolves though a stopped VM holds a box whose id
-    // starts with 'cafe'.
     create_box_on(&default_vm, "cafe").await;
     let mut cafe_id = [0x11; 16];
     cafe_id[0] = 0xca;
@@ -10105,9 +9179,6 @@ async fn box_on_stopped_vm_names_start_command() {
     assert_eq!(resolved.record.name.as_deref(), Some("cafe"));
 }
 
-/// NET-058: a name the selected VM holds is ambiguous when a second running
-/// VM holds it too. `min session attach` refuses it, names both VMs and
-/// `--vm`, and does not act on the selected VM's box.
 #[tokio::test]
 async fn box_name_resolves_vm_without_flag_refuses_a_name_two_vms_hold() {
     let (state, default_vm, alpha) = two_vms().await;
@@ -10124,7 +9195,6 @@ async fn box_name_resolves_vm_without_flag_refuses_a_name_two_vms_hold() {
     assert_eq!(err.to_string(), expected);
     assert!(err.downcast_ref::<cmd::AmbiguousBoxName>().is_some());
 
-    // The selected VM's box is still there: nothing acted on it.
     let (mut client, _) = selected_client(state.path()).await;
     let record = cmd::resolve_session_version_gated(&mut client, "shared")
         .await
@@ -10132,14 +9202,6 @@ async fn box_name_resolves_vm_without_flag_refuses_a_name_two_vms_hold() {
     assert_eq!(record.id, shared);
 }
 
-/// BCLI-002, NET-058: a box verb that names a box on a stopped VM is refused
-/// with the VM's name and the command that starts it, and exits 4. The box
-/// is found by its name, its id and its `provider/host/name`. A name that a
-/// running VM's box and a stopped VM's records both hold is ambiguous, in
-/// any state, and exits 2; its `provider/host/name` finds the
-/// running box.
-/// `min box spec` refuses the box on the stopped VM as `min box show` does,
-/// and a name that no VM holds is not found.
 #[tokio::test]
 async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
     let (state, default_vm) = running_default_vm().await;
@@ -10178,8 +9240,6 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
         assert_eq!(refusal.code(), "not_found", "{address}");
     }
 
-    // A running VM's box and a stopped VM's record of the same name are
-    // ambiguous, and the qualified address finds the running box.
     let err = cmd::resolve_box_on_local_hosts(&global, "api", "box show")
         .await
         .expect_err("two hosts hold 'api'");
@@ -10198,9 +9258,7 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
     assert_eq!(resolved.box_id, api);
     assert!(resolved.host.selected, "{}", resolved.host.host);
 
-    // A type noun is `min box` filtered to its type. The stopped VM's
-    // record carries no type, so the session noun sees both boxes: the
-    // name is ambiguous, and the qualified address finds the running box.
+    // The stopped VM's record carries no type, so the session noun sees both boxes.
     let err = cmd::resolve_box_of_type(
         local_hosts(&global).expect("the local hosts"),
         "api",
@@ -10227,8 +9285,6 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
     .expect("the qualified address resolves under the type noun");
     assert_eq!(resolved.box_id, api);
 
-    // `min box spec` resolves through the same lookup, so it refuses the box
-    // on the stopped VM the same way.
     let err = box_spec_text(&global, &["min", "box", "spec", "beta"])
         .await
         .expect_err("box spec refuses a box on a stopped VM");
@@ -10242,9 +9298,6 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
         "Start it with: min --vm alpha session attach beta"
     );
 
-    // A name that a running VM holds only as a box that is not running, and
-    // that a stopped VM's records also hold, is ambiguous across the two
-    // hosts: the refusal exits 2 and lists both boxes with their states.
     let web = create_box_on(&default_vm, "web").await;
     cmd::stop_box_on_hosts(
         local_hosts(&global).expect("the local hosts"),
@@ -10293,7 +9346,6 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
         "{text}"
     );
 
-    // A name that no VM holds is not found.
     let err = cmd::resolve_box_on_local_hosts(&global, "nobody", "box show")
         .await
         .expect_err("an unknown name is not found");
@@ -10305,10 +9357,6 @@ async fn box_verb_on_stopped_vm_box_refuses_with_start_hint() {
     );
 }
 
-/// BCLI-002, NET-058: every `min box` verb that takes a box, and the
-/// `min session stop|rm|logs` type-noun forms, refuse a box on a stopped VM
-/// with the VM's name and the command that starts it, and exit 4. None of
-/// them answers such a box as not found.
 #[tokio::test]
 async fn every_box_verb_refuses_box_on_stopped_vm() {
     let (state, _default_vm) = running_default_vm().await;
@@ -10429,11 +9477,6 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
 }
 
-/// NET-152 (Karl's ruling B on gominimal/minimal#3937): `min box list
-/// --all` lists a stopped VM's boxes from its persisted records, each
-/// `stopped` on that VM's host, beside the running VM's boxes. A listing
-/// scoped to one project leaves them out, since the records hold no
-/// project root, and no host-unreachable line prints for a stopped VM.
 #[tokio::test]
 async fn box_list_lists_boxes_on_stopped_vm() {
     let (state, default_vm) = running_default_vm().await;
@@ -10480,11 +9523,6 @@ async fn box_list_lists_boxes_on_stopped_vm() {
     );
 }
 
-/// NET-152: a host-address box that exited before its VM stopped
-/// is still listed by `min box list --all`, `stopped` on that VM's host.
-/// The VM host daemon's own registry writes the stopped VM's state dir: the
-/// activation held the box's name, the box's exit sent the host nothing,
-/// and its hold is not what keeps it listed.
 #[tokio::test]
 async fn box_list_lists_exited_box_on_stopped_vm() {
     let (state, _default_vm) = running_default_vm().await;
@@ -10526,17 +9564,12 @@ async fn box_list_lists_exited_box_on_stopped_vm() {
     assert!(row.contains("  alpha.local-minvmd0  "), "{row}");
 }
 
-/// NET-152: the listing `min ls` reads for its header takes a stopped VM's
-/// boxes from its persisted records, each `stopped`, and a stopped VM with
-/// no box adds no listing. Its table is `min box list --all`'s, which
-/// `box_list_lists_boxes_on_stopped_vm` covers.
 #[tokio::test]
 async fn ls_lists_boxes_on_stopped_vm() {
     let (state, default_vm) = running_default_vm().await;
     create_box_on(&default_vm, "api").await;
     let beta = boxes::SessionId::mint();
     stopped_vm_with_boxes(state.path(), "alpha", &[("beta", beta)]);
-    // A stopped VM with no boxes adds no listing.
     stopped_vm_with_boxes(state.path(), "empty", &[]);
     let global = vm_globals(state.path(), None);
 
@@ -10557,11 +9590,6 @@ async fn ls_lists_boxes_on_stopped_vm() {
     );
 }
 
-/// NET-152: an attach that fails once the relay holds the terminal ends
-/// `min session attach` with an error that `main` prints after the attach
-/// returns. By then the relay put the attach-start termios back and the
-/// unwind codes are on the terminal, so the error prints after them and
-/// stays on screen. A relay that never took the terminal writes nothing.
 #[test]
 fn attach_error_printed_after_terminal_restore() {
     use std::cell::RefCell;
@@ -10592,7 +9620,6 @@ fn attach_error_printed_after_terminal_restore() {
         screen.0.borrow().ends_with(b"\x1b[?1004l"),
         "the unwind is on the terminal before the attach returns"
     );
-    // What main prints for the error, on the same terminal.
     let printed = format!("error: {err:#}\n");
     std::io::Write::write_all(&mut screen.clone(), printed.as_bytes()).expect("print");
     let seen = screen.0.borrow().clone();
@@ -10607,7 +9634,6 @@ fn attach_error_printed_after_terminal_restore() {
     );
     assert_eq!(at + printed.len(), seen.len(), "nothing writes after it");
 
-    // A relay that never took the terminal never changed it.
     let untouched = Screen::default();
     interactive_attach(
         std::process::Command::new("ssh"),
@@ -10624,10 +9650,6 @@ fn attach_error_printed_after_terminal_restore() {
         "no unwind for a terminal the attach never took"
     );
 
-    // A relay that took the terminal and then failed to start ssh's session
-    // on it (ssh does not spawn) never let the session reach the terminal.
-    // The relay drops its suspend hook unrun, so the failure is marked, and
-    // the guard writes nothing. The error prints as the relay wrote it.
     let not_started = Screen::default();
     let err = interactive_attach(
         std::process::Command::new("ssh"),
@@ -10654,16 +9676,8 @@ fn attach_error_printed_after_terminal_restore() {
     );
 }
 
-/// An attach that the daemon refuses ends with the exit status the daemon
-/// sends with the refusal, not ssh's 255. So the terminal guard writes no
-/// blind unwind, and its cursor restore cannot move the cursor back over
-/// the refusal line. The line stays the last thing on the screen.
-///
-/// This pins the client half. The daemon half, the exit status sent before
-/// the close, is `attach_refusal_sends_an_exit_status_before_the_close` in
-/// minimald. The last part shows what that status prevents: a refusal that
-/// ends with 255, as it did before the daemon sent a status, gets the blind
-/// unwind written after it.
+/// An attach the daemon refuses ends with the exit status the daemon sends, not ssh's 255, so the
+/// terminal guard writes no blind unwind that could move the cursor back over the refusal line.
 #[test]
 fn attach_error_stays_on_screen_after_the_unwind() {
     use std::cell::RefCell;
@@ -10735,9 +9749,6 @@ fn attach_error_stays_on_screen_after_the_unwind() {
     );
 }
 
-/// NET-154: the HOSTNAME PROXY row names every host port the VM's proxy
-/// serves on, the preferred first. One served port prints the row it always
-/// did.
 #[tokio::test]
 async fn ls_reports_every_proxy_port() {
     let mut resp = listing_of(&[("web", None, None)]);
@@ -10762,13 +9773,11 @@ async fn ls_reports_every_proxy_port() {
             .collect::<Vec<_>>()
     };
 
-    // One port: the row as it always was, read or not.
     let one = "HOSTNAME PROXY:  listening on 127.0.0.1:65264 as the HTTP proxy for \
                <box>.min.internal names";
     assert_eq!(proxy_rows(&render(&[65264])), vec![one]);
     assert_eq!(proxy_rows(&render(&[])), vec![one]);
 
-    // Both ports serve: one row names both, the preferred first.
     assert_eq!(
         proxy_rows(&render(&[7654, 65264])),
         vec![
@@ -10777,7 +9786,6 @@ async fn ls_reports_every_proxy_port() {
         ]
     );
 
-    // Two VMs: each VM's row names its own ports.
     let listing = |vm: &str, port: u16| cmd::VmListing {
         vm: vm.to_string(),
         resp: {
@@ -10811,7 +9819,6 @@ async fn ls_reports_every_proxy_port() {
              <box>.min.internal names",
         ]
     );
-    // The read over the VM host daemon's control socket.
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("control.sock");
     let listener = tokio::net::UnixListener::bind(&sock).expect("bind the control socket");
@@ -10862,10 +9869,9 @@ fn stale_socket(sock: &std::path::Path) {
     drop(listener);
 }
 
-/// BCLI-046: the well-known local providers are `local`, `local-minvmd` and
-/// `local-box`, and each host is named after its daemon instance. A named
-/// VM nested in a VM host is a host of its own, named by its ssh host alias.
-/// A directory that is no daemon instance, or no valid VM name, is no host.
+/// The well-known local providers are `local`, `local-minvmd` and `local-box`, and each host is
+/// named after its daemon instance. A named VM nested in a VM host is a host of its own, named by
+/// its ssh host alias. A directory that is no daemon instance, or no valid VM name, is no host.
 #[test]
 fn local_provider_and_host_names() {
     use cmd::hosts::{LocalProvider, local_hosts};
@@ -10916,8 +9922,6 @@ fn local_provider_and_host_names() {
     assert!(!cli.global_args.use_minvmd());
 }
 
-/// BCLI-046: `--provider local-minimald` reads as `local`, prints its hint,
-/// and no longer shows among the values `--provider` offers.
 #[test]
 fn local_minimald_alias_reads_as_local() {
     use clap::Parser as _;
@@ -10947,8 +9951,6 @@ fn local_minimald_alias_reads_as_local() {
         .collect();
     assert_eq!(shown, ["local", "local-minvmd"]);
 
-    // A failed run in a machine output mode carries the hint in the error
-    // object's `hint` field, after any hint the failure has.
     let hint = "local-minimald is now called local.";
     let failure = MachineModeFailure::new("not_found", "no box 'x'".into(), String::new());
     assert_eq!(failure.with_alias_hint(hint).hint(), hint);
@@ -10959,8 +9961,6 @@ fn local_minimald_alias_reads_as_local() {
     );
 }
 
-/// BCLI-047: `min host list` renders each local host with its name and
-/// state: a daemon that answers is running, a stale socket is stopped.
 #[tokio::test]
 async fn host_list_name_and_state() {
     let state = state_with_host_dirs(&["local-minimald0", "local-minvmd0"]);
@@ -10969,8 +9969,7 @@ async fn host_list_name_and_state() {
         .listen_on_uds(&state.path().join("providers/local-minimald0/ssh.sock"))
         .await;
     stale_socket(&state.path().join("providers/local-minvmd0/ssh.sock"));
-    // gominimal/minimal#4006: the VM host daemon's audit log directory
-    // sits beside its socket, and it is no VM.
+    // The daemon's audit log directory sits beside its socket and is not a VM.
     std::fs::create_dir_all(state.path().join("providers/local-minvmd0/audit")).unwrap();
 
     let mut out = Vec::new();
@@ -10989,7 +9988,6 @@ async fn host_list_name_and_state() {
          local-minvmd0  local-minvmd  stopped\n"
     );
 
-    // `-o json`: one array of `min/v1/host` objects.
     let mut out = Vec::new();
     cmd::hosts::cmd_host_list(
         &host_globals(state.path()),
@@ -11021,9 +10019,6 @@ async fn host_list_name_and_state() {
     );
 }
 
-/// BCLI-047: a VM host directory that cannot be read keeps its host in
-/// `min host list`, and the list and `min host show` say its named VMs
-/// were not read, in place of hiding them.
 #[tokio::test]
 async fn host_list_name_and_state_notes_unread_vms() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -11083,9 +10078,6 @@ async fn host_list_name_and_state_notes_unread_vms() {
     );
 }
 
-/// BCLI-048: `min host show <host>` adds the host-side socket path and the
-/// daemon version. A stopped host has no version to show, and a name no
-/// host has is refused with the command that lists them.
 #[tokio::test]
 async fn host_show_socket_and_version() {
     let state = state_with_host_dirs(&["local-minimald0", "local-minvmd0"]);
@@ -11113,8 +10105,6 @@ async fn host_show_socket_and_version() {
     cmd::hosts::cmd_host_show(&global, &args, &mut out)
         .await
         .expect("host show runs");
-    // Karl's ruling on gominimal/minimal#4211: the name, provider, state
-    // and daemon version on one line, then the host's facts, aligned.
     let text = String::from_utf8(out).unwrap();
     assert!(
         text.starts_with(&format!("local0  local · running · daemon {version}\n")),
@@ -11160,10 +10150,6 @@ async fn host_show_socket_and_version() {
         "{text}"
     );
 
-    // `-o json` writes one `min/v1/host` object
-    // whose `hostname_proxy_port` is the port the daemon reports in its
-    // `ListSessions` reply, the one its boxes dial, and `null` for a host
-    // whose daemon is not running.
     let reported = {
         let mut client = client::Client::connect(&sock).await.expect("connect");
         client
@@ -11211,10 +10197,6 @@ async fn host_show_socket_and_version() {
     );
 }
 
-/// BCLI-049: `min host stop --force` force-stops each running box on the
-/// host, then stops its daemon. Each box gets the forced stop, and none the
-/// graceful one. The daemon then refuses box work, because it is shutting
-/// down. The last line says what stopped.
 #[tokio::test]
 async fn host_stop_force_forces_boxes_and_daemon() {
     let log = minimald::test_harness::captured_log();
@@ -11262,7 +10244,6 @@ async fn host_stop_force_forces_boxes_and_daemon() {
     lines.sort_unstable();
     assert_eq!(lines, ["Stopped api.", "Stopped web."], "{text}");
 
-    // Each box got the forced stop of BOX-013, and no graceful one.
     let log = log.contents();
     let served = |id: boxes::SessionId, force: bool| {
         log.lines()
@@ -11278,13 +10259,11 @@ async fn host_stop_force_forces_boxes_and_daemon() {
         assert_eq!(served(*id, false), 0, "{name}: {log}");
     }
 
-    // The daemon is shutting down.
     assert!(
         server.state.sessions_manager().await.is_shutting_down(),
         "the daemon is shutting down after host stop"
     );
 
-    // A VM host's line names its VM too, and one box is one box.
     assert_eq!(
         cmd::hosts::host_stop_summary(1, "local-minvmd0", true),
         "Stopped 1 box, the daemon and its VM on local-minvmd0."
@@ -11295,11 +10274,6 @@ async fn host_stop_force_forces_boxes_and_daemon() {
     );
 }
 
-/// BCLI-049: `min host stop --force` on a VM host whose daemon connects but
-/// never answers stops the VM from this machine. It does not wait on a box
-/// listing first, and it exits 0. Without `--force` the command refuses with
-/// exit 7, as `min stop` does for a host that does not answer, and names
-/// `--force`.
 #[tokio::test]
 async fn host_stop_force_forces_boxes_and_daemon_when_daemon_does_not_answer() {
     let state = state_with_host_dirs(&["local-minvmd0"]);
@@ -11353,9 +10327,8 @@ async fn host_stop_force_forces_boxes_and_daemon_when_daemon_does_not_answer() {
     holder.abort();
 }
 
-/// A harness daemon at `local0` that refuses the box RPCs, as a native
-/// daemon of an older release (0.7.x) does: it serves `Shutdown` but not
-/// `ListBoxes` or `StopBox`.
+/// A harness daemon on the native host's socket that does not serve `ListBoxes` or `StopBox`, as an
+/// older native daemon does.
 async fn older_native_daemon(state: &tempfile::TempDir) -> minimald::test_harness::TestServer {
     use minimald_rpc::OneshotSshRpc as _;
     let sock = state.path().join("providers/local-minimald0/ssh.sock");
@@ -11370,10 +10343,6 @@ async fn older_native_daemon(state: &tempfile::TempDir) -> minimald::test_harnes
     server
 }
 
-/// `min host stop` on a native daemon that does not
-/// serve the box listing sends the daemon stop alone, as `min stop` did, and
-/// does not wait out the listing's deadline. With no box running, the plain
-/// stop stops the daemon.
 #[tokio::test]
 async fn host_stop_stops_an_older_native_daemon_with_no_box() {
     let state = state_with_host_dirs(&["local-minimald0"]);
@@ -11399,9 +10368,6 @@ async fn host_stop_stops_an_older_native_daemon_with_no_box() {
     );
 }
 
-/// With a box running on a native daemon that
-/// cannot list its boxes, the plain stop is never forced: the daemon refuses,
-/// and the refusal names `--force`. `--force` then stops the daemon.
 #[tokio::test]
 async fn host_stop_refuses_an_older_native_daemon_with_boxes_until_forced() {
     let state = state_with_host_dirs(&["local-minimald0"]);
@@ -11444,9 +10410,6 @@ async fn host_stop_refuses_an_older_native_daemon_with_boxes_until_forced() {
     assert!(server.state.sessions_manager().await.is_shutting_down());
 }
 
-/// A native daemon that connects but never answers is still one that does
-/// not answer: `min host stop`, plain or forced, ends with exit 7 and sends
-/// it no daemon stop.
 #[tokio::test]
 async fn host_stop_on_a_native_daemon_that_does_not_answer_is_unreachable() {
     let state = state_with_host_dirs(&["local-minimald0"]);
@@ -11480,10 +10443,6 @@ async fn host_stop_on_a_native_daemon_that_does_not_answer_is_unreachable() {
     holder.abort();
 }
 
-/// A daemon that refuses an RPC's subsystem request does not serve that
-/// RPC, and neither does one that closes the channel without a byte. Both
-/// still count as unanswered for the callers that only ask that. A timeout
-/// is unanswered, but not "not served".
 #[test]
 fn an_unserved_rpc_is_told_from_a_daemon_that_does_not_answer() {
     use minimald_rpc::OneshotSshRpc as _;
@@ -11500,9 +10459,6 @@ fn an_unserved_rpc_is_told_from_a_daemon_that_does_not_answer() {
     assert!(cmd::rpc_unanswered(&timed_out));
 }
 
-/// BCLI-049: only a timeout or a lost connection is a daemon that did not
-/// answer. A refusal the daemon sent, a failure it reported and a failed
-/// write of the output are not.
 #[test]
 fn host_stop_force_forces_boxes_and_daemon_tells_no_answer_from_an_answer() {
     let timed_out =
@@ -11528,9 +10484,6 @@ fn host_stop_force_forces_boxes_and_daemon_tells_no_answer_from_an_answer() {
     assert!(!cmd::rpc_unanswered(&write));
 }
 
-/// BCLI-049: the lines `min host stop --force` prints for a box it did not
-/// stop. A box ended with its VM only when it got no answer or was skipped,
-/// and only when the VM stop worked.
 #[test]
 fn host_stop_force_forces_boxes_and_daemon_names_each_box_it_did_not_stop() {
     use cmd::hosts::{BoxNotStopped, box_not_stopped_line};
@@ -11566,9 +10519,6 @@ fn host_stop_force_forces_boxes_and_daemon_names_each_box_it_did_not_stop() {
     );
 }
 
-/// BCLI-052: `min provider list --all` lists every well-known local provider
-/// present on the machine: a provider with a host, and `local-box` only in a
-/// box. Without `--all` it lists the provider the command selects.
 #[test]
 fn provider_list_all_shows_local_providers() {
     let state = state_with_host_dirs(&["local-minimald0", "local-minvmd0", "local-minvmd1"]);
@@ -11622,9 +10572,6 @@ fn provider_list_all_shows_local_providers() {
     );
 }
 
-/// Runs one `min host` or `min provider` step of the end-to-end test below,
-/// and records the command with its output in `runs`. The caller's span
-/// covers the step, and the step logs one `ran` event in it.
 async fn run_host_command<F>(runs: &mut Vec<BoxCommandRun>, command: &str, step: F) -> u8
 where
     F: AsyncFnOnce(&mut Vec<u8>) -> Result<(), anyhow::Error>,
@@ -11642,14 +10589,6 @@ where
     exit
 }
 
-// The local hosts and providers slice end to end:
-// `min provider list --all`, `min host
-// list`, `min host show` and `min host stop` over harness daemons that a
-// native host's socket and a VM host's socket serve. The VM host has no
-// VM process, so its VM state reads as not running once the daemon stops.
-// A failed step prints every command run so far, with its stdout, stderr
-// and exit code. One `hosts_and_providers` span covers the host listing
-// and the host stop.
 #[tokio::test]
 async fn hosts_and_providers_end_to_end() {
     use tracing::Instrument as _;
@@ -11690,7 +10629,6 @@ async fn hosts_and_providers_end_to_end() {
     let mut runs = Vec::new();
 
     async {
-        // `min provider list --all`: each local provider with its hosts.
         let providers = async |out: &mut Vec<u8>| {
             cmd::hosts::provider_list(&global, true, false, out)?;
             Ok(())
@@ -11706,7 +10644,6 @@ async fn hosts_and_providers_end_to_end() {
             "{transcript}"
         );
 
-        // `min host list`: both hosts run.
         let list = async |out: &mut Vec<u8>| {
             cmd::hosts::cmd_host_list(&global, &crate::HostListArgs { output: None }, out).await
         };
@@ -11721,7 +10658,6 @@ async fn hosts_and_providers_end_to_end() {
             "{transcript}"
         );
 
-        // `min host show local-minvmd0`: its socket and its daemon version.
         let show = async |out: &mut Vec<u8>| {
             let args = HostShowArgs {
                 host: "local-minvmd0".to_owned(),
@@ -11744,8 +10680,6 @@ async fn hosts_and_providers_end_to_end() {
             "{transcript}"
         );
 
-        // `min host stop local-minvmd0`: each box, then the daemon and the
-        // VM.
         let stop = async |out: &mut Vec<u8>| {
             let args = HostStopArgs {
                 host: "local-minvmd0".to_owned(),
@@ -11769,8 +10703,6 @@ async fn hosts_and_providers_end_to_end() {
     .await;
     let transcript = box_transcript(&runs);
 
-    // The VM host's daemon shuts down, its VM state reads as not running,
-    // and the native host's daemon keeps running.
     assert!(
         vm_host.state.sessions_manager().await.is_shutting_down(),
         "the VM host's daemon is shutting down\n{transcript}"
@@ -11788,7 +10720,6 @@ async fn hosts_and_providers_end_to_end() {
         "the native host's daemon keeps running\n{transcript}"
     );
 
-    // One `hosts_and_providers` span holds each step's `ran` event.
     let log = log.contents();
     let span = format!("hosts_and_providers{{run={run}}}");
     for run in &runs {
@@ -11801,7 +10732,6 @@ async fn hosts_and_providers_end_to_end() {
     }
 }
 
-/// One local host for the box address tests.
 fn address_host(provider: &'static str, host: &str, selected: bool) -> LocalHost {
     LocalHost {
         provider,
@@ -11811,7 +10741,6 @@ fn address_host(provider: &'static str, host: &str, selected: bool) -> LocalHost
     }
 }
 
-/// One box record for the box address tests.
 fn address_entry(id: &str, name: &str, state: &str) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
         type_root: None,
@@ -11837,7 +10766,6 @@ fn address_entry(id: &str, name: &str, state: &str) -> minimald_rpc::BoxListingE
     }
 }
 
-/// A host that answered with `boxes`.
 fn answered(host: LocalHost, boxes: Vec<minimald_rpc::BoxListingEntry>) -> HostListing {
     HostListing {
         host,
@@ -11845,8 +10773,6 @@ fn answered(host: LocalHost, boxes: Vec<minimald_rpc::BoxListingEntry>) -> HostL
     }
 }
 
-/// The refusal an address resolves to, as the command prints it, with the
-/// exit code the binary ends with.
 fn refused(address: &str, listings: &[HostListing]) -> (String, u8) {
     let refusal = resolve_box_address(address, listings).expect_err("the address must be refused");
     let code = refusal.exit_code();
@@ -11858,8 +10784,6 @@ fn refused(address: &str, listings: &[HostListing]) -> (String, u8) {
     (found.to_string(), code)
 }
 
-/// BCLI-002: a box address is an id, a name, or `provider/host/name`, and
-/// each form finds the box on whichever local host keeps it.
 #[test]
 fn box_address_accepts_id_name_and_qualified() {
     let alpha = address_host(LOCAL_MINVMD_PROVIDER, "alpha.local-minvmd0", true);
@@ -11873,24 +10797,17 @@ fn box_address_accepts_id_name_and_qualified() {
     ];
     let resolve = |address: &str| resolve_box_address(address, &listings).expect(address);
 
-    // A full id finds its box on the host that lists it.
     let by_id = resolve(&db.box_id.to_string());
     assert_eq!((by_id.box_id, by_id.host), (db.box_id, beta.clone()));
-    // A unique start of an id does too.
     assert_eq!(resolve("0199f1").box_id, db.box_id);
-    // A name finds the box on another host, compared without case.
     let by_name = resolve("DB");
     assert_eq!((by_name.box_id, by_name.host), (db.box_id, beta.clone()));
-    // A name a running box holds on one host and a stopped box holds on
-    // another is ambiguous.
     assert_eq!(refused("web", &listings).1, 2);
-    // `provider/host/name` picks the box on that host.
     let qualified = resolve("local-minvmd/beta.local-minvmd0/web");
     assert_eq!(
         (qualified.box_id, qualified.host),
         (web_beta.box_id, beta.clone())
     );
-    // The last part of a qualified address can be an id.
     assert_eq!(
         resolve(&format!("local-minvmd/alpha.local-minvmd0/{}", web.box_id)).box_id,
         web.box_id
@@ -11910,7 +10827,6 @@ fn box_address_accepts_id_name_and_qualified() {
             .box_id,
         web.box_id
     );
-    // A name with a slash in the wrong place is not a qualified address.
     assert_eq!(
         parse_box_address("a/b"),
         BoxAddress::Unqualified("a/b"),
@@ -11918,10 +10834,6 @@ fn box_address_accepts_id_name_and_qualified() {
     );
 }
 
-/// gominimal/minimal#4006: `min box show` names the box by its name in
-/// its next-step commands only when that name reaches it over every local
-/// host. A box of that name on another host, or a host that did not
-/// answer, makes the name ambiguous, so the commands use the id.
 #[test]
 fn box_show_name_checks_every_host() {
     let alpha = address_host(LOCAL_MINVMD_PROVIDER, "alpha.local-minvmd0", true);
@@ -11929,13 +10841,11 @@ fn box_show_name_checks_every_host() {
     let web = address_entry("0199f000-0000-7000-8000-000000000001", "web", "running");
     let db = address_entry("0199f100-0000-7000-8000-000000000002", "db", "exited");
     let web_beta = address_entry("0199f200-0000-7000-8000-000000000003", "Web", "stopped");
-    // The name is this box's alone.
     let alone = [
         answered(alpha.clone(), vec![web.clone()]),
         answered(beta.clone(), vec![db.clone()]),
     ];
     assert!(!name_reaches_another_box(&alone, web.box_id, "web"));
-    // Another host holds the name, compared without case.
     let shared = [
         answered(alpha.clone(), vec![web.clone()]),
         answered(beta.clone(), vec![db.clone(), web_beta]),
@@ -11945,7 +10855,6 @@ fn box_show_name_checks_every_host() {
         refused("web", &shared).1 == 2,
         "the name the check avoids is refused"
     );
-    // A host that did not answer could hold it.
     let silent = [
         answered(alpha, vec![web.clone()]),
         HostListing {
@@ -11956,9 +10865,6 @@ fn box_show_name_checks_every_host() {
     assert!(name_reaches_another_box(&silent, web.box_id, "web"));
 }
 
-/// BCLI-002, BOX-005, BOX-007: a name that boxes on more than one host
-/// have, in any state, is refused with exit 2 and lists every box, even
-/// when one host runs its box. On one host alone, the running box wins.
 #[test]
 fn name_on_two_hosts_in_any_state_is_ambiguous() {
     let running = address_entry("0199f000-0000-7000-8000-000000000001", "web", "running");
@@ -11996,8 +10902,6 @@ fn name_on_two_hosts_in_any_state_is_ambiguous() {
     );
 }
 
-/// BCLI-002, BOX-005: a name that running boxes on two hosts hold is
-/// refused with exit 2, and the refusal lists each box with its host.
 #[test]
 fn ambiguous_name_across_hosts_exit2_lists_candidates() {
     let listings = [
@@ -12029,9 +10933,6 @@ fn ambiguous_name_across_hosts_exit2_lists_candidates() {
     );
 }
 
-/// BCLI-002, BOX-005: a name that only stopped or exited boxes on two
-/// hosts hold is refused with exit 2, and the refusal lists each box with
-/// its host and state.
 #[test]
 fn retained_name_across_hosts_exit2_lists_host_and_state() {
     let mut exited = address_entry("0199f000-0000-7000-8000-000000000001", "web", "exited");
@@ -12058,9 +10959,6 @@ fn retained_name_across_hosts_exit2_lists_host_and_state() {
     );
 }
 
-/// BCLI-002: a host that does not answer while an unqualified name
-/// resolves fails the lookup with exit 7 and names each such host. A
-/// match on a host that answered is not chosen.
 #[tokio::test]
 async fn unqualified_name_with_unreachable_host_exit7_names_host() {
     let silent = |host: &str| HostListing {
@@ -12087,7 +10985,6 @@ async fn unqualified_name_with_unreachable_host_exit7_names_host() {
          or name the box as provider/host/name."
     );
 
-    // Two hosts that do not answer are both named.
     let two = [
         listings[0].clone(),
         silent("beta.local-minvmd0"),
@@ -12109,8 +11006,6 @@ async fn unqualified_name_with_unreachable_host_exit7_names_host() {
         ),
         "{message}"
     );
-    // A qualified address on a host that does not answer names that host.
-    // Its host is named, so the next step is only to ask that host again.
     let (message, code) = refused("local-minvmd/beta.local-minvmd0/web", &listings);
     assert_eq!(code, 7);
     assert_eq!(
@@ -12120,8 +11015,6 @@ async fn unqualified_name_with_unreachable_host_exit7_names_host() {
          Run the command again when the host answers."
     );
 
-    // The selected host that does not connect is named the same way, and
-    // only a version skew there ends the command with its own error.
     let selected = address_host(LOCAL_MINVMD_PROVIDER, "alpha.local-minvmd0", true);
     let boxes = read_host_boxes(&selected)
         .await
@@ -12141,8 +11034,6 @@ async fn unqualified_name_with_unreachable_host_exit7_names_host() {
     }
 }
 
-/// A daemon on a fresh socket with a configured box for each name in
-/// `names`, and the unselected local host `host` that it serves.
 async fn address_daemon(
     host: &str,
     names: &[&str],
@@ -12171,8 +11062,6 @@ async fn address_daemon(
     (server, dir, project, local)
 }
 
-/// The box address refusal in `err`, as the command prints it, with the
-/// exit code the binary ends with.
 fn address_refusal(err: &anyhow::Error) -> (String, u8) {
     let refusal = err
         .downcast_ref::<BoxAddressRefusal>()
@@ -12180,7 +11069,6 @@ fn address_refusal(err: &anyhow::Error) -> (String, u8) {
     (refusal.to_string(), refusal.exit_code())
 }
 
-/// The state `host` lists for its box named `name`.
 async fn address_state(host: &LocalHost, name: &str) -> String {
     let mut client = client::Client::connect(&host.sock).await.unwrap();
     list_box_records(&mut client, None)
@@ -12192,8 +11080,6 @@ async fn address_state(host: &LocalHost, name: &str) -> String {
         .state
 }
 
-/// BCLI-002: `min box stop` and `min box rm` refuse a name that boxes on
-/// two hosts hold with exit 2, list each box, and change neither box.
 #[tokio::test]
 async fn ambiguous_name_across_hosts_exit2_lists_candidates_for_stop_and_rm() {
     let (_a, _ad, _ap, alpha) = address_daemon("alpha.local-minvmd0", &["web"]).await;
@@ -12228,7 +11114,6 @@ async fn ambiguous_name_across_hosts_exit2_lists_candidates_for_stop_and_rm() {
     assert_eq!(address_state(&alpha, "web").await, "running");
     assert_eq!(address_state(&beta, "web").await, "running");
 
-    // A qualified address picks the box on its host.
     let mut out = Vec::new();
     cmd::stop_box_on_hosts(
         vec![alpha.clone(), beta.clone()],
@@ -12242,8 +11127,6 @@ async fn ambiguous_name_across_hosts_exit2_lists_candidates_for_stop_and_rm() {
     assert_eq!(address_state(&alpha, "web").await, "running");
 }
 
-/// BCLI-002: `min box stop` and `min box rm` refuse an unqualified name
-/// with exit 7 while a host does not answer, and name that host.
 #[tokio::test]
 async fn unqualified_name_with_unreachable_host_exit7_names_host_for_stop_and_rm() {
     let (_a, _ad, _ap, alpha) = address_daemon("alpha.local-minvmd0", &["web"]).await;
@@ -12270,8 +11153,6 @@ async fn unqualified_name_with_unreachable_host_exit7_names_host_for_stop_and_rm
     assert_eq!(address_state(&alpha, "web").await, "running");
 }
 
-/// BCLI-064: an address that names no box fails with exit 4 and names
-/// the address, in every form.
 #[test]
 fn unknown_box_address_exit4_names_address() {
     let listings = [
@@ -12307,10 +11188,6 @@ fn unknown_box_address_exit4_names_address() {
     }
 }
 
-/// NET-020: a native daemon whose reply carries the routing cause gets it on
-/// the `HOSTNAME PROXY` row of `min ls`, on stdout, once. The cause names
-/// the recovery and the command to re-run, and no `warning:` prefix rides
-/// on it: `min ls` writes nothing to stderr for it any more.
 #[test]
 fn ls_native_routing_cause_on_proxy_row() {
     let reason = "the daemon could not bind 127.0.0.1:7654: Address in use (os error 98). \
@@ -12359,15 +11236,10 @@ fn ls_native_routing_cause_on_proxy_row() {
         assert!(!text.contains("warning:"), "no warning prefix:\n{text}");
     }
 
-    // A healthy daemon prints no cause row.
     resp.hostname_routing_unavailable = None;
     assert!(!render(&resp, None).contains("not serving"));
 }
 
-/// NET-020: at activate the daemon's cause rides the line under the
-/// result line, in place of how to open the box, and no warning line of its own prints
-/// beside it. The line is the only text the activation prints for it, so
-/// the cause appears once.
 #[test]
 fn activate_prints_routing_cause_once() {
     let reason = "the daemon could not bind 127.0.0.1:7654: Address in use (os error 98). \
@@ -12396,8 +11268,6 @@ fn activate_prints_routing_cause_once() {
             "a down proxy is never the route, got: {line}"
         );
     }
-    // The activation path no longer prints a standalone warning: the
-    // function that wrote it is gone, so no stderr line can repeat it.
     let source = include_str!("cmd/boxes/create.rs");
     assert!(
         !source.contains("warn_if_hostname_routing_down("),
@@ -12405,8 +11275,6 @@ fn activate_prints_routing_cause_once() {
     );
 }
 
-/// One `min box` command the end-to-end test below ran: its spelling, and
-/// the stdout, stderr and exit code the command ends with.
 struct BoxCommandRun {
     command: String,
     stdout: String,
@@ -12423,23 +11291,17 @@ impl std::fmt::Display for BoxCommandRun {
     }
 }
 
-/// The transcript of every command the end-to-end test ran so far, for its
-/// failure messages.
 fn box_transcript(runs: &[BoxCommandRun]) -> String {
     runs.iter().map(ToString::to_string).collect()
 }
 
-/// The stderr and the exit code a `min box` command ends with for
-/// `result`: nothing and 0 on success, else the error and the code
-/// `main` maps it to (2 for the running-box refusal, the refusal's own
-/// code for a box address refusal, 1 for the rest).
 fn box_command_ending(result: &Result<(), anyhow::Error>) -> (String, u8) {
     match result {
         Ok(()) => (String::new(), 0),
         Err(err) if err.downcast_ref::<BoxRunningRefusal>().is_some() => {
             (format!("{err:#}"), BoxRunningRefusal::EXIT_CODE)
         }
-        // BCLI-002, BCLI-064: the code `main` gives a box address refusal.
+        // The code `main` gives a box address refusal.
         Err(err) => {
             let exit = err
                 .downcast_ref::<BoxAddressRefusal>()
@@ -12449,8 +11311,6 @@ fn box_command_ending(result: &Result<(), anyhow::Error>) -> (String, u8) {
     }
 }
 
-/// Runs one `min box <verb>` step inside its own `box_verb` span, and
-/// records the command with its output in `runs`.
 async fn run_box_command<F>(
     runs: &mut Vec<BoxCommandRun>,
     verb: &'static str,
@@ -12483,7 +11343,6 @@ where
     exit
 }
 
-/// A `min box rm` prompt for a person on a terminal who answers yes.
 fn confirmed_rm() -> RmPrompt<'static> {
     RmPrompt {
         no_input: false,
@@ -12492,8 +11351,7 @@ fn confirmed_rm() -> RmPrompt<'static> {
     }
 }
 
-/// A `min box rm` prompt with no person to answer it: `--no-input` off a
-/// terminal. Asking it fails the test.
+/// A `min box rm` prompt with no person to answer it. Asking it fails the test.
 fn headless_rm() -> RmPrompt<'static> {
     RmPrompt {
         no_input: true,
@@ -12502,11 +11360,6 @@ fn headless_rm() -> RmPrompt<'static> {
     }
 }
 
-// BCLI-004: `min box rm` without `--force` asks before it removes a box
-// whose files changed. A clean box is removed. A changed box on a terminal
-// is asked about, and "no" aborts. Off a terminal, a changed box or one
-// whose files cannot be checked is refused with exit 2, naming `--force`.
-// `--force` removes the box without the question.
 #[tokio::test]
 async fn box_rm_without_force_gates_changed_files() {
     let changed = vec![
@@ -12519,11 +11372,8 @@ async fn box_rm_without_force_gates_changed_files() {
     };
     let question = "Remove web? This permanently deletes its files.".to_owned();
 
-    // A clean box: removed, and nobody is asked.
     rm_gate("web", false, &AtRiskState::Clean, &mut headless_rm()).expect("a clean box is removed");
 
-    // A changed box on a terminal: the changed files and the question,
-    // and "no" aborts.
     let mut asked = Vec::new();
     let mut prompt = RmPrompt {
         no_input: false,
@@ -12538,7 +11388,6 @@ async fn box_rm_without_force_gates_changed_files() {
     assert!(err.is::<RmAborted>(), "{err:#}");
     assert_eq!(asked, vec![(changed.clone(), question.clone())]);
 
-    // A changed box with no person to answer: exit 2, naming `--force`.
     for (no_input, stdin_is_terminal) in [(true, true), (false, false), (true, false)] {
         let mut prompt = RmPrompt {
             no_input,
@@ -12559,9 +11408,6 @@ async fn box_rm_without_force_gates_changed_files() {
         );
     }
 
-    // A git box whose only risk is an unpushed commit, such as one on a
-    // detached HEAD, says so instead of claiming changed files. The state is
-    // what `assess_at_risk` renders from the daemon's answer.
     let unpushed = assess_at_risk(Some(minimald_rpc::SessionDeltaResponse::Vcs {
         uncommitted: vec![],
         unpushed_commits: 1,
@@ -12580,9 +11426,6 @@ async fn box_rm_without_force_gates_changed_files() {
         ),
     );
 
-    // gominimal/minimal#4179: a stopped box whose files match its start
-    // but which made a commit no remote has is refused headless, naming
-    // the commit, and asked about on a terminal.
     let made_in_the_box = assess_at_risk(Some(
         minimald_rpc::SessionDeltaResponse::ChangedWithCommits {
             rows: vec![],
@@ -12625,8 +11468,6 @@ async fn box_rm_without_force_gates_changed_files() {
         )]
     );
 
-    // A state that cannot be read is gated too: asked on a terminal, with
-    // a line that says so.
     let mut asked = Vec::new();
     let mut prompt = RmPrompt {
         no_input: false,
@@ -12646,8 +11487,6 @@ async fn box_rm_without_force_gates_changed_files() {
         )]
     );
 
-    // A check that failed names the path and the
-    // failure, on a terminal and in the refusal off one.
     let unreadable = AtRiskState::Unreadable(CheckFailure {
         path: "/s/boxes/web/tree/locked".to_owned(),
         error: "permission denied".to_owned(),
@@ -12686,7 +11525,6 @@ async fn box_rm_without_force_gates_changed_files() {
         )
     );
 
-    // `--force`: removed, and nobody is asked.
     for state in [
         AtRiskState::Clean,
         dirty,
@@ -12696,10 +11534,6 @@ async fn box_rm_without_force_gates_changed_files() {
         rm_gate("web", true, &state, &mut headless_rm()).expect("--force removes the box");
     }
 
-    // Over a harness daemon: a box that never launched, started detached
-    // and then stopped, has the record of its files from its finalize. Its
-    // tree is not a git repository, and nothing in it changed. So a
-    // headless `min box rm` removes it with no `--force`.
     let state = tempfile::tempdir().expect("a temp minimal state dir");
     let global = GlobalArgs {
         repo_dir: None,
@@ -12749,13 +11583,8 @@ async fn box_rm_without_force_gates_changed_files() {
     assert!(!listed().await.contains(&id), "the box is removed");
 }
 
-// A stopped box keeps its tree, and the daemon
-// checks it with no host running. When nothing in it is at risk, a plain
-// `min box rm` off a terminal removes the box, with no `--force`. This
-// crate's harness daemon cannot launch a box, so the tree is a git
-// repository whose work is committed and pushed, which the check reads as
-// unchanged. minimald's own tests read a launched box against the record
-// of its files from its launch.
+// The harness daemon cannot launch a box, so the tree is a git repository whose work is committed
+// and pushed, which the check reads as unchanged.
 #[tokio::test]
 async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
     if std::process::Command::new("git")
@@ -12791,8 +11620,6 @@ async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
     )
     .await;
 
-    // The box's tree: one file, there when the box is created, as the
-    // workspace upload puts it, then committed and pushed.
     let tree = server.workspace_dir(id).await;
     std::fs::write(tree.join("notes.txt"), "kept").expect("a file in the box's tree");
     minimald::test_harness::finalize_configured_session(&mut daemon, id).await;
@@ -12855,12 +11682,6 @@ async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
     );
 }
 
-// The first slice end to end:
-// `min box list|show|stop|rm` of one box over a
-// harness daemon that the native host's socket serves. Each step resolves
-// the host and connects as the command does, and renders what the command
-// prints. A failed step prints every command run so far, with its stdout,
-// stderr and exit code.
 #[tokio::test]
 async fn box_first_slice_list_show_stop_rm_end_to_end() {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
@@ -12899,8 +11720,6 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         .expect("the native host is selected");
     let mut runs = Vec::new();
 
-    // `min box list --all`: the box's id, name, type, state, provider
-    // and host.
     let list = async |out: &mut Vec<u8>| {
         let mut client = connect_daemon(&global).await?;
         let listed: Vec<ListedBox> = list_box_records(&mut client, None)
@@ -12940,7 +11759,6 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         .unwrap_or_default()
         .split_whitespace()
         .collect();
-    // The wide view puts the id first (gominimal/minimal#4211).
     assert_eq!(row.first(), Some(&id.as_str()), "{transcript}");
     assert_eq!(row.get(1), Some(&"web"), "{transcript}");
     let type_column = header.iter().position(|column| *column == "TYPE");
@@ -12957,8 +11775,6 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     );
     assert_eq!(lines.next(), None, "one box, one row\n{transcript}");
 
-    // `min box show web`: the record with its state and identity, and the
-    // provider and host.
     let show = async |out: &mut Vec<u8>| {
         let hosts = local_hosts(&global)?;
         let ResolvedBox { host, box_id: id } =
@@ -12976,8 +11792,6 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 0, "{transcript}");
     let shown = &runs[1].stdout;
-    // gominimal/minimal#4006: the name with its type and state, then the
-    // id. The provider, host and identity are `-o json`'s.
     for line in [
         format!("web {} · running", boxes::SESSION_BOX_TYPE),
         format!("ID {id}"),
@@ -12990,8 +11804,6 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         );
     }
 
-    // `min box rm web` of the running box: refused with exit 2, naming
-    // `--force`, and the box keeps running.
     let rm = async |out: &mut Vec<u8>| {
         let _ = out;
         rm_box_on_hosts(local_hosts(&global)?, "web", false, &mut confirmed_rm()).await?;
@@ -13003,7 +11815,6 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     assert!(runs[2].stderr.contains("--force"), "{transcript}");
     assert_eq!(runs[2].stdout, "", "{transcript}");
 
-    // `min box stop web`: the box stops and keeps its record.
     let stop = async |out: &mut Vec<u8>| {
         stop_box_on_hosts(local_hosts(&global)?, out, "web", false).await?;
         Ok(())
@@ -13023,10 +11834,8 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         "the stopped box keeps its record\n{transcript}"
     );
 
-    // `min box rm web` of the stopped box: removed without `--force`, and
-    // the listing no longer has it. The `Removed web.` line is not checked
-    // here: `cmd_box_rm` writes it to the process's stdout after its
-    // cleanup, and `rm_box_on_hosts`, which this step runs, prints nothing.
+    // `Removed web.` is not checked: `cmd_box_rm` prints it, and `rm_box_on_hosts`, which this step
+    // runs, prints nothing.
     let exit = run_box_command(&mut runs, "rm", "min box rm web".into(), &id, rm).await;
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 0, "{transcript}");
@@ -13040,9 +11849,7 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         "{transcript}"
     );
 
-    // Each run of a verb has its own `box_verb` span over the same box:
-    // one `ran` event inside the span for each run. The box id in the
-    // span keeps other tests' spans in the shared log out of the count.
+    // The box id in the span keeps other tests' spans in the shared log out of the count.
     let log = log.contents();
     for verb in ["list", "show", "stop", "rm"] {
         let span = format!("box_verb{{verb=\"{verb}\" box_id=\"{id}\"}}");
@@ -13059,12 +11866,10 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     }
 }
 
-/// Creates a running box named `name` from `project` on the harness
-/// daemon, through the whole create flow, with a stored spec whose
-/// `io.pty_enabled` is `pty`. `None` stores no spec, as the harness's own
-/// create does, and a session filed that way has a terminal. A box with no
-/// terminal is created under the task verb, as the daemon refuses a
-/// session with no terminal.
+/// Creates a running box named `name` from `project` through the whole create flow, with a stored
+/// spec whose `io.pty_enabled` is `pty`. `None` stores no spec, as the harness's own create does,
+/// and that session has a terminal. A box with no terminal is created under the task verb, because
+/// the daemon refuses a session with no terminal.
 async fn create_attach_box(
     daemon: &mut minimald::test_harness::TestClient,
     name: &str,
@@ -13080,8 +11885,6 @@ async fn create_attach_box(
     create_spec_box(daemon, name, project, spec, verb).await
 }
 
-/// Creates a running box named `name` from `project` on the harness
-/// daemon, through the whole create flow, with `spec` as its stored spec.
 async fn create_box_with_spec(
     daemon: &mut minimald::test_harness::TestClient,
     name: &str,
@@ -13098,8 +11901,6 @@ async fn create_box_with_spec(
     .await
 }
 
-/// [`create_attach_box`] with the whole stored `spec`, and `verb` as the
-/// creating verb, which sets the box's type.
 async fn create_spec_box(
     daemon: &mut minimald::test_harness::TestClient,
     name: &str,
@@ -13140,9 +11941,6 @@ async fn create_spec_box(
     id
 }
 
-/// One harness daemon on a fresh socket for the `min box attach` tests,
-/// served as the unselected local host `host`, with a project directory
-/// its boxes come from.
 struct AttachHost {
     server: minimald::test_harness::TestServer,
     _dir: tempfile::TempDir,
@@ -13161,14 +11959,11 @@ impl AttachHost {
         }
     }
 
-    /// Creates a running box from this host's project.
     async fn create(&self, name: &str, pty: Option<bool>) -> boxes::SessionId {
         let mut daemon = self.server.connect().await;
         create_attach_box(&mut daemon, name, self.project.path(), pty).await
     }
 
-    /// Creates a running box from this host's project, with the whole
-    /// stored `spec`, of the type `verb` sets.
     async fn create_with(
         &self,
         name: &str,
@@ -13179,11 +11974,9 @@ impl AttachHost {
         create_spec_box(&mut daemon, name, self.project.path(), Some(spec), verb).await
     }
 
-    /// Creates a running box of the type `verb` sets, then stores `spec`
-    /// in place of the spec it was created with. The daemon refuses a
-    /// session with no terminal and a task with one, so this is
-    /// how a test gets such a box, as a record stored before that check.
-    /// `state` is the daemon state dir [`exec_attach_host`] returns.
+    /// Creates a running box of the type `verb` sets, then stores `spec` in place of its own. The
+    /// daemon refuses a session with no terminal and a task with one, so this is how a test gets
+    /// such a box. `state` is the daemon state dir [`exec_attach_host`] returns.
     async fn create_stored(
         &self,
         state: &std::path::Path,
@@ -13198,13 +11991,11 @@ impl AttachHost {
         id
     }
 
-    /// The project root the bare form reads for this host's project.
     fn scope(&self) -> paths::HostAbsPath {
         paths::HostAbsPath::try_new(self.project.path().to_str().expect("a UTF-8 path"))
             .expect("an absolute project path")
     }
 
-    /// Stops the box `name` as `min box stop` does.
     async fn stop(&self, name: &str) {
         cmd::stop_box_on_hosts(vec![self.host.clone()], &mut Vec::new(), name, false)
             .await
@@ -13212,8 +12003,6 @@ impl AttachHost {
     }
 }
 
-/// A box spec with a terminal whose `lifetime` is `lifetime`, as a project
-/// entry stores it at creation.
 fn restart_spec(lifetime: mfile::spec::Lifetime) -> serde_json_lenient::Value {
     let mut spec = mfile::spec::BoxSpec::from_entry(
         mfile::spec::EntrySource::default(),
@@ -13224,7 +12013,6 @@ fn restart_spec(lifetime: mfile::spec::Lifetime) -> serde_json_lenient::Value {
     serde_json_lenient::to_value(&spec).expect("a spec serializes")
 }
 
-/// The id and the name of every box the host `host` lists.
 async fn listed_ids_and_names(host: &LocalHost) -> Vec<(boxes::SessionId, Option<String>)> {
     let mut client = client::Client::connect(&host.sock).await.unwrap();
     list_box_records(&mut client, None)
@@ -13235,12 +12023,7 @@ async fn listed_ids_and_names(host: &LocalHost) -> Vec<(boxes::SessionId, Option
         .collect()
 }
 
-/// BCLI-074: `min box restart <box>` resolves the until_stopped box by any
-/// address and asks the host that keeps it to restart that box, by its id.
-/// The box keeps its id and name, and the command prints one line, whether
-/// the box ran or was stopped. This crate's harness daemon has no package
-/// store, so it cannot start a box: the daemon's answer here is scripted.
-/// minimald's own tests start the box again from its stored spec.
+/// The harness daemon has no package store and cannot start a box, so its answer here is scripted.
 #[tokio::test]
 async fn box_restart_until_stopped_restarts_same_id_and_name() {
     use minimald_rpc::{Errorable, RestartBoxResponse};
@@ -13264,7 +12047,6 @@ async fn box_restart_until_stopped_restarts_same_id_and_name() {
     let before = listed_ids_and_names(&alpha.host).await;
     assert!(before.contains(&(id, Some("api".to_owned()))), "{before:?}");
 
-    // A running box by its name and by its id, then the stopped box.
     let short = id.to_string()[..13].to_owned();
     for (address, was_running) in [
         ("api".to_owned(), true),
@@ -13305,11 +12087,6 @@ async fn box_restart_until_stopped_restarts_same_id_and_name() {
     }
 }
 
-/// BCLI-074, BCLI-009: the restart refusal's hint names the entry the
-/// box's record names. A box whose name was written keeps that name, and
-/// a new box from the entry would ask for it, so the hint gives
-/// the new run a name of its own. A record with no entry gets no hint,
-/// since no command can be named as written.
 #[test]
 fn restart_lifetime_refusal_names_the_entry_or_no_command() {
     use boxes::NameOrigin::{Derived, Written};
@@ -13323,8 +12100,6 @@ fn restart_lifetime_refusal_names_the_entry_or_no_command() {
         cmd::restart_lifetime_refusal("job", Some("nightly"), Written, None).to_string(),
         format!("{lead} Run it again with min box run nightly --name <new-name>.")
     );
-    // A box of another project: `-C` runs its own entry, and a root with a
-    // character a shell reads is quoted.
     let other = paths::HostAbsPath::try_new("/work/api").unwrap();
     assert_eq!(
         cmd::restart_lifetime_refusal("job", Some("nightly"), Derived, Some(&other)).to_string(),
@@ -13345,9 +12120,6 @@ fn restart_lifetime_refusal_names_the_entry_or_no_command() {
     }
 }
 
-/// BCLI-074: `min box restart` of a box that runs to completion fails with
-/// exit 2 and names `min box run <entry>`, the hint BCLI-009 chooses by
-/// `lifetime`. The box is left as it was, running or stopped.
 #[tokio::test]
 async fn box_restart_not_until_stopped_exit2_hint_by_lifetime() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -13390,8 +12162,6 @@ async fn box_restart_not_until_stopped_exit2_hint_by_lifetime() {
     }
 }
 
-/// The `min box attach` refusal in `err`, as the command prints it, with
-/// the exit code the binary ends with.
 fn attach_refusal(err: &anyhow::Error) -> (String, u8) {
     let refusal = err
         .downcast_ref::<BoxAttachRefusal>()
@@ -13399,12 +12169,10 @@ fn attach_refusal(err: &anyhow::Error) -> (String, u8) {
     (refusal.to_string(), refusal.exit_code())
 }
 
-/// An attach that must not run: the command refused before it.
 async fn no_attach(target: &BoxAttachTarget) -> Result<i32, anyhow::Error> {
     panic!("the attach must not run, it ran on {target:?}")
 }
 
-/// A target on `host` for the ending tests.
 fn ending_target(host: &str) -> BoxAttachTarget {
     BoxAttachTarget {
         host: address_host(LOCAL_PROVIDER, host, true),
@@ -13415,13 +12183,10 @@ fn ending_target(host: &str) -> BoxAttachTarget {
     }
 }
 
-/// A listed box for the ending tests, in `state`.
 fn ending_entry(state: &str) -> minimald_rpc::BoxListingEntry {
     address_entry("0199f000-0000-7000-8000-000000000001", "web", state)
 }
 
-/// BCLI-068: `min box attach <box>` hands the caller's terminal to the box
-/// that has a terminal, on the host that keeps it, by every address form.
 #[tokio::test]
 async fn box_attach_reattaches_pty_box() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -13468,8 +12233,7 @@ async fn box_attach_reattaches_pty_box() {
     }
 }
 
-/// BCLI-068: without a terminal on stdin the attach fails with exit 2
-/// before any lookup, so a stopped box is not resumed and stays stopped.
+/// The terminal check comes before any lookup, so a stopped box is not resumed.
 #[tokio::test]
 async fn box_attach_without_tty_exit2() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -13495,8 +12259,6 @@ async fn box_attach_without_tty_exit2() {
     }
     assert_eq!(address_state(&alpha.host, "web").await, "stopped");
 
-    // No host knows the box, or there is no host: the refusal is still the
-    // no-terminal one, because the check comes before any lookup.
     for hosts in [vec![alpha.host.clone()], Vec::new()] {
         let err = box_attach_on_hosts(hosts, Some("no-such-box"), None, false, no_attach)
             .await
@@ -13508,12 +12270,9 @@ async fn box_attach_without_tty_exit2() {
             "Cannot attach: stdin is not a terminal. Run `min box attach` from a terminal."
         );
     }
-    // The check needs no host at all.
     assert!(ensure_box_attach_tty(true).is_ok());
 }
 
-/// BCLI-068: a running box whose spec sets no terminal is refused with
-/// exit 2, and the refusal names `min box logs <box>`.
 #[tokio::test]
 async fn box_attach_running_non_pty_box_exit2_names_logs() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -13538,10 +12297,8 @@ async fn box_attach_running_non_pty_box_exit2_names_logs() {
     assert_eq!(address_state(&alpha.host, "worker").await, "running");
 }
 
-/// An [`AttachHost`] whose daemon keeps its state in a directory the test
-/// can reach, so the test can write the exec events the daemon writes when
-/// it runs an exec. The harness daemon never starts a sandbox, so it runs
-/// no exec itself.
+/// An [`AttachHost`] whose daemon state dir the test can reach, to write the exec events the daemon
+/// writes when it runs an exec. The harness daemon starts no sandbox, so it runs no exec itself.
 async fn exec_attach_host(host: &str) -> (AttachHost, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let sock = dir.path().join("ssh.sock");
@@ -13563,7 +12320,6 @@ async fn exec_attach_host(host: &str) -> (AttachHost, std::path::PathBuf) {
     )
 }
 
-/// The directory of box `id` under the daemon state dir `state`.
 fn box_state_dir(state: &std::path::Path, id: boxes::SessionId) -> std::path::PathBuf {
     std::fs::read_dir(state.join("sessions"))
         .expect("the daemon's sessions dir")
@@ -13576,11 +12332,8 @@ fn box_state_dir(state: &std::path::Path, id: boxes::SessionId) -> std::path::Pa
         .expect("the box's state dir")
 }
 
-/// Renames the record of box `id` to `name` on disk, under the daemon state
-/// dir `state`. A create or a rename never gives a box a name another box
-/// on the host has, but a store written before that
-/// rule can hold two boxes of one name, and the daemon reads the name from
-/// the record.
+/// Renames the record of box `id` to `name` on disk. Creating or renaming never gives two boxes on
+/// a host one name, so this is how a test gets that state, which the daemon reads from the record.
 fn rename_stored_record(state: &std::path::Path, id: boxes::SessionId, name: &str) {
     let path = box_state_dir(state, id).join("record.json");
     let mut record: boxes::Record =
@@ -13589,8 +12342,6 @@ fn rename_stored_record(state: &std::path::Path, id: boxes::SessionId, name: &st
     std::fs::write(&path, serde_json_lenient::to_vec(&record).unwrap()).unwrap();
 }
 
-/// Appends the exec event `kind` for `exec_id` to the events of box `id`
-/// under the daemon state dir `state`, with the fields the daemon writes.
 fn write_exec_event(
     state: &std::path::Path,
     id: boxes::SessionId,
@@ -13631,7 +12382,6 @@ fn write_exec_event(
     boxes::store::append_event_at(&events, &event).expect("the event is written");
 }
 
-/// An exec attach that must not run: the command refused before it.
 async fn no_exec_attach(
     target: &BoxAttachTarget,
     exec_id: &minimald_rpc::exec::ExecId,
@@ -13639,12 +12389,8 @@ async fn no_exec_attach(
     panic!("the attach must not run, it ran on {target:?} for {exec_id}")
 }
 
-/// Another exec id as the daemon mints one.
 const OTHER_EXEC_ID: &str = "01928a3b-4c5d-7e6f-8a9b-0c1d2e3f4a5c";
 
-/// BCLI-068: `min box attach <box> --exec <id>` hands the caller's terminal
-/// to the live terminal exec of that id, in the box on the host that keeps
-/// it, by every address form.
 #[tokio::test]
 async fn box_attach_exec_reattaches_live_pty_exec() {
     use clap::Parser as _;
@@ -13658,7 +12404,6 @@ async fn box_attach_exec_reattaches_live_pty_exec() {
         AN_EXEC_ID,
         true,
     );
-    // BOX-159: the daemon lists the exec as running in the box.
     let _live = alpha
         .server
         .list_running_exec(web, AN_EXEC_ID, &["sh", "-i"], true);
@@ -13709,9 +12454,6 @@ async fn box_attach_exec_reattaches_live_pty_exec() {
     }
 }
 
-/// BCLI-068: an exec that ends by itself ends `min box attach --exec` with
-/// 0 and no line, whatever code the exec ended with. `min box wait <box>
-/// --exec <id>` reads that code.
 #[tokio::test]
 async fn box_attach_exec_own_end_code7_exits_0() {
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -13723,7 +12465,6 @@ async fn box_attach_exec_own_end_code7_exits_0() {
         AN_EXEC_ID,
         true,
     );
-    // BOX-159: the daemon lists the exec as running in the box.
     let _live = alpha
         .server
         .list_running_exec(web, AN_EXEC_ID, &["sh", "-i"], true);
@@ -13745,11 +12486,6 @@ async fn box_attach_exec_own_end_code7_exits_0() {
     );
 }
 
-/// BCLI-068: Ctrl-] then d ends `min box attach <box> --exec <id>` with 0.
-/// The attach's ssh sends the session keys from the config, the keys the
-/// daemon reads to end the channel on a detach with status 0. The exec
-/// keeps running, `min box show` still lists it, and a second attach
-/// reaches it.
 #[tokio::test]
 async fn exec_attach_detach_key_returns_0_exec_keeps_running() {
     use minimald_rpc::exec::ExecId;
@@ -13768,8 +12504,6 @@ async fn exec_attach_detach_key_returns_0_exec_keeps_running() {
         .list_running_exec(web, AN_EXEC_ID, &["sh", "-i"], true);
     let exec_id = ExecId::parse(AN_EXEC_ID).unwrap();
 
-    // The ssh the attach runs asks for a terminal and sends the session
-    // keys: the default keys with no config, and the configured ones.
     let config = tempfile::TempDir::new().unwrap();
     let sent = |config_dir: &std::path::Path| {
         let ssh = exec_attach_ssh(&alpha.host.sock, web, &exec_id, Some(config_dir))
@@ -13820,8 +12554,6 @@ async fn exec_attach_detach_key_returns_0_exec_keeps_running() {
         "the configured detach key: {envs:?}"
     );
 
-    // The daemon ends a detached channel with 0, and the attach ends with
-    // 0 and no line.
     let ending = box_attach_exec_on_hosts(
         vec![alpha.host.clone()],
         "web",
@@ -13839,7 +12571,6 @@ async fn exec_attach_detach_key_returns_0_exec_keeps_running() {
         }
     );
 
-    // The exec keeps running, and a second attach reaches it.
     let text = box_show_text(&alpha.host, "web").await;
     assert_eq!(
         live_exec_rows(&text),
@@ -13866,9 +12597,6 @@ async fn exec_attach_detach_key_returns_0_exec_keeps_running() {
     assert_eq!(ending.code, 0);
 }
 
-/// BCLI-068: `min box exec -t`'s first attach sends the configured session
-/// keys. With `detach = "q"` in the config, its ssh carries the leader and
-/// detach env vars and forwards both with `SendEnv`.
 #[tokio::test]
 async fn box_exec_t_attach_sends_configured_session_keys() {
     let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -13915,9 +12643,7 @@ async fn box_exec_t_attach_sends_configured_session_keys() {
     }
 }
 
-/// BCLI-068: `min box exec -t` resolves the session keys before it starts
-/// the exec. A session-key config that is not valid ends the command with
-/// no exec started, so no exec runs without its attach.
+/// The session keys are resolved before the exec starts, so no exec runs without its attach.
 #[tokio::test]
 async fn box_exec_t_invalid_session_keys_starts_no_exec() {
     let mut host = exec_host().await;
@@ -13946,10 +12672,8 @@ async fn box_exec_t_invalid_session_keys_starts_no_exec() {
     assert!(!marker.exists(), "no exec ran\n{run}");
 }
 
-/// BCLI-068: `min box stop` ends the attached exec by its signal, which the
-/// daemon reports as 1, before it writes the stopped record. The command
-/// reads the box again, and ends with 254 and the stop's line. A removed
-/// box ends with 254 and the removal's line.
+/// A stop ends the attached exec by its signal, which the daemon reports as 1, before it writes the
+/// stopped record.
 #[tokio::test]
 async fn box_attach_exec_box_stopped_exit254_names_stop() {
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -13961,7 +12685,6 @@ async fn box_attach_exec_box_stopped_exit254_names_stop() {
         AN_EXEC_ID,
         true,
     );
-    // BOX-159: the daemon lists the exec as running in the box.
     let _live = alpha
         .server
         .list_running_exec(web, AN_EXEC_ID, &["sh", "-i"], true);
@@ -14041,10 +12764,9 @@ async fn box_attach_exec_box_stopped_exit254_names_stop() {
     );
 }
 
-/// BCLI-068: a stop whose entrypoint outlives SIGTERM writes the stopped
-/// record only at the end of its grace period, long after the daemon ended
-/// the attached exec's channel with 254. The command waits for the record,
-/// and ends with 254 and the stop's line.
+/// A stop whose entrypoint outlives SIGTERM writes the stopped record at the end of its grace
+/// period, long after the daemon ended the exec's channel with 254. The command waits for the
+/// record.
 #[tokio::test]
 async fn box_attach_exec_late_stop_record_exit254_names_stop() {
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -14056,7 +12778,6 @@ async fn box_attach_exec_late_stop_record_exit254_names_stop() {
         AN_EXEC_ID,
         true,
     );
-    // BOX-159: the daemon lists the exec as running in the box.
     let _live = alpha
         .server
         .list_running_exec(web, AN_EXEC_ID, &["sh", "-i"], true);
@@ -14088,9 +12809,8 @@ async fn box_attach_exec_late_stop_record_exit254_names_stop() {
     );
 }
 
-/// BCLI-068: an exec id the box never ran is refused with exit 4, naming
-/// the id. The check comes before the ended and the no-terminal checks, so
-/// an id of another box is refused the same way.
+/// The unknown-id check comes before the ended and no-terminal checks, so an exec id of another box
+/// is refused the same way.
 #[tokio::test]
 async fn box_attach_exec_unknown_id_exit4_names_id() {
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -14127,8 +12847,6 @@ async fn box_attach_exec_unknown_id_exit4_names_id() {
     }
 }
 
-/// BCLI-068: a live exec that did not ask for a terminal is refused with
-/// exit 2, naming `min box logs <box> --exec <id>`.
 #[tokio::test]
 async fn box_attach_exec_non_pty_exit2_names_logs() {
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -14140,7 +12858,6 @@ async fn box_attach_exec_non_pty_exit2_names_logs() {
         AN_EXEC_ID,
         false,
     );
-    // BOX-159: the daemon lists the exec as running in the box.
     let _live = alpha
         .server
         .list_running_exec(web, AN_EXEC_ID, &["sh", "-i"], false);
@@ -14164,7 +12881,7 @@ async fn box_attach_exec_non_pty_exit2_names_logs() {
         )
     );
 
-    // BOX-159: the host's live exec row decides the terminal, whatever the
+    // The host's live exec row decides the terminal, whatever the
     // events say. A started exec the host does not list has ended.
     let row = |mode| minimald_rpc::LiveExec {
         id: AN_EXEC_ID.to_owned(),
@@ -14203,10 +12920,7 @@ async fn box_attach_exec_non_pty_exit2_names_logs() {
     );
 }
 
-/// BCLI-068: an exec that ended, with or without a terminal, is refused
-/// with exit 4, naming `min box logs` and `min box wait` with `--exec`.
-/// The ended check comes before the no-terminal check. An exec of a box
-/// that stopped has ended too.
+/// The ended check comes before the no-terminal check.
 #[tokio::test]
 async fn box_attach_exec_ended_exit4_names_logs_and_wait() {
     use boxes::events::BoxEventType;
@@ -14248,8 +12962,6 @@ async fn box_attach_exec_ended_exit4_names_logs_and_wait() {
     }
 }
 
-/// BCLI-068: `min box attach --exec <id>` with no box fails with exit 2,
-/// before any lookup.
 #[tokio::test]
 async fn box_attach_exec_without_box_exit2() {
     use clap::Parser as _;
@@ -14266,17 +12978,12 @@ async fn box_attach_exec_without_box_exit2() {
     assert!(err.to_string().contains("<TARGET>"), "{err}");
 }
 
-/// BCLI-068: with no box named, the attach goes to the project's running
-/// box with a terminal. With none running, it goes to the project's only
-/// stopped or exited box with a terminal. A box with no terminal and a box
-/// of another project are never a candidate.
 #[tokio::test]
 async fn box_attach_without_address_picks_running_else_sole_retained() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
     let other = AttachHost::start("beta.local-minvmd0").await;
     let web = alpha.create("web", Some(true)).await;
     alpha.create("worker", Some(false)).await;
-    // Another project's running box with a terminal, on another host.
     other.create("elsewhere", Some(true)).await;
     let hosts = vec![alpha.host.clone(), other.host.clone()];
 
@@ -14302,7 +13009,6 @@ async fn box_attach_without_address_picks_running_else_sole_retained() {
     assert_eq!(running.host.sock, alpha.host.sock);
     assert_eq!(running.label, "web");
 
-    // Stopped, the box is still the project's only one with a terminal.
     alpha.stop("web").await;
     let retained = attach_bare().await;
     assert_eq!(
@@ -14310,13 +13016,10 @@ async fn box_attach_without_address_picks_running_else_sole_retained() {
         "the only retained box with a terminal"
     );
 
-    // A running box with a terminal wins over the retained one.
     let fresh = alpha.create("api", Some(true)).await;
     assert_eq!(attach_bare().await.box_id, fresh);
 }
 
-/// BCLI-068: with no box named, two candidates fail the attach with exit 2
-/// and the refusal lists them both.
 #[tokio::test]
 async fn box_attach_without_address_ambiguous_exit2_lists() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -14355,7 +13058,6 @@ async fn box_attach_without_address_ambiguous_exit2_lists() {
         "{message}"
     );
 
-    // Two retained boxes are as ambiguous as two running ones.
     alpha.stop("web").await;
     alpha.stop("api").await;
     let (message, code) = refusal().await;
@@ -14365,15 +13067,12 @@ async fn box_attach_without_address_ambiguous_exit2_lists() {
     assert_eq!(address_state(&alpha.host, "web").await, "stopped");
 }
 
-/// BCLI-068: with no box named and no candidate, the attach fails with
-/// exit 4 and a hint that names `min box start`.
 #[tokio::test]
 async fn box_attach_without_address_none_exit4_hints_start() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
     let empty = tempfile::TempDir::new().unwrap();
     let empty_scope = paths::HostAbsPath::try_new(empty.path().to_str().unwrap()).unwrap();
 
-    // A project with no box, and a project whose only box has no terminal.
     alpha.create("worker", Some(false)).await;
     for scope in [empty_scope, alpha.scope()] {
         let err = box_attach_on_hosts(
@@ -14394,9 +13093,6 @@ async fn box_attach_without_address_none_exit4_hints_start() {
     }
 }
 
-/// BCLI-068: with no box named, a host that does not answer the lookup
-/// fails the attach with exit 7, names the host, and attaches to nothing,
-/// though another host has a candidate.
 #[tokio::test]
 async fn box_attach_without_address_unreachable_host_exit7() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -14435,9 +13131,6 @@ async fn box_attach_without_address_unreachable_host_exit7() {
     assert_eq!(two.exit_code(), 7);
 }
 
-/// BCLI-068: a detach, or a box's entrypoint that exits on its own, ends
-/// the attach with exit 0. A detach that leaves the box running says so
-/// in one line (#4006).
 #[tokio::test]
 async fn attach_detach_or_entrypoint_exit_returns_0() {
     let target = ending_target("local0");
@@ -14445,8 +13138,7 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
         code: 0,
         notice: None,
     };
-    // A task box whose command exited on its own: no line. A session's
-    // shell exit has its own line (below, #4006).
+    // A task box, because a session's shell exit has a line of its own.
     let mut exited = ending_entry("exited");
     exited.box_type = Some("task".to_owned());
     exited.reason = Some("exit".to_owned());
@@ -14466,7 +13158,6 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
         );
     }
 
-    // A detach from a running box over a live host ends with 0.
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
     alpha.create("web", Some(true)).await;
     let ending = box_attach_on_hosts(
@@ -14491,11 +13182,6 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
     );
 }
 
-/// BCLI-068: an attach the daemon ends from the other side exits with 254
-/// after one line that names the cause: a stop, a removal, another
-/// terminal that took the box, or a host that shut down. A stop gives 254
-/// although it also ends the entrypoint. A box that reads `exited` ended by
-/// itself, so its 254 ends with 0 and keeps its line.
 #[tokio::test]
 async fn attach_ended_from_other_side_notice_exit254() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -14621,9 +13307,6 @@ async fn attach_ended_from_other_side_notice_exit254() {
         "ux-proj exited with its shell. Its files are kept.\n\
          \x20 → min box attach ux-proj    start it again"
     );
-    // CodeRabbit on #4203: an attach that went by the id, to a box whose
-    // name boxes on two hosts have, names the box by its name and keeps
-    // the id in the command, as `min box wait`'s steps do.
     let id = "0199f000-0000-7000-8000-000000000001";
     let by_id = BoxAttachTarget {
         label: id.to_owned(),
@@ -14678,17 +13361,6 @@ async fn attach_ended_from_other_side_notice_exit254() {
     );
 }
 
-/// BCLI-068: `min box restart` of a box that runs ends its attach with 254
-/// and a line that names the restart. The box runs again afterwards, as it
-/// does after another terminal takes it, so its count of ends decides. A
-/// count that rose is a restart. A count that did not rise is another
-/// terminal. A count that the host did not give names no cause, so the
-/// line names the host that ended the attach.
-///
-/// The command can read the box between the restart's stop and its start.
-/// It reads `stopped` then, and the restart's stop wrote the `restart`
-/// ending reason on its `exited` event. A new end that names the restart is
-/// a restart. Any other read of a stopped box is a stop.
 #[test]
 fn attach_ended_by_restart_names_restart_exit254() {
     use cmd::{
@@ -14778,8 +13450,6 @@ fn attach_ended_by_restart_names_restart_exit254() {
         "a box state that was not read names no cause"
     );
 
-    // The count never changes an ending that is not a 254 against a box
-    // that runs.
     let mut stopped = ending_entry("stopped");
     stopped.reason = Some("stopped".to_owned());
     let rose = (EndsBefore::Running(Some(0)), Some(count(1)));
@@ -14810,8 +13480,6 @@ fn attach_ended_by_restart_names_restart_exit254() {
         BoxRestart::Unread
     );
 
-    // A box that reads `stopped`: only a new end that names the restart is
-    // a restart.
     let stopped_after = BoxAfterAttach::Listed(stopped.clone());
     assert_eq!(
         stop_shows_restart(EndsBefore::Running(Some(0)), Some(by_restart(1))),
@@ -14895,7 +13563,6 @@ fn attach_ended_by_restart_names_restart_exit254() {
         "a stopped record still proves a stop"
     );
 
-    // The ends come from the `exited` events, and the last one decides.
     let exited = |data: &[(&str, &str)]| boxes::events::BoxEvent {
         box_id: boxes::SessionId::nil(),
         parent: None,
@@ -14914,8 +13581,6 @@ fn attach_ended_by_restart_names_restart_exit254() {
         by_restart(2)
     );
     assert_eq!(ends_of(&[restart_stop, plain_stop]), count(2));
-    // A detach leaves the box running, and the line after the shell says
-    // so (#4006).
     for restarted in [BoxRestart::Restarted, BoxRestart::Unread] {
         assert_eq!(
             box_attach_ending(&target, 0, &running, restarted),
@@ -14930,18 +13595,9 @@ fn attach_ended_by_restart_names_restart_exit254() {
     }
 }
 
-/// BCLI-068: `min box restart` of a box that an attach holds ends the
-/// attach with 254 and the line that names the restart, through a host.
-/// The host's restart stops the box, which raises its count of ends, and
-/// then starts it. This crate's harness daemon has no package store, so
-/// the start half fails and leaves the box stopped. The test does the
-/// start half itself: it writes back the record of the running box.
-///
-/// A restart stops the box and then starts it. When the command reads the
-/// box between the two, it reads `stopped`. The restart's stop wrote the
-/// `restart` ending reason on its `exited` event, so the command still
-/// prints the line for a restart. The second case pins that, with the box
-/// left stopped.
+/// The harness daemon has no package store, so the restart's start fails and the test writes back
+/// the running record itself. Left stopped, the box still names the restart, through the `restart`
+/// reason on its `exited` event.
 #[tokio::test]
 async fn attach_ended_by_restart_names_restart_exit254_through_the_host() {
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -14976,7 +13632,6 @@ async fn attach_ended_by_restart_names_restart_exit254_through_the_host() {
             true,
             async move |_: &BoxAttachTarget| {
                 let _ = attached_tx.send(());
-                // The restart's stop closes the attach's channel.
                 restarted_rx.await.expect("the restart ran");
                 Ok(254)
             },
@@ -15007,10 +13662,8 @@ async fn attach_ended_by_restart_names_restart_exit254_through_the_host() {
     }
 }
 
-/// BCLI-068: the daemon closes the attach's channel before it writes the
-/// stopped record, so the first read after the attach still sees the box
-/// running. The command reads again until the record says why, and a stop
-/// still ends with 254 and its line, whether the daemon reported 254 or 0.
+/// The daemon closes the attach's channel before it writes the stopped record, so the first read
+/// after the attach can still see the box running.
 #[tokio::test]
 async fn attach_ended_from_other_side_notice_exit254_before_the_record() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -15025,7 +13678,6 @@ async fn attach_ended_from_other_side_notice_exit254_before_the_record() {
             None,
             true,
             async move |_: &BoxAttachTarget| {
-                // The channel closed: the stop has not written the record.
                 let _ = closed_tx.send(());
                 Ok(reported)
             },
@@ -15079,9 +13731,8 @@ async fn attach_ended_from_other_side_notice_exit254_before_the_record() {
     );
 }
 
-/// Starts the stopped box `web` on `host` again by its resume, so the
-/// next round of a test attaches to a running box. A harness box resumes
-/// through the same create flow, so this creates it afresh under the name.
+/// Starts the stopped box `web` on `host` again for the next round of a test. A harness box
+/// resumes through the create flow, so this creates it afresh under the name.
 async fn resume_for_attach_test(daemon: &mut minimald::test_harness::TestClient, host: &LocalHost) {
     cmd::rm_box_on_hosts(vec![host.clone()], "web", true, &mut confirmed_rm())
         .await
@@ -15090,9 +13741,6 @@ async fn resume_for_attach_test(daemon: &mut minimald::test_harness::TestClient,
     create_attach_box(daemon, "web", project.path(), Some(true)).await;
 }
 
-/// BCLI-068: a connection to the box's host that fails during the attach
-/// fails the command with exit 7 and names the host, whether or not the
-/// host still answers.
 #[tokio::test]
 async fn attach_connection_failure_exit7() {
     let target = ending_target("alpha.local-minvmd0");
@@ -15104,7 +13752,6 @@ async fn attach_connection_failure_exit7() {
         "The connection to host alpha.local-minvmd0 failed during the attach. \
          Run `min box attach web` to attach again."
     );
-    // The binary finds the refusal through the error chain it travels in.
     let err = anyhow::Error::from(refusal).context("attaching");
     assert_eq!(attach_refusal(&err).1, 7);
 
@@ -15120,14 +13767,12 @@ async fn attach_connection_failure_exit7() {
         );
     }
 
-    // A host with no daemon at its socket is read as silent.
     let down = address_host(LOCAL_MINVMD_PROVIDER, "alpha.local-minvmd0", false);
     assert_eq!(
         box_after_attach(&down, target.box_id).await,
         BoxAfterAttach::HostSilent
     );
 
-    // ssh's 255 over a host that still answers is a lost connection too.
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
     alpha.create("web", Some(true)).await;
     let err = box_attach_on_hosts(
@@ -15142,9 +13787,8 @@ async fn attach_connection_failure_exit7() {
     assert_eq!(attach_refusal(&err).1, 7);
 }
 
-/// Runs one step of the address end-to-end test below inside its own
-/// `box_address_step` span, and records the command with its output in
-/// `runs`. The step number keeps each run's span apart in the log.
+/// Runs one step of the address end-to-end test inside its own `box_address_step` span and
+/// records the command with its output in `runs`. The step number keeps each run's span apart.
 async fn run_address_step<F>(
     runs: &mut Vec<BoxCommandRun>,
     box_id: &str,
@@ -15169,14 +13813,6 @@ where
     exit
 }
 
-// The address and machine-output slice end to end:
-// one box over a harness daemon on the native host's
-// socket. `min box show|stop|rm` take its id, its name and
-// provider/host/name. An address that names no box ends with exit 4, and
-// an unqualified name while a host does not answer ends with exit 7. Each
-// `-o json` box object carries its `min/v1/box` schema, and a secret
-// renders only as its reference. A failed step prints every command run so
-// far, with its stdout, stderr and exit code.
 #[tokio::test]
 async fn box_address_and_json_output_end_to_end() {
     use crate::output::{ObjectType, OutputMode, Rendered, Secret};
@@ -15217,7 +13853,6 @@ async fn box_address_and_json_output_end_to_end() {
     let qualified = format!("{}/{}/web", host.provider, host.host);
     let mut runs = Vec::new();
 
-    // `min box show <address>`: the record of the box the address names.
     let show = async |address: &str, out: &mut Vec<u8>| {
         let hosts = local_hosts(&global)?;
         let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, address, "box show").await?;
@@ -15233,7 +13868,6 @@ async fn box_address_and_json_output_end_to_end() {
         Ok(())
     };
 
-    // The id, the name and provider/host/name each show the same box.
     for address in [id.as_str(), "web", qualified.as_str()] {
         let step = async |out: &mut Vec<u8>| show(address, out).await;
         let command = format!("min box show {address}");
@@ -15241,7 +13875,6 @@ async fn box_address_and_json_output_end_to_end() {
         let transcript = box_transcript(&runs);
         assert_eq!(exit, 0, "{transcript}");
         let shown = &runs.last().expect("the step ran").stdout;
-        // gominimal/minimal#4006: the record opens with the box's name.
         assert_eq!(
             shown.lines().next(),
             Some("web  session · running"),
@@ -15256,8 +13889,6 @@ async fn box_address_and_json_output_end_to_end() {
         );
     }
 
-    // `min box show no-such-box`: exit 4, and the refusal names the
-    // address.
     let missing = async |out: &mut Vec<u8>| show("no-such-box", out).await;
     let command = "min box show no-such-box".to_owned();
     let exit = run_address_step(&mut runs, &id, command, missing).await;
@@ -15270,9 +13901,8 @@ async fn box_address_and_json_output_end_to_end() {
     );
     assert_eq!(run.stdout, "", "{transcript}");
 
-    // `min box show web` while the selected VM host does not answer: exit
-    // 7, the refusal names that host, and no box is chosen although the
-    // native host has one named web.
+    // The selected VM host does not answer, so no box is chosen although the native host has one
+    // named web.
     let mut native = host.clone();
     native.selected = false;
     let down = LocalHost {
@@ -15298,8 +13928,6 @@ async fn box_address_and_json_output_end_to_end() {
     );
     assert_eq!(run.stdout, "", "{transcript}");
 
-    // `min box list -o json`: every object carries the `min/v1/box`
-    // schema, with the box's id, name, provider and host.
     let list_json = async |out: &mut Vec<u8>| {
         let mut client = connect_daemon(&global).await?;
         let listed: Vec<ListedBox> = list_box_records(&mut client, None)
@@ -15334,7 +13962,6 @@ async fn box_address_and_json_output_end_to_end() {
     assert_eq!(objects[0]["provider"], host.provider, "{transcript}");
     assert_eq!(objects[0]["host"], host.host.as_str(), "{transcript}");
 
-    // A secret renders only as its reference, in every output mode.
     #[derive(serde::Serialize)]
     struct BoxSecret {
         name: &'static str,
@@ -15364,8 +13991,6 @@ async fn box_address_and_json_output_end_to_end() {
         }
     }
 
-    // `min box stop <id>` and `min box rm provider/host/name`: the
-    // changing verbs take the same addresses.
     let stop = async |out: &mut Vec<u8>| {
         stop_box_on_hosts(local_hosts(&global)?, out, &id, false).await?;
         Ok(())
@@ -15390,16 +14015,12 @@ async fn box_address_and_json_output_end_to_end() {
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 0, "{transcript}");
 
-    // The removed box is not found by its id any more.
     let gone = async |out: &mut Vec<u8>| show(&id, out).await;
     let command = format!("min box show {id}");
     let exit = run_address_step(&mut runs, &id, command, gone).await;
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 4, "{transcript}");
 
-    // Each command that resolves an address logs one resolution inside
-    // its step's span: the host it reached for a resolved address, or the
-    // outcome of a refused one.
     let log = log.contents();
     let resolutions = |step: usize, outcome: &str| {
         let span = format!("box_address_step{{step={step} box_id=\"{id}\"}}");
@@ -15434,10 +14055,8 @@ async fn box_address_and_json_output_end_to_end() {
     }
 }
 
-/// A native host whose socket a harness daemon serves, with a running box
-/// named `web` and a running box named `locked` whose spec sets `[io]
-/// exec_enabled = false`. Holds the state dir, the daemon and the project
-/// dir.
+/// A native host whose socket a harness daemon serves, with a running box `web` and a running box
+/// `locked` whose spec sets `[io] exec_enabled = false`.
 struct ExecHost {
     _state: tempfile::TempDir,
     _server: minimald::test_harness::TestServer,
@@ -15475,7 +14094,6 @@ async fn exec_host() -> ExecHost {
     let web =
         minimald::test_harness::create_configured_session(&mut daemon, "web", project_path).await;
 
-    // The same steps as `create_configured_session`, with a stored spec.
     let mut create = minimald::test_harness::create_session_req("locked", project_path);
     create.spec = Some(serde_json_lenient::json!({
         "v": 0,
@@ -15511,8 +14129,6 @@ async fn exec_host() -> ExecHost {
     }
 }
 
-/// One `min box exec` run: what it wrote to stdout and stderr, the error
-/// it ended with, and the exit code `main` gives that ending.
 struct ExecRun {
     stdout: String,
     stderr: String,
@@ -15537,7 +14153,6 @@ impl ExecRun {
         }
     }
 
-    /// The error as `main` prints it after `error: `.
     fn message(&self) -> Option<String> {
         self.error.as_ref().map(|e| format!("{e:#}"))
     }
@@ -15552,8 +14167,6 @@ impl std::fmt::Display for ExecRun {
     }
 }
 
-/// The exit code `main` ends with for `error`, as its `failure_exit_code`
-/// maps the `min box exec` failures.
 fn exec_failure_code(error: &anyhow::Error) -> u8 {
     if let Some(refusal) = error.downcast_ref::<BoxExecRefusal>() {
         return refusal.exit_code();
@@ -15573,7 +14186,6 @@ fn exec_failure_code(error: &anyhow::Error) -> u8 {
     1
 }
 
-/// `min box exec <target> <flags> -- <argv>`, parsed as the CLI parses it.
 fn box_exec_request(target: &str, flags: &[&str], argv: &[&str]) -> cmd::BoxExecRequest {
     let mut words = vec!["min", "box", "exec", target];
     words.extend_from_slice(flags);
@@ -15588,8 +14200,6 @@ fn box_exec_request(target: &str, flags: &[&str], argv: &[&str]) -> cmd::BoxExec
     }
 }
 
-/// Runs `min box exec` for `request` against the harness daemon of `host`,
-/// with a terminal on stdin when `terminal` is set.
 async fn run_box_exec_on_host_with(
     host: &ExecHost,
     request: &cmd::BoxExecRequest,
@@ -15628,7 +14238,6 @@ struct Script {
     gap: std::time::Duration,
 }
 
-/// A daemon's answer on an exec channel: `stdout`, `stderr`, then `status`.
 fn answer(stdout: &[u8], stderr: &[u8], status: u32) -> Script {
     let mut msgs = Vec::new();
     if !stdout.is_empty() {
@@ -15654,8 +14263,6 @@ fn answer(stdout: &[u8], stderr: &[u8], status: u32) -> Script {
     }
 }
 
-/// Exec channels whose daemon answers each channel with the next script,
-/// and records the exec form each channel carried.
 struct ScriptedChannels {
     opened: Vec<String>,
     scripts: std::collections::VecDeque<Script>,
@@ -15712,8 +14319,6 @@ impl cmd::ExecChannels for ScriptedChannels {
     }
 }
 
-/// Runs `request` over channels that answer with `scripts`. Returns the run
-/// and the exec form of each channel it opened.
 async fn run_scripted_exec(
     request: &cmd::BoxExecRequest,
     scripts: Vec<Script>,
@@ -15741,10 +14346,8 @@ async fn run_scripted_exec(
     (ExecRun::of(result, &stdout, &stderr), opened)
 }
 
-/// An exec id as the daemon mints one.
 const AN_EXEC_ID: &str = "01928a3b-4c5d-7e6f-8a9b-0c1d2e3f4a5b";
 
-/// The exec form `min box exec` sends for `argv` in `mode`.
 fn exec_form(
     argv: &[&str],
     mode: minimald_rpc::exec::ExecMode,
@@ -15757,12 +14360,8 @@ fn exec_form(
     })
 }
 
-/// The modes of `min box exec`, as its flags give them.
 const EXEC_MODES: [&[&str]; 3] = [&[], &["--detach"], &["-t"]];
 
-// A box removed before its exec's command started is answered with
-// the daemon's removed line and exit 4 (not found), and `min box exec`
-// says so in its own words, in every mode.
 #[tokio::test]
 async fn box_exec_says_the_box_was_removed_before_the_command_started() {
     for flags in EXEC_MODES {
@@ -15785,8 +14384,6 @@ async fn box_exec_says_the_box_was_removed_before_the_command_started() {
     }
 }
 
-// A host that answers the exec request with a bare failure, and
-// keeps the channel open, no longer keeps `min box exec` waiting.
 #[tokio::test]
 async fn box_exec_ends_when_the_host_refuses_the_request_and_keeps_the_channel() {
     for flags in EXEC_MODES {
@@ -15811,9 +14408,6 @@ async fn box_exec_ends_when_the_host_refuses_the_request_and_keeps_the_channel()
     }
 }
 
-// `--timeout` bounds the wait for the box's host to take the
-// command. A host that never answers ends the wait with exit 124 at the
-// timeout, in every mode.
 #[tokio::test(start_paused = true)]
 async fn box_exec_timeout_bounds_a_host_that_never_answers() {
     for flags in EXEC_MODES {
@@ -15849,10 +14443,6 @@ async fn box_exec_timeout_bounds_a_host_that_never_answers() {
     }
 }
 
-// Once the box's host has taken the command, `min box exec` waits
-// for it on the host's own timeout and stops its own clock. A command
-// whose start and output come well past `--timeout` on the client's clock
-// still runs to its end.
 #[tokio::test(start_paused = true)]
 async fn box_exec_timeout_leaves_a_taken_command_to_the_host() {
     let mut taken = answer(b"done\n", b"", 0);
@@ -15872,9 +14462,6 @@ async fn box_exec_timeout_leaves_a_taken_command_to_the_host() {
     assert_eq!(run.stdout, "done\n", "{run}");
 }
 
-// Against a real daemon, an exec for a box the daemon no longer has
-// is answered and returns at once, with the removed refusal. Before the
-// fix the daemon answered a bare failure and never closed the channel.
 #[tokio::test]
 async fn box_exec_into_a_box_the_host_no_longer_has_returns_at_once() {
     let host = exec_host().await;
@@ -15912,12 +14499,9 @@ async fn box_exec_into_a_box_the_host_no_longer_has_returns_at_once() {
     }
 }
 
-// The answer bound counts the answers a real host still owes once
-// the channel is open. Against the harness daemon, the answers that come
-// before anything else on an exec channel number `replies_to_exec()`: the
-// host's open has read the session env request's answer, so the exec's is
-// the one left. A count one too high would keep the bound armed past the
-// host taking the command, and end a silent command at the client's clock.
+// The harness daemon sends `replies_to_exec()` answers before anything else on an exec channel.
+// A count one too high keeps the answer bound armed past the host taking the command, and ends a
+// silent command at the client's clock.
 #[tokio::test]
 async fn box_exec_counts_the_answers_a_real_host_still_owes() {
     use cmd::ExecChannels as _;
@@ -15949,9 +14533,6 @@ async fn box_exec_counts_the_answers_a_real_host_still_owes() {
     assert_eq!(answers, channels.replies_to_exec(), "then {first_other:?}");
 }
 
-// Six `min box exec` racing `min box rm --force` against a real
-// daemon all return. Each run either ran, or ends with a refusal that names
-// why: the box was removed, is not running, or no longer has its name.
 #[tokio::test]
 async fn box_exec_racing_a_forced_removal_never_hangs() {
     for round in 0..3 {
@@ -16013,12 +14594,6 @@ async fn box_exec_racing_a_forced_removal_never_hangs() {
     }
 }
 
-// BCLI-053: `min box exec web -- <cmd>` sends the command to the box as
-// BOX-149's attached exec, relays its stdout and stderr, and exits with its
-// code. Against a harness daemon, a box whose spec turns exec off is
-// refused with exit 5, and a box that is not running with exit 2, in every
-// mode, each in the CLI's own words. The command's span records the verb,
-// the box id and the outcome.
 #[tokio::test]
 async fn box_exec_runs_command_and_exits_with_its_code() {
     use minimald_rpc::exec::ExecMode;
@@ -16106,12 +14681,6 @@ async fn box_exec_runs_command_and_exits_with_its_code() {
     }
 }
 
-// NET-079: an exec whose injection could not join the box's classifier leaf
-// never ran its command. The daemon's one line and exit code become the
-// CLI's own refusal: exit 2 when the box stopped before the command
-// started, exit 5 when the box's network rules could not be applied to it,
-// with the error the host met and `min bug` as the next step. The same line
-// under another exit code is the command's own stderr.
 #[tokio::test]
 async fn box_exec_reports_an_injection_that_never_started_as_a_refusal() {
     use minimald_rpc::exec::{INJECTION_BOX_STOPPED_TEXT, INJECTION_UNPLACED_TEXT};
@@ -16159,6 +14728,7 @@ async fn box_exec_reports_an_injection_that_never_started_as_a_refusal() {
         assert_eq!(run.stderr, "", "split: no other words\n{run}");
     }
 
+    // The same line under another exit code is the command's own stderr.
     for line in [INJECTION_BOX_STOPPED_TEXT, unplaced.as_str()] {
         let (run, _) = run_scripted_exec(
             &box_exec_request("web", &[], &["make"]),
@@ -16185,9 +14755,6 @@ async fn box_exec_reports_an_injection_that_never_started_as_a_refusal() {
     }
 }
 
-// BCLI-053: `min box exec -t` with a stdin that is not a terminal is refused
-// with exit 2 before the box resolves. The refusal says why and what to do,
-// and no exec starts in the box.
 #[tokio::test]
 async fn box_exec_tty_refuses_without_a_terminal() {
     let log = minimald::test_harness::captured_log();
@@ -16222,9 +14789,6 @@ async fn box_exec_tty_refuses_without_a_terminal() {
     assert_eq!(refused, 2, "one `no terminal` event for each run\n{log}");
 }
 
-// BCLI-053: `min box exec -t` starts BOX-149's terminal exec, prints its
-// exec id to stderr, then attaches to it by that id and writes nothing but
-// the exec's output to stdout. It exits with the exec's code.
 #[tokio::test]
 async fn box_exec_tty_prints_exec_id_to_stderr() {
     use minimald_rpc::exec::{ExecId, ExecMode, ExecRequest};
@@ -16257,9 +14821,6 @@ async fn box_exec_tty_prints_exec_id_to_stderr() {
     );
 }
 
-// BCLI-053: `min box exec --detach` starts BOX-149's detached exec, prints
-// only its exec id to stdout, and returns without waiting for the command.
-// A start that runs nothing prints the reason on stderr and its code.
 #[tokio::test]
 async fn box_exec_detach_prints_id_and_returns() {
     use minimald_rpc::exec::ExecMode;
@@ -16303,9 +14864,6 @@ async fn box_exec_detach_prints_id_and_returns() {
     );
 }
 
-// BCLI-053: `--timeout <duration>` takes seconds, minutes or hours, refuses
-// anything else, and asks for the exec's own timeout in every
-// mode.
 #[tokio::test]
 async fn box_exec_timeout_flag_requests_exec_timeout() {
     use minimald_rpc::exec::ExecMode;
@@ -16356,10 +14914,6 @@ async fn box_exec_timeout_flag_requests_exec_timeout() {
     assert_eq!(opened[0], exec_form(&["make"], ExecMode::Tty, Some(3600)));
 }
 
-// BCLI-053: an exec that its own timeout ended returns 124 from `min box
-// exec` in each mode that waits for it, and from the wait for the exec by
-// its id, as the timeout failure that a machine-mode run answers with
-// `code = "timeout"`. A command that exits 124 by itself is not one.
 #[tokio::test]
 async fn exec_timeout_returns_124_from_exec_and_wait_exec() {
     use minimald_rpc::exec::{ExecId, ExecRequest};
@@ -16396,8 +14950,6 @@ async fn exec_timeout_returns_124_from_exec_and_wait_exec() {
     assert_eq!(run.exit, 124, "{run}");
     assert!(run.error.is_none(), "exit 124 before the timeout\n{run}");
 
-    // With a terminal: the attach ends with 124, and the exec's wait says
-    // why, in the daemon's words.
     let id = ExecId::parse(AN_EXEC_ID).unwrap();
     let timed_out = format!("exec {AN_EXEC_ID} ran past its timeout and was stopped.\n");
     let (run, opened) = run_scripted_exec(
@@ -16420,8 +14972,6 @@ async fn exec_timeout_returns_124_from_exec_and_wait_exec() {
     );
     assert_eq!(opened.last(), Some(&ExecRequest::ExecWait(id.clone())));
 
-    // The wait for an exec by its id, as `min box wait <box> --exec <id>`
-    // makes it.
     for (said, status, timeout) in [
         (timed_out.as_str(), 124, true),
         ("", 124, false),
@@ -16451,9 +15001,6 @@ async fn exec_timeout_returns_124_from_exec_and_wait_exec() {
     }
 }
 
-/// A harness daemon under `state` that the native host's socket serves,
-/// with the global flags that select it, as the first-slice test sets
-/// them up.
 async fn native_box_daemon(
     minimal_dir: &std::path::Path,
     state: tempfile::TempDir,
@@ -16476,8 +15023,6 @@ async fn native_box_daemon(
     (server, global)
 }
 
-/// `min box events` arguments for `target`, or for the children of
-/// `parent`.
 fn events_args(target: Option<&str>, parent: Option<&str>, follow: bool) -> BoxEventsArgs {
     BoxEventsArgs {
         target: target.map(str::to_owned),
@@ -16487,7 +15032,6 @@ fn events_args(target: Option<&str>, parent: Option<&str>, follow: bool) -> BoxE
     }
 }
 
-/// Each line `min box events -o jsonl` wrote, as a JSON object.
 fn event_lines(out: &[u8]) -> Vec<serde_json_lenient::Value> {
     String::from_utf8_lossy(out)
         .lines()
@@ -16515,8 +15059,6 @@ impl SharedOut {
         event_lines(&self.0.lock().unwrap())
     }
 
-    /// Waits until the command wrote more than `count` lines, and returns
-    /// them all.
     async fn more_than(&self, count: usize) -> Vec<serde_json_lenient::Value> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -16533,9 +15075,6 @@ impl SharedOut {
     }
 }
 
-// BCLI-062, BOX-017: `min box cp <box>:<path> <local>` copies a file out
-// of a stopped box, from the files the box kept, into a local directory
-// under the file's own name or to a local file path.
 #[tokio::test]
 async fn box_cp_reads_stopped_box_as_box_017() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -16602,15 +15141,12 @@ async fn box_cp_reads_stopped_box_as_box_017() {
         "a missing file ends with the not-found code: {missing:#}"
     );
     assert!(!local.path().join("gone.txt").exists());
-    // A failed copy leaves no temporary file beside the destination either.
     assert_eq!(
         std::fs::read_dir(local.path()).unwrap().count(),
         2,
         "only notes.txt and copied.txt"
     );
 
-    // A directory fails after the temporary file exists. The error says
-    // the path is a directory, and the temporary file is gone.
     let dir = box_cp_on_hosts(
         local_hosts(&global).unwrap(),
         "web:/workbench",
@@ -16643,9 +15179,6 @@ async fn box_cp_reads_stopped_box_as_box_017() {
     );
 }
 
-// BCLI-016: `min box events <box> -o jsonl` replays every event the box
-// kept, oldest first, also after the box stopped. Each line is one
-// `min/v1/event` object with `ts`, `box`, `parent`, `type` and `data`.
 #[tokio::test]
 async fn events_jsonl_replay_schema_fields() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -16717,7 +15250,6 @@ async fn events_jsonl_replay_schema_fields() {
         last_ts = Some(ts);
     }
 
-    // The text form gives one line for each event, with its type.
     let mut text_args = events_args(Some("web"), None, false);
     text_args.output = None;
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -16730,9 +15262,6 @@ async fn events_jsonl_replay_schema_fields() {
     .await
     .expect("the text replay");
     let text = String::from_utf8_lossy(&out);
-    // gominimal/minimal#4006: a heading that names the box and the day,
-    // then one line for each event: the time in local time, then the
-    // event, and no id, since the command names one box.
     let mut text_lines = text.lines();
     let heading = text_lines.next().expect("a heading");
     assert!(heading.starts_with("web  "), "{text}");
@@ -16748,13 +15277,9 @@ async fn events_jsonl_replay_schema_fields() {
         .0;
     chrono::NaiveTime::parse_from_str(time, "%H:%M:%S")
         .unwrap_or_else(|e| panic!("{time:?} is a local time: {e}"));
-    // A detail prints as words, not as JSON.
     assert!(!text.contains('{'), "{text}");
 }
 
-// BCLI-016: `min box events --follow` replays the events the box kept,
-// then writes each new one as it happens, and ends when the box is
-// removed.
 #[tokio::test]
 async fn events_follow_replays_then_tails() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -16813,8 +15338,6 @@ async fn events_follow_replays_then_tails() {
     assert!(lines.len() > replayed.len(), "{lines:?}");
 }
 
-/// Sets `parent` in the record of box `id` that the daemon keeps under
-/// `state`, as a box created inside `parent` has it.
 fn set_record_parent(state: &std::path::Path, id: boxes::SessionId, parent: boxes::SessionId) {
     fn records(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -16846,9 +15369,6 @@ fn set_record_parent(state: &std::path::Path, id: boxes::SessionId, parent: boxe
     panic!("no record of box {id} under {}", state.display());
 }
 
-// BCLI-016: `min box events --parent <box>` merges the event streams of
-// every child of the box into one, in time order, each event naming its
-// box. A box that is not a child is left out.
 #[tokio::test]
 async fn events_parent_merges_children() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -16906,7 +15426,6 @@ async fn events_parent_merges_children() {
         })
         .collect();
     assert!(ts.is_sorted(), "one stream in time order: {lines:?}");
-    // Each child's own stream keeps its order inside the merge.
     for child in [first, second] {
         let types: Vec<&str> = lines
             .iter()
@@ -16917,8 +15436,6 @@ async fn events_parent_merges_children() {
         assert!(types.len() > 1, "the stop is in the stream: {lines:?}");
     }
 
-    // The text form names the child on each line, after the time
-    // (gominimal/minimal#4006).
     let mut text_args = events_args(None, Some("lead"), false);
     text_args.output = None;
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -16931,7 +15448,6 @@ async fn events_parent_merges_children() {
     .await
     .expect("the merged text replay");
     let text = String::from_utf8_lossy(&out);
-    // A heading names the parent, then one line for each event.
     assert!(text.starts_with("lead  "), "{text}");
     assert_eq!(text.lines().count(), lines.len() + 1, "{text}");
     for line in text.lines().skip(1) {
@@ -16942,8 +15458,6 @@ async fn events_parent_merges_children() {
         );
     }
 
-    // A box with no children names the box and its host on stderr, and
-    // writes no event.
     let (mut out, mut err) = (Vec::new(), Vec::new());
     box_events_on_hosts(
         local_hosts(&global).unwrap(),
@@ -16961,8 +15475,6 @@ async fn events_parent_merges_children() {
     );
 }
 
-// Issue 3024: `min box events --parent <box> --follow` adds the stream of
-// a box that becomes a child of the parent after the follow starts.
 #[tokio::test]
 async fn events_parent_follow_picks_up_new_children() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -17030,9 +15542,7 @@ async fn events_parent_follow_picks_up_new_children() {
     .expect("the new child's events arrive in time");
 }
 
-/// One scripted open of a child's read on a [`FakeChildHost`].
 enum FakeOpen {
-    /// The open fails.
     Fails,
     /// The open succeeds, and the daemon refuses the read before its first
     /// event, as it does for a box removed after the listing.
@@ -17041,18 +15551,14 @@ enum FakeOpen {
     Event,
 }
 
-/// The host state behind a [`FakeChildHost`].
 #[derive(Default)]
 struct FakeChildHostState {
     listing: Vec<minimald_rpc::BoxListingEntry>,
-    /// The listing fails while this is set.
     list_fails: bool,
-    /// The listing never answers while this is set.
     list_hangs: bool,
     /// What each next open of a box does. With none left, it gives one
     /// event.
     opens: std::collections::HashMap<boxes::BoxId, std::collections::VecDeque<FakeOpen>>,
-    /// How many times each box's read was opened.
     opened: std::collections::HashMap<boxes::BoxId, u32>,
 }
 
@@ -17111,7 +15617,6 @@ impl ChildSource for FakeChildHost {
     }
 }
 
-/// The sender of the lines of a [`FakeLines`].
 type FakeLineTx = tokio::sync::mpsc::UnboundedSender<Result<Option<String>, String>>;
 
 /// The lines of a fake read: each line sent on its channel, and then
@@ -17159,7 +15664,6 @@ fn fake_listed(id: boxes::BoxId, parent: Option<boxes::BoxId>) -> minimald_rpc::
     }
 }
 
-/// One `event` line of the read of box `id`.
 fn fake_event_line(id: boxes::BoxId) -> String {
     serde_json_lenient::to_string(&minimald_rpc::ReadEventsUpdate::Event {
         event: boxes::events::BoxEvent {
@@ -17173,9 +15677,8 @@ fn fake_event_line(id: boxes::BoxId) -> String {
     .unwrap()
 }
 
-// gominimal/minimal#4211: once a followed box is renamed, an error's
-// command names it by its id, not by the new name, which can reach another
-// box, nor by the old one, which reaches none.
+// Once a followed box is renamed, an error's command names it by its id, since the new name can
+// reach another box and the old one reaches none.
 #[tokio::test]
 async fn events_follow_retry_names_a_renamed_box_by_its_id() {
     let id = boxes::BoxId::mint();
@@ -17245,7 +15748,6 @@ fn fake_follow(
     (task, out, child_tx)
 }
 
-/// The boxes of the events `out` holds.
 fn boxes_in(out: &SharedOut) -> Vec<String> {
     out.lines()
         .iter()
@@ -17253,9 +15755,6 @@ fn boxes_in(out: &SharedOut) -> Vec<String> {
         .collect()
 }
 
-// gominimal/minimal#4211: a child renamed during `--parent --follow` is
-// named by its new name on every later line, as a fresh read names it.
-// The line that says the follow waits goes to the command's own stderr.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_names_a_renamed_child_by_its_new_name() {
     let local = tokio::task::LocalSet::new();
@@ -17316,7 +15815,6 @@ async fn events_parent_follow_names_a_renamed_child_by_its_new_name() {
         .await;
 }
 
-/// A host with the parent and its first child, as the follow starts.
 fn fake_family() -> (FakeChildHost, boxes::BoxId, boxes::BoxId) {
     let host = FakeChildHost::default();
     let (parent, child) = (boxes::BoxId::mint(), boxes::BoxId::mint());
@@ -17325,9 +15823,6 @@ fn fake_family() -> (FakeChildHost, boxes::BoxId, boxes::BoxId) {
     (host, parent, child)
 }
 
-// Issue 3346: a new child whose read the daemon refuses before its first
-// event, as for a child removed right after a listing, does not end the
-// follow. It is opened again while the listings show it.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_retries_a_child_refused_before_its_first_event() {
     let local = tokio::task::LocalSet::new();
@@ -17350,8 +15845,6 @@ async fn events_parent_follow_retries_a_child_refused_before_its_first_event() {
         .await;
 }
 
-// Issue 3346: a new child that is refused before its first event and then
-// leaves the listing is dropped, and the follow goes on.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_drops_a_refused_child_that_is_gone() {
     let local = tokio::task::LocalSet::new();
@@ -17383,8 +15876,6 @@ async fn events_parent_follow_drops_a_refused_child_that_is_gone() {
         .await;
 }
 
-// Issue 3346: a new child whose read never opens, while the listings keep
-// showing it, ends the follow with the open error after CHILD_OPEN_TRIES.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_stops_on_a_child_that_never_opens() {
     let local = tokio::task::LocalSet::new();
@@ -17421,8 +15912,6 @@ async fn events_parent_follow_stops_on_a_child_that_never_opens() {
         .await;
 }
 
-// Issue 3346: a new child whose read opens on its last try joins the
-// follow, and its earlier failed opens do not end the follow.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_adds_a_child_that_opens_on_its_last_try() {
     let local = tokio::task::LocalSet::new();
@@ -17447,8 +15936,6 @@ async fn events_parent_follow_adds_a_child_that_opens_on_its_last_try() {
         .await;
 }
 
-// Issue 3346: a listing that works after a short outage starts the count
-// of failed listings again, so a second short outage keeps the follow.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_resets_the_list_count_after_a_listing_works() {
     let local = tokio::task::LocalSet::new();
@@ -17477,8 +15964,6 @@ async fn events_parent_follow_resets_the_list_count_after_a_listing_works() {
         .await;
 }
 
-// Issue 3346: CHILD_LIST_TRIES failed listings in a row end the follow
-// with the list error, and one fewer does not.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_stops_after_the_list_tries() {
     let local = tokio::task::LocalSet::new();
@@ -17510,8 +15995,6 @@ async fn events_parent_follow_stops_after_the_list_tries() {
         .await;
 }
 
-// Issue 3346: a listing that never answers holds back no event of a stream
-// already in the follow, and it counts as a failed listing.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_prints_while_a_listing_hangs() {
     let local = tokio::task::LocalSet::new();
@@ -17545,8 +16028,6 @@ async fn events_parent_follow_prints_while_a_listing_hangs() {
         .await;
 }
 
-// Issue 3346: the follow ends on its own once the parent is removed and
-// every followed stream ended, and not before the parent is removed.
 #[tokio::test(start_paused = true)]
 async fn events_parent_follow_ends_when_the_parent_is_removed() {
     let local = tokio::task::LocalSet::new();
@@ -17579,8 +16060,6 @@ async fn events_parent_follow_ends_when_the_parent_is_removed() {
         .await;
 }
 
-/// A session record carrying `mode` and `box_addresses`, with everything
-/// else at its default.
 fn hold_record(
     mode: boxes::NetworkMode,
     box_addresses: Option<boxes::BoxAddresses>,
@@ -17618,12 +16097,6 @@ fn hold_record(
     }
 }
 
-/// NET-046: a named `none` box holds its name on the VM host, so the
-/// paths that release or move a hold treat it as a `host_ip` box. The
-/// dashboard's destroy (`dash/rpc.rs`) releases a hold only for a record
-/// `holds_name` accepts, and `min session rename` and the dashboard's
-/// rename move a hold only for such a record. An own-address box owns
-/// its name through its row, and holds nothing.
 #[test]
 fn none_box_hold_is_released_by_destroy_and_moved_by_rename() {
     assert!(
@@ -17644,12 +16117,6 @@ fn none_box_hold_is_released_by_destroy_and_moved_by_rename() {
     );
 }
 
-/// NET-022: a held port that frees after the VM start publishes on the VM
-/// host daemon only, so the guest reply carries no proxy port. The BOX NAMES
-/// row then reads the port the VM host daemon serves on, and says the names
-/// open through it, on one VM and across VMs. While the port is held, the
-/// HOSTNAME PROXY row names the cause once, and the BOX NAMES row does not
-/// repeat it.
 #[test]
 fn ls_warning_clears_on_recovery_with_no_guest_port() {
     let mut resp = listing_of(&[("web", None, None)]);
@@ -17721,7 +16188,6 @@ fn ls_warning_clears_on_recovery_with_no_guest_port() {
         "the HOSTNAME PROXY row names the served port:\n{after}"
     );
 
-    // Across VMs, each VM reads its own served ports.
     let listings = [
         cmd::VmListing {
             vm: "default".to_string(),
@@ -17787,9 +16253,6 @@ fn ls_warning_clears_on_recovery_with_no_guest_port() {
     );
 }
 
-// BOX-037: a task run whose box ran past its timeout exits 124, and says
-// why on stderr before the line about the kept box. The record decides
-// it, read only for a 124.
 #[tokio::test]
 async fn task_run_timeout_prints_why_and_exits_124() {
     use boxes::core::record::{ExitEnding, RecordState};
@@ -17836,9 +16299,6 @@ async fn task_run_timeout_prints_why_and_exits_124() {
     );
 }
 
-// BOX-037: a task that exits 124 by itself, or with any other code, gets
-// no timeout line: its record says `reason = "exit"`. A code other than
-// 124 does not read the record.
 #[tokio::test]
 async fn task_run_own_exit_124_prints_no_timeout_line() {
     use boxes::core::record::{ExitEnding, RecordState};
@@ -17864,9 +16324,6 @@ async fn task_run_own_exit_124_prints_no_timeout_line() {
     assert!(!timed_out);
     assert!(!read, "a code other than 124 does not read the record");
 
-    // The result line: `✓ <task>` for 0 and `✗ <task> exited with code
-    // <n>` on a terminal, the whole line green or red; piped, the words.
-    // How long it ran and the box it kept follow, dim (#4006).
     let ran = std::time::Duration::from_millis(140);
     let plain = crate::human_output::Style::plain();
     assert_eq!(
@@ -17900,16 +16357,12 @@ async fn task_run_own_exit_124_prints_no_timeout_line() {
         crate::task::kept_box_lines(tty, "greet", Some(0), None, "web-greet-3", ran),
         vec!["\x1b[32m✓ greet\x1b[0m  \x1b[2m0.1 s · box web-greet-3\x1b[0m".to_string()]
     );
-    // A run with no exit status has no result line, only the box it kept.
     assert_eq!(
         crate::task::kept_box_lines(plain, "check", None, None, "check-1", ran),
         vec!["Kept box check-1. Remove it with min box rm check-1.".to_string()]
     );
 }
 
-// BCLI-006: `min box show` reports the disk a stopped box holds, and
-// `min box prune --dry-run` lists each box it would remove with the disk
-// it holds and the sum, and removes nothing.
 #[tokio::test]
 async fn show_and_prune_dry_run_report_disk() {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
@@ -17944,8 +16397,6 @@ async fn show_and_prune_dry_run_report_disk() {
         (shown, String::from_utf8(out).unwrap())
     };
 
-    // The stopped box shows the disk it holds, and the running one shows
-    // no disk line.
     let (shown, text) = show(web).await;
     let bytes = shown.disk_bytes.expect("the daemon measures a stopped box");
     let disk = format!("Disk {}", format_disk(bytes));
@@ -17957,8 +16408,6 @@ async fn show_and_prune_dry_run_report_disk() {
     let (_, text) = show(live).await;
     assert!(!text.contains("Disk:"), "{text}");
 
-    // The dry run lists the stopped box with its disk and the sum, and
-    // leaves the running box out.
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let tally = prune_hosts(
         local_hosts(&global).unwrap(),
@@ -18006,11 +16455,9 @@ async fn show_and_prune_dry_run_report_disk() {
     );
     assert_eq!(String::from_utf8_lossy(&err), "");
 
-    // The dry run removed nothing: the stopped box still shows.
     let (shown, _) = show(web).await;
     assert_eq!(shown.record.state, "stopped");
 
-    // With nothing that matches, the dry run says so.
     let mut out = Vec::new();
     let none = PruneTally::default();
     finish_prune_dry_run(
@@ -18053,7 +16500,6 @@ async fn show_and_prune_dry_run_report_disk() {
     assert_eq!(format_disk(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
 }
 
-// BCLI-006: the unit follows the value as it prints, at every boundary.
 #[test]
 fn show_and_prune_dry_run_report_disk_unit_boundaries() {
     assert_eq!(format_disk(1023), "1023 B");
@@ -18065,13 +16511,6 @@ fn show_and_prune_dry_run_report_disk_unit_boundaries() {
     assert_eq!(format_disk(1023 * 1024 * 1024), "1023.0 MiB");
 }
 
-/// BCLI-017: bare `min init` writes the entry shape. The test drives
-/// `write_init_plan`, the write half of `run_init_flow`, with the plan the
-/// project initializer returns, and reads the file it writes. That file
-/// loads through mfile with no legacy-table hint and no unknown-field
-/// warning, its `[defaults]` holds only `state_key = "dev"`, and a session
-/// start on it sends the packages that `[sessions.default]` holds (D3112)
-/// and the project-wide state key.
 #[test]
 fn init_scaffolds_entry_shape_loads_and_starts_with_its_packages() {
     // The initializer's own output (`op::project::init::generate_mfile`,
@@ -18105,8 +16544,6 @@ fn init_scaffolds_entry_shape_loads_and_starts_with_its_packages() {
         toml::Value::Array(vec!["base".into(), "vim".into(), "git".into()]),
         "{written}"
     );
-    // The legacy tables are what make a load print a hint. The written
-    // file carries none of them.
     let hints = mfile::legacy::canonicalize(&mut doc.clone(), mfile::legacy::this_release())
         .expect("the scaffold reads");
     assert!(hints.is_empty(), "no legacy hint: {hints:?}\n{written}");
@@ -18142,9 +16579,6 @@ fn init_scaffolds_entry_shape_loads_and_starts_with_its_packages() {
     );
 }
 
-/// BCLI-017: the scaffold's session entry is `default`, so the first
-/// `min session start` on a fresh scaffold picks it with no entry typed,
-/// and the box takes the project name with no entry suffix.
 #[test]
 fn init_scaffold_first_session_start_takes_project_name() {
     const GENERATED: &str = "# Generated by `min init`\n\n\
@@ -18182,8 +16616,6 @@ fn init_scaffold_first_session_start_takes_project_name() {
     assert_eq!(created_box_name(&request).as_deref(), Some("my-app"));
 }
 
-/// A listed box for the `min box wait` tests: `web` in `state`, with the
-/// reason, the exit code and the signal its record keeps.
 fn waited_entry(
     state: &str,
     reason: Option<&str>,
@@ -18199,8 +16631,6 @@ fn waited_entry(
     }
 }
 
-// #4006: the `-o json` object of `min box wait` stays byte for byte what
-// it was, whatever the person's text around it says.
 #[test]
 fn json_output_fixture_box_wait() {
     let waited = [
@@ -18220,9 +16650,7 @@ fn json_output_fixture_box_wait() {
     crate::cmd::output::json_fixtures::assert_fixture("box-wait.json", &out);
 }
 
-// #4006: a text `min box wait` on a terminal ends with one result line, by
-// the box's name, marked by the wait's code. A box its own timeout ended
-// gets none: the error that ends the command says it.
+// A box its own timeout ended gets no result line, because the error that ends the command says it.
 #[test]
 fn box_wait_result_line_names_how_the_box_ended() {
     let one = |record, ended| BoxWaited {
@@ -18279,9 +16707,6 @@ fn box_wait_result_line_names_how_the_box_ended() {
     assert_eq!(wait_result_line(tty, &timed_out, "web"), None);
 }
 
-// CodeRabbit on #4203: the GitHub-token note is kept once a day for the
-// project's root, so a start from a subfolder of the same project does not
-// print it a second time that day.
 #[test]
 fn daily_note_is_kept_by_the_project_root() {
     let project = tempfile::tempdir().unwrap();
@@ -18310,32 +16735,22 @@ fn daily_note_is_kept_by_the_project_root() {
     );
 }
 
-// CodeRabbit on #4203: `min box logs -f` says each end of the followed
-// box, and a box that starts again and ends between two reads gets a line
-// for that end too. The count comes from the box's `exited` events.
 #[test]
 fn logs_follow_says_every_end_between_two_reads() {
     let reasons = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-    // The first read says the current end, when the record has ended.
     assert_eq!(
         crate::cmd::ends_to_say(None, &reasons(&["exit"]), Some("exited")),
         ["exited"]
     );
     assert!(crate::cmd::ends_to_say(None, &reasons(&["exit"]), Some("running")).is_empty());
-    // A stop, then a start and an exit between two reads: both are said.
     assert_eq!(
         crate::cmd::ends_to_say(Some(1), &reasons(&["exit", "stopped", "exit"]), None),
         ["stopped", "exited"]
     );
-    // No new end, and a count the host lowered, say nothing.
     assert!(crate::cmd::ends_to_say(Some(2), &reasons(&["exit", "exit"]), None).is_empty());
     assert!(crate::cmd::ends_to_say(Some(3), &reasons(&["exit"]), None).is_empty());
 }
 
-// #4006: `min box logs -f` says when the followed box has ended. A box
-// that can start again says more can come then, whether it stopped or
-// exited. CodeRabbit on #4203: an exited session box resumes (BOX-030),
-// so its line no longer says nothing more will come.
 #[test]
 fn logs_follow_says_when_the_box_ended() {
     assert_eq!(
@@ -18359,15 +16774,12 @@ fn logs_follow_says_when_the_box_ended() {
             .dim(&crate::cmd::follow_ended_line("il1", "exited", false)),
         "\x1b[2mil1 has ended; nothing more will come.\x1b[0m"
     );
-    // A box with a terminal resumes, and an `until_stopped` box restarts.
-    // Any other box stays ended.
     assert!(crate::cmd::starts_again(true, Some("until_complete")));
     assert!(crate::cmd::starts_again(false, Some("until_stopped")));
     assert!(!crate::cmd::starts_again(false, Some("until_complete")));
     assert!(!crate::cmd::starts_again(false, None));
 }
 
-/// The record of box `id` on `host`, as `min box show` reads it.
 async fn shown_record(host: &LocalHost, id: boxes::SessionId) -> minimald_rpc::BoxListingEntry {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
@@ -18382,10 +16794,6 @@ async fn shown_record(host: &LocalHost, id: boxes::SessionId) -> minimald_rpc::B
     }
 }
 
-// BCLI-013: `min box wait` gives back the exit code the record keeps, and
-// 128 plus the signal for a stopped box with no exit code. A box that has
-// not ended is still waited on. Over a harness daemon, the wait on a
-// stopped box returns what its record keeps.
 #[tokio::test]
 async fn box_wait_returns_retained_exit_code_or_128_plus_signal() {
     for (entry, code) in [
@@ -18430,8 +16838,6 @@ async fn box_wait_returns_retained_exit_code_or_128_plus_signal() {
     assert_eq!(code, expected, "{record:?}");
 }
 
-// BCLI-013, BOX-154: a stopped record with neither an exit code nor a
-// signal is an orphaned stop, and the wait gives back 137.
 #[test]
 fn box_wait_orphaned_stopped_record_returns_137() {
     let orphaned = waited_entry("stopped", Some("stopped"), None, None);
@@ -18440,9 +16846,6 @@ fn box_wait_orphaned_stopped_record_returns_137() {
     assert_eq!(wait_exit(&no_reason, "web"), Some(Ok(137)));
 }
 
-// BCLI-013, BCLI-033: `min box wait -o json` writes one `min/v1/wait`
-// object on stdout that says how the box ended: what its record keeps and
-// the code the wait exits with. A text run writes nothing on stdout.
 #[test]
 fn box_wait_json_lists_how_the_box_ended() {
     let id = "0199f000-0000-7000-8000-000000000001";
@@ -18548,10 +16951,6 @@ fn box_wait_json_lists_how_the_box_ended() {
     }
 }
 
-// BCLI-013: `min box wait --timeout` stops waiting on a box that still
-// runs, with exit 124 and the `wait_timeout` error that names the box id,
-// and leaves the box running.
-// A wait with no timeout returns once the box is stopped.
 #[tokio::test]
 async fn box_wait_timeout_flag_returns_124_box_runs_on() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -18611,15 +17010,10 @@ async fn box_wait_timeout_flag_returns_124_box_runs_on() {
     assert_eq!(wait_exit(&record, "web"), Some(Ok(code)), "{record:?}");
 }
 
-// BCLI-014: a box whose `exited` reason is `timeout` gives the `timeout`
-// error with exit 124, whatever exit code its record keeps. `min box wait`
-// answers it so, and the run verbs share the same error.
 #[tokio::test]
 async fn run_verbs_and_wait_timeout_return_124_with_code_timeout() {
     use boxes::core::record::{ExitEnding, RecordState};
 
-    // `min task run` and `min box run`: a 124 on a record that its timeout
-    // ended is the `timeout` error, and the run prints its line only once.
     let timed_out = crate::task::ended_at_timeout(Some(124), || {
         std::future::ready(Some(RecordState::Exited(ExitEnding::Timeout)))
     })
@@ -18633,7 +17027,6 @@ async fn run_verbs_and_wait_timeout_return_124_with_code_timeout() {
         run_timed_out.is_printed(),
         "the run printed its timeout line"
     );
-    // A 124 from the entrypoint itself, with reason `exit`, stays its code.
     let timed_out = crate::task::ended_at_timeout(Some(124), || {
         std::future::ready(Some(RecordState::Exited(ExitEnding::Exit {
             exit_code: 124,
@@ -18668,8 +17061,6 @@ async fn run_verbs_and_wait_timeout_return_124_with_code_timeout() {
     );
 }
 
-/// The directory of the box `id` in the store the daemon keeps under
-/// `state`: the one whose `record.json` names the box.
 fn box_store_dir(state: &std::path::Path, id: boxes::SessionId) -> std::path::PathBuf {
     fn walk(dir: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
@@ -18692,8 +17083,6 @@ fn box_store_dir(state: &std::path::Path, id: boxes::SessionId) -> std::path::Pa
     walk(state, &id.to_string()).unwrap_or_else(|| panic!("no record of box {id}"))
 }
 
-/// Appends `bytes` to the output log of the box in `dir`, as its host
-/// appends the box's terminal output.
 fn append_box_output(dir: &std::path::Path, bytes: &[u8]) {
     use std::io::Write as _;
     std::fs::OpenOptions::new()
@@ -18706,12 +17095,10 @@ fn append_box_output(dir: &std::path::Path, bytes: &[u8]) {
 }
 
 impl SharedOut {
-    /// Everything the command wrote so far, as text.
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 
-    /// Waits until the command wrote `needle`.
     async fn until_contains(&self, needle: &str) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -18728,11 +17115,6 @@ impl SharedOut {
     }
 }
 
-// BCLI-012: `min session logs <box> -f`, `min task logs <box> -f` and
-// `min box logs <box> -f` parse to the one logs verb. Each one writes the
-// box's output from its start, then each new chunk the box writes, and
-// ends when the box is removed. Without `-f` the read ends at the end of
-// the output so far.
 #[tokio::test]
 async fn type_noun_logs_follow() {
     use clap::Parser as _;
@@ -18754,7 +17136,6 @@ async fn type_noun_logs_follow() {
         append_box_output(dir, b"first line\r\n");
     }
 
-    // Each type noun reads a box of its own type. `min box logs` reads any.
     let mut follows = Vec::new();
     for (noun, target) in [("session", "web"), ("task", "job"), ("box", "web")] {
         let cli = Cli::try_parse_from(["min", noun, "logs", target, "-f"])
@@ -18777,7 +17158,6 @@ async fn type_noun_logs_follow() {
         assert_eq!(args.target, target);
         assert!(args.follow, "`-f` follows");
 
-        // Without `-f`, the read ends at the end of the output so far.
         let once = BoxLogsArgs {
             target: target.to_owned(),
             follow: false,
@@ -18798,7 +17178,6 @@ async fn type_noun_logs_follow() {
         follows.push((args, box_type, verb, SharedOut::default()));
     }
 
-    // A type noun refuses a box of another type, and writes nothing.
     for (target, box_type, verb) in [
         ("web", boxes::TASK_BOX_TYPE, "task logs"),
         ("job", boxes::SESSION_BOX_TYPE, "session logs"),
@@ -18876,7 +17255,6 @@ async fn type_noun_logs_follow() {
         );
     }
 
-    // A box that does not exist is refused, and nothing is written.
     let mut out = Vec::new();
     let gone = BoxLogsArgs {
         target: "web".to_owned(),
@@ -18905,8 +17283,6 @@ const PTY_TRANSCRIPT: &[u8] = b"\x1b[?2004h\x1b]0;user@web: ~\x07\x1b[1;32mgreen
 /// [`PTY_TRANSCRIPT`] with the control sequences removed.
 const PTY_TEXT: &str = "green text\r\ndone\r\n\u{e9}t\u{e9}\r\n";
 
-/// Reads the output of box `target` as the logs verb does, with `raw` and
-/// `stdout_is_terminal` as given.
 async fn read_box_logs(
     global: &GlobalArgs,
     target: &str,
@@ -18932,13 +17308,8 @@ async fn read_box_logs(
     out
 }
 
-// BCLI-012: `min box logs <pty box> | cat` gets the transcript text
-// with no terminal control sequences. A box with no terminal gets its
-// bytes unchanged, and so does a stdout that is a terminal.
 #[tokio::test]
 async fn box_logs_piped_pty_transcript_has_no_control_codes() {
-    // The stripper keeps its state across chunks, so a sequence split
-    // between two output chunks is still removed whole.
     for split in 0..=PTY_TRANSCRIPT.len() {
         let mut strip = ControlStripper::default();
         let mut text = Vec::new();
@@ -18946,17 +17317,12 @@ async fn box_logs_piped_pty_transcript_has_no_control_codes() {
         strip.strip(&PTY_TRANSCRIPT[split..], &mut text);
         assert_eq!(String::from_utf8_lossy(&text), PTY_TEXT, "split at {split}");
     }
-    // A sequence the stream ends inside writes nothing.
     let mut text = Vec::new();
     ControlStripper::default().strip(b"end\x1b]0;tit", &mut text);
     assert_eq!(text, b"end");
-    // A string with no end stops at the line feed, so the rest of the
-    // transcript still shows.
     let mut text = Vec::new();
     ControlStripper::default().strip(b"a\x1b]0;title\nnext line\n", &mut text);
     assert_eq!(text, b"a\nnext line\n");
-    // A CSI or escape sequence with no final byte stops at the line end,
-    // so the next line still shows.
     let mut text = Vec::new();
     ControlStripper::default().strip(b"a\x1b[12\nnext line\n", &mut text);
     assert_eq!(text, b"a\nnext line\n");
@@ -18982,18 +17348,13 @@ async fn box_logs_piped_pty_transcript_has_no_control_codes() {
         "no ESC or BEL in {piped:?}"
     );
 
-    // A terminal gets the raw stream.
     let terminal = read_box_logs(&global, "web", false, true).await;
     assert_eq!(terminal, PTY_TRANSCRIPT);
 
-    // A box with no terminal writes its bytes as they are.
     let plain_piped = read_box_logs(&global, "plain", false, false).await;
     assert_eq!(plain_piped, PTY_TRANSCRIPT);
 }
 
-// BCLI-012: `--raw` writes a terminal box's transcript unchanged,
-// with its control sequences, to a stdout that is not a terminal. Each
-// logs noun takes the flag.
 #[tokio::test]
 async fn box_logs_raw_keeps_control_codes() {
     use clap::Parser as _;
@@ -19023,7 +17384,6 @@ async fn box_logs_raw_keeps_control_codes() {
         panic!("expected `min box logs`");
     };
     assert!(!args.logs.raw, "raw is off by default");
-    // `--exec` writes one command's output as it is, so it refuses `--raw`.
     assert!(
         Cli::try_parse_from(["min", "box", "logs", "web", "--exec", "1", "--raw"]).is_err(),
         "`min box logs --exec --raw` is refused"
@@ -19042,8 +17402,8 @@ async fn box_logs_raw_keeps_control_codes() {
     assert_eq!(raw, PTY_TRANSCRIPT);
 }
 
-/// Drives the create flow of `create_configured_session` with the task
-/// verb, so the daemon files a box of the task type. Returns its id.
+/// Like `create_configured_session` with the task verb, so the daemon files a task box. Returns its
+/// id.
 async fn create_configured_task(
     client: &mut minimald::test_harness::TestClient,
     name: &str,
@@ -19077,10 +17437,6 @@ async fn create_configured_task(
     }
 }
 
-// BCLI-015: `min task list` shows a task that ended with its exit code, as
-// `exited (exit 3)`, in the `min box list` table and wording. It keeps the
-// task until `min box prune` removes it. A box of another type is not a
-// task, so it is not listed.
 #[tokio::test]
 async fn task_list_shows_exited_until_pruned() {
     use clap::Parser as _;
@@ -19113,8 +17469,7 @@ async fn task_list_shows_exited_until_pruned() {
     )
     .await
     .expect("the box stops");
-    // The stopped box becomes a task box that exited with code 3, as the
-    // daemon files a task whose entrypoint ended with that code.
+    // Rewrites the stored record as the daemon files a task that exited with code 3.
     let record_path = box_store_dir(&state_path, build).join("record.json");
     let mut record: serde_json_lenient::Value =
         serde_json_lenient::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
@@ -19144,7 +17499,6 @@ async fn task_list_shows_exited_until_pruned() {
     let text = list(None).await;
     let lines: Vec<&str> = table_lines(&text).collect();
     assert_eq!(lines.len(), 2, "a header and the one task:\n{text}");
-    // The wide view: the id is the first column (gominimal/minimal#4211).
     assert!(lines[0].starts_with("ID "), "{text}");
     assert!(lines[0].contains("STATE"), "{text}");
     assert!(lines[1].starts_with(&build.to_string()), "{text}");
@@ -19157,15 +17511,12 @@ async fn task_list_shows_exited_until_pruned() {
         "a session is not a task:\n{text}"
     );
 
-    // A listing of another folder does not show the task. The folder is in
-    // no project, so the line says so (gominimal/minimal#4006).
     assert_eq!(
         list(Some("/another/project")).await,
         "This folder is not in a project. No task box was started in it. \
          Run `min task list --all` to list the task boxes of every project.\n"
     );
 
-    // The exited task stays until a prune removes it.
     assert!(list(None).await.contains("exited 3"));
     prune_hosts(
         local_hosts(&global).unwrap(),
@@ -19178,16 +17529,12 @@ async fn task_list_shows_exited_until_pruned() {
     assert_eq!(list(None).await, "No task boxes on this machine.\n");
 }
 
-// D3203: in a project that holds only a session box, a scoped
-// `min task list` names the task type in its empty line. It does not print
-// the `min box list` empty line, which says the project has no boxes at all.
 #[tokio::test]
 async fn task_list_in_a_session_only_project_says_no_task_boxes() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
     let state = tempfile::tempdir().expect("a temp daemon state dir");
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
     let project = tempfile::tempdir().expect("a temp project dir");
-    // The folder is a project: it holds a minimal.toml.
     std::fs::write(
         project.path().join(mfile::MFILE_NAME),
         "[upstream]\nrepo = \"https://github.com/gominimal/pkgs\"\n",
@@ -19212,7 +17559,6 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
         String::from_utf8(out).unwrap()
     };
 
-    // The session box is in the project, so the project is not empty.
     let sessions = list(boxes::SESSION_BOX_TYPE).await;
     assert!(sessions.contains("  web  "), "{sessions}");
 
@@ -19224,8 +17570,6 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
     );
     assert!(!tasks.contains(EMPTY_PROJECT_LIST), "{tasks}");
 
-    // `min box list` for the same project lists the session box, so it
-    // does not print its own empty line either.
     let root = paths::HostAbsPath::try_new(project).unwrap();
     let host = local_hosts(&global)
         .unwrap()
@@ -19260,8 +17604,6 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
     assert!(!box_list.contains(EMPTY_PROJECT_LIST), "{box_list}");
 }
 
-/// The typed listing of `min session list` and `min task list` over the
-/// local `hosts`, as the commands run it, with the table rendering.
 async fn typed_list_on_hosts(
     box_type: &str,
     hosts: Vec<LocalHost>,
@@ -19275,14 +17617,11 @@ async fn typed_list_on_hosts(
         project_root,
         current: None,
         parent: None,
-        // The ids are in the wide view (gominimal/minimal#4006).
         output: Some(BoxListOutputFormat::Wide),
     };
     cmd::typed_box_list_on_hosts(hosts, request, out, err).await
 }
 
-/// The argument ids of `min <path>`, sorted, for a comparison of two
-/// command forms.
 fn arg_ids(path: &[&str]) -> Vec<String> {
     use clap::CommandFactory as _;
     let mut cmd = Cli::command();
@@ -19302,16 +17641,10 @@ fn arg_ids(path: &[&str]) -> Vec<String> {
     ids
 }
 
-// BCLI-030: `min session list|start|attach|logs|stop|rm` and
-// `min task run|list|logs|stop|rm` are the `min box` forms, filtered to
-// boxes of that type. `min session list` prints the same columns as
-// `min box list`, with only the session boxes. A stop or a removal under
-// one type noun does not reach a box of the other type.
 #[tokio::test]
 async fn type_noun_verbs_alias_box_forms() {
     use clap::CommandFactory as _;
 
-    // Every verb the requirement names exists under its noun.
     let cli = Cli::command();
     for (noun, verbs) in [
         (
@@ -19327,8 +17660,7 @@ async fn type_noun_verbs_alias_box_forms() {
                 "`min {noun} {verb}` exists"
             );
         }
-        // The list form takes the flags of `min box list` except `--type`,
-        // which the noun fixes.
+        // `--type` is excluded because the noun fixes it.
         let mut box_list = arg_ids(&["box", "list"]);
         box_list.retain(|id| id != "box_type");
         assert_eq!(
@@ -19336,7 +17668,6 @@ async fn type_noun_verbs_alias_box_forms() {
             box_list,
             "`min {noun} list` takes the arguments of `min box list` but `--type`"
         );
-        // The stop and rm forms take the flags of the `min box` form.
         for verb in ["stop", "rm"] {
             assert_eq!(
                 arg_ids(&[noun, verb]),
@@ -19364,8 +17695,6 @@ async fn type_noun_verbs_alias_box_forms() {
     let build = create_configured_task(&mut daemon, "build", project).await;
     let hosts = || local_hosts(&global).unwrap();
 
-    // `min session list` and `min task list`: the `min box list` header,
-    // with only the boxes of the noun's type.
     let mut all = Vec::new();
     for host in hosts() {
         let records = cmd::read_host_boxes(&host).await.unwrap().unwrap();
@@ -19399,10 +17728,6 @@ async fn type_noun_verbs_alias_box_forms() {
         assert!(!text.contains(&hidden.to_string()), "{text}");
     }
 
-    // A type noun does not reach a box of the other type: the address is
-    // refused as one that no box of the type holds, and the box keeps
-    // running. The refusal ends as a box that is not there does, and the
-    // person's text names the other type (#4006).
     let stop = |target: &str| BoxStopArgs {
         target: target.to_owned(),
         force: false,
@@ -19461,9 +17786,8 @@ async fn type_noun_verbs_alias_box_forms() {
         assert!(!text.contains("box list --all"), "{text}");
     }
 
-    // With `--exec`, the exec stop reaches the box the type noun resolved.
-    // A task box that holds, as its name, the start of the session box's id
-    // is not the box the exec stop reads.
+    // A decoy task box named with the start of the session box's id must not be the box the exec
+    // stop reads.
     let web_start: String = web.simple().to_string().chars().take(8).collect();
     let decoy = create_configured_task(&mut daemon, &web_start, project).await;
     let mut out = Vec::new();
@@ -19495,8 +17819,6 @@ async fn type_noun_verbs_alias_box_forms() {
     .await
     .expect("the decoy task box goes");
 
-    // With `--exec`, each noun prints the line of `min box stop --exec`,
-    // and the line names the box as the person typed it.
     let native = hosts().into_iter().next().expect("the native host");
     for (box_type, name, id) in [(session, "web", web), (task, "build", build)] {
         let listed = server.list_running_exec(id, FIRST_EXEC_ID, &["sleep", "600"], false);
@@ -19529,11 +17851,8 @@ async fn type_noun_verbs_alias_box_forms() {
         );
     }
 
-    // A stopped session box and a running task box hold the same name, and
-    // the task box runs an exec. A session stop with `--exec` does not stop
-    // the task box's exec. A create never takes a stopped box's name,
-    // so the two boxes of one name come from a store written
-    // before that rule.
+    // The session box and the task box share a name. A create never takes a stopped box's name, so
+    // the task box is renamed in the store.
     let twin_session =
         minimald::test_harness::create_configured_session(&mut daemon, "twin", project).await;
     let mut out = Vec::new();
@@ -19584,8 +17903,6 @@ async fn type_noun_verbs_alias_box_forms() {
         .expect("the twin box goes");
     }
 
-    // Under its own noun, each box stops with the line of `min box stop`,
-    // and then goes, as `min box rm` removes it.
     for (box_type, name, id) in [(session, "web", web), (task, "build", build)] {
         let mut out = Vec::new();
         let stopped =
@@ -19612,9 +17929,6 @@ async fn type_noun_verbs_alias_box_forms() {
     assert!(!text.contains(&web.to_string()), "{text}");
 }
 
-// BCLI-027: every countable noun takes its plural, and the plural parses
-// to the same command as the singular. A new noun with subcommands must be
-// classified here as countable or not.
 #[test]
 fn plural_nouns_accepted() {
     use clap::CommandFactory as _;
@@ -19630,8 +17944,6 @@ fn plural_nouns_accepted() {
         ("secret", "secrets"),
         ("type", "types"),
     ];
-    // Nouns that do not count: a network, a sign-in, diagnostics, the mesh
-    // and the completions (already plural).
     let uncountable = ["net", "auth", "diag", "mesh", "completions"];
 
     let cli = Cli::command();
@@ -19676,8 +17988,6 @@ fn plural_nouns_accepted() {
     }
 }
 
-/// The cross-VM name resolution the tests above drive, with the example
-/// and the announcement an attach to `name` gives.
 async fn resolve_attach_target_version_gated(
     global: &GlobalArgs,
     client: &mut client::Client,
@@ -19688,7 +17998,6 @@ async fn resolve_attach_target_version_gated(
     cmd::resolve_named_box_version_gated(global, client, sock, name, "Attaching to", &example).await
 }
 
-/// `min box attach` over the local `hosts`, as [`attach_on_hosts`] runs it.
 async fn box_attach_on_hosts<A>(
     hosts: Vec<LocalHost>,
     address: Option<&str>,
@@ -19711,7 +18020,6 @@ where
     .await
 }
 
-/// A stored spec with a terminal set to `pty`, and `lifetime` when given.
 fn resume_spec(pty: bool, lifetime: Option<&str>) -> serde_json_lenient::Value {
     match lifetime {
         Some(lifetime) => serde_json_lenient::json!({
@@ -19723,17 +18031,14 @@ fn resume_spec(pty: bool, lifetime: Option<&str>) -> serde_json_lenient::Value {
     }
 }
 
-/// [`resume_spec`] for a box made from the entry `entry`, which its record
-/// then names.
 fn resume_spec_for(pty: bool, lifetime: Option<&str>, entry: &str) -> serde_json_lenient::Value {
     let mut spec = resume_spec(pty, lifetime);
     spec["entry"] = entry.into();
     spec
 }
 
-/// The box `verb` attaches to on `hosts`, with the attach that records it
-/// in place of the ssh hand-off. The hand-off is where the host resumes a
-/// stopped or exited box.
+/// The box `verb` attaches to on `hosts`. The attach is recorded in place of the ssh hand-off,
+/// which is where the host resumes a stopped or exited box.
 async fn attached_by(
     verb: AttachVerb,
     hosts: &[LocalHost],
@@ -19757,7 +18062,6 @@ async fn attached_by(
     Ok(attached.expect("the attach ran"))
 }
 
-/// The refusal `verb` gives on `hosts`, with the attach that must not run.
 async fn refused_by(
     verb: AttachVerb,
     hosts: &[LocalHost],
@@ -19770,8 +18074,6 @@ async fn refused_by(
     attach_refusal(&err)
 }
 
-/// [`refused_by`] from inside the project whose root is `here`, as the
-/// command's own project.
 async fn refused_here(
     verb: AttachVerb,
     hosts: &[LocalHost],
@@ -19792,10 +18094,6 @@ async fn refused_here(
     attach_refusal(&err)
 }
 
-/// BCLI-007: `min box resume --detach` finds a stopped box with a terminal,
-/// and a running box with or without one, which its host then leaves as it
-/// is. A stopped box with no terminal is refused as `min box resume`
-/// refuses it. Finding the box changes nothing.
 #[tokio::test]
 async fn resume_detached_finds_stopped_pty_and_running_boxes() {
     use minimald_rpc::CreatingVerb;
@@ -19847,9 +18145,6 @@ async fn resume_detached_finds_stopped_pty_and_running_boxes() {
     assert_eq!(address_state(&alpha.host, "job").await, "stopped");
 }
 
-/// BCLI-007: `min box resume --detach` prints one line on stdout when the
-/// box runs, whether it resumed or ran already. A refusal carries the
-/// daemon's text and exit code, and prints nothing on stdout.
 #[test]
 fn resume_detached_answers_print_one_line_or_refuse() {
     use minimald_rpc::{Errorable, ResumeDetachedResponse, ResumeRefusal};
@@ -19896,8 +18191,6 @@ fn resume_detached_answers_print_one_line_or_refuse() {
     assert!(out.is_empty(), "nothing on stdout");
 }
 
-/// BCLI-007: the line a verb prints for a box on a VM the user did not
-/// choose says what the verb does.
 #[test]
 fn vm_announcement_names_what_the_verb_does() {
     for (verb, line) in [
@@ -19922,10 +18215,6 @@ fn vm_announcement_names_what_the_verb_does() {
     }
 }
 
-/// BCLI-053: the `min box exec` refusal for a box that can resume names
-/// `min box resume --detach` with the box filled in. A box that cannot
-/// resume gets no such sentence. Only a stopped or exited box with a
-/// terminal can resume.
 #[test]
 fn box_exec_refusal_names_resume_detached_for_a_box_that_can_resume() {
     for (refusal, text) in [
@@ -19978,9 +18267,6 @@ fn box_exec_refusal_names_resume_detached_for_a_box_that_can_resume() {
     }
 }
 
-/// BCLI-007: `min box attach`, `min session attach` and `min box resume`
-/// each take a stopped box with a terminal to the attach, which resumes it
-/// on its host. The bare forms take it too, as the project's only one.
 #[tokio::test]
 async fn attach_and_resume_verbs_resume_stopped_pty_box() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -20008,8 +18294,6 @@ async fn attach_and_resume_verbs_resume_stopped_pty_box() {
     // The attach here only records its target, so the box is not resumed.
     assert_eq!(address_state(&alpha.host, "web").await, "stopped");
 
-    // Arch C1: `min box resume` of a running box exits 2 and makes no
-    // attach call. `min box attach` and `min session attach` attach it.
     let live = alpha.create("live", Some(true)).await;
     let (message, code) = refused_by(AttachVerb::BoxResume, &hosts, Some("live"), None).await;
     assert_eq!(code, 2, "{message}");
@@ -20025,8 +18309,6 @@ async fn attach_and_resume_verbs_resume_stopped_pty_box() {
     }
     assert_eq!(address_state(&alpha.host, "live").await, "running");
 
-    // Arch C1: `min box resume` of a running box with no terminal exits 2
-    // and names `min box logs`, since `min box attach` refuses that box.
     alpha.create("quiet", Some(false)).await;
     let (message, code) = refused_by(AttachVerb::BoxResume, &hosts, Some("quiet"), None).await;
     assert_eq!(code, 2, "{message}");
@@ -20037,9 +18319,6 @@ async fn attach_and_resume_verbs_resume_stopped_pty_box() {
     assert_eq!(address_state(&alpha.host, "quiet").await, "running");
 }
 
-/// NET-058: a named attach finds a box that only another VM knows, with
-/// no `--vm`. The attach looks only on the VM that holds the box, and it
-/// runs there.
 #[tokio::test]
 async fn named_attach_finds_box_only_another_vm_knows() {
     let (state, default_vm, alpha) = two_vms().await;
@@ -20066,27 +18345,19 @@ async fn named_attach_finds_box_only_another_vm_knows() {
         assert_eq!(target.host.sock, alpha_sock, "{verb:?}");
     }
 
-    // A name no VM knows keeps every host, so the attach refuses the
-    // address.
     let on = named_attach_hosts(&global, hosts.clone(), AttachVerb::BoxAttach, "nope")
         .await
         .expect("a name no VM knows is not an error here");
     assert_eq!(on, hosts);
 }
 
-/// BCLI-007: a resume of a box with a terminal whose name a running box on
-/// its host holds fails with exit 2. The refusal names the running box and
-/// the renames that free the name, and notes the volume refusal. A create
-/// never takes a stopped box's name, so the two boxes of one name
-/// come from a store written before that rule.
 #[tokio::test]
 async fn resume_name_conflict_exit2_names_holder() {
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
     let web = alpha.create("web", Some(true)).await;
     alpha.stop("web").await;
-    // A running box with no terminal has the name, as an older store can
-    // hold it. It is no candidate of the bare form, so the bare form still
-    // finds the stopped box.
+    // An older store can hold a running box with no terminal under this name. It is no candidate of
+    // the bare form, so the bare form still finds the stopped box.
     let holder = alpha.create("web-b", Some(false)).await;
     rename_stored_record(&state, holder, "web");
     let hosts = [alpha.host.clone()];
@@ -20115,7 +18386,6 @@ async fn resume_name_conflict_exit2_names_holder() {
             "{verb:?} {address:?}"
         );
     }
-    // `min box resume --detach` names itself as the next step.
     let err = attach_target(
         AttachVerb::BoxResumeDetached,
         hosts.to_vec(),
@@ -20141,10 +18411,6 @@ async fn resume_name_conflict_exit2_names_holder() {
     assert_eq!(stopped.state, "stopped", "the refused box stays stopped");
 }
 
-/// BCLI-009: a stopped box with no terminal is refused with exit 2, and
-/// the hint follows the spec's lifetime: `min box restart <box>` for a box
-/// that runs until stopped, `min box run <entry>` for one that runs to
-/// completion. The terminal check comes before the name check.
 #[tokio::test]
 async fn resume_non_pty_box_exit2_hint_by_lifetime() {
     use minimald_rpc::CreatingVerb;
@@ -20165,8 +18431,6 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
             CreatingVerb::Task,
         )
         .await;
-    // A record that names no entry: no command can be named as written,
-    // so the refusal says only why.
     alpha
         .create_with("loose", resume_spec(false, None), CreatingVerb::Task)
         .await;
@@ -20195,8 +18459,6 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
         let (message, code) = refused_by(verb, &hosts, Some("loose"), None).await;
         assert_eq!(code, 2, "{verb:?}: {message}");
         assert_eq!(message, "loose has no terminal, so it cannot resume.");
-        // From outside the box's project, the hint runs the box's own entry
-        // with -C, not an entry of the same name where the command runs.
         let (message, _) = refused_by(verb, &hosts, Some("job"), None).await;
         assert_eq!(
             message,
@@ -20208,9 +18470,9 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
         );
     }
 
-    // A running box that holds the name does not change the refusal. A
-    // create never takes a stopped box's name, so the running
-    // `job` comes from a store written before that rule.
+    // A running box that holds the name does not change the refusal, because the terminal check
+    // comes before the name check. A create never takes a stopped box's name, so the running `job`
+    // is renamed in the store.
     let running = alpha.create("job-b", Some(true)).await;
     rename_stored_record(&state, running, "job");
     let id = job.to_string();
@@ -20227,8 +18489,6 @@ async fn resume_non_pty_box_exit2_hint_by_lifetime() {
     assert_eq!(shown_record(&alpha.host, job).await.state, "stopped");
 }
 
-/// BCLI-032: `min session attach <box>` resolves the box as `min box
-/// attach` does, among the boxes of type session only.
 #[tokio::test]
 async fn session_attach_is_box_attach_filtered_to_sessions() {
     use minimald_rpc::CreatingVerb;
@@ -20254,7 +18514,6 @@ async fn session_attach_is_box_attach_filtered_to_sessions() {
         assert_eq!(session.box_id, dev);
     }
 
-    // A box of another type is not found by the session verb.
     let boxed = attached_by(AttachVerb::BoxAttach, &hosts, Some("build"), None)
         .await
         .expect("min box attach sees every type");
@@ -20276,12 +18535,6 @@ async fn session_attach_is_box_attach_filtered_to_sessions() {
     assert_eq!(refusal.exit_code(), 4, "{refusal}");
 }
 
-/// BCLI-030, BOX-001 (owner ruling 2026-12-03, gominimal/minimal#3997): a
-/// box of a project type records that type. The type nouns cover the types
-/// built on them: `min session list` lists a `netsess` box beside a plain
-/// session, and `min session attach` finds it. `min task list` lists a `ci`
-/// box, and `min task stop`, `rm` and `logs` resolve it. Neither noun
-/// reaches a box of the other root.
 #[tokio::test]
 async fn type_nouns_cover_project_types_built_on_them() {
     use minimald_rpc::CreatingVerb;
@@ -20349,8 +18602,6 @@ async fn type_nouns_cover_project_types_built_on_them() {
     .expect_err("a ci box is no session");
     assert!(err.downcast_ref::<BoxAddressRefusal>().is_some(), "{err:#}");
 
-    // `min task stop`, `rm` and `logs` resolve through the same typed
-    // lookup.
     let resolved = cmd::resolve_box_of_type(hosts.to_vec(), "cibox", "task", "task stop")
         .await
         .expect("the task noun finds a ci box");
@@ -20364,9 +18615,6 @@ async fn type_nouns_cover_project_types_built_on_them() {
     assert_eq!(resolved.box_id, net);
 }
 
-/// BCLI-032: `min session attach` of a session with no terminal gives the
-/// refusal `min box attach` gives: the logs hint while it runs, and the
-/// hint by lifetime once it stopped.
 #[tokio::test]
 async fn session_attach_non_pty_reports_box_attach_refusal() {
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -20407,9 +18655,6 @@ async fn session_attach_non_pty_reports_box_attach_refusal() {
     );
 }
 
-/// BCLI-032: with no box named, `min session attach` takes the project's
-/// running session box with a terminal, else its only retained one. A box
-/// of another type is never a candidate.
 #[tokio::test]
 async fn session_attach_without_address_picks_project_else_sole() {
     use minimald_rpc::CreatingVerb;
@@ -20424,8 +18669,6 @@ async fn session_attach_without_address_picks_project_else_sole() {
     let session = || attached_by(AttachVerb::SessionAttach, &hosts, None, Some(&scope));
     assert_eq!(session().await.unwrap().box_id, dev);
 
-    // Stopped, the session is still the only one, though a running task
-    // box with a terminal is what `min box attach` takes.
     alpha.stop("dev").await;
     assert_eq!(session().await.unwrap().box_id, dev);
     let boxed = attached_by(AttachVerb::BoxAttach, &hosts, None, Some(&scope))
@@ -20433,13 +18676,10 @@ async fn session_attach_without_address_picks_project_else_sole() {
         .unwrap();
     assert_eq!(boxed.box_id, build);
 
-    // A running session wins over the retained one.
     let api = alpha.create("api", Some(true)).await;
     assert_eq!(session().await.unwrap().box_id, api);
 }
 
-/// BCLI-032: with no box named, two session candidates fail with exit 2
-/// and the refusal lists them. A task box is not listed.
 #[tokio::test]
 async fn session_attach_without_address_ambiguous_exit2_lists() {
     use minimald_rpc::CreatingVerb;
@@ -20474,11 +18714,9 @@ async fn session_attach_without_address_ambiguous_exit2_lists() {
     );
 }
 
-/// Starts a box named `name` from `project` on the harness daemon with
-/// `entry` on its contribution, through create, compose, verdict and
-/// finalize. Returns the vars, as `NAME=value`, and the hooks the daemon
-/// composed from the entry and sent back for the gate. The vars are
-/// approved. The hooks are ignored, so the start runs none of them.
+/// Starts box `name` from `project` on the harness daemon with `entry` on its contribution. Returns
+/// the vars as `NAME=value` and the hooks the daemon sent back for the gate. The vars are approved
+/// and the hooks are ignored, so no hook runs.
 async fn start_from_entry(
     daemon: &mut minimald::test_harness::TestClient,
     name: &str,
@@ -20508,7 +18746,6 @@ async fn start_from_entry(
         .await;
     let response = match configured {
         Errorable::Ok(ConfigureLoadoutResponse::Pending { response }) => response,
-        // Nothing to gate: the box composed with no vars and no hooks.
         Errorable::Ok(ConfigureLoadoutResponse::Materialized) => {
             finalize_from_entry(daemon, id).await;
             return (Vec::new(), Vec::new());
@@ -20557,7 +18794,6 @@ async fn start_from_entry(
     (vars, hooks)
 }
 
-/// Finalizes box `id`, which [`start_from_entry`] composed.
 async fn finalize_from_entry(
     daemon: &mut minimald::test_harness::TestClient,
     id: boxes::SessionId,
@@ -20575,15 +18811,11 @@ async fn finalize_from_entry(
     }
 }
 
-/// A loadout named `name`, from the loadout file `body`.
 fn named_loadout(name: &str, body: &str) -> boxes::core::loadout::Loadout {
     toml::from_str(&format!("name = \"{name}\"\n{body}"))
         .unwrap_or_else(|e| panic!("loadout {name} parses: {e}"))
 }
 
-// A start with no minimal.toml expands its selected loadouts over the
-// implicit default entry, as an empty minimal.toml would, so a loadout's
-// service reaches the box. With no loadout, there is nothing to expand.
 #[test]
 fn no_project_start_expands_its_loadouts_services() {
     let dir = tempfile::tempdir().expect("a directory with no minimal.toml");
@@ -20611,10 +18843,6 @@ fn no_project_start_expands_its_loadouts_services() {
     );
 }
 
-// BOX-179: a box with a project hook and a loadout hook keeps both in its
-// expanded spec, each with its declarer. The project's names no path. The
-// daemon gets the project's hook as the project wrote it, and composes the
-// box from it. The loadout's hook travels on the contribution.
 #[tokio::test]
 async fn stored_spec_keeps_each_hook_with_its_declarer() {
     let project = tempfile::tempdir().expect("a project dir");
@@ -20664,8 +18892,6 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
         ]
     );
 
-    // With hooks off (`--no-hooks`), the expanded spec keeps no hook, and
-    // the daemon gets none.
     let unhooked = crate::session_box_expansion(root, None, false, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
@@ -20676,8 +18902,6 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
     );
     assert!(unhooked.wire.lifecycle_hooks.is_none());
 
-    // The daemon gets only the project's hook, without `declared_by`, and
-    // composes the box from it.
     let sent = expanded.wire.lifecycle_hooks.clone().expect("hooks are on");
     assert_eq!(sent.len(), 1, "{sent:?}");
     let server = minimald::test_harness::TestServer::new().await;
@@ -20688,10 +18912,6 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
     assert!(composed[0].contains("echo project"), "{composed:?}");
 }
 
-// BOX-068, BOX-179: a box created with a project hook and a loadout hook
-// stores both hooks in its spec.json, each with its declarer. The create
-// sends the expanded spec's hooks on the spec, and the client digest stays
-// the one the daemon computes.
 #[tokio::test]
 async fn created_box_spec_json_names_each_hook_declarer() {
     use minimald_rpc::{CreateSession, Errorable, GetBoxSpec, GetBoxSpecRequest};
@@ -20716,7 +18936,6 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
         .expect("the entry expands")
         .expect("the project declares the entry");
 
-    // The request as `min box start` plans it, with the expanded hooks.
     let start = parsed_start(&["min", "box", "start"]);
     let StartPlan::Session { args, options, .. } =
         plan_start(&start, &start_entries(toml), true).expect("the start is planned");
@@ -20759,17 +18978,14 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
         ]
     );
 
-    // Under `--no-hooks` the spec stores an empty hook list.
     let unhooked = crate::session_box_expansion(root, None, false, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
     assert!(unhooked.spec_hooks().unwrap().is_empty());
 }
 
-// A spec-key refusal whose layer is a selected loadout names the
-// loadout, without the project-file lead. `loadout_layer` passes only the
-// typed keys of a loadout to the expansion today, so this guards the error
-// rather than a path a loadout reaches now.
+// No loadout reaches this refusal now, because `loadout_layer` passes only the keys the expansion
+// applies.
 #[test]
 fn loadout_spec_key_refusal_is_not_in_the_project_file() {
     let refusal = |in_project_file| mfile::Error::InvalidSpecKey {
@@ -20791,11 +19007,6 @@ fn loadout_spec_key_refusal_is_not_in_the_project_file() {
     );
 }
 
-// BOX-064, BOX-068: the spec a session create stores is the whole
-// expansion, the selected loadouts included. Its packages and `env_vars`
-// are the ones `min box spec <entry>` shows for the same loadouts, and a
-// create with no loadout stores neither the loadout's package nor its
-// variable.
 #[test]
 fn stored_session_spec_carries_selected_loadout_packages_and_env_vars() {
     let toml = r#"
@@ -20852,10 +19063,6 @@ env_vars = { PROJECT = "yes" }
     assert!(!packages.contains("ripgrep"), "{packages}");
 }
 
-// BOX-183: a selected loadout that sets a project variable to another
-// value refuses the start with exit 3 when the client expands the entry.
-// The start expands it before it sends the create request, so no record
-// exists. The policy's `ignore` list drops the loadout's value.
 #[test]
 fn conflicting_loadout_var_refused_before_create() {
     let project = tempfile::tempdir().expect("a project dir");
@@ -20883,8 +19090,6 @@ fn conflicting_loadout_var_refused_before_create() {
          them, or add `EDITOR` to the `ignore` list under `[vars]` in \
          user_policy.toml to drop every value of `EDITOR`."
     );
-    // The start's refusal leads with what it refused, not with the
-    // project's minimal.toml, which loads.
     let printed = error
         .downcast_ref::<crate::ProjectFileInvalid>()
         .expect("a project file refusal")
@@ -20895,15 +19100,12 @@ fn conflicting_loadout_var_refused_before_create() {
     );
     assert!(!printed.contains("does not load"), "{printed}");
 
-    // The same value, or an ignored name, is no conflict.
     selected.ignore = Some(boxes::core::policy::VarNameGlobs::try_new(["EDITOR"]).expect("a glob"));
     crate::session_box_expansion(root, None, true, &selected)
         .expect("an ignored name does not conflict");
 }
 
-/// A 0.7 loadout file, written as 0.7 wrote it: the `[vars]` table of the
-/// loadouts that broke on upgrade, shaped like gominimal/broker's
-/// `loadouts/openrouter.toml`, and a `[[vars_lenient]]` entry.
+/// A loadout file in the 0.7 spelling: a `[vars]` table and a `[[vars_lenient]]` entry.
 const SEVEN_LOADOUT: &str = r#"description = "Claude Code model slots pointed at an OpenRouter model"
 
 [vars]
@@ -20916,7 +19118,6 @@ name = "PAGER"
 value = "less"
 "#;
 
-/// The hints for [`SEVEN_LOADOUT`] at `file`.
 fn seven_loadout_hints(file: &std::path::Path) -> Vec<String> {
     vec![
         format!(
@@ -20933,13 +19134,6 @@ fn seven_loadout_hints(file: &std::path::Path) -> Vec<String> {
     ]
 }
 
-// BOX-206, owner ruling 2026-12-03 (#3971): a 0.7 loadout file's `[vars]`
-// and `[[vars_lenient]]` read as `env_vars` on 0.8, from `--loadout` and
-// from `default_loadouts` alike. The start keeps one hint for each, which
-// names the file, and the box takes the variables. A loadout that sets one
-// name to two values, or a name that is not POSIX-shaped, refuses the start
-// with exit 3 and carries the hints. The project's own `vars` read the same
-// way.
 #[test]
 fn loadout_0_7_vars_read_as_env_vars_with_hint() {
     // The grace window's behaviour: past it the legacy spelling is refused
@@ -20979,7 +19173,6 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
             ]
         );
 
-        // The entry's expansion takes the variables.
         let selected = crate::SelectedLoadouts {
             loadouts: active.loadouts,
             ignore: None,
@@ -20994,8 +19187,6 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
         );
         assert_eq!(expanded.spec["env_vars"]["PAGER"].as_str(), Some("less"));
 
-        // The start keeps the hints for the CLI to print, and the box's
-        // contribution carries the variables.
         let inputs = loadouts::prepare_activation_inputs_with_config(
             &cfg,
             &global,
@@ -21029,7 +19220,6 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
         )
     };
 
-    // One name in `[env_vars]` and in `[vars]` with two values refuses.
     std::fs::write(
         &file,
         "[env_vars]\nEDITOR = \"hx\"\n\n[vars]\nEDITOR = \"vi\"\n",
@@ -21048,7 +19238,6 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
             file.display()
         )
     );
-    // With one value it starts.
     std::fs::write(
         &file,
         "[env_vars]\nEDITOR = \"vi\"\n\n[vars]\nEDITOR = \"vi\"\n",
@@ -21058,8 +19247,6 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
         panic!("one value for EDITOR starts: {error:#}");
     }
 
-    // A `[[vars_lenient]]` name that is not POSIX-shaped is refused as an
-    // `env_vars` name is, and the refusal carries the hint.
     std::fs::write(
         &file,
         "[[vars_lenient]]\nname = \"my.var\"\nvalue = \"1\"\n",
@@ -21087,8 +19274,6 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
         )
     );
 
-    // The project's own `vars` read as `env_vars` too, with the hint on the
-    // file's load.
     std::fs::write(&file, "[env_vars]\nEDITOR = \"vi\"\n").unwrap();
     std::fs::write(
         project.path().join(mfile::MFILE_NAME),
@@ -21112,10 +19297,6 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
     assert_eq!(expanded.spec["env_vars"]["A"].as_str(), Some("1"));
 }
 
-// A refusal keeps the hints of the loadouts read before it. A
-// loadout read with a hint, then one that sets a variable to two values,
-// refuses with the first loadout's hint carried. So does a hook script that
-// fails to stage after a loadout was read with a hint.
 #[test]
 fn loadout_refusals_carry_earlier_0_7_hints() {
     // The grace window's behaviour: past it the legacy spelling is refused
@@ -21195,10 +19376,6 @@ fn loadout_refusals_carry_earlier_0_7_hints() {
     );
 }
 
-/// BOX-206, BOX-207, #3971: `min box spec <entry>` reads a selected 0.7
-/// loadout's `[vars]` as `env_vars`, as the start does, and refuses a
-/// `[[vars_lenient]]` name such as `my.var` with exit 3 and the text the
-/// start prints.
 #[tokio::test]
 async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
     // The grace window's behaviour: past it the legacy spelling is refused
@@ -21258,11 +19435,6 @@ async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
         .expect("a loadout with env_vars renders");
 }
 
-/// BOX-068 with BOX-048 and BOX-050: one `minimal.toml` declares a session
-/// and a task entry that share `[defaults]`. The client expands each entry
-/// and sends it, and the daemon composes and starts each box from its own
-/// expanded entry. A project with only a legacy `[session]` table still
-/// expands, as `[defaults.session]` of the implicit `default` entry.
 #[tokio::test]
 async fn expanded_session_and_task_entries_start_both_boxes() {
     let project = tempfile::tempdir().expect("a project dir");
@@ -21308,7 +19480,6 @@ echo = "ok"
     );
     // A task's own vars have the task shape, so a task entry sends none.
     assert_eq!(task.env_vars, None);
-    // `--no-hooks` sends no hook list, so the daemon's own stays cleared.
     let no_hooks = crate::session_box_entry(root, None, false)
         .unwrap()
         .unwrap();
@@ -21343,10 +19514,6 @@ echo = "ok"
     assert_eq!(task_hooks.len(), 1, "{task_hooks:?}");
     assert!(task_hooks[0].contains("echo shared"), "{task_hooks:?}");
 
-    // An old `[session]` table expands as `[defaults.session]` of the
-    // implicit `default` entry. A task entry in the same project gets
-    // none of it: the daemon reads no `[session]` table when it gets an
-    // entry.
     let legacy = tempfile::tempdir().expect("a legacy project dir");
     std::fs::write(
         legacy.path().join(mfile::MFILE_NAME),
@@ -21354,8 +19521,6 @@ echo = "ok"
     )
     .unwrap();
     let legacy_root = camino::Utf8Path::from_path(legacy.path()).expect("a UTF-8 path");
-    // Past the grace window the legacy table is refused, and nothing
-    // expands from it.
     if mfile::legacy::past_grace(mfile::legacy::this_release()) {
         assert!(crate::session_box_entry(legacy_root, None, true).is_err());
     } else {
@@ -21384,8 +19549,6 @@ echo = "ok"
         );
     }
 
-    // A project with two session entries and no `default` cannot pick one.
-    // The start fails with the refusal, and sends no entry.
     let undecided = tempfile::tempdir().expect("an undecided project dir");
     std::fs::write(
         undecided.path().join(mfile::MFILE_NAME),
@@ -21403,7 +19566,6 @@ echo = "ok"
     );
 }
 
-/// The start `argv` types, as `min box start` or `min session start`.
 fn parsed_start(argv: &[&str]) -> StartEntry {
     match Cli::try_parse_from(argv).expect("the start parses").command {
         Some(Command::Box(BoxArgs {
@@ -21416,8 +19578,6 @@ fn parsed_start(argv: &[&str]) -> StartEntry {
     }
 }
 
-/// A native in-process daemon that the client commands of `global` reach,
-/// with a state directory of its own.
 async fn show_network_daemon() -> (
     tempfile::TempDir,
     GlobalArgs,
@@ -21442,13 +19602,10 @@ async fn show_network_daemon() -> (
     (state, global, server)
 }
 
-/// The create request of [`planned_session_request`].
 type PlannedRequest = minimald_rpc::CreateSessionRequest;
 
-/// The create request that the activation of a planned session start
-/// sends for the project in `root`: the network mode, the ingress and the
-/// effective egress, built by the functions `activate_box` calls, and the
-/// spec stamped on it. The request is built with its constructor.
+/// The create request that the activation of a planned session start sends for the project in
+/// `root`, built by the functions `activate_box` calls.
 fn planned_session_request(
     args: &ActivateArgs,
     options: &ActivationOptions,
@@ -21499,8 +19656,6 @@ fn planned_session_request_checked(
     Ok(request)
 }
 
-// BCLI-024: a `--vpn-network-names` value on a request with no spec is
-// refused, never dropped. With no names, the request stays as it was.
 #[test]
 fn vpn_network_names_without_a_spec_is_refused() {
     let mut request = minimald_rpc::CreateSessionRequest::new(
@@ -21521,10 +19676,6 @@ fn vpn_network_names_without_a_spec_is_refused() {
     assert!(request.spec.is_none());
 }
 
-// BCLI-024: the `[network]` override flags of `min box start` and `min
-// session start` reach the command-line layer. Each flag changes only its
-// own key, the rest of the entry's `[network]` table stays, and the stored
-// spec and the record the daemon keeps hold the overridden values.
 #[tokio::test]
 async fn network_flags_override_stored_spec_and_projection() {
     let toml = "[sessions.default.network.egress]\n\
@@ -21568,8 +19719,6 @@ async fn network_flags_override_stored_spec_and_projection() {
             .egress
             .clone()
             .expect("egress is declared");
-        // A list flag adds to the entry's list, and a key no flag names
-        // keeps the entry's value.
         assert_eq!(
             egress.allow_dns_hosts,
             Some(vec!["a.example".to_owned(), "b.example".to_owned()]),
@@ -21587,7 +19736,6 @@ async fn network_flags_override_stored_spec_and_projection() {
             vec![parse_ingress_mapping("8080:80").unwrap()]
         );
 
-        // The daemon keeps the overridden values on the box's record.
         let id = match daemon.call::<minimald_rpc::CreateSession>(&request).await {
             minimald_rpc::CreateSessionReply::Ok(created) => created.id,
             minimald_rpc::CreateSessionReply::Err { error, .. } => {
@@ -21602,15 +19750,12 @@ async fn network_flags_override_stored_spec_and_projection() {
         assert_eq!(record.policy, spec.network.policy, "{verb}");
     }
 
-    // A flag that is not given leaves the activation's value in place.
     let StartPlan::Session { args, .. } =
         plan_start(&parsed_start(&["min", "session", "start"]), &[], true).unwrap();
     assert_eq!(args.network, ActivateArgs::unflagged().network);
     assert!(args.ingress.is_empty());
     assert_eq!(args.egress, EgressArgs::default());
 
-    // `--network own_ip --deny-all-egress` sets the mode and empties the
-    // entry's allow lists.
     let start = parsed_start(&[
         "min",
         "session",
@@ -21626,22 +19771,16 @@ async fn network_flags_override_stored_spec_and_projection() {
     let egress = request.config.policy.egress.clone().unwrap();
     assert_eq!(egress.allow_dns_hosts, Some(vec![]));
 
-    // A mapping that does not parse fails the activation's flag step.
     let mut args = args;
     args.ingress = vec!["not-a-port".to_owned()];
     assert!(flag_network_overrides(&args).is_err());
 
-    // A task entry is refused before its flags are read: a start takes no
-    // entry with a run command, so `--ingress` never reaches a run.
     let tasks = start_entries("[tasks.build]\necho = 'x'\n");
     let start = parsed_start(&["min", "box", "start", "build", "--ingress", "8080:80"]);
     let error = plan_start(&start, &tasks, true).expect_err("the run command is refused");
     assert_start_refuses_run_command(&error, "[tasks.build]", "build", "echo");
 }
 
-// BCLI-073: `--loadout` on `min box start` and `min session start` selects
-// each loadout it names for the selected-loadouts layer, in place of the
-// client config's `default_loadouts`.
 #[test]
 fn start_loadout_flag_selects_loadouts_layer() {
     for verb in ["box", "session"] {
@@ -21655,7 +19794,6 @@ fn start_loadout_flag_selects_loadouts_layer() {
             "{verb}"
         );
 
-        // With no `--loadout`, the config's defaults apply, as before.
         let StartPlan::Session { args, .. } =
             plan_start(&parsed_start(&["min", verb, "start"]), &[], true).unwrap();
         assert_eq!(
@@ -21664,17 +19802,13 @@ fn start_loadout_flag_selects_loadouts_layer() {
         );
     }
 
-    // A task entry's start is refused for its run command, whatever
-    // `--loadout` names.
     let tasks = start_entries("[tasks.build]\necho = 'x'\n");
     let start = parsed_start(&["min", "box", "start", "build", "--loadout", "rust"]);
     let error = plan_start(&start, &tasks, true).expect_err("the run command is refused");
     assert_start_refuses_run_command(&error, "[tasks.build]", "build", "echo");
 }
 
-/// The long flags that the `min` verb at `path` takes, as `--<long>`.
-/// The long flags of [`ActivateArgs`], the flags the removed `min session
-/// activate` took.
+/// The long flags of [`ActivateArgs`].
 fn activate_long_flags() -> std::collections::BTreeSet<String> {
     activate_command()
         .get_arguments()
@@ -21698,7 +19832,6 @@ fn verb_long_flags(path: &[&str]) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// The run `argv` types, as `min task run` or `min box run`.
 fn parsed_run(argv: &[&str]) -> task::RunEntry {
     match Cli::try_parse_from(argv).expect("the run parses").command {
         Some(Command::Task(TaskArgs {
@@ -21778,15 +19911,10 @@ pub(crate) fn run_network(
     })
 }
 
-// BCLI-024, BCLI-075, BCLI-076: `min box start`, `min session start`, `min
-// task run` and `min box run` take every override flag `min session
-// activate` takes, and a start stores the values those flags give.
 #[tokio::test]
 async fn start_and_run_take_every_network_key_flag() {
     let activate = activate_long_flags();
-    // The flags of activate that do not override a key of the box.
     let not_overrides = ["--name", "--no-prompt", "--attach", "--help"];
-    // The run path takes no `--ingress` and no `--loadout`.
     let not_on_run = ["--ingress", "--loadout"];
     for verb in [
         ["session", "start"],
@@ -21807,7 +19935,6 @@ async fn start_and_run_take_every_network_key_flag() {
                 verb[1]
             );
         }
-        // Two `[network]` keys have a flag that activate does not take.
         for flag in ["--quic443", "--vpn-network-names"] {
             assert!(
                 flags.contains(flag),
@@ -21870,20 +19997,17 @@ async fn start_and_run_take_every_network_key_flag() {
             Some(boxes::core::bep::Quic443::Block),
             "{verb}"
         );
-        // A list flag adds one name for each use.
         assert_eq!(
             request.spec.as_ref().unwrap()["network"]["vpn_network_names"],
             serde_json_lenient::json!(["corp", "lab"]),
             "{verb}"
         );
-        // A key no flag names keeps the entry's value.
         assert_eq!(
             spec.network.policy.egress.clone().unwrap().allow_dns_hosts,
             Some(vec!["a.example".to_owned()]),
             "{verb}"
         );
 
-        // The daemon keeps the overridden values on the box's record.
         let id = match daemon.call::<minimald_rpc::CreateSession>(&request).await {
             minimald_rpc::CreateSessionReply::Ok(created) => created.id,
             minimald_rpc::CreateSessionReply::Err { error, .. } => {
@@ -21897,7 +20021,6 @@ async fn start_and_run_take_every_network_key_flag() {
         assert_eq!(record.policy, spec.network.policy, "{verb}");
     }
 
-    // The run path applies `--quic443` and `--vpn-network-names` too.
     let run_project = task_project("[tasks.build]\nexec = [\"make\"]\n");
     let task_root = camino::Utf8Path::from_path(run_project.path()).unwrap();
     for verb in ["task", "box"] {
@@ -21915,7 +20038,6 @@ async fn start_and_run_take_every_network_key_flag() {
         ]);
         let network =
             run_network(task_root, &run, paths::HostKind::Minimald).expect("the flags are taken");
-        // A scalar flag replaces the declared value.
         assert_eq!(
             network.policy.quic443,
             Some(boxes::core::bep::Quic443::Allow),
@@ -21940,12 +20062,10 @@ async fn start_and_run_take_every_network_key_flag() {
             serde_json_lenient::json!(["corp", "lab"]),
             "{verb}"
         );
-        // The spec with the names still reads as a box spec.
         serde_json_lenient::from_value::<mfile::spec::BoxSpec>(sent.clone())
             .expect("the spec reads");
     }
 
-    // A task entry's run takes the same flags.
     let run = planned_task_run(
         &[
             "min",
@@ -21970,9 +20090,6 @@ async fn start_and_run_take_every_network_key_flag() {
     assert_eq!(run.other.vpn_network_names, ["corp"]);
 }
 
-// BCLI-076: `--no-hooks` on a start empties the composed lifecycle-hook
-// list. The expanded entry sends no hook, and the stored spec and the
-// box's record keep hooks off.
 #[tokio::test]
 async fn start_no_hooks_stores_no_hooks() {
     let toml = "[[sessions.default.lifecycle_hooks]]\n\
@@ -21980,7 +20097,6 @@ async fn start_no_hooks_stores_no_hooks() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
-    // Without the flag, the entry's hook is sent.
     let entry = session_box_entry(root, Some("default"), true)
         .expect("the entry expands")
         .expect("the project declares the entry");
@@ -22024,8 +20140,6 @@ async fn start_no_hooks_stores_no_hooks() {
         assert!(!record.hooks_enabled, "{verb}: the record runs no hook");
     }
 
-    // Both run verbs carry the flag to the run path, which sends hooks off
-    // and no hook.
     let task_project = tempfile::tempdir().unwrap();
     std::fs::write(
         task_project.path().join(mfile::MFILE_NAME),
@@ -22036,7 +20150,6 @@ async fn start_no_hooks_stores_no_hooks() {
     for verb in ["task", "box"] {
         let run = parsed_run(&["min", verb, "run", "--no-hooks", "build"]);
         assert!(run.other.no_hooks, "{verb}");
-        // The request and spec as the run's create builds them.
         let mut request = minimald_rpc::CreateSessionRequest::new(
             String::new(),
             paths::HostAbsPath::try_new(task_root.to_owned()).unwrap(),
@@ -22061,8 +20174,6 @@ async fn start_no_hooks_stores_no_hooks() {
     }
 }
 
-// BCLI-075: `--no-loadouts` leaves the selected-loadouts layer empty, and
-// with `--loadout` it is a usage error, exit 2, that names both flags.
 #[test]
 fn start_no_loadouts_with_loadout_exit2() {
     for verb in ["box", "session"] {
@@ -22097,9 +20208,6 @@ fn start_no_loadouts_with_loadout_exit2() {
     }
 }
 
-// BCLI-024: `min task run` and `min box run` take `--dynamic-ingress`,
-// `--dynamic-range` and `--credentialed-upstream`, and the run path puts
-// them on the box's policy.
 #[test]
 fn run_verbs_take_dynamic_ingress_and_credentialed_upstream() {
     let project = task_project("[tasks.build]\nexec = [\"make\"]\n");
@@ -22134,8 +20242,6 @@ fn run_verbs_take_dynamic_ingress_and_credentialed_upstream() {
         assert_eq!(ingress.dynamic_allowed_range, Some((8000, 8443)));
         assert!(network.policy.credentialed_upstream.is_some(), "{verb}");
 
-        // A box that is not `own_ip` refuses the dynamic flags, as an
-        // activation refuses them.
         let host_ip = task::RunEntry {
             network: Some(crate::CliNetworkMode::HostNet),
             ..run.clone()
@@ -22148,14 +20254,12 @@ fn run_verbs_take_dynamic_ingress_and_credentialed_upstream() {
              its own IP address can publish ports"
         );
 
-        // `--credentialed-upstream` alone declares the lane on any mode.
         let alone = parsed_run(&["min", verb, "run", "--credentialed-upstream", "build"]);
         let network =
             run_network(root, &alone, paths::HostKind::Minimald).expect("the flag alone is taken");
         assert!(network.policy.credentialed_upstream.is_some(), "{verb}");
         assert!(network.policy.ingress.is_none(), "{verb}");
 
-        // `--dynamic-range` needs `--dynamic-ingress`.
         let Err(error) =
             Cli::try_parse_from(["min", verb, "run", "--dynamic-range", "8000-8443", "build"])
         else {
@@ -22165,10 +20269,6 @@ fn run_verbs_take_dynamic_ingress_and_credentialed_upstream() {
     }
 }
 
-// BCLI-025: `min box show <box> --network` renders the box's effective
-// network policy: the deny-all default for a bare own-address box, the
-// ports it published while running, and, under `-o json`, the policy
-// document. `-o yaml` is refused with it.
 #[tokio::test]
 async fn box_show_network_renders_effective_policy() {
     let (_state, global, server) = show_network_daemon().await;
@@ -22190,7 +20290,6 @@ async fn box_show_network_renders_effective_policy() {
         .expect("the record is read")
         .expect("the host has the box");
 
-    // The text form: a bare own-address box gets the deny-all default.
     let mut out = Vec::new();
     write_box_network(
         &mut out,
@@ -22208,7 +20307,6 @@ async fn box_show_network_renders_effective_policy() {
         "the effective policy, not the stored TOML section\n{text}"
     );
 
-    // A port the box published while running is listed under the policy.
     let policy = match client
         .oneshot_rpc::<minimald_rpc::GetEffectiveSessionPolicy>(
             minimald_rpc::GetEffectiveSessionPolicyRequest::Id(id),
@@ -22247,7 +20345,6 @@ async fn box_show_network_renders_effective_policy() {
         "{with_live}"
     );
 
-    // `-o json`: the one policy document.
     let mut out = Vec::new();
     write_box_network(
         &mut out,
@@ -22264,8 +20361,6 @@ async fn box_show_network_renders_effective_policy() {
     assert_eq!(document["network"], "own_ip", "{document}");
     assert_eq!(document["ingress"]["kind"], "deny_all", "{document}");
 
-    // The flags: `--network` takes `-o json`, and `-o yaml` with it is a
-    // usage error, refused before any box is looked up.
     let Some(Command::Box(BoxArgs {
         command: BoxCommand::Show(args),
     })) = Cli::try_parse_from(["min", "box", "show", "web", "--network", "-o", "json"])
@@ -22346,17 +20441,15 @@ async fn box_show_rendered(
     String::from_utf8(out).expect("UTF-8 text")
 }
 
-/// The header and box rows of a `min box list` table, in order: the lines
-/// up to the blank line above the footer (gominimal/minimal#4006). A line
-/// that says the list is empty comes through as it is.
+/// The header and box rows of a `min box list` table, in order: the lines up to the blank line
+/// above the footer. A line that says the list is empty comes through as it is.
 fn table_lines(listing: &str) -> impl Iterator<Item = &str> {
     listing.lines().take_while(|line| !line.is_empty())
 }
 
 /// The `Live execs` block of a `min box show` text, empty when it has none.
 fn live_exec_rows(text: &str) -> Vec<String> {
-    // The block is indented under the box (gominimal/minimal#4006), and a
-    // blank line ends it.
+    // The block is indented under the box, and a blank line ends it.
     text.lines()
         .skip_while(|line| *line != "  Live execs")
         .take_while(|line| !line.is_empty())
@@ -22368,10 +20461,6 @@ fn live_exec_rows(text: &str) -> Vec<String> {
 const FIRST_EXEC_ID: &str = "01928a3b-4c5d-7e6f-8a9b-0c1d2e3f4b01";
 const SECOND_EXEC_ID: &str = "01928a3b-4c5d-7e6f-8a9b-0c1d2e3f4b02";
 
-// BCLI-067: `min box show <box>` lists each live exec of the box, one row
-// each, with its exec id, `tty` or `detached`, and its command. An
-// exec that ends leaves the list, and a box with no live exec prints no
-// block.
 #[tokio::test]
 async fn box_show_lists_live_execs() {
     let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
@@ -22432,9 +20521,6 @@ macro_rules! box_with_two_execs {
     };
 }
 
-// BCLI-033, BCLI-053: `min box show <box> -o json` writes one `min/v1/box`
-// object with the fields the text form shows. Its `execs` field lists each
-// live exec as a `min/v1/exec` object. `-o` does not go with `--network`.
 #[tokio::test]
 async fn box_show_output_json_writes_box_with_execs() {
     match box_exec_id_command(&["show", "web", "-o", "json"]) {
@@ -22444,7 +20530,6 @@ async fn box_show_output_json_writes_box_with_execs() {
         }
         _ => panic!("not `min box show`"),
     }
-    // BCLI-025: `--network` takes `-o json`, for the policy document.
     assert!(
         Cli::try_parse_from(["min", "box", "show", "web", "-o", "json", "--network"]).is_ok(),
         "-o json and --network go together"
@@ -22457,8 +20542,6 @@ async fn box_show_output_json_writes_box_with_execs() {
     assert_eq!(doc["schema"], "min/v1/box", "{json}");
     assert_eq!(doc["name"], "web", "{json}");
     assert_eq!(doc["state"], "running", "{json}");
-    // Each field the text form shows carries the same value. The text
-    // opens with the name, its type and its state.
     assert_eq!(
         text.lines().next(),
         Some(
@@ -22478,8 +20561,6 @@ async fn box_show_output_json_writes_box_with_execs() {
             .map(str::trim)
     };
     assert_eq!(doc["id"].as_str(), shown("ID"), "{json}\n{text}");
-    // The text's Project line is the project's name, its root and its
-    // entry, which the document keeps apart.
     let project = shown("Project").unwrap_or_else(|| panic!("no Project in {text}"));
     assert!(
         project.starts_with(&format!(
@@ -22509,10 +20590,6 @@ async fn box_show_output_json_writes_box_with_execs() {
     );
 }
 
-// BCLI-067, BCLI-033: one terminal exec has one mode word. The
-// `min box show` row, its `min/v1/exec` object and its `exec_started`
-// event in `min box events -o jsonl` all name it `tty`, the word
-// `min box exec --tty` takes.
 #[tokio::test]
 async fn exec_mode_is_one_word_in_show_and_events() {
     use boxes::events::BoxEventType;
@@ -22572,8 +20649,6 @@ fn without_nulls(value: serde_json_lenient::Value) -> serde_json_lenient::Value 
     }
 }
 
-// BCLI-033: `min box show -o yaml` carries the document that `-o json`
-// carries, with the values the record does not carry left out.
 #[tokio::test]
 async fn box_show_output_yaml_matches_json() {
     box_with_two_execs!(alpha, _state, _shell, _job);
@@ -22581,7 +20656,6 @@ async fn box_show_output_yaml_matches_json() {
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("one JSON doc");
     let doc = without_nulls(doc);
 
-    // The YAML mapping, key by key in the order of the JSON fields.
     let yaml = box_show_rendered(&alpha.host, "web", Some(BoxShowOutputFormat::Yaml)).await;
     let quoted = |value: &serde_json_lenient::Value| match value {
         serde_json_lenient::Value::String(text) => format!("\"{text}\""),
@@ -22656,10 +20730,6 @@ fn exec_id_refusal(error: &anyhow::Error) -> (String, u8) {
     (refusal.to_string(), refusal.exit_code())
 }
 
-// BCLI-055: `min box stop <box> --exec <id>` stops that exec as BOX-151
-// defines, through the daemon's exec stop, and waits for its end. The box
-// and its other execs keep running. An exec id the box does not have is
-// refused with exit 4, and text that is not an exec id with exit 2.
 #[tokio::test]
 async fn box_stop_exec_stops_that_exec() {
     let log = minimald::test_harness::captured_log();
@@ -22721,7 +20791,6 @@ async fn box_stop_exec_stops_that_exec() {
         format!("Stopped exec {FIRST_EXEC_ID} in web.\n")
     );
 
-    // The box runs on, with its other exec.
     let text = box_show_text(&alpha.host, "web").await;
     assert!(text.starts_with("web  task · running\n"), "{text}");
     assert_eq!(
@@ -22733,7 +20802,6 @@ async fn box_stop_exec_stops_that_exec() {
         "{text}"
     );
 
-    // An exec id the box does not have, and text that is not an exec id.
     for (exec_id, message, code) in [
         (
             AN_EXEC_ID,
@@ -22781,10 +20849,6 @@ async fn box_stop_exec_stops_that_exec() {
     );
 }
 
-// BCLI-056: `min box logs <box> --exec <id>` prints the output that exec
-// captured, as BOX-149's output read gives it, and nothing else. An exec
-// id the box does not have is refused with exit 4. Only `min box logs`
-// takes `--exec`, and not with `-f`.
 #[tokio::test]
 async fn box_logs_exec_prints_exec_output() {
     match box_exec_id_command(&["logs", "web", "--exec", FIRST_EXEC_ID]) {
@@ -22866,11 +20930,6 @@ async fn box_logs_exec_prints_exec_output() {
     assert!(out.is_empty());
 }
 
-// BCLI-057: `min box wait <box> --exec <id>` waits for that exec to end and
-// returns its retained exit code, as BOX-149's wait gives it. An exec that
-// its own timeout ended returns 124. With `--timeout`, a wait that runs out
-// returns 124 and leaves the exec running. An exec id with no known end is
-// refused with exit 4.
 #[tokio::test]
 async fn box_wait_exec_returns_exec_code() {
     use minimald_rpc::exec::{ExecId, ExecRequest};
@@ -22884,7 +20943,6 @@ async fn box_wait_exec_returns_exec_code() {
         _ => panic!("not `min box wait`"),
     }
 
-    // The daemon's wait answers the exec's code, and the wait returns it.
     let id = ExecId::parse(FIRST_EXEC_ID).unwrap();
     let mut channels = ScriptedChannels {
         opened: Vec::new(),
@@ -22903,7 +20961,6 @@ async fn box_wait_exec_returns_exec_code() {
     let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
     let web = alpha.create("web", Some(false)).await;
 
-    // A live exec: the wait returns when it ends, with its code.
     let live = alpha
         .server
         .list_running_exec(web, FIRST_EXEC_ID, &["sleep", "600"], false);
@@ -22927,7 +20984,6 @@ async fn box_wait_exec_returns_exec_code() {
     assert_eq!(code.expect("the wait succeeds"), 0);
     assert_eq!(String::from_utf8_lossy(&err), "");
 
-    // `--timeout` runs out on an exec that still runs.
     let _running = alpha
         .server
         .list_running_exec(web, SECOND_EXEC_ID, &["sleep", "600"], false);
@@ -22964,7 +21020,6 @@ async fn box_wait_exec_returns_exec_code() {
         "the exec runs on after the wait\n{text}"
     );
 
-    // An exec id with no known end.
     let error = box_wait_exec_on_hosts(
         vec![alpha.host.clone()],
         "web",
@@ -22986,13 +21041,10 @@ async fn box_wait_exec_returns_exec_code() {
     );
 }
 
-/// BCLI-032: with no box named and no session candidate, `min session
-/// attach` fails with exit 4 and a hint that names `min session start`.
 #[tokio::test]
 async fn session_attach_without_address_none_exit4_hints_start() {
     use minimald_rpc::CreatingVerb;
     let (alpha, state) = exec_attach_host("alpha.local-minvmd0").await;
-    // A task box with a terminal, and a session with none.
     alpha
         .create_stored(&state, "build", resume_spec(true, None), CreatingVerb::Task)
         .await;
@@ -23020,8 +21072,6 @@ async fn session_attach_without_address_none_exit4_hints_start() {
     );
 }
 
-/// BCLI-032: with no box named, a host that does not answer fails `min
-/// session attach` with exit 7, names the host, and attaches to nothing.
 #[tokio::test]
 async fn session_attach_without_address_unreachable_host_exit7() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -23081,14 +21131,8 @@ impl std::fmt::Display for Transcript {
     }
 }
 
-// T9 (S2): one task, end to end.
-// `min task run` and `min box run` parse, and a run of the task's box gives
-// back the entrypoint's output and exit code. `min task logs -f` follows the
-// task's output. `min box wait` returns when the task ends. `min task list`
-// shows the ended task until `min box prune` removes it, and the follow
-// ends then. The run half goes through the stand-in entrypoint, because a
-// harness daemon cannot start a real one. One span covers the run, the log
-// follow and the wait of the task. A failure prints each command run so far.
+// The run half goes through the stand-in entrypoint, because a harness daemon cannot start a real
+// one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_logs_wait_list_end_to_end() {
     use clap::Parser as _;
@@ -23096,7 +21140,6 @@ async fn task_run_logs_wait_list_end_to_end() {
 
     let mut ran = Transcript::default();
 
-    // Both run verbs parse to a run of the same entry.
     for argv in [
         ["min", "task", "run", "check"],
         ["min", "box", "run", "check"],
@@ -23127,8 +21170,6 @@ async fn task_run_logs_wait_list_end_to_end() {
     let span = tracing::info_span!("task_end_to_end", box_id = %id, task = "check");
     let ran = &mut ran;
     async move {
-        // The run: stdin reaches the entrypoint, stdout and stderr are the
-        // entrypoint's alone, and the command ends with its code.
         let (_stand_in_dir, mut client, _log) = stand_in_daemon(3).await;
         let channel = task::open_task_box_run(
             &mut client,
@@ -23162,7 +21203,6 @@ async fn task_run_logs_wait_list_end_to_end() {
         };
         assert_eq!(run_code, 3, "{ran}");
 
-        // The task's box keeps what its entrypoint wrote.
         append_box_output(&dir, b"first line\r\n");
         let follow_args = BoxLogsArgs {
             target: "check".to_owned(),
@@ -23193,8 +21233,6 @@ async fn task_run_logs_wait_list_end_to_end() {
             append_box_output(&dir, b"second line\r\n");
             followed.until_contains("second line\r\n").await;
 
-            // The wait returns once the task ends, with the code its record
-            // keeps.
             let wait = box_wait_on_hosts(
                 local_hosts(&global).unwrap(),
                 "check",
@@ -23230,12 +21268,8 @@ async fn task_run_logs_wait_list_end_to_end() {
                 "{record:?}\n{ran}"
             );
 
-            // The record is filed here by hand, with the code the run ended
-            // with. The harness daemon cannot start a real entrypoint, so it
-            // never ends a task on its own. The daemon half, an entrypoint
-            // return filed as `exited` with its code, is pinned in minimald by
-            // `until_complete_ends_on_entrypoint_return_without_client_records_exited`.
-            // From here on, the wait and the list read that filed code.
+            // The harness daemon cannot start a real entrypoint, so it never ends a task on its own. The
+            // record is filed here by hand with the code the run ended with.
             let record_path = dir.join("record.json");
             let mut record: serde_json_lenient::Value =
                 serde_json_lenient::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
@@ -23245,7 +21279,6 @@ async fn task_run_logs_wait_list_end_to_end() {
             record["signal"] = serde_json_lenient::Value::Null;
             std::fs::write(&record_path, serde_json_lenient::to_vec(&record).unwrap()).unwrap();
 
-            // A wait on the ended task returns the code of its run.
             let rewaited = box_wait_on_hosts(
                 local_hosts(&global).unwrap(),
                 "check",
@@ -23338,16 +21371,7 @@ async fn task_run_logs_wait_list_end_to_end() {
     .await;
 }
 
-// T17 (S4): commands run
-// inside a box, end to end. `min box exec` starts a command with a terminal
-// and one detached, and prints each exec id where the CLI prints it. The
-// harness daemon starts no process, so the two starts go over scripted
-// channels, and the daemon then lists the two execs by those ids. `min box
-// show` lists both live execs. `min box logs --exec` reads the detached
-// exec's output. `min box stop --exec` stops the terminal exec alone, and
-// the box and the other exec run on. `min box wait --exec` returns the
-// detached exec's code when it ends. One span covers the exec, the show,
-// the wait and the stop. A failure prints each command run so far.
+// The harness daemon starts no process, so the two starts go over scripted channels.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn box_exec_show_logs_wait_stop_end_to_end() {
     use minimald_rpc::exec::{ExecId, ExecMode, ExecRequest};
@@ -23367,8 +21391,6 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
     let span = tracing::info_span!("box_exec_end_to_end", box_id = %web);
     let ran = &mut ran;
     async {
-        // `min box exec -t`: the exec id on stderr, then the exec's output
-        // alone on stdout, and the exec's code.
         let (run, opened) = run_scripted_exec(
             &box_exec_request("web", &["-t"], &shell),
             vec![
@@ -23396,7 +21418,6 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
             "{ran}"
         );
 
-        // `min box exec --detach`: only the exec id on stdout, no wait.
         let (run, opened) = run_scripted_exec(
             &box_exec_request("web", &["--detach"], &job),
             vec![answer(format!("{DETACHED_EXEC_ID}\n").as_bytes(), b"", 0)],
@@ -23419,7 +21440,6 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         );
         assert_eq!(opened, [exec_form(&job, ExecMode::Detached, None)], "{ran}");
 
-        // The daemon now runs the two execs by the ids it gave.
         let terminal = alpha
             .server
             .list_running_exec(web, TERMINAL_EXEC_ID, &shell, true);
@@ -23432,7 +21452,6 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, b"building\n").unwrap();
 
-        // `min box show` lists both live execs.
         let text = box_show_text(&alpha.host, "web").await;
         ran.push("min box show web", text.as_bytes(), b"", 0);
         assert_eq!(
@@ -23445,7 +21464,6 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
             "{ran}"
         );
 
-        // `min box logs --exec` reads the detached exec's output.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let logs =
             box_logs_exec_on_hosts(hosts(), "web", DETACHED_EXEC_ID, &mut out, &mut err).await;
@@ -23463,8 +21481,7 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         assert_eq!(String::from_utf8_lossy(&out), "building\n", "{ran}");
         assert_eq!(String::from_utf8_lossy(&err), "", "{ran}");
 
-        // `min box stop --exec` stops the terminal exec alone. The harness
-        // exec has no process, so the test ends it while the stop waits.
+        // The harness exec has no process, so the test ends it while the stop waits.
         let mut out = Vec::new();
         let stop = box_stop_exec_on_hosts(hosts(), &mut out, "web", TERMINAL_EXEC_ID);
         let end = async {
@@ -23498,7 +21515,6 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
             "the other exec runs on\n{ran}"
         );
 
-        // `min box wait --exec` returns the detached exec's code when it ends.
         let mut err = Vec::new();
         let wait = box_wait_exec_on_hosts(hosts(), "web", DETACHED_EXEC_ID, None, &mut err);
         let end = async {
@@ -23533,7 +21549,6 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
     .instrument(span)
     .await;
 
-    // The span covers the logs, the stop and the wait of the execs.
     let log = log.contents();
     for verb in ["box logs", "box stop", "box wait"] {
         assert!(
@@ -23598,10 +21613,6 @@ fn spec_refusal_code(error: &anyhow::Error) -> u8 {
     panic!("not a refusal with an exit code: {error:#}")
 }
 
-// BCLI-021: `min box spec <entry>` renders the entry's expanded spec in
-// the `-o` format, names the layer of each value, and shows a secret as
-// its reference only. An entry with a credentialed upstream adds the Box
-// Egress Proxy rows.
 #[tokio::test]
 async fn box_spec_renders_formats_secrets_as_refs() {
     let (_project, global) = spec_project(
@@ -23685,8 +21696,6 @@ async fn box_spec_renders_formats_secrets_as_refs() {
         "{yaml}"
     );
 
-    // A grant with a key that `min box start` refuses is refused here
-    // too, with the exit of an invalid minimal.toml.
     let (_project, bad) = spec_project(
         "[sessions.default.secrets.API_KEY]\nsource = \"client_env\"\nvalue = \"hunter2\"\n",
     );
@@ -23703,7 +21712,6 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     );
     assert!(!format!("{error:#}").contains("hunter2"), "{error:#}");
 
-    // A broker grant is a credentialed upstream: the proxy rows follow.
     let (_project, global) = spec_project(
         "[sessions.default.network.bep]\nsteering = \"proxy_env\"\n\n\
          [sessions.default.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
@@ -23742,9 +21750,6 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     assert!(toml.contains("# steering  proxy_env\n"), "{toml}");
 }
 
-// BCLI-021: with no argument, `min box spec` renders the proxy rows of the
-// project that `--repo-dir` names. That form takes `--network` and refuses
-// every other override flag with exit 2, rendering nothing.
 #[tokio::test]
 async fn box_spec_path_form_renders_bep_rows() {
     let (_project, global) = spec_project("[sessions.default]\npackages = [\"git\"]\n");
@@ -23779,10 +21784,6 @@ async fn box_spec_path_form_renders_bep_rows() {
     );
 }
 
-// #3597, BOX-048, gominimal/arch#188: `[defaults.session.network.bep]`
-// does not drop the `[defaults.network.egress]` of an earlier layer. The
-// spec of `dev` holds both, each named by its own layer, and the start
-// reads the egress hosts and names the table that set them.
 #[tokio::test]
 async fn box_spec_keeps_earlier_network_egress() {
     let file = "[defaults.network.egress]\n\
@@ -23817,18 +21818,12 @@ async fn box_spec_keeps_earlier_network_egress() {
         toml::Value::Array(vec!["a.example".into()])
     );
 
-    // The start reads the same egress, and names the table that set it.
     let egress = project_egress(root, Some("dev")).expect("the project loads");
     assert_eq!(egress.layer.as_deref(), Some("[defaults]"));
     let policy = egress.policy.expect("the egress is declared");
     assert_eq!(policy.allow_dns_hosts, Some(vec!["a.example".to_owned()]));
 }
 
-// `[defaults.network.bep]` and an entry's
-// `network = { egress = ... }` compose, so `min box spec <entry>` and bare
-// `min box spec` both read the `bep` steering mode of `[defaults]`, and the
-// start takes the entry's egress. A later `egress` replaces an earlier one
-// whole.
 #[tokio::test]
 async fn box_spec_keeps_earlier_network_egress_beside_entry_egress() {
     let file = "[defaults.network]\n\
@@ -23863,8 +21858,6 @@ async fn box_spec_keeps_earlier_network_egress_beside_entry_egress() {
         "{toml}"
     );
 
-    // Bare `min box spec` reads the same expanded entry: its steering row
-    // is the `bep` of `[defaults]`.
     let rows = box_spec_text(&global, &["min", "box", "spec", "--network", "host_ip"])
         .await
         .expect("the rows render");
@@ -23877,9 +21870,6 @@ async fn box_spec_keeps_earlier_network_egress_beside_entry_egress() {
     assert_eq!(policy.allow_dns_hosts.map(|hosts| hosts.len()), Some(4));
 }
 
-// A task whose `network.mode` is "none" clears the
-// `[defaults.network]` egress and ingress it inherits, so the spec and the
-// run take it without a refusal.
 #[tokio::test]
 async fn box_spec_keeps_earlier_network_egress_until_mode_none() {
     let file = "[defaults.network]\n\
@@ -23912,11 +21902,6 @@ async fn box_spec_keeps_earlier_network_egress_until_mode_none() {
     assert_eq!(egress.ingress, None);
 }
 
-// BCLI-090, BCLI-021: `min box spec` renders an entry of a project Box Type
-// that extends `task` on the task path, by its built-in root: the network
-// it renders is the one `min task run` gives the box, the type's defaults
-// included. A network key that a task box does not apply refuses the spec
-// as it refuses the run, exit 3, and so does `--ingress`, exit 2.
 #[tokio::test]
 async fn box_spec_renders_a_task_type_entry_as_its_run() {
     let ci = "[box_types.ci]\nextends = \"task\"\n\n\
@@ -23948,8 +21933,6 @@ async fn box_spec_renders_a_task_type_entry_as_its_run() {
     .expect_err("a task entry takes no --ingress");
     assert!(format!("{error:#}").contains("--ingress"), "{error:#}");
 
-    // BCLI-024: `--network none` clears the egress the type's defaults set,
-    // as `min task run --network none` does.
     let ci_egress = "[box_types.ci]\nextends = \"task\"\n\n\
                      [box_types.ci.defaults.network]\nmode = \"host_ip\"\n\
                      egress = { allow_dns_hosts = [\"t.example\"] }\n\n\
@@ -23980,8 +21963,6 @@ async fn box_spec_renders_a_task_type_entry_as_its_run() {
     );
     assert!(!cleared.contains("t.example"), "{cleared}");
 
-    // `--network none` clears the entry's own `ingress`, so the spec of an
-    // entry whose type extends `task` renders rather than refuses it.
     let ci_ingress = "[box_types.ci]\nextends = \"task\"\n\n\
                       [boxes.check]\ntype = \"ci\"\necho = \"x\"\n\n\
                       [boxes.check.network]\ningress = [{ port = 8080 }]\n";
@@ -24024,8 +22005,6 @@ async fn box_spec_renders_a_task_type_entry_as_its_run() {
     );
 }
 
-// gominimal/arch#188, BOX-080: `mode = "none"` with an `egress` that the
-// same table sets is still refused, and `min box spec` exits 3.
 #[tokio::test]
 async fn box_spec_keeps_earlier_network_egress_refuses_mode_none_with_egress() {
     let file = "[tasks.offline]\n\
@@ -24054,8 +22033,6 @@ async fn box_spec_keeps_earlier_network_egress_refuses_mode_none_with_egress() {
     assert_eq!(invalid.error.exit_code(), Some(3), "{error}");
 }
 
-// `network.ingress` and `network.mode` can come from
-// two tables. The refusal names the table that sets each one.
 #[test]
 fn box_spec_keeps_earlier_network_egress_ingress_refusal_names_each_table() {
     let file = "[defaults.network]\nmode = \"host_ip\"\n\n\
@@ -24076,9 +22053,6 @@ fn box_spec_keeps_earlier_network_egress_ingress_refusal_names_each_table() {
     );
 }
 
-// `network.egress` comes from `[defaults]`, and
-// `network.mode` and `network.ingress` from the entry. The refusal names
-// the entry's table for both keys, not the table of the egress.
 #[test]
 fn box_spec_keeps_earlier_network_egress_ingress_refusal_names_entry_table() {
     let file = "[defaults.network.egress]\nallow_dns_hosts = [\"a\"]\n\n\
@@ -24109,9 +22083,6 @@ const NETWORK_NONE_FLAG_FILE: &str = "[defaults.network]\n\
      [sessions.default]\n\
      packages = [\"git\"]\n";
 
-// `min box spec <entry> --network none` drops the
-// entry's inherited `egress` and `ingress`, as a layer's `mode = "none"`
-// does, and renders without a refusal.
 #[tokio::test]
 async fn network_none_flag_drops_file_egress_and_ingress_in_box_spec() {
     let (_project, global) = spec_project(NETWORK_NONE_FLAG_FILE);
@@ -24160,8 +22131,6 @@ async fn network_none_flag_drops_file_egress_and_ingress_in_box_spec() {
     assert!(network.get("ingress").is_none(), "{json}");
 }
 
-// `min session start --network none` creates the box
-// with neither the `egress` nor the `ingress` that the entry inherits.
 #[test]
 fn network_none_flag_drops_file_egress_and_ingress_on_start() {
     let (project, _global) = spec_project(NETWORK_NONE_FLAG_FILE);
@@ -24186,9 +22155,6 @@ fn network_none_flag_drops_file_egress_and_ingress_on_start() {
     assert_eq!(sent.network.policy.ingress, None);
 }
 
-// D3598: bare `min box spec` reads the expanded session entry, so a
-// `[defaults.network.bep]` steering mode reaches its steering row, the same
-// value that `min box spec default` shows.
 #[tokio::test]
 async fn box_spec_bare_reads_defaults_network_bep() {
     let (_project, global) = spec_project(
@@ -24208,10 +22174,6 @@ async fn box_spec_bare_reads_defaults_network_bep() {
     assert!(entry.contains("# steering  proxy_env\n"), "{entry}");
 }
 
-// D3598: bare `min box spec` stays a read-only preview when the start
-// cannot pick one session entry. Two session entries and no `default`
-// render the merged `[defaults]` and `[defaults.session]` rows, not the
-// start's refusal.
 #[tokio::test]
 async fn box_spec_bare_reads_defaults_network_bep_undecided_entry() {
     let (_project, global) = spec_project(
@@ -24226,10 +22188,6 @@ async fn box_spec_bare_reads_defaults_network_bep_undecided_entry() {
     assert!(bare.contains("\nsteering  proxy_env\n"), "{bare}");
 }
 
-// D3598: with no single session entry, bare `min box spec` still merges
-// the top-level `[defaults]` under `[defaults.session]`, so a
-// `[defaults.network.bep]` steering mode reaches its row and the command
-// succeeds.
 #[tokio::test]
 async fn box_spec_bare_reads_defaults_network_bep_top_level_undecided_entry() {
     let (_project, global) = spec_project(
@@ -24245,11 +22203,6 @@ async fn box_spec_bare_reads_defaults_network_bep_top_level_undecided_entry() {
     assert!(bare.contains("GH_TOKEN"), "{bare}");
 }
 
-// D3598: with no single session entry, bare `min box spec` expands an
-// entry with an empty body as `min box start` expands a picked entry, type
-// chain included. Its rows match the start projection of an entry with an
-// empty body, and a project type that extends `session` does not reach
-// them.
 #[tokio::test]
 async fn box_spec_bare_reads_defaults_network_bep_matches_start_projection() {
     let (project, global) = spec_project(
@@ -24278,11 +22231,6 @@ async fn box_spec_bare_reads_defaults_network_bep_matches_start_projection() {
     assert!(bare.contains("GH_TOKEN"), "{bare}");
 }
 
-// D3598: with no single session entry, bare `min box spec` checks the
-// grants it reads from the merged `[defaults]` and `[defaults.session]`
-// tables against the egress of that same entry. A `[defaults.network]`
-// egress that admits the GitHub hosts lets an `own_ip` preview render the
-// broker grant, and the command does not refuse.
 #[tokio::test]
 async fn box_spec_bare_reads_defaults_network_bep_undecided_entry_own_ip_egress() {
     let (_project, global) = spec_project(
@@ -24299,11 +22247,6 @@ async fn box_spec_bare_reads_defaults_network_bep_undecided_entry_own_ip_egress(
     assert!(bare.contains("GH_TOKEN"), "{bare}");
 }
 
-// D3598: bare `min box spec` falls back to the merged `[defaults]` rows
-// only for several session entries with no `default`. A `default` entry
-// whose type resolves to no built-in root keeps the start's refusal and
-// prints no proxy rows. One of a project Box Type that extends `session`
-// is the session entry, and renders.
 #[tokio::test]
 async fn box_spec_bare_reads_defaults_network_bep_project_type_refuses() {
     let (_project, global) = spec_project(
@@ -24338,9 +22281,6 @@ async fn box_spec_bare_reads_defaults_network_bep_project_type_refuses() {
     assert!(!format!("{error:#}").contains("steering"), "{error:#}");
 }
 
-// BCLI-021: `min box spec <entry>` with the `[network]` override flags
-// renders the network that `min box start` sends with the same flags:
-// the mode, the egress and the ingress, each flag marked as the source.
 #[tokio::test]
 async fn box_spec_entry_network_flags_match_start() {
     let file = "[sessions.default.network.egress]\n\
@@ -24394,8 +22334,6 @@ async fn box_spec_entry_network_flags_match_start() {
         serde_json_lenient::json!(["the command line"])
     );
 
-    // With no flag, the entry's egress stays and the mode is the default
-    // that a start with no flag gives.
     let json = box_spec_text(&global, &["min", "box", "spec", "default", "-o", "json"])
         .await
         .expect("the entry renders");
@@ -24410,9 +22348,6 @@ async fn box_spec_entry_network_flags_match_start() {
         serde_json_lenient::json!(["[sessions.default]"])
     );
 
-    // A task entry takes neither --ingress nor --loadout, because `min box
-    // run` takes neither. The spec refuses each flag with exit 2 and
-    // renders nothing.
     let file = "[tasks.build]\necho = 'x'\n";
     let (_project, global) = spec_project(file);
     for (flag, value) in [("--ingress", "8080:80"), ("--loadout", "dev")] {
@@ -24430,9 +22365,6 @@ async fn box_spec_entry_network_flags_match_start() {
     }
 }
 
-// BCLI-021, BCLI-078: `min box spec <entry>` previews a refused grant of
-// a task entry, and the refusal names the entry's own table, the one that
-// set the grant, not `[defaults.session.secrets]`.
 #[tokio::test]
 async fn box_spec_task_entry_refusal_names_the_task_secrets_table() {
     let file = "[tasks.ci]\n\
@@ -24461,9 +22393,6 @@ async fn box_spec_task_entry_refusal_names_the_task_secrets_table() {
     assert!(!text.contains("[defaults.session."), "{text}");
 }
 
-// BEP-017: on a host with no box DNS resolver, `min box spec <task>`
-// refuses a brokered secret under the default `dns` steering. A task box
-// applies no `network.bep`, so the refusal names no table to set it in.
 #[tokio::test]
 async fn box_spec_task_entry_no_resolver_refusal_names_no_network_bep() {
     let file = "[tasks.ci]\n\
@@ -24500,11 +22429,6 @@ async fn box_spec_task_entry_no_resolver_refusal_names_no_network_bep() {
     assert!(!text.contains("network.bep"), "{text}");
 }
 
-// BCLI-021: `min box spec <entry>` selects the loadouts `min box start`
-// selects, from the same client config, and names them: a `loadouts` field
-// in JSON and YAML, and a comment line in the TOML header. A loadout that
-// is not on disk fails the spec with the error the start gives, and
-// nothing renders.
 #[tokio::test]
 async fn box_spec_entry_loadouts_resolve_as_start() {
     let (_project, global) = spec_project("[sessions.default]\npackages = [\"git\"]\n");
@@ -24529,7 +22453,6 @@ async fn box_spec_entry_loadouts_resolve_as_start() {
     .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
     assert_eq!(doc["loadouts"], serde_json_lenient::json!(["dev"]));
-    // BCLI-021: the loadout's packages are in the spec, after the entry's.
     assert_eq!(
         doc["spec"]["packages"],
         serde_json_lenient::json!(["git", "helix"]),
@@ -24562,15 +22485,12 @@ async fn box_spec_entry_loadouts_resolve_as_start() {
         "the header names the loadout\n{toml}"
     );
 
-    // With no flag, the default selection of the client config applies,
-    // as it does for `min box start`. No `default` loadout is on disk, so
-    // none applies.
+    // No `default` loadout is on disk, so none applies.
     let toml = box_spec_text(&global, &["min", "box", "spec", "default"])
         .await
         .expect("the entry renders");
     assert!(toml.contains("\n# Loadouts: none.\n"), "{toml}");
 
-    // A missing loadout fails as the start fails, and nothing renders.
     let cfg = crate::config::read_client_config(&global).unwrap();
     let expected = crate::loadouts::resolve_active_loadouts(
         crate::loadouts::LoadoutSelection::from_flags(&["missing".to_owned()], false),
@@ -24587,9 +22507,6 @@ async fn box_spec_entry_loadouts_resolve_as_start() {
     assert_eq!(format!("{error:#}"), format!("{expected:#}"));
 }
 
-// BCLI-021, BCLI-077: `min box spec <entry>` folds each selected loadout
-// into the spec it renders, as `min box start` folds it into the spec it
-// stores. Each package and variable a loadout adds names that loadout.
 #[tokio::test]
 async fn box_spec_entry_folds_selected_loadouts_as_start() {
     let (project, global) = spec_project(
@@ -24641,7 +22558,6 @@ async fn box_spec_entry_folds_selected_loadouts_as_start() {
         "{json}"
     );
 
-    // The same keys as the spec a start with the same loadout stores.
     let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
     let cfg = crate::config::read_client_config(&global).unwrap();
     let selected = crate::SelectedLoadouts {
@@ -24674,7 +22590,6 @@ async fn box_spec_entry_folds_selected_loadouts_as_start() {
         "{toml}"
     );
 
-    // BCLI-075: `--no-loadouts` selects none, so nothing of `dev` folds in.
     let json = box_spec_text(
         &global,
         &[
@@ -24695,9 +22610,6 @@ async fn box_spec_entry_folds_selected_loadouts_as_start() {
     assert!(doc["spec"]["env_vars"].get("PAGER").is_none(), "{json}");
 }
 
-// BCLI-021, BCLI-075: with no `default_loadouts`, `min box spec <entry>`
-// folds in the `default` loadout file, as the start does, and names it.
-// `--no-loadouts` leaves it out.
 #[tokio::test]
 async fn box_spec_entry_shows_default_loadout() {
     let (_project, global) = spec_project("[sessions.default]\npackages = [\"git\"]\n");
@@ -24744,8 +22656,6 @@ async fn box_spec_entry_shows_default_loadout() {
     assert!(toml.contains("\n# Loadouts: none.\n"), "{toml}");
 }
 
-// BCLI-076: with `--no-hooks`, `min box spec <entry>` renders no lifecycle
-// hook, from the project or from a loadout. Without it, both render.
 #[tokio::test]
 async fn box_spec_entry_no_hooks_renders_no_hook() {
     let (_project, global) = spec_project(
@@ -24831,11 +22741,6 @@ fn spec_project_error(error: &anyhow::Error) -> &mfile::Error {
         .error
 }
 
-// BOX-171, BOX-172, BOX-173, BOX-175, BOX-181: `min box spec <entry>`
-// reads the box's loadout mode before any loadout, as `min box start`
-// does. A sealed entry refuses `--loadout` and reads no default loadout.
-// A loadout that sets `loadout_mode` and a contradicted constraint refuse
-// with exit 3.
 #[tokio::test]
 async fn box_spec_entry_gates_loadouts_as_start() {
     let (_project, global) = spec_project(
@@ -24869,7 +22774,6 @@ async fn box_spec_entry_gates_loadouts_as_start() {
         .expect("a sealed entry reads no default loadout");
     assert!(toml.contains("\n# Loadouts: none.\n"), "{toml}");
 
-    // A sealed task entry reads no default loadout, as `min task run` does.
     let toml = box_spec_text(&global, &["min", "box", "spec", "lint"])
         .await
         .expect("a sealed task entry reads no default loadout");
@@ -24901,8 +22805,6 @@ async fn box_spec_entry_gates_loadouts_as_start() {
     );
     assert_eq!(invalid.exit_code(), Some(3));
 
-    // BOX-172: an open task entry takes its default loadouts, as
-    // `min task run` does, so one that sets `loadout_mode` refuses.
     let (_project, global) = spec_project("[tasks.opened]\necho = 'x'\nloadout_mode = 'open'\n");
     let loadouts = global.config_dir.clone().unwrap().join("minimal/loadouts");
     std::fs::create_dir_all(&loadouts).unwrap();
@@ -24953,8 +22855,6 @@ async fn create_box_from(
     }
 }
 
-// BCLI-022: `min box spec <box>` renders the spec stored with the box's
-// record, as its creating command sent it.
 #[tokio::test]
 async fn box_spec_box_renders_stored_copy() {
     let project = tempfile::tempdir().unwrap();
@@ -25001,7 +22901,6 @@ async fn box_spec_box_renders_stored_copy() {
     );
     assert!(yaml.contains("    mode: own_ip\n"), "{yaml}");
 
-    // A stored grant shows its reference only, whatever else it holds.
     let mut secret_request = request.clone();
     secret_request.config.name = Some("with-secret".to_owned());
     if let Some(serde_json_lenient::Value::Object(spec)) = secret_request.spec.as_mut() {
@@ -25010,8 +22909,7 @@ async fn box_spec_box_renders_stored_copy() {
             serde_json_lenient::json!({"API_KEY": {"source": "client_env", "value": "hunter2"}}),
         );
     }
-    // The spec changed, so its client digest changes with it, as a client
-    // that sends this spec computes it. A stale digest is refused.
+    // A client that sends this spec computes a new digest for it, and a stale digest is refused.
     let digest = mfile::projection::spec_digest(
         secret_request
             .spec
@@ -25033,7 +22931,6 @@ async fn box_spec_box_renders_stored_copy() {
         );
     }
 
-    // The box form takes no override flag.
     let error = box_spec_text(
         &global,
         &["min", "box", "spec", &id_text, "--network", "none"],
@@ -25048,7 +22945,6 @@ async fn box_spec_box_renders_stored_copy() {
              Run min box spec {id_text} without --network."
         )
     );
-    // Nor `--allow-service`.
     let error = box_spec_text(
         &global,
         &["min", "box", "spec", &id_text, "--allow-service", "github"],
@@ -25082,9 +22978,6 @@ async fn rename_box(
     }
 }
 
-// BCLI-022, BOX-227, BOX-228: `min box spec <box>` shows the name the
-// box's record holds and its origin, never a name from the spec. After a
-// rename it shows the new name, written by a person.
 #[tokio::test]
 async fn box_spec_box_shows_record_name_and_origin() {
     let project = tempfile::tempdir().unwrap();
@@ -25133,8 +23026,6 @@ async fn box_spec_box_shows_record_name_and_origin() {
     toml::from_str::<toml::Table>(&toml).expect("the render is TOML");
 }
 
-// BCLI-022: a stored `[box] name` is labelled as the name the entry asks
-// for at creation, never as the box's name. After a rename the two differ.
 #[tokio::test]
 async fn box_spec_box_labels_box_name_as_default_request() {
     let project = tempfile::tempdir().unwrap();
@@ -25186,11 +23077,8 @@ async fn box_spec_box_labels_box_name_as_default_request() {
     assert_eq!(parsed["box"]["name"].as_str(), Some("asked"));
 }
 
-// BCLI-022, BOX-179: `min box spec <box>` lists each stored lifecycle
-// hook with its event, its command, its description and its declarer.
-// A description, a script path or the first line of an inline command
-// prints as a one-line TOML string, so a line break or a lone `\r` in it
-// cannot end the comment or forge a row.
+// A description, script path or inline command prints as a one-line TOML string, so a line break
+// or a lone `\r` in it cannot end the comment or forge a row.
 #[tokio::test]
 async fn box_spec_box_lists_hooks_with_declarer() {
     let toml = r#"
@@ -25272,7 +23160,6 @@ on_detach = { type = "external", value = "./cleanup.sh" }
         .count();
     assert_eq!(echo_x_rows, 1, "{text}");
 
-    // A box stored with an empty hook list says it has none.
     let mut unhooked = request.clone();
     unhooked.config.name = Some("unhooked".to_owned());
     crate::put_spec_hooks(&mut unhooked, Vec::new()).expect("the hooks go on the spec");
@@ -25297,8 +23184,6 @@ on_detach = { type = "external", value = "./cleanup.sh" }
     );
 }
 
-// BCLI-022: an argument is an entry of the project that `--repo-dir`
-// names first, and a box address second. It is never a directory.
 #[tokio::test]
 async fn box_spec_argument_directory_then_entry_then_box() {
     let (project, mut global) = spec_project("[tasks.build]\necho = \"x\"\n");
@@ -25311,7 +23196,6 @@ async fn box_spec_argument_directory_then_entry_then_box() {
     global.no_input = true;
     let (_request, id) = create_specced_box(&server, &root, Some("build")).await;
 
-    // The project declares `build`, so the entry wins over the box.
     let text = box_spec_text(&global, &["min", "box", "spec", "build"])
         .await
         .expect("the entry renders");
@@ -25320,7 +23204,6 @@ async fn box_spec_argument_directory_then_entry_then_box() {
         "{text}"
     );
 
-    // In a project with no such entry, the same word is the box.
     let elsewhere = tempfile::tempdir().unwrap();
     let mut other = global.clone();
     other.repo_dir = Some(elsewhere.path().to_path_buf());
@@ -25332,17 +23215,12 @@ async fn box_spec_argument_directory_then_entry_then_box() {
         "{text}"
     );
 
-    // A directory with a minimal.toml is not read as a project: it is a
-    // box address, and no box has that name.
     let dir = project.path().to_string_lossy().into_owned();
     let error = box_spec_text(&global, &["min", "box", "spec", &dir])
         .await
         .expect_err("a directory is not a project argument");
     assert_eq!(spec_refusal_code(&error), 4, "{error:#}");
 
-    // A minimal.toml that does not load blocks the entry form. A bare name
-    // can be an entry, so it is the project file error (exit 3), even
-    // though box `build` exists.
     std::fs::write(elsewhere.path().join(mfile::MFILE_NAME), "[tasks.build\n").unwrap();
     let error = box_spec_text(&other, &["min", "box", "spec", "build"])
         .await
@@ -25355,8 +23233,7 @@ async fn box_spec_argument_directory_then_entry_then_box() {
         !format!("{error:#}").contains("Cannot start the box"),
         "{error:#}"
     );
-    // A full box id cannot name an entry, so the box renders past the
-    // invalid file.
+    // A full box id cannot name an entry, so it does not read the project file.
     let id_text = id.to_string();
     let text = box_spec_text(&other, &["min", "box", "spec", &id_text])
         .await
@@ -25378,9 +23255,6 @@ async fn box_spec_argument_directory_then_entry_then_box() {
     );
 }
 
-// An entry's flat `name` is the box's written name. The start's
-// expansion names the box from it, and `min box spec` renders it as
-// `box.name`.
 #[tokio::test]
 async fn flat_name_names_the_box_in_start_and_box_spec() {
     let (project, global) = spec_project("[sessions.dev]\nname = \"docs-preview\"\n");
@@ -25405,11 +23279,6 @@ async fn flat_name_names_the_box_in_start_and_box_spec() {
     assert!(!parsed.contains_key("name"), "{toml}");
 }
 
-// BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the entry's
-// built-in root. A session-rooted entry that sets `false`, or a task-rooted
-// one that sets `true`, is refused with exit 3 by the start's expansion and
-// by `min box spec` alike, with the same text. The root's own value is
-// accepted by both.
 #[tokio::test]
 async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
     for (setting, key) in [
@@ -25437,7 +23306,6 @@ async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
             for value in [refused, !refused] {
                 let (project, global) = spec_project(&format!("{table}{}\n", set(value)));
                 let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
-                // The start's expansion.
                 let started = if root == "task" {
                     crate::session_box_expansion_with_rules(
                         dir,
@@ -25456,7 +23324,6 @@ async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
                     )
                     .map(|_| ())
                 };
-                // `min box spec <entry>`.
                 let spec = box_spec_text(&global, &["min", "box", "spec", entry]).await;
                 if value != refused {
                     started.unwrap_or_else(|e| panic!("{root} {key} = {value} starts: {e:#}"));
@@ -25482,9 +23349,6 @@ async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
     }
 }
 
-// BCLI-023: every section of the spec renders, whether or not this host
-// enforces it. `network.vpn_network_names` is one the daemon does not
-// enforce.
 #[tokio::test]
 async fn box_spec_renders_unenforced_sections() {
     let (_project, global) = spec_project(
@@ -25519,8 +23383,6 @@ async fn box_spec_renders_unenforced_sections() {
     }
 }
 
-/// BCLI-042: the concept and reference pages name no removed session verb.
-/// Each page names the box verbs and the type nouns in their place.
 #[test]
 fn concept_and_reference_docs_use_no_removed_session_verb() {
     const PAGES: &[&str] = &[
@@ -25550,9 +23412,8 @@ fn concept_and_reference_docs_use_no_removed_session_verb() {
     for page in PAGES {
         let text = std::fs::read_to_string(root.join(page))
             .unwrap_or_else(|e| panic!("{page} must be readable: {e}"));
-        // BCLI-044: the one migration note in docs/concepts/domain-model.md (the
-        // `## ` section that names `local-minimald`) names the old spellings
-        // on purpose. Every other line of every page must not.
+        // The one migration note in docs/concepts/domain-model.md (the `## ` section that names
+        // `local-minimald`) names the old spellings. Every other line of every page must not.
         let lines: Vec<&str> = text.lines().collect();
         let mut in_note = vec![false; lines.len()];
         let mut start = 0;
@@ -25593,16 +23454,7 @@ fn concept_and_reference_docs_use_no_removed_session_verb() {
     );
 }
 
-// T26 (S6): retained boxes managed, end to end. `min box rename` renames a
-// box, and every later command reaches it by the new name. `min box cp`
-// copies a file out of the box after it stops. `min box events` replays the
-// box's events, and a follow tails them until the prune removes the box.
-// `min box prune --dry-run` lists the stopped box with the disk it holds and
-// removes nothing, and `min box prune` then removes it. `min box restart`
-// restarts a long-running box under the same id and name. The harness
-// daemon cannot start a box, so its restart answer is scripted. One span
-// covers the rename, the copy, the events read and the prune of the box. A
-// failure prints each command run so far.
+// The harness daemon cannot start a box, so its restart answer is scripted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_box_management_end_to_end() {
     use minimald_rpc::{Errorable, RestartBoxResponse, ShowBox, ShowBoxRequest};
@@ -25644,7 +23496,6 @@ async fn retained_box_management_end_to_end() {
     let span = tracing::info_span!("retained_box_end_to_end", box_id = %web);
     let ran = &mut ran;
     async {
-        // `min box rename web front`.
         let mut client = box_host_client(&host).await.unwrap();
         let mut out = Vec::new();
         let renamed =
@@ -25667,7 +23518,6 @@ async fn retained_box_management_end_to_end() {
             "the box keeps its id under the new name: {names:?}\n{ran}"
         );
 
-        // `min box stop front`.
         let mut out = Vec::new();
         let stopped = stop_box_on_hosts(hosts(), &mut out, "front", false).await;
         ran.push(
@@ -25682,7 +23532,6 @@ async fn retained_box_management_end_to_end() {
         stopped.unwrap_or_else(|e| panic!("the stop: {e:#}\n{ran}"));
         assert_eq!(address_state(&host, "front").await, "stopped", "{ran}");
 
-        // `min box cp front:notes.txt <dir>` copies out of the stopped box.
         let local = tempfile::tempdir().expect("a local dir");
         let copied = box_cp_on_hosts(hosts(), "front:notes.txt", local.path()).await;
         ran.push(
@@ -25699,7 +23548,6 @@ async fn retained_box_management_end_to_end() {
             "{ran}"
         );
 
-        // `min box events front -o jsonl` replays the kept events.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let replay = box_events_on_hosts(
             hosts(),
@@ -25734,7 +23582,6 @@ async fn retained_box_management_end_to_end() {
             "{ran}"
         );
 
-        // `min box prune --dry-run` lists the stopped box with its disk.
         let bytes = {
             let mut client = box_host_client(&host).await.unwrap();
             match client
@@ -25792,8 +23639,6 @@ async fn retained_box_management_end_to_end() {
         );
         assert_eq!(address_state(&host, "front").await, "stopped", "{ran}");
 
-        // `min box events front --follow` tails until `min box prune`
-        // removes the box.
         let followed = SharedOut::default();
         let follow_args = events_args(Some("front"), None, true);
         let follow = {
@@ -25860,8 +23705,6 @@ async fn retained_box_management_end_to_end() {
     .instrument(span)
     .await;
 
-    // `min box restart api`: the long-running box restarts by its id, and
-    // keeps its id and name.
     let before = listed_ids_and_names(&host).await;
     let mut asked = Vec::new();
     let mut out = Vec::new();
@@ -25892,7 +23735,6 @@ async fn retained_box_management_end_to_end() {
         "the box keeps its id and name\n{ran}"
     );
 
-    // The span covers the rename, the copy and the events read of the box.
     // The prune runs in the span too, but `prune_hosts` logs no event of
     // its own on success: `cmd_box_prune` logs the verb after it returns.
     let log = log.contents();
@@ -25907,10 +23749,6 @@ async fn retained_box_management_end_to_end() {
     }
 }
 
-/// A project with `minimal_toml` and a client config directory whose
-/// `loadouts` directory holds each `(file, text)` of `loadouts`, with
-/// `config_toml` as the client config. Returns both directories and the
-/// global flags that point at them.
 fn loadout_project(
     minimal_toml: &str,
     config_toml: &str,
@@ -25938,10 +23776,8 @@ fn utf8(dir: &tempfile::TempDir) -> camino::Utf8PathBuf {
     camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap()
 }
 
-/// The loadouts and user policy of the box `min task run <task>` creates in
-/// the project at `root`, read as `activate_box` reads them for the create
-/// of `task::RunEntry::activation`: the entry's loadout mode first, then
-/// the gated selection, with the project's own hooks unchecked.
+/// Reads the inputs as `activate_box` does for the create of `task::RunEntry::activation`, with
+/// the project's own hooks unchecked.
 fn run_activation_inputs(
     global: &GlobalArgs,
     root: &camino::Utf8Path,
@@ -25984,9 +23820,6 @@ fn run_activation_inputs(
     )
 }
 
-// BOX-171: `min task run` of a sealed task skips the config's default
-// loadouts and prints nothing about them. The same task set to `open`
-// takes the default loadout and prints the line that names it.
 #[test]
 fn sealed_task_run_prints_nothing_about_loadouts() {
     let (project, _config, global) = loadout_project(
@@ -26013,10 +23846,6 @@ fn sealed_task_run_prints_nothing_about_loadouts() {
     );
 }
 
-// BOX-059, BCLI-090: `min task run default` of a `[boxes.default]` entry
-// whose type does not resolve is refused with the Box Type error, exit 3,
-// and never as the implicit session's terminal, exit 2. The run checks the
-// type before the entry's attributes.
 #[test]
 fn task_run_of_an_unresolved_default_entry_refuses_its_type() {
     let project = tempfile::tempdir().unwrap();
@@ -26047,11 +23876,6 @@ fn task_run_of_an_unresolved_default_entry_refuses_its_type() {
     assert!(unresolved < terminal, "the type is checked first");
 }
 
-// BCLI-090, BOX-171: an entry of a project Box Type that extends `task`
-// takes its `loadout_mode` from its own table and from its type's
-// defaults, read through the type chain, as a `[tasks.<name>]` entry does.
-// `min task run` and `min box start` share this selection (`activate_box`).
-// Without one, the entry keeps the `task` root's `sealed` default.
 #[test]
 fn task_type_entry_takes_its_loadout_mode() {
     let (project, _config, global) = loadout_project(
@@ -26085,18 +23909,13 @@ fn task_type_entry_takes_its_loadout_mode() {
     assert_eq!(line("sealed"), None, "the task root's sealed default");
 }
 
-// BOX-175: a sealed box reads no loadout that `default_loadouts` names,
-// and not the `default` loadout either, so a broken or missing one does
-// not fail it. An open box reads them, and fails on the broken one.
 #[test]
 fn sealed_box_ignores_broken_default_loadout() {
     let minimal_toml = "[tasks.lint]\necho = 'x'\n\n\
                         [sessions.locked]\nloadout_mode = 'sealed'\n\n\
                         [sessions.dev]\n";
     let configs: [(&str, &[(&str, &str)]); 2] = [
-        // The `default` loadout applies, and its file does not parse.
         ("", &[("default.toml", "= not = toml =")]),
-        // `default_loadouts` names a missing loadout and a broken one.
         (
             "[loadouts]\ndefault_loadouts = ['missing', 'broken']\n",
             &[("broken.toml", "packages = 3\n")],
@@ -26130,10 +23949,8 @@ fn sealed_box_ignores_broken_default_loadout() {
     }
 }
 
-// BOX-181: an entry of the built-in `build` type does not resolve as a
-// start, so the gate reads the built-in constraints of `build`. They hold
-// `loadout_mode` at `sealed`, so an entry that sets `open` fails with
-// exit 3 before any loadout is read: the broken default does not fail it.
+// `build` does not resolve as a start, so the gate reads its built-in constraints, which hold
+// `loadout_mode` at `sealed`.
 #[test]
 fn builtin_build_entry_setting_open_refused_exit3() {
     let (project, _config, _global) = loadout_project(
@@ -26155,9 +23972,8 @@ fn builtin_build_entry_setting_open_refused_exit3() {
     assert_eq!(invalid.exit_code(), Some(3));
 }
 
-// BOX-175: a start whose session entry the pick cannot decide refuses with
-// exit 2 when it reads the loadout mode, before any loadout is read. It does
-// not fall back to the bare session entry, which is open.
+// A start whose session entry the pick cannot decide refuses with exit 2 before any loadout is
+// read. It does not fall back to the bare session entry, which is open.
 #[test]
 fn undecided_session_pick_refuses_before_loadouts() {
     let (project, _config, _global) = loadout_project(
@@ -26175,9 +23991,6 @@ fn undecided_session_pick_refuses_before_loadouts() {
     );
 }
 
-// BOX-181: an entry whose type name is not built in and does not resolve
-// refuses with exit 3. The gate does not decide the mode without the type
-// chain's constraints.
 #[test]
 fn unresolved_project_type_refuses_loadout_gate_exit3() {
     let (project, _config, _global) =
@@ -26195,8 +24008,6 @@ fn unresolved_project_type_refuses_loadout_gate_exit3() {
     assert_eq!(invalid.error.exit_code(), Some(3));
 }
 
-/// A project whose `minimal.toml` declares two box types: `base` extends
-/// `session`, and `rust-dev` extends `base`.
 fn project_with_box_types() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -26232,8 +24043,6 @@ fn type_globals(project: &std::path::Path) -> GlobalArgs {
     }
 }
 
-/// BCLI-019: `min type list` prints the six built-in types and each type
-/// the project defines, each row with its source.
 #[test]
 fn type_list_shows_builtin_and_project_types_with_source() {
     use clap::Parser as _;
@@ -26260,8 +24069,6 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         .map(|line| line.split_whitespace().collect())
         .collect();
     assert_eq!(rows[0], ["NAME", "FROM"], "{text}");
-    // gominimal/minimal#4006: a built-in type reads `built in`, and a
-    // project type names the type it extends.
     let mut expected: Vec<Vec<&str>> = mfile::expand::EXPANDABLE_ROOTS
         .iter()
         .map(|t| vec![*t, "built", "in"])
@@ -26269,11 +24076,8 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     expected.push(vec!["base", "project,", "extends", "session"]);
     expected.push(vec!["rust-dev", "project,", "extends", "base"]);
     assert_eq!(rows[1..], expected[..], "{text}");
-    // Inside a project the list prints no tip on stderr; how to define a
-    // type is in `min type list --help` (Karl's proposal).
     assert_eq!(cmd::types::no_project_types_hint(true), None);
 
-    // Outside a project, the list holds the built-in types only.
     let empty = tempfile::tempdir().unwrap();
     let mut out = Vec::new();
     cmd::types::cmd_type_list(
@@ -26289,10 +24093,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         "{text}"
     );
     assert!(!text.contains("project"), "{text}");
-    // #4022's how-to moved to `min type list --help` (Karl's proposal):
-    // inside a project the list prints no tip on stderr.
     assert_eq!(cmd::types::no_project_types_hint(true), None);
-    // Outside a project, the line says so.
     assert_eq!(
         cmd::types::no_project_types_hint(false),
         Some(
@@ -26301,8 +24102,6 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         )
     );
 
-    // `--repo-dir` names the project root: a directory under a project, with
-    // no `minimal.toml` of its own, does not read the parent's types.
     let nested = project.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
     let mut out = Vec::new();
@@ -26311,8 +24110,6 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     let text = String::from_utf8(out).unwrap();
     assert!(!text.contains("project"), "{text}");
 
-    // Without `--repo-dir`, the search walks up from the current directory:
-    // run in a subdirectory of the project, both verbs find its types.
     let deep = nested.join("a").join("b");
     std::fs::create_dir_all(&deep).unwrap();
     let mut out = Vec::new();
@@ -26369,7 +24166,6 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     );
 }
 
-/// `min type show <name>` of `globals`'s project, in text or in `output`.
 fn type_show(
     globals: &GlobalArgs,
     name: &str,
@@ -26384,14 +24180,8 @@ fn type_show(
     Ok(String::from_utf8(out).unwrap())
 }
 
-/// `min type list` with no project type prints the hint on stderr,
-/// after a stdout that holds the table alone. With `-o`, stdout is the
-/// format alone and stderr stays empty, so a script's parse never meets
-/// the hint. A project with its own type gets no hint.
 #[test]
 fn type_list_hint_is_stderr_only_and_not_with_an_output_format() {
-    // gominimal/minimal#4006: the folder is in no project, so the hint
-    // says so and how to start one.
     let hint = "This folder is not in a project, so only the built-in types are listed. \
                 Run `min init` to create a minimal.toml here.\n";
     let run = |dir: &std::path::Path, output| {
@@ -26441,7 +24231,6 @@ fn type_list_hint_is_stderr_only_and_not_with_an_output_format() {
     assert_eq!(err, "", "a project type gets no hint");
 }
 
-/// `min type list` of `globals`'s project, in `output`.
 fn type_list(globals: &GlobalArgs, output: Option<TypeOutputFormat>) -> String {
     let mut out = Vec::new();
     cmd::types::cmd_type_list(globals, &TypeListArgs { output }, &mut out)
@@ -26449,14 +24238,11 @@ fn type_list(globals: &GlobalArgs, output: Option<TypeOutputFormat>) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// The cells of one built-in type's defaults or constraints.
 type TableCells = Vec<(&'static str, &'static str)>;
 
-/// The built-in types as the architecture's table of built-in types states
-/// them: for each type, its defaults and its constraints, as `(key, value)`
-/// with the value as TOML writes it inline. A `(constrains)` cell is a
-/// constraint, and every other cell a default. The `—` cells and the
-/// proposed `on_oom` row are left out.
+/// Each built-in type's defaults and constraints as `(key, value)`, the value as TOML writes it
+/// inline. A `(constrains)` cell is a constraint, and every other cell a default. The `—` cells
+/// and the proposed `on_oom` row are left out.
 fn architecture_builtin_table() -> Vec<(&'static str, TableCells, TableCells)> {
     let until_complete = ("lifetime", "\"until_complete\"");
     let no_timeout = ("timeout", "\"0\"");
@@ -26536,9 +24322,6 @@ fn architecture_builtin_table() -> Vec<(&'static str, TableCells, TableCells)> {
     ]
 }
 
-/// BCLI-020: `min type show <name>` renders each built-in type's defaults
-/// and constraints exactly as the architecture's table of built-in types
-/// states them, each value set by that type, as builtin.
 #[test]
 #[ignore = "https://github.com/gominimal/minimal/issues/3294"]
 fn type_show_matches_shipped_table_with_sources() {
@@ -26577,8 +24360,8 @@ fn type_show_matches_shipped_table_with_sources() {
             );
         }
     }
-    // BOX-046, BOX-168: `box`, the type of an entry with no type, has the
-    // one default `loadout_mode = "open"` and no constraints.
+    // `box`, the type of an entry with no type, has the one default `loadout_mode = "open"` and
+    // no constraints.
     let resolved = types.resolve(boxes::UNTYPED_BOX_TYPE).unwrap();
     let detail = cmd::types::type_detail(&types, &resolved);
     assert_eq!(
@@ -26594,8 +24377,6 @@ fn type_show_matches_shipped_table_with_sources() {
     assert!(detail.constraints.is_empty(), "{:?}", detail.constraints);
 }
 
-/// BCLI-020: `min type show <name>` names the type and the source of every
-/// value, and the chain of types from the built-in type to the type.
 #[test]
 fn type_show_names_the_type_and_source_of_each_value() {
     let project = project_with_box_types();
@@ -26613,8 +24394,8 @@ fn type_show_names_the_type_and_source_of_each_value() {
         }
         assert!(!text.contains("Extends:"), "{text}");
     }
-    // BOX-063: a built-in type that this release does not create a box of
-    // is refused with exit 3, not shown.
+    // A built-in type that this release does not create a box of is refused with exit 3, not
+    // shown.
     for name in ["agent", "service", "build", "container-build"] {
         let err = type_show(&globals, name, None).expect_err("refused");
         assert!(
@@ -26636,15 +24417,12 @@ fn type_show_names_the_type_and_source_of_each_value() {
         assert_eq!(err.to_string(), expected, "{name}");
     }
 
-    // A project type names the type and the source of every value, from the
-    // built-in type to itself.
     let text = type_show(&globals, "rust-dev", None).expect("a project type shows");
     for line in [
         "Name:           rust-dev\n",
         "Source:         project\n",
         "Extends:        base\n",
         "Built-in type:  session\n",
-        // `session` sets `loadout_mode` and is the first type of the chain.
         "Type chain:     session -> base -> rust-dev\n",
     ] {
         assert!(text.contains(line), "missing {line:?}\n{text}");
@@ -26680,13 +24458,11 @@ fn type_show_names_the_type_and_source_of_each_value() {
         value(constraints, "loadout_mode = \"sealed\""),
         "rust-dev (project)"
     );
-    // The chain applies from the built-in type to the type itself.
     assert!(defaults.find("timeout").unwrap() < defaults.find("pty_enabled").unwrap());
 
     let text = type_show(&globals, "base", None).expect("a project type shows");
     assert!(text.contains("Type chain:     session -> base\n"), "{text}");
 
-    // A name that is no type is refused with the next step, and exits 4.
     let err = type_show(&globals, "nope", None).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -26699,9 +24475,6 @@ fn type_show_names_the_type_and_source_of_each_value() {
     assert_eq!(cmd::types::BoxTypeNotFound::EXIT_CODE, 4);
 }
 
-/// BCLI-019, BCLI-020: a `minimal.toml` that is not valid TOML, or whose
-/// `[box_types]` does not resolve, fails `min type list` and `min type
-/// show` with the typed refusal that exits 3.
 #[test]
 fn type_commands_refuse_invalid_project_types_with_exit_3() {
     for (file, kind) in [
@@ -26732,9 +24505,8 @@ fn type_commands_refuse_invalid_project_types_with_exit_3() {
             );
         }
         assert!(out.is_empty(), "{kind}: a refusal writes nothing to stdout");
-        // BCLI-020: a built-in type this release creates no box of is
-        // refused for itself, before the project is read, so a broken
-        // project does not hide the reason.
+        // A built-in type this release creates no box of is refused for itself, before the
+        // project is read, so a broken project does not hide the reason.
         for name in ["agent", "service", "build", "container-build"] {
             let err = type_show(&globals, name, None).expect_err("refused");
             assert!(
@@ -26747,9 +24519,6 @@ fn type_commands_refuse_invalid_project_types_with_exit_3() {
     assert_eq!(cmd::types::BoxTypesInvalid::EXIT_CODE, 3);
 }
 
-/// `min type list` refuses a `[box_types.<name>]`
-/// with a key a type does not take, with exit 3 and the type's message,
-/// and lists a type that carries all four keys.
 #[test]
 fn type_list_refuses_unknown_box_type_key_with_exit_3() {
     let control = tempfile::tempdir().unwrap();
@@ -26810,15 +24579,13 @@ fn type_list_refuses_unknown_box_type_key_with_exit_3() {
     assert!(out.is_empty(), "a refusal writes nothing to stdout");
 }
 
-/// What `min type show <name>` resolves in `project`: the same load and
-/// resolution the command runs, so the `-o` tests follow the built-in
-/// defaults that ship, not a literal list.
+/// Resolves as `min type show <name>` does, so the `-o` tests follow the shipped built-in
+/// defaults, not a literal list.
 fn resolved_type_detail(project: &std::path::Path, name: &str) -> cmd::types::TypeDetail {
     let types = cmd::types::load_types(project, false, "show the box type").unwrap();
     cmd::types::type_detail(&types, &types.resolve(name).unwrap())
 }
 
-/// `values` as `min type show -o yaml` writes them under `field`.
 fn yaml_type_values(field: &str, values: &[cmd::types::TypeValue]) -> String {
     let quote = |text: &str| serde_json_lenient::to_string(text).unwrap();
     let mut block = format!("{field}:\n");
@@ -26834,8 +24601,6 @@ fn yaml_type_values(field: &str, values: &[cmd::types::TypeValue]) -> String {
     block
 }
 
-/// `min type list -o json` and `min type show -o json` write `min/v1/type`
-/// objects: an array of rows, and one detail.
 #[test]
 fn type_output_json_writes_type_objects() {
     use clap::Parser as _;
@@ -26884,7 +24649,6 @@ fn type_output_json_writes_type_objects() {
         detail["constraints"],
         serde_json_lenient::to_value(&expected.constraints).unwrap()
     );
-    // The project's own value is among them, with the type that sets it.
     assert!(
         detail["defaults"]
             .as_array()
@@ -26899,8 +24663,6 @@ fn type_output_json_writes_type_objects() {
     );
 }
 
-/// `min type list -o yaml` and `min type show -o yaml` write `min/v1/type`
-/// mappings: a sequence of rows, and one detail.
 #[test]
 fn type_output_yaml_writes_type_mappings() {
     let project = project_with_box_types();
@@ -26939,7 +24701,6 @@ fn type_output_yaml_writes_type_mappings() {
         "{show}"
     );
 
-    // A built-in type shows the values its own table sets, and no `extends`.
     let show = type_show(&globals, "session", Some(TypeOutputFormat::Yaml)).unwrap();
     assert!(show.contains("chain:\n  - \"session\"\n"), "{show}");
     assert!(!show.contains("extends"), "{show}");
@@ -26954,7 +24715,6 @@ fn type_output_yaml_writes_type_mappings() {
         }
     }
 
-    // A type name with a control character is escaped in the YAML too.
     let hostile = tempfile::tempdir().unwrap();
     std::fs::write(
         hostile.path().join(mfile::MFILE_NAME),
@@ -26966,8 +24726,6 @@ fn type_output_yaml_writes_type_mappings() {
     assert!(list.contains("name: \"evil\\u001b[2J\""), "{list}");
 }
 
-/// `min type list -o toml` and `min type show -o toml` write `min/v1/type`
-/// tables: a `[[types]]` table for each row, and one detail.
 #[test]
 fn type_output_toml_writes_type_tables() {
     let project = project_with_box_types();
@@ -27015,18 +24773,8 @@ fn type_output_toml_writes_type_tables() {
     assert_eq!(timeout["set_by"].as_str(), Some("base"));
 }
 
-// T14 (S3): boxes started, attached and resumed, end to end. `min session
-// start default --name web --network own_ip --loadout rust` creates the box
-// of the session entry `default` under the name `web`, with the network mode and
-// the loadouts the flags give. `min box start build` plans the task entry's
-// box as a detached run. `min box attach web` and the bare `min box attach`
-// reach the box later, and the caller detaches. `min box stop web` stops
-// it, and `min box resume web` takes the stopped box to the attach. A
-// stopped box with no terminal is refused, and the refusal names the next
-// command. The harness attach records its target in place of the ssh
-// hand-off, so the host does not resume the box here: minimald's tests
-// prove that half. One span covers the start, the detach, the stop and the
-// resume of the box. A failure prints each command run so far.
+// The harness attach records its target in place of the ssh hand-off, so the host does not
+// resume the box here: minimald's tests prove that half.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_attach_resume_end_to_end() {
     use minimald_rpc::{
@@ -27048,7 +24796,6 @@ async fn start_attach_resume_end_to_end() {
     let scope = alpha.scope();
     let entries = start_entries(toml);
 
-    // `min box start build` refuses the task entry's run command.
     let argv = ["min", "box", "start", "build", "--network", "none"];
     let plan = plan_start(&parsed_start(&argv), &entries, true);
     ran.push(
@@ -27067,7 +24814,6 @@ async fn start_attach_resume_end_to_end() {
     let span = tracing::info_span!("start_attach_resume_end_to_end", entry = "default");
     let ran = &mut ran;
     let web = async {
-        // `min session start default --name web --network own_ip --loadout rust`.
         let argv = [
             "min",
             "session",
@@ -27214,7 +24960,6 @@ async fn start_attach_resume_end_to_end() {
             Some(vec!["a.example".to_owned()]),
             "the entry's egress stays\n{ran}"
         );
-        // The daemon holds the composed `rust` loadout for the box.
         let hooks = match daemon
             .call::<GetSessionHooks>(&GetSessionHooksRequest::Id(web))
             .await
@@ -27238,8 +24983,6 @@ async fn start_attach_resume_end_to_end() {
             "the box carries the rust loadout's hook: {hooks:?}\n{ran}"
         );
 
-        // `min box attach web`, then the bare `min box attach`, each reach
-        // the box, and the caller detaches.
         for address in [Some("web"), Some(&*web.to_string()), None] {
             let mut attached = None;
             let ended = box_attach_on_hosts(
@@ -27276,7 +25019,6 @@ async fn start_attach_resume_end_to_end() {
             assert_eq!(address_state(&alpha.host, "web").await, "running", "{ran}");
         }
 
-        // `min box stop web`.
         let mut out = Vec::new();
         let stopped = cmd::stop_box_on_hosts(hosts(), &mut out, "web", false).await;
         ran.push(
@@ -27291,7 +25033,6 @@ async fn start_attach_resume_end_to_end() {
         stopped.unwrap_or_else(|e| panic!("the stop: {e:#}\n{ran}"));
         assert_eq!(address_state(&alpha.host, "web").await, "stopped", "{ran}");
 
-        // `min box resume web` takes the stopped box to the attach.
         let resumed = attached_by(AttachVerb::BoxResume, &hosts(), Some("web"), None).await;
         ran.push(
             "min box resume web",
@@ -27310,9 +25051,8 @@ async fn start_attach_resume_end_to_end() {
     .instrument(span)
     .await;
 
-    // A stopped box with no terminal: the refusal names the next command.
-    // `resume_non_pty_box_exit2_hint_by_lifetime` covers a box that runs
-    // until stopped, which no verb creates.
+    // `resume_non_pty_box_exit2_hint_by_lifetime` covers a box that runs until stopped, which no
+    // verb creates.
     alpha
         .create_with(
             "job",
@@ -27342,10 +25082,8 @@ async fn start_attach_resume_end_to_end() {
         }
     }
 
-    // The span covers the start, the detach, the stop and the resume. The
-    // start leg calls the test daemon directly, and the CLI logs its verb
-    // only as the root span's field, so no start event is asserted here.
-    // The attach and the resume events come from the CLI code itself.
+    // The start leg calls the test daemon directly, and the CLI logs its verb only as the root
+    // span's field, so no start event is asserted here.
     let log = log.contents();
     for (verb, outcome) in [("box attach", "ended"), ("box resume", "attaching")] {
         assert!(
@@ -27367,14 +25105,6 @@ fn parsed_init(argv: &[&str]) -> InitArgs {
     }
 }
 
-// T21 (S5): specs, types and entries inspected, end to end. Bare `min init`
-// scaffolds the entry shape, and `min init <entry> --type <type>` appends a
-// session entry and an entry of a type the project defines. `min type list`
-// and `min type show` name that type and the source of each value. `min box
-// spec <entry>` renders the entry's expanded spec with the layer and type of
-// each value. A box created from the entry on a test daemon renders its
-// stored spec with `min box spec <box>`. One span covers each render, so the
-// log shows the expansion it read. A failure prints each command run so far.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spec_type_init_end_to_end() {
     use tracing::Instrument as _;
@@ -27387,8 +25117,6 @@ async fn spec_type_init_end_to_end() {
         .expect("a UTF-8 path")
         .to_owned();
 
-    // `min init`: the scaffold in the entry shape. The plan is the
-    // initializer's own output, as the scaffold test gives it.
     let argv = ["min", "init"];
     let request = cmd::init_request(&parsed_init(&argv));
     assert_eq!(request, Ok(cmd::InitRequest::Scaffold), "{ran}");
@@ -27423,7 +25151,6 @@ async fn spec_type_init_end_to_end() {
         "{ran}"
     );
 
-    // The person defines a type of their own in the scaffold.
     let mut text = std::fs::read_to_string(&toml_path).unwrap();
     text.push_str(
         "\n[box_types.rust-dev]\nextends = \"session\"\n\n\
@@ -27431,7 +25158,6 @@ async fn spec_type_init_end_to_end() {
     );
     std::fs::write(&toml_path, &text).unwrap();
 
-    // `min init <entry> --type <type>` appends one entry each time.
     for (entry, box_type) in [("dev", "session"), ("build", "task"), ("web", "rust-dev")] {
         let argv = ["min", "init", entry, "--type", box_type];
         let request = cmd::init_request(&parsed_init(&argv));
@@ -27479,7 +25205,6 @@ async fn spec_type_init_end_to_end() {
         .validate()
         .expect("the file validates");
 
-    // `min type list` and `min type show rust-dev`.
     let globals = type_globals(project.path());
     let listed = type_list(&globals, None);
     ran.push("min type list", listed.as_bytes(), b"", 0);
@@ -27515,9 +25240,8 @@ async fn spec_type_init_end_to_end() {
     ] {
         assert!(shown.contains(line), "missing {line:?}\n{ran}");
     }
-    // Each default and constraint names the type that sets it and that
-    // type's source. `write_values` pads the setting column, so match the
-    // trimmed setting and the `from <type> (<source>)` suffix.
+    // `write_values` pads the setting column, so match the trimmed setting and the
+    // `from <type> (<source>)` suffix.
     for (setting, source) in [
         ("timeout = \"30m\"", "from rust-dev (project)"),
         ("pty_enabled = true", "from session (builtin)"),
@@ -27535,8 +25259,6 @@ async fn spec_type_init_end_to_end() {
         );
     }
 
-    // `min box spec web` renders the expansion with the layer and the type
-    // of each value, inside one span.
     let (_state, daemon_global, server) = show_network_daemon().await;
     let global = GlobalArgs {
         repo_dir: Some(project.path().to_path_buf()),
@@ -27550,14 +25272,8 @@ async fn spec_type_init_end_to_end() {
         "[loadouts]\nwrite_default = false\n",
     )
     .unwrap();
-    // Interim: <https://github.com/gominimal/minimal/issues/3340> tracks the
-    // type-defaults layer. architecture.md puts the Box Type
-    // defaults layer in every expansion, but `expand_entry` in
-    // cmd/box_spec.rs and the start path build `Layers::default()` with no
-    // `type_defaults`. So `[box_types.rust-dev.defaults] timeout = "30m"`
-    // does not reach the render, and this test does not assert it.
-    // When that layer lands, add to the `web` needles the line
-    // "# timeout: from type rust-dev defaults\ntimeout = \"30m\"\n".
+    // TODO: assert that `[box_types.rust-dev.defaults] timeout = "30m"` reaches the `web` render
+    // through the Box Type defaults layer.
     for (entry, needles) in [
         (
             "default",
@@ -27598,10 +25314,8 @@ async fn spec_type_init_end_to_end() {
         toml::from_str::<toml::Table>(&rendered).unwrap_or_else(|e| panic!("TOML: {e}\n{ran}"));
     }
 
-    // A box created from an entry on the test daemon renders the spec
-    // stored with its record.
-    // The box comes from the session entry `default`, the one the scaffold
-    // writes. An entry of a project type is refused.
+    // The box comes from the session entry `default`, the one the scaffold writes. An entry of a
+    // project type is refused.
     let start = parsed_start(&["min", "session", "start", "default", "--network", "own_ip"]);
     let entries = mfile::entry::read_entries(std::fs::read(&toml_path).unwrap().as_slice())
         .expect("the entries read");
@@ -27641,8 +25355,6 @@ async fn spec_type_init_end_to_end() {
     assert_eq!(doc["box"], serde_json_lenient::json!(id_text), "{ran}");
     assert_eq!(Some(doc["spec"].clone()), request.spec, "{ran}");
 
-    // Each render's span shows the expansion it read: the entry for the
-    // entry form, and the box for the box form.
     let log = log.contents();
     for (field, value) in [
         ("entry", "default".to_owned()),
@@ -27660,11 +25372,8 @@ async fn spec_type_init_end_to_end() {
     }
 }
 
-// `min box rename` on a native host renames the box and
-// prints no warning about the VM host daemon. A native host has no VM host
-// daemon, so there is no host row to withdraw and no name hold to move.
-// The VM host half, where the rename still withdraws the old row, is
-// `a_rename_retires_nothing_and_a_stop_retires_as_stopped`.
+// A native host has no VM host daemon, so there is no host row to withdraw and no name hold to
+// move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn box_rename_native_host_prints_no_vm_host_warning() {
     let log = minimald::test_harness::captured_log();
@@ -27687,7 +25396,6 @@ async fn box_rename_native_host_prints_no_vm_host_warning() {
     let control_sock = cmd::box_host_control_sock(&host);
     assert_eq!(control_sock, None, "a native host has no VM host daemon");
 
-    // `min box rename web front`, as `cmd_box_rename` runs it.
     let mut client = box_host_client(&host).await.unwrap();
     let record = cmd::get_session_record(&mut client, &web.to_string())
         .await
@@ -27733,16 +25441,12 @@ async fn box_rename_native_host_prints_no_vm_host_warning() {
     );
 }
 
-/// BCLI-034, BCLI-058, BCLI-078: each refusal that ended with exit 1 ends
-/// with the code the exit-code table gives its outcome, and keeps its
-/// text. The rename refusal says box, not session. Each refusal carries
-/// the type that `main.rs`'s `failure_exit_code` maps to the code, and
+/// Each refusal carries the type that `main.rs`'s `failure_exit_code` maps to the code, and
 /// `main.rs`'s tests pin that mapping.
 #[test]
 fn refusals_exit_with_the_table_code() {
     use clap::Parser as _;
 
-    // `min task run` with no minimal.toml: not found (4).
     let empty = tempfile::tempdir().unwrap();
     let empty_dir = camino::Utf8Path::from_path(empty.path()).unwrap();
     let err = task::declared_task(empty_dir, "build", true).expect_err("no minimal.toml");
@@ -27759,8 +25463,6 @@ fn refusals_exit_with_the_table_code() {
         )
     );
 
-    // `min task run` of a task the minimal.toml does not declare: not
-    // found (4), text unchanged.
     let declared = tempfile::tempdir().unwrap();
     std::fs::write(
         declared.path().join("minimal.toml"),
@@ -27779,7 +25481,6 @@ fn refusals_exit_with_the_table_code() {
         "{err:#}"
     );
 
-    // `min task run` with a minimal.toml that does not load: invalid (3).
     let broken = tempfile::tempdir().unwrap();
     std::fs::write(broken.path().join("minimal.toml"), "[tasks.build\n").unwrap();
     let broken_dir = camino::Utf8Path::from_path(broken.path()).unwrap();
@@ -27794,7 +25495,6 @@ fn refusals_exit_with_the_table_code() {
         "{err:#}"
     );
 
-    // `--ingress` off `--network own_ip`: usage (2), text unchanged.
     let err = refuse_ingress_off_own_ip(crate::cli::CliNetworkMode::HostNet, true)
         .expect_err("--ingress needs own_ip");
     assert!(
@@ -27807,7 +25507,6 @@ fn refusals_exit_with_the_table_code() {
         "--ingress needs --network own_ip: only a box with its own IP address can publish ports"
     );
 
-    // `--dynamic-ingress` off `--network own_ip`: usage (2), text unchanged.
     let err = refuse_dynamic_ingress_off_own_ip(boxes::NetworkMode::HostNet, None, Some((1, 2)))
         .expect_err("--dynamic-range needs own_ip");
     assert!(
@@ -27821,7 +25520,6 @@ fn refusals_exit_with_the_table_code() {
          IP address can publish ports"
     );
 
-    // `--network none` with an egress flag: usage (2), text unchanged.
     let flags = EgressArgs {
         deny_all_egress: true,
         ..EgressArgs::default()
@@ -27850,7 +25548,6 @@ fn refusals_exit_with_the_table_code() {
     assert_eq!(format!("{err:#}"), daemon);
     assert!(BoxRenameRefusal::from_error("some other failure").is_none());
 
-    // `min host start` or `stop` of a name no local host has: not found (4).
     let err = hosts::named_host(&[], "nope").expect_err("no such host");
     assert!(
         err.downcast_ref::<hosts::LocalHostNotFound>().is_some(),
@@ -27862,7 +25559,6 @@ fn refusals_exit_with_the_table_code() {
         "no local host is named 'nope'. Run `min host list` to see the local hosts."
     );
 
-    // `--loadout` with no loadout file: not found (4), text unchanged.
     let config = tempfile::tempdir().unwrap();
     let global = GlobalArgs {
         config_dir: Some(config.path().to_path_buf()),
@@ -27884,7 +25580,6 @@ fn refusals_exit_with_the_table_code() {
         "{err:#}"
     );
 
-    // A `default_loadouts` name with no loadout file: not found (4) too.
     let mut cfg = boxes::client::config::Config::default();
     cfg.loadouts.default_loadouts = vec!["missing".to_owned()];
     let err =
@@ -27929,13 +25624,8 @@ fn refusals_exit_with_the_table_code() {
     );
 }
 
-// BCLI-013, BCLI-058, BCLI-061, BCLI-002, BCLI-064: the wait-timeout,
-// rename, ambiguous-id-start and prune lines name the box, and each
-// gives the next step. An empty box address is a usage error, exit 2.
 #[tokio::test]
 async fn box_messages_name_the_box_and_the_next_step() {
-    // `min box wait --timeout`: the line names the box by the name its
-    // record holds and its id, whatever address the person typed.
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
     let id = alpha.create("web", None).await;
     let err = box_wait_on_hosts(
@@ -27958,7 +25648,6 @@ async fn box_messages_name_the_box_and_the_next_step() {
         timed_out.hint(),
         format!("Run `min box wait {id}` to wait again, or `min box stop {id}` to stop it.")
     );
-    // A box with no name is `Box <id>`.
     const UNNAMED: &str = "0190a3c4-0000-7000-8000-000000000000";
     assert_eq!(
         BoxTimedOut::waited(None, UNNAMED, "1s").to_string(),
@@ -27973,8 +25662,6 @@ async fn box_messages_name_the_box_and_the_next_step() {
         format!("Stopped waiting after 1s. Exec e1 in box web ({UNNAMED}) has not ended.")
     );
 
-    // `min box rename <id> <new>`: the line names the old name from the
-    // record, not the address the person typed.
     let mut client = box_host_client(&alpha.host).await.unwrap();
     let old = shown_record(&alpha.host, id).await.name;
     let mut out = Vec::new();
@@ -28001,7 +25688,6 @@ async fn box_messages_name_the_box_and_the_next_step() {
         format!("Renamed box {id} to back.\n")
     );
 
-    // An empty box address is refused before any lookup, with exit 2.
     for argv in [
         &["min", "box", "show", ""][..],
         &["min", "box", "wait", ""],
@@ -28021,7 +25707,6 @@ async fn box_messages_name_the_box_and_the_next_step() {
         );
     }
 
-    // An id start that more than one box has lists each of them.
     let alpha_host = address_host(LOCAL_MINVMD_PROVIDER, "alpha.local-minvmd0", true);
     let beta_host = address_host(LOCAL_MINVMD_PROVIDER, "beta.local-minvmd0", false);
     let named = address_entry("0199f000-0000-7000-8000-000000000001", "web", "running");
@@ -28050,7 +25735,6 @@ async fn box_messages_name_the_box_and_the_next_step() {
     assert_eq!(code, 2);
     assert_eq!(text, expected("0199f0"));
 
-    // A prune that matches nothing names the selectors it passed.
     let none = PruneTally::default();
     let line = |selectors: PruneSelectors<'_>| {
         let mut out = Vec::new();
@@ -28081,11 +25765,6 @@ async fn box_messages_name_the_box_and_the_next_step() {
     );
 }
 
-// A session entry's `network.mode` and `network.ingress` reach the
-// box that `min session start`, `min box start` and `min session activate`
-// create. `--network` still replaces the mode, each `--ingress` adds a
-// mapping after the entry's, and `min box spec` shows what the start sends,
-// with the layer of each value as its source.
 #[tokio::test]
 async fn session_entry_network_mode_and_ingress() {
     let file = "[sessions.default.network]\n\
@@ -28113,7 +25792,6 @@ async fn session_entry_network_mode_and_ingress() {
         internal_port: 70,
         proto: boxes::IpProto::Tcp,
     }];
-    // BCLI-024: a list flag adds to the list, after the entry's items.
     let union_mappings: Vec<_> = file_mappings.iter().chain(&flag_mapping).cloned().collect();
     let mappings_of = |request: &PlannedRequest| {
         request
@@ -28131,11 +25809,9 @@ async fn session_entry_network_mode_and_ingress() {
         planned_session_request_checked(&args, &options, root)
     };
 
-    // With no flag, the box is own_ip and publishes the entry's mappings.
     let request = planned(&[]).expect("the entry's network applies");
     assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
     assert_eq!(mappings_of(&request), Some(file_mappings.clone()));
-    // `min session activate` with no flag reads the same entry.
     let request = planned_session_request_checked(
         &ActivateArgs::unflagged(),
         &ActivationOptions::default(),
@@ -28145,22 +25821,17 @@ async fn session_entry_network_mode_and_ingress() {
     assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
     assert_eq!(mappings_of(&request), Some(file_mappings.clone()));
 
-    // `--ingress` adds its mapping after the entry's, and the mode stays.
     let request = planned(&["--ingress", "7000:70"]).expect("the flag applies");
     assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
     assert_eq!(mappings_of(&request), Some(union_mappings.clone()));
-    // A flag mapping the entry already has is not added twice.
     let request = planned(&["--ingress", "8080:8080"]).expect("the flag applies");
     assert_eq!(mappings_of(&request), Some(file_mappings.clone()));
 
-    // `--network own_ip --ingress` gives the mode from the command line.
     let request =
         planned(&["--network", "own_ip", "--ingress", "7000:70"]).expect("the flags apply");
     assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
     assert_eq!(mappings_of(&request), Some(union_mappings.clone()));
 
-    // `--network host_ip` replaces the mode, so the entry's ingress has no
-    // address to publish on, and the start is refused before any create.
     let error = planned(&["--network", "host_ip"]).expect_err("the ingress is refused");
     assert_eq!(
         error.to_string(),
@@ -28168,7 +25839,6 @@ async fn session_entry_network_mode_and_ingress() {
          gives the box no own IP address, so it cannot publish ports. Run the command again \
          with --network own_ip."
     );
-    // With `--ingress` too, the flag's mapping is refused as it always was.
     let error =
         planned(&["--network", "host_ip", "--ingress", "7000:70"]).expect_err("--ingress refused");
     assert!(
@@ -28178,8 +25848,6 @@ async fn session_entry_network_mode_and_ingress() {
         "{error}"
     );
 
-    // `min box spec` shows the mode and the mappings the start sends, each
-    // from the entry's table.
     let json = box_spec_text(&global, &["min", "box", "spec", "default", "-o", "json"])
         .await
         .expect("the entry renders");
@@ -28196,8 +25864,6 @@ async fn session_entry_network_mode_and_ingress() {
             "{key}: {json}"
         );
     }
-    // With the flags, the mode is from the command line, and the mappings
-    // are from both layers.
     let json = box_spec_text(
         &global,
         &[
@@ -28231,8 +25897,6 @@ async fn session_entry_network_mode_and_ingress() {
         "{json}"
     );
 
-    // An entry with ingress and no mode is host_ip, and the refusal names
-    // the key that fixes it.
     let file = "[sessions.default.network]\ningress = [{ port = 8080 }]\n";
     let (project, _global) = spec_project(file);
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
@@ -28249,7 +25913,6 @@ async fn session_entry_network_mode_and_ingress() {
          the command again with --network own_ip."
     );
 
-    // An item that is not a port mapping refuses the file with exit 3.
     let (project, _global) =
         spec_project("[sessions.default.network]\nmode = \"own_ip\"\ningress = [{ to = 1 }]\n");
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
@@ -28291,7 +25954,6 @@ impl ExportBox {
         self
     }
 
-    /// The path `path` in the box is a link to `target`.
     fn link(mut self, path: &str, target: &str) -> Self {
         self.links.insert(path.to_owned(), target.to_owned());
         self
@@ -28399,8 +26061,6 @@ fn export_spec(pty: bool, exports: &[&str]) -> serde_json_lenient::Value {
     })
 }
 
-/// Writes `files` into the box `id`, each at its path in the box, after
-/// it makes each folder in `dirs`.
 async fn put_box_files(
     daemon: &mut minimald::test_harness::TestClient,
     id: boxes::SessionId,
@@ -28419,9 +26079,6 @@ async fn put_box_files(
     }
 }
 
-// BOX-185: `min box wait` and `min box attach` see a box end and copy each
-// declared export, a file and a folder, from /workbench in the box to the
-// same path in the project the box came from, before they return.
 #[tokio::test]
 async fn waiting_command_copies_file_exports_after_box_ends() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -28431,7 +26088,6 @@ async fn waiting_command_copies_file_exports_after_box_ends() {
     let here = paths::HostAbsPath::try_new(project.path().to_str().unwrap()).unwrap();
     let mut daemon = server.connect().await;
 
-    // `min box wait` on a task box that a stop ended.
     let build = create_spec_box(
         &mut daemon,
         "build",
@@ -28481,7 +26137,6 @@ async fn waiting_command_copies_file_exports_after_box_ends() {
         "only declared paths"
     );
 
-    // `min box attach` to a box with a terminal that ended while attached.
     let dev = create_spec_box(
         &mut daemon,
         "dev",
@@ -28507,7 +26162,6 @@ async fn waiting_command_copies_file_exports_after_box_ends() {
         Some(&here),
         true,
         async |_target: &BoxAttachTarget| {
-            // The box ends while the terminal is attached to it.
             let mut out = Vec::new();
             cmd::stop_box_on_hosts(stop_hosts, &mut out, "dev", false)
                 .await
@@ -28523,8 +26177,6 @@ async fn waiting_command_copies_file_exports_after_box_ends() {
     );
 }
 
-// BOX-186: a detach and `min box stop` return without copying any
-// export, and a `--detach` run returns before the copy of an attached run.
 #[tokio::test]
 async fn detached_start_or_stop_copies_no_exports() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -28543,7 +26195,6 @@ async fn detached_start_or_stop_copies_no_exports() {
     .await;
     put_box_files(&mut daemon, dev, &[], &[("/workbench/report.txt", b"done")]).await;
 
-    // A detach leaves the box running.
     attach_on_hosts(
         AttachVerb::BoxAttach,
         local_hosts(&global).unwrap(),
@@ -28589,8 +26240,6 @@ async fn detached_start_or_stop_copies_no_exports() {
     );
 }
 
-// A `--detach` run whose exec cannot open removes its box, and releases the
-// box's name hold and `host_ip` egress with it, as an attached run does.
 #[test]
 fn a_detached_run_that_cannot_start_releases_its_holds() {
     let source = include_str!("task.rs");
@@ -28642,8 +26291,6 @@ fn a_run_releases_holds_only_for_a_destroyed_box() {
     );
 }
 
-// CFW-007, CFW-008: a run whose client-file save failed removes its box,
-// then releases the box's name hold and `host_ip` egress, and fails.
 #[test]
 fn a_run_whose_client_file_save_failed_removes_its_box_and_holds() {
     let source = include_str!("task.rs");
@@ -28664,9 +26311,6 @@ fn a_run_whose_client_file_save_failed_removes_its_box_and_holds() {
     assert!(destroy < release && release < returned, "{arm}");
 }
 
-// BOX-185: an attached task run that starts in a folder below the project
-// root copies its exports to the project root that the box's record names,
-// and writes nothing below the folder the run started in.
 #[tokio::test]
 async fn attached_run_from_subfolder_copies_exports_to_project_root() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -28739,9 +26383,6 @@ async fn attached_run_from_subfolder_copies_exports_to_project_root() {
     assert_eq!(std::fs::read_dir(&subfolder).unwrap().count(), 0);
 }
 
-// BOX-187: a folder export makes every folder of the box's tree, empty
-// ones too, copies every file, and deletes nothing in the project. A
-// missing export is named on stderr, and the others are still copied.
 #[tokio::test]
 async fn directory_export_copies_its_tree_and_deletes_nothing() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -28808,9 +26449,6 @@ async fn directory_export_copies_its_tree_and_deletes_nothing() {
     );
 }
 
-// BOX-188: each file goes to a temporary name beside its destination and
-// is renamed into place, so the destination holds the whole earlier file
-// until the new one is whole, and a failed read leaves it as it was.
 /// A box whose folders can hold links to other folders, as `latest ->
 /// run-5`. Every read goes through the links first.
 #[derive(Default)]
@@ -28901,9 +26539,6 @@ impl cmd::ExportSource for LinkedBox {
     }
 }
 
-// BOX-187: a folder export copies its whole tree. A link to a sibling
-// folder copies that folder under both names, and a link back to a folder
-// above it is not followed, so the walk ends.
 #[tokio::test]
 async fn directory_export_copies_its_tree_and_deletes_nothing_through_sibling_links() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -28922,7 +26557,6 @@ async fn directory_export_copies_its_tree_and_deletes_nothing_through_sibling_li
         "/workbench/out/latest".to_owned(),
         "/workbench/out/run-5".to_owned(),
     );
-    // A link back to the export folder itself, a loop.
     source.links.insert(
         "/workbench/out/run-5/up".to_owned(),
         "/workbench/out".to_owned(),
@@ -28967,7 +26601,6 @@ async fn export_writes_each_file_atomically() {
     std::fs::create_dir_all(root.join("out")).unwrap();
     std::fs::write(&dest, b"earlier report").unwrap();
 
-    // A read that fails half way leaves the earlier file and no temporary.
     let mut source = ExportBox::default().file("/workbench/out/report.txt", b"the new report");
     source.fails = Some("/workbench/out/report.txt".to_owned());
     source.watch = Some((dest.clone(), Some(b"earlier report".to_vec())));
@@ -28989,8 +26622,6 @@ async fn export_writes_each_file_atomically() {
         "Export out/report.txt was not copied: could not read all of it from the box.\n"
     );
 
-    // A whole read replaces the file. While it is read, the destination
-    // still holds the earlier file.
     source.fails = None;
     let mut err = Vec::new();
     let outcomes = cmd::copy_exports(
@@ -29005,8 +26636,6 @@ async fn export_writes_each_file_atomically() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"the new report");
     assert!(hidden_names(&root.join("out")).is_empty());
 
-    // A new file is written the same way: no file is there until it is
-    // whole.
     let fresh = root.join("fresh.txt");
     let mut source = ExportBox::default().file("/workbench/fresh.txt", b"new");
     source.watch = Some((fresh.clone(), None));
@@ -29023,8 +26652,6 @@ async fn export_writes_each_file_atomically() {
     assert_eq!(std::fs::read(&fresh).unwrap(), b"new");
     assert_eq!(source.reads, ["/workbench/fresh.txt"]);
 
-    // The written file keeps the permission bits of the box's file, so an
-    // exported executable stays executable, also where it replaces a file.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -29045,13 +26672,6 @@ async fn export_writes_each_file_atomically() {
     }
 }
 
-// BOX-071: a create carries the client's projection digest of its own spec.
-// The daemon recomputes its own from the spec it receives, and the box's
-// record holds the two side by side, equal. A session create and a task
-// create both carry it. A `--vpn-network-names` change to the spec leaves
-// the digest the one of the spec that is sent. A spec that changes after
-// the client computed its digest gives two different digests, and the
-// daemon refuses that create.
 #[tokio::test]
 async fn create_stores_client_digest_equal_to_daemon_digest() {
     use minimald_rpc::{CLIENT_PROJECTION_DIGEST_ATTR, DAEMON_PROJECTION_DIGEST_ATTR};
@@ -29066,14 +26686,12 @@ async fn create_stores_client_digest_equal_to_daemon_digest() {
     let mut daemon = server.connect().await;
     let mut client = connect_daemon(&global).await.expect("the daemon answers");
 
-    // A session box, as `min box start --network own_ip` plans it.
     let start = parsed_start(&["min", "box", "start", "--network", "own_ip"]);
     let StartPlan::Session { args, options, .. } =
         plan_start(&start, &start_entries(toml), true).expect("the start is planned");
     let mut session = planned_session_request(&args, &options, root);
     add_vpn_network_names(&mut session, &["corp".to_owned()]).unwrap();
 
-    // A task box, as `min task run lint` builds it.
     let mut task = minimald_rpc::CreateSessionRequest::new(
         String::new(),
         paths::HostAbsPath::try_new(root.to_owned()).unwrap(),
@@ -29135,7 +26753,6 @@ async fn create_stores_client_digest_equal_to_daemon_digest() {
     let daemon_expected =
         mfile::projection::spec_digest(&received, boxes::SESSION_BOX_TYPE).unwrap();
     assert_ne!(client_expected, daemon_expected, "the change is projected");
-    // BOX-072: the daemon refuses a create whose two digests differ.
     match daemon.call::<minimald_rpc::CreateSession>(&changed).await {
         minimald_rpc::CreateSessionReply::Ok(created) => {
             panic!("changed: a create with two digests is refused, not {created:?}")
@@ -29147,9 +26764,6 @@ async fn create_stores_client_digest_equal_to_daemon_digest() {
     }
 }
 
-// BOX-071: `min box spec <entry>` writes each store reference's
-// `authorities` and `inject` from the client's `[secret-store-rules]` into
-// the expanded spec, and names that table as their source. A store reference with no rule for its item has neither.
 #[tokio::test]
 async fn box_spec_render_carries_client_store_rules() {
     let (_project, global) = spec_project(
@@ -29211,11 +26825,6 @@ async fn box_spec_render_carries_client_store_rules() {
     );
 }
 
-/// BOX-074: when the daemon's expander version differs from this `min`'s,
-/// the activation prints both versions before the create and goes on. A
-/// matched pair prints nothing. The report is never an error: the call in
-/// `activate_box` has no `?`, and the reporter returns nothing to refuse
-/// with.
 #[test]
 fn expander_skew_reports_and_continues() {
     let cli = client_expander_version();
@@ -29249,7 +26858,6 @@ fn expander_skew_reports_and_continues() {
         "{report}"
     );
 
-    // The activation reports before the create, and goes on.
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let text =
         std::fs::read_to_string(manifest.join("src/cmd/boxes/create.rs")).expect("readable source");
@@ -29269,9 +26877,6 @@ fn expander_skew_reports_and_continues() {
     );
 }
 
-// BOX-192: an export whose destination, or a destination inside a folder
-// export, leads through a link in the project to a path outside it writes
-// nothing at all. Its line names its path, and the next export is copied.
 #[cfg(unix)]
 #[tokio::test]
 async fn export_through_escaping_symlink_writes_nothing() {
@@ -29328,9 +26933,6 @@ async fn export_through_escaping_symlink_writes_nothing() {
     );
 }
 
-// BOX-235: a folder export leaves out every entry named `.git`, in any
-// letter case, with all below it, says so on stderr for each, and copies
-// the rest. The export still counts as copied.
 #[tokio::test]
 async fn directory_export_leaves_out_git_dirs() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -29390,8 +26992,6 @@ async fn directory_export_leaves_out_git_dirs() {
     );
 }
 
-// BOX-235: a folder export that fails part way through its copy still
-// names each `.git` entry it left out, since it wrote some of its tree.
 #[tokio::test]
 async fn partly_copied_directory_export_names_left_out_git_dirs() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -29424,11 +27024,6 @@ async fn partly_copied_directory_export_names_left_out_git_dirs() {
     );
 }
 
-// BOX-236: where the project's `.git` is a file that places the git
-// folder, and through its `commondir` the common folder, inside the project
-// under other names, those folders are covered as a `.git` folder is: an
-// export into one is refused, a folder export leaves one out and copies the
-// rest, and a link into one is refused.
 #[cfg(unix)]
 #[tokio::test]
 async fn export_into_git_dir_under_another_name_is_refused_or_left_out() {
@@ -29487,11 +27082,6 @@ async fn export_into_git_dir_under_another_name_is_refused_or_left_out() {
     );
 }
 
-// BOX-236: a `.git` link's target folder in the project is a git folder
-// under another name, as is the common folder that a plain `.git` folder's
-// `commondir` names, a `gitdir: ` path keeps its spaces as git reads it,
-// and a `.git` file that names no folder refuses the copy rather than
-// leave the git folder unprotected.
 #[cfg(unix)]
 #[tokio::test]
 async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
@@ -29563,9 +27153,8 @@ async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
         "Export shared-git/config was not copied: it leads into a git folder.\n"
     );
 
-    // A common folder that git cannot reach yet, because a part of its path
-    // is missing, refuses the export rather than guess where it lands:
-    // here `not-yet` and a link through it to `metadata`.
+    // A common folder that git cannot resolve yet, because part of its path is missing, refuses
+    // the export: here `not-yet`, and a link through it to `metadata`.
     for commondir in ["../not-yet", "../not-yet/../alias"] {
         let missing = tempfile::tempdir().expect("a temp project dir");
         let root = missing.path();
@@ -29618,12 +27207,6 @@ async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
     );
 }
 
-// BOX-236: an export whose destination, or a destination inside a folder
-// export, leads through a link in the project into a `.git` folder there,
-// in any letter case, writes nothing at all. Its line names its path, and
-// the next export is copied, and a refused folder export names no entry
-// that it left out. BOX-234: a stored path with a `.git`
-// component is refused at the copy too.
 #[cfg(unix)]
 #[tokio::test]
 async fn export_through_symlink_into_git_dir_writes_nothing() {
@@ -29690,10 +27273,6 @@ async fn export_through_symlink_into_git_dir_writes_nothing() {
     );
 }
 
-// BOX-196: an export whose path in the box, or a file inside a folder
-// export, is a link that leads out of /workbench, here into the box's
-// home, writes nothing. Its line names its path, and the next export is
-// copied.
 #[tokio::test]
 async fn export_source_symlink_out_of_workbench_writes_nothing() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -29739,12 +27318,6 @@ async fn export_source_symlink_out_of_workbench_writes_nothing() {
     );
 }
 
-// An export follows a link only inside its own
-// tree, and never into a `.git` folder, whatever the provider. A folder
-// export that holds a link to the box's `.git`, to `..` or to a path
-// outside /workbench writes nothing; so does an export whose path is a
-// link into `.git` or to a folder that holds it. A link to a sibling
-// inside the export's own tree is still followed.
 #[tokio::test]
 async fn export_follows_links_only_inside_its_tree_and_never_into_git() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -29824,9 +27397,6 @@ async fn export_follows_links_only_inside_its_tree_and_never_into_git() {
     );
 }
 
-// BOX-199: a wait from another project copies nothing from the box, and
-// keeps the exit code. A wait from the box's own project then copies. The
-// stderr line names the box and the folder that created it.
 #[tokio::test]
 async fn exports_not_copied_from_another_project() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -29857,8 +27427,7 @@ async fn exports_not_copied_from_another_project() {
         .await
         .expect("the box stops");
 
-    // A copy from another project gives no outcome, so an entrypoint that
-    // exited 0 still gives 0, not the 125 of a skipped export.
+    // A copy from another project gives no outcome, so the exit code stays 0, not 125.
     let hosts = local_hosts(&global).unwrap();
     let mut err = Vec::new();
     let outcomes = cmd::copy_box_exports_on_host(
@@ -29913,10 +27482,6 @@ async fn exports_not_copied_from_another_project() {
     );
 }
 
-// BOX-203: one wait on several boxes copies their exports box by box in
-// the order the boxes ended, so where two boxes export one path, the file
-// of the later end stays. The wait names the boxes in the other order. A
-// wait from another project copies nothing of either box.
 #[tokio::test]
 async fn multi_box_wait_copies_in_order_of_ends() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -29957,7 +27522,6 @@ async fn multi_box_wait_copies_in_order_of_ends() {
     }
     let targets = ["late".to_owned(), "early".to_owned()];
 
-    // From another project, the wait copies nothing and claims no end.
     let elsewhere = cmd::box_wait_all_on_hosts(
         local_hosts(&global).unwrap(),
         &targets,
@@ -29996,16 +27560,6 @@ async fn multi_box_wait_copies_in_order_of_ends() {
     }
 }
 
-// BOX-204: an attach that resumes a box with a terminal copies only an end
-// that comes after the resume, never the end the box resumed from. The box
-// stores a whole spec that declares the export, so a resume reads it. The
-// attach resumes the box through its shell. This crate's harness daemon has
-// no package store, so the launch fails after the spec is read, and the
-// host writes back the record the box resumed from. The attach copies
-// nothing and claims nothing, so a later wait still copies that end once.
-// minimald's own tests drive a resume that launches. A last
-// attach resumes the box again, and the box ends again while it runs, with
-// new contents in its export. That attach copies the new contents, once.
 #[tokio::test]
 async fn resumed_box_copies_at_next_end_only() {
     // A count of ends that the host did not give is no new end, so the
@@ -30051,6 +27605,7 @@ async fn resumed_box_copies_at_next_end_only() {
         .await
         .expect("the box stops");
 
+    // The harness daemon has no package store, so the launch fails after the spec is read.
     for code in [0, 1] {
         let mut refusal = Vec::new();
         let _ = attach_on_hosts(
@@ -30089,7 +27644,7 @@ async fn resumed_box_copies_at_next_end_only() {
         assert!(file_exported_lines(&global, "dev").await.is_empty());
     }
 
-    // The end is not claimed, so a wait copies it, once.
+    // The attach claimed no end, so a wait copies it, once.
     for _ in 0..2 {
         cmd::box_wait_on_hosts(
             local_hosts(&global).unwrap(),
@@ -30107,10 +27662,6 @@ async fn resumed_box_copies_at_next_end_only() {
     );
     assert_eq!(file_exported_lines(&global, "dev").await.len(), 1);
 
-    // The next end after a resume copies what the box holds then, once.
-    // The attach resumes the box. While the attach runs, the box gets new
-    // contents in its export and ends again: a second `exited` event, as
-    // the daemon writes it.
     let mut refusal = Vec::new();
     let code = attach_on_hosts(
         AttachVerb::BoxResume,
@@ -30156,8 +27707,6 @@ async fn resumed_box_copies_at_next_end_only() {
     assert_eq!(exported.len(), 2, "{exported:?}");
 }
 
-/// Writes `new` over the one file named `name` with the contents `old`
-/// that the daemon under the state dir `state` keeps for a box.
 fn rewrite_kept_box_file(state: &std::path::Path, name: &str, old: &[u8], new: &[u8]) {
     fn walk(dir: &std::path::Path, name: &str, old: &[u8], found: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -30184,8 +27733,6 @@ fn rewrite_kept_box_file(state: &std::path::Path, name: &str, old: &[u8], new: &
     std::fs::write(&found[0], new).expect("the kept file is written");
 }
 
-/// Appends an `exited` event to the events of box `id` under the daemon
-/// state dir `state`, as the daemon writes one when the box ends.
 fn write_box_exited_event(state: &std::path::Path, id: boxes::SessionId) {
     let box_dir = box_state_dir(state, id);
     let record: boxes::Record =
@@ -30197,7 +27744,6 @@ fn write_box_exited_event(state: &std::path::Path, id: boxes::SessionId) {
     boxes::store::append_event_at(&events, &event).expect("the event is written");
 }
 
-/// The harness host that `global` selects.
 fn selected_host(global: &GlobalArgs) -> LocalHost {
     local_hosts(global)
         .unwrap()
@@ -30206,8 +27752,6 @@ fn selected_host(global: &GlobalArgs) -> LocalHost {
         .expect("the harness host")
 }
 
-/// The `file_exported` events on the record of box `target`, as
-/// `min box events -o jsonl` prints them.
 async fn file_exported_lines(global: &GlobalArgs, target: &str) -> Vec<serde_json_lenient::Value> {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     box_events_on_hosts(
@@ -30224,31 +27768,20 @@ async fn file_exported_lines(global: &GlobalArgs, target: &str) -> Vec<serde_jso
         .collect()
 }
 
-/// The `minimal.toml` of the declared-export tests: task `build` with one
-/// `[[file_exports]]` item, `out/report.txt`, and session entry `dev` with
-/// one, `notes.md`.
 const DECLARED_EXPORTS_FILE: &str = "[tasks.build]\nexec = [\"make\"]\n\n\
     [[tasks.build.file_exports]]\npath = \"out/report.txt\"\n\n\
     [sessions.dev]\n\n\
     [[sessions.dev.file_exports]]\npath = \"notes.md\"\n";
 
-/// The stored spec of a run of `argv`, `min task run build` or `min box run
-/// build`, from the create request [`task_create_request`] builds: the
-/// spec of the task entry's expansion, then any `--vpn-network-names`
-/// values.
 fn run_spec(project: &std::path::Path, argv: &[&str]) -> serde_json_lenient::Value {
     task_create_request(project, &parsed_run(argv))
         .spec
         .expect("the run stores a spec")
 }
 
-/// A task with one brokered secret, as #3650 reports it.
 const BROKER_TASK_FILE: &str = "[tasks.ci]\nexec = [\"true\"]\n\n\
     [tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:contents:read\"]\n";
 
-// #3650, BOX-071: the spec of `min task run ci` carries the task's
-// expanded `[secrets]`, and its client digest equals the daemon's digest of
-// the sent spec.
 #[test]
 fn task_spec_carries_expanded_secrets() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -30273,20 +27806,14 @@ fn task_spec_carries_expanded_secrets() {
     assert!(read.kept_keys.contains_key("secrets"), "{read:?}");
 }
 
-/// A project whose `[boxes.check]` entry has the type `ci`, which extends
-/// `task` and adds a package.
 const CI_TYPE_TASK_FILE: &str = "[box_types.ci]\nextends = \"task\"\n\n\
     [box_types.ci.defaults]\npackages = [\"make\"]\n\n\
     [boxes.check]\ntype = \"ci\"\nexec = \"make check\"\n";
 
-/// A task under a `[defaults]` table that sets a package, a timeout,
-/// `exec_enabled` and `hooks_on_resume`.
 const DEFAULTS_TASK_FILE: &str = "[defaults]\npackages = [\"jq\"]\ntimeout = 30\n\
     exec_enabled = false\nhooks_on_resume = true\n\n\
     [tasks.build]\nexec = [\"make\"]\n";
 
-/// The runs whose create requests `task_run_create_requests_are_pinned`
-/// pins, each as the project's `minimal.toml` and the command line.
 const PINNED_TASK_RUNS: [(&str, &[&str]); 7] = [
     (BROKER_TASK_FILE, &["min", "task", "run", "ci"]),
     (CI_TYPE_TASK_FILE, &["min", "box", "run", "check"]),
@@ -30306,13 +27833,6 @@ const PINNED_TASK_RUNS: [(&str, &[&str]); 7] = [
     (DEFAULTS_TASK_FILE, &["min", "task", "run", "build"]),
 ];
 
-// BOX-068, BOX-071, BOX-211: the create request of each pinned run carries
-// this stored spec, this client projection digest, this requested name and
-// no fresh-instance mark. The spec's `execution.exec` is the task's own
-// command, resolved by the client. A task with no `args` schema ignores
-// the words typed after its name. The spec is built from the entry's
-// expansion, so the packages of its type's defaults and the packages,
-// timeout, `hooks_on_resume` and `exec_enabled` of `[defaults]` are on it.
 #[test]
 fn task_run_create_requests_are_pinned() {
     use serde_json_lenient::json;
@@ -30443,10 +27963,8 @@ fn task_run_create_requests_are_pinned() {
     }
 }
 
-/// A harness daemon on `sock` that refuses `CreateSession`, for a test of a
-/// run that must be refused before it creates anything: a run that reaches
-/// the create fails with that refusal instead of the one the test expects,
-/// even where the run would remove the box again.
+/// A harness daemon on `sock` that refuses `CreateSession`, so a run that reaches the create
+/// fails with that refusal instead of the one the test expects.
 async fn no_create_daemon(sock: &std::path::Path) -> minimald::test_harness::TestServer {
     use minimald_rpc::OneshotSshRpc as _;
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
@@ -30458,11 +27976,6 @@ async fn no_create_daemon(sock: &std::path::Path) -> minimald::test_harness::Tes
     server
 }
 
-// #3650, BOX-081: `min task run ci` of a task with a brokered secret, on a
-// host that runs boxes in a VM and has no proxy, fails with exit 5, and no
-// box exists after it. On a native host, which has no box DNS resolver,
-// the run fails first with exit 3, naming no `network.bep`
-// table, as a task box applies none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_broker_secret_unenrolled_exits_5() {
     let project = tempfile::tempdir().unwrap();
@@ -30470,7 +27983,6 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let proxy = tempfile::tempdir().unwrap();
-    // One daemon for each case, on the socket that case selects.
     let vm_server = no_create_daemon(&state.path().join("providers/local-minvmd0/ssh.sock")).await;
     let server = no_create_daemon(&state.path().join("providers/local-minimald0/ssh.sock")).await;
     let global = |provider: Option<crate::Provider>| GlobalArgs {
@@ -30492,7 +28004,6 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
             args: vec![],
         })
     };
-    // Paths where no proxy identity or control socket exists.
     let no_proxy = || {
         ProxyHost::at(
             Some(proxy.path().join("identity")),
@@ -30556,8 +28067,6 @@ async fn task_run_broker_secret_unenrolled_exits_5() {
     );
 }
 
-/// The refusal text of a run of `entry` by `verb` in a project whose
-/// `minimal.toml` is `body`, or `None` when the lifetime passes.
 fn run_lifetime_refusal(body: &str, entry: &str, verb: &'static str) -> Option<String> {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(mfile::MFILE_NAME), body).unwrap();
@@ -30570,12 +28079,6 @@ fn run_lifetime_refusal(body: &str, entry: &str, verb: &'static str) -> Option<S
     Some(error.to_string())
 }
 
-// BCLI-010: a run refuses a task whose expanded lifetime is not
-// `until_complete`, naming the entry, the lifetime and the table of
-// minimal.toml that sets it. The remedy sets `until_complete` in the
-// entry's own table, and offers to remove the key from that table only
-// when no other layer writes another lifetime. Each remedy clears the
-// refusal.
 #[test]
 fn task_run_refuses_a_lifetime_other_than_until_complete() {
     assert_eq!(task::RunLifetimeRefused::EXIT_CODE, 2);
@@ -30627,9 +28130,8 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         )
     );
 
-    // A second layer that writes another lifetime: removing the key from
-    // the named layer would not clear the refusal, so only the entry's
-    // own table is offered.
+    // Removing the key from the named layer leaves the other layer's lifetime, so only the
+    // entry's own table is offered.
     let both = format!(
         "[defaults]\nlifetime = \"until_stopped\"\n\n\
          [defaults.task]\nlifetime = \"until_stopped\"\n\n{task}"
@@ -30646,8 +28148,8 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         )
     );
 
-    // The named layer writes both spellings: removing the one the refusal
-    // names leaves the other, so only the entry's own table is offered.
+    // Removing the spelling the refusal names leaves the other, so only the entry's own table is
+    // offered.
     let spellings = format!(
         "[defaults]\nlifetime = \"until_stopped\"\nbox = {{ lifetime = \"until_stopped\" }}\n\n{task}"
     );
@@ -30658,7 +28160,6 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
         "{refusal}"
     );
 
-    // A project Box Type's defaults, through `min box run`.
     let typed = "[box_types.ci]\nextends = \"task\"\n\n\
                  [box_types.ci.defaults]\nlifetime = \"until_stopped\"\n\n\
                  [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n";
@@ -30675,8 +28176,6 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
     let removed = typed.replace("lifetime = \"until_stopped\"\n", "");
     assert_eq!(run_lifetime_refusal(&removed, "check", "min box run"), None);
 
-    // The run refuses the lifetime before it gates the task's variables and
-    // before it creates the box.
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(manifest.join("src/task.rs")).unwrap();
     let body = function_body(&text, "run_entry_with").expect("task.rs defines run_entry_with");
@@ -30690,8 +28189,6 @@ fn task_run_refuses_a_lifetime_other_than_until_complete() {
     assert!(lifetime < gate && gate < create, "{body}");
 }
 
-// BCLI-010: a task with no lifetime in any layer, and one that sets
-// `until_complete` itself, run.
 #[test]
 fn task_run_takes_an_unset_or_until_complete_lifetime() {
     let plain = "[defaults]\npackages = []\n\n[tasks.build]\nexec = \"true\"\n";
@@ -30706,8 +28203,6 @@ fn task_run_takes_an_unset_or_until_complete_lifetime() {
     assert_eq!(run_lifetime_refusal(nested, "build", "min task run"), None);
 }
 
-// BCLI-010: `min task run` of a task whose `[defaults]` sets another
-// lifetime ends with the refusal, and no box exists after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_with_another_lifetime_creates_no_box() {
     let project = tempfile::tempdir().unwrap();
@@ -30758,8 +28253,6 @@ async fn task_run_with_another_lifetime_creates_no_box() {
     assert!(listed.sessions.is_empty(), "the refused run created no box");
 }
 
-/// A task `ci` with a brokered secret, so its box has a credentialed
-/// upstream, and `env_vars` setting `name`.
 fn credentialed_task_setting(name: &str) -> String {
     format!(
         "[tasks.ci]\nexec = [\"true\"]\nenv_vars = {{ {name} = \"from-the-task\" }}\n\n\
@@ -30767,9 +28260,6 @@ fn credentialed_task_setting(name: &str) -> String {
     )
 }
 
-/// The `min task run ci` of [`credentialed_task_setting`], under a user
-/// policy that allows `name`, on a VM host with no proxy. Returns the run's
-/// error and whether the host holds a box after it.
 async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -30819,9 +28309,6 @@ async fn run_credentialed_task_setting(name: &str) -> (anyhow::Error, bool) {
     (err, !listed.sessions.is_empty())
 }
 
-// BOX-243: a run whose box has a credentialed upstream refuses a task
-// variable named like one the box keeps for its git credential helper,
-// with exit 3, before anything is created or approved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_variable_its_credentialed_box_keeps() {
     for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0"] {
@@ -30842,8 +28329,6 @@ async fn task_run_refuses_a_variable_its_credentialed_box_keeps() {
     }
 }
 
-// BOX-243: a task variable with the name of one of its own `[secrets]`
-// grants is refused by the expansion, before the run's own check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_variable_named_like_its_secret() {
     let (err, created) = run_credentialed_task_setting("GH_TOKEN").await;
@@ -30856,8 +28341,6 @@ async fn task_run_refuses_a_variable_named_like_its_secret() {
     assert!(!created, "the refused run created no box");
 }
 
-/// The variables the box of a `min task run ci` of the project `toml` sets
-/// for its connection, on a VM host with no proxy.
 fn run_connection_vars_of(toml: &str) -> crate::ConnectionVars {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
@@ -30892,8 +28375,6 @@ fn run_connection_vars_of(toml: &str) -> crate::ConnectionVars {
     run_box_connection_vars(&global, &create, path).unwrap()
 }
 
-// BOX-243: with no credentialed upstream the box sets none of the
-// connection variables, so a run may set them.
 #[test]
 fn a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable() {
     let vars = run_connection_vars_of(
@@ -30911,9 +28392,6 @@ fn a_box_with_no_credentialed_upstream_keeps_a_task_proxy_variable() {
     assert!(task::refuse_connection_vars("ci", &set, vars).is_ok());
 }
 
-// BOX-243: a task box with a credentialed upstream applies no
-// `network.bep`, so its steering is `dns` and it sets no proxy variable. A
-// run may set the proxy variables, and not the git helper pairs.
 #[test]
 fn a_dns_steered_box_keeps_a_task_proxy_variable() {
     let vars = run_connection_vars_of(&credentialed_task_setting("HTTPS_PROXY"));
@@ -30931,9 +28409,6 @@ fn a_dns_steered_box_keeps_a_task_proxy_variable() {
     assert!(task::refuse_connection_vars("ci", &proxy, vars).is_ok());
 }
 
-// BOX-243: a box that points its environment at the proxy, where its
-// upstream is in effect, sets the proxy variables, so a run's value is
-// refused with a text that names the proxy.
 #[test]
 fn a_box_steered_at_the_proxy_refuses_a_task_proxy_variable() {
     use boxes::core::bep::{BepSettings, Steering};
@@ -30992,7 +28467,6 @@ fn a_box_steered_at_the_proxy_refuses_a_task_proxy_variable() {
          `env_vars` of task ci in minimal.toml."
     );
 
-    // A name the policy ignores is still declared, and is refused the same.
     let ignored = minimald_rpc::taskenv::TaskEnv {
         set: Default::default(),
         drop: ["HTTPS_PROXY".to_string()].into(),
@@ -31011,9 +28485,6 @@ fn a_box_steered_at_the_proxy_refuses_a_task_proxy_variable() {
     assert!(task::refuse_connection_vars("ci", &ignored, dns_box).is_ok());
 }
 
-/// The detached `min task run <task> <args>` of a project whose
-/// `minimal.toml` is `toml`, on a VM host with a test daemon. Returns the
-/// run's error and whether the host holds a box after it.
 async fn refused_task_run(toml: &str, task: &str, args: &[&str]) -> (anyhow::Error, bool) {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
@@ -31053,8 +28524,6 @@ async fn refused_task_run(toml: &str, task: &str, args: &[&str]) -> (anyhow::Err
     (err, !listed.sessions.is_empty())
 }
 
-// BCLI-010: an argument the task's `args` schema refuses ends the run with
-// exit 2 and the usage of the verb typed, before any box exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_bad_argument_before_create() {
     let (err, created) = refused_task_run(
@@ -31076,12 +28545,8 @@ async fn task_run_refuses_a_bad_argument_before_create() {
     assert!(!created, "the refused run created no box");
 }
 
-// BCLI-010: a task whose `exec` is empty ends the run with exit 3 before
-// any box exists. A task that sets `cmdcmd`, which the task schema no
-// longer has, is refused by the load, with exit 3, before any box exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_task_with_no_command_before_create() {
-    // The list form's empty first word is an empty program too.
     for exec in ["\"\"", "[\"\"]"] {
         let toml = format!("[tasks.gen]\nexec = {exec}\n");
         let (err, created) = refused_task_run(&toml, "gen", &[]).await;
@@ -31113,9 +28578,6 @@ async fn task_run_refuses_a_task_with_no_command_before_create() {
     assert!(!created, "the refused run created no box");
 }
 
-// BCLI-010: a task whose strings do not evaluate for the run's arguments
-// ends the run with exit 3 before any box exists, and the refusal names the
-// task and the evaluation's reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_refuses_a_task_whose_command_does_not_evaluate() {
     let (err, created) = refused_task_run(
@@ -31136,11 +28598,6 @@ async fn task_run_refuses_a_task_whose_command_does_not_evaluate() {
     assert!(!created, "the refused run created no box");
 }
 
-// BOX-160: a start of a session entry whose run command does not resolve
-// is refused, with exit 3, before any spec is stored. The refusal names the
-// entry as an entry, and no command the person did not type: an empty
-// `exec`, and a string that does not evaluate. Negative control: the run's
-// wording reads "Task dev" and names the verb it was given.
 #[test]
 fn a_start_refuses_an_entry_whose_run_command_does_not_resolve() {
     let reserved = '\u{E000}';
@@ -31179,9 +28636,6 @@ fn a_start_refuses_an_entry_whose_run_command_does_not_resolve() {
     }
 }
 
-// A `bash` task's argument reaches its command as `MIN_ARG_<NAME>`, staged
-// with the task's own variables. A task variable of the same name is
-// refused with exit 3.
 #[test]
 fn a_bash_task_argument_joins_the_run_variables() {
     let declared: mfile::Task =
@@ -31234,10 +28688,6 @@ fn a_bash_task_argument_joins_the_run_variables() {
     assert_eq!(dropped.drop, before);
 }
 
-// BOX-051: a task's `state_key`, from its own table, from
-// `[defaults.task]` or from `[defaults]`, is stamped as the spec's
-// `execution.state_key`. The task's own key wins, and `[defaults.task]`'s
-// wins over `[defaults]`'s. An empty key stamps none.
 #[test]
 fn a_task_state_key_is_stamped_on_its_spec() {
     for (toml, want) in [
@@ -31282,9 +28732,6 @@ fn a_task_state_key_is_stamped_on_its_spec() {
     }
 }
 
-// BOX-203, BCLI-024: `min task run --vpn-network-names corp build` stores a
-// spec with both the names and the task's declared export. The exports go
-// on the spec before it is stored, so the names stay.
 #[test]
 fn task_run_stores_vpn_network_names_with_declared_file_exports() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -31309,10 +28756,6 @@ fn task_run_stores_vpn_network_names_with_declared_file_exports() {
     );
 }
 
-// BCLI-024, BCLI-025: an entry that declares `vpn_network_names = ["corp"]`,
-// started or run with `--vpn-network-names lab`, stores `["corp", "lab"]`.
-// A flag value the entry declares is not added twice. `min box show <box>
-// --network` lists both names, in text and in `-o json`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vpn_network_names_kept_and_flag_adds() {
     let toml = "[sessions.default.network]\nvpn_network_names = [\"corp\"]\n\n\
@@ -31323,7 +28766,6 @@ async fn vpn_network_names_kept_and_flag_adds() {
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let both = serde_json_lenient::json!(["corp", "lab"]);
 
-    // The start path: `min box start` and `min session start`.
     let mut started = None;
     for verb in ["box", "session"] {
         for argv in [
@@ -31351,14 +28793,12 @@ async fn vpn_network_names_kept_and_flag_adds() {
         }
     }
 
-    // The run path: `min task run` and `min box run`.
     for verb in ["task", "box"] {
         let spec = run_spec(
             project.path(),
             &["min", verb, "run", "--vpn-network-names", "lab", "build"],
         );
         assert_eq!(spec["network"]["vpn_network_names"], both, "{verb}: {spec}");
-        // With no flag, the stored spec keeps the declared name.
         let spec = run_spec(project.path(), &["min", verb, "run", "build"]);
         assert_eq!(
             spec["network"]["vpn_network_names"],
@@ -31367,7 +28807,6 @@ async fn vpn_network_names_kept_and_flag_adds() {
         );
     }
 
-    // `min box show <box> --network` lists both names.
     let (_state, global, server) = show_network_daemon().await;
     let mut daemon = server.connect().await;
     let request = started.expect("a start was planned");
@@ -31412,8 +28851,6 @@ async fn vpn_network_names_kept_and_flag_adds() {
     assert_eq!(document["schema"], POLICY_JSON_SCHEMA, "{document}");
     assert_eq!(document["vpn_network_names"], both, "{document}");
 
-    // A box that keeps no names has no `vpn_network_names` key, and no
-    // text rows.
     let bare = tempfile::tempdir().unwrap();
     let bare_root = camino::Utf8Path::from_path(bare.path()).unwrap();
     let start = parsed_start(&["min", "box", "start"]);
@@ -31460,10 +28897,6 @@ async fn vpn_network_names_kept_and_flag_adds() {
     );
 }
 
-/// Creates the box of `argv` from [`DECLARED_EXPORTS_FILE`] on a harness
-/// daemon, writes its export in the box, stops the box and waits for it.
-/// Asserts that the wait copies the export into the project and that the
-/// record holds one `file_exported` event.
 async fn assert_run_copies_declared_export(argv: &[&str]) {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
     let state = tempfile::tempdir().expect("a temp daemon state dir");
@@ -31527,23 +28960,16 @@ async fn assert_run_copies_declared_export(argv: &[&str]) {
     );
 }
 
-// BOX-203, BOX-185: `min task run` stores the task's declared export in the
-// box's spec, so the copy runs when the box ends.
 #[tokio::test]
 async fn task_run_copies_declared_file_exports() {
     assert_run_copies_declared_export(&["min", "task", "run", "build"]).await;
 }
 
-// BOX-203, BOX-185: `min box run` of a task stores its declared export in
-// the box's spec, so the copy runs when the box ends.
 #[tokio::test]
 async fn box_run_copies_declared_file_exports() {
     assert_run_copies_declared_export(&["min", "box", "run", "build"]).await;
 }
 
-// BOX-203, BOX-185: `min box start --detach dev` stores the session
-// entry's declared export in the box's spec, and a later `min box wait`
-// copies it when the box ends.
 #[tokio::test]
 async fn box_start_detach_then_wait_copies_declared_file_exports() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -31559,7 +28985,6 @@ async fn box_start_detach_then_wait_copies_declared_file_exports() {
     let here = paths::HostAbsPath::try_new(project.path().to_str().unwrap()).unwrap();
     let mut daemon = server.connect().await;
 
-    // The spec as the start stores it.
     let mut request = minimald_rpc::CreateSessionRequest::new(
         String::new(),
         paths::HostAbsPath::try_new(root.to_owned()).unwrap(),
@@ -31608,15 +29033,10 @@ async fn box_start_detach_then_wait_copies_declared_file_exports() {
     assert_eq!(file_exported_lines(&global, "dev").await.len(), 1);
 }
 
-/// The sha256 of `bytes`, in lowercase hex.
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
 }
 
-// BOX-195: the command that waited reports each export it copied or
-// skipped, and the box's record holds one `file_exported` event for each,
-// with its path, whether it was copied, and each file written with its
-// size and sha256.
 #[tokio::test]
 async fn export_report_appends_file_exported_event() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -31692,9 +29112,6 @@ async fn export_report_appends_file_exported_event() {
     assert_eq!(data[2]["files"], serde_json_lenient::json!([]));
 }
 
-// BOX-195, BOX-198: when min cannot open the box's files after the host
-// granted the exports, each granted export is reported as not copied, so
-// the record holds one `file_exported` event for it with no files.
 #[tokio::test]
 async fn unreadable_box_files_report_each_granted_export() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -31757,8 +29174,6 @@ async fn unreadable_box_files_report_each_granted_export() {
     }
 }
 
-// BOX-197: a skipped export leaves the entrypoint's own end on the box's
-// record, so a later `min box wait` returns the same code.
 #[tokio::test]
 async fn skipped_export_leaves_record_exit_code() {
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
@@ -31809,7 +29224,6 @@ async fn skipped_export_leaves_record_exit_code() {
     assert_eq!(wait().await, first, "a later wait returns the same code");
 }
 
-/// A reporter whose every report fails, as a lost connection fails it.
 struct LostReport(usize);
 
 impl cmd::ExportReporter for LostReport {
@@ -31819,9 +29233,6 @@ impl cmd::ExportReporter for LostReport {
     }
 }
 
-// BOX-200, BOX-202: a report that fails is named on stderr, and the export
-// keeps the outcome it had, so the exit code does not change. The copy then
-// stops, and renames no further file into place.
 #[tokio::test]
 async fn lost_export_report_named_exit_unchanged() {
     let source = || {
@@ -31875,9 +29286,6 @@ async fn lost_export_report_named_exit_unchanged() {
          the box's host. Run `min box wait web` in this project to copy it."
     );
 
-    // BOX-195: granted exports that min could not read are reported as
-    // skipped, with no files. The first lost report is named, and the
-    // reports stop there.
     let mut err = Vec::new();
     let mut reporter = LostReport(0);
     let outcomes = cmd::report_not_copied(
@@ -31906,11 +29314,6 @@ async fn lost_export_report_named_exit_unchanged() {
     );
 }
 
-// BOX-198, BOX-201, BOX-202: two commands wait on one end of a box. Each
-// export is copied once: the second command names each export that the
-// first one holds or reported, copies none of them, and its exit code does
-// not change. When the first command's connection ends before it reports
-// an export, the next wait copies that export.
 #[tokio::test]
 async fn refused_export_claim_copies_nothing() {
     use minimald_rpc::{ClaimExports, ClaimExportsRequest, Errorable};
@@ -31948,8 +29351,6 @@ async fn refused_export_claim_copies_nothing() {
     .await
     .expect("the box stops");
 
-    // A first command holds the claim on the report, and is killed before
-    // it reports it.
     let mut killed = server.connect().await;
     match killed
         .call::<ClaimExports>(&ClaimExportsRequest {
@@ -31991,7 +29392,6 @@ async fn refused_export_claim_copies_nothing() {
     );
     assert_eq!(std::fs::read(root.join("notes.txt")).unwrap(), b"notes");
 
-    // A second wait on the same end copies nothing again.
     std::fs::write(root.join("notes.txt"), b"edited here").unwrap();
     let mut err = Vec::new();
     assert!(copy(&mut err).await.is_empty());
@@ -32002,8 +29402,6 @@ async fn refused_export_claim_copies_nothing() {
     );
     assert!(!root.join("out").exists());
 
-    // The killed command's connection ends, and the next wait copies the
-    // export it never reported.
     drop(killed);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let outcomes = loop {
@@ -32036,10 +29434,6 @@ async fn refused_export_claim_copies_nothing() {
     );
 }
 
-/// A box for the export exit-code tests: one export of each kind that is
-/// skipped, a missing one, one whose destination is a link out of the
-/// project, and one whose source leaves /workbench, beside one that is
-/// copied. It returns the outcomes and the stderr text.
 async fn copy_with_each_skip(
     root: &std::path::Path,
     outside: &std::path::Path,
@@ -32067,9 +29461,6 @@ async fn copy_with_each_skip(
     (outcomes, String::from_utf8(err).unwrap())
 }
 
-// BOX-190: an export that the box does not hold is skipped with one
-// stderr line that names its path and says it was not found in the box.
-// The exports before and after it, a file and a folder, are still copied.
 #[tokio::test]
 async fn missing_export_named_and_others_copied() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -32109,24 +29500,14 @@ async fn missing_export_named_and_others_copied() {
     );
 }
 
-// BOX-191: a write that fails changes nothing where it failed and leaves
-// no temporary file. A file export that meets a folder, a folder export
-// that meets a file, and a file of a folder export whose folder cannot be
-// made each get one stderr line with the export's path and the reason. A
-// folder export keeps the files it wrote, and counts as skipped. The next
-// export is still copied.
 #[tokio::test]
 async fn failed_export_file_leaves_its_destination_unchanged() {
     let project = tempfile::tempdir().expect("a temp project dir");
     let root = project.path();
-    // A file export whose destination is a folder.
     std::fs::create_dir_all(root.join("report.txt/kept")).unwrap();
-    // A folder export whose destination is a file.
     std::fs::write(root.join("dist"), b"a file, not a folder").unwrap();
-    // A folder export whose subfolder is a file in the project.
     std::fs::create_dir_all(root.join("site")).unwrap();
     std::fs::write(root.join("site/css"), b"was here").unwrap();
-    // A file export whose read fails half way.
     std::fs::write(root.join("log.txt"), b"earlier log").unwrap();
 
     let mut source = ExportBox::default()
@@ -32196,10 +29577,6 @@ async fn failed_export_file_leaves_its_destination_unchanged() {
     assert!(lines[3].ends_with("could not read all of it from the box."));
 }
 
-// BOX-193: a run whose entrypoint exited 0 exits 125 when an export is
-// missing, leads out of the project through a link, or leads out of
-// /workbench in the box. The other exports are still copied. With no
-// skipped export, the run still exits 0.
 #[tokio::test]
 async fn skipped_export_exit125_when_task_succeeded() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -32219,7 +29596,6 @@ async fn skipped_export_exit125_when_task_succeeded() {
          \x20 copied inside.txt\n"
     );
 
-    // `min task run` and `min box run`, attached.
     for one in [&outcomes[0..1], &outcomes[1..2], &outcomes[2..3]] {
         let exit = task::exit_after_exports(Some(0), false, one);
         assert_eq!(exit, Some(125), "{one:?}");
@@ -32229,10 +29605,8 @@ async fn skipped_export_exit125_when_task_succeeded() {
             Some(&task::TaskExit(125))
         );
     }
-    // `min box wait` and `min box attach`.
     assert_eq!(cmd::exit_code_after_exports(0, true, &outcomes), 125);
 
-    // Every export copied, or none declared: the code stays 0.
     let all_copied = &outcomes[3..];
     assert_eq!(
         task::exit_after_exports(Some(0), false, all_copied),
@@ -32244,10 +29618,6 @@ async fn skipped_export_exit125_when_task_succeeded() {
     assert_eq!(cmd::exit_code_after_exports(0, true, &[]), 0);
 }
 
-// BOX-194: a skipped export leaves every code that is not the 0 of an
-// entrypoint that exited by itself. A failed entrypoint keeps its code, a
-// timed-out run still exits 124 as a box timeout, and a stopped box keeps
-// the code `min box wait` gives it.
 #[tokio::test]
 async fn skipped_export_keeps_failed_task_exit_code() {
     let project = tempfile::tempdir().expect("a temp project dir");
@@ -32264,14 +29634,10 @@ async fn skipped_export_keeps_failed_task_exit_code() {
     // A timeout that the record shows with a 0 still is not a clean exit.
     assert_eq!(task::exit_after_exports(Some(0), true, &outcomes), Some(0));
 
-    // `min box wait` and `min box attach`: an entrypoint that failed, or a
-    // box that was stopped, ran out of memory or timed out, keeps its code.
     assert_eq!(cmd::exit_code_after_exports(3, true, &outcomes), 3);
     assert_eq!(cmd::exit_code_after_exports(137, false, &outcomes), 137);
     assert_eq!(cmd::exit_code_after_exports(0, false, &outcomes), 0);
 
-    // A stopped box whose only export is missing: the wait names it, and
-    // gives the code of the stop, not 125.
     let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
     let state = tempfile::tempdir().expect("a temp daemon state dir");
     let (server, global) = native_box_daemon(minimal_dir.path(), state).await;
@@ -32307,8 +29673,6 @@ async fn skipped_export_keeps_failed_task_exit_code() {
     assert!(!project.path().join("never-made.txt").exists());
 }
 
-// BCLI-028: one command model drives completion, so every `min box` verb
-// that takes a box completes box names exactly as `min session attach` does.
 #[test]
 fn box_verbs_complete_box_names() {
     use clap::CommandFactory as _;
@@ -32338,8 +29702,6 @@ fn box_verbs_complete_box_names() {
             .collect()
     }
 
-    // A fixed box list in place of the daemon: a running box named `web`,
-    // one named `api`, and one with no name.
     let web_id = "019f5d80-ff86-7322-8846-18b49b6aae89";
     let _boxes = crate::completion::test_boxes::set(vec![
         twin_entry(web_id, Some("web"), None, boxes::BoxState::Active),
@@ -32426,13 +29788,11 @@ fn product_source(path: &std::path::Path) -> String {
     lines[..end].join("\n")
 }
 
-/// The string literal that starts `text` after any whitespace, if one does.
 fn leading_literal(text: &str) -> Option<&str> {
     let rest = text.trim_start().strip_prefix('"')?;
     rest.find('"').map(|end| &rest[..end])
 }
 
-/// Whether `text` has the shape of an error code: lower snake case.
 fn is_error_code(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_lowercase())
         && text
@@ -32523,10 +29883,6 @@ fn emitted_error_codes(manifest_dir: &str) -> std::collections::BTreeSet<String>
     codes
 }
 
-/// BCLI-033: the CLI reference lists every `code` of the `min/v1/error`
-/// object, each with its exit code. A code added in the source and not in
-/// the reference fails this test, and so does a row for a code that no
-/// longer exists.
 #[test]
 fn cli_reference_lists_every_error_code() {
     let manifest = env!("CARGO_MANIFEST_DIR");
@@ -32626,10 +29982,6 @@ fn cli_reference_lists_every_error_code() {
     );
 }
 
-// On a host with no identity plane that a node-local proxy serves,
-// `min` lets a brokered secret with no `github:` scope through, and only
-// the daemon refuses it. The refusal reaches `min` with its code and exit
-// code, so the command exits 5 with `gatehouse_unenrolled_node`, not 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_only_broker_refusal_exits_5() {
     const ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----\nUk9PVA==\n-----END CERTIFICATE-----\n";
@@ -32684,10 +30036,6 @@ async fn daemon_only_broker_refusal_exits_5() {
     assert_eq!(plain.to_string(), refused.message);
 }
 
-// A spec that breaks its built-in root's constraints, and that the
-// client check lets through, is refused at the daemon's admission.
-// The refusal reaches `min` with its exit code, so the command
-// exits 3 with the daemon's text, not 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_only_admission_refusal_exits_3() {
     let server = minimald::test_harness::TestServer::new().await;
@@ -32722,19 +30070,6 @@ async fn daemon_only_admission_refusal_exits_3() {
     assert!(text.contains("No box was created."), "{text}");
 }
 
-/// NET-138: an interactive attach that the in-VM daemon refuses because the
-/// VM host withdrew the box's row ends with its own status. The client then
-/// asks the VM host for the row back with a resume, presenting the record's
-/// name, pair and box id, and attaches one more time. The box keeps its id
-/// and its addresses: the record the attach read stays right, and nothing
-/// new is registered. When the second attach is refused too, `min` exits 1
-/// and asks for the row no third time.
-///
-/// The box's shell exit is stood in for by its record: a launch bound the
-/// row, and the daemon restarted with no host in the box's slot. No VM host
-/// answers the daemon's own read of the row, so the row reads as withdrawn
-/// on both attaches. A stand-in VM host answers the client's resume on the
-/// control socket beside the daemon's ssh socket.
 #[tokio::test]
 async fn attach_after_row_withdrawn_resumes_the_same_creation() {
     use minimald_rpc::{
@@ -32750,7 +30085,6 @@ async fn attach_after_row_withdrawn_resumes_the_same_creation() {
     };
     let box_id = minimald_rpc::BoxId::from_bytes([0x50; 16]);
 
-    // An own-address box with the addresses its registration handed.
     let state = tempfile::TempDir::new().unwrap();
     let state_path = state.path().to_path_buf();
     let server = minimald::test_harness::TestServer::new_in(state).await;
@@ -32780,10 +30114,8 @@ async fn attach_after_row_withdrawn_resumes_the_same_creation() {
     }
     drop(daemon);
 
-    // A launch bound the row under the id the VM host minted, and the
-    // daemon restarted. The daemon takes a box id only from the VM host
-    // daemon at creation, and this test has none then, so the record is
-    // seeded with it.
+    // The daemon takes a box id only from the VM host daemon at creation, and this test has none
+    // then, so the record is seeded with it.
     let record_path = box_state_dir(&state_path, id).join("record.json");
     let mut record: serde_json_lenient::Value =
         serde_json_lenient::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
@@ -32792,14 +30124,12 @@ async fn attach_after_row_withdrawn_resumes_the_same_creation() {
     std::fs::write(&record_path, serde_json_lenient::to_vec(&record).unwrap()).unwrap();
     let server = minimald::test_harness::TestServer::new_in(server.into_state_dir()).await;
 
-    // The daemon serves the ssh socket of a VM host's provider dir.
     let dir = tempfile::TempDir::new().unwrap();
     let host_dir = dir.path().join("providers").join("local-minvmd0");
     std::fs::create_dir_all(&host_dir).unwrap();
     let sock = host_dir.join(paths::SSH_SOCK_FILE);
     server.listen_on_uds(&sock).await;
 
-    // The record the attach reads first holds the box id it was created with.
     let record = attached_box_record(&sock, id)
         .await
         .unwrap()
@@ -32810,9 +30140,6 @@ async fn attach_after_row_withdrawn_resumes_the_same_creation() {
         "the record holds the box's own id"
     );
 
-    // The stand-in VM host reads no row for the box, as the in-VM daemon
-    // read it, and answers every resume with the box's own row. It counts
-    // the reads and the resumes.
     let listener =
         tokio::net::UnixListener::bind(host_dir.join(client::attach::VM_HOST_CONTROL_SOCK_FILE))
             .unwrap();
@@ -32871,8 +30198,6 @@ async fn attach_after_row_withdrawn_resumes_the_same_creation() {
         }
     });
 
-    /// The text an attach wrote before its channel closed, and its status.
-    /// An attach that does not close within the bound fails the test.
     async fn attach_once(
         server: &minimald::test_harness::TestServer,
         id: boxes::SessionId,
@@ -32945,19 +30270,10 @@ async fn attach_after_row_withdrawn_resumes_the_same_creation() {
     );
 }
 
-/// The retry around an interactive attach: the row-ended status
-/// asks for the row back only when the VM host holds no row of the box's
-/// own, so a shell that exits with the same status by itself keeps it. The
-/// attach runs once more only when the row came back, never a third time,
-/// and a refusal not followed by an attach ends with 1.
 #[tokio::test]
 async fn an_attach_retries_once_when_its_row_comes_back() {
     use std::cell::RefCell;
 
-    /// Runs the retry over `codes`, one per attach, with `ended` as the
-    /// row reads' answers and `resumed` as the resume's. Returns the exit
-    /// status or the error text, the attaches run, the rows read and the
-    /// resumes asked.
     async fn retry(
         codes: &[i32],
         ended: &[bool],
@@ -33039,10 +30355,8 @@ async fn an_attach_retries_once_when_its_row_comes_back() {
     );
 }
 
-/// The text an interactive attach ends with when another box holds its
-/// box's name now: it names both boxes and the rename that frees
-/// the name, so a second attach does not fail the same way. It never offers
-/// to remove the other box, which is running and holds its own data.
+/// The refusal names the rename that frees the name and never offers to remove the other box,
+/// which is running and holds its own data.
 #[test]
 fn row_not_back_names_the_box_that_holds_the_name() {
     let held = RowNotBack::NameHeld {
@@ -33057,7 +30371,6 @@ fn row_not_back_names_the_box_that_holds_the_name() {
     );
 }
 
-// D3699: the references say how a box reaches a host port.
 #[test]
 fn cli_reference_says_how_a_box_reaches_the_host() {
     let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference");
@@ -33101,8 +30414,8 @@ fn cli_reference_says_how_a_box_reaches_the_host() {
             paragraph.contains("./cli-minvmd.md"),
             "the cli-min.md paragraph that names host.min.internal must link the minvmd page"
         );
-        // A native host-address box shares the host's namespace, so the
-        // exposure table does not bind it (design §7.1 Lanes).
+        // A native host-address box shares the host's namespace, so the exposure table does not
+        // bind it.
         let flat = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             flat.contains("A box on a VM host, and an own-address box on any host,"),
@@ -33116,14 +30429,11 @@ fn cli_reference_says_how_a_box_reaches_the_host() {
     }
 }
 
-/// The `min box` verbs BCLI-026 names, in the architecture's order.
 const BOX_VERBS: [&str; 17] = [
     "start", "run", "list", "show", "spec", "stop", "rm", "prune", "resume", "rename", "restart",
     "logs", "wait", "events", "cp", "exec", "attach",
 ];
 
-/// The type-noun verbs BCLI-030 names: the `min box` forms, filtered to
-/// boxes of that type.
 const TYPE_NOUN_VERBS: [(&str, &[&str]); 2] = [
     (
         "session",
@@ -33132,8 +30442,7 @@ const TYPE_NOUN_VERBS: [(&str, &[&str]); 2] = [
     ("task", &["run", "list", "logs", "stop", "rm"]),
 ];
 
-/// One `min <noun> <verb>` of the command model, unbuilt, so its arguments
-/// are its own and not the propagated globals.
+/// The verb is unbuilt, so its arguments are its own and not the propagated globals.
 fn model_verb(noun: &str, verb: &str) -> clap::Command {
     use clap::CommandFactory as _;
     Cli::command()
@@ -33144,7 +30453,6 @@ fn model_verb(noun: &str, verb: &str) -> clap::Command {
         .clone()
 }
 
-/// The visible long flags of one verb, as `--<long>`.
 fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
     cmd.get_arguments()
         .filter(|arg| !arg.is_hide_set())
@@ -33152,8 +30460,6 @@ fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
         .collect()
 }
 
-/// `min box show --help` says what each value of
-/// `Name` and of `Identity` means.
 #[test]
 fn box_show_help_explains_name_origin_and_identity() {
     let help = rendered_help(&["box", "show"]);
@@ -33167,9 +30473,6 @@ fn box_show_help_explains_name_origin_and_identity() {
     }
 }
 
-/// `min secret set --help` lists each service
-/// that holds a stored secret with its variable, and lists no sign-in
-/// service.
 #[test]
 fn secret_set_help_names_each_service_with_its_variable() {
     let help = rendered_help(&["secret", "set"]);
@@ -33189,10 +30492,7 @@ fn secret_set_help_names_each_service_with_its_variable() {
     assert!(!help.contains("GH_TOKEN"), "github is a sign-in:\n{help}");
 }
 
-/// A service's host set is its own hosts, the host of
-/// each authority its stored secret goes to, and a deep module's hosts,
-/// each once. `github` takes the GitHub module's four hosts and adds
-/// `release-assets.githubusercontent.com`, which no credential goes to.
+/// `release-assets.githubusercontent.com` is in the `github` set although no credential goes to it.
 #[test]
 fn service_host_set_joins_hosts_authorities_and_module_hosts() {
     let set = |name: &str| service_host_set(boxes::core::services::service(name).unwrap());
@@ -33218,12 +30518,6 @@ fn service_host_set_joins_hosts_authorities_and_module_hosts() {
     );
 }
 
-/// Resolution adds each host a named service needs and
-/// the egress does not admit yet, once, and records the service. A
-/// `host_ip` box with no egress section admits every name, so a service
-/// adds nothing there, and neither does a box with no network or a
-/// `--deny-all-egress` start. A `host_ip` box with an egress section gets
-/// the names, and then refuses them as it refuses a literal name.
 #[test]
 fn resolve_services_adds_each_missing_host_once() {
     let uses = vec!["claude-code".to_owned(), "anthropic-api-key".to_owned()];
@@ -33242,8 +30536,6 @@ fn resolve_services_adds_each_missing_host_once() {
             .unwrap_or_default()
     };
 
-    // An own-address box with no egress: both of claude-code's hosts, and
-    // api.anthropic.com once although anthropic-api-key names it too.
     let mut egress = with(None);
     resolve_services(&uses, boxes::NetworkMode::OwnIp, false, &mut egress);
     assert_eq!(hosts(&egress), ["api.anthropic.com", "platform.claude.com"]);
@@ -33264,8 +30556,6 @@ fn resolve_services_adds_each_missing_host_once() {
             .contains(&("allow_dns_hosts", EgressSource::Service))
     );
 
-    // A name the egress already lists, in any case and with a trailing
-    // dot, is not added again, and the box's own names stay first.
     let mut egress = with(Some(vec!["API.Anthropic.com.", "example.com"]));
     resolve_services(&uses, boxes::NetworkMode::OwnIp, false, &mut egress);
     assert_eq!(
@@ -33277,11 +30567,9 @@ fn resolve_services_adds_each_missing_host_once() {
     let mut egress = with(None);
     resolve_services(&uses, boxes::NetworkMode::HostNet, false, &mut egress);
     assert_eq!(egress, with(None));
-    // A host_ip box with a section gets the names, as a literal list.
     let mut egress = with(Some(vec![]));
     resolve_services(&uses, boxes::NetworkMode::HostNet, false, &mut egress);
     assert_eq!(hosts(&egress), ["api.anthropic.com", "platform.claude.com"]);
-    // No network, and --deny-all-egress, add nothing.
     for (network, deny_all) in [
         (boxes::NetworkMode::NoNet, false),
         (boxes::NetworkMode::OwnIp, true),
@@ -33293,9 +30581,6 @@ fn resolve_services_adds_each_missing_host_once() {
     }
 }
 
-/// A session entry that `uses` a service starts with
-/// the service's hosts in its egress, from the file's `network.uses`, and
-/// `min box spec` shows them with the service and the table that named it.
 #[test]
 fn session_start_takes_the_hosts_of_the_services_it_uses() {
     let toml = r#"
@@ -33328,8 +30613,6 @@ network = { mode = "own_ip", uses = ["github"] }
     ] {
         assert!(allowed.iter().any(|h| h == host), "{host} in {allowed:?}");
     }
-    // The spec the request stores, which the projection reads,
-    // carries the hosts in `egress` and never `uses`.
     let spec = request.spec.clone().expect("a stamped spec");
     assert!(spec["network"].get("uses").is_none(), "{spec}");
     let sent: mfile::spec::BoxSpec = serde_json_lenient::from_value(spec).unwrap();
@@ -33338,14 +30621,12 @@ network = { mode = "own_ip", uses = ["github"] }
         Some(allowed.clone())
     );
 
-    // An unknown name refuses the start with exit 3 and names the services.
     std::fs::write(
         project.path().join(mfile::MFILE_NAME),
         "[sessions.default]\nnetwork = { mode = \"own_ip\", uses = [\"openai\"] }\n",
     )
     .unwrap();
     let err = project_egress(root, None).expect_err("openai is no service");
-    // A project file refusal, which `min` ends with exit 3.
     assert!(
         err.downcast_ref::<ProjectFileInvalid>().is_some(),
         "{err:#}"
@@ -33356,9 +30637,6 @@ network = { mode = "own_ip", uses = ["github"] }
     assert!(text.contains("anthropic-api-key"), "{text}");
 }
 
-/// `uses` merges as a `network` key. A more specific
-/// place replaces the list whole, `uses = []` drops what a less specific
-/// place named, and a place that sets no `uses` keeps the inherited list.
 #[test]
 fn network_uses_merges_as_a_network_key() {
     let uses = |entry: &str| {
@@ -33391,9 +30669,6 @@ fn network_uses_merges_as_a_network_key() {
     );
 }
 
-/// The session start resolves the services its entry
-/// `uses` in `session_effective_egress`, after the flags, and
-/// `--deny-all-egress` leaves none of their hosts.
 #[test]
 fn session_effective_egress_resolves_the_entry_services() {
     let project = ProjectEgress {
@@ -33434,10 +30709,6 @@ fn session_effective_egress_resolves_the_entry_services() {
     );
 }
 
-/// `min box spec <entry>` renders the hosts a service
-/// added in `network.egress`, never `uses` itself, and names the service
-/// and the table that named it as the source of each, for a session entry
-/// and a task entry alike.
 #[tokio::test]
 async fn box_spec_entry_shows_the_hosts_each_service_added() {
     for (file, entry, table) in [
@@ -33480,8 +30751,6 @@ async fn box_spec_entry_shows_the_hosts_each_service_added() {
     }
 }
 
-/// A project whose default session `uses` the service of a stored secret and
-/// whose config holds a `dev` loadout with a `[network]` table.
 fn spec_project_with_loadout() -> (tempfile::TempDir, GlobalArgs) {
     let (project, global) = spec_project(
         "[sessions.default]\nnetwork = { mode = \"own_ip\", \
@@ -33523,14 +30792,11 @@ async fn spec_json(global: &GlobalArgs) -> serde_json_lenient::Value {
     serde_json_lenient::from_str(&json).expect("JSON")
 }
 
-// BCLI-088: each host a service or a loadout's list added names who added
-// it, and each grant a service derived names the service.
 #[tokio::test]
 async fn box_spec_shows_service_hosts_and_derived_grants_with_source() {
     let (_project, global) = spec_project_with_loadout();
     let doc = spec_json(&global).await;
     let sources = &doc["sources"];
-    // A host the loadout's own list added, and the subnet.
     assert_eq!(
         sources["network.egress.allow_dns_hosts[tool.example]"],
         serde_json_lenient::json!(["the loadout dev"]),
@@ -33541,8 +30807,6 @@ async fn box_spec_shows_service_hosts_and_derived_grants_with_source() {
         serde_json_lenient::json!(["the loadout dev"]),
         "{doc}"
     );
-    // A host a loadout's service added names the loadout, and a host the
-    // box's own `uses` added names its table.
     assert_eq!(
         sources["network.egress.allow_dns_hosts[platform.claude.com]"],
         serde_json_lenient::json!(["the service claude-code, which the loadout dev names"]),
@@ -33555,7 +30819,6 @@ async fn box_spec_shows_service_hosts_and_derived_grants_with_source() {
         ]),
         "{doc}"
     );
-    // The grant the service derived names the service.
     assert_eq!(
         sources["secrets.CLAUDE_CODE_OAUTH_TOKEN"],
         serde_json_lenient::json!([
@@ -33569,8 +30832,6 @@ async fn box_spec_shows_service_hosts_and_derived_grants_with_source() {
     );
 }
 
-// BCLI-088: each grant says whether the project is approved, undecided or
-// denied for its credential.
 #[tokio::test]
 async fn box_spec_shows_each_grant_asker_and_approval_state() {
     let (project, global) = spec_project_with_loadout();
@@ -33604,8 +30865,6 @@ async fn box_spec_shows_each_grant_asker_and_approval_state() {
     }
 }
 
-// BCLI-088: what a loadout brought that the box left out is reported beside the
-// spec with its reason, and is not in the spec.
 #[tokio::test]
 async fn box_spec_names_what_a_loadout_left_out_and_why() {
     // A project with no grant of its own, so `--deny-all-egress` refuses nothing.
@@ -33654,9 +30913,7 @@ async fn box_spec_names_what_a_loadout_left_out_and_why() {
             .as_str()
             .is_some_and(|r| r.contains("no network"))
     );
-    // Nothing the loadout left out is in the spec.
     assert!(!doc["spec"].to_string().contains("tool.example"), "{doc}");
-    // The TOML form says it in a comment.
     let toml = box_spec_text(
         &global,
         &[
@@ -33675,7 +30932,6 @@ async fn box_spec_names_what_a_loadout_left_out_and_why() {
         toml.contains("# Left out: the service claude-code of the loadout dev: "),
         "{toml}"
     );
-    // A box that takes everything reports nothing left out.
     let json = box_spec_text(
         &global,
         &[
@@ -33695,8 +30951,6 @@ async fn box_spec_names_what_a_loadout_left_out_and_why() {
     assert_eq!(doc["left_out"], serde_json_lenient::json!([]), "{doc}");
 }
 
-// BCLI-085: `-o json` names beside each value the principal that BOX-238
-// reports: the project by its root, the loadout by its name.
 #[tokio::test]
 async fn box_spec_json_names_principal_per_value() {
     let (project, global) = spec_project_with_loadout();
@@ -33713,7 +30967,6 @@ async fn box_spec_json_names_principal_per_value() {
         serde_json_lenient::json!([{ "kind": "loadout", "name": "dev" }]),
         "{doc}"
     );
-    // A derived grant is the project's: its `uses` asked for it.
     assert_eq!(
         principals["secrets.CLAUDE_CODE_OAUTH_TOKEN"][0]["kind"], "project",
         "{doc}"
@@ -33726,9 +30979,6 @@ async fn box_spec_json_names_principal_per_value() {
     );
 }
 
-/// `--allow-service <name>` is `--allow-dns-hosts` with
-/// the service's host set written out, and derives no secret. An unknown
-/// name, and the flag with `--deny-all-egress`, are usage errors.
 #[test]
 fn allow_service_writes_out_the_host_set() {
     let args = |argv: &[&str]| {
@@ -33773,7 +31023,6 @@ fn allow_service_writes_out_the_host_set() {
     assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
 }
 
-/// The help that `min <argv> --help` prints, rendered from the command model.
 fn rendered_help(argv: &[&str]) -> String {
     use clap::Parser as _;
     let mut full = vec!["min"];
@@ -33786,8 +31035,6 @@ fn rendered_help(argv: &[&str]) -> String {
     err.to_string()
 }
 
-/// The values the shell completion offers for the last word of `words`,
-/// from the same command model as the help.
 fn completion_values(words: &[&str]) -> Vec<String> {
     use clap::CommandFactory as _;
     let mut args: Vec<std::ffi::OsString> = vec!["min".into()];
@@ -33800,18 +31047,12 @@ fn completion_values(words: &[&str]) -> Vec<String> {
         .collect()
 }
 
-// BCLI-026: every `min box` verb parses with the flags the spec delivers.
-// This test pins those delivered flags plus `DEFERRED_ARCH_FLAGS`, the
-// architecture flags that the model does not have yet. It does not pin every
-// flag of architecture lines 488 and 493. The flags of the Non-goals stay
-// out of the model.
 #[test]
 fn box_verbs_exist_with_arch_flags() {
     use clap::Parser as _;
 
-    // The architecture's flags that are not in the model yet, each with the
-    // issue that delivers it. When one of them lands, this test fails until
-    // the flag moves from this table to `expected`.
+    // Flags the command model does not have yet, each with the issue that delivers it. When one
+    // lands, this test fails until the flag moves to `expected`.
     const DEFERRED_ARCH_FLAGS: [(&str, &str, &str); 2] = [
         (
             "run",
@@ -33880,8 +31121,6 @@ fn box_verbs_exist_with_arch_flags() {
             );
         }
     }
-    // `min box run` takes no `--path`, hidden or visible. `-C` names the
-    // project.
     assert!(
         !model_verb("box", "run")
             .get_arguments()
@@ -33889,7 +31128,6 @@ fn box_verbs_exist_with_arch_flags() {
         "`min box run` takes no --path"
     );
 
-    // Each verb parses a command line that uses its flags.
     for argv in [
         &["box", "start", "web", "--name", "w", "--detach"][..],
         &[
@@ -33966,14 +31204,12 @@ fn box_verbs_exist_with_arch_flags() {
         }
     }
 
-    // The type nouns keep their filtered forms.
     for (noun, verbs) in TYPE_NOUN_VERBS {
         for verb in verbs {
             let _ = model_verb(noun, verb);
         }
     }
 
-    // The Non-goals' flags are not in the model.
     for (verb, absent) in [
         ("list", "--using"),
         ("list", "--all-providers"),
@@ -33986,7 +31222,6 @@ fn box_verbs_exist_with_arch_flags() {
             "`min box {verb}` has no {absent}"
         );
     }
-    // The deferred architecture flags are not in the model yet.
     for (verb, flag, issue) in DEFERRED_ARCH_FLAGS {
         let have = visible_long_flags(&model_verb("box", verb));
         assert!(
@@ -33995,12 +31230,9 @@ fn box_verbs_exist_with_arch_flags() {
              to the expected flags ({issue})"
         );
     }
-    // `min box attach --exec` needs a box.
     assert!(Cli::try_parse_from(["min", "box", "attach", "--exec", "e1"]).is_err());
 }
 
-// BCLI-028: `--help` at every level and the shell completions come from
-// one command model, so both list the same verbs and the same flags.
 #[test]
 fn help_and_completions_from_one_model() {
     use clap::CommandFactory as _;
@@ -34025,8 +31257,7 @@ fn help_and_completions_from_one_model() {
                 !about.trim().is_empty(),
                 "`min {noun} {name}` has a line on what it does"
             );
-            // `min box --help` and `min session --help` list some verbs
-            // on one line of their group (gominimal/minimal#4006).
+            // `min box --help` and `min session --help` list some verbs on one line of their group.
             assert!(
                 help.lines().any(|line| {
                     line.trim_start().starts_with(&format!("{name} "))
@@ -34057,7 +31288,6 @@ fn help_and_completions_from_one_model() {
                 );
             }
         }
-        // A hidden verb is in neither.
         for verb in model.get_subcommands().filter(|verb| verb.is_hide_set()) {
             let name = verb.get_name();
             assert!(
@@ -34072,7 +31302,6 @@ fn help_and_completions_from_one_model() {
             );
         }
     }
-    // Every box verb BCLI-026 names is one of the verbs both list.
     let offered = completion_values(&["box", ""]);
     for verb in BOX_VERBS {
         assert!(offered.iter().any(|value| value == verb), "box {verb}");
@@ -34118,10 +31347,6 @@ fn names_flag_matches_whole_words_only() {
     assert!(!names_flag("x--all", "--all"));
 }
 
-// BCLI-044: the CLI reference documents every verb that BCLI-026 and
-// BCLI-030 name, and each flag the command model gives it. A flag that the
-// verb shares with `min session start` can be documented there, when the
-// verb's section points to it.
 #[test]
 fn cli_reference_documents_box_grammar() {
     let reference = std::fs::read_to_string(
@@ -34135,8 +31360,7 @@ fn cli_reference_documents_box_grammar() {
     for (noun, list) in TYPE_NOUN_VERBS {
         verbs.extend(list.iter().map(|verb| (noun, *verb)));
     }
-    // `--vpn-network-names` only stores names that no daemon acts on, so
-    // the user docs leave it out.
+    // The user docs leave out `--vpn-network-names`, which only stores names no daemon acts on.
     const UNDOCUMENTED: &[&str] = &["--vpn-network-names"];
     let mut missing = Vec::new();
     for (noun, verb) in verbs {
@@ -34174,9 +31398,6 @@ fn names_local_minimald_alias(text: &str) -> bool {
     })
 }
 
-// BCLI-044: the `local-minimald` alias, its replacement `local` and its
-// removal in 0.9 appear in one migration note only, in `docs/reference`
-// and `docs/concepts` together.
 #[test]
 fn docs_name_aliases_only_in_one_migration_note() {
     let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
@@ -34194,7 +31415,6 @@ fn docs_name_aliases_only_in_one_migration_note() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("doc readable");
-            // One note is one `## ` section.
             for section in text.split("\n## ") {
                 if names_local_minimald_alias(section) {
                     notes.push((path.clone(), section.to_owned()));
@@ -34233,9 +31453,6 @@ fn docs_name_aliases_only_in_one_migration_note() {
     }
 }
 
-// BCLI-026: `min box run` takes no `--path`. The parser refuses it before
-// the entry's name with the usage exit code, and `-C <dir>` names the
-// project in its place.
 #[test]
 fn box_run_path_flag_is_refused() {
     use clap::Parser as _;
@@ -34264,8 +31481,6 @@ fn box_run_path_flag_is_refused() {
     );
 }
 
-// BCLI-043: `min session setup-zed` stays hidden, with the arguments it
-// had: the session, `--settings <FILE>` and `--print`.
 #[test]
 fn setup_zed_unchanged() {
     use clap::Parser as _;
@@ -34315,11 +31530,6 @@ fn setup_zed_unchanged() {
     );
 }
 
-/// BCLI-034: every refusal that carries its own exit code carries the one
-/// the exit-code table gives its outcome: 2 for a usage or state error, 3
-/// for a project file or a spec that does not load, 4 for a thing not
-/// found, and 124 for a timeout. `main.rs`'s `exit_code_table` pins how
-/// each one reaches the process exit status.
 #[test]
 fn exit_code_table_refusal_codes() {
     const USAGE: u8 = 2;
@@ -34397,9 +31607,6 @@ fn exit_code_table_refusal_codes() {
     }
 }
 
-/// BCLI-034: `box_host_client` on a host this process did not select types
-/// a stopped host and an unreachable host as `HostUnreachable`, which
-/// `main.rs`'s `failure_exit_code` ends with 7. Each keeps its text.
 #[tokio::test]
 async fn exit_code_table_box_host_client_host_unreachable() {
     let stopped = address_host(LOCAL_MINVMD_PROVIDER, "local-minvmd0", false);
@@ -34414,9 +31621,8 @@ async fn exit_code_table_box_host_client_host_unreachable() {
     );
     assert_eq!(err.to_string(), "Host local-minvmd0 is not running.");
 
-    // A socket path longer than the kernel accepts fails the connect with
-    // an error that is neither refused nor missing: the probe's
-    // unreachable arm.
+    // A socket path longer than the kernel accepts fails the connect with an error that is neither
+    // refused nor missing.
     let unreachable = LocalHost {
         provider: LOCAL_MINVMD_PROVIDER,
         host: "beta.local-minvmd0".to_owned(),
@@ -34437,9 +31643,6 @@ async fn exit_code_table_box_host_client_host_unreachable() {
 
 #[tokio::test]
 async fn box_spec_entry_refuses_an_invalid_client_trusted_cas() {
-    // An item of the client configuration's `trusted_cas` that sets no
-    // source fails `min box spec <entry>` with the typed error that exits
-    // 3, not through the read of the whole configuration.
     let (_project, global) = spec_project("[sessions.default]\n");
     let config = global.config_dir.clone().unwrap().join("minimal");
     std::fs::create_dir_all(&config).unwrap();
@@ -34458,10 +31661,6 @@ async fn box_spec_entry_refuses_an_invalid_client_trusted_cas() {
     );
 }
 
-// BCLI-021: `min box spec <entry>` lists each trusted CA beside the spec,
-// with the layer or the client configuration that named it: comment lines
-// after the TOML spec, and a `trusted_cas` key beside `spec` in JSON. The
-// spec itself carries each CA as one canonical `pem` item.
 #[tokio::test]
 async fn box_spec_entry_lists_trusted_cas_with_their_source() {
     use crate::trusted_cas::test_certs::root;
@@ -34530,9 +31729,6 @@ async fn box_spec_entry_lists_trusted_cas_with_their_source() {
     );
 }
 
-// An open task's loadout `trusted_cas` reach the expanded spec that
-// `min task run` sends, as `min box spec <task>` shows them: the run
-// passes the task's gated loadouts to the expansion.
 #[test]
 fn task_entry_takes_its_loadouts_trusted_cas() {
     use crate::trusted_cas::test_certs::root;
@@ -34564,7 +31760,6 @@ fn task_entry_takes_its_loadouts_trusted_cas() {
         .collect();
     assert_eq!(pems, [mfile::trusted_ca::canonical_pem(&ca.der)]);
 
-    // With no loadouts selected, the spec names no CA.
     let bare = crate::session_box_expansion_with_rules(
         root_path,
         Some("check"),
@@ -34577,9 +31772,6 @@ fn task_entry_takes_its_loadouts_trusted_cas() {
     assert!(!bare.spec.contains_key("trusted_cas"), "{:?}", bare.spec);
 }
 
-// A box started where no minimal.toml is still trusts the CAs of the
-// client configuration and of its selected loadouts: the spec the create
-// sends carries them, each once, in canonical form.
 #[test]
 fn no_project_box_trusts_client_and_loadout_cas() {
     use crate::trusted_cas::test_certs::root;
@@ -34622,10 +31814,8 @@ fn no_project_box_trusts_client_and_loadout_cas() {
             mfile::trusted_ca::canonical_pem(&client_ca.der),
         ]
     );
-    // Only the client configuration's CA goes to the host's own store.
     assert_eq!(host, [mfile::trusted_ca::canonical_pem(&client_ca.der)]);
 
-    // With neither, the box trusts none.
     assert_eq!(
         crate::no_project_trusted_cas(dir_path, None, &crate::SelectedLoadouts::default(), None)
             .expect("nothing to read"),
@@ -34633,14 +31823,8 @@ fn no_project_box_trusts_client_and_loadout_cas() {
     );
 }
 
-// A session entry's `exec_enabled`, flat or under `[io]`, reaches
-// the stored spec the start sends as `io.exec_enabled`, the key minimald's
-// exec gate reads (`stored_spec_disables_exec`). So
-// `exec_enabled = false` stops `min box exec` on the session box. An entry
-// that does not set it sends none, and exec stays allowed. When one layer
-// sets it flat and a later one under `[io]`, the later layer's value wins,
-// so a `[defaults] exec_enabled = true` cannot reopen exec on an entry
-// that disables it.
+// Flat `exec_enabled` and `[io] exec_enabled` are one key, `io.exec_enabled`, which minimald's
+// exec gate reads. The later layer wins, so `[defaults] exec_enabled = true` cannot reopen exec.
 #[tokio::test]
 async fn a_session_stores_exec_enabled_for_the_exec_gate() {
     for (defaults, body, stored) in [
@@ -34692,7 +31876,6 @@ async fn a_session_stores_exec_enabled_for_the_exec_gate() {
             stored,
             "{defaults:?} / {body:?}: {sent}"
         );
-        // The stored spec reads back, as the daemon and `min box spec` read it.
         let read: mfile::spec::BoxSpec =
             serde_json_lenient::from_value(sent).expect("the stored spec reads");
         assert_eq!(
@@ -34705,10 +31888,8 @@ async fn a_session_stores_exec_enabled_for_the_exec_gate() {
     }
 }
 
-// A row of the at-risk listing names a file in the box, so a control
-// character in its name is escaped before the prompt or the refusal prints
-// it: a newline cannot add a line, and an escape sequence cannot move the
-// cursor or clear the screen.
+// A row names a file in the box, so a newline in it must not add a line and an escape sequence
+// must not move the cursor or clear the screen.
 #[test]
 fn at_risk_rows_escape_control_characters() {
     use minimald_rpc::SessionDeltaResponse as R;
@@ -34746,9 +31927,6 @@ fn at_risk_rows_escape_control_characters() {
     }
 }
 
-/// A box with changed files and commits no remote has lists both. The
-/// commits line names the subjects the daemon sent, escaped, and counts the
-/// rest.
 #[test]
 fn at_risk_lists_changed_files_and_the_commits_made_in_the_box() {
     let AtRiskState::Dirty {
@@ -34778,7 +31956,6 @@ fn at_risk_lists_changed_files_and_the_commits_made_in_the_box() {
     );
 }
 
-/// A project whose `minimal.toml` is `toml`, with the file it loads.
 fn verb_project(toml: &str) -> (tempfile::TempDir, camino::Utf8PathBuf, mfile::File) {
     let dir = tempfile::tempdir().expect("a temp project dir");
     std::fs::write(dir.path().join(mfile::MFILE_NAME), toml).unwrap();
@@ -34787,8 +31964,6 @@ fn verb_project(toml: &str) -> (tempfile::TempDir, camino::Utf8PathBuf, mfile::F
     (dir, root, file)
 }
 
-/// The start of `entry` by `verb`, planned with `toml` read as the
-/// project's `minimal.toml`.
 fn planned_with(verb: StartVerb, toml: &str, entry: &str) -> anyhow::Result<StartPlan> {
     plan_start_with(
         &typed_start(verb, Some(entry)),
@@ -34798,7 +31973,6 @@ fn planned_with(verb: StartVerb, toml: &str, entry: &str) -> anyhow::Result<Star
     )
 }
 
-/// The text and exit code of a refusal of a start or a run.
 #[track_caller]
 fn verb_refusal(error: &anyhow::Error) -> (String, u8) {
     if error.downcast_ref::<crate::EntryVerbRefusal>().is_some() {
@@ -34819,9 +31993,6 @@ fn verb_refusal(error: &anyhow::Error) -> (String, u8) {
     panic!("not a verb refusal: {error:#}");
 }
 
-// BOX-160: a bare `min` checks the session entry it picks as a start does,
-// before anything is created. A session entry has a terminal, so a start
-// admits its run command, which runs on the terminal.
 #[test]
 fn bare_min_starts_a_picked_session_entry_with_a_run_command() {
     let (_dir, root, _file) = verb_project("[sessions.default]\nbash = \"make\"\n");
@@ -34836,8 +32007,6 @@ fn bare_min_starts_a_picked_session_entry_with_a_run_command() {
     crate::refuse_bare_start(&root).expect("a project with no minimal.toml starts");
 }
 
-// BOX-160: a start refuses an entry that sets a run command, exit 2, and
-// names `min box run` when a run admits the entry.
 #[test]
 fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
     let toml = "[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n";
@@ -34854,17 +32023,12 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
         )
     );
 
-    // A run command on a terminal is a start's: the start admits it, and
-    // attaches, and a run still refuses the terminal.
     let toml = "[boxes.both]\nbash = \"echo hi\"\npty_enabled = true\n";
     let StartPlan::Session { entry, args, .. } =
         planned_with(StartVerb::Box, toml, "both").expect("a run command on a terminal starts");
     assert_eq!(entry, "both");
     assert!(args.attach);
 
-    // A run does not admit an `until_stopped` entry, and a start needs a
-    // terminal for the run command, so the remedy names that edit, and
-    // following it lets the start admit the entry.
     let toml = "[boxes.svc]\nbash = \"serve\"\nlifetime = \"until_stopped\"\n";
     let error = planned_with(StartVerb::Box, toml, "svc").expect_err("a run command");
     assert_eq!(
@@ -34882,7 +32046,6 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
         "[boxes.svc]\nbash = \"serve\"\nlifetime = \"until_stopped\"\npty_enabled = true\n";
     planned_with(StartVerb::Box, edited, "svc").expect("the edited entry starts");
 
-    // A type that admits no terminal: no edit of the entry starts it.
     let toml = "[boxes.svc]\ntype = \"task\"\nbash = \"serve\"\nlifetime = \"until_stopped\"\n";
     let error = planned_with(StartVerb::Box, toml, "svc").expect_err("a run command");
     assert_eq!(
@@ -34898,7 +32061,6 @@ fn start_refuses_entry_with_run_command_exit2_hints_box_run() {
     );
 }
 
-// BOX-160: a start refuses an entry without a terminal, exit 2.
 #[test]
 fn start_refuses_entry_without_terminal_exit2() {
     let toml = "[boxes.quiet]\npty_enabled = false\n";
@@ -34927,8 +32089,6 @@ fn start_refuses_entry_without_terminal_exit2() {
         )
     );
 
-    // A type that admits no terminal: no setting of the entry's starts it,
-    // so the refusal names no remedy.
     let toml = "[boxes.check]\ntype = \"task\"\n";
     let error = planned_with(StartVerb::Box, toml, "check").expect_err("no terminal");
     assert_eq!(
@@ -34942,8 +32102,6 @@ fn start_refuses_entry_without_terminal_exit2() {
     );
 }
 
-// BOX-160, BCLI-010: a run refuses an entry that sets no run command,
-// exit 2. An entry a start admits keeps the text of BCLI-010.
 #[test]
 fn run_refuses_entry_without_run_command_exit2() {
     let toml = "[boxes.quiet]\npty_enabled = false\n";
@@ -34961,8 +32119,6 @@ fn run_refuses_entry_without_run_command_exit2() {
         )
     );
 
-    // A session entry that is not `default` has a terminal, under both run
-    // verbs.
     let toml = "[sessions.dev]\n";
     let (_dir, root, file) = verb_project(toml);
     for command in ["min box run", "min task run"] {
@@ -34979,11 +32135,7 @@ fn run_refuses_entry_without_run_command_exit2() {
     }
 }
 
-// BOX-160: the entry's own `[box]` and `[io]` tables replace the ones
-// `[defaults]` sets whole, so a key they lack does not decide the verb:
-// the run admits an entry whose `[box]` drops an inherited
-// `until_stopped`, and the start refuses one whose `[io]` drops an
-// inherited `pty_enabled = true`.
+// The entry's own `[box]` and `[io]` tables replace the ones `[defaults]` sets whole.
 #[test]
 fn verb_check_reads_the_tables_the_expansion_keeps() {
     let toml = "[defaults]\nbox = { lifetime = \"until_stopped\" }\n\n\
@@ -35007,10 +32159,6 @@ fn verb_check_reads_the_tables_the_expansion_keeps() {
     );
 }
 
-// BOX-160: a run refuses an entry whose `lifetime` is `until_stopped`,
-// exit 2. Where no type fixes `pty_enabled`, the first line names the
-// edit that lets a start take the entry, and following it does: the
-// start admits the edited entry. The second line keeps the lifetime remedy.
 #[test]
 fn run_refuses_until_stopped_entry_exit2() {
     for (toml, layer, edited) in [
@@ -35055,8 +32203,6 @@ fn run_refuses_until_stopped_entry_exit2() {
         planned_with(StartVerb::Box, edited, "server").expect("the hint's edits admit a start");
     }
 
-    // A type that fixes `pty_enabled = false` admits no start, so the
-    // refusal names no start.
     let toml = "[box_types.svc]\nextends = \"box\"\nconstraints = { pty_enabled = false }\n\n\
                 [boxes.server]\ntype = \"svc\"\nexec = \"serve\"\nlifetime = \"until_stopped\"\n";
     let (_dir, root, file) = verb_project(toml);
@@ -35075,8 +32221,6 @@ fn run_refuses_until_stopped_entry_exit2() {
     );
 }
 
-// `min task run` runs no entry of the type `box`, exit 4, and names `min
-// box run`. `min box run` admits the same entry.
 #[test]
 fn task_run_refuses_box_typed_entry_exit4() {
     let toml = "[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n";
@@ -35095,8 +32239,6 @@ fn task_run_refuses_box_typed_entry_exit4() {
     crate::refuse_run_entry_verb(&root, Some(&file), "job", "min box run", false)
         .expect("min box run admits the entry");
 
-    // An entry of the type `box` that sets no run command is refused as a
-    // task too, not told to set one, which `min task run` would refuse.
     let toml = "[boxes.quiet]\npty_enabled = false\n";
     let (_dir, root, file) = verb_project(toml);
     let error = crate::refuse_run_entry_verb(&root, Some(&file), "quiet", "min task run", true)
@@ -35111,8 +32253,6 @@ fn task_run_refuses_box_typed_entry_exit4() {
     );
 }
 
-// `min session start` of an entry that is not a session names the verb the
-// entry's attributes fit.
 #[test]
 fn session_start_not_session_hint_names_fitting_box_verb() {
     let toml = "[boxes.shell]\npty_enabled = true\n\n[tasks.build]\necho = 'x'\n\n\
@@ -35139,10 +32279,6 @@ fn session_start_not_session_hint_names_fitting_box_verb() {
     }
 }
 
-// #4175, BOX-160: `min box spec` renders an entry's spec whether or not
-// the verb its run command selects would admit it. A start refuses `quiet`
-// (no terminal) and a run refuses `server` (until_stopped), but the spec
-// shows each, since it is how a person sees what such a box would be.
 #[tokio::test]
 async fn box_spec_renders_an_entry_its_verb_would_refuse() {
     let file = "[boxes.quiet]\npty_enabled = false\n\n[boxes.server]\nexec = \"serve\"\n\
@@ -35156,9 +32292,6 @@ async fn box_spec_renders_an_entry_its_verb_would_refuse() {
     }
 }
 
-// #4175, BOX-063: an entry of a type this release creates no box of is
-// refused by `min box spec` with exit 3 and the text `min box start` gives
-// it, never with the start's admission refusal.
 #[tokio::test]
 async fn box_spec_refuses_unshipped_types_as_start_does() {
     let file = "[boxes.bot]\ntype = \"agent\"\n\n[agents.helper]\n\n[services.db]\n\n\
@@ -35183,8 +32316,6 @@ async fn box_spec_refuses_unshipped_types_as_start_does() {
             start.error.to_string(),
             "{entry}: the start's refusal"
         );
-        // The file loads: only the entry is refused, so neither command
-        // says that the file does not load.
         assert_eq!(
             error.to_string(),
             format!("Cannot show the spec: {}", invalid.error)
@@ -35196,8 +32327,6 @@ async fn box_spec_refuses_unshipped_types_as_start_does() {
     }
 }
 
-// BCLI-018, BOX-160: `min init <entry> --type box` appends an entry of the
-// type `box` with `pty_enabled = true`, so a start admits it as written.
 #[test]
 fn init_type_box_appends_an_entry_a_start_admits() {
     let project = task_project("[sessions.default]\n");
@@ -35219,9 +32348,6 @@ fn init_type_box_appends_an_entry_a_start_admits() {
     assert_eq!(entry, "shell");
 }
 
-// An entry with no type starts and runs by its attributes: a shell with a
-// terminal starts, a job with a run command runs, and neither crosses to
-// the other verb or to a noun of another type.
 #[test]
 fn typeless_entry_starts_and_runs_by_its_attributes() {
     let toml = "[boxes.shell]\npty_enabled = true\nlifetime = \"until_stopped\"\n\
@@ -35278,7 +32404,6 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
         .expect_err("not a task");
     assert_eq!(verb_refusal(&error).1, 4);
 
-    // The start stores a spec of the type `box` with the entry's settings.
     let shell = typed_start(StartVerb::Box, Some("shell"));
     let StartPlan::Session { args, options, .. } =
         plan_start_with(&shell, &entries, true, Some(toml.as_bytes())).expect("planned");
@@ -35330,8 +32455,6 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
         ("box".to_owned(), "box".to_owned())
     );
 
-    // The run stores a spec of the type `box` whose first process is the
-    // entry's command, with the entry's variables on the spec alone.
     let job_file = "[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n\
                     env_vars = { JOB = \"1\" }\n";
     let project = task_project(job_file);
@@ -35393,9 +32516,6 @@ fn projected_type(
     (field("name"), field("root"))
 }
 
-// A session entry that sets `state_key` gets it on its stored spec as
-// `execution.state_key`, as a task does, so its `/state` is the key's
-// durable directory. A session entry without one stores no key.
 #[test]
 fn a_session_entrys_state_key_is_stamped_on_its_spec() {
     for (toml, key) in [
@@ -35404,8 +32524,6 @@ fn a_session_entrys_state_key_is_stamped_on_its_spec() {
             Some("shared"),
         ),
         ("[sessions.default]\npackages = [\"git\"]\n", None),
-        // BOX-051: `[defaults] state_key` reaches a session and a `[boxes]`
-        // entry, and the entry's own key wins.
         (
             "[defaults]\nstate_key = \"dev\"\n\n[sessions.default]\n",
             Some("dev"),
@@ -35445,8 +32563,6 @@ fn a_session_entrys_state_key_is_stamped_on_its_spec() {
     }
 }
 
-// A task entry's expansion carries the state key its declared task
-// hydrates, whether `[tasks.x]`, `[defaults.task]` or `[defaults]` sets it.
 #[test]
 fn a_task_entrys_expansion_carries_its_declared_state_key() {
     for toml in [
@@ -35475,9 +32591,6 @@ fn a_task_entrys_expansion_carries_its_declared_state_key() {
     }
 }
 
-// A task's run spec takes the `state_key` of the entry's expansion: one
-// that the type's defaults set reaches the spec, and an empty key on the
-// entry clears `[defaults.task]`'s.
 #[test]
 fn a_task_run_spec_takes_the_state_key_of_its_expansion() {
     for (toml, want) in [
@@ -35494,8 +32607,6 @@ fn a_task_run_spec_takes_the_state_key_of_its_expansion() {
             "[defaults.task]\nstate_key = \"d\"\n\n[tasks.x]\nexec = [\"true\"]\n",
             Some("d"),
         ),
-        // BOX-051: `[defaults] state_key` reaches a task and a `[boxes]`
-        // task entry. `[defaults.task]`'s key and the entry's own win.
         (
             "[defaults]\nstate_key = \"p\"\n\n[tasks.x]\nexec = [\"true\"]\n",
             Some("p"),
@@ -35541,10 +32652,6 @@ fn a_task_run_spec_takes_the_state_key_of_its_expansion() {
     }
 }
 
-// The acceptance of a task box, daemon half: a run's activation creates
-// its box on the daemon through the one create path. The record is filed
-// under the task's type with the project's name, and the daemon stores the
-// spec the run's create request carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_activation_creates_its_task_box_with_the_run_spec() {
     let project = task_project(UNNAMED_TASK_FILE);
@@ -35610,9 +32717,6 @@ async fn a_run_activation_creates_its_task_box_with_the_run_spec() {
     );
 }
 
-// BCLI-090: `min box spec <task> --network none` takes an entry whose
-// earlier layers declare `ingress`, as `min task run --network none` does,
-// because that mode clears the ingress of every earlier layer.
 #[tokio::test]
 async fn box_spec_of_a_task_with_network_none_takes_an_inherited_ingress() {
     let (_project, global) = spec_project(
@@ -35633,8 +32737,6 @@ async fn box_spec_of_a_task_with_network_none_takes_an_inherited_ingress() {
     assert!(!network.contains_key("ingress"), "{toml}");
 }
 
-// BCLI-034: a run of a name no entry declares is refused on the client
-// with exit 4, and the daemon sees no create.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_run_of_an_undeclared_name_creates_nothing() {
     let (err, created) = refused_task_run(UNNAMED_TASK_FILE, "deploy", &[]).await;
@@ -35645,10 +32747,6 @@ async fn task_run_of_an_undeclared_name_creates_nothing() {
     assert!(!created, "the refused run created no box");
 }
 
-// BCLI-069: a written name the VM host's registration finds held refuses
-// the run with exit 2, names the box that has it, and names the run's own
-// command for the retry under another name. Any other activation error is
-// the run's error as it is.
 #[test]
 fn a_run_whose_name_is_held_at_registration_names_its_command() {
     let error = task::run_start_refusal(
@@ -35671,9 +32769,8 @@ fn a_run_whose_name_is_held_at_registration_names_its_command() {
     assert_eq!(format!("{other:#}"), "boom");
 }
 
-// CodeRabbit on #4203: a run command requires its entry, `default` too,
-// so the held-name refusal's `--name` step keeps it. A start does not
-// need the default entry typed, so its step leaves it out.
+// A run command requires its entry, `default` too, so the held-name refusal's `--name` step
+// keeps it. A start does not need the default entry typed, so its step leaves it out.
 #[test]
 fn held_name_step_keeps_default_for_a_run() {
     use crate::human_output::Style;
@@ -35704,11 +32801,9 @@ fn held_name_step_keeps_default_for_a_run() {
     }
 }
 
-// A task's own `~/` file patch, in either spelling, does not go on the
-// create request of its run: the box host mounts the task's own `patch`
-// table for the box's first process, as it did when it ran the task. The
-// `patches` spelling is the task table's map, never the box patch list, so
-// reading it as that list refused the run with exit 3.
+// The box host mounts the task's own `patch` table for the box's first process, so a task's `~/`
+// file patch is not on the create request. The `patches` spelling is the task table's map, not the
+// box patch list.
 #[test]
 fn a_task_run_sends_no_patches_on_its_create_request() {
     for key in ["patch", "patches"] {
@@ -35757,8 +32852,6 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
     }
 }
 
-// #4006: `min task logs` completes task boxes only: a box of the type
-// `task`, or of a type whose built-in root is `task`.
 #[test]
 fn task_logs_completion_offers_task_boxes_only() {
     let mut job = address_entry("0199f000-0000-7000-8000-000000000002", "job", "exited");
@@ -35774,10 +32867,6 @@ fn task_logs_completion_offers_task_boxes_only() {
     assert_eq!(values, ["job", "lint"]);
 }
 
-// #4006, N70: `min box prune --dry-run` sums up the boxes by project: how
-// many, in how many projects and the disk, a line for each project with
-// its first names, the command that removes them, and that -v lists every
-// box. With -v it lists every box with its short id and disk.
 #[test]
 fn prune_dry_run_groups_by_project() {
     use crate::human_output::Style;
@@ -35850,7 +32939,6 @@ fn prune_dry_run_groups_by_project() {
             "  → min box prune --yes    remove them",
         ]
     );
-    // The step names the selectors the dry run passed.
     let selectors = PruneSelectors {
         older_than: Some(std::time::Duration::from_secs(7 * 86_400)),
         parent: None,
@@ -35862,8 +32950,8 @@ fn prune_dry_run_groups_by_project() {
         lines[2],
         "  → min box prune --yes --older-than 7d    remove them"
     );
-    // CodeRabbit on #4203: the step repeats the global flags that chose
-    // the hosts, so it removes only from the hosts the dry run read.
+    // The step repeats the global flags that chose the hosts, so it removes only from the hosts
+    // the dry run read.
     let global = GlobalArgs {
         provider: Some(crate::cli::Provider::LocalMinvmd),
         vm: Some("work".to_owned()),
@@ -35885,7 +32973,6 @@ fn prune_dry_run_groups_by_project() {
         lines[2],
         "  → min --vm work box prune --yes --older-than 7d    remove them"
     );
-    // On a colour terminal the step's words and the -v line are dim.
     let lines = crate::cmd::dry_run_lines(
         &matched[..1],
         &tally,
@@ -35902,9 +32989,8 @@ fn prune_dry_run_groups_by_project() {
     );
 }
 
-// CodeRabbit on #4203: the removal step a `--parent` dry run suggests names
-// the id the parent resolved to, not the name as typed, so it removes the
-// children the dry run listed even when another box takes the name.
+// The removal step a `--parent` dry run suggests names the id the parent resolved to, not the name
+// as typed, so it removes the listed children even when another box takes the name.
 #[test]
 fn prune_dry_run_step_names_the_resolved_parent() {
     use crate::human_output::Style;
@@ -35932,10 +33018,9 @@ fn prune_dry_run_step_names_the_resolved_parent() {
     );
 }
 
-// CodeRabbit on #4203: a dry run that a host did not answer keeps the boxes
-// the other hosts listed, but does not suggest `--yes`: a removal could
-// reach boxes on that host the list does not show. It suggests the dry run
-// again, and ends with an error that counts the hosts that failed.
+// A host that did not answer keeps the boxes the other hosts listed but suppresses `--yes`, because
+// a removal could reach boxes on that host the list does not show. The step suggests the dry run
+// again, and the command ends with an error that counts the failed hosts.
 #[test]
 fn prune_dry_run_with_a_failed_host_suggests_no_removal() {
     let mut record = address_entry("0199f000-0000-7000-8000-000000000001", "web", "exited");
@@ -35979,10 +33064,8 @@ fn prune_dry_run_with_a_failed_host_suggests_no_removal() {
     );
 }
 
-// CodeRabbit on #4203: the dry run groups boxes by their whole project
-// root, so two projects whose folders share a name stay two. Their labels
-// are the whole roots, with the home directory written `~`. A folder name
-// no other project has stays the short label.
+// The dry run groups boxes by their whole project root, so two projects whose folders share a name
+// stay two. Their labels are the whole roots with the home directory written `~`.
 #[test]
 fn prune_dry_run_keeps_projects_with_one_folder_name_apart() {
     use crate::human_output::Style;
@@ -36043,9 +33126,8 @@ fn prune_dry_run_keeps_projects_with_one_folder_name_apart() {
     );
 }
 
-// CodeRabbit on #4203: `min init` off a terminal refuses before it plans,
-// so a run that cannot be answered clones no packages repository and loads
-// no graph. The refusal is exit 2 and names `--yes`.
+// `min init` off a terminal refuses before it plans, so no packages repository is cloned and no
+// graph is loaded.
 #[test]
 fn init_off_a_terminal_refuses_before_it_plans() {
     let project = tempfile::tempdir().unwrap();
@@ -36065,8 +33147,7 @@ fn init_off_a_terminal_refuses_before_it_plans() {
         .unwrap_or_else(|| panic!("the usage refusal: {error:#}"));
     assert_eq!(refusal.code, 2);
     assert!(refusal.message.contains("min init --yes"), "{refusal}");
-    // A clone writes a git repository, with its `HEAD`, under the state
-    // folder.
+    // A clone writes a git repository, with its `HEAD`, under the state folder.
     fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir)
             .into_iter()
@@ -36092,10 +33173,6 @@ fn init_off_a_terminal_refuses_before_it_plans() {
     assert!(!project.path().join(mfile::MFILE_NAME).exists());
 }
 
-// #4006, rule 6: `min init` without a terminal, or with `--no-input`, does
-// not ask. It refuses at once with exit 2 and names `--yes`. `--yes`, a
-// terminal, and a file that exists without `--force` (its own refusal) go
-// on.
 #[test]
 fn init_off_a_terminal_refuses_and_names_yes() {
     let dir = tempfile::tempdir().unwrap();
@@ -36110,7 +33187,6 @@ fn init_off_a_terminal_refuses_and_names_yes() {
     cmd::refuse_init_question_off_terminal(&path, false, false, false)
         .expect("the file that exists has its own refusal");
     assert!(cmd::refuse_init_question_off_terminal(&path, false, true, false).is_err());
-    // The file that exists gets the two ways on.
     let exists = cmd::InitFileExists { path: path.clone() };
     let text = exists.problem().render(crate::human_output::Style::plain());
     assert_eq!(
@@ -36122,8 +33198,6 @@ fn init_off_a_terminal_refuses_and_names_yes() {
             crate::human_output::shown_path(dir.path())
         )
     );
-    // What `min init` wrote: the default session entry's packages, then
-    // the step that starts a box from it.
     std::fs::write(
         &path,
         "[sessions.default]\npackages = [\"base\", \"vim\"]\n",
@@ -36142,8 +33216,6 @@ fn init_off_a_terminal_refuses_and_names_yes() {
     );
 }
 
-// #4006: `min init <entry>` ends with the next step, and a task gets a
-// placeholder command that says so.
 #[test]
 fn init_appended_entry_names_the_next_step_and_the_placeholder() {
     assert_eq!(
@@ -36159,12 +33231,10 @@ fn init_appended_entry_names_the_next_step_and_the_placeholder() {
         text.contains(&format!("echo = \"{}\"", cmd::task_placeholder("build"))),
         "{text}"
     );
-    // The placeholder loads as a task.
     let file = mfile::File::from_toml_bytes(text.as_bytes()).expect("the file loads");
     assert!(file.task("build").is_some(), "{text}");
 }
 
-/// The project folder the dry-run list prints for box `id` on `host`.
 async fn front_root(host: &LocalHost, id: boxes::SessionId) -> String {
     shown_record(host, id).await.project_root.map_or_else(
         || "(no project)".to_owned(),
@@ -36176,7 +33246,6 @@ async fn front_root(host: &LocalHost, id: boxes::SessionId) -> String {
     )
 }
 
-/// The stdout bytes a prune's `tally` prints: one line for each removed box.
 fn prune_lines(tally: &PruneTally) -> Vec<u8> {
     tally
         .lines
@@ -36185,10 +33254,8 @@ fn prune_lines(tally: &PruneTally) -> Vec<u8> {
         .collect()
 }
 
-// Karl, #4006: the steps of a `box wait` that ran out name the box by its
-// name, or by its id when its name is ambiguous across the local hosts,
-// since `min box wait <name>` would then be refused. The sentence names
-// the box by its name either way.
+// A box whose name is ambiguous across the local hosts is named by its id, since `min box wait
+// <name>` would be refused.
 #[tokio::test]
 async fn wait_timeout_steps_use_the_id_only_when_the_name_is_ambiguous() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -36217,10 +33284,6 @@ async fn wait_timeout_steps_use_the_id_only_when_the_name_is_ambiguous() {
     assert!(by_id.contains(&format!("→ min box stop {web}")), "{by_id}");
 }
 
-// #4006: the person's text of refusals this round reworded to the
-// proposal: attach with several boxes, a finished box's exec, a written
-// name that breaks the naming rule, a task's allow list on a VM host, and
-// a box that is not there.
 #[test]
 fn proposal_refusals_read_as_the_proposal() {
     use crate::human_output::Style;
@@ -36244,9 +33307,8 @@ fn proposal_refusals_read_as_the_proposal() {
         "error: This project has 3 session boxes. Name one:\n  ux-proj  ux-proj-1  web\n\
          \x20 → min session attach <name>\n"
     );
-    // CodeRabbit on #4203: a name two candidates share is qualified with
-    // its provider and host, and only that name. Two that share the host
-    // as well are named by their ids.
+    // A name two candidates share is qualified with its provider and host, and only that name. Two
+    // that share the host as well are named by their ids.
     let on = |name: &str, host: &str, id: &str| AddressCandidate {
         host: host.to_owned(),
         box_id: boxes::SessionId::parse_str(id).unwrap(),
@@ -36313,9 +33375,8 @@ fn proposal_refusals_read_as_the_proposal() {
          \x20 → min box logs ux-proj-fail    what it printed\n\
          \x20 → min task run fail            run the task again\n"
     );
-    // CodeRabbit on #4203: the rerun command of a box from another
-    // project carries -C with that project's root, quoted for the shell.
-    // A box whose listing gives no root gets no rerun command.
+    // The rerun command of a box from another project carries -C with that project's root, quoted
+    // for the shell. A box whose listing gives no root gets none.
     let mut task_box = address_entry("0199f000-0000-7000-8000-000000000001", "fail", "exited");
     task_box.box_type = Some("task".to_owned());
     task_box.entry = Some("fail".to_owned());
@@ -36350,7 +33411,6 @@ fn proposal_refusals_read_as_the_proposal() {
          characters, such as bad-name.\n"
     );
 
-    // Only a task run on a VM host gets the text that leaves out own_ip.
     let host_ip = "with --network host_ip this machine can only block all network access; \
                    it cannot apply these rules: allow_dns_hosts.";
     assert!(crate::cmd::task_allow_list_problem(host_ip).is_none());
@@ -36377,8 +33437,6 @@ fn proposal_refusals_read_as_the_proposal() {
     );
 }
 
-// BCLI-081 (arch C2): a run whose box took a number announces it before
-// its own lines, with the same steps a start gives.
 #[test]
 fn run_numbered_note_names_the_verb_and_prune() {
     let reply = numbered_reply(
@@ -36397,9 +33455,8 @@ fn run_numbered_note_names_the_verb_and_prune() {
     );
 }
 
-// #4006: a start given a folder names the default entry and `-C` with a
-// placeholder: the folder was read from the process's directory, not from
-// `-C`, so filling it in could name the wrong one.
+// A folder given to a start was read from the process's directory, not from `-C`, so the step
+// names the default entry and `-C` with a placeholder: filling it in could name the wrong one.
 #[test]
 fn start_of_a_folder_names_a_placeholder_for_c() {
     let refusal = refused_start(StartVerb::Session, "[sessions.default]\n", ".");
@@ -36418,10 +33475,6 @@ fn start_of_a_folder_names_a_placeholder_for_c() {
     );
 }
 
-/// gominimal/minimal#4006: `min box --help` and `min session --help` list
-/// their verbs in groups, each verb once, and every visible verb is in a
-/// group. A detailed group gives each verb a line with its one-line help;
-/// any other group lists its verbs on one line.
 #[test]
 fn box_and_session_help_group_their_verbs() {
     use clap::CommandFactory as _;
@@ -36487,8 +33540,6 @@ fn box_and_session_help_group_their_verbs() {
     }
 }
 
-/// gominimal/minimal#4006: `min box --help` lists its verbs as the
-/// proposal groups them.
 #[test]
 fn box_help_matches_the_proposal() {
     let help = rendered_help(&["box"]);

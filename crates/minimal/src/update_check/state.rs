@@ -1,9 +1,5 @@
-//! What the check keeps on disk: the install description the installer
-//! wrote ([`Install`]), the state file ([`State`]) with its writers, each
-//! of which re-reads the file and changes only its own fields so none
-//! clobbers a concurrent one ([`claim_install_id`], [`record_disclosed`],
-//! [`record_answer`], [`record_notified`]), the daily cadence ([`due`]) and
-//! the lock between two commands that would both spawn a check.
+//! The install description, the state file and its writers, the daily cadence, and the spawn lock.
+//! Each writer re-reads the file and changes only its own fields so none clobbers a concurrent one.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -11,13 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{INSTALL_FILE, INTERVAL, LOCK_STALE, SOURCE_CHANNEL, STATE_FILE};
 
-/// How this binary was installed: the channel it came from, the method
-/// (`installer`, `brew`, `apt`, `aur`, …), the channel pointer at install
-/// time, which is what the check compares against, and the install origin:
-/// where the install command was copied from (`docs`, `gh`, …), when the
-/// record holds one (spec gominimal/webapp 03-spec-install-attribution).
-/// The origin goes into the update check and into no other
-/// request.
+/// How this binary was installed. `key` is the channel pointer at install time, which the check
+/// compares against. `origin` is where the install command was copied from (`docs`, `gh`, …) and
+/// goes into the update check and no other request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Install {
     pub channel: String,
@@ -28,8 +20,7 @@ pub struct Install {
 }
 
 impl Install {
-    /// A build with no install file: reports on the `source` channel with
-    /// the build's own key, and is never notified.
+    /// A build with no install file: reports on the `source` channel with the build's own key.
     pub fn source() -> Self {
         Self {
             channel: SOURCE_CHANNEL.to_string(),
@@ -40,10 +31,8 @@ impl Install {
     }
 }
 
-/// The key a build with no install file compares by: the commit hash the
-/// version string embeds (`0.8.0-dev.198.ge8f53f6e` → `e8f53f6e`), else the
-/// version itself (a tagged release is `0.7.1`, and so is the stable
-/// pointer).
+/// The key a build with no install file compares by: the commit hash in the version string
+/// (`0.8.0-dev.198.ge8f53f6e` → `e8f53f6e`), else the version itself.
 pub fn build_key(version: &str) -> String {
     let hash = version.rsplit(".g").next().filter(|h| {
         version.contains(".g") && h.len() >= 7 && h.chars().all(|c| c.is_ascii_hexdigit())
@@ -51,9 +40,8 @@ pub fn build_key(version: &str) -> String {
     hash.unwrap_or(version).to_string()
 }
 
-/// A field of the install file, as it may go into a request path, a query
-/// or a terminal: the installer's own charset for a target or a version,
-/// bounded.
+/// The installer's own charset, bounded, so a field is safe in a request path, a query or a
+/// terminal.
 pub fn valid_field(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -66,17 +54,15 @@ impl Install {
         valid_field(&self.channel) && valid_field(&self.method) && valid_field(&self.key)
     }
 
-    /// An origin outside the charset is dropped and the rest of the record
-    /// kept: the origin only labels the check, and the installer writes none
-    /// that the check would refuse.
+    /// The origin only labels the check, so one outside the charset is dropped and the rest of the
+    /// record kept.
     fn with_valid_origin(mut self) -> Self {
         self.origin = self.origin.filter(|o| valid_field(o));
         self
     }
 }
 
-/// The per-user file as the installer writes it: the install, and the
-/// binary it installed (`bin`), which ties the file to that binary.
+/// The per-user file as the installer writes it. `bin` ties it to the binary it installed.
 #[derive(Deserialize)]
 struct InstallRecord {
     channel: String,
@@ -87,15 +73,10 @@ struct InstallRecord {
     bin: PathBuf,
 }
 
-/// The install description: the per-user file the installer wrote, when
-/// its `bin` is the running binary; else the read-only one a package ships
-/// beside the binary (`<prefix>/share/minimal/install.toml`, two levels up
-/// from `bin/min`); else [`Install::source`]. The per-user file belongs to
-/// the user, not to a build: a development build or a copy in another
-/// prefix on the same machine is not the install it describes, and reads
-/// as `source`. A file that does not parse, or whose fields are outside the
-/// charset a request path, query or terminal may carry, counts as absent: a
-/// package's file is not this program's to trust.
+/// The per-user file when its `bin` is the running binary, else the read-only one a package ships
+/// at `<prefix>/share/minimal/install.toml`, else [`Install::source`]. A development build or a
+/// copy in another prefix is not the install the per-user file describes, and reads as `source`. A
+/// file that does not parse, or whose fields are outside the charset, counts as absent.
 pub fn read_install(state_dir: &Path, exe: Option<&Path>) -> Install {
     let per_user = || {
         let text = std::fs::read_to_string(state_dir.join(INSTALL_FILE)).ok()?;
@@ -119,8 +100,6 @@ pub fn read_install(state_dir: &Path, exe: Option<&Path>) -> Install {
         .unwrap_or_else(Install::source)
 }
 
-/// Whether two paths name one file, links resolved. A path that does not
-/// resolve names nothing.
 fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
@@ -128,34 +107,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// What the last check learned, and what this install has already been
-/// told. Missing or unreadable: the default, as on a first run.
+/// What the last check learned, and what this install has already been told. A missing or
+/// unreadable file reads as the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
-    /// A random UUID v4 minted on the first run; deleting the file rotates it.
+    /// Minted on the first run. Deleting the file rotates it.
     pub install_id: Option<String>,
     /// Unix seconds of the last completed check (succeeded or not).
     pub checked_at: Option<u64>,
-    /// The channel pointer the endpoint last answered with.
     pub latest: Option<String>,
-    /// The channel that answer was for.
     pub latest_channel: Option<String>,
-    /// The installed key that answer was asked for: an answer for another
-    /// key (the build a reinstall replaced) is not this build's.
+    /// The installed key that answer was asked for. An answer for another key is not this build's.
     pub latest_key: Option<String>,
-    /// The pointer the user was last told about: the notice prints once per
-    /// new pointer.
+    /// The pointer the user was last told about. The notice prints once per new pointer.
     pub notified: Option<String>,
-    /// The first-run disclosure has been printed.
     pub disclosed: bool,
 }
 
-/// A field read back from the state file is trusted no further than one
-/// read from the install file: the id goes into the request query and the
-/// pointer onto the terminal, and the file is the user's to edit. A value
-/// outside the charset is dropped (an id is minted again; a pointer is
-/// fetched again).
+/// The id goes into the request query and the pointer onto the terminal, and the file is the
+/// user's to edit. A value outside the charset is dropped, so an id is minted again and a pointer
+/// is fetched again.
 pub fn read_state(path: &Path) -> State {
     let mut state: State = std::fs::read_to_string(path)
         .ok()
@@ -192,18 +164,15 @@ pub fn write_state(path: &Path, state: &State) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Unix seconds now.
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-/// A check is due when none completed within [`INTERVAL`]. A `checked_at`
-/// ahead of now by less than the interval is a clock that stepped back a
-/// little and is not due (no extra request for skew); one ahead by more than
-/// the interval (a clock set wrong once, a copied state file) is due, rather
-/// than holding the check off until the clock catches up.
+/// A `checked_at` ahead of now by less than [`INTERVAL`] is a clock that stepped back a little and
+/// is not due. One ahead by more (a clock set wrong once, a copied state file) is due, so the check
+/// is not held off until the clock catches up.
 pub fn due(state: &State, now: u64) -> bool {
     let day = INTERVAL.as_secs();
     state
@@ -211,12 +180,10 @@ pub fn due(state: &State, now: u64) -> bool {
         .is_none_or(|t| t > now + day || now.saturating_sub(t) >= day)
 }
 
-/// Takes the lock that keeps two concurrent invocations from both spawning
-/// a check: `O_EXCL` on [`LOCK_FILE`]. A lock older than [`LOCK_STALE`] is a
-/// dead child's and is taken over. The child releases it ([`release_lock`]).
-/// The directory is made first: on a fresh install nothing has created
-/// `<state>/minimal` yet, and a lock that cannot exist would read as held
-/// on every run.
+/// `O_EXCL` on `LOCK_FILE` keeps two concurrent invocations from both spawning a check. A lock
+/// older than [`LOCK_STALE`] is a dead child's and is taken over. The directory is made first,
+/// because on a fresh install nothing has created `<state>/minimal` and a lock that cannot exist
+/// would read as held on every run.
 pub fn acquire_lock(path: &Path) -> bool {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -247,13 +214,10 @@ pub(super) fn new_install_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// The install id, minted if the file has none: taken under the spawn lock
-/// ([`acquire_lock`]) so two first commands running together mint one id
-/// between them, and written by re-reading the file so nothing another
-/// command wrote meanwhile is put back. Fails with [`ClaimFailed`] when the
-/// lock is held (the other command is minting, or has spawned the check;
-/// this command does nothing and the next one finds the id) or the write
-/// failed.
+/// Taken under the spawn lock so two first commands mint one id between them, and written by
+/// re-reading the file so nothing another command wrote meanwhile is put back. Fails with
+/// [`ClaimFailed`] when the lock is held (the other command is minting or has spawned the check, so
+/// this one does nothing and the next finds the id) or the write failed.
 pub(super) fn claim_install_id(dir: &Path, state_path: &Path) -> Result<State, ClaimFailed> {
     let lock = dir.join(super::LOCK_FILE);
     if !acquire_lock(&lock) {
@@ -276,14 +240,12 @@ pub(super) fn claim_install_id(dir: &Path, state_path: &Path) -> Result<State, C
         })
 }
 
-/// Why [`claim_install_id`] minted nothing: the two are told apart because
-/// only one of them is cured by running the command again.
+/// The two are told apart because only `Locked` is cured by running the command again.
 #[derive(Debug)]
 pub(super) enum ClaimFailed {
-    /// Another command holds the spawn lock (it is minting or checking).
     Locked,
-    /// The state file could not be written (a read-only or full directory):
-    /// the same again next time, so the message names the file.
+    /// A read-only or full directory. It fails the same way next time, so the message names the
+    /// file.
     NotSaved {
         path: std::path::PathBuf,
         err: std::io::Error,
@@ -311,33 +273,24 @@ impl std::fmt::Display for ClaimFailed {
     }
 }
 
-/// Records that the disclosure was printed. Re-read and one field changed,
-/// as [`record_notified`] does, so a child's answer written meanwhile stays.
 pub(super) fn record_disclosed(state_path: &Path) -> std::io::Result<()> {
     let mut state = read_state(state_path);
     state.disclosed = true;
     write_state(state_path, &state)
 }
 
-/// Records that the user was told about `latest`. The file is re-read and
-/// only `notified` changes: the child this command may have just spawned
-/// can finish in between, and its answer must not be overwritten with the
-/// state read before it (then the next command would check again, and the
-/// notice could repeat).
+/// Re-reads the file and changes only `notified`: the child this command may have just spawned can
+/// finish in between, and overwriting its answer would repeat the check and the notice.
 pub fn record_notified(state_path: &Path, latest: &str) {
     let mut state = read_state(state_path);
     state.notified = Some(latest.to_string());
-    // A state file that cannot be written costs one repeated notice on a
-    // later command; the command this runs before has nothing to say about it.
+    // A state file that cannot be written costs one repeated notice on a later command.
     let _ = write_state(state_path, &state);
 }
 
-/// Writes a check's outcome into the state file: `checked_at` now, and the
-/// answer when there was one, with the installed `key` it was asked for.
-/// The file is re-read first and only those fields change: a command that
-/// ran during the request (up to [`REQUEST_BUDGET`]) may have printed the
-/// notice and written `notified`, and the state read before the request
-/// would put the stale value back.
+/// Re-reads the file and changes only the check's fields: a command that ran during the request
+/// (up to `REQUEST_BUDGET`) may have written `notified`, and stale state would put the old value
+/// back.
 pub fn record_answer(state_path: &Path, key: &str, answer: Option<(String, String)>) {
     let mut state = read_state(state_path);
     if let Some((channel, latest)) = answer {
@@ -346,7 +299,7 @@ pub fn record_answer(state_path: &Path, key: &str, answer: Option<(String, Strin
         state.latest_key = Some(key.to_string());
     }
     state.checked_at = Some(now_secs());
-    // Unwritable: the next command finds the check still due and tries again;
-    // this is the silent background child, with nobody to tell.
+    // Unwritable: the next command finds the check still due. This is the silent background child,
+    // with nobody to tell.
     let _ = write_state(state_path, &state);
 }

@@ -1,14 +1,10 @@
-//! Last-session memory: a tiny JSON state file at
-//! `$XDG_STATE_HOME/minimal/dash-state.json` so re-opening `min dash`
-//! restores the cursor to the session it was last on.
+//! The JSON state file that restores `min dash` to the session it was last on.
 
 use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// The persisted TUI state. Stores only a session id and host label —
-/// no credentials, no secrets.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -17,11 +13,8 @@ pub struct DashState {
     pub last_provider: Option<String>,
 }
 
-/// The state file's path: `<base>/dash-state.json`, where `base` is the
-/// `--minimal-dir` override when given, else the platform minimal state dir
-/// (`$XDG_STATE_HOME/minimal`, see [`paths::minimal_state_dir`]). Keying on
-/// the override keeps an isolated daemon's cursor memory out of the user's
-/// real state file.
+/// `<base>/dash-state.json`, where `base` is the `--minimal-dir` override or else
+/// [`paths::minimal_state_dir`].
 pub fn state_path(base: Option<&std::path::Path>) -> PathBuf {
     match base {
         Some(dir) => dir.join("dash-state.json"),
@@ -32,8 +25,7 @@ pub fn state_path(base: Option<&std::path::Path>) -> PathBuf {
     }
 }
 
-/// Loads the state file. A missing or unreadable file reads as the default
-/// (empty) state — the TUI simply starts on the first row instead.
+/// A missing or unreadable file reads as the default state.
 pub fn load(base: Option<&std::path::Path>) -> DashState {
     let Ok(bytes) = std::fs::read(state_path(base)) else {
         return DashState::default();
@@ -41,8 +33,7 @@ pub fn load(base: Option<&std::path::Path>) -> DashState {
     serde_json_lenient::from_slice(&bytes).unwrap_or_default()
 }
 
-/// Writes the state file with owner-only permissions, matching the socket
-/// directory convention. Creates the parent dir if needed.
+/// Writes the state file with owner-only permissions, creating the parent dir if needed.
 pub fn save(base: Option<&std::path::Path>, state: &DashState) -> io::Result<()> {
     let path = state_path(base);
     if let Some(parent) = path.parent() {
@@ -92,7 +83,6 @@ mod tests {
         };
         save(Some(&dir), &state).unwrap();
         assert_eq!(load(Some(&dir)), state);
-        // Owner-only, per the socket-directory convention.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

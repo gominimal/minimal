@@ -1,45 +1,28 @@
-//! The one writer for what a `min` command renders: the `min/v1/<type>`
-//! objects of `-o json` and `-o jsonl`, the text form beside them, the
-//! machine-mode error object on stderr, and secrets as references.
-//!
-//! BCLI-033: every object a machine mode writes carries a `schema` field
-//! `min/v1/<type>`. The stamp is added here, by [`write_object`] and
-//! [`write_objects`], so a command never spells its own schema string.
-//!
-//! BCLI-063: a secret-bearing field holds a [`Secret`]. Its value is never
-//! reachable from a rendering: serde writes the reference, and so do
-//! `Display` and `Debug`. Every output mode goes through those three, so no
-//! output mode writes a secret's value.
+//! Writes what a `min` command renders: the `min/v1/<type>` objects of `-o json` and `-o jsonl`,
+//! their text form, and the machine-mode error object. The `schema` stamp is added here, so a
+//! command never spells its own schema string. A [`Secret`]'s value reaches no output mode.
 
 use std::io::Write;
 
 use serde::{Serialize, Serializer};
 
-/// The output mode a command renders in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
-    /// Text for a person, the default.
     Text,
-    /// `-o json`: one JSON document on stdout.
     Json,
-    /// `-o jsonl`: one JSON object on each line.
     Jsonl,
 }
 
 impl OutputMode {
-    /// Every mode, for the code and tests that must cover each of them.
     pub const ALL: [Self; 3] = [Self::Text, Self::Json, Self::Jsonl];
 
-    /// Whether the mode is a machine mode, whose failure is one error
-    /// object on stderr.
+    /// A machine mode's failure is one error object on stderr.
     #[must_use]
     pub fn is_machine(self) -> bool {
         !matches!(self, Self::Text)
     }
 }
 
-/// The types of object the machine modes write. Each one is
-/// stamped `min/v1/<type>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectType {
     Box,
@@ -49,12 +32,10 @@ pub enum ObjectType {
     Host,
     Provider,
     Spec,
-    /// One exec in the exec listing of `min box show`.
     Exec,
 }
 
 impl ObjectType {
-    /// Every object type.
     pub const ALL: [Self; 8] = [
         Self::Box,
         Self::Event,
@@ -66,7 +47,6 @@ impl ObjectType {
         Self::Exec,
     ];
 
-    /// The `schema` field value: `min/v1/<type>`.
     #[must_use]
     pub fn schema(self) -> &'static str {
         match self {
@@ -82,22 +62,14 @@ impl ObjectType {
     }
 }
 
-/// An object a command renders. Its serde form is the body of the machine
-/// object (a struct or a map, so the stamp can sit beside its fields), and
-/// [`Rendered::text`] is its text form.
+/// The serde form must be a struct or a map, because the `schema` stamp is flattened beside its
+/// fields.
 pub trait Rendered: Serialize {
-    /// The object's type, which names its schema.
     const TYPE: ObjectType;
 
-    /// Write the text form. A secret-bearing field writes its [`Secret`]
-    /// through `Display`, which writes the reference.
-    ///
-    /// # Errors
-    /// The writer's error.
     fn text(&self, out: &mut dyn Write) -> std::io::Result<()>;
 }
 
-/// An object with its schema stamp first, then its own fields.
 #[derive(Serialize)]
 struct Stamped<'a, T: Serialize> {
     schema: &'static str,
@@ -116,11 +88,6 @@ fn encode_error(e: serde_json_lenient::Error) -> std::io::Error {
     std::io::Error::other(e)
 }
 
-/// Write one object in `mode`: its text form, one pretty JSON document, or
-/// one JSON line. Both machine forms carry the `schema` stamp.
-///
-/// # Errors
-/// The writer's error, or an object that does not encode as a JSON object.
 pub fn write_object<T: Rendered>(
     out: &mut dyn Write,
     mode: OutputMode,
@@ -140,11 +107,6 @@ pub fn write_object<T: Rendered>(
     }
 }
 
-/// Write a listing in `mode`: each object's text form, one JSON array of
-/// stamped objects, or one stamped JSON line for each object.
-///
-/// # Errors
-/// The writer's error, or an object that does not encode as a JSON object.
 pub fn write_objects<T: Rendered>(
     out: &mut dyn Write,
     mode: OutputMode,
@@ -165,12 +127,8 @@ pub fn write_objects<T: Rendered>(
     }
 }
 
-/// A secret, as a rendered object holds it: the reference that names it,
-/// and the value, which no rendering writes.
-///
-/// The serde form is `{"ref": "<reference>"}`, so a reader can tell a
-/// reference from a plain string. `Display` writes the reference, and
-/// `Debug` writes the reference with the value redacted.
+/// The serde form is `{"ref": "<reference>"}`, so a reader can tell a reference from a plain
+/// string. `Display` writes the reference, and `Debug` redacts the value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret {
     reference: String,
@@ -178,7 +136,6 @@ pub struct Secret {
 }
 
 impl Secret {
-    /// A secret known only by its reference.
     #[must_use]
     pub fn reference_only(reference: impl Into<String>) -> Self {
         Self {
@@ -187,8 +144,7 @@ impl Secret {
         }
     }
 
-    /// A secret whose value the command holds. The value stays in memory
-    /// for the code that needs it, and never reaches the output.
+    /// The value stays in memory for the code that needs it and never reaches the output.
     #[must_use]
     pub fn with_value(reference: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
@@ -197,9 +153,6 @@ impl Secret {
         }
     }
 
-    /// The reference for a `[secrets.<VAR>]` grant: `store:<store>/<id>`
-    /// for a store item, `broker:<VAR>` for a broker grant and
-    /// `env:<VAR>` for a copy of the client's variable.
     #[must_use]
     pub fn of_grant(name: &str, grant: &boxes::core::bep::SecretGrant) -> Self {
         use boxes::core::bep::GrantSource;
@@ -210,7 +163,6 @@ impl Secret {
         })
     }
 
-    /// The reference that names the secret.
     #[must_use]
     pub fn reference(&self) -> &str {
         &self.reference
@@ -247,9 +199,6 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// The body of the `min/v1/error` object: `code`, `message` and `hint`,
-/// each one always present. The hint is empty when nothing about the
-/// failure names a remedy.
 #[derive(Serialize)]
 struct ErrorObject<'a> {
     code: &'a str,
@@ -269,23 +218,12 @@ impl Rendered for ErrorObject<'_> {
     }
 }
 
-/// The machine-mode error object, as one line: the `min/v1/error` stamp,
-/// `code`, `message` and `hint`.
-///
-/// # Errors
-/// An encode failure, which the error object's plain strings cannot cause.
 pub fn error_line(failure: &crate::MachineModeFailure) -> std::io::Result<String> {
     let mut line = Vec::new();
     write_error(&mut line, failure)?;
     Ok(String::from_utf8_lossy(&line).trim_end().to_owned())
 }
 
-/// Write the one `min/v1/error` object of a failed machine-mode run, as one
-/// line on `err`, the run's stderr. Nothing else goes there, and
-/// nothing goes to stdout.
-///
-/// # Errors
-/// The writer's error.
 pub fn write_error(
     err: &mut dyn Write,
     failure: &crate::MachineModeFailure,
@@ -298,20 +236,16 @@ pub fn write_error(
     write_object(err, OutputMode::Jsonl, &object)
 }
 
-/// The slot for the root `cmd` span of this run, so a command records the
-/// box id it resolved there, whatever span is current when it resolves it.
+/// The root `cmd` span of this run, so a command records its box id there whatever span is
+/// current.
 static ROOT_SPAN: std::sync::Mutex<Option<tracing::Span>> = std::sync::Mutex::new(None);
 
-/// Keep `root` as the span that [`record_box_id`] records on, or, with
-/// `None`, release it so the span can close.
 pub(crate) fn set_root_span(root: Option<&tracing::Span>) {
     if let Ok(mut slot) = ROOT_SPAN.lock() {
         *slot = root.cloned();
     }
 }
 
-/// Record the id of the box a command resolved on the run's root `cmd`
-/// span, beside its verb and outcome.
 pub fn record_box_id(id: &str) {
     if let Ok(slot) = ROOT_SPAN.lock()
         && let Some(root) = slot.as_ref()
@@ -320,29 +254,15 @@ pub fn record_box_id(id: &str) {
     }
 }
 
-/// The golden files that pin the bytes of the machine modes.
-///
-/// Each file under `crates/minimal/tests/fixtures/json/` holds what one
-/// `-o json` or `-o jsonl` rendering writes for a fixed input, byte for byte.
-/// A change to human text never touches them, so a test that fails here
-/// means a change reached the machine output. To pin another rendering, add
-/// a test that renders it from a fixed input and calls [`assert_fixture`]
-/// with a new file name, then run it once with `MIN_BLESS_JSON_FIXTURES=1`
-/// to write the file. The variable writes a missing file only. A file that
-/// exists is never rewritten by a test run: changing one is a schema change,
-/// made by hand and reviewed on its own.
-///
-/// It is public, and hidden, so the `min` binary's own tests use the same
-/// check.
+/// Golden files under `crates/minimal/tests/fixtures/json/` pin the bytes of the machine modes.
+/// `MIN_BLESS_JSON_FIXTURES=1` writes a missing file only. A test run never rewrites an existing
+/// file, because changing one is a schema change made by hand.
 #[doc(hidden)]
 pub mod json_fixtures {
     use std::path::PathBuf;
 
-    /// The variable that writes a missing fixture instead of failing. It
-    /// never rewrites a fixture that exists.
     pub const BLESS_VAR: &str = "MIN_BLESS_JSON_FIXTURES";
 
-    /// The path of the fixture `name`.
     #[must_use]
     pub fn path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -350,11 +270,6 @@ pub mod json_fixtures {
             .join(name)
     }
 
-    /// Assert that `actual` is byte-identical to the fixture `name`.
-    ///
-    /// # Panics
-    ///
-    /// When it is not, or the fixture is missing and the variable is unset.
     pub fn assert_fixture(name: &str, actual: &[u8]) {
         let bless = std::env::var_os(BLESS_VAR).is_some_and(|v| !v.is_empty());
         if let Err(e) = check_fixture(&path(name), actual, bless) {
@@ -362,12 +277,6 @@ pub mod json_fixtures {
         }
     }
 
-    /// Compare `actual` with the file at `path`. With `bless`, a missing file
-    /// is written; a file that exists is still compared, never rewritten.
-    ///
-    /// # Errors
-    ///
-    /// The difference, or why the file could not be read or written.
     pub fn check_fixture(path: &std::path::Path, actual: &[u8], bless: bool) -> Result<(), String> {
         if bless && !path.exists() {
             std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -399,7 +308,6 @@ pub mod json_fixtures {
         let path = dir.path().join("new.json");
         check_fixture(&path, b"{}", true).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{}");
-        // An existing fixture is compared even with the variable set.
         assert!(check_fixture(&path, b"{\"x\":1}", true).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{}");
         check_fixture(&path, b"{}", false).unwrap();
@@ -412,7 +320,6 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// A box object as a listing renders it, with one secret-bearing field.
     #[derive(Serialize)]
     struct BoxRow {
         id: String,
@@ -427,7 +334,6 @@ mod tests {
         }
     }
 
-    /// An object of any type, for the stamp test.
     #[derive(Serialize)]
     struct Any {
         #[serde(skip)]
@@ -435,8 +341,6 @@ mod tests {
         field: u32,
     }
 
-    /// A spec object with a map of secrets, the way a spec's
-    /// `[secrets.<VAR>]` table renders.
     #[derive(Serialize)]
     struct SpecDoc {
         name: String,
@@ -454,7 +358,6 @@ mod tests {
         }
     }
 
-    /// An event object that carries a secret in a nested record.
     #[derive(Serialize)]
     struct EventDoc {
         kind: String,
@@ -474,8 +377,6 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    /// Every type names its own `min/v1/<type>`, and both machine modes put
-    /// the stamp on every object, alone and in a listing.
     #[test]
     fn json_output_schema_per_object() {
         let names = [
@@ -498,7 +399,6 @@ mod tests {
             },
         ];
 
-        // -o json, one object: one document, stamped first.
         let doc = render(OutputMode::Json, &rows[0]);
         let value: serde_json_lenient::Value = serde_json_lenient::from_str(&doc).unwrap();
         assert_eq!(value["schema"], "min/v1/box", "{doc}");
@@ -508,7 +408,6 @@ mod tests {
             "the stamp is the first field: {doc}"
         );
 
-        // -o json, a listing: an array whose every element is stamped.
         let mut out = Vec::new();
         write_objects(&mut out, OutputMode::Json, &rows).unwrap();
         let value: serde_json_lenient::Value = serde_json_lenient::from_slice(&out).unwrap();
@@ -518,7 +417,6 @@ mod tests {
             assert_eq!(item["schema"], "min/v1/box", "{item}");
         }
 
-        // -o jsonl: one stamped object on each line.
         let mut out = Vec::new();
         write_objects(&mut out, OutputMode::Jsonl, &rows).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -528,10 +426,8 @@ mod tests {
             assert_eq!(value["schema"], "min/v1/box", "{line}");
         }
 
-        // Text carries no stamp: it is for a person.
         assert!(!render(OutputMode::Text, &rows[0]).contains("min/v1"));
 
-        // The stamp follows the type, for each of the eight.
         for ty in ObjectType::ALL {
             let object = Any { ty, field: 7 };
             let line = serde_json_lenient::to_string(&Stamped {
@@ -545,8 +441,6 @@ mod tests {
         }
     }
 
-    /// The error object is one `min/v1/error` line with `code`, `message`
-    /// and `hint`, the hint present even when it is empty.
     #[test]
     fn error_object_is_one_stamped_line_with_three_fields() {
         for hint in ["run `min ls`", ""] {
@@ -565,8 +459,6 @@ mod tests {
         }
     }
 
-    /// The `min/v1/error` line of a failed
-    /// machine-mode run, byte for byte, with and without a hint.
     #[test]
     fn json_output_fixture_error_object() {
         let mut err = Vec::new();
@@ -581,7 +473,6 @@ mod tests {
         json_fixtures::assert_fixture("error.jsonl", &err);
     }
 
-    /// A grant renders as its reference, never its source's value.
     #[test]
     fn grant_references_name_the_source() {
         use boxes::core::bep::{GrantSource, SecretGrant};
@@ -619,9 +510,6 @@ mod tests {
     }
 
     proptest! {
-        /// BCLI-063: in every output mode, every secret-bearing field of a
-        /// box, spec and event object renders its reference and never its
-        /// value.
         #[test]
         fn secrets_rendered_as_refs_in_every_output_mode(
             secrets in proptest::collection::vec((reference(), value()), 1..5),
@@ -665,7 +553,6 @@ mod tests {
                     );
                 }
             }
-            // The holder keeps the value for the code that uses it.
             prop_assert_eq!(held[0].expose(), Some(secrets[0].1.as_str()));
         }
     }

@@ -1,5 +1,4 @@
-//! The `view` half of the Elm loop: pure ratatui rendering of [`Model`].
-//! No side effects, no daemon calls.
+//! Ratatui rendering of [`Model`]. It makes no daemon calls.
 
 use chrono::Utc;
 use ratatui::Frame;
@@ -13,9 +12,7 @@ use crate::dash::app::{
     Action, CreateField, Model, Row, SessionKey, display_name_of, network_mode_label,
 };
 
-/// Render the whole frame: sidebar left, detail pane right, footer line at
-/// the bottom. Takes `&mut Model` because the sidebar adjusts the model's
-/// scroll offset to keep the cursor inside its viewport.
+/// Takes `&mut Model` because the sidebar adjusts the scroll offset to keep the cursor in view.
 pub fn view(model: &mut Model, frame: &mut Frame) {
     let [main, footer] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(frame.area());
@@ -52,18 +49,16 @@ fn truncate(s: &str, w: usize) -> String {
     format!("{cut}…")
 }
 
-/// Truncate `s` to at most `w` display columns (appending `…` when cut), or
-/// pad it with trailing spaces to exactly `w`. Widths are terminal display
-/// widths, so CJK/emoji session names don't misalign the sidebar.
+/// Truncate or pad `s` to exactly `w` display columns, so wide characters don't misalign the
+/// sidebar.
 fn pad_truncate(s: &str, w: usize) -> String {
     let out = truncate(s, w);
     let pad = w.saturating_sub(UnicodeWidthStr::width(out.as_str()));
     format!("{out}{}", " ".repeat(pad))
 }
 
-/// A refused provider's status in `width` columns: `v<version> refused`.
-/// The version is cut to make room, so `refused` always shows when it fits
-/// at all. A daemon that gave no version shows `refused` alone.
+/// A refused provider's status in `width` columns: `v<version> refused`. The version is cut first,
+/// so `refused` shows whenever it fits.
 fn refused_status(version: &str, width: usize) -> String {
     const LABEL: &str = " refused";
     if version.is_empty() {
@@ -85,20 +80,13 @@ fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
     let inner_width = inner.width as usize;
     frame.render_widget(block, area);
 
-    // The centered logo and its separator pin to the top, with the filter
-    // line and its own separator beneath per the spec's layout mock (dim
-    // while the filter isn't being edited); the session list scrolls
-    // underneath.
     let [logo_area, filter_area, list_area] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(2),
         Constraint::Min(1),
     ])
     .areas(inner);
-    // The logo uses Legacy Computing diagonal blocks (U+1FB40..U+1FB5F) for
-    // cleaner slanted stripes; those codepoints are missing from some
-    // terminal fonts. If that turns out to hurt in practice, the Geometric
-    // Shapes fallback (renders almost everywhere) is "▃◥◣◥◣ M I N I M A L".
+    // The Legacy Computing blocks (U+1FB40..U+1FB5F) are missing from some terminal fonts.
     let logo_lines = vec![
         Line::styled(
             "▃🭕🭏🭕🭏 M I N I M A L",
@@ -149,9 +137,6 @@ fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
             Row::HostHeader(p) => {
                 let host = &model.hosts[*p];
                 let arrow = if host.collapsed { "▸" } else { "▼" };
-                // The dot is the group's health mark: green while the last
-                // refresh reached the daemon, red once it drops or the
-                // version gate refused it.
                 let width =
                     inner_width.saturating_sub(UnicodeWidthStr::width(host.label.as_str()) + 7);
                 let (status, dot) = match (&host.refused, host.reachable) {
@@ -183,18 +168,11 @@ fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
                     .and_then(|d| d.record.as_ref())
                     .map(|r| network_mode_label(r.network))
                     .unwrap_or("-");
-                // Selected rows get a `▸` marker and bold text; unselected
-                // rows indent past the marker. Indicator stays flush right.
-                // The row must total exactly `inner_width` columns: one over
-                // and the terminal swallows the indicator cell at the right
-                // edge (this was the "no activity indicator" bug).
+                // The row must total exactly `inner_width` columns: one over and the terminal
+                // swallows the indicator cell at the right edge.
                 let marker = if selected { "▸ " } else { "  " };
-                // Branch segment (` ⎇ feature` + two-space gutter) only
-                // when the daemon answered git info; skipping it entirely
-                // keeps the no-git layout byte-identical to before. Cap it
-                // to whatever the row can spare after the right-aligned
-                // network/indicator block, so a long branch name truncates
-                // instead of pushing those cells off the right edge.
+                // The branch is capped to the room left of the right-aligned network and indicator
+                // block, so a long name truncates instead of pushing those cells off the edge.
                 let right = format!("{net} {indicator:>2}");
                 let max_branch_width =
                     inner_width.saturating_sub(UnicodeWidthStr::width(right.as_str()) + 2);
@@ -256,8 +234,6 @@ fn render_sidebar(model: &mut Model, frame: &mut Frame, area: Rect) {
     );
 }
 
-/// A dim section divider with a centered-left label, e.g.
-/// `─ Policy ─────────────`.
 fn divider(label: &str, width: u16) -> Line<'static> {
     let head = format!("─ {label} ");
     Line::styled(
@@ -270,8 +246,6 @@ fn divider(label: &str, width: u16) -> Line<'static> {
 }
 
 fn render_detail(model: &Model, frame: &mut Frame, area: Rect) {
-    // The detail pane is one vertical stack: Info fields, a Policy section,
-    // then the live Preview filling the rest. No tabs.
     let focused = model.focused();
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -290,9 +264,8 @@ fn render_detail(model: &Model, frame: &mut Frame, area: Rect) {
     }
 
     let Some(key) = focused else {
-        // A refused provider's row has no session to show. The pane shows
-        // the refusal instead: the row has no room for both builds and the
-        // next step.
+        // A refused provider's row has no session, so the pane shows the refusal. The row has no
+        // room for both builds and the next step.
         if let Some(Row::HostHeader(p)) = model.cursor_row()
             && let Some(host) = model.hosts.get(p)
             && let Some(refusal) = &host.refused
@@ -320,11 +293,9 @@ fn render_detail(model: &Model, frame: &mut Frame, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Fixed-size sections first; Preview takes the remainder. The policy
-    // section is sized by its WRAPPED height — the lines render wrapped,
-    // and sizing by the unwrapped count would clip long lines — and
-    // capped so an over-long policy clips itself instead of collapsing
-    // the preview to one row.
+    // The policy section is sized by its wrapped height, because the unwrapped count would clip
+    // long lines. The cap makes an over-long policy clip itself instead of collapsing the preview
+    // to one row.
     const INFO_HEIGHT: u16 = 4;
     let policy_height = wrapped_height(&policy_lines(model, &key), inner.width)
         .min(usize::from(inner.height.saturating_sub(INFO_HEIGHT + 5)))
@@ -363,9 +334,8 @@ fn wrapped_height(lines: &[Line], width: u16) -> usize {
         .max(1)
 }
 
-/// Shorten the user's home directory prefix to `~`, the way the spec's
-/// mock renders project paths (`~/src/api`). The match must land on a
-/// path boundary: `/home/norrie-scratch` is not under `/home/norrie`.
+/// Shorten the user's home directory prefix to `~`. The match must land on a path boundary:
+/// `/home/norrie-scratch` is not under `/home/norrie`.
 fn shorten_home(path: &str) -> String {
     let Some(home) = dirs::home_dir().and_then(|h| h.to_str().map(str::to_owned)) else {
         return path.to_string();
@@ -383,11 +353,6 @@ fn render_info(model: &Model, key: &SessionKey, frame: &mut Frame, area: Rect) {
     let detail = model.details.get(key);
     let entry = model.entry(key);
 
-    // Two-column field layout, per the spec's mock:
-    //   project  ~/src/api    net   own_ip
-    //   user     chroma       idle  12s
-    //   title    vim: …
-    //   bells    ●2 (last 3m)
     let project = entry
         .and_then(|e| e.project_path.as_ref())
         .map(|p| shorten_home(p.as_utf8_path().as_str()))
@@ -401,9 +366,6 @@ fn render_info(model: &Model, key: &SessionKey, frame: &mut Frame, area: Rect) {
         .and_then(|a| a.title.as_ref())
         .map(|t| t.value.clone())
         .unwrap_or_else(|| "-".to_string());
-    // The repo's toplevel, tagged when the project lives in a linked
-    // worktree (its .git lives in the main repo). Absent entirely for
-    // non-repo projects so their layout doesn't shift.
     let repo = entry.and_then(|e| e.git.as_ref()).map(|g| {
         let root = shorten_home(&g.repo_root);
         match g.is_worktree {
@@ -411,8 +373,7 @@ fn render_info(model: &Model, key: &SessionKey, frame: &mut Frame, area: Rect) {
             false => root,
         }
     });
-    // The branch repeats in the Info column at full fidelity, where the
-    // sidebar's tight truncation budget may have clipped it.
+    // The sidebar may have clipped the branch, so show it in full here.
     let branch = entry.and_then(|e| e.git.as_ref()).map(|g| g.branch.clone());
     let left = [
         ("project", project),
@@ -424,8 +385,6 @@ fn render_info(model: &Model, key: &SessionKey, frame: &mut Frame, area: Rect) {
         .and_then(|d| d.record.as_ref())
         .map(|r| r.network.word().to_string())
         .unwrap_or_else(|| "?".to_string());
-    // The Info section is four rows tall: runtime facts first, then the
-    // git context fills the right column's spare rows.
     let mut right = vec![("net", net), ("idle", idle_text(model, key))];
     if let Some(repo) = repo {
         right.push(("repo", repo));
@@ -434,8 +393,6 @@ fn render_info(model: &Model, key: &SessionKey, frame: &mut Frame, area: Rect) {
         right.push(("branch", branch));
     }
 
-    // Left column takes half the pane; the right column starts after a
-    // two-space gutter. Labels are dim in both columns.
     let dim = Style::default().fg(Color::Gray);
     let left_w = (area.width as usize) / 2;
     let lines: Vec<Line> = (0..left.len().max(right.len()))
@@ -450,8 +407,8 @@ fn render_info(model: &Model, key: &SessionKey, frame: &mut Frame, area: Rect) {
             }
             if let Some((label, value)) = right.get(i) {
                 spans.push(Span::raw("  "));
-                // Eight-wide to match the left column: the six-wide gutter
-                // left the six-char "branch" label flush against its value.
+                // Eight wide to match the left column, so the six-char "branch" label does not touch
+                // its value.
                 spans.push(Span::styled(pad_truncate(label, 8), dim));
                 spans.push(Span::raw(value.clone()));
             }
@@ -475,8 +432,7 @@ fn idle_text(model: &Model, key: &SessionKey) -> String {
     }
 }
 
-/// Bells in the spec mock's form: `●2 (last 3m)` — total count across
-/// audible and visual bells, and the age of the most recent one.
+/// Bells as `●2 (last 3m)`: the count across audible and visual bells and the age of the latest.
 fn bell_text(model: &Model, key: &SessionKey) -> String {
     let Some(attrs) = model.entry(key).and_then(|e| e.attrs.as_ref()) else {
         return "-".to_string();
@@ -513,27 +469,23 @@ fn render_policy(model: &Model, key: &SessionKey, frame: &mut Frame, area: Rect)
     );
 }
 
-/// The Policy section's lines. The stacked layout sizes the section by
-/// these lines' wrapped height ([`wrapped_height`]), so height and
-/// content can't drift apart.
+/// The Policy section's lines, whose wrapped height ([`wrapped_height`]) sizes the section.
 fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
     let detail = model.details.get(key);
     let record = detail.and_then(|d| d.record.as_ref());
     let network = record.map(|r| r.network);
-    // BEP-085: the credentialed-upstream row reads the box's host kind, from
-    // the sidebar group the box is listed under.
+    // The credentialed-upstream row depends on the box's host kind, taken from the sidebar group
+    // the box is listed under.
     let host_kind = crate::dash::rpc::host_kind_of_label(&key.host);
     let mut lines: Vec<Line> = Vec::new();
 
     if network == Some(boxes::NetworkMode::NoNet) {
-        // A none box has no network, so it can carry no egress or ingress
-        // declaration at all — nothing here would describe anything real.
+        // A none box has no network, so egress and ingress declarations do not apply.
         lines.push(Line::styled(
             "This box has no network (--network none)",
             Style::default().fg(Color::Gray),
         ));
-        // A lane the box declared is still shown, marked as not in effect,
-        // as `min session policy` shows it.
+        // A declared lane still shows, marked as not in effect.
         if let Some(network) = network
             && detail
                 .and_then(|d| d.policy.as_ref())
@@ -547,9 +499,8 @@ fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
     } else {
         match detail.and_then(|d| d.policy.as_ref()) {
             None => match detail.and_then(|d| d.policy_error.as_deref()) {
-                // Named, not left loading: an older daemon without the
-                // effective-policy RPC lands here, and "loading" would wait
-                // on an answer that never comes.
+                // An older daemon without the effective-policy RPC lands here, and "loading" would
+                // wait forever.
                 Some(error) => lines.push(Line::styled(
                     format!("policy unavailable: {error}"),
                     Style::default().fg(Color::Yellow),
@@ -564,10 +515,8 @@ fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
                     "egress",
                     Style::default().add_modifier(Modifier::BOLD),
                 ));
-                // The verdict by name, from the same `boxes` helper
-                // `min session policy` prints: a default marked as one, a
-                // declared deny-all unmarked (the box chose it), never rows
-                // of blankness.
+                // A default verdict is marked as one. A declared deny-all is unmarked because the
+                // box chose it.
                 if let Some(label) = policy.egress.summary_label() {
                     lines.push(Line::raw(format!("  {label}")));
                 } else if let boxes::EffectiveEgress::Declared(egress) = &policy.egress {
@@ -584,10 +533,8 @@ fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
                                 .join(", ")
                         ))),
                     }
-                    // The denied ranges are subtractive — carved out of
-                    // what the allow fields admit — so unlike the allow
-                    // fields an unset row means "nothing denied", not
-                    // "allow-all".
+                    // Denied ranges are subtractive, so unlike the allow fields an unset row means
+                    // "nothing denied", not "allow-all".
                     match &egress.deny_subnets {
                         None => lines.push(Line::raw("  deny subnets  (none)")),
                         Some(subnets) => {
@@ -595,10 +542,8 @@ fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
                         }
                     }
                 }
-                // The credentialed-upstream lane, in the row text
-                // `min session policy` prints: shown whenever the box
-                // declared it, marked where its mode leaves it without
-                // effect. A mode not yet loaded prints the unmarked row.
+                // Marked where the mode leaves the lane without effect. A mode not yet loaded
+                // prints the unmarked row.
                 if policy.credentialed_upstream.is_some() {
                     let row = network.map_or_else(
                         || boxes::CredentialedUpstream::POLICY_ROW.to_string(),
@@ -606,10 +551,8 @@ fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
                     );
                     lines.push(Line::raw(format!("  {row}")));
                 }
-                // Ingress is an own-address surface: the switch's static
-                // forwarder is the only per-session ingress minimald applies,
-                // and a host-address box shares its host's namespace, so
-                // there is no per-session ingress policy to show for it.
+                // A host-address box shares its host's namespace, so it has no per-session ingress
+                // policy to show.
                 if network != Some(boxes::NetworkMode::HostNet) {
                     lines.push(Line::styled(
                         "ingress",
@@ -649,16 +592,12 @@ fn policy_lines(model: &Model, key: &SessionKey) -> Vec<Line<'static>> {
 fn policy_list(lines: &mut Vec<Line>, label: &str, values: &Option<Vec<String>>) {
     match values {
         None => lines.push(Line::raw(format!("  {label}  allow-all"))),
-        // Present and empty grants nothing in its dimension — the shape an
-        // absent destination list resolves to — and is spelled
-        // `(none)`, the spelling `min session policy` prints, never a blank
-        // value.
+        // Present and empty grants nothing, so spell it `(none)` instead of a blank value.
         Some(values) if values.is_empty() => lines.push(Line::raw(format!("  {label}  (none)"))),
         Some(values) => lines.push(Line::raw(format!("  {label}  {}", values.join(", ")))),
     }
 }
 
-/// The Preview section's body (its divider is drawn by [`render_detail`]).
 fn render_preview_body(model: &Model, key: &SessionKey, frame: &mut Frame, area: Rect) {
     let Some(fetch) = model.screens.get(key) else {
         frame.render_widget(
@@ -693,8 +632,6 @@ fn render_preview_body(model: &Model, key: &SessionKey, frame: &mut Frame, area:
         }
         Ok(Some(snapshot)) => {
             let text = snapshot_to_text(snapshot);
-            // If the session's terminal is taller than the pane, scroll so
-            // the session's cursor row stays visible.
             let visible_height = area.height as usize;
             let offset = match snapshot.cursor_row {
                 Some(cursor) if snapshot.rows as usize > visible_height => {
@@ -710,9 +647,7 @@ fn render_preview_body(model: &Model, key: &SessionKey, frame: &mut Frame, area:
     }
 }
 
-/// Convert a wire [`ScreenSnapshot`](minimald_rpc::ScreenSnapshot) into
-/// styled ratatui text, grouping runs of identically styled cells into one
-/// span per run.
+/// Convert a wire [`ScreenSnapshot`](minimald_rpc::ScreenSnapshot) into styled ratatui text.
 fn snapshot_to_text(snapshot: &minimald_rpc::ScreenSnapshot) -> Text<'static> {
     let lines: Vec<Line> = snapshot
         .lines
@@ -856,10 +791,6 @@ fn render_footer(model: &Model, frame: &mut Frame, area: Rect) {
                 Paragraph::new(Line::from(vec![
                     field("name", &form.name, form.field == CreateField::Name),
                     field("path", &form.path, form.field == CreateField::Path),
-                    // The picked session entry. While the entries of the
-                    // path are not read it shows `reading…`. A project with
-                    // none to offer shows `none`, and the create says why
-                    // on submit.
                     field(
                         "entry",
                         match form.entries_current() {
@@ -891,7 +822,6 @@ fn render_footer(model: &Model, frame: &mut Frame, area: Rect) {
             );
         }
         None => {
-            // Key hints flush left; the transient status line flush right.
             // An applied filter already shows its input in the sidebar's
             // `/` line, so the footer only advertises how to drop it.
             let hints = if model.filter.input.is_empty() {
@@ -968,9 +898,7 @@ mod tests {
     fn truncation_respects_a_zero_width_budget() {
         assert_eq!(truncate("abc", 0), "");
         assert_eq!(truncate("", 0), "");
-        // Width 1 has room for the ellipsis itself when the input is cut.
         assert_eq!(truncate("abc", 1), "…");
-        // pad_truncate inherits the zero-width guard instead of overflowing.
         assert_eq!(pad_truncate("abc", 0), "");
         assert_eq!(pad_truncate("", 3), "   ");
     }
@@ -1000,7 +928,6 @@ mod tests {
         };
         assert_eq!(shorten_home(&format!("{home}/src/api")), "~/src/api");
         assert_eq!(shorten_home(home), "~");
-        // A sibling that merely shares the home prefix is not under home.
         let sibling = format!("{home}-scratch/api");
         assert_eq!(shorten_home(&sibling), sibling);
     }
@@ -1053,7 +980,6 @@ mod tests {
         model
     }
 
-    /// Render just the sidebar into a `TestBackend` and return its text.
     fn draw_sidebar(model: &mut Model, width: u16, height: u16) -> String {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -1066,34 +992,22 @@ mod tests {
         format!("{}", terminal.backend())
     }
 
-    /// With more sessions than the list pane can show, rendering pushes the
-    /// scroll offset down so a bottom cursor stays in view, and resets it to
-    /// zero once the cursor returns to the top.
     #[test]
     fn render_sidebar_scrolls_to_keep_the_cursor_visible() {
         let sessions = (0..30)
             .map(|n| sess_entry(n, &format!("s{n:02}")))
             .collect();
         let mut model = sidebar_model(vec![host_view("host", false, sessions)]);
-        // Rows: one header + 30 sessions; a short pane can't show them all.
         model.cursor = model.visible_rows().len() - 1;
         let out = draw_sidebar(&mut model, 40, 16);
-        // The offset advanced (list scrolled) and never sits below the
-        // cursor's row, so the cursor is drawn.
         assert!(model.scroll > 0, "bottom cursor must scroll the list");
         assert!(model.scroll <= model.cursor);
-        // The scroll math is only correct if the selected last session is
-        // actually inside the viewport: assert its rendered marker row shows.
         assert!(out.contains("▸ s29"), "bottom cursor not in view:\n{out}");
-        // Back at the top, the offset resets.
         model.cursor = 0;
         draw_sidebar(&mut model, 40, 16);
         assert_eq!(model.scroll, 0);
     }
 
-    /// While the `/` filter is being edited, its line shows the typed text
-    /// followed by the cursor bar; a dimmed line without the bar means "not
-    /// editing", so the bar is the observable edit state.
     #[test]
     fn render_sidebar_shows_the_filter_edit_cursor_while_editing() {
         let mut model = sidebar_model(vec![host_view("host", false, vec![sess_entry(1, "api")])]);
@@ -1103,8 +1017,6 @@ mod tests {
         assert!(out.contains("web▏"), "filter edit cursor missing:\n{out}");
     }
 
-    /// A collapsed host renders its `▸` arrow and drops its session rows
-    /// from the sidebar entirely.
     #[test]
     fn render_sidebar_collapses_a_host_hiding_its_sessions() {
         let mut model = sidebar_model(vec![host_view(
@@ -1120,9 +1032,6 @@ mod tests {
         );
     }
 
-    /// A refused provider's row says so beside its daemon's build, and with
-    /// the cursor on that row the detail pane shows the refusal, while the
-    /// other provider keeps its sessions.
     #[test]
     fn a_refused_provider_shows_its_refusal_in_its_row_and_the_pane() {
         let mut vm = host_view("vm", false, Vec::new());
@@ -1161,9 +1070,6 @@ mod tests {
         );
     }
 
-    /// A long version is cut, never the `refused` label, and a version
-    /// that fits shows whole. A daemon that gave no version shows the label
-    /// alone.
     #[test]
     fn refused_status_keeps_its_label() {
         assert_eq!(refused_status("0.0.1", 19), "v0.0.1 refused");
@@ -1175,7 +1081,6 @@ mod tests {
         assert_eq!(refused_status("0.5.0", 8), "refused");
     }
 
-    /// The Policy pane's text for one session with this mode and policy.
     fn policy_text(network: boxes::NetworkMode, policy: boxes::BoxPolicy) -> String {
         let key = SessionKey {
             host: "host".to_string(),
@@ -1237,10 +1142,6 @@ mod tests {
             .join("\n")
     }
 
-    /// NET-074: a destination list resolved to present and empty is spelled
-    /// `(none)` in the pane, as `min session policy` spells it, never left
-    /// blank — a names-only box shows its names and no subnet reach, a
-    /// subnets-only box the reverse.
     #[test]
     fn policy_pane_spells_a_resolved_empty_list_as_none() {
         let pane = |allow_subnets: Vec<&str>, allow_dns_hosts: Vec<&str>| {
@@ -1273,10 +1174,6 @@ mod tests {
         );
     }
 
-    /// NET-134: the pane shows a declared credentialed-upstream lane in the
-    /// same row text `min session policy` prints — unmarked on an
-    /// own-address box, marked as not in effect on a host-address one —
-    /// and prints no row for a box that declared no lane.
     #[test]
     fn policy_pane_shows_the_credentialed_upstream_lane_when_declared() {
         let laned = boxes::BoxPolicy {

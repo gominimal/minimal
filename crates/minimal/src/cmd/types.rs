@@ -1,15 +1,7 @@
-//! `min type list` and `min type show <name>`: the box types a project can
-//! use, and the defaults and constraints of one of them.
+//! `min type list` and `min type show <name>`: the box types a project can use.
 //!
-//! BCLI-019: the list holds the six built-in types and each type of the
-//! project's `[box_types]`, each with its source. BCLI-020: the show names,
-//! for every default and constraint, the type that sets it and that type's
-//! source. A type is named as the expansion report names the type that
-//! supplies a value: by its plain name.
-//!
-//! The values come from `mfile::box_types`, the same data the expansion
-//! folds. A built-in type carries the defaults and constraints that data
-//! gives it, so this command and the expansion cannot disagree.
+//! The values come from `mfile::box_types`, the same data the expansion folds, so this command and
+//! the expansion cannot disagree.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,20 +15,16 @@ use crate::{GlobalArgs, TypeListArgs, TypeOutputFormat, TypeShowArgs};
 use super::box_audit::printable;
 use super::output::{ObjectType, OutputMode, Rendered, write_object, write_objects};
 
-/// Where a type comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TypeSource {
-    /// One of the built-in types.
     Builtin,
-    /// A `[box_types.<name>]` table of the project's `minimal.toml`.
     Project,
-    /// An organization's type. Reserved: no type carries it yet.
+    /// Reserved: no type carries it yet.
     Org,
 }
 
 impl TypeSource {
-    /// The source as the text form and `-o json` spell it.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -53,7 +41,6 @@ impl std::fmt::Display for TypeSource {
     }
 }
 
-/// The source of the type named `name`, in `types`.
 fn source_of(name: &str) -> TypeSource {
     if builtin(name).is_some() {
         TypeSource::Builtin
@@ -62,23 +49,15 @@ fn source_of(name: &str) -> TypeSource {
     }
 }
 
-/// One row of `min type list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TypeRow {
-    /// The type's name.
     pub name: String,
-    /// Where the type comes from.
     pub source: TypeSource,
-    /// The type a project type extends. `None` for a built-in type.
     pub extends: Option<String>,
-    /// The built-in type at the end of the type's `extends` chain.
     pub root: String,
 }
 
-/// The rows of `min type list`: the built-in types that this release
-/// creates boxes of (`EXPANDABLE_ROOTS`), in their fixed order, then the
-/// project types by name. The other built-in types are not supported yet,
-/// so the list does not show them.
+/// Lists only the built-in types in `EXPANDABLE_ROOTS`, the ones this release creates boxes of.
 #[must_use]
 pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     let mut rows: Vec<TypeRow> = mfile::expand::EXPANDABLE_ROOTS
@@ -102,13 +81,6 @@ pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     rows
 }
 
-/// Write the rows of `min type list` as a table (gominimal/minimal#4006):
-/// `NAME` and `FROM`, each column as wide as its widest cell. A built-in
-/// type is `built in`. A type a project or an org defines says so, with
-/// the type it extends.
-///
-/// # Errors
-/// The writer's error.
 pub fn write_type_list(out: &mut dyn Write, rows: &[TypeRow]) -> std::io::Result<()> {
     let cells: Vec<(String, String)> = rows
         .iter()
@@ -128,8 +100,6 @@ pub fn write_type_list(out: &mut dyn Write, rows: &[TypeRow]) -> std::io::Result
     Ok(())
 }
 
-/// The FROM cell of a type: `built in`, or `project, extends <type>` for
-/// a type `minimal.toml` defines. `-o` keeps [`TypeSource::as_str`].
 fn from_words(row: &TypeRow) -> String {
     let source = match row.source {
         TypeSource::Builtin => return "built in".to_owned(),
@@ -150,42 +120,25 @@ impl Rendered for TypeRow {
     }
 }
 
-/// One value of a type's defaults or constraints, with the type that sets
-/// it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TypeValue {
-    /// The setting, as a dotted key (`io.exec_enabled`).
     pub key: String,
-    /// The value, as TOML writes it inline.
     pub value: String,
-    /// The type whose table sets the value.
     pub set_by: String,
-    /// The source of that type.
     pub source: TypeSource,
 }
 
-/// What `min type show <name>` renders.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TypeDetail {
-    /// The type's name.
     pub name: String,
-    /// Where the type comes from.
     pub source: TypeSource,
-    /// The type a project type extends. `None` for a built-in type.
     pub extends: Option<String>,
-    /// The built-in type at the end of the type's `extends` chain.
     pub root: String,
-    /// Every type of the `extends` chain, the built-in type first and this
-    /// type last. A type that sets no value is in it too.
     pub chain: Vec<String>,
-    /// The defaults of every type of the chain, the built-in type first and
-    /// this type last.
     pub defaults: Vec<TypeValue>,
-    /// The constraints of every type of the chain, in the same order.
     pub constraints: Vec<TypeValue>,
 }
 
-/// Flatten `table` into dotted keys, each with its value inline.
 fn flatten(prefix: &str, table: &toml::Table, into: &mut Vec<(String, String)>) {
     for (key, value) in table {
         let dotted = if prefix.is_empty() {
@@ -200,7 +153,6 @@ fn flatten(prefix: &str, table: &toml::Table, into: &mut Vec<(String, String)>) 
     }
 }
 
-/// The values of each `(type, table)` of a chain, in chain order.
 fn chain_values(chain: &[(String, toml::Table)]) -> Vec<TypeValue> {
     let mut values = Vec::new();
     for (set_by, table) in chain {
@@ -216,7 +168,6 @@ fn chain_values(chain: &[(String, toml::Table)]) -> Vec<TypeValue> {
     values
 }
 
-/// The detail of a resolved type.
 #[must_use]
 pub fn type_detail(types: &BoxTypes, resolved: &ResolvedType) -> TypeDetail {
     TypeDetail {
@@ -283,34 +234,23 @@ impl Rendered for TypeDetail {
     }
 }
 
-/// Why the project's box types do not load.
 #[derive(Debug)]
 pub enum BoxTypesCause {
-    /// The `minimal.toml` does not load.
     Load(mfile::Error),
-    /// The `minimal.toml` at `path` is not valid TOML.
     Parse {
-        /// The file.
         path: PathBuf,
-        /// The parser's error.
         error: toml::de::Error,
     },
-    /// A type of `[box_types]` does not resolve.
     Resolve(BoxTypeError),
 }
 
-/// `min type list` or `min type show` cannot read the project's box types.
-/// The command exits 3, the exit code of an invalid project file.
 #[derive(Debug)]
 pub struct BoxTypesInvalid {
-    /// What the command was doing, as the message says it.
     pub doing: &'static str,
-    /// Why the types do not load.
     pub cause: BoxTypesCause,
 }
 
 impl BoxTypesInvalid {
-    /// The exit code of the refusal.
     pub const EXIT_CODE: u8 = 3;
 }
 
@@ -337,18 +277,13 @@ impl std::fmt::Display for BoxTypesInvalid {
 
 impl std::error::Error for BoxTypesInvalid {}
 
-/// `min type show <name>` of a name that is no box type. The command exits
-/// 4, the exit code of a thing that is not found.
 #[derive(Debug)]
 pub struct BoxTypeNotFound {
-    /// The name the user gave.
     pub name: String,
 }
 
 impl BoxTypeNotFound {
-    /// The exit code of the refusal.
     pub const EXIT_CODE: u8 = 4;
-    /// The next step, for the `hint` of the machine-mode error object.
     pub const HINT: &'static str = "run `min type list` to see the box types";
 }
 
@@ -364,23 +299,18 @@ impl std::fmt::Display for BoxTypeNotFound {
 
 impl std::error::Error for BoxTypeNotFound {}
 
-/// `min type show` named a built-in type that this release does not create
-/// a box of: `agent`, `service`, `build` or `container-build`.
 #[derive(Debug)]
 pub struct BoxTypeUnsupported {
-    /// The built-in type the user named.
     pub name: String,
 }
 
 impl BoxTypeUnsupported {
-    /// The exit code of the refusal: 3, as for an entry of that type.
     pub const EXIT_CODE: u8 = 3;
 }
 
 impl std::fmt::Display for BoxTypeUnsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.name == "build" {
-            // A build box is min's to make, as the BOX-063 entry refusal says.
             return f.write_str(
                 "min makes a box of type `build` for each package build, and never from an \
                  entry in minimal.toml. Run `min type list` to see the box types.",
@@ -413,8 +343,7 @@ fn stamped<T: Rendered>(body: &T) -> Stamped<'_, T> {
     }
 }
 
-/// The TOML form of `min type list`: one `[[types]]` table for each type,
-/// because a TOML document cannot be an array.
+/// A TOML document cannot be an array, so each type is a `[[types]]` table.
 #[derive(Serialize)]
 struct TypeListDoc<'a> {
     types: Vec<Stamped<'a, TypeRow>>,
@@ -441,8 +370,7 @@ fn yaml_quote(text: &str) -> String {
     quoted
 }
 
-/// A mapping key, plain where YAML reads it as the same string, and
-/// quoted otherwise.
+/// Quotes a key that YAML would not read back as the same string, such as `yes` or `on`.
 fn yaml_key(key: &str) -> String {
     let plain = key
         .chars()
@@ -465,7 +393,6 @@ fn yaml_key(key: &str) -> String {
 /// A YAML node, built from an ordered TOML document so the keys keep the
 /// order of the object's fields.
 enum YamlNode {
-    /// A value on one line, already written as YAML.
     Scalar(String),
     Map(Vec<(String, YamlNode)>),
     Seq(Vec<YamlNode>),
@@ -519,7 +446,6 @@ fn yaml_from_item(item: &toml_edit::Item) -> YamlNode {
 }
 
 impl YamlNode {
-    /// The node on one line: a scalar, or an empty map or sequence.
     fn inline(&self) -> Option<String> {
         match self {
             Self::Scalar(s) => Some(s.clone()),
@@ -529,7 +455,6 @@ impl YamlNode {
         }
     }
 
-    /// Write the node as a block, each line at `indent`.
     fn block(&self, out: &mut String, indent: usize) {
         if let Some(inline) = self.inline() {
             out.push_str(&" ".repeat(indent));
@@ -557,7 +482,6 @@ impl YamlNode {
                 for item in items {
                     out.push_str(&" ".repeat(indent));
                     out.push_str("- ");
-                    // The item's first line goes on the line of its dash.
                     let mut nested = String::new();
                     item.block(&mut nested, indent + 2);
                     out.push_str(nested.get(indent + 2..).unwrap_or_default());
@@ -568,8 +492,6 @@ impl YamlNode {
     }
 }
 
-/// `value` as a YAML document, its keys in the order of its fields. With
-/// `key`, the document is the value under that key.
 fn yaml_document<T: Serialize>(value: &T, key: Option<&str>) -> std::io::Result<String> {
     let text = toml::to_string(value).map_err(std::io::Error::other)?;
     let doc: toml_edit::DocumentMut = text.parse().map_err(std::io::Error::other)?;
@@ -584,12 +506,6 @@ fn yaml_document<T: Serialize>(value: &T, key: Option<&str>) -> std::io::Result<
     Ok(out)
 }
 
-/// Write the rows of `min type list` in `format`: a JSON array, a YAML
-/// sequence, or a TOML `[[types]]` table for each row. Each row is a
-/// `min/v1/type` object.
-///
-/// # Errors
-/// The writer's error, or a row that does not encode.
 pub fn write_type_rows_as(
     out: &mut dyn Write,
     format: TypeOutputFormat,
@@ -613,11 +529,6 @@ pub fn write_type_rows_as(
     }
 }
 
-/// Write the detail of `min type show` in `format`, as one `min/v1/type`
-/// object.
-///
-/// # Errors
-/// The writer's error, or a detail that does not encode.
 pub fn write_type_detail_as(
     out: &mut dyn Write,
     format: TypeOutputFormat,
@@ -633,11 +544,8 @@ pub fn write_type_detail_as(
     }
 }
 
-/// The directory the commands look for the project in, and whether the
-/// search walks up from it. `--repo-dir` names the project root, as
-/// `min init` reads it, so the search stays there. Without it the search
-/// walks up from `cwd`, which must be absolute: `Path::parent` of a
-/// relative `.` never reaches the real parent directory.
+/// `Path::parent` of a relative `.` never reaches the real parent directory, so `cwd` must be
+/// absolute.
 fn project_dir(global: &GlobalArgs, cwd: &Path) -> (PathBuf, bool) {
     match &global.repo_dir {
         Some(dir) => (dir.clone(), false),
@@ -645,18 +553,10 @@ fn project_dir(global: &GlobalArgs, cwd: &Path) -> (PathBuf, bool) {
     }
 }
 
-/// The current directory, absolute, for the upward search.
 fn current_dir() -> anyhow::Result<PathBuf> {
     std::env::current_dir().context("reading the current directory")
 }
 
-/// The box types of the project in `dir`, or only the built-in types when
-/// no `minimal.toml` is found there, or above it when `search_ancestors`.
-///
-/// # Errors
-/// [`BoxTypesInvalid`] for a `minimal.toml` that does not load, is not
-/// valid TOML, or whose `[box_types]` does not resolve. `doing` names the
-/// command in the message.
 pub fn load_types(
     dir: &std::path::Path,
     search_ancestors: bool,
@@ -706,10 +606,6 @@ pub fn load_types(
     Ok(types)
 }
 
-/// `min type list`.
-///
-/// # Errors
-/// As [`load_types`], or the writer's error.
 pub fn cmd_type_list(
     global: &GlobalArgs,
     args: &TypeListArgs,
@@ -718,11 +614,6 @@ pub fn cmd_type_list(
     cmd_type_list_in(global, &current_dir()?, args, out, &mut std::io::stderr())
 }
 
-/// `min type list`, run in the absolute directory `cwd`, with its hint
-/// written to `err`.
-///
-/// # Errors
-/// As [`cmd_type_list`].
 pub fn cmd_type_list_in(
     global: &GlobalArgs,
     cwd: &Path,
@@ -749,9 +640,8 @@ pub fn cmd_type_list_in(
     Ok(())
 }
 
-/// Whether a `minimal.toml` is found in `dir`, or above it when
-/// `search_ancestors`. A file that does not load counts as found:
-/// [`load_types`] refuses it before this is asked.
+/// A file that does not load counts as found, because [`load_types`] refuses it before this is
+/// asked.
 fn project_file_found(dir: &Path, search_ancestors: bool) -> bool {
     let loaded = if search_ancestors {
         mfile::File::from_dir_recursive(dir)
@@ -761,11 +651,6 @@ fn project_file_found(dir: &Path, search_ancestors: bool) -> bool {
     !matches!(loaded, Err(mfile::Error::NotFound))
 }
 
-/// The line `min type list` prints on stderr, after its table, when the
-/// list is outside a project (`in_project` false): only the built-in types
-/// are listed, and how to start a project. How to
-/// define a type is in `min type list --help`, not printed on every
-/// run (Karl's proposal). `None` inside a project.
 #[must_use]
 pub fn no_project_types_hint(in_project: bool) -> Option<&'static str> {
     if !in_project {
@@ -777,11 +662,6 @@ pub fn no_project_types_hint(in_project: bool) -> Option<&'static str> {
     None
 }
 
-/// `min type show <name>`.
-///
-/// # Errors
-/// As [`load_types`], [`BoxTypeNotFound`] for a name that is no type, or
-/// the writer's error.
 pub fn cmd_type_show(
     global: &GlobalArgs,
     args: &TypeShowArgs,
@@ -790,18 +670,14 @@ pub fn cmd_type_show(
     cmd_type_show_in(global, &current_dir()?, args, out)
 }
 
-/// `min type show <name>`, run in the absolute directory `cwd`.
-///
-/// # Errors
-/// As [`cmd_type_show`].
 pub fn cmd_type_show_in(
     global: &GlobalArgs,
     cwd: &Path,
     args: &TypeShowArgs,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    // BOX-063: a built-in type this release creates no box of is refused
-    // before the project is read, so the refusal does not depend on it.
+    // A built-in type this release creates no box of is refused before the project is read, so the
+    // refusal does not depend on it.
     if builtin(&args.name).is_some_and(|root| !mfile::expand::is_expandable_root(root)) {
         return Err(BoxTypeUnsupported {
             name: args.name.clone(),
@@ -833,8 +709,6 @@ pub fn cmd_type_show_in(
 mod tests {
     use super::*;
 
-    /// gominimal/minimal#4006: `min type list -o json`, byte for byte, for
-    /// the built-in types and one project type.
     #[test]
     fn json_output_fixture_type_list() {
         let mut rows = type_rows(&BoxTypes::default());
@@ -849,9 +723,6 @@ mod tests {
         crate::cmd::output::json_fixtures::assert_fixture("type-list.json", &out);
     }
 
-    /// gominimal/minimal#4006: the table names a built-in type `built in`,
-    /// a project type with the type it extends, and widens the NAME column
-    /// to its widest cell.
     #[test]
     fn type_list_table_is_aligned() {
         let rows = vec![

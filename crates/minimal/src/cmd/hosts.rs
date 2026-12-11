@@ -1,17 +1,7 @@
-//! `min host list|show` and `min provider list [--all]`: the local hosts
-//! and the well-known local providers they belong to.
-//!
-//! For `local` and `local-minvmd`, `min` is the provider. It walks the
-//! per-host state directories under `<minimal_dir>/providers/` and reads
-//! each host over that host's own socket. No daemon serves these lists.
-//!
-//! BCLI-046: the providers are `local`, `local-minvmd` and `local-box`, and
-//! a host is named after its daemon instance: `local0..N` for the native
-//! daemons (state directory `local-minimald<N>`), `local-minvmd0..N` for the
-//! VM host daemons.
-//!
-//! BCLI-049: `min host stop <host>` stops each running box on the host,
-//! then its daemon, and its VM on a VM host.
+//! `min host list|show|stop` and `min provider list`: the local hosts and the well-known local
+//! providers. The hosts are read from the state directories under `<minimal_dir>/providers/`,
+//! each over its own socket. A host is named after its daemon instance: `local<N>` for state
+//! directory `local-minimald<N>`, and `local-minvmd<N>`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,16 +12,12 @@ use super::output::{self, ObjectType, OutputMode, Rendered};
 use crate::client;
 use crate::{GlobalArgs, HostListArgs, HostShowArgs, HostStopArgs, Provider, ProviderListArgs};
 
-/// The hint `--provider local-minimald` prints on stderr after the command
-/// ends.
 pub const PROVIDER_ALIAS_HINT: &str = "local-minimald is now called local.";
 
 /// The environment variable a box sets for the processes in it. Its presence
 /// is what makes the `local-box` provider present.
 const IN_BOX_ENV: &str = "MINIMAL_SESSION_NAME";
 
-/// Read `--provider local-minimald` as `local`. Returns the hint
-/// to print once the command ends, when the old name was used.
 pub fn read_provider_alias(global: &mut GlobalArgs) -> Option<&'static str> {
     if global.provider == Some(Provider::LocalMinimald) {
         tracing::debug!("--provider local-minimald read as local");
@@ -42,16 +28,13 @@ pub fn read_provider_alias(global: &mut GlobalArgs) -> Option<&'static str> {
     }
 }
 
-/// The environment variable that names the provider for a `min` command
-/// with no `--provider`. It wins over the `provider` key of `config.toml`.
+/// It wins over the `provider` key of `config.toml`.
 pub const PROVIDER_ENV: &str = "MIN_PROVIDER";
 
-/// The device the Linux VM provider drives.
 const KVM_DEVICE: &str = "/dev/kvm";
 
-/// Open [`KVM_DEVICE`] for reading and writing, as a VM boot does. `Ok` is
-/// the test of whether this user may open KVM: a user outside the `kvm`
-/// group gets a permission error from a device that exists.
+/// Opens [`KVM_DEVICE`] as a VM boot does. A user outside the `kvm` group gets a permission
+/// error from a device that exists.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_kvm_device() -> std::io::Result<()> {
     std::fs::OpenOptions::new()
@@ -72,10 +55,8 @@ const KVM_API_VERSION: i32 = 12;
 #[cfg(target_os = "linux")]
 nix::ioctl_write_int_bad!(kvm_get_api_version, nix::request_code_none!(0xAE, 0x00));
 
-/// Whether the KVM device at `path` runs VMs for this user: it opens for
-/// reading and writing, and answers `KVM_GET_API_VERSION` with
-/// [`KVM_API_VERSION`]. A device that opens but refuses the call, as in a
-/// container that was given the device node and denied its use, does not.
+/// A device that opens but refuses `KVM_GET_API_VERSION`, as in a container that was given the
+/// device node and denied its use, is not usable.
 #[cfg(target_os = "linux")]
 pub(crate) fn kvm_usable_at(path: &Path) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -97,28 +78,24 @@ pub(crate) fn kvm_usable_at(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Whether the VM provider's device runs VMs for this user
-/// ([`kvm_usable_at`] over [`KVM_DEVICE`]).
 #[cfg(target_os = "linux")]
 fn kvm_usable() -> std::io::Result<()> {
     kvm_usable_at(Path::new(KVM_DEVICE))
 }
 
-/// No KVM outside Linux, where the default is never resolved.
 #[cfg(not(target_os = "linux"))]
 fn kvm_usable() -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-/// How a command with no `--provider` came to its provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefaultProvider {
     /// `MIN_PROVIDER` or the `provider` key of `config.toml` named it.
     Named(Provider),
     /// Neither named one, and `/dev/kvm` runs VMs: the VM provider.
     VmByKvm,
-    /// Neither named one, and `/dev/kvm` runs no VMs: the native provider,
-    /// with `provider` left unset as before.
+    /// Neither named one, and `/dev/kvm` runs no VMs: the native provider, with `provider`
+    /// left unset.
     Native,
 }
 
@@ -137,23 +114,10 @@ impl DefaultProvider {
 /// named it.
 static VM_CHOSEN_BY_KVM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether this process's provider is the VM provider only because
-/// `/dev/kvm` runs VMs ([`resolve_default_provider`]).
 pub fn vm_chosen_by_kvm() -> bool {
     VM_CHOSEN_BY_KVM.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Choose the provider for a command that has no `--provider`, on Linux.
-/// `MIN_PROVIDER` decides first, then the `provider` key of the user's
-/// `config.toml`. With neither, the VM provider is the default where
-/// `/dev/kvm` runs VMs for this user, and the native provider otherwise,
-/// which leaves `provider` unset as before. macOS has one provider, so
-/// nothing changes there.
-///
-/// # Errors
-///
-/// A `MIN_PROVIDER` or `provider` value that names no provider, or a
-/// `config.toml` that is not read or does not parse.
 pub fn resolve_default_provider(global: &mut GlobalArgs) -> anyhow::Result<()> {
     if global.provider.is_some() || !cfg!(target_os = "linux") {
         return Ok(());
@@ -173,10 +137,7 @@ pub fn resolve_default_provider(global: &mut GlobalArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// [`resolve_default_provider`] over its inputs: the environment
-/// variable's value, a reader of the `provider` key of the config file at
-/// `path`, and whether `/dev/kvm` runs VMs. Each later input is read only
-/// when the earlier ones name nothing.
+/// Each later input is read only when the earlier ones name nothing.
 pub(crate) fn default_provider_over(
     env: Option<String>,
     config: impl FnOnce() -> anyhow::Result<Option<String>>,
@@ -213,24 +174,16 @@ pub(crate) fn default_provider_over(
     }
 }
 
-/// What a command prints on stderr after it ends, when the VM provider is
-/// its provider only because `/dev/kvm` runs VMs and the native provider
-/// still has boxes or a running daemon ([`native_boxes_notice`]).
 pub const NATIVE_BOXES_NOTICE: &str = "note: min uses the VM provider by default because \
      /dev/kvm opens for you. The native provider still has boxes or a running daemon, which \
      this command did not reach. To list them, run min --provider local ls. To keep using the \
      native provider, set MIN_PROVIDER=local or put provider = \"local\" in config.toml.";
 
-/// [`NATIVE_BOXES_NOTICE`] when it applies to this process: the VM provider
-/// came from the `/dev/kvm` probe, and the native provider of `minimal_dir`
-/// has boxes or a running daemon.
 pub fn native_boxes_notice(minimal_dir: Option<&Path>) -> Option<&'static str> {
     (vm_chosen_by_kvm() && native_provider_in_use(minimal_dir)).then_some(NATIVE_BOXES_NOTICE)
 }
 
-/// Whether the native provider of `minimal_dir` has boxes or a running
-/// daemon: its box index lists a box, or its daemon's socket answers. It
-/// reads one file and makes one connect, and starts nothing.
+/// It reads one file and makes one connect, and starts nothing.
 fn native_provider_in_use(minimal_dir: Option<&Path>) -> bool {
     let base = match minimal_dir {
         Some(dir) => std::path::absolute(dir).ok(),
@@ -244,8 +197,6 @@ fn native_provider_in_use(minimal_dir: Option<&Path>) -> bool {
     has_boxes || crate::autospawn::is_daemon_running(false, minimal_dir).unwrap_or(false)
 }
 
-/// Whether the native daemon's box index (`sessions/index.json`) lists a
-/// box. An index that does not parse lists none.
 fn box_index_lists_a_box(bytes: &[u8]) -> bool {
     serde_json_lenient::from_slice::<serde_json_lenient::Value>(bytes)
         .ok()
@@ -258,29 +209,24 @@ fn box_index_lists_a_box(bytes: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// The provider `value` names, as `--provider` reads it.
 fn parse_provider(value: &str) -> Option<Provider> {
     <Provider as clap::ValueEnum>::from_str(value, false).ok()
 }
 
-/// The alias hint of a run that failed. The error path prints it, so a
-/// machine output mode carries it in the error object's `hint` field and
-/// prints no separate line.
+/// The alias hint of a failed run. The error path prints it, so a machine output mode carries it
+/// in the error object's `hint` field and prints no separate line.
 static FAILED_RUN_ALIAS_HINT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-/// Hand the alias hint to the error path of a run that failed.
 pub fn defer_alias_hint_to_failure(hint: &'static str) {
     // A second set in one process keeps the first hint, which is the same.
     let _ = FAILED_RUN_ALIAS_HINT.set(hint);
 }
 
-/// The alias hint the error path prints for a failed run, if any.
 #[must_use]
 pub fn failed_run_alias_hint() -> Option<&'static str> {
     FAILED_RUN_ALIAS_HINT.get().copied()
 }
 
-/// A well-known local provider: one per local deployment style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LocalProvider {
     /// The native daemons on this machine.
@@ -292,10 +238,8 @@ pub enum LocalProvider {
 }
 
 impl LocalProvider {
-    /// Every well-known local provider.
     pub const ALL: [Self; 3] = [Self::Local, Self::LocalMinvmd, Self::LocalBox];
 
-    /// The provider's name, as `--provider` and the listings spell it.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -306,13 +250,11 @@ impl LocalProvider {
     }
 }
 
-/// One local host: a daemon instance with a state directory on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalHost {
     /// The host's name: `local<N>`, `local-minvmd<N>`, or
     /// `<vm>.local-minvmd<N>` for a named VM.
     pub name: String,
-    /// The provider the host belongs to.
     pub provider: LocalProvider,
     /// The daemon instance number. A named VM has the number of the VM host
     /// directory it nests in.
@@ -320,7 +262,6 @@ pub struct LocalHost {
     /// The VM name, for a named VM at `local-minvmd<N>/<vm>`. `None` for
     /// the host that the instance directory itself holds.
     pub vm: Option<String>,
-    /// The host's state directory.
     pub dir: PathBuf,
     /// Why the named VMs in this VM host directory were not read, when its
     /// directory could not be listed. `None` when they were read, or when
@@ -329,15 +270,12 @@ pub struct LocalHost {
 }
 
 impl LocalHost {
-    /// The host-side socket `min` connects to.
     #[must_use]
     pub fn socket(&self) -> PathBuf {
         self.dir.join(paths::SSH_SOCK_FILE)
     }
 }
 
-/// The host for a `providers/<dir>` name, or `None` when the name is not a
-/// local daemon instance.
 #[must_use]
 pub fn host_for_dir_name(dir_name: &str) -> Option<(LocalProvider, u32, String)> {
     let parse = |rest: &str| -> Option<u32> {
@@ -360,7 +298,6 @@ pub fn host_for_dir_name(dir_name: &str) -> Option<(LocalProvider, u32, String)>
     None
 }
 
-/// The `providers` directory under the state directory `min` resolves.
 fn providers_dir(minimal_dir: Option<&Path>) -> std::io::Result<PathBuf> {
     let base = match minimal_dir {
         Some(dir) => std::path::absolute(dir)?,
@@ -372,12 +309,6 @@ fn providers_dir(minimal_dir: Option<&Path>) -> std::io::Result<PathBuf> {
     Ok(base.join("providers"))
 }
 
-/// Every local host with a state directory on this machine, in provider
-/// order, then instance order.
-///
-/// # Errors
-///
-/// The state directory cannot be read.
 pub fn local_hosts(minimal_dir: Option<&Path>) -> std::io::Result<Vec<LocalHost>> {
     let dir = providers_dir(minimal_dir)?;
     let entries = match std::fs::read_dir(&dir) {
@@ -425,10 +356,8 @@ pub fn local_hosts(minimal_dir: Option<&Path>) -> std::io::Result<Vec<LocalHost>
     Ok(hosts)
 }
 
-/// The named VMs in one VM host directory: each subdirectory whose name is
-/// a valid VM name. Each named VM is its own minvmd, with its own socket.
-/// The default VM is the host directory itself, so a `default` subdirectory
-/// is no VM.
+/// Each named VM is its own minvmd, with its own socket. The default VM is the host directory
+/// itself, so a `default` subdirectory is no VM.
 fn named_vms(host_dir: &Path, instance: u32) -> std::io::Result<Vec<LocalHost>> {
     let mut vms = Vec::new();
     for entry in std::fs::read_dir(host_dir)? {
@@ -442,9 +371,8 @@ fn named_vms(host_dir: &Path, instance: u32) -> std::io::Result<Vec<LocalHost>> 
         if vm == paths::DEFAULT_VM_NAME || paths::validate_vm_name(&vm).is_err() {
             continue;
         }
-        // The VM host daemon keeps its admission audit log in `audit` in
-        // the same directory. That directory holds no VM: a VM's directory
-        // holds its socket or its lock (gominimal/minimal#4006).
+        // The VM host daemon keeps its admission audit log in `audit` in the same directory.
+        // That directory holds no VM: a VM's directory holds its socket or its lock.
         if vm == HOST_AUDIT_DIR
             && !entry.path().join(paths::SSH_SOCK_FILE).exists()
             && !entry.path().join(paths::MINVMD_LOCK_FILE).exists()
@@ -468,13 +396,9 @@ fn named_vms(host_dir: &Path, instance: u32) -> std::io::Result<Vec<LocalHost>> 
     Ok(vms)
 }
 
-/// The directory a VM host daemon keeps its admission audit log in, beside
-/// its sockets (`minvmd`'s `audit/box-admissions.log`).
+/// The directory a VM host daemon keeps its admission audit log in, beside its sockets.
 const HOST_AUDIT_DIR: &str = "audit";
 
-/// One line for each VM host whose named VMs were not read: the host, the
-/// directory that could not be read, and why. `min host list` prints them
-/// after its table, and `min host show` after its refusal.
 #[must_use]
 pub fn unread_vm_notes(hosts: &[LocalHost]) -> Vec<String> {
     hosts
@@ -490,13 +414,10 @@ pub fn unread_vm_notes(hosts: &[LocalHost]) -> Vec<String> {
         .collect()
 }
 
-/// Whether a host's daemon answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostState {
-    /// The daemon answered on its socket.
     Running,
-    /// Nothing answers on the socket.
     Stopped,
     /// Something is at the socket, but it did not answer.
     Unreachable,
@@ -512,8 +433,6 @@ impl HostState {
     }
 }
 
-/// Read a host's state and, when it runs, its daemon version. One connect
-/// attempt and one `GetVersion`, both under [`client::PROBE_TIMEOUT`].
 pub async fn probe_host(host: &LocalHost) -> (HostState, Option<String>) {
     let sock = host.socket();
     let probe = async {
@@ -541,7 +460,6 @@ pub async fn probe_host(host: &LocalHost) -> (HostState, Option<String>) {
     }
 }
 
-/// One row of `min host list`.
 #[derive(Debug, Serialize)]
 pub struct HostRow {
     pub name: String,
@@ -556,25 +474,10 @@ impl Rendered for HostRow {
     }
 }
 
-/// Writes `rows` as the `min host list` table, in plain words: see
-/// [`write_host_table_in`].
-///
-/// # Errors
-///
-/// `out` fails.
 pub fn write_host_table(out: &mut dyn Write, rows: &[HostRow]) -> std::io::Result<()> {
     write_host_table_in(out, rows, crate::human_output::Style::plain())
 }
 
-/// Writes `rows` as the `min host list` table: `HOST`, `PROVIDER` and
-/// `STATE`, each column as wide as its widest cell, so a long host name
-/// never pushes a row out of line (gominimal/minimal#4006). In `style`, a
-/// running host is `● running` in green, and a stopped one `○ stopped`,
-/// dim.
-///
-/// # Errors
-///
-/// `out` fails.
 pub fn write_host_table_in(
     out: &mut dyn Write,
     rows: &[HostRow],
@@ -620,7 +523,6 @@ pub fn write_host_table_in(
     Ok(())
 }
 
-/// `min host show <host>`.
 #[derive(Debug, Serialize)]
 pub struct HostDetail {
     pub name: String,
@@ -628,11 +530,8 @@ pub struct HostDetail {
     pub state: HostState,
     pub socket: PathBuf,
     pub daemon_version: Option<String>,
-    /// The port the host's daemon reports its hostname proxy on, the one its
-    /// boxes dial, as `hostname_proxy_port` in `-o json`.
-    /// `None` when the daemon is not running or
-    /// reports none, and `null` then in the JSON. The text form leaves it
-    /// out: `min ls` shows the proxy.
+    /// The port the host's daemon reports its hostname proxy on, the one its boxes dial.
+    /// `None` when the daemon is not running or reports none. The text form leaves it out.
     pub hostname_proxy_port: Option<u16>,
 }
 
@@ -651,7 +550,6 @@ impl Rendered for HostDetail {
     }
 }
 
-/// One row of `min provider list`.
 #[derive(Debug, Serialize)]
 pub struct ProviderRow {
     pub name: &'static str,
@@ -670,11 +568,6 @@ impl Rendered for ProviderRow {
     }
 }
 
-/// `min host list`: each local host with its name, provider and state.
-///
-/// # Errors
-///
-/// The state directory cannot be read, or `out` fails.
 pub async fn cmd_host_list(
     global: &GlobalArgs,
     args: &HostListArgs,
@@ -713,13 +606,6 @@ pub async fn cmd_host_list(
     Ok(())
 }
 
-/// `min host show <host>`: the host's state, its host-side socket and its
-/// daemon version.
-///
-/// # Errors
-///
-/// No local host has that name, the state directory cannot be read, or
-/// `out` fails.
 pub async fn cmd_host_show(
     global: &GlobalArgs,
     args: &HostShowArgs,
@@ -759,9 +645,6 @@ pub async fn cmd_host_show(
     Ok(())
 }
 
-/// What `min host show` reads from a running host beside its state, the
-/// way `min ls -o wide` reads it: the daemon's listing and, on a VM host,
-/// the VM host daemon's answerer status.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct HostFacts {
     /// The daemon's listing, `None` when it did not answer in time.
@@ -793,10 +676,6 @@ async fn host_facts(host: &LocalHost) -> HostFacts {
     HostFacts { listing, answerer }
 }
 
-/// Where a host answers box names, and where its hostname proxy serves or
-/// why it does not, in the words `min host show` and the footer of
-/// `min ls -o wide` print. Each is `None` when the host gave no fact for
-/// it.
 pub(crate) fn host_name_facts(
     listing: Option<&minimald_rpc::ListSessionsResponse>,
     answerer: Option<&minimald_rpc::AnswererStatusReply>,
@@ -850,11 +729,6 @@ pub(crate) fn host_name_facts(
     (box_names, proxy)
 }
 
-/// `min host show`'s text (Karl's ruling on gominimal/minimal#4211): the
-/// host's name in bold, its provider, its state with its mark, green when
-/// it runs, and its daemon's version, then aligned lines for where box
-/// names are answered, the hostname proxy, the resources its boxes share,
-/// and its socket. A line the host gave no fact for is left out.
 pub(crate) fn host_show_text(
     detail: &HostDetail,
     facts: &HostFacts,
@@ -905,9 +779,6 @@ pub(crate) fn host_show_text(
     text
 }
 
-/// The port `host`'s daemon reports its hostname proxy on, from its
-/// `ListSessions` reply: the port its boxes dial. `None` when
-/// the daemon does not answer in time or reports none.
 async fn hostname_proxy_port(host: &LocalHost) -> Option<u16> {
     let read = async {
         let mut client = match client::Client::probe(&host.socket()).await {
@@ -928,7 +799,6 @@ async fn hostname_proxy_port(host: &LocalHost) -> Option<u16> {
         .flatten()
 }
 
-/// The local host named `name`, or the refusal that names `min host list`.
 pub(crate) fn named_host<'a>(hosts: &'a [LocalHost], name: &str) -> anyhow::Result<&'a LocalHost> {
     if let Some(host) = hosts.iter().find(|h| h.name == name) {
         return Ok(host);
@@ -942,7 +812,6 @@ pub(crate) fn named_host<'a>(hosts: &'a [LocalHost], name: &str) -> anyhow::Resu
     Err(LocalHostNotFound { message: msg }.into())
 }
 
-/// [`named_host`], for the `min` binary's tests of the error it gives.
 #[doc(hidden)]
 pub fn named_host_for_tests<'a>(
     hosts: &'a [LocalHost],
@@ -951,17 +820,13 @@ pub fn named_host_for_tests<'a>(
     named_host(hosts, name)
 }
 
-/// `min host start` or `min host stop` of a name that no local host has.
-/// The run ends with exit 4 (`main.rs`), the architecture's code for a
-/// thing not found.
+/// The run ends with exit 4, the code for a thing not found.
 #[derive(Debug)]
 pub struct LocalHostNotFound {
-    /// The refusal, with the next step and any unread VM notes.
     pub message: String,
 }
 
 impl LocalHostNotFound {
-    /// The architecture's exit code for a thing not found.
     pub const EXIT_CODE: u8 = 4;
 }
 
@@ -973,8 +838,6 @@ impl std::fmt::Display for LocalHostNotFound {
 
 impl std::error::Error for LocalHostNotFound {}
 
-/// The line `min host stop` prints once the boxes and the daemon of `host`
-/// are stopped. `vm` is true for a VM host, whose VM stops with its daemon.
 #[must_use]
 pub fn host_stop_summary(stopped_boxes: usize, host: &str, vm: bool) -> String {
     let boxes = if stopped_boxes == 1 { "box" } else { "boxes" };
@@ -985,16 +848,7 @@ pub fn host_stop_summary(stopped_boxes: usize, host: &str, vm: bool) -> String {
     }
 }
 
-/// `min host stop <host> [--force]`: stops each running box on
-/// the host as `min box stop` does, then the daemon, and its VM on a VM
-/// host. `--force` force-stops each box, and stops the daemon without a
-/// wait for its clean shutdown. A host whose daemon is down is the goal
-/// state: the command says so and exits 0.
-///
-/// # Errors
-///
-/// No local host has that name, the daemon does not answer, a box or the
-/// daemon does not stop, or `out` fails.
+/// A host whose daemon is down is the goal state: the command says so and exits 0.
 pub async fn cmd_host_stop(
     global: &GlobalArgs,
     args: &HostStopArgs,
@@ -1025,9 +879,8 @@ pub async fn cmd_host_stop(
     };
     let listed = match super::list_box_records(&mut client, None).await {
         Ok(listed) => listed,
-        // A native daemon of an older release does not serve the box
-        // listing. It still serves the daemon stop, so the command sends
-        // that alone, as `min stop` did. A VM host keeps the path below.
+        // A native daemon of an older release does not serve the box listing but still serves
+        // the daemon stop, so the command sends that alone. A VM host keeps the path below.
         Err(e) if vm_dir.is_none() && super::rpc_not_served(&e) => {
             tracing::debug!(host = %host.name, "box listing not served: {e:#}");
             return stop_unlisted_host(client, host, args.force, out).await;
@@ -1100,9 +953,6 @@ pub async fn cmd_host_stop(
     Ok(())
 }
 
-/// The refusal `min host stop` gives when a native daemon that cannot list
-/// its boxes refuses to stop, because boxes run on it and `--force` was not
-/// given.
 #[must_use]
 pub fn unlisted_host_busy(host: &str) -> String {
     format!(
@@ -1112,11 +962,6 @@ pub fn unlisted_host_busy(host: &str) -> String {
     )
 }
 
-/// `min host stop` for a native daemon that does not serve the box listing,
-/// as a daemon of an older release does not: it sends the daemon stop
-/// alone, forced only under `--force`. Without `--force` the daemon refuses
-/// while boxes run on it, and the refusal names `--force`. A daemon that
-/// does not answer the stop is one that does not answer.
 async fn stop_unlisted_host(
     mut client: client::Client,
     host: &LocalHost,
@@ -1150,7 +995,6 @@ async fn stop_unlisted_host(
     }
 }
 
-/// Why `min host stop --force` did not stop a box on a VM host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BoxNotStopped {
     /// The stop timed out, or the connection was lost.
@@ -1164,7 +1008,6 @@ pub(crate) enum BoxNotStopped {
     Refused(String),
 }
 
-/// Sorts the error of a forced box stop into a [`BoxNotStopped`].
 fn box_not_stopped(e: &anyhow::Error) -> BoxNotStopped {
     if super::rpc_unanswered(e) {
         BoxNotStopped::Unanswered
@@ -1178,9 +1021,7 @@ fn box_not_stopped(e: &anyhow::Error) -> BoxNotStopped {
     }
 }
 
-/// The line `min host stop --force` prints for the box `target` on `host`
-/// that it did not stop. `vm_stopped` is true when the VM stop worked, so a
-/// box that was still running ended with it.
+/// `vm_stopped` is true when the VM stop worked, so a box that was still running ended with it.
 #[must_use]
 pub(crate) fn box_not_stopped_line(
     target: &str,
@@ -1207,9 +1048,6 @@ pub(crate) fn box_not_stopped_line(
     }
 }
 
-/// `min host stop` for a host whose daemon does not answer. With `--force`
-/// on a VM host, the VM is stopped from this machine. Otherwise the command
-/// fails, and on a VM host it names `--force`.
 async fn host_unreachable(
     host: &LocalHost,
     vm_dir: Option<PathBuf>,
@@ -1252,14 +1090,6 @@ async fn host_unreachable(
     }
 }
 
-/// `min provider list [--all]`. Without `--all`, the provider
-/// this command selects. With it, every well-known local provider present
-/// on this machine: `local` and `local-minvmd` when they have a host, and
-/// `local-box` when `min` runs in a box.
-///
-/// # Errors
-///
-/// The state directory cannot be read, or `out` fails.
 pub fn cmd_provider_list(
     global: &GlobalArgs,
     args: &ProviderListArgs,
@@ -1269,11 +1099,6 @@ pub fn cmd_provider_list(
     provider_list(global, args.all, in_box, out)
 }
 
-/// [`cmd_provider_list`] with the in-box check given, so a test can set it.
-///
-/// # Errors
-///
-/// As [`cmd_provider_list`].
 pub fn provider_list(
     global: &GlobalArgs,
     all: bool,
@@ -1331,8 +1156,6 @@ mod default_provider_tests {
         Ok(None)
     }
 
-    /// With no override, a usable `/dev/kvm` makes the VM provider the
-    /// default, and a device that does not open keeps the native one.
     #[test]
     fn linux_default_is_the_vm_where_kvm_opens() {
         let path = Path::new("/c/config.toml");
@@ -1347,8 +1170,6 @@ mod default_provider_tests {
         assert_eq!(absent, DefaultProvider::Native);
     }
 
-    /// `MIN_PROVIDER` wins over the config key, and the config key wins
-    /// over the KVM probe. Neither is read past the input that decides.
     #[test]
     fn env_beats_config_and_config_beats_kvm() {
         let path = Path::new("/c/config.toml");
@@ -1389,7 +1210,6 @@ mod default_provider_tests {
         );
     }
 
-    /// A value that names no provider is refused with the step that fixes it.
     #[test]
     fn unknown_provider_values_are_refused() {
         let path = Path::new("/c/config.toml");
@@ -1408,8 +1228,6 @@ mod default_provider_tests {
         );
     }
 
-    /// `--provider` beats the variable and the config: a flagged command is
-    /// left as it is.
     #[test]
     fn the_flag_beats_every_default() {
         let mut global = GlobalArgs {
@@ -1420,8 +1238,6 @@ mod default_provider_tests {
         assert_eq!(global.provider, Some(Provider::Local));
     }
 
-    /// The native daemon's box index counts as boxes only when it maps a
-    /// short name to a box.
     #[test]
     fn box_index_lists_a_box_only_with_an_entry() {
         assert!(box_index_lists_a_box(
@@ -1434,8 +1250,6 @@ mod default_provider_tests {
         assert!(!box_index_lists_a_box(b"{}"));
     }
 
-    /// The line a command prints after it ends when the `/dev/kvm` default
-    /// moved it to the VM provider and the native provider is still in use.
     #[test]
     fn native_boxes_notice_names_both_ways_back() {
         assert_eq!(
@@ -1448,8 +1262,6 @@ mod default_provider_tests {
         assert!(!NATIVE_BOXES_NOTICE.contains('\n'), "one line");
     }
 
-    /// A file that opens for reading and writing but is no KVM device fails
-    /// the probe: the `KVM_GET_API_VERSION` call is refused.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_device_that_opens_but_runs_no_vms_is_not_usable() {
@@ -1460,12 +1272,8 @@ mod default_provider_tests {
         assert_eq!(absent.kind(), std::io::ErrorKind::NotFound);
     }
 
-    /// Where `/dev/kvm` opens, the probe's `KVM_GET_API_VERSION` is never
-    /// refused with `EINVAL`, which the kernel answers only when the
-    /// argument is not 0. A call that left the argument unset was refused
-    /// whenever the register it reads held a stale value, so this catches
-    /// that only on a host where the register held one. A host whose
-    /// `/dev/kvm` does not open has nothing to check.
+    /// A call with an unset argument fails only where the register holds a stale value, so this
+    /// catches it only on such a host.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_kvm_probe_is_not_refused_for_its_argument() {
@@ -1492,8 +1300,6 @@ mod default_provider_tests {
         ]
     }
 
-    /// gominimal/minimal#4006: a long host name widens its column, so the
-    /// PROVIDER and STATE columns stay in line on every row.
     #[test]
     fn host_list_columns_fit_long_names() {
         let mut out = Vec::new();
@@ -1507,9 +1313,6 @@ mod default_provider_tests {
         );
     }
 
-    /// gominimal/minimal#4006: on a terminal a running host is a green
-    /// `● running` and a stopped one a dim `○ stopped`. `NO_COLOR` keeps
-    /// the marks, and a pipe keeps only the words.
     #[test]
     fn host_list_state_colour() {
         let render = |style| {
@@ -1537,7 +1340,6 @@ mod default_provider_tests {
         );
     }
 
-    /// gominimal/minimal#4006: `min host list -o json`, byte for byte.
     #[test]
     fn json_output_fixture_host_list() {
         let mut out = Vec::new();

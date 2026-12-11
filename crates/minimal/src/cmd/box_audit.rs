@@ -1,27 +1,7 @@
-//! `min box audit`: read one box's audit trail from the local Box Egress
-//! Proxy's log.
-//!
-//! The grammar is `min box audit <box|self> | --parent <box|self>
-//! [-o jsonl] [--follow]`. A box id reads the records whose subject is that
-//! id, a removed box included, because the log is the proxy's and `rm` and
-//! `prune` never touch it. A name is an alias, never the identity: it reads
-//! the live box of that name, else the newest creation under it, and the
-//! command names the id it read. `--parent` merges the records of every
-//! child of a box onto one stream. `--follow` replays and then tails.
-//! `self` is refused on a host that is not enrolled.
-//!
-//! The proxy rotates its log into numbered segments and prunes the oldest.
-//! The command reads every segment still in the log's
-//! directory, oldest first, so a box's trail is whole after a rotation.
-//!
-//! The command reads the records over the proxy's control socket, at
-//! [`crate::mint::control_path`]. The proxy reads its own log files and
-//! sends only the records of the boxes the command names, so the client
-//! opens none of the files under `~/.minimal/bep/audit`.
-//!
-//! [`resolve`], [`children`] and [`render`] are pure. [`follow`] takes its
-//! wait step as a closure. [`cmd_box_audit`] gathers the boxes this host
-//! knows from the daemon's listing, and each one's parent from its record.
+//! `min box audit`: reads one box's audit trail from the local Box Egress Proxy over its control
+//! socket at [`crate::mint::control_path`]. The proxy reads its own log files, so the client opens
+//! none of them. A box id also reads a removed box, because `rm` and `prune` never touch the
+//! proxy's log.
 
 use std::collections::BTreeSet;
 use std::os::fd::AsFd as _;
@@ -33,7 +13,6 @@ use bep::audit::{Entry, Record};
 use crate::mint::{AuditBatch, AuditStream, ControlClient, MintError};
 use crate::{BoxAuditArgs, BoxAuditOutputFormat, GlobalArgs};
 
-/// The defined error code for `self` on a host that is not enrolled.
 pub(crate) const AUDIT_SELF_UNSUPPORTED_UNENROLLED: &str = "audit_self_unsupported_unenrolled";
 
 /// The environment variable the daemon sets in every box shell.
@@ -43,7 +22,6 @@ const IN_BOX_ENV: &str = "MINIMAL_SESSION_NAME";
 /// reader of its output is still there.
 const FOLLOW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// `min box audit self` inside a box, on a host that is not enrolled.
 #[derive(Debug)]
 pub struct AuditSelfUnsupportedUnenrolled;
 
@@ -59,61 +37,49 @@ impl std::fmt::Display for AuditSelfUnsupportedUnenrolled {
 impl std::error::Error for AuditSelfUnsupportedUnenrolled {}
 
 impl AuditSelfUnsupportedUnenrolled {
-    /// The defined error code a script can branch on.
     pub const fn code(&self) -> &'static str {
         AUDIT_SELF_UNSUPPORTED_UNENROLLED
     }
 }
 
-/// One box this host knows, as the listing gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KnownBox {
-    /// The box id, the audit subject. A UUIDv7 sorts in creation order.
+    /// A UUIDv7 sorts in creation order.
     pub id: boxes::SessionId,
-    /// The friendly name, when the box has one.
     pub name: Option<String>,
-    /// Whether the box is live.
     pub live: bool,
-    /// The box this box is a child of, when it has one.
     pub parent: Option<boxes::SessionId>,
 }
 
-/// The box a target names, and how the command found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resolved {
-    /// The target was a box id.
     Id(boxes::SessionId),
     /// The target was a name, and this is the id it read.
-    Name { name: String, id: boxes::SessionId },
+    Name {
+        name: String,
+        id: boxes::SessionId,
+    },
 }
 
 impl Resolved {
-    /// The box id, displayed in the hyphenated form `min ls` shows.
     pub(crate) fn id(&self) -> boxes::SessionId {
         match self {
             Self::Id(id) | Self::Name { id, .. } => *id,
         }
     }
 
-    /// The audit subject: the box id as the proxy writes it.
     pub(crate) fn subject(&self) -> String {
         subject(self.id())
     }
 }
 
-/// The box id in the proxy's one text form, 32 lowercase hex digits, as
-/// `bep serve` writes it in a record's `subject`. The hyphenated
-/// display form never matches a record.
+/// The box id as `bep serve` writes it in a record's `subject`: 32 lowercase hex digits. The
+/// hyphenated display form never matches a record.
 pub(crate) fn subject(id: boxes::SessionId) -> String {
     bep::listener::box_id_text(&id.to_bytes())
 }
 
-/// Refuses every read inside a box. The log is the host-side proxy's, and
-/// no host is enrolled today, so nothing serves the log into a box.
-/// `self` gets the defined error. Any other target gets the
-/// command to run on the host.
-// The proxy's control socket is on the host, out of reach of a box. The
-// refusal of `self` stays until a Gatehouse answers it.
+// The proxy's control socket is on the host, out of reach of a box.
 pub(crate) fn refuse_in_box(args: &BoxAuditArgs, in_box: bool) -> anyhow::Result<()> {
     if !in_box {
         return Ok(());
@@ -133,8 +99,6 @@ pub(crate) fn refuse_in_box(args: &BoxAuditArgs, in_box: bool) -> anyhow::Result
     );
 }
 
-/// Resolves `target` to one box id, on the host. `self` names no box
-/// there.
 pub(crate) fn resolve(target: &str, known: &[KnownBox]) -> anyhow::Result<Resolved> {
     if target == "self" {
         anyhow::bail!(
@@ -166,8 +130,6 @@ pub(crate) fn resolve(target: &str, known: &[KnownBox]) -> anyhow::Result<Resolv
     }
 }
 
-/// The audit subjects of every child of `parent` that this host knows, in
-/// the proxy's text form.
 pub(crate) fn children(parent: boxes::SessionId, known: &[KnownBox]) -> BTreeSet<String> {
     known
         .iter()
@@ -176,16 +138,12 @@ pub(crate) fn children(parent: boxes::SessionId, known: &[KnownBox]) -> BTreeSet
         .collect()
 }
 
-/// `value` with every control character and every invisible format
-/// character escaped ([`boxes::terminal::printable`]).
 pub(crate) fn printable(value: &str) -> std::borrow::Cow<'_, str> {
     boxes::terminal::printable(value)
 }
 
-/// Writes the entries whose subject is in `subjects`, and returns how many
-/// it wrote. `subjects` are in the proxy's text form, see [`subject`].
-/// `name_box` puts the box id, hyphenated as `min ls` shows it, at the
-/// start of each text line.
+/// `subjects` are in the proxy's text form ([`subject`]). `name_box` puts the box id, hyphenated as
+/// `min ls` shows it, at the start of each text line.
 pub(crate) fn render(
     entries: &[Entry],
     subjects: &BTreeSet<String>,
@@ -228,9 +186,7 @@ pub(crate) fn render(
                 if let Some(marker) = &record.marker {
                     write!(out, "  {}", printable(marker))?;
                 }
-                // BEP-067: the handle's correlation id, when the record has
-                // one. A request with no handle, or a handle that does not
-                // parse, has none.
+                // A request with no handle, or a handle that does not parse, has no jti.
                 if !record.jti.is_empty() {
                     write!(out, "  jti={}", printable(&record.jti))?;
                 }
@@ -242,33 +198,25 @@ pub(crate) fn render(
     Ok(written)
 }
 
-/// What one read of the audit log gave back.
 #[derive(Debug, Default)]
 pub(crate) struct AuditRead {
-    /// The records, in log order.
     pub entries: Vec<Entry>,
     /// The lines that are not records, and are not shown.
     pub skipped: usize,
-    /// The proxy has no audit log yet.
     pub no_log: bool,
 }
 
-/// Where `min box audit` reads the records from.
 pub(crate) trait AuditSource {
-    /// The records new since the last call. `None` when nothing came in
-    /// the wait for it.
+    /// The records new since the last call. `None` when nothing came in the wait for it.
     fn read(&mut self) -> anyhow::Result<Option<AuditRead>>;
 }
 
-/// The read over the proxy's control socket.
 enum ProxyAudit {
-    /// One read, then the end.
     Once {
         path: std::path::PathBuf,
         client: Option<ControlClient>,
         subjects: Vec<String>,
     },
-    /// A replay, then each new record.
     Follow {
         path: std::path::PathBuf,
         stream: AuditStream,
@@ -276,8 +224,6 @@ enum ProxyAudit {
 }
 
 impl ProxyAudit {
-    /// Connects to the proxy's control socket at `path`, and with `follow`
-    /// asks it for the records of `subjects` as they come.
     fn open(path: &Path, subjects: &BTreeSet<String>, follow: bool) -> anyhow::Result<Self> {
         let subjects: Vec<String> = subjects.iter().cloned().collect();
         let client = ControlClient::connect(path).map_err(|error| audit_error(path, error))?;
@@ -321,8 +267,6 @@ impl AuditSource for ProxyAudit {
     }
 }
 
-/// The records of `batch`. A line that does not parse as a record counts
-/// as skipped.
 fn parse_batch(batch: AuditBatch) -> AuditRead {
     let mut read = AuditRead {
         entries: Vec::with_capacity(batch.lines.len()),
@@ -338,8 +282,6 @@ fn parse_batch(batch: AuditBatch) -> AuditRead {
     read
 }
 
-/// The error `min box audit` gives when the read over the proxy's control
-/// socket at `path` fails.
 fn audit_error(path: &Path, error: MintError) -> anyhow::Error {
     tracing::debug!(path = %path.display(), ?error, "the audit read over the control socket failed");
     match error {
@@ -368,9 +310,7 @@ fn audit_error(path: &Path, error: MintError) -> anyhow::Error {
     }
 }
 
-/// Reads what is new in the log and writes the matching records. One debug
-/// line names the boxes and the records read. A line that is not a record
-/// is counted on `err`, so a damaged log is never silent. It returns how
+/// A line that is not a record is counted on `err`, so a damaged log is never silent. Returns how
 /// many records it wrote, and whether the proxy has no log.
 fn read_and_render(
     source: &mut dyn AuditSource,
@@ -407,8 +347,7 @@ fn read_and_render(
     Ok((written, read.no_log))
 }
 
-/// Replays the records for `subjects`, then tails new ones. `wait` runs
-/// between two reads, and the loop ends when it returns `false`.
+/// `wait` runs between two reads, and the loop ends when it returns `false`.
 pub(crate) fn follow(
     source: &mut dyn AuditSource,
     subjects: &BTreeSet<String>,
@@ -426,9 +365,8 @@ pub(crate) fn follow(
     }
 }
 
-/// One listed box as `min box audit` knows it. The parent comes from the
-/// box's record, which the daemon stamps at creation. The listing does not
-/// carry it. A box whose record cannot be read has no known parent.
+/// The parent comes from the box's record, not the listing. A box whose record cannot be read has
+/// no known parent.
 pub(crate) fn known_box(
     entry: minimald_rpc::ListSessionsEntry,
     record: Option<&boxes::Record>,
@@ -441,9 +379,8 @@ pub(crate) fn known_box(
     }
 }
 
-/// The boxes the daemon lists. With `parents`, each box's parent is read
-/// from its record, one lookup per listed box. Without it, no box has a
-/// known parent, because only `--parent` asks for one.
+/// With `parents`, each box's parent is read from its record, one lookup per listed box. Without
+/// it, no box has a known parent, because only `--parent` asks for one.
 async fn known_boxes(global: &GlobalArgs, parents: bool) -> anyhow::Result<Vec<KnownBox>> {
     use minimald_rpc::{GetSessionRecord, GetSessionRecordRequest};
     super::ensure_daemon(global)?;
@@ -466,9 +403,6 @@ async fn known_boxes(global: &GlobalArgs, parents: bool) -> anyhow::Result<Vec<K
     Ok(known)
 }
 
-/// The work of `min box audit`, over the proxy's control socket at
-/// `control` and the boxes in `known`. Messages go to `err`, records to
-/// `out`. The proxy reads its log, and this opens none of its files.
 pub(crate) fn run(
     args: &BoxAuditArgs,
     known: &[KnownBox],
@@ -489,8 +423,6 @@ pub(crate) fn run(
     )
 }
 
-/// [`run`], with `open` giving the source of the records for the subjects,
-/// and whether to follow.
 pub(crate) fn run_with(
     args: &BoxAuditArgs,
     known: &[KnownBox],
@@ -552,7 +484,6 @@ pub(crate) fn run_with(
     Ok(())
 }
 
-/// `min box audit`.
 pub(crate) async fn cmd_box_audit(global: &GlobalArgs, args: BoxAuditArgs) -> anyhow::Result<()> {
     let in_box = std::env::var_os(IN_BOX_ENV).is_some();
     // Before the listing: inside a box, nothing is read.
@@ -569,7 +500,6 @@ pub(crate) async fn cmd_box_audit(global: &GlobalArgs, args: BoxAuditArgs) -> an
     } else {
         Vec::new()
     };
-    // BEP-042: un-enrolled, the read goes over the proxy's control socket.
     let control = crate::mint::control_path().context(
         "Cannot find your home directory, so the Box Egress Proxy's socket cannot be found.",
     )?;
@@ -588,9 +518,7 @@ pub(crate) async fn cmd_box_audit(global: &GlobalArgs, args: BoxAuditArgs) -> an
     )
 }
 
-/// Whether the reader at the other end of `fd` is gone: a pipe whose reader
-/// closed, or a terminal that hung up. Rust ignores SIGPIPE, and `--follow`
-/// writes only when a record matches, so without this probe
+/// Rust ignores SIGPIPE, and `--follow` writes only when a record matches, so without this probe
 /// `min box audit <box> --follow | head -1` polls the log forever.
 // `nix::poll` comes from the `poll` feature `minimal-client` enables on the
 // same workspace `nix`.
@@ -611,8 +539,7 @@ mod tests {
     use super::*;
     use bep::audit::{AuditLog, Decision, Kind, LogReader, Mapping, Outcome, segment_name};
 
-    /// The follow loop's tests read the log directly, so they step the
-    /// writer between two reads. The command reads over the socket.
+    /// The follow test reads the log directly, so it can step the writer between two reads.
     impl AuditSource for LogReader {
         fn read(&mut self) -> anyhow::Result<Option<AuditRead>> {
             let batch = self.read_new()?;
@@ -633,7 +560,6 @@ mod tests {
         boxes::SessionId::parse_str(s).unwrap()
     }
 
-    /// `box_id` in the proxy's text form, as `bep serve` writes it.
     fn hex(box_id: &str) -> String {
         subject(id(box_id))
     }
@@ -667,7 +593,6 @@ mod tests {
         }
     }
 
-    /// The listing entry the daemon gives for a box.
     fn entry(id_: &str, name: &str, live: bool) -> minimald_rpc::ListSessionsEntry {
         minimald_rpc::ListSessionsEntry {
             id: id(id_),
@@ -685,7 +610,6 @@ mod tests {
         }
     }
 
-    /// The record the daemon stamps for a box, with its parent.
     fn record(id_: &str, parent: Option<&str>) -> boxes::Record {
         boxes::Record {
             id: id(id_),
@@ -725,14 +649,10 @@ mod tests {
         }
     }
 
-    /// A box as `known_boxes` gives it: the listing entry, with the parent
-    /// read from the box's record.
     fn known(id_: &str, name: &str, live: bool, parent: Option<&str>) -> KnownBox {
         known_box(entry(id_, name, live), Some(&record(id_, parent)))
     }
 
-    /// Runs `min box audit` over a control socket that serves the log in
-    /// `dir`, as `bep serve` does.
     fn run_to_strings(
         args: &BoxAuditArgs,
         boxes: &[KnownBox],
@@ -762,8 +682,6 @@ mod tests {
         )
     }
 
-    // Architecture principle 3: without --follow, a proxy that accepts the
-    // read and never answers ends the command with a refusal.
     #[test]
     fn box_audit_refuses_a_proxy_that_does_not_answer() {
         let dir = tempfile::tempdir().unwrap();
@@ -791,8 +709,6 @@ mod tests {
         );
     }
 
-    // BEP-042, BEP-068: one box id, across every segment, a reaped box
-    // included (the box is in no listing).
     #[test]
     fn box_audit_filters_to_one_box() {
         let dir = tempfile::tempdir().unwrap();
@@ -817,7 +733,6 @@ mod tests {
         assert!(lines[0].starts_with("decision  refuse"), "{out}");
         assert!(err.is_empty(), "{err}");
 
-        // -o jsonl writes the proxy's lines as they are on disk.
         let mut jsonl = args(Some(A), None, false);
         jsonl.output = Some(BoxAuditOutputFormat::Jsonl);
         let (result, out, _) = run_to_strings(&jsonl, &[], false, dir.path());
@@ -831,7 +746,6 @@ mod tests {
         }
         assert_eq!(out.lines().count(), 2);
 
-        // An id with no records says so on stderr, and stdout stays empty.
         let (result, out, err) = run_to_strings(
             &args(Some("01950000-0000-7000-8000-000000000009"), None, false),
             &[],
@@ -842,7 +756,6 @@ mod tests {
         assert!(out.is_empty());
         assert!(err.contains("no audit records for box 01950000-"), "{err}");
 
-        // A missing log directory is named, not read as no activity.
         let missing = dir.path().join("missing");
         let (result, out, err) = run_to_strings(&args(Some(A), None, false), &[], false, &missing);
         result.unwrap();
@@ -854,7 +767,6 @@ mod tests {
             )
         );
 
-        // A line that is not a record is counted on stderr, never silent.
         {
             use std::io::Write as _;
             let mut segment = std::fs::OpenOptions::new()
@@ -907,9 +819,6 @@ mod tests {
         );
     }
 
-    // BEP-068: after the proxy rotates its log, and after it prunes a
-    // segment, `min box audit` still reads the box's records in every
-    // segment left, in order.
     #[test]
     fn box_audit_reads_across_segments() {
         use bep::audit::{Rotation, prune, segments};
@@ -943,8 +852,6 @@ mod tests {
         assert!(!out.contains("b.example"), "{out}");
         assert!(err.is_empty(), "{err}");
 
-        // The oldest segment is pruned. The rest of the trail still reads,
-        // and so does the record that lands after the next rotation.
         let removed = prune(
             dir.path(),
             &Rotation {
@@ -965,8 +872,6 @@ mod tests {
         }
     }
 
-    // BEP-042: a name reads the live box of that name, else the newest
-    // creation under it, and names the id it read.
     #[test]
     fn box_audit_name_reads_live_else_latest_creation() {
         let dir = tempfile::tempdir().unwrap();
@@ -995,7 +900,6 @@ mod tests {
         );
         assert_eq!(err, format!("Showing web (box {A}).\n"));
 
-        // No live box of the name: the newest creation.
         let boxes = [known(A, "web", false, None), known(B, "web", false, None)];
         let (result, out, err) =
             run_to_strings(&args(Some("web"), None, false), &boxes, false, dir.path());
@@ -1006,7 +910,6 @@ mod tests {
         );
         assert_eq!(err, format!("Showing web (box {B}).\n"));
 
-        // No box of the name: refused, with the next step.
         let (result, _, _) =
             run_to_strings(&args(Some("db"), None, false), &boxes, false, dir.path());
         let message = result.unwrap_err().to_string();
@@ -1014,10 +917,8 @@ mod tests {
         assert!(message.contains("min box audit <box-id>"), "{message}");
     }
 
-    // BEP-042, #2462: the proxy writes the subject from the delivery header
-    // as 32 lowercase hex digits. A box id minted on this host reads that
-    // record by its hyphenated id and by its name, and the command names
-    // the hyphenated id a person sees in `min ls`.
+    // The proxy writes the subject from the delivery header as 32 lowercase hex digits, so the
+    // hyphenated id and the name must both reach that record.
     #[test]
     fn box_audit_reads_a_record_the_proxy_wrote_for_a_minted_id() {
         use bep::listener::Delivery;
@@ -1045,7 +946,6 @@ mod tests {
         let shown = minted.to_string();
         assert!(shown.contains('-'), "{shown}");
 
-        // By id, in the hyphenated form `min ls` shows.
         let (result, out, err) =
             run_to_strings(&args(Some(&shown), None, false), &[], false, dir.path());
         result.unwrap();
@@ -1054,7 +954,6 @@ mod tests {
         assert!(!out.contains("other.example"), "{out}");
         assert!(err.is_empty(), "{err}");
 
-        // By name: the line keeps the hyphenated id.
         let boxes = [KnownBox {
             id: minted,
             name: Some("web".to_owned()),
@@ -1069,17 +968,11 @@ mod tests {
         assert_eq!(err, format!("Showing web (box {shown}).\n"));
     }
 
-    // BEP-039, #2435: the proxy refuses a request head with ambiguous
-    // framing and writes one refuse record, with no identifier, handle or
-    // mapping, under the box id in its hex spelling. `min box audit <box>`
-    // lists it as a `refuse` line with the marker `framing_ambiguous`.
     #[test]
     fn box_audit_lists_a_refused_ambiguous_head() {
         let minted = boxes::SessionId::mint();
         let dir = tempfile::tempdir().unwrap();
         let mut log = AuditLog::open(dir.path().join(segment_name(1))).unwrap();
-        // As `Flow::record` writes it for a head that `forward_requests`
-        // refused for its framing.
         log.append(&Decision {
             kind: Kind::Decision,
             box_id: bep::listener::box_id_text(&minted.to_bytes()),
@@ -1108,10 +1001,6 @@ mod tests {
         assert!(err.is_empty(), "{err}");
     }
 
-    // BEP-032, BEP-067: the proxy refuses a store member whose handle
-    // does not verify, and writes the record under the box id in its own
-    // spelling, 32 lowercase hex digits. The box's audit shows the refusal,
-    // the item as `<store>:<id>` and the handle's `jti` on one line.
     #[test]
     fn box_audit_shows_a_refused_store_handle_with_its_item_and_jti() {
         let dir = tempfile::tempdir().unwrap();
@@ -1151,7 +1040,6 @@ mod tests {
         );
     }
 
-    // BEP-042: --follow replays the box's records and then tails new ones.
     #[test]
     fn box_audit_follow_stops_when_the_reader_closes() {
         let (reader, writer) = std::io::pipe().unwrap();
@@ -1206,8 +1094,6 @@ mod tests {
         );
     }
 
-    // BEP-042: --parent merges every child's records onto one stream, each
-    // naming its box.
     #[test]
     fn box_audit_parent_merges_children() {
         let dir = tempfile::tempdir().unwrap();
@@ -1241,7 +1127,6 @@ mod tests {
         assert!(!out.contains("parent.example"), "{out}");
         assert_eq!(err, format!("Showing web (box {A}).\n"));
 
-        // A box with no children says so.
         let (result, out, err) =
             run_to_strings(&args(None, Some(B), false), &boxes, false, dir.path());
         result.unwrap();
@@ -1249,9 +1134,6 @@ mod tests {
         assert_eq!(err, format!("Box {B} has no child boxes.\n"));
     }
 
-    // BEP-042: `known_boxes` reads each box's parent from its record, so
-    // `--parent` finds the children the daemon stamped. The refusal for a
-    // host without parents is gone.
     #[test]
     fn box_audit_parent_reads_parents_from_the_box_records() {
         let web = known_box(entry(A, "web", true), Some(&record(A, None)));
@@ -1288,7 +1170,6 @@ mod tests {
         assert!(lines[0].starts_with(B), "{out}");
         assert!(err.is_empty(), "{err}");
 
-        // A box with no child says so on stderr, and nothing is refused.
         let (result, out, err) =
             run_to_strings(&args(None, Some("web-2"), false), &boxes, false, dir.path());
         result.unwrap();
@@ -1300,7 +1181,6 @@ mod tests {
         assert!(!err.contains("cannot run here"), "{err}");
     }
 
-    // BEP-042: un-enrolled, `self` inside a box is the defined error.
     #[test]
     fn box_audit_self_unenrolled_refused_with_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1321,7 +1201,6 @@ mod tests {
             );
             assert!(out.is_empty() && err.is_empty());
         }
-        // On the host, `self` names no box.
         let (result, _, _) =
             run_to_strings(&args(Some("self"), None, false), &[], false, dir.path());
         let error = result.unwrap_err();
@@ -1333,8 +1212,6 @@ mod tests {
         assert!(error.to_string().contains("not inside a box"), "{error}");
     }
 
-    // BEP-042: inside a box, a box id or a `--parent` target is refused
-    // too, with the command to run on the host, and nothing is read.
     #[test]
     fn box_audit_in_box_refuses_every_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -1364,7 +1241,6 @@ mod tests {
         }
     }
 
-    // The grammar: a box or --parent, never both.
     #[test]
     fn box_audit_grammar_takes_a_box_or_parent() {
         use clap::Parser as _;

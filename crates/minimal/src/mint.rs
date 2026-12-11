@@ -1,48 +1,5 @@
-//! The sign-in reference that a box with a GitHub grant carries, and the
-//! box's registration with the Box Egress Proxy.
-//!
-//! On a host that is not enrolled, `min` mints one member for each GitHub
-//! grant when it creates the box. The member is a sign-in reference: a
-//! handle in the store-handle wire format ([`bep::handle`]), signed under
-//! the client's key. The handle names the held sign-in item by the module
-//! and the item's instance identifier. It carries the module's authorities
-//! as its authorities and no injection form, and it expires when the
-//! proxy's root CA does. It carries no token. The proxy resolves the
-//! reference against the sign-in item at each request.
-//!
-//! A store reference is a handle of the same wire format, signed under the
-//! same key: the store, the item's identifier, the rule's registered
-//! authorities and injection form, and the root CA's validity end as its
-//! expiry ([`mint_store_handle`]).
-//!
-//! The client's key is registered with the proxy over the proxy's control
-//! socket before any handle signed under it leaves this process.
-//! The proxy keeps the registration across its restarts. The target is one
-//! local key that a [`ClientKeyStore`] keeps. When the store refuses this
-//! program that key, [`local_client_key_at`] replaces it. The proxy registers
-//! the replacement first. After the store keeps the replacement, the proxy
-//! revokes every other client key, so no handle signed under the refused
-//! key verifies again. A revoke that fails is retried at the next creation.
-//!
-//! Box creation reads that key from the host keychain
-//! ([`HostClientKeyStore`]), so every creation signs under one key and the
-//! proxy keeps one registration for this client.
-//! Box creation seals each store handle as a `store` member, one sealed
-//! value for each store reference that a rule accepts
-//! ([`mint_store_members`]).
-//!
-//! A mint refuses a root CA whose validity ended: every handle minted under
-//! it would be expired already.
-//!
-//! The member is sealed from the proxy's published identity
-//! ([`bep::publish`]): sealing is public-key work, so a mint never opens the
-//! proxy's key store. The Box Host a value binds is the fingerprint of the
-//! proxy's sealing key, which is the name `bep serve` redeems under.
-//!
-//! The same control socket then registers the box with its declared egress
-//! and its address stance, so the proxy admits the box's requests to those
-//! authorities. Last, it records one `mint` record per member in the
-//! proxy's audit log, the log the proxy's decisions go to.
+//! Mints the sign-in references and store handles that a box carries, signed under the client's
+//! key, and registers the box and that key with the Box Egress Proxy over its control socket.
 
 use std::fmt;
 use std::io::{self, BufRead as _, BufReader, Write as _};
@@ -62,52 +19,40 @@ use bep::signin::{Keychain, SignInError};
 use p256::ecdsa::SigningKey;
 use zeroize::Zeroizing;
 
-/// How long a control socket request waits for the proxy.
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the forget of a failed creation waits for the proxy. It is
 /// short, so a stuck proxy does not hold up the end of the creation.
 const FORGET_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// What a refused client key registration names, in [`MintError::Refused`].
 const CLIENT_KEY: &str = "this client's signing key";
 
-/// `~/.minimal/bep/identity.json`, where the proxy publishes its keys.
 #[must_use]
 pub fn identity_path() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".minimal/bep/identity.json"))
 }
 
-/// `~/.minimal/bep/control.sock`, the proxy's control socket.
 #[must_use]
 pub fn control_path() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".minimal/bep/control.sock"))
 }
 
-/// How much of the end of `bep.log` [`last_error_line`] reads.
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 
-/// The longest error line a refusal quotes, in characters.
 const ERROR_LINE_CHARS: usize = 300;
 
-/// The error that ends the proxy's log at `log`, or `None` when the file
-/// is not read or this run of the proxy did not end in an error.
+/// The error that ends the proxy's log at `log`, or `None` when the file is not read or the last
+/// run did not end in an error.
 ///
-/// `bep.log` keeps the records of earlier runs, so only the end of the
-/// log counts. When `control` is the socket file that the last `bep serve`
-/// made as it started to listen, its modification time is where that run
-/// starts: records time-stamped before it, and the lines before the first
-/// record after it, belong to earlier runs and are not read. With no such
-/// file, the start is not known, and only the end-of-log rule applies.
+/// `bep.log` keeps the records of earlier runs. When `control` is the socket file that the last
+/// `bep serve` made as it started to listen, its modification time is where that run starts, and
+/// earlier lines are not read.
 ///
-/// When the last `tracing` record is an `ERROR`, its text after the level
-/// is kept, with the lines with no level after it as part of it, joined by
-/// spaces. After any other record, lines with no level are what `bep`
-/// printed when it stopped, and the first of them is kept, so the tail of
-/// a backtrace is not quoted. An `INFO`, `WARN`, `DEBUG` or `TRACE` record
-/// with no such lines after it gives `None`: an error before it did not
-/// stop the proxy. Colour codes are removed, and other control characters
-/// are escaped.
+/// When the last `tracing` record is an `ERROR`, its text after the level is kept, with the lines
+/// with no level after it, joined by spaces. After any other record, the first line with no level
+/// is what `bep` printed when it stopped, and only that line is kept so the tail of a backtrace is
+/// not quoted. With no such line the result is `None`, because an earlier error did not stop the
+/// proxy. Colour codes are removed, and other control characters are escaped.
 pub(crate) fn last_error_line(log: &Path, control: Option<&Path>) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(log).ok()?;
@@ -148,7 +93,6 @@ pub(crate) fn run_start_stamp(at: std::time::SystemTime) -> String {
         .to_string()
 }
 
-/// The time stamp, to the second, that starts `line`, when it has one.
 fn record_stamp(line: &str) -> Option<&str> {
     let word = line.split_whitespace().next()?;
     let stamp = word.get(..STAMP_LEN)?;
@@ -202,7 +146,6 @@ fn final_error(tail: &str, since: Option<&str>) -> Option<String> {
     after.first().map(|line| line.trim().to_owned())
 }
 
-/// `line` with its ANSI colour sequences (`ESC [ ... letter`) removed.
 fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
@@ -223,44 +166,30 @@ fn strip_ansi(line: &str) -> String {
     out
 }
 
-/// Why a box's members were not minted, or the box was not registered.
 #[derive(Debug)]
 pub enum MintError {
-    /// The host keychain did not give the sign-in item's metadata.
     SignIn(SignInError),
-    /// No GitHub sign-in is held.
     NoSignIn,
-    /// The proxy's published identity was not read, or is not usable.
     Identity {
-        /// The identity file.
         path: PathBuf,
-        /// Why.
         error: PublishError,
     },
     /// Nothing answers on the control socket.
     NotRunning {
-        /// The control socket.
         path: PathBuf,
-        /// Why.
         error: io::Error,
         /// The proxy's log file, `bep.log`, when the caller knows it and
         /// it exists.
         log: Option<PathBuf>,
-        /// The last error line in that log, when it has one.
         last_error: Option<String>,
     },
-    /// The control socket connection failed during a request.
     Control(io::Error),
-    /// The proxy refused a request.
     Refused {
-        /// What was asked.
         what: &'static str,
-        /// The proxy's reason.
         error: String,
     },
     /// The box id is not 32 hex digits or a UUID.
     BoxId(String),
-    /// The host has no random source for the client key or the handle id.
     Random,
     /// The root CA's validity ended at or before the mint.
     RootExpired,
@@ -269,49 +198,37 @@ pub enum MintError {
     /// The proxy holds its bound of client keys, and running boxes use each
     /// one, so it refused this client's key.
     KeysInUse {
-        /// The proxy's bound.
         max: usize,
     },
     /// The rule is read from a `min --config-dir` override, and the files
     /// that `bep serve` reads hold no rule for the item, so it would not
     /// redeem the handle.
     RuleNotRead {
-        /// The rule's item identifier.
         id: String,
-        /// The client configuration that `bep serve` reads.
         bep_config: PathBuf,
-        /// The `--config-dir` override.
         config_dir: PathBuf,
     },
     /// A configuration file that `bep serve` reads store rules from does
     /// not read, so `bep serve` holds no store rules at all.
     BepConfigUnread {
-        /// The rule's item identifier.
         id: String,
-        /// The file that does not read.
         file: PathBuf,
-        /// Why it does not read.
         error: String,
     },
     /// `bep serve` refuses its own rule for the item when it reads it.
     BepRuleRefused {
-        /// The rule's item identifier.
         id: String,
         /// The refusal, which names its file.
         refusal: String,
     },
     /// The rules that `bep serve` reads give the item a `deny` action.
     BepRuleDenied {
-        /// The rule's item identifier.
         id: String,
-        /// The files that `bep serve` reads store rules from.
         files: String,
     },
     /// `bep serve` holds a rule for the item in another form.
     BepRuleDiffers {
-        /// The rule's item identifier.
         id: String,
-        /// The files that `bep serve` reads store rules from.
         files: String,
         /// The rule fields that differ, as the configuration names them.
         fields: Vec<&'static str>,
@@ -326,7 +243,7 @@ impl fmt::Display for MintError {
 
 /// A [`MintError`] for a box whose only proxy-served secrets are
 /// `source = "store"` references. Its text names those secrets, not a
-/// GitHub grant. Every other variant prints as [`MintError`] prints it.
+/// GitHub grant.
 #[derive(Debug)]
 pub struct StoreOnlyMintError(pub MintError);
 
@@ -410,7 +327,6 @@ impl MintError {
                 f,
                 "Cannot start the box: the connection to the Box Egress Proxy failed: {error}."
             ),
-            // The exact text the task fixes for a refused key registration.
             // The proxy's reason goes to the log.
             Self::Refused { what, .. } if *what == CLIENT_KEY => write!(
                 f,
@@ -441,15 +357,11 @@ impl MintError {
                 f,
                 "Cannot start the box: the host keychain did not give this client's signing key: {detail}."
             ),
-            // The exact text the task fixes for a registration that the
-            // bound refuses.
             Self::KeysInUse { max } => write!(
                 f,
                 "min did not create the box: the Box Egress Proxy already holds {max} client keys, \
                  and running boxes use each one. A key is freed when the last box created under it ends."
             ),
-            // The exact text the task fixes for a rule that `bep serve`
-            // does not read.
             Self::RuleNotRead {
                 id,
                 bep_config,
@@ -490,9 +402,7 @@ impl MintError {
 
 impl std::error::Error for MintError {}
 
-/// The client's handle-signing key. [`local_client_key_at`] gives the one key a
-/// [`ClientKeyStore`] keeps, and box creation reads it from
-/// [`HostClientKeyStore`].
+/// The client's handle-signing key.
 pub struct ClientKey(SigningKey);
 
 impl fmt::Debug for ClientKey {
@@ -502,11 +412,6 @@ impl fmt::Debug for ClientKey {
 }
 
 impl ClientKey {
-    /// A new key from the operating system's random source.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Random`] when the host gives no random bytes.
     pub fn generate() -> Result<Self, MintError> {
         // A random 32-byte string is a valid scalar except with negligible
         // odds. Draw again in that case.
@@ -520,14 +425,12 @@ impl ClientKey {
         Err(MintError::Random)
     }
 
-    /// The key from its 32-byte secret scalar, as a [`ClientKeyStore`] keeps
-    /// it. `None` when the bytes are not a valid scalar.
+    /// `None` when the bytes are not a valid scalar.
     #[must_use]
     pub fn from_secret(bytes: &[u8; 32]) -> Option<Self> {
         SigningKey::from_bytes(&(*bytes).into()).ok().map(Self)
     }
 
-    /// The 32-byte secret scalar, for a [`ClientKeyStore`] to keep.
     #[must_use]
     pub fn secret(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(self.0.to_bytes().into())
@@ -540,7 +443,6 @@ impl ClientKey {
         URL_SAFE_NO_PAD.encode(self.0.verifying_key().to_sec1_bytes())
     }
 
-    /// The key's thumbprint, which a handle's `kid` carries.
     #[must_use]
     pub fn kid(&self) -> String {
         handle::kid(self.0.verifying_key())
@@ -556,8 +458,7 @@ pub enum ClientKeyError {
     Store(String),
 }
 
-/// The store that keeps the client's one handle-signing key across
-/// creations, the host keychain on a laptop.
+/// The store that keeps the client's one handle-signing key across creations.
 pub trait ClientKeyStore {
     /// The key the store keeps, or `None` when it keeps none.
     ///
@@ -575,37 +476,23 @@ pub trait ClientKeyStore {
     fn replace(&self, key: &ClientKey) -> Result<(), ClientKeyError>;
 }
 
-/// The client's local key from `store`. A store that keeps no key gets a
-/// new one. A store that refuses this program its key gets a replacement:
-/// the key signs handles only, and every mint registers the key
-/// it signs under, so the replacement needs no step from the operator. The
-/// proxy at the control socket `control` registers the replacement before
-/// the store keeps it, and revokes the key it replaces after the store
-/// keeps it.
+/// The client's local key from `store`. A store that keeps no key gets a new one. A store that
+/// refuses this program its key gets a replacement. The key signs handles only, and every mint
+/// registers the key it signs under, so the replacement needs no step from the operator.
 ///
-/// The client cannot read the key that the store refused, so it cannot name
-/// that key to the proxy. The replacement goes to the proxy with
-/// `replace_client_key`, which revokes every other registered key. The
-/// steps go in this order:
+/// The client cannot read the refused key, so it cannot name it to the proxy. The proxy at
+/// `control` registers the replacement before the store keeps it, so a proxy that is down or
+/// refuses leaves the refused key in the store and the next creation tries again. A store that
+/// fails to keep it leaves every old key registered, so running boxes keep their store handles.
+/// After the store keeps it,
+/// `replace_client_key` revokes every other key that no running box uses. A key that a running
+/// box uses keeps verifying until the last such box is forgotten.
 ///
-/// 1. `register_client_key` registers the replacement and revokes nothing.
-///    A proxy that is down or refuses leaves the refused key in the store,
-///    and the next creation tries again.
-/// 2. The store keeps the replacement. A store that fails leaves every old
-///    key registered, so running boxes keep their store handles.
-/// 3. `replace_client_key` revokes every other key that no running box
-///    uses. A key that a running box uses keeps verifying until the last
-///    such box is forgotten, and then the proxy revokes it. Before this
-///    step, a pending-revoke file next to the control socket records the
-///    replacement's identifier, and the client removes the file when the
-///    revoke succeeds.
-///    A failure here leaves the replacement registered and in the store,
-///    and is logged at warn. The next creation finds the replacement in the
-///    store and the pending file under its identifier, and revokes again.
-///
-/// A lock file next to the control socket serialises the replacement and
-/// the retry across `min` processes. A creation that waited on the lock
-/// reads the store again, and uses a key that another creation kept.
+/// A pending-revoke file next to the control socket records the replacement's identifier until
+/// the revoke succeeds. A failed revoke is logged at warn, and the next creation revokes again.
+/// A lock file next to the control socket serialises the replacement and the retry across `min`
+/// processes. A creation that waited on the lock reads the store again, and uses a key that
+/// another creation kept.
 ///
 /// # Errors
 ///
@@ -670,9 +557,7 @@ pub fn local_client_key_at(
     Ok(key)
 }
 
-/// An exclusive lock on the file next to the control socket at `control`.
-/// It serialises the replacement of the client's key, and the retry of a
-/// pending revoke, across `min` processes. The lock ends when it is dropped.
+/// An exclusive lock on a file next to the control socket, held until it is dropped.
 struct ReplaceLock {
     _file: Option<std::fs::File>,
 }
@@ -738,13 +623,10 @@ fn revoke_others(key: &ClientKey, control: &Path, pending: &Path) {
     }
 }
 
-/// The keychain item that keeps the client's key: its service.
 const CLIENT_KEY_SERVICE: &str = "dev.minimal.client-key";
 
-/// The keychain item that keeps the client's key: its account.
 const CLIENT_KEY_ACCOUNT: &str = "minimal";
 
-/// The keychain item that keeps the client's key: its label.
 const CLIENT_KEY_LABEL: &str = "Minimal client signing key";
 
 /// The host keychain as a [`ClientKeyStore`]: the login keychain through
@@ -900,7 +782,6 @@ fn run_key_tool_within(
     })
 }
 
-/// The text a keychain tool printed on its standard error.
 #[cfg(target_os = "macos")]
 fn key_tool_error(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr).trim().to_owned()
@@ -1001,7 +882,6 @@ mod host_key {
 
     use super::{CLIENT_KEY_ACCOUNT, CLIENT_KEY_LABEL, CLIENT_KEY_SERVICE, ClientKeyError};
 
-    /// The attributes of the item that keeps the client's key.
     const ATTRIBUTES: [(&str, &str); 2] = [
         ("service", CLIENT_KEY_SERVICE),
         ("account", CLIENT_KEY_ACCOUNT),
@@ -1072,7 +952,6 @@ fn root_expiry(identity: &Identity, identity_path: &Path, now: u64) -> Result<u6
     Ok(not_after)
 }
 
-/// What one read of the proxy's audit log gave back.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AuditBatch {
     /// The record lines, in log order, as the log holds them.
@@ -1083,7 +962,6 @@ pub struct AuditBatch {
     pub no_log: bool,
 }
 
-/// The records of a followed audit read, batch by batch.
 pub struct AuditStream {
     client: ControlClient,
     /// The bytes of a line that the proxy has not finished.
@@ -1104,11 +982,6 @@ impl AuditStream {
     /// The next batch: the records up to the proxy's next `caught_up` line.
     /// `None` when the read timed out first. The records read so far are
     /// kept for the next call.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the connection fails or closes, and
-    /// [`MintError::Refused`] when the proxy refuses the read.
     pub fn next_batch(&mut self) -> Result<Option<AuditBatch>, MintError> {
         loop {
             match self.client.stream.read_until(b'\n', &mut self.pending) {
@@ -1151,24 +1024,16 @@ impl AuditStream {
     }
 }
 
-/// One connection to the proxy's control socket.
 pub struct ControlClient {
     path: PathBuf,
     stream: BufReader<UnixStream>,
 }
 
 impl ControlClient {
-    /// Connects to the control socket at `path`.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::NotRunning`] when nothing answers there.
     pub fn connect(path: &Path) -> Result<Self, MintError> {
         Self::connect_with_timeout(path, CONTROL_TIMEOUT)
     }
 
-    /// Connects to the control socket at `path`, and waits at most
-    /// `timeout` for each read and write.
     fn connect_with_timeout(path: &Path, timeout: Duration) -> Result<Self, MintError> {
         let not_running = |error| MintError::NotRunning {
             path: path.to_owned(),
@@ -1223,17 +1088,10 @@ impl ControlClient {
         }
     }
 
-    /// Reads the audit records whose subject is one of `subjects`, each
-    /// box id in the proxy's text form, from the proxy's log. The
-    /// proxy reads its log files, and this client opens none of them.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the connection fails, and
-    /// [`MintError::Refused`] when the proxy refuses the read. A proxy that
-    /// sends nothing for the connection's read timeout gives
-    /// [`MintError::Control`] with [`io::ErrorKind::TimedOut`], so the read
-    /// never waits without end.
+    /// Reads the audit records whose subject is one of `subjects`, each box id in the proxy's text
+    /// form. A proxy that sends nothing for the connection's read timeout gives
+    /// [`MintError::Control`] with [`io::ErrorKind::TimedOut`], so the read never waits without
+    /// end.
     pub fn read_audit(mut self, subjects: &[String]) -> Result<AuditBatch, MintError> {
         self.send_audit(subjects, false)?;
         let mut stream = AuditStream::new(self);
@@ -1242,14 +1100,9 @@ impl ControlClient {
             .ok_or_else(|| MintError::Control(io::ErrorKind::TimedOut.into()))
     }
 
-    /// Reads the audit records whose subject is one of `subjects`, and then
-    /// each new one as the proxy writes it, until the stream is dropped and
-    /// the connection closes.
-    /// Each [`AuditStream::next_batch`] waits at most `poll` for the proxy.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the request is not sent.
+    /// Reads the audit records whose subject is one of `subjects`, and then each new one as the
+    /// proxy writes it, until the stream is dropped. Each [`AuditStream::next_batch`] waits at
+    /// most `poll` for the proxy.
     pub fn follow_audit(
         mut self,
         subjects: &[String],
@@ -1278,16 +1131,12 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Registers `key` with the proxy, so it verifies handles signed under
-    /// it. With `box_id`, the proxy records that the box uses the
-    /// key, and keeps the key until the box is forgotten.
+    /// Registers `key` with the proxy, so it verifies handles signed under it. With `box_id`, the
+    /// proxy keeps the key until the box is forgotten.
     ///
     /// # Errors
     ///
-    /// [`MintError::Control`] when the connection fails,
-    /// [`MintError::KeysInUse`] when the proxy's bound is full of keys that
-    /// running boxes use, and [`MintError::Refused`] when the proxy refuses
-    /// the key for another reason.
+    /// [`MintError::KeysInUse`] when the proxy's bound is full of keys that running boxes use.
     pub fn register_client_key(
         &mut self,
         key: &ClientKey,
@@ -1321,12 +1170,6 @@ impl ControlClient {
 
     /// Registers `key` with the proxy in place of every other client key,
     /// which the proxy revokes.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the connection fails, and
-    /// [`MintError::Refused`] when the proxy refuses the key or does not
-    /// record the revocation.
     pub fn replace_client_key(&mut self, key: &ClientKey) -> Result<(), MintError> {
         let kid = key.kid();
         match self.ask(&Request::ReplaceClientKey { key: key.public() }, CLIENT_KEY) {
@@ -1353,12 +1196,6 @@ impl ControlClient {
     /// after `min secret set` wrote one. The proxy replies after
     /// it re-issued the root and published it to the identity file, so a box
     /// created after an `Ok` reads a root that permits the rule's authorities.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the connection fails, and
-    /// [`MintError::Refused`] when the proxy did not re-issue or publish the
-    /// root, with its reason.
     pub fn recertify_root(&mut self) -> Result<(), MintError> {
         self.ask(
             &bep::control::RecertifyRequest::RecertifyRoot,
@@ -1368,12 +1205,6 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Tells the proxy to forget the box `box_id`.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the connection fails, and
-    /// [`MintError::Refused`] when the proxy refuses the request.
     pub fn forget_box(&mut self, box_id: &str) -> Result<(), MintError> {
         self.ask(
             &Request::ForgetBox {
@@ -1385,13 +1216,6 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Records the mint of the member `identifier` for the box `box_id` in
-    /// the proxy's audit log.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the connection fails, and
-    /// [`MintError::Refused`] when the proxy refuses the record.
     pub fn record_mint(&mut self, box_id: &str, identifier: &str) -> Result<(), MintError> {
         self.ask(
             &Request::RecordMint {
@@ -1404,15 +1228,8 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Revokes every sealed value that names the box `box_id`, and records
-    /// the revocation in the proxy's audit log. `minvmd`
-    /// sends this request when a live box is destroyed, and `min` never
-    /// does, so only the tests use it here.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the connection fails, and
-    /// [`MintError::Refused`] when the proxy refuses the revocation.
+    /// `minvmd` sends this request when a live box is destroyed, and `min` never does, so only
+    /// the tests use it here.
     #[cfg(test)]
     pub(crate) fn revoke_box(&mut self, box_id: &str) -> Result<(), MintError> {
         self.ask(
@@ -1425,15 +1242,8 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Registers the box `box_id` with its declared egress and its address
-    /// stance. `owner` is the listener of the proxy that the box's VM host
-    /// starts: only that host's `live_boxes` list drops the box's kept
-    /// registration after a restart.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::Control`] when the connection fails, and
-    /// [`MintError::Refused`] when the proxy refuses the registration.
+    /// `owner` is the listener of the proxy that the box's VM host starts: only that host's
+    /// `live_boxes` list drops the box's kept registration after a restart.
     pub fn register_box(
         &mut self,
         box_id: &str,
@@ -1459,12 +1269,7 @@ impl ControlClient {
     }
 }
 
-/// A box id as the proxy names a box: 32 lowercase hex digits. A UUID loses
-/// its hyphens.
-///
-/// # Errors
-///
-/// [`MintError::BoxId`] for any other text.
+/// A box id as the proxy names a box: 32 lowercase hex digits. A UUID loses its hyphens.
 pub fn box_id_hex(box_id: &str) -> Result<String, MintError> {
     let digits: String = box_id.trim().chars().filter(|c| *c != '-').collect();
     if digits.len() == 32 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1474,7 +1279,6 @@ pub fn box_id_hex(box_id: &str) -> Result<String, MintError> {
     }
 }
 
-/// A unique handle id: 128 random bits as lowercase hex.
 fn handle_id() -> Result<String, MintError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| MintError::Random)?;
@@ -1497,10 +1301,6 @@ fn module_authorities(module: &Module) -> Vec<String> {
         .collect()
 }
 
-/// The claims of a sign-in reference for box `box_id` on Box Host `node`:
-/// the module as its store, the sign-in's `instance` as its identifier, the
-/// module's authorities as its own, no injection form, and
-/// `expiry` as its expiry.
 #[must_use]
 pub fn sign_in_claims(
     box_id: &str,
@@ -1524,12 +1324,9 @@ pub fn sign_in_claims(
     }
 }
 
-/// One grant's sealed value.
 pub struct Minted {
     /// The grant: the environment variable the value is for.
     pub grant: String,
-    /// The sealed value. The create request carries it to the box, which
-    /// holds it in the grant's environment variable.
     pub sealed: Zeroizing<String>,
     /// The member's expiry, in seconds since the Unix epoch: the end of the
     /// root CA's validity.
@@ -1546,36 +1343,26 @@ impl fmt::Debug for Minted {
     }
 }
 
-/// A box with GitHub grants, as the mint and the registration read it.
 #[derive(Debug, Clone)]
 pub struct GrantBox {
-    /// The box id the host minted for this creation.
     pub box_id: String,
     /// The GitHub grants, by the environment variable each one lands in.
     pub grants: Vec<String>,
-    /// The authorities the box's declared egress admits.
     pub egress: Vec<String>,
-    /// The box's address stance.
     pub stance: Stance,
-    /// The owner the box registers under ([`ControlClient::register_box`]).
     pub owner: Option<String>,
 }
 
-/// Mints and seals a sign-in reference for each of `grant_box`'s grants
-/// under `key`, and registers the box and then the key with the proxy over
-/// `control`. `now` is the time of the mint, in seconds
-/// since the Unix epoch.
+/// Mints and seals a sign-in reference for each of `grant_box`'s grants under `key`, and registers
+/// the box and then the key with the proxy over `control`. `now` is in seconds since the Unix
+/// epoch.
 ///
-/// The client's key is registered last, after every other step succeeded,
-/// so a failed mint leaves no key the proxy trusts and no box uses. After
-/// it, one `mint` record per member goes to the proxy's audit log.
-/// A record the proxy does not take is a warn line, and the
-/// mint stands: the box and its key are registered by then. When
-/// the key's registration fails, the box is forgotten again, so a failed
-/// mint leaves neither a key nor a box behind. The
-/// sealed values leave this process only after this function returns, so
-/// no handle is delivered under a key the proxy does not know. Nothing
-/// here asks for a sign-in: the keychain gives the item's metadata only.
+/// The key is registered last, after every other step succeeded, so a failed mint leaves no key
+/// that the proxy trusts and no box uses. When the key's registration fails, the box is forgotten
+/// again. The sealed values leave this process only after this function returns, so no handle is
+/// delivered under a key the proxy does not know. After the key, one `mint` record per member goes
+/// to the proxy's audit log. A record the proxy does not take is a warn line, and the mint stands.
+/// Nothing here asks for a sign-in: the keychain gives the item's metadata only.
 ///
 /// # Errors
 ///
@@ -1604,7 +1391,6 @@ pub fn mint_and_register(
     let sealing = identity
         .key(bep::keys::Role::Sealing)
         .map_err(identity_error)?;
-    // BEP-005: the member lives as long as the root it is trusted under.
     let expiry = root_expiry(identity, identity_path, now)?;
     // The Box Host is the sealing key's fingerprint, the name `bep serve`
     // opens values under.
@@ -1663,24 +1449,20 @@ pub fn mint_and_register(
         grant_box.stance,
         grant_box.owner.as_deref(),
     ) {
-        // BEP-003: a reply that fails, a read timeout for one, can follow a
-        // box the proxy stored. That connection can still carry the late
-        // reply, so the forget goes over a new one.
+        // A failed reply, such as a read timeout, can follow a box the proxy stored. That
+        // connection can still carry the late reply, so the forget goes over a new one.
         if !matches!(error, MintError::NotRunning { .. }) {
             forget_on_a_new_connection(&control.path, &box_id, "its registration failed");
         }
         return Err(error);
     }
-    // BEP-063: the key is registered before a handle signed under it is
-    // delivered. It goes last, so no failed step leaves it registered.
-    // A failed key reply, a read timeout for one, can leave the late reply
-    // on this connection, so the forget goes over a new one here too.
+    // A failed key reply can leave a late reply on this connection, so the forget goes over a new
+    // one here too.
     if let Err(error) = control.register_client_key(key, Some(&box_id)) {
         forget_on_a_new_connection(&control.path, &box_id, "its key was refused");
         return Err(error);
     }
-    // BEP-067: one `mint` record per member, through the proxy, the log's
-    // only writer.
+    // The proxy is the audit log's only writer.
     for identifier in &identifiers {
         if let Err(error) = control.record_mint(&box_id, identifier) {
             tracing::warn!(
@@ -1694,9 +1476,6 @@ pub fn mint_and_register(
     Ok(minted)
 }
 
-/// The claims of a store handle for box `box_id` on Box Host `node`, under
-/// `rule`: its store and identifier, its registered authorities as the
-/// authorities, its injection form, and `expiry` as the expiry.
 #[must_use]
 pub fn store_claims(
     box_id: &str,
@@ -1719,11 +1498,9 @@ pub fn store_claims(
     }
 }
 
-/// One minted store handle.
 pub struct StoreHandle {
     /// The handle, a JWS of `typ` `gatehouse-store-handle+jws`.
     pub jws: Zeroizing<String>,
-    /// The handle's unique id.
     pub jti: String,
     /// The handle's expiry, in seconds since the Unix epoch: the end of the
     /// root CA's validity.
@@ -1740,14 +1517,13 @@ impl fmt::Debug for StoreHandle {
     }
 }
 
-/// Mints a store handle for the box `box_id` under `rule`, signed under
-/// `key`, and registers `key` with the proxy over `control` before it
-/// returns the handle. `now` is the time of the mint, in seconds
-/// since the Unix epoch.
+/// Mints a store handle for the box `box_id` under `rule`, signed under `key`, and registers `key`
+/// with the proxy over `control` before it returns the handle. `now` is in seconds since the Unix
+/// epoch.
 ///
-/// The handle's Box Host is the fingerprint of the proxy's sealing key, and
-/// its expiry is the end of the root CA's validity. The handle carries no
-/// value: the proxy reads the value from the store at each request.
+/// The handle's Box Host is the fingerprint of the proxy's sealing key, and its expiry is the end
+/// of the root CA's validity. The handle carries no value: the proxy reads the value from the
+/// store at each request.
 ///
 /// # Errors
 ///
@@ -1794,7 +1570,6 @@ pub fn mint_store_handle(
     let jti = handle_id()?;
     let claims = store_claims(&box_id, &node, rule, now, expiry, jti.clone());
     let jws = Zeroizing::new(handle::sign(&key.0, &claims));
-    // BEP-063: the key is registered before the handle leaves this process.
     control.register_client_key(key, Some(&box_id))?;
     tracing::info!(
         box_id = %box_id,
@@ -1808,26 +1583,22 @@ pub fn mint_store_handle(
     Ok(StoreHandle { jws, jti, expiry })
 }
 
-/// A store reference that a `[secret-store-rules]` rule accepted: the grant
-/// the value lands in, and the rule the proxy redeems it under.
+/// A store reference that a `[secret-store-rules]` rule accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreGrant {
     /// The grant: the environment variable the value is for.
     pub grant: String,
-    /// The accepted rule, in the form the proxy holds it.
     pub rule: StoreRule,
 }
 
-/// Mints a store handle for each of `grants` for the box `box_id`, and
-/// seals each one as a `store` member. Each grant gets
-/// its own sealed value. [`mint_store_handle`] registers `key` before it
-/// gives a handle, so no handle leaves this process under a key the proxy
-/// does not know. After each mint, one `mint` record goes to the proxy's
-/// audit log. A record that the proxy does not take is a warn
-/// line, and the mint stands.
+/// Mints a store handle for each of `grants` for the box `box_id`, and seals each one as its own
+/// `store` member. [`mint_store_handle`] registers `key` before it gives a handle, so no handle
+/// leaves this process under a key the proxy does not know. After each mint, one `mint` record
+/// goes to the proxy's audit log. A record that the proxy does not take is a warn line, and the
+/// mint stands.
 ///
-/// The box must be registered with the proxy before this runs: the caller
-/// does that, and forgets the box when this fails.
+/// The box must be registered with the proxy before this runs. The caller does that, and forgets
+/// the box when this fails.
 ///
 /// # Errors
 ///
@@ -2035,22 +1806,16 @@ fn forget_on_a_new_connection(path: &Path, box_id: &str, after: &str) {
     }
 }
 
-/// A box the proxy holds for a creation that has not finished. Dropped
-/// before [`ProxyRegistration::keep`], it tells the proxy to forget the
-/// box, so a creation that fails after the mint leaves no declared egress
-/// behind.
+/// A box the proxy holds for a creation that has not finished. Dropped before
+/// [`ProxyRegistration::keep`], it tells the proxy to forget the box, so a creation that fails
+/// after the mint leaves no declared egress behind.
 ///
-/// The client's key stays registered: the control socket has no request
-/// that withdraws a key. The forget ends the box's use of the key, and the
-/// client keeps that key for its next mint.
+/// The client's key stays registered: the control socket has no request that withdraws a key.
 ///
-/// The forget runs only on a failed creation. A Ctrl-C ends the process
-/// in `std::process::exit`, which runs no destructor, so it leaves the box
-/// at the proxy until the box's destroy forgets it: `minvmd` revokes and
-/// forgets a live box when it withdraws the box's row. Inside a
-/// tokio runtime it runs on a blocking thread, so it never holds up a
-/// runtime worker. It waits at most [`FORGET_TIMEOUT`] for each read and
-/// write.
+/// A Ctrl-C ends the process in `std::process::exit`, which runs no destructor, so the box stays
+/// at the proxy until the box's destroy forgets it. Inside a tokio runtime the forget runs on a
+/// blocking thread, so it never holds up a runtime worker. It waits at most [`FORGET_TIMEOUT`]
+/// for each read and write.
 #[must_use = "a dropped registration forgets the box at the proxy"]
 #[derive(Debug)]
 pub struct ProxyRegistration {
@@ -2059,12 +1824,6 @@ pub struct ProxyRegistration {
 }
 
 impl ProxyRegistration {
-    /// A registration of the box `box_id` with the proxy that serves
-    /// `control_path`.
-    ///
-    /// # Errors
-    ///
-    /// [`MintError::BoxId`] when `box_id` is not a box id.
     pub fn new(control_path: PathBuf, box_id: &str) -> Result<Self, MintError> {
         Ok(Self {
             control_path,
@@ -2096,10 +1855,8 @@ impl Drop for ProxyRegistration {
             }
         };
         match tokio::runtime::Handle::try_current() {
-            // The runtime waits for its blocking threads before it shuts
-            // down, so a runtime shutdown does not lose the forget. A
-            // Ctrl-C exits the process with no drop, and the box's
-            // destroy forgets that box.
+            // The runtime waits for its blocking threads before it shuts down, so a runtime
+            // shutdown does not lose the forget.
             Ok(runtime) => drop(runtime.spawn_blocking(forget)),
             Err(_) => forget(),
         }
@@ -2179,7 +1936,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A key store that is locked: it gives no key and keeps none.
     struct Locked;
 
     impl ClientKeyStore for Locked {
@@ -2192,7 +1948,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A control socket that refuses every request, on a thread of its own.
     fn serve_refusing(path: &Path) {
         let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         std::thread::spawn(move || {
@@ -2222,8 +1977,6 @@ pub(crate) mod tests {
         });
     }
 
-    // Architecture principle 3: a proxy that accepts the audit read and
-    // never answers ends the read with a timeout, not a wait without end.
     #[test]
     fn an_audit_read_the_proxy_never_answers_times_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -2240,9 +1993,6 @@ pub(crate) mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    // BEP-063: a store handle is a `gatehouse-store-handle+jws` signed under
-    // the client's key, with the box, the host, the rule and the root's
-    // validity end, and the key is registered before the handle returns.
     #[test]
     fn store_handle_signed_and_key_registered() {
         let dir = tempfile::tempdir().unwrap();
@@ -2258,13 +2008,10 @@ pub(crate) mod tests {
             .unwrap();
         runtime.spawn(control.run());
 
-        // A keychain that refuses the key gets a replacement, registered at
-        // the proxy and kept for the next mint.
         let store = RefusingOnce::default();
         let key = local_client_key_at(&store, &path).unwrap();
         assert_eq!(local_client_key_at(&store, &path).unwrap().kid(), key.kid());
         assert!(clients.read().unwrap().contains(&key.kid()));
-        // A locked keychain is not a refusal: no key is replaced.
         let err = local_client_key_at(&Locked, &path).unwrap_err();
         assert!(matches!(err, MintError::KeyStore(_)), "{err}");
 
@@ -2318,8 +2065,6 @@ pub(crate) mod tests {
         .unwrap();
         assert_ne!(again.jti, minted.jti);
 
-        // A root whose validity ended mints nothing and names the command
-        // that replaces it.
         let (_, expired) = proxy_identity(NOW);
         let err = mint_store_handle(
             &expired,
@@ -2338,8 +2083,6 @@ pub(crate) mod tests {
             "{err}"
         );
 
-        // A proxy that refuses the key gets no handle, and the person reads
-        // why the box was not created.
         let refusing = dir.path().join("refusing.sock");
         serve_refusing(&refusing);
         let mut client = ControlClient::connect(&refusing).unwrap();
@@ -2361,7 +2104,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A key store that keeps its key in memory.
     #[derive(Default)]
     struct Kept(RefCell<Option<[u8; 32]>>);
 
@@ -2423,9 +2165,6 @@ pub(crate) mod tests {
         (runtime, clients)
     }
 
-    // A box registers under the owner the client names, the listener
-    // of its own VM host's proxy, and the proxy keeps that owner with the
-    // box, whichever host started the proxy.
     #[test]
     fn register_box_keeps_the_owner_the_client_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -2482,8 +2221,6 @@ pub(crate) mod tests {
         Ok((key, minted))
     }
 
-    // BEP-063: every creation signs under the client's one kept key, so two
-    // creations leave one client key at the proxy, not one for each box.
     #[test]
     fn two_creations_register_one_client_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -2508,8 +2245,6 @@ pub(crate) mod tests {
         assert_eq!(kept_registrations(&path), vec![first.public()]);
     }
 
-    // A keychain tool that waits on a prompt nobody answers is killed at
-    // the deadline, and creation gets an error, not a hang.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_key_tool_past_its_deadline_is_killed() {
@@ -2533,9 +2268,6 @@ pub(crate) mod tests {
         assert_eq!(out.stdout, b"secret");
     }
 
-    // On Linux the client's key is one Secret Service item under `service`
-    // and `account`, as text. A locked keyring keeps the key, so its error
-    // never reads as a refused key that the client replaces.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_linux_client_key_is_one_secret_service_item() {
@@ -2556,12 +2288,9 @@ pub(crate) mod tests {
         );
         let held = host_key::find_in(&items).unwrap().unwrap();
         assert_eq!(HostClientKeyStore::decode(&held).unwrap().kid(), key.kid());
-        // An item written with a line end holds the same key.
         let line = Zeroizing::new(format!("{secret}\n").into_bytes());
         assert_eq!(HostClientKeyStore::decode(&line).unwrap().kid(), key.kid());
 
-        // A locked keyring refuses with the step that ends it, in the
-        // message that box creation prints.
         items.set_locked(true);
         let Err(ClientKeyError::Store(detail)) = host_key::find_in(&items) else {
             panic!("a locked keyring gave the key")
@@ -2590,8 +2319,6 @@ pub(crate) mod tests {
         );
     }
 
-    // BEP-063: a key the keychain refuses this program is replaced, kept for
-    // the next creation, and registered before the mint gives a sealed value.
     #[test]
     fn a_refused_client_key_is_replaced_and_registered_before_the_mint() {
         let dir = tempfile::tempdir().unwrap();
@@ -2599,7 +2326,6 @@ pub(crate) mod tests {
         let (_runtime, clients) = serve_control(&path);
         let (_, identity) = proxy_identity(ROOT_END);
 
-        // An earlier creation kept and registered this key.
         let old = ClientKey::generate().unwrap();
         ControlClient::connect(&path)
             .unwrap()
@@ -2613,30 +2339,20 @@ pub(crate) mod tests {
         let (replacement, minted) = create(&store, &identity, &path, BOX_ID).unwrap();
         assert_eq!(minted.len(), 1);
         assert_ne!(replacement.kid(), old.kid());
-        // The replacement is registered by the time the sealed value leaves
-        // the mint, and the proxy revoked the old key.
         assert!(clients.read().unwrap().contains(&replacement.kid()));
         assert!(!clients.read().unwrap().contains(&old.kid()));
         assert_eq!(kept_registrations(&path), vec![replacement.public()]);
-        // The keychain keeps the replacement for the next creation.
         assert_eq!(
             local_client_key_at(&store, &path).unwrap().kid(),
             replacement.kid()
         );
 
-        // A proxy that refuses the replacement gets no sealed value.
         let refusing = dir.path().join("refusing.sock");
         serve_refusing(&refusing);
         let err = create(&store, &identity, &refusing, BOX_ID).unwrap_err();
         assert!(matches!(err, MintError::Refused { .. }), "{err}");
     }
 
-    // BEP-063: a key the keychain refuses is replaced, and the proxy keeps
-    // the old key verifying the store handles and sign-in references of the
-    // boxes created under it until those boxes end, after a restart too
-    // (the ruling on gominimal/arch#144). The forget of the last such box
-    // revokes the old key. A proxy that refuses the replacement leaves the
-    // store as it was, so the next creation tries again.
     #[test]
     fn a_replaced_client_key_keeps_verifying_until_its_boxes_end() {
         const SIGNED_IN_BOX: &str = "0192f0c1-7a2b-7c3d-8e4f-a0b1c2d3e4f6";
@@ -2667,8 +2383,6 @@ pub(crate) mod tests {
             |clients: &Registry, key: &ClientKey| clients.read().unwrap().contains(&key.kid());
 
         let (runtime, clients) = serve_control(&path);
-        // One box holds a store handle under the old key, and another a
-        // sign-in reference.
         let before = mint(&old);
         assert!(verifies(&clients, &before));
         let kept = Kept::default();
@@ -2683,7 +2397,6 @@ pub(crate) mod tests {
         let replacement = local_client_key_at(&store, &path).unwrap();
         assert_ne!(replacement.kid(), old.kid());
         assert!(holds(&clients, &replacement));
-        // The replacement finished, and the old key still verifies.
         assert!(!pending_revoke_path(&path).exists());
         assert!(verifies(&clients, &before));
         assert!(holds(&clients, &old));
@@ -2693,14 +2406,11 @@ pub(crate) mod tests {
         assert!(verifies(&clients, &before));
         assert!(holds(&clients, &replacement));
 
-        // The store handle's box ends. The sign-in reference's box runs on,
-        // so the old key stays.
         ControlClient::connect(&path)
             .unwrap()
             .forget_box(BOX_HEX)
             .unwrap();
         assert!(verifies(&clients, &before));
-        // The last box ends, and the old key no longer verifies.
         ControlClient::connect(&path)
             .unwrap()
             .forget_box(&box_id_hex(SIGNED_IN_BOX).unwrap())
@@ -2726,9 +2436,6 @@ pub(crate) mod tests {
         assert_eq!(*store.kept.borrow(), Some(*old.secret()));
     }
 
-    // BEP-063: when running boxes use every key the proxy holds, a
-    // replacement is refused, the creation fails with text that says why,
-    // and the store keeps the key it had.
     #[test]
     fn a_replacement_past_a_bound_of_keys_in_use_fails_the_creation() {
         let dir = tempfile::tempdir().unwrap();
@@ -2780,9 +2487,6 @@ pub(crate) mod tests {
         }
     }
 
-    // BEP-063: a revoke that fails after the store keeps the replacement is
-    // retried at the next creation, so the replaced key does not stay
-    // registered.
     #[test]
     fn a_replaced_client_key_is_revoked_at_the_proxy_after_a_failed_revoke() {
         let dir = tempfile::tempdir().unwrap();
@@ -2838,8 +2542,6 @@ pub(crate) mod tests {
         }
     }
 
-    // BEP-063: a creation that gets a refusal after another creation kept a
-    // replacement uses that replacement, and revokes no key the store keeps.
     #[test]
     fn a_replaced_client_key_is_revoked_at_the_proxy_once_for_two_creations() {
         let dir = tempfile::tempdir().unwrap();
@@ -2875,8 +2577,6 @@ pub(crate) mod tests {
         }
     }
 
-    // BEP-063: a replacement that the store does not keep revokes no key at
-    // the proxy, so running boxes keep their store handles.
     #[test]
     fn a_replacement_the_store_does_not_keep_revokes_no_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -2893,9 +2593,6 @@ pub(crate) mod tests {
         assert!(clients.read().unwrap().contains(&old.kid()));
     }
 
-    // BEP-032: `bep serve` reads the default config dir only, so a store
-    // handle under a rule from a `--config-dir` override is minted only when
-    // `bep serve` holds the same rule, and refused with the reason otherwise.
     #[test]
     fn a_store_rule_under_config_dir_is_minted_only_when_bep_reads_it() {
         const NPM: &str = "[secret-store-rules.npm-token]\n\
@@ -2910,7 +2607,6 @@ pub(crate) mod tests {
         std::fs::write(over.join("minimal/config.toml"), NPM).unwrap();
         let check = || bep_reads_store_rule(&rule(), &over, &bep_config, &organization);
 
-        // The rule exists only below the override: refused, with the reason.
         let err = check().unwrap_err();
         assert!(matches!(err, MintError::RuleNotRead { .. }), "{err}");
         assert_eq!(
@@ -2923,17 +2619,13 @@ pub(crate) mod tests {
             )
         );
 
-        // `bep serve` holds the rule in another form: refused.
         std::fs::create_dir_all(bep_config.parent().unwrap()).unwrap();
         std::fs::write(&bep_config, NPM.replace("Bearer ", "Token ")).unwrap();
         assert!(matches!(check(), Err(MintError::BepRuleDiffers { .. })));
 
-        // `bep serve` holds the same rule: minted.
         std::fs::write(&bep_config, NPM).unwrap();
         check().unwrap();
 
-        // An override that names the default config dir is what `bep serve`
-        // reads, whatever the file holds.
         std::fs::write(&bep_config, "").unwrap();
         bep_reads_store_rule(
             &rule(),
@@ -2960,8 +2652,6 @@ pub(crate) mod tests {
         (bep_config, organization, over)
     }
 
-    // BEP-032: a rule that differs in `bep serve`'s file names that file and
-    // each field that differs, not the override.
     #[test]
     fn a_rule_that_differs_for_bep_names_its_fields() {
         let dir = tempfile::tempdir().unwrap();
@@ -2986,7 +2676,6 @@ pub(crate) mod tests {
         );
     }
 
-    // BEP-032: a `deny` rule in `bep serve`'s file is named as a deny.
     #[test]
     fn a_rule_that_bep_denies_says_deny() {
         let dir = tempfile::tempdir().unwrap();
@@ -3023,7 +2712,6 @@ pub(crate) mod tests {
         );
     }
 
-    // BEP-032: a file that `bep serve` cannot read is named, with why.
     #[test]
     fn a_bep_config_that_does_not_read_is_named() {
         let dir = tempfile::tempdir().unwrap();
@@ -3045,7 +2733,6 @@ pub(crate) mod tests {
         );
         assert!(!text.contains("--config-dir"), "{text}");
 
-        // An organization file that does not read is named in its place.
         std::fs::write(&bep_config, "").unwrap();
         std::fs::create_dir_all(organization.parent().unwrap()).unwrap();
         std::fs::write(&organization, "not toml [").unwrap();
@@ -3056,8 +2743,6 @@ pub(crate) mod tests {
         assert_eq!(file, &organization);
     }
 
-    // BEP-032: a rule that `bep serve` refuses when it reads it gives the
-    // refusal, which names the file.
     #[test]
     fn a_rule_that_bep_refuses_gives_the_refusal() {
         let dir = tempfile::tempdir().unwrap();

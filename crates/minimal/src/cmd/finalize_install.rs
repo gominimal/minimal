@@ -1,72 +1,49 @@
-//! `min finalize-install` — the one privileged step for every host need:
-//! the user-namespace profile, names, the classifier tree and
-//! KVM group membership, each probed on this host and carried in one
-//! script only while it is missing.
+//! `min finalize-install`: probes each host need (the user-namespace profile, names, the
+//! classifier tree, KVM group membership) and carries the missing ones in one privileged script.
 
 use serde::Serialize;
 
 use super::*;
 
-/// What a finished host is told, with exit 0.
 pub(crate) const FINISHED: &str =
     "Every part of the install is finished on this machine; there is nothing to run.";
 
-/// The last line of a completed run that added no group membership.
 pub(crate) const PICKED_UP: &str = "Running boxes pick this up on their next start.";
 
-/// The last line of a completed run that added the operator to the `kvm`
-/// group: a membership is read at login, so no running process has it yet.
+/// A group membership is read at login, so no running process has it yet.
 pub(crate) const NEEDS_LOGIN: &str = "KVM group membership starts at your next login: log out \
      and back in, or restart the daemon from a new login.";
 
-/// The first line of what a run whose script ended with an error prints,
-/// over one line per item ([`run_report`]). Each step runs on its own, so
-/// the steps after a failed one still ran; the error can also be `sudo`'s,
-/// before any step ran, so the line claims neither.
+/// The error can be `sudo`'s, before any step ran, so the line claims neither that steps ran nor
+/// that they did not.
 pub(crate) const RUN_FAILED: &str =
     "min finalize-install: the install script ended with an error, shown above.";
 
-/// The file route a caller without a terminal is pointed at.
 pub(crate) const SCRIPT_POINTER: &str =
     "f=$(mktemp) && min finalize-install --show --script > \"$f\" && sudo sh \"$f\"";
 
-/// The same route for `--undo`: the removal script, never the install's.
 pub(crate) const UNDO_SCRIPT_POINTER: &str =
     "f=$(mktemp) && min finalize-install --undo --show --script > \"$f\" && sudo sh \"$f\"";
 
-/// The heading the items no script can fix are listed under.
 pub(crate) const CANNOT_HEADING: &str = "can't do on this machine:";
 
-/// What a waiting item is listed as.
 pub(crate) const WAITING: &str = "waiting on a daemon";
 
-/// The `--show --json` document's schema.
 pub(crate) const SCHEMA: &str = "min/v1/finalize-install";
 
-/// The names item's cause when no daemon reports the DNS service's port
-/// to point the resolver at.
 const NO_PORT: &str = "no daemon is reachable to report the port its DNS service listens on";
 
-/// How long the names item waits on the daemons for a port before it
-/// reports itself waiting: one bounded read, so a probe from the installer
-/// (`--show --script` in a shell with no timeout of its own) never hangs
-/// on a daemon that accepts and does not answer.
+/// One bounded read, so a probe from the installer (`--show --script` in a shell with no timeout
+/// of its own) never hangs on a daemon that accepts and does not answer.
 const DAEMON_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The KVM item's id, read by the run to pick its closing line.
 pub(crate) const KVM_ID: &str = "kvm-group";
 
-/// The last line of a completed run that added the operator to the group
-/// of the TPM device: a membership is read at login.
 pub(crate) const TPM_NEEDS_LOGIN: &str = "TPM device group membership starts at your next login: log out and back in, or restart the \
      daemon from a new login.";
 
-/// The TPM device item's id, read by the run to pick its closing line.
 pub(crate) const TPM_ID: &str = "tpm-group";
 
-/// What a command says after it names an encrypted file store whose key is
-/// in a file, on a host where the TPM device item is missing: the command
-/// that changes it, and what that command does and does not change.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const TPM_ACCESS_NOTE: &str = "`min finalize-install --tpm` adds you to the group \
      that can open this machine's TPM. From your next login, the TPM seals the key of each \
@@ -76,18 +53,13 @@ pub(crate) const TPM_ACCESS_NOTE: &str = "`min finalize-install --tpm` adds you 
      clearing it, and that destroys the other keys sealed to it. The store that exists now keeps \
      its key in a file.";
 
-/// [`TPM_ACCESS_NOTE`] when `item`, this host's TPM device item, is
-/// missing: the device is there, it does not open for this user, and the
-/// script has a step that opens it. No note when the device opens, when
-/// the host has none, and when no step opens it.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn tpm_access_note_over(item: Option<&Item>) -> Option<&'static str> {
     item.filter(|item| item.id == TPM_ID && item.state == ItemState::Missing)
         .map(|_| TPM_ACCESS_NOTE)
 }
 
-/// [`tpm_access_note_over`] this host's TPM device item. A unit test reads
-/// no device of the host it runs on, so it gets no note.
+/// A unit test reads no device of the host it runs on, so it gets no note.
 pub(crate) fn tpm_access_note() -> Option<&'static str> {
     #[cfg(all(target_os = "linux", not(test)))]
     {
@@ -99,69 +71,49 @@ pub(crate) fn tpm_access_note() -> Option<&'static str> {
     }
 }
 
-/// [`tpm_access_note`] as a sentence that follows another on one line, or
-/// nothing.
 pub(crate) fn tpm_access_sentence() -> String {
     tpm_access_note()
         .map(|note| format!(" {note}"))
         .unwrap_or_default()
 }
 
-/// The line ahead of the first block: the status the script ends with,
-/// 0 until a block fails. See [`Plan::script`].
 const STEP_STATUS_START: &str = "# Each step runs on its own: a step that fails does not stop the steps after it.\n\
      minimal_status=0\n";
 
-/// The lines after each block's subshell: the block's status, kept when it
-/// is the first that failed.
 const STEP_STATUS_RECORD: &str = ")\n\
      minimal_step=$?\n\
      set -e\n\
      [ \"$minimal_status\" -ne 0 ] || minimal_status=$minimal_step\n";
 
-/// The script's last lines: it exits with the status of the first step
-/// that failed, 0 when none did.
 const STEP_STATUS_END: &str = "\n# The status of the first step that failed, 0 when none did.\n\
      exit \"$minimal_status\"\n";
 
-/// One item's state on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ItemState {
-    /// Installed and holding: nothing to run.
     Done,
-    /// Wanted: the script carries this item's step.
     Missing,
-    /// A host fact no script changes blocks it; `cause` says which.
     Cannot,
-    /// Wanted, but not renderable until a daemon reports what the step
-    /// needs; `cause` says what is awaited. Never blocks the other items.
+    /// Needs a daemon to report a value before the step can be written. Never blocks the other
+    /// items.
     Waiting,
 }
 
-/// One part of the install, as `--show` lists it and the script carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Item {
-    /// The stable id a caller matches on.
     pub id: &'static str,
-    /// The plain-language name of what the item gives the operator.
     pub label: &'static str,
     pub state: ItemState,
-    /// What the operator loses today, while the item is missing.
     pub today: Option<String>,
-    /// `today` as separate lines, when it is a list: the summary sets one
-    /// under the other, and the JSON keeps `today`'s single line.
+    /// `today` as separate lines, when it is a list. The JSON keeps `today`'s single line.
     #[serde(skip)]
     today_list: Vec<String>,
-    /// What the step changes, when it runs.
     pub step: Option<String>,
-    /// Why no script can fix it, when none can.
     pub cause: Option<String>,
-    /// The step's block in the script, while the item is missing.
     #[serde(skip)]
     script: Option<String>,
-    /// The id of the item whose block this one runs just ahead of, while
-    /// that item is missing too.
+    /// The id of the item whose block this one runs just ahead of, while that item is missing
+    /// too.
     #[serde(skip)]
     script_before: Option<&'static str>,
 }
@@ -230,7 +182,6 @@ impl Item {
     }
 }
 
-/// The `--show --json` document.
 #[derive(Serialize)]
 struct Report<'a> {
     schema: &'static str,
@@ -238,16 +189,14 @@ struct Report<'a> {
     items: &'a [Item],
 }
 
-/// Every item this host has, probed: the one source the summary, the
-/// JSON and the script render from, so what `--show` names is what a run
-/// installs.
+/// The one source the summary, the JSON and the script render from, so what `--show` names is
+/// what a run installs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
     pub items: Vec<Item>,
 }
 
 impl Plan {
-    /// Whether every item is done.
     pub(crate) fn finished(&self) -> bool {
         self.items.iter().all(|item| item.state == ItemState::Done)
     }
@@ -264,36 +213,23 @@ impl Plan {
             .filter(|item| item.state == ItemState::Cannot)
     }
 
-    /// The exit status `--show --json` and a run that runs nothing end
-    /// with: 0 once every item is done, 1 while any is not — missing,
-    /// waiting or blocked alike, since none of those is a finished host.
     pub(crate) fn exit_code(&self) -> i32 {
         i32::from(!self.finished())
     }
 
-    /// Whether the script adds the operator to the `kvm` group, which
-    /// decides the closing line: a membership is read at login.
     pub(crate) fn adds_kvm_group(&self) -> bool {
         self.missing().any(|item| item.id == KVM_ID)
     }
 
-    /// Whether the script adds the operator to the group of the TPM
-    /// device, which adds a closing line: a membership is read at login.
     pub(crate) fn adds_tpm_group(&self) -> bool {
         self.missing().any(|item| item.id == TPM_ID)
     }
 
-    /// Whether the script installs an item other than a group membership:
-    /// one a running box picks up at its next start.
     pub(crate) fn installs_other_items(&self) -> bool {
         self.missing()
             .any(|item| item.id != KVM_ID && item.id != TPM_ID)
     }
 
-    /// The one script a run executes and `--show --script` prints: one
-    /// header over the missing items' blocks, in order. `None` while no
-    /// item is missing — a finished host, or one whose every open item no
-    /// script can fix.
     pub(crate) fn script(&self) -> Option<String> {
         let missing: Vec<&Item> = self.missing().collect();
         if missing.is_empty() {
@@ -305,9 +241,6 @@ impl Plan {
             labels.join(", ")
         );
         let mut script = crate::resolver::script_header(&what, crate::resolver::FINALIZE_SHOWN_BY);
-        // The blocks keep plan order. A block that must run before another
-        // item's block moves to just ahead of it. Two items that carry the
-        // same block run it once.
         let moved = |item: &Item| {
             item.script_before
                 .is_some_and(|id| missing.iter().any(|other| other.id == id))
@@ -322,14 +255,10 @@ impl Plan {
             );
             ordered.push(item);
         }
-        // Each block runs in a subshell of its own under `set -e`, so a step
-        // that refuses ends its own block and not the steps after it
-        // (#4115: a DNS step that refused skipped deny-all egress). No block
-        // reads what another one sets. A block that writes into a root-owned
-        // directory checks that directory itself before it writes, so a
-        // directory one step refuses is refused by every step that writes
-        // there. The script ends with the status of the first block that
-        // failed, and the run reports each item.
+        // Each block runs in its own subshell under `set -e`, so a step that refuses ends its own
+        // block and not the steps after it. No block reads what another one sets. A block that
+        // writes into a root-owned directory checks that directory itself, so a directory one
+        // step refuses is refused by every step that writes there.
         let mut body = String::from(STEP_STATUS_START);
         let mut blocks: Vec<&str> = Vec::new();
         for item in ordered {
@@ -346,22 +275,15 @@ impl Plan {
             body.push_str(STEP_STATUS_RECORD);
         }
         body.push_str(STEP_STATUS_END);
-        // The directory check's function, once, at the top level: every
-        // block's subshell inherits it.
+        // Defined once at the top level, so every block's subshell inherits it.
         script.push_str(&crate::resolver::with_root_dirs_function(&body));
         Some(script)
     }
 
-    /// The summary `--show` prints: a ✓/✗ line per item, what a missing one
-    /// costs today and what the step changes, and the items no script can
-    /// fix under their own heading. [`FINISHED`] alone on a finished host.
     pub(crate) fn summary(&self) -> String {
         self.render(true)
     }
 
-    /// The summary a run prints before it elevates, and `--show --script`
-    /// prints beside the script: [`Plan::summary`] without what each step
-    /// changes. `--show` and the script itself say that.
     pub(crate) fn brief(&self) -> String {
         self.render(false)
     }
@@ -423,7 +345,6 @@ impl Plan {
         out
     }
 
-    /// The `--show --json` document.
     pub(crate) fn json(&self) -> String {
         serde_json_lenient::to_string(&Report {
             schema: SCHEMA,
@@ -434,22 +355,15 @@ impl Plan {
     }
 }
 
-/// How a run elevates, decided from whether a terminal can answer a
-/// prompt: with one, `sudo sh <file>`; without one, `sudo -n sh <file>`,
-/// and only when `sudo -n` can run quietly — otherwise the run is refused
-/// with the file route, so no caller hangs on a prompt nothing answers.
+/// Without a terminal the run uses `sudo -n` and is refused when that cannot run quietly, so no
+/// caller hangs on a prompt nothing answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunDecision {
-    /// Run the script with these arguments ahead of the file's path.
     Run(Vec<&'static str>),
-    /// Run nothing: print `message` and exit with `exit`.
     Refuse { message: String, exit: i32 },
 }
 
-/// [`RunDecision`] for a run with (`stdin_is_tty`) or without a terminal;
-/// `sudo_runs_quietly` is whether `sudo -n true` succeeded, consulted only
-/// without one. `pointer` is the file route the refusal names: the
-/// install's or `--undo`'s, whichever the caller runs.
+/// `sudo_runs_quietly` is whether `sudo -n true` succeeded, consulted only without a terminal.
 pub(crate) fn run_decision(
     stdin_is_tty: bool,
     sudo_runs_quietly: bool,
@@ -470,12 +384,6 @@ pub(crate) fn run_decision(
     }
 }
 
-/// `min finalize-install`: probe every part of the install this host
-/// needs, name what is missing, and run the one script that installs it
-/// with `sudo sh <file>` as the only prompt. `--show` prints the summary
-/// and runs nothing; `--show --script` adds the script on stdout; `--show
-/// --json` prints the report and exits non-zero while anything is
-/// missing; `--undo` removes everything the step installed.
 pub async fn cmd_finalize_install(
     global: &GlobalArgs,
     args: FinalizeInstallArgs,
@@ -510,24 +418,19 @@ pub async fn cmd_finalize_install(
     }
     print!("{}", plan.brief());
     let Some(script) = plan.script() else {
-        // Nothing a script can do here: a finished host (exit 0), or one
-        // whose every open item is blocked or waiting (exit 1).
         if plan.exit_code() != 0 {
             exit(plan.exit_code());
         }
         return Ok(());
     };
-    // The installed service runs as one operator; replacing another user's
-    // is not this user's call (spec 18's open question on several users).
+    // The installed service runs as one operator, and this user may not replace another's.
     if let Some(refusal) = crate::resolver::other_operator_refusal_on_this_host() {
         eprintln!("min finalize-install: {refusal}");
         exit(1);
     }
     let status = run_script_as_root(&script, SCRIPT_POINTER)?;
     if !status.success() {
-        // A step that refuses ends its own block, and the other blocks still
-        // run. The host is read again, so each item the script carried
-        // reports its own result.
+        // The other blocks still ran, so the host is read again to report each item.
         let after = plan_for_this_host(global, args.ct_mark_mask, args.tpm).await;
         eprint!("{}", run_report(&plan, &after));
         exit(status.code().unwrap_or(1));
@@ -544,20 +447,14 @@ pub async fn cmd_finalize_install(
     Ok(())
 }
 
-/// The lines a completed run prints before its closing lines: one `✓` line
-/// for each item the script carried, in the form [`run_report`] gives an
-/// installed item. The script carries every missing item and exits 0 only
-/// when every block ran to its end, so an exit of 0 means each one's step
-/// ran.
+/// The script carries every missing item and exits 0 only when every block ran to its end, so an
+/// exit of 0 means each item's step ran.
 pub(crate) fn installed_lines(ran: &Plan) -> String {
     ran.missing()
         .map(|item| format!("  ✓ {}: installed\n", item.label))
         .collect()
 }
 
-/// What a run whose script ended with an error reports: one line per item
-/// the script carried, read from `after`, the host as it is once the
-/// script ended. An item is installed when `after` lists it as done.
 pub(crate) fn run_report(ran: &Plan, after: &Plan) -> String {
     let mut out = format!("{RUN_FAILED}\n");
     for item in ran.missing() {
@@ -574,11 +471,6 @@ pub(crate) fn run_report(ran: &Plan, after: &Plan) -> String {
     out
 }
 
-/// The lines a completed run ends with: [`PICKED_UP`] when the script
-/// installed items other than a group membership, [`NEEDS_LOGIN`] when it
-/// added the operator to the `kvm` group, both — items line first, the
-/// login line last — when both apply. [`TPM_NEEDS_LOGIN`] follows when it
-/// added the operator to the group of the TPM device.
 pub(crate) fn closing_lines(
     installed_other_items: bool,
     added_kvm_group: bool,
@@ -600,18 +492,13 @@ pub(crate) fn closing_lines(
     out
 }
 
-/// Why `--undo` refuses its flags, when it does: `--undo` runs the removal
-/// or, with `--show --script`, prints it; `--show` alone has no summary to
-/// show for a removal, so it is refused rather than guessed at.
 pub(crate) fn undo_flags_refusal(args: &FinalizeInstallArgs) -> Option<&'static str> {
     (args.undo && args.show && !args.script)
         .then_some("--undo takes --show only with --script: `min finalize-install --undo --show --script` prints the removal script")
 }
 
-/// `--ct-mark-mask`'s value: a 0x-prefixed hex value naming exactly two
-/// contiguous bits of the 32-bit connection mark, the shape the install
-/// step itself requires. The step also refuses the ranges well-known
-/// components use, and names them, so that check stays in one place.
+/// The install step also refuses the ranges well-known components use, so that check stays in
+/// one place.
 pub(crate) fn parse_ct_mark_mask(value: &str) -> Result<u32, String> {
     let bits = value
         .strip_prefix("0x")
@@ -624,11 +511,6 @@ pub(crate) fn parse_ct_mark_mask(value: &str) -> Result<u32, String> {
     Ok(bits)
 }
 
-/// `min finalize-install --undo`: remove everything the step installs on
-/// this host (NET-122's removal). The script reads no daemon, so it works
-/// with nothing running, and every step of it tolerates what is already
-/// gone, so it succeeds on a clean host. With `--show --script` it prints
-/// the script and runs nothing.
 fn cmd_finalize_install_undo(show: bool) -> Result<(), anyhow::Error> {
     let script = crate::resolver::undo_command();
     if show {
@@ -638,11 +520,9 @@ fn cmd_finalize_install_undo(show: bool) -> Result<(), anyhow::Error> {
     run_as_root(&script, UNDO_SCRIPT_POINTER)
 }
 
-/// Exits with `code` once stdout and stderr are flushed: `std::process::exit`
-/// runs no destructor, and a piped stdout is block-buffered, so the report
-/// or summary printed just before it would otherwise never reach its reader
-/// (`min finalize-install --show --json > report.json` on an unfinished
-/// host would write an empty file).
+/// `std::process::exit` runs no destructor and a piped stdout is block-buffered, so without the
+/// flush `min finalize-install --show --json > report.json` on an unfinished host would write an
+/// empty file.
 fn exit(code: i32) -> ! {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
@@ -650,8 +530,7 @@ fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// Writes `script` to a private temp file — created exclusively, mode
-/// 0600, so no other user can read or swap it.
+/// The file is created exclusively with mode 0600, so no other user can read or swap it.
 pub(crate) fn write_private_script(script: &str) -> Result<tempfile::NamedTempFile, anyhow::Error> {
     use std::io::Write as _;
     let mut file = tempfile::Builder::new()
@@ -665,11 +544,7 @@ pub(crate) fn write_private_script(script: &str) -> Result<tempfile::NamedTempFi
     Ok(file)
 }
 
-/// Runs a host-setup script as root: written by [`write_private_script`]
-/// and run under the elevation [`run_decision`] picks, whose prompt is the
-/// one privilege prompt. The file is removed once the script exits, and
-/// the process exits with the script's status. The script is the one
-/// `--show --script` prints, byte for byte.
+/// Runs the script `--show --script` prints, byte for byte.
 fn run_as_root(script: &str, pointer: &str) -> Result<(), anyhow::Error> {
     let status = run_script_as_root(script, pointer)?;
     if !status.success() {
@@ -678,8 +553,6 @@ fn run_as_root(script: &str, pointer: &str) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// [`run_as_root`] that returns the script's exit status rather than
-/// exiting with it, so the caller can report before it exits.
 fn run_script_as_root(
     script: &str,
     pointer: &str,
@@ -715,12 +588,7 @@ fn run_script_as_root(
     Ok(status)
 }
 
-/// Every item this host has, probed in the order the summary lists them.
-/// `ct_mark_mask` is `--ct-mark-mask`, the bits the classifier step uses.
-/// `tpm` is `--tpm`: the TPM device item is in the plan only with it.
 async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>, tpm: bool) -> Plan {
-    // The names item sits after the user-namespace profile, ahead of the
-    // `kvm` group or the classifier tree and its QUIC block helper.
     let mut items = other_items_for_this_host(global, ct_mark_mask, tpm);
     let at = items
         .iter()
@@ -730,23 +598,9 @@ async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>, tpm:
     Plan { items }
 }
 
-/// Every item of this host's plan other than names, under the one per-host
-/// scoping both readers share: the user-namespace profile unless the
-/// configured provider is the Linux VM provider, then the `kvm` group
-/// membership for that provider or the classifier tree for the native one,
-/// in that order. A native provider that the `/dev/kvm` fallback chose
-/// (no `--provider`, `MIN_PROVIDER` or `provider` key) also gets the
-/// `kvm` group item when `/dev/kvm` is there but does not open for this
-/// user: joining the group is what makes the VM provider the default
-/// ([`crate::hosts::resolve_default_provider`]). The host line leaves that
-/// item out ([`host_install_for_this_host`]). Last, with `tpm` (`--tpm`)
-/// on a host that has a TPM device, comes the membership of that device's
-/// group. The membership lets every program of the user send the TPM any
-/// command, so it is never in the plan unless asked for, and the host line
-/// never asks. [`plan_for_this_host`] slots the names item in among them
-/// and the host line ([`host_install_for_this_host`]) reads them whole, so
-/// the two read the same items by construction. Every item is Linux-only,
-/// so a macOS host reads none.
+/// The TPM group membership lets every program of the user send the TPM any command, so that item
+/// is in the plan only with `--tpm`, and the host line never asks for it. [`plan_for_this_host`]
+/// and [`host_install_for_this_host`] both read these items, so the plan and the host line agree.
 fn other_items_for_this_host(
     global: &GlobalArgs,
     ct_mark_mask: Option<u32>,
@@ -761,10 +615,8 @@ fn other_items_for_this_host(
         }
         let kvm = crate::hosts::open_kvm_device();
         if global.use_minvmd() {
-            // Formerly BEP-047: the vm-users item is
-            // not offered until minvmd starts the VM and gvproxy through
-            // `sudo -n`. Its drop-in names subcommands minvmd
-            // does not have at this head.
+            // The vm-users item is not offered: its drop-in names subcommands minvmd does not
+            // have.
             items.push(linux::kvm_item_on_this_host(kvm));
         } else {
             items.extend(linux::classifier_items_on_this_host(global, ct_mark_mask));
@@ -781,17 +633,10 @@ fn other_items_for_this_host(
     items
 }
 
-/// The install facts the host line reads beyond the surface verdict:
-/// whether any item of this host's plan other than names is not
-/// done — the items [`other_items_for_this_host`] scopes for this host, the
-/// same ones [`plan_for_this_host`] carries, probed from this host alone (no
-/// daemon read: the names item is the surface verdict the line already
-/// holds). Every item is Linux-only, so a macOS host reads `false`.
 pub(crate) fn host_install_for_this_host(global: &GlobalArgs) -> crate::resolver::HostInstall {
     crate::resolver::HostInstall {
-        // A native host's `kvm` item is an offer, not unfinished setup: the
-        // native provider runs without it, so it never turns the host line
-        // into a note on a healthy start.
+        // A native host's `kvm` item is an offer, not unfinished setup: the native provider runs
+        // without it.
         other_items_unfinished: other_items_for_this_host(global, None, false)
             .iter()
             .filter(|item| global.use_minvmd() || item.id != KVM_ID)
@@ -800,14 +645,10 @@ pub(crate) fn host_install_for_this_host(global: &GlobalArgs) -> crate::resolver
     }
 }
 
-/// The names item's id and label.
 const NAMES_ID: &str = "names";
 const NAMES_LABEL: &str =
     "DNS names for boxes (<box>.min.internal) in every program on this machine";
 
-/// The names item from its verdict: done, missing with the facts the
-/// advisory names and the step that installs them, or blocked by the
-/// note's cause.
 pub(crate) fn names_item(verdict: crate::resolver::NamesVerdict, port: u16) -> Item {
     use crate::resolver::NamesVerdict;
     match verdict {
@@ -850,8 +691,6 @@ pub(crate) fn names_item(verdict: crate::resolver::NamesVerdict, port: u16) -> I
                     }
                 )
             };
-            // The JSON's `today` is the facts on one line; the list, its
-            // count and its indentation are the summary's alone.
             Item {
                 today_list: facts.clone(),
                 ..Item::missing(
@@ -866,13 +705,9 @@ pub(crate) fn names_item(verdict: crate::resolver::NamesVerdict, port: u16) -> I
     }
 }
 
-/// The names item on this host: its verdict over this host's reads and
-/// the answerer port `min ls` reads — each listed VM's own state from its
-/// VM host daemon's control socket, else the daemon's listing.
-/// It never starts a daemon: with none reachable, or none that reports a
-/// port, there is no port to point a script at, and the item says so. The
-/// daemon reads are one bounded attempt ([`DAEMON_READ_DEADLINE`]): a
-/// daemon that does not answer in time is one that is not reachable.
+/// Never starts a daemon: with none reachable, or none that reports a port, there is no port to
+/// point a script at. A daemon that does not answer within [`DAEMON_READ_DEADLINE`] counts as not
+/// reachable.
 async fn names_item_on_this_host(global: &GlobalArgs) -> Item {
     let read = tokio::time::timeout(DAEMON_READ_DEADLINE, answerer_port_from_daemons(global)).await;
     let (answerer, held_no_channel) = match read {
@@ -890,8 +725,6 @@ async fn names_item_on_this_host(global: &GlobalArgs) -> Item {
         }
     };
     let Some((port, bound)) = answerer else {
-        // No port to point a script at yet: the item waits on a daemon,
-        // and never blocks the items the script can carry without one.
         let cause = match held_no_channel {
             Some(port) => crate::resolver::port_held_no_channel_warning(port),
             None => NO_PORT.to_string(),
@@ -918,12 +751,9 @@ async fn names_item_on_this_host(global: &GlobalArgs) -> Item {
     names_item(verdict, port)
 }
 
-/// The names item when no daemon reports a port its channel reaches — no
-/// daemon answered in time, none runs, or none reports a port (D3472).
-/// When the installed DNS service is stale or not running and `min
-/// finalize-install` can reinstall it, that service is what holds the
-/// port (or will, once it runs), so the item offers its reinstall at that
-/// port. Otherwise the item waits on a daemon, for `cause`.
+/// When the installed DNS service is stale or not running and can be reinstalled, that service
+/// holds the port (or will, once it runs), so the item offers the reinstall at that port.
+/// Otherwise the item waits on a daemon, for `cause`.
 async fn reinstall_or_waiting(
     global: &GlobalArgs,
     held_no_channel: Option<u16>,
@@ -944,12 +774,8 @@ async fn reinstall_or_waiting(
     Item::waiting(NAMES_ID, NAMES_LABEL, cause)
 }
 
-/// The names item when no daemon reports a port its channel reaches and
-/// the installed DNS service is stale or not running (D3472): the item the
-/// verdict decides at the service's port, so the script reinstalls the
-/// service. `None` when `min finalize-install` offers no reinstall
-/// ([`crate::resolver::AnswererStep::reinstall_offered`]): the caller then
-/// reports the item as waiting on a daemon. Pure over the reads.
+/// `None` when no reinstall is offered
+/// ([`crate::resolver::AnswererStep::reinstall_offered`]). Pure over the reads.
 pub(crate) fn reinstall_item(
     detection: &(
         crate::resolver::Hook,
@@ -976,9 +802,8 @@ pub(crate) fn reinstall_item(
     Some(names_item(verdict, port))
 }
 
-/// The answerer port the daemons report (with whether it is bound), and
-/// the port a listing holds with no channel behind it, over every VM's
-/// listing (`min ls`'s read).
+/// Returns the answerer port the daemons report (with whether it is bound), and the port a
+/// listing holds with no channel behind it.
 async fn answerer_port_from_daemons(global: &GlobalArgs) -> (Option<(u16, bool)>, Option<u16>) {
     let listings = ls_listings_best_effort(global).await;
     let mut answerer = None;
@@ -1013,9 +838,7 @@ async fn answerer_port_from_daemons(global: &GlobalArgs) -> (Option<(u16, bool)>
     (answerer, held_no_channel)
 }
 
-/// The Linux-only items: the user-namespace profile, the classifier tree
-/// and KVM group membership. Each is pure over pre-read facts, so its
-/// table is unit-tested on every platform the suite runs on.
+/// The Linux-only items. Each is pure over pre-read facts, so its tests run on every platform.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod linux {
     use super::*;
@@ -1028,25 +851,18 @@ pub(crate) mod linux {
     };
     use paths::PLACE_REQUEST_SOCKET;
 
-    /// What the classifier block prints when a daemon
-    /// was running while the step installed. That daemon read this machine
-    /// before the install. A daemon of this release reads it again once it is
-    /// placed, but one started by an earlier release does not. No single quote:
-    /// the block echoes it in one.
+    /// Printed by the classifier block when a daemon was running while the step installed. That
+    /// daemon read this machine before the install, and one started by an earlier release does not
+    /// read it again once placed. It holds no single quote, because the block echoes it in one.
     pub(crate) const DAEMON_RUNNING_NOTE: &str = "note: a Minimal daemon is running. If a box \
          you start next still says this machine cannot enforce its egress yet, restart the daemon. Run \
          min host stop local0 --provider local, which stops each running box and then the daemon. \
          Then run min ls --provider local, which starts the daemon again.";
 
-    /// [`DAEMON_RUNNING_NOTE`] for the daemon of `minimal_dir`, the
-    /// `--minimal-dir` this run was given: both commands carry the flag, so
-    /// they stop and start the daemon the step placed, not the default one.
-    /// The directory prints absolute, as the daemon resolves it
-    /// (`std::path::absolute`): a relative one would name another directory
-    /// when the person runs the commands from another working directory.
-    /// No quoting is needed: the socket path is the absolute directory joined
-    /// with more names, and the block refuses a socket path outside
-    /// `[A-Za-z0-9._/-]` before it renders this note.
+    /// Both commands carry `--minimal-dir`, so they stop and start the daemon the step placed, not
+    /// the default one. The directory prints absolute, because a relative one would name another
+    /// directory when the commands run from another working directory. No quoting is needed: the
+    /// block refuses a socket path outside `[A-Za-z0-9._/-]` before it renders this note.
     pub(crate) fn daemon_running_note(minimal_dir: Option<&str>) -> String {
         match minimal_dir {
             None => DAEMON_RUNNING_NOTE.to_string(),
@@ -1067,15 +883,13 @@ pub(crate) mod linux {
         }
     }
 
-    /// What the step's `--place-listener` prints when no process holds the
-    /// daemon's socket, so no daemon is running: the classifier block prints
-    /// [`DAEMON_RUNNING_NOTE`] for any other outcome, on a host where it
-    /// installed the socket unit that places the restarted daemon.
+    /// What `--place-listener` prints when no process holds the daemon's socket. For any other
+    /// outcome the classifier block prints [`DAEMON_RUNNING_NOTE`], on a host where it installed
+    /// the socket unit that places the restarted daemon.
     pub(crate) const PLACE_NO_HOLDER: &str = "no process holds ";
 
-    /// The `case` pattern for the lines the step's `--place-listener` prints
-    /// about a holder it did not place. The classifier block prints these
-    /// lines from a placement that succeeded, and drops the progress lines.
+    /// The `case` pattern for the lines about a holder `--place-listener` did not place. The block
+    /// prints these lines from a placement that succeeded, and drops the progress lines.
     pub(crate) const PLACE_UNPLACED_LINES: &str =
         "'left '*' alone: '* | 'could not place '* | 'every holder of '*";
 
@@ -1096,9 +910,7 @@ pub(crate) mod linux {
     /// spelled as `QUIC443_SUDOERS` in the classifier step.
     pub(crate) const QUIC443_SUDOERS_PATH: &str = "/etc/sudoers.d/minimal-quic443-leaf";
 
-    /// The profile the step installs, the very file the checkout ships.
     const APPARMOR_PROFILE: &str = include_str!("../../../../packaging/apparmor/minimald");
-    /// Its tunable: the binary paths the profile attaches to.
     const APPARMOR_TUNABLE: &str = include_str!("../../../../packaging/apparmor/tunables/minimald");
     const PROFILE_HEREDOC: &str = "MINIMAL_APPARMOR_PROFILE_EOF";
     const TUNABLE_HEREDOC: &str = "MINIMAL_APPARMOR_TUNABLE_EOF";
@@ -1127,7 +939,6 @@ pub(crate) mod linux {
                 .is_some_and(|user| !user.is_empty() && !user.contains('/'))
     }
 
-    /// The facts the user-namespace item decides on.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub(crate) struct UsernsFacts {
         /// `/proc/sys/kernel/apparmor_restrict_unprivileged_userns`, when readable.
@@ -1136,23 +947,17 @@ pub(crate) mod linux {
         pub max_user_namespaces: Option<String>,
         /// Whether `/etc/apparmor.d/minimald` exists.
         pub profile_installed: bool,
-        /// Whether the installed tunables name `daemon`.
         pub tunables_name_daemon: bool,
-        /// Whether `apparmor_parser` is on this host.
         pub parser_present: bool,
-        /// The `minimald` this host runs, absolute, when it is found beside
-        /// this `min`.
+        /// The `minimald` this host runs, absolute, when it is found beside this `min`.
         pub daemon: Option<String>,
-        /// This user's home (`$HOME`), which decides whether the stock
-        /// tunable's `@{HOME}` entry reaches a daemon under it.
+        /// This user's home (`$HOME`), which decides whether the stock tunable's `@{HOME}` entry
+        /// reaches a daemon under it.
         pub home: Option<String>,
     }
 
-    /// The user-namespace item over `facts`: `None` on a host whose kernel
-    /// does not restrict unprivileged user namespaces (nothing to install),
-    /// done when the profile is loaded and attaches this host's daemon,
-    /// and blocked where user namespaces are off altogether or no parser
-    /// can load a profile.
+    /// `None` when the kernel does not restrict unprivileged user namespaces, so there is nothing
+    /// to install.
     pub(crate) fn userns_item_over(facts: &UsernsFacts) -> Option<Item> {
         let max = facts
             .max_user_namespaces
@@ -1219,9 +1024,6 @@ pub(crate) mod linux {
         ))
     }
 
-    /// The step's block: the tunable and the profile written from the bytes
-    /// this script carries, the daemon's path appended where the stock
-    /// tunable does not name it, and the profile loaded.
     fn userns_steps(extra_daemon_path: Option<&str>) -> String {
         let mut script = format!(
             "# The user-namespace profile: lets minimald create the user namespace every\n\
@@ -1254,7 +1056,6 @@ pub(crate) mod linux {
         script
     }
 
-    /// [`userns_item_over`] this host's reads.
     pub(crate) fn userns_item_on_this_host() -> Option<Item> {
         let daemon = std::env::current_exe()
             .ok()
@@ -1296,22 +1097,15 @@ pub(crate) mod linux {
         })
     }
 
-    /// The cgroup2 mount the classifier tree needs, as `/proc/self/mountinfo`
-    /// reports it at the conventional mountpoint.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Cgroup2Mount {
-        /// No cgroup2 filesystem is mounted at `/sys/fs/cgroup`.
         Absent,
-        /// Mounted without `nsdelegate`: a box's cgroup namespace is no
-        /// delegation boundary, so no leaf would hold a box for its life.
+        /// A box's cgroup namespace is no delegation boundary, so no leaf would hold a box for its
+        /// life.
         WithoutNsdelegate,
-        /// Mounted `nsdelegate`.
         Delegated,
     }
 
-    /// [`Cgroup2Mount`] from the text of `/proc/self/mountinfo`: the line
-    /// whose mountpoint is `/sys/fs/cgroup` and whose filesystem type is
-    /// `cgroup2`, with `nsdelegate` among its super options.
     pub(crate) fn cgroup2_mount_from(mountinfo: &str) -> Cgroup2Mount {
         for line in mountinfo.lines() {
             let Some((pre, post)) = line.split_once(" - ") else {
@@ -1332,63 +1126,40 @@ pub(crate) mod linux {
         Cgroup2Mount::Absent
     }
 
-    /// The classifier item's facts, read once per plan and pure to decide
-    /// over.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct ClassifierFacts {
-        /// The table's presence marker is there with exactly one well-formed
-        /// `ct-mark-mask-0x…` record beside it ([`table_present`]): the
-        /// reading minimald's `table_marker_present` makes, so the item and
-        /// the daemon agree on what installed means. A marker without its
+        /// The presence marker is there with exactly one well-formed `ct-mark-mask-0x…` record
+        /// beside it, the reading minimald's `table_marker_present` makes. A marker without its
         /// record is a step that did not finish.
         pub(crate) table_present: bool,
-        /// The mask in that record, when the table is present: the bits
-        /// the loaded table classifies with. The step's block passes it
-        /// on when `--ct-mark-mask` does not name one, so a refresh and
-        /// the boot unit keep the operator's earlier choice.
+        /// The mask in that record, when the table is present. The step's block passes it on when
+        /// `--ct-mark-mask` does not name one, so a refresh and the boot unit keep the operator's
+        /// earlier choice.
         pub(crate) recorded_mask: Option<u32>,
-        /// `--ct-mark-mask`: the bits this run installs with. A table
-        /// loaded with other bits is not done.
+        /// A table loaded with other bits is not done.
         pub(crate) requested_mask: Option<u32>,
-        /// The copy at [`CLASSIFIER_PROGRAM_PATH`] reads as
-        /// [`CLASSIFIER_SCRIPT`] byte for byte: the copy outlives an
-        /// upgrade of this binary and the units run it, so one that differs
+        /// The copy at [`CLASSIFIER_PROGRAM_PATH`] reads as [`CLASSIFIER_SCRIPT`] byte for byte.
+        /// The copy outlives an upgrade of this binary and the units run it, so one that differs
         /// is a stale step.
         pub(crate) copy_current: bool,
-        /// Whether the three units are installed and enabled; `None` where
-        /// the host has no systemctl and so is owed none.
+        /// `None` where the host has no systemctl and so is owed no units.
         pub(crate) units_enabled: Option<bool>,
         /// The uid the tree is delegated to when it is not this process's.
         pub(crate) other_owner: Option<u32>,
         /// This process runs as root: the item is the account's, not root's.
         pub(crate) root: bool,
-        /// The cgroup2 mount the tree needs.
         pub(crate) mount: Cgroup2Mount,
-        /// The pid of the running daemon when it stands outside the tree's
-        /// daemon leaf: a daemon no placement reached, so it cannot decide a
-        /// host-address box's egress per box until it is placed.
+        /// The pid of the running daemon when it stands outside the tree's daemon leaf. No
+        /// placement reached it, so it cannot decide a host-address box's egress per box until it
+        /// is placed.
         pub(crate) unplaced_daemon: Option<u32>,
-        /// Whether the placement socket listens at
-        /// [`paths::PLACE_REQUEST_SOCKET`]; `None` where the host has no
-        /// systemctl and so is owed no placement unit. The unit file can be
-        /// installed and enabled while the socket is stopped (a boot that
-        /// dropped its job, or an operator's `systemctl stop`), and then no
-        /// later daemon start is placed. The unit sets `RemoveOnStop=yes`,
-        /// so the socket file is there exactly while the unit listens.
+        /// `None` where the host has no systemctl and so is owed no placement unit. The unit file
+        /// can be installed and enabled while the socket is stopped (a boot that dropped its job,
+        /// or an operator's `systemctl stop`), and then no later daemon start is placed. The unit
+        /// sets `RemoveOnStop=yes`, so the socket file is there exactly while the unit listens.
         pub(crate) placer_listening: Option<bool>,
     }
 
-    /// The classifier item over its facts: done once the tree's marker,
-    /// this build's copy of the step, and (where systemd is there) its
-    /// enabled units are all present; blocked by another account's tree, by
-    /// running as root, by the mount the tree needs, or by an operator
-    /// name or socket path the block cannot spell; otherwise missing, with
-    /// the one block that installs or refreshes the lot for `operator`'s
-    /// daemon, whose listener lives at `socket`. An un-enrolled host has
-    /// no source identity, and needs none: the step classifies the two
-    /// identities as two cgroup matches and translates nothing, and an
-    /// association later adds the reserved addresses to the same matches
-    /// without a reinstall.
     #[cfg(test)]
     pub(crate) fn classifier_item_over(
         facts: &ClassifierFacts,
@@ -1398,9 +1169,6 @@ pub(crate) mod linux {
         classifier_item_over_in(facts, operator, socket, None)
     }
 
-    /// [`classifier_item_over`] for the daemon of `minimal_dir`, the
-    /// `--minimal-dir` this run was given, which the block's restart note
-    /// names (see [`daemon_running_note`]).
     pub(crate) fn classifier_item_over_in(
         facts: &ClassifierFacts,
         operator: &str,
@@ -1436,12 +1204,9 @@ pub(crate) mod linux {
             && facts.copy_current
             && facts.units_enabled != Some(false)
         {
-            // The step is installed, but the running
-            // daemon is outside its leaf, or the placement socket that
-            // places each later start is not listening. Each is its own
-            // state, and the remedy is only what is missing: the socket
-            // started again, the step's --place-listener for the daemon
-            // holding the socket now, or both.
+            // The step is installed, but the running daemon may be outside its leaf, or the
+            // placement socket may not be listening. Each is its own state, and the remedy is only
+            // what is missing.
             let placer_down = facts.placer_listening == Some(false);
             // Placing the running daemon spells both names into the root
             // block, so they pass the same check the install does. Only
@@ -1498,8 +1263,6 @@ pub(crate) mod linux {
                         .to_string(),
                     start_placer,
                 ),
-                // Two causes, one per line in the summary: the daemon that
-                // runs now, then the next start.
                 (Some(pid), true) => {
                     let causes = vec![daemon_cause(pid), placer_cause];
                     Item {
@@ -1577,15 +1340,10 @@ pub(crate) mod linux {
         Item::cannot(CLASSIFIER_ID, CLASSIFIER_LABEL, cause.to_string())
     }
 
-    /// Why `operator` or `socket` cannot go into the step's block, or `None`
-    /// when both can. The two names ride in a shell single-quoted word in a
-    /// block run as root, in a unit file (systemd expands `%` specifiers
-    /// everywhere and `$` in `ExecStart=`), through `awk -v` (backslash
-    /// escapes), and the socket path as one whitespace-delimited field of
-    /// /proc/net/unix. Only the characters none of those read are admitted;
-    /// anything else is a name the block cannot spell safely, and the item
-    /// says so rather than rendering a line that never finds the daemon, or
-    /// one the shell reads as more than one word.
+    /// The two names ride in a single-quoted shell word in a block run as root, in a unit file
+    /// (systemd expands `%` specifiers everywhere and `$` in `ExecStart=`), through `awk -v`
+    /// (backslash escapes), and the socket path as one whitespace-delimited field of
+    /// /proc/net/unix. Only the characters none of those read are admitted.
     fn unsafe_name_cause(operator: &str, socket: &str) -> Option<&'static str> {
         if operator.is_empty() {
             Some(
@@ -1619,21 +1377,9 @@ pub(crate) mod linux {
         }
     }
 
-    /// The step's block: the classifier's step written from the bytes this
-    /// binary carries to its root-owned copy (beside the target, then moved
-    /// over it) and run with no source identity; a run that fails puts the
-    /// previous copy back and stops the block, so the units already
-    /// installed keep the copy they were written for. Then the units — a boot
-    /// oneshot that re-runs the step, and the placement pair: a socket unit
-    /// the daemon connects to at start and the template service systemd
-    /// starts per connection — enabled, the path pair an earlier install
-    /// left removed, and the placement run once for the daemon that may
-    /// already be listening.
-    ///
-    /// `mask`, when there is one, is passed to the step as
-    /// `--ct-mark-mask` both now and in the boot unit: the mask's record
-    /// lives in cgroupfs, which a reboot empties, so the unit is what keeps
-    /// the operator's bits across one.
+    /// `mask`, when there is one, is passed to the step as `--ct-mark-mask` both now and in the
+    /// boot unit: the mask's record lives in cgroupfs, which a reboot empties, so the unit is what
+    /// keeps the operator's bits across one.
     fn classifier_steps(operator: &str, socket: &str, mask: Option<u32>, note: &str) -> String {
         let mask = mask
             .map(|bits| format!(" --ct-mark-mask 0x{bits:08x}"))
@@ -1770,15 +1516,10 @@ pub(crate) mod linux {
         )
     }
 
-    /// The table's presence, as minimald's `table_marker_present` reads
-    /// it: the marker directory under `root`, and beside it exactly one
-    /// well-formed `ct-mark-mask-0x…` record naming the bits the loaded
-    /// table classifies with (the step writes both in one install). A
-    /// marker alone, a record that does not parse, or two that disagree
-    /// is a step that did not finish, and reads as not installed.
-    ///
-    /// The mask is the one the record names, and `None` reads as not
-    /// installed.
+    /// Reads the table's presence as minimald's `table_marker_present` does: the marker directory
+    /// under `root` and exactly one well-formed `ct-mark-mask-0x…` record beside it. A marker
+    /// alone, a record that does not parse, or two that disagree is a step that did not finish, and
+    /// reads as not installed (`None`).
     pub(crate) fn recorded_mask(root: &std::path::Path) -> Option<u32> {
         if !root.join("classifier-table").is_dir() {
             return None;
@@ -1801,32 +1542,18 @@ pub(crate) mod linux {
         mask
     }
 
-    /// A mask as the step spells it, or the step's default when there is
-    /// none.
     fn mask_hex(mask: Option<u32>) -> String {
         mask.map_or_else(|| "0x30000000".to_string(), |bits| format!("0x{bits:08x}"))
     }
 
-    /// The QUIC block helper's facts: whether the helper and its sudoers
-    /// drop-in are each a file owned by root.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct Quic443HelperFacts {
-        /// [`QUIC443_HELPER_PATH`] is a root-owned file.
         pub(crate) helper_root_owned: bool,
-        /// [`QUIC443_SUDOERS_PATH`] is a root-owned file. Where this account
-        /// cannot look inside its directory (some distributions make
-        /// `/etc/sudoers.d` root-only), `sudo -n -l` lists a NOPASSWD rule
-        /// that names the helper.
+        /// Where this account cannot look inside the directory (some distributions make
+        /// `/etc/sudoers.d` root-only), `sudo -n -l` lists a NOPASSWD rule that names the helper.
         pub(crate) sudoers_root_owned: bool,
     }
 
-    /// The QUIC block helper item: done when the helper and its
-    /// sudoers drop-in are installed root-owned. Otherwise it names the
-    /// helper's path and carries its own block, the classifier step's
-    /// helper-only mode, which runs ahead of the classifier step. A
-    /// classifier step that refuses (a connection-mark conflict, say) then
-    /// leaves the helper installed. It is blocked by what blocks the
-    /// classifier step.
     #[cfg(test)]
     pub(crate) fn quic443_helper_item_over(
         helper: Quic443HelperFacts,
@@ -1837,8 +1564,9 @@ pub(crate) mod linux {
         quic443_helper_item_over_in(helper, classifier, operator, socket, None)
     }
 
-    /// [`quic443_helper_item_over`] for the daemon of `minimal_dir`, as
-    /// [`classifier_item_over_in`].
+    /// The helper carries its own block, the classifier step's helper-only mode, which runs ahead
+    /// of the classifier step. A classifier step that refuses (a connection-mark conflict, say)
+    /// then leaves the helper installed. The item is blocked by what blocks the classifier step.
     pub(crate) fn quic443_helper_item_over_in(
         helper: Quic443HelperFacts,
         classifier: &ClassifierFacts,
@@ -1861,7 +1589,6 @@ pub(crate) mod linux {
             minimal_dir,
         );
         match step.script {
-            // The wording is the task's diagnostics line.
             Some(_) => Item {
                 script_before: Some(CLASSIFIER_ID),
                 ..Item::missing(
@@ -1887,18 +1614,10 @@ pub(crate) mod linux {
         }
     }
 
-    /// The setting the script runs the classifier step under, so the step
-    /// prints its warnings and errors and not its progress. The placement
-    /// call runs without it, because the script reads what that call prints.
+    /// The step prints only warnings and errors under this. The placement call runs without it,
+    /// because the script reads what that call prints.
     const CLASSIFIER_QUIET: &str = "MINIMAL_CLASSIFIER_QUIET=1";
 
-    /// The QUIC block helper's block: the classifier step's helper-only
-    /// mode, from a copy of the bytes this binary carries staged under an
-    /// exclusive name, once the directory it is staged in and every
-    /// directory on its path have passed the root-owned check. The copy the
-    /// boot unit runs is left alone, and the staged copy is removed whether
-    /// the step installs or refuses. The block then ends with the step's
-    /// status, which [`Plan::script`] records like any block's.
     fn quic443_helper_steps(operator: &str) -> String {
         format!(
             "# The QUIC block helper and its sudoers rule, from the egress classifier's\n\
@@ -1921,19 +1640,12 @@ pub(crate) mod linux {
         )
     }
 
-    /// What a refusal of the QUIC block helper's directory says was not
-    /// installed.
     const QUIC443_HELPER_WHAT: &str = "the QUIC block helper";
 
-    /// What a refusal of the classifier step's directory says was not
-    /// installed.
     const CLASSIFIER_WHAT: &str = "deny-all egress enforcement";
 
-    /// The classifier copy's file name, which its staged names start with.
     const CLASSIFIER_PROGRAM_NAME: &str = "install-host-classifier.sh";
 
-    /// The classifier item and the QUIC block helper item over this host's
-    /// reads, in that order.
     pub(crate) fn classifier_items_on_this_host(
         global: &GlobalArgs,
         ct_mark_mask: Option<u32>,
@@ -1979,10 +1691,8 @@ pub(crate) mod linux {
         ]
     }
 
-    /// Whether this account's sudo rules, listed by `sudo -n -l`, let it run
-    /// `path` with no password. A broad rule such as `NOPASSWD: ALL` does
-    /// not count: it says nothing of the drop-in. False when sudo is absent
-    /// or asks.
+    /// A broad rule such as `NOPASSWD: ALL` does not count: it says nothing of the drop-in. False
+    /// when sudo is absent or asks.
     fn sudo_lets_this_account_run(path: &str) -> bool {
         std::process::Command::new("sudo")
             .args(["-n", "-l"])
@@ -1995,8 +1705,6 @@ pub(crate) mod linux {
             })
     }
 
-    /// Whether a `sudo -l` listing has a NOPASSWD rule whose commands name
-    /// `path` itself, as the drop-in's rule does.
     pub(crate) fn sudo_listing_names_nopasswd(listing: &str, path: &str) -> bool {
         listing.lines().any(|line| {
             line.split_once("NOPASSWD:").is_some_and(|(_, commands)| {
@@ -2007,16 +1715,11 @@ pub(crate) mod linux {
         })
     }
 
-    /// The pid of the running native daemon for `socket` when it stands
-    /// outside the tree's daemon leaf under `root`, and `None` when no such
-    /// daemon runs, when it is in its leaf, or when the leaf is not there.
-    /// The pid is the holder of the instance lock beside the socket, as the
-    /// kernel lists it in `/proc/locks`, never the pid written into the file:
-    /// the file is the account's to edit, and a lock no process holds names
-    /// nothing. It counts only while `/proc/<pid>/comm` reads `minimald`,
-    /// and only while its cgroup is readable and outside the tree: a holder
-    /// anywhere under `root` (a box leaf among them) is never reported, as
-    /// the step's `--place-listener` never moves it.
+    /// The pid is the holder of the instance lock beside the socket, as the kernel lists it in
+    /// `/proc/locks`, never the pid written into the file: the file is the account's to edit, and
+    /// a lock no process holds names nothing. It counts only while `/proc/<pid>/comm` reads
+    /// `minimald` and its cgroup is readable and outside the tree. A holder anywhere under `root`
+    /// (a box leaf among them) is never reported, as the step's `--place-listener` never moves it.
     fn unplaced_daemon_pid(root: &std::path::Path, socket: &std::path::Path) -> Option<u32> {
         use std::os::unix::fs::MetadataExt as _;
         let lock = socket.parent()?.join(paths::MINIMALD_LOCK_FILE);
@@ -2043,10 +1746,8 @@ pub(crate) mod linux {
         (!stands_in_tree(&cgroup, std::path::Path::new("/sys/fs/cgroup"), root)?).then_some(pid)
     }
 
-    /// Whether a `/proc/<pid>/cgroup` listing places the process under
-    /// `root` in the cgroup2 hierarchy mounted at `mount`, read from its
-    /// one unified `0::` line. `None` when there is no such line, which is
-    /// unknown and so never reported as outside.
+    /// `None` when the listing has no unified `0::` line, which is unknown and so never reported
+    /// as outside.
     pub(crate) fn stands_in_tree(
         cgroup: &str,
         mount: &std::path::Path,
@@ -2060,13 +1761,9 @@ pub(crate) mod linux {
         )
     }
 
-    /// The pid holding an exclusive `flock` on the file at device `dev`
-    /// (`st_dev`) and inode `inode`: a holder [`lock_holders`] lists for
-    /// the inode that also has the file open, which one of its
-    /// `<proc>/<pid>/fd/*` entries statting to `dev` and `inode` shows.
-    /// The listing's device is not compared: `/proc/locks` prints the
-    /// superblock's, and on btrfs `stat` gives the subvolume's own
-    /// anonymous device instead, so the two differ for the same file.
+    /// The listing's device is not compared: `/proc/locks` prints the superblock's, and on btrfs
+    /// `stat` gives the subvolume's own anonymous device instead, so the two differ for the same
+    /// file.
     pub(crate) fn lock_holder(
         proc: &std::path::Path,
         locks: &str,
@@ -2084,10 +1781,9 @@ pub(crate) mod linux {
         })
     }
 
-    /// The pids holding an exclusive `flock` on an inode numbered `inode`
-    /// on any device, read from a `/proc/locks` listing: `<n>: FLOCK
-    /// ADVISORY WRITE <pid> <major>:<minor>:<inode> <start> <end>`.
-    /// Blocked waiters (`->` lines) are not holders.
+    /// Matches the inode on any device in `/proc/locks` lines of the form `<n>: FLOCK ADVISORY
+    /// WRITE <pid> <major>:<minor>:<inode> <start> <end>`. Blocked waiters (`->` lines) are not
+    /// holders.
     pub(crate) fn lock_holders(locks: &str, inode: u64) -> Vec<u32> {
         locks
             .lines()
@@ -2111,12 +1807,6 @@ pub(crate) mod linux {
             .collect()
     }
 
-    /// [`classifier_item_over`]'s inputs from this host's reads: the table's
-    /// presence, the root-owned copy's bytes against this binary's, the
-    /// units and their `multi-user.target` links where the host has
-    /// systemctl, the tree's owner, this process's uid and account, the
-    /// cgroup2 mount, and the native daemon's socket path for this
-    /// `--minimal-dir`.
     fn classifier_facts_on_this_host(
         global: &GlobalArgs,
         ct_mark_mask: Option<u32>,
@@ -2140,9 +1830,8 @@ pub(crate) mod linux {
             ]
             .iter()
             .all(|path| std::path::Path::new(path).exists())
-                // The path pair an earlier install left is the placement
-                // that SELinux can stop, so an
-                // install that still carries it is not done.
+                // A leftover path-unit pair is a placement SELinux can stop, so an install that
+                // still carries it is not done.
                 && !std::path::Path::new(LEGACY_PLACE_UNIT_PATH_PATH).exists()
         });
         // The tree is delegated to one account: the step chowns the boxes
@@ -2184,14 +1873,9 @@ pub(crate) mod linux {
             socket,
         )
     }
-    /// The KVM item over the result of opening `/dev/kvm` for reading and
-    /// writing:
-    /// done when it opens; missing — the step adds `operator` to the `kvm`
-    /// group — on `EACCES`, unless `already_member` says the group database
-    /// lists the operator already, when only a new login is missing and
-    /// the step has nothing to add (and nothing to record for `--undo` to
-    /// take back); blocked when the device is not there, or on any other
-    /// error, named.
+
+    /// When `already_member` is true the group database lists the operator already, so only a new
+    /// login is missing and the step has nothing to add or record for `--undo` to take back.
     pub(crate) fn kvm_item_over(
         open: Result<(), std::io::Error>,
         operator: &str,
@@ -2263,14 +1947,10 @@ pub(crate) mod linux {
         }
     }
 
-    /// Whether `group` (the `/etc/group` text) lists `operator` as a member
-    /// of `kvm`: a membership the running login does not carry yet.
     pub(crate) fn in_kvm_group(group: &str, operator: &str) -> bool {
         in_group(group, "kvm", operator)
     }
 
-    /// Whether `group` (the `/etc/group` text) lists `operator` as a member
-    /// of the group `name`.
     pub(crate) fn in_group(group: &str, name: &str, operator: &str) -> bool {
         !operator.is_empty()
             && group.lines().any(|line| {
@@ -2282,10 +1962,8 @@ pub(crate) mod linux {
             })
     }
 
-    /// Whether the native provider's plan offers the `kvm` group item: only
-    /// when the `/dev/kvm` fallback chose the native provider (`defaulted`:
-    /// no `--provider`, `MIN_PROVIDER` or `provider` key named it) and
-    /// `/dev/kvm` is there but did not open (`open`) for lack of permission.
+    /// `defaulted` is true when no `--provider`, `MIN_PROVIDER` or `provider` key named the native
+    /// provider, so the `/dev/kvm` fallback chose it.
     pub(crate) fn offers_native_kvm_item(defaulted: bool, open: &std::io::Result<()>) -> bool {
         defaulted
             && open
@@ -2293,8 +1971,6 @@ pub(crate) mod linux {
                 .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
     }
 
-    /// The `kvm` item as the native provider's plan offers it: a missing
-    /// step says what joining the group changes for a host that runs no VM.
     pub(crate) fn native_kvm_item(mut item: Item) -> Item {
         if item.state == ItemState::Missing {
             item.today = Some(NATIVE_KVM_TODAY.to_string());
@@ -2303,44 +1979,25 @@ pub(crate) mod linux {
         item
     }
 
-    /// What a native host loses while the operator is outside the `kvm`
-    /// group, as the native provider's `kvm` item says it.
     pub(crate) const NATIVE_KVM_TODAY: &str = "min uses the native provider, not the VM \
         provider, because /dev/kvm does not open for you";
 
-    /// What joining the `kvm` group changes on a host the native provider
-    /// serves by default, after the step's own text: the VM provider becomes
-    /// the default ([`crate::hosts::resolve_default_provider`]), and the
-    /// native boxes stay where they are.
     pub(crate) const NATIVE_KVM_STEP: &str = "From then on min uses the VM provider by \
         default. Boxes you started on the native provider stay reachable with --provider \
         local, as in min --provider local ls";
 
-    /// [`kvm_item_over`] this host's reads, with `open` the result of
-    /// opening `/dev/kvm` for reading and writing
-    /// ([`crate::hosts::open_kvm_device`]).
     pub(crate) fn kvm_item_on_this_host(open: std::io::Result<()>) -> Item {
         let operator = crate::resolver::operator_name();
         let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
         kvm_item_over(open, &operator, in_kvm_group(&group, &operator))
     }
 
-    // ── The TPM device ──────────────────────────────────────────────────────
-
     const TPM_LABEL: &str = "TPM access for the key of Minimal's encrypted file store";
 
-    /// The TPM device the encrypted file store's key is sealed through:
-    /// the kernel's resource manager (`bep::sealed_tpm`).
     pub(crate) const TPM_DEVICE: &str = "/dev/tpmrm0";
 
-    /// The TPM device item over the result of opening the device for
-    /// reading and writing, or `None` on a host with no TPM device, which
-    /// has nothing to join. Done when the device opens. Missing on
-    /// `EACCES`: the step adds `operator` to `group`, the device's own
-    /// group, read from the device node and never assumed. Blocked when
-    /// the device gives no group access (`group` is `None`), when the
-    /// group database lists the operator already and only a new login is
-    /// missing, or on any other error, named.
+    /// `None` on a host with no TPM device, which has nothing to join. `group` is the device's own
+    /// group, read from the device node and never assumed.
     pub(crate) fn tpm_item_over(
         open: Result<(), std::io::Error>,
         group: Option<&str>,
@@ -2426,10 +2083,6 @@ pub(crate) mod linux {
         }
     }
 
-    /// The name of the group that may open a device with this owning
-    /// group id and mode, looked up in `group` (the `/etc/group` text).
-    /// `None` when the group has no read and write access, when it is
-    /// root's group, or when no line names it.
     pub(crate) fn device_group(group: &str, gid: u32, mode: u32) -> Option<&str> {
         if gid == 0 || mode & 0o060 != 0o060 {
             return None;
@@ -2441,7 +2094,6 @@ pub(crate) mod linux {
         })
     }
 
-    /// [`tpm_item_over`] this host's reads.
     pub(crate) fn tpm_item_on_this_host() -> Option<Item> {
         use std::os::unix::fs::MetadataExt as _;
         let open = std::fs::OpenOptions::new()
@@ -2458,51 +2110,35 @@ pub(crate) mod linux {
         tpm_item_over(open, name, &operator, member)
     }
 
-    // ── The VM's own users (formerly BEP-047, gominimal/inbox#1184) ────────
-    //
-    // The VMM child runs as `minimal-vmm` and gvproxy as `minimal-gvproxy`,
-    // each started by the login through `sudo -n -u` under a drop-in this
-    // item installs. The users, the directories and the modes are the ones
-    // `docs/design/2026-10-25-split-user-vmm-provider-dir.md` lays out.
-
     pub(crate) const VM_USERS_ID: &str = "vm-users";
     const VM_USERS_LABEL: &str = "separate users for the VM and its network switch";
-    /// The user the VMM child runs as.
     pub(crate) const VMM_USER: &str = "minimal-vmm";
     /// The user gvproxy and the EGW process run as.
     pub(crate) const GVPROXY_USER: &str = "minimal-gvproxy";
     /// The sudoers drop-in. Its name has no `.`, so `sudo` reads it.
     pub(crate) const SUDOERS_DROP_IN: &str = "/etc/sudoers.d/minimal-vm";
-    /// A world-readable copy of the drop-in: `/etc/sudoers.d` is not
-    /// readable by the login, so the probe compares this copy. The gap is
-    /// accepted: a drop-in that root deletes or edits while the copy stays
-    /// reads as done, and the `sudo -n` spawn then fails and says so.
+    /// A world-readable copy of the drop-in: `/etc/sudoers.d` is not readable by the login, so the
+    /// probe compares this copy. A drop-in that root deletes or edits while the copy stays reads as
+    /// done, and the `sudo -n` spawn then fails and says so.
     pub(crate) const VM_USERS_RECORD: &str = "/var/lib/minimal/finalize-install-vm-users";
     /// The root-owned base of the gvproxy, gvproxy config and gate dirs.
     pub(crate) const VM_USERS_BASE: &str = "/var/lib/minimal";
-    /// The `minvmd` subcommand of the EGW process the drop-in admits.
     pub(crate) const EGW_SUBCOMMAND: &str = "__egw";
-    /// The `minvmd` subcommand of the two stop rules the drop-in admits.
     pub(crate) const STOP_SUBCOMMAND: &str = "__stop-group";
-    /// The `minvmd` subcommand of the VMM child.
     pub(crate) const VMM_SUBCOMMAND: &str = "__krun-vmm";
-    /// The test that follows every `cd -P` in the script: `..` is the
-    /// directory the walk was in, by device and inode. The caller ends it
-    /// with the message, `" >&2; exit 1; }`.
+    /// The test that follows every `cd -P` in the script: `..` is the directory the walk was in,
+    /// by device and inode. The caller ends it with the message, `" >&2; exit 1; }`.
     const CD_PARENT_CHECK: &str = "[ \"$(stat -c %d:%i ..)\" = \"$here\" ] || { echo \"";
 
-    /// One directory as `lstat` reads it.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct DirFact {
         pub uid: u32,
         pub gid: u32,
         /// The permission bits with setgid: `st_mode & 0o7777`.
         pub mode: u32,
-        /// A directory, not a symlink or a file.
         pub is_dir: bool,
     }
 
-    /// The paths the item works on, for one login and one VM.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct VmUsersLayout {
         pub host_dir: std::path::PathBuf,
@@ -2513,8 +2149,6 @@ pub(crate) mod linux {
     }
 
     impl VmUsersLayout {
-        /// The layout for `operator`'s `vm` with its host dir at
-        /// `host_dir`, under [`VM_USERS_BASE`].
         pub(crate) fn new(host_dir: std::path::PathBuf, operator: &str, vm: &str) -> Self {
             let vm_dir = std::path::Path::new(VM_USERS_BASE).join(operator).join(vm);
             VmUsersLayout {
@@ -2531,7 +2165,6 @@ pub(crate) mod linux {
         }
     }
 
-    /// The facts the VM users item decides on.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct VmUsersFacts {
         pub operator: String,
@@ -2556,7 +2189,6 @@ pub(crate) mod linux {
         pub gvproxy: Result<std::path::PathBuf, String>,
     }
 
-    /// The uid and gid `/etc/passwd` gives `user`.
     pub(crate) fn passwd_ids(passwd: &str, user: &str) -> Option<(u32, u32)> {
         passwd.lines().find_map(|line| {
             let fields: Vec<&str> = line.split(':').collect();
@@ -2566,7 +2198,6 @@ pub(crate) mod linux {
         })
     }
 
-    /// The gid and the member list `/etc/group` gives `group_name`.
     pub(crate) fn group_entry(group: &str, group_name: &str) -> Option<(u32, Vec<String>)> {
         group.lines().find_map(|line| {
             let fields: Vec<&str> = line.split(':').collect();
@@ -2607,11 +2238,7 @@ pub(crate) mod linux {
         Some(out)
     }
 
-    /// The drop-in for `operator`: the gvproxy, VMM child and EGW spawns
-    /// and the two stop rules, each with a root-owned absolute binary and
-    /// literal arguments, `env_reset` with an empty `env_keep`, and
-    /// `umask=0077` with `umask_override` for gvproxy. `None` when a path
-    /// or a name cannot be a literal sudoers argument.
+    /// `None` when a path or a name cannot be a literal sudoers argument.
     pub(crate) fn sudoers_drop_in(
         operator: &str,
         vm: &str,
@@ -2647,15 +2274,12 @@ pub(crate) mod linux {
         ))
     }
 
-    /// Whether `fact` is a directory with this owner, group and mode.
     fn dir_is(fact: Option<DirFact>, uid: u32, gid: u32, mode: u32) -> bool {
         fact.is_some_and(|f| f.is_dir && f.uid == uid && f.gid == gid && f.mode == mode)
     }
 
-    /// The script block that creates the users, the directories and the
-    /// drop-in. The host dir and `vmm/` sit in the login's state dir,
-    /// which the login can change while root works there. So root reaches
-    /// them by `cd -P`, checks that `pwd -P` is the path it means and
+    /// The host dir and `vmm/` sit in the login's state dir, which the login can change while root
+    /// works there. So root reaches them by `cd -P`, checks that `pwd -P` is the path it means and
     /// checks the owner of `.`, and changes only `.`.
     fn vm_users_script(facts: &VmUsersFacts, drop_in: &str) -> String {
         let op = &facts.operator;
@@ -2761,11 +2385,6 @@ pub(crate) mod linux {
         )
     }
 
-    /// The VM users item over pre-read facts: done when both users exist
-    /// with the login as the one member of each group, every directory has
-    /// the owner, group and mode of the design, and the installed drop-in
-    /// is the one this host needs. Missing otherwise, with the step that
-    /// makes it so. Blocked when no rule can name the binaries.
     pub(crate) fn vm_users_item_over(facts: &VmUsersFacts) -> Item {
         let op = &facts.operator;
         if op.is_empty() {
@@ -2833,8 +2452,8 @@ pub(crate) mod linux {
         let gvp = passwd_ids(&facts.passwd, GVPROXY_USER);
         let vmm_group = group_entry(&facts.group, VMM_USER);
         let gvp_group = group_entry(&facts.group, GVPROXY_USER);
-        // The design gives each group one login member. Another member is
-        // never removed: the item refuses and names it.
+        // Each group has one login member. Another member is never removed: the item refuses and
+        // names it.
         for (name, entry) in [(VMM_USER, &vmm_group), (GVPROXY_USER, &gvp_group)] {
             let others: Vec<&str> = entry
                 .iter()
@@ -2922,7 +2541,6 @@ pub(crate) mod linux {
         Ok(real)
     }
 
-    /// `minvmd` on `PATH`, the binary `min` starts.
     fn minvmd_on_path() -> Result<std::path::PathBuf, String> {
         std::env::var_os("PATH")
             .and_then(|path| {
@@ -2944,10 +2562,7 @@ pub(crate) mod linux {
         })
     }
 
-    /// [`vm_users_item_over`] this host's reads, for the default VM.
-    // Formerly BEP-047: not offered until T66
-    // spawns through `sudo -n`, so no caller exists at this head. T66 adds
-    // the caller back.
+    // No caller exists until minvmd spawns through `sudo -n`.
     #[allow(dead_code)]
     pub(crate) fn vm_users_item_on_this_host() -> Item {
         let operator = crate::resolver::operator_name();
@@ -3002,8 +2617,6 @@ mod tests {
         Item::cannot(id, "an unfixable item", cause.to_string())
     }
 
-    /// NET-122: a finished host is told so, exactly, with no script to run
-    /// and exit 0 — the common case after the first run, so a success.
     #[test]
     fn finalize_install_finished_host_runs_nothing_and_exits_zero() {
         let plan = Plan {
@@ -3016,9 +2629,6 @@ mod tests {
         assert!(plan.json().contains("\"finished\":true"), "{}", plan.json());
     }
 
-    /// NET-122: an item no script can fix is listed under its own heading
-    /// with its cause, and the script still carries every item a script
-    /// can fix — the run is never refused whole on the unfixable one.
     #[test]
     fn finalize_install_lists_unfixable_facts_and_runs_the_rest() {
         let plan = Plan {
@@ -3039,9 +2649,6 @@ mod tests {
         assert_eq!(plan.exit_code(), 1);
     }
 
-    /// NET-122: when every missing item is one no script can fix, the run
-    /// lists them under their heading, runs nothing, and exits non-zero —
-    /// never the finished sentence, since a blocked host is not finished.
     #[test]
     fn finalize_install_all_blocked_runs_nothing_and_exits_non_zero() {
         let blocked = Plan {
@@ -3054,7 +2661,6 @@ mod tests {
         assert!(summary.contains(CANNOT_HEADING), "{summary}");
         assert!(!summary.contains(FINISHED), "{summary}");
 
-        // Done beside a blocked item is the same host: no script, exit 1.
         let done_and_cannot = Plan {
             items: vec![
                 done("names"),
@@ -3068,10 +2674,6 @@ mod tests {
         assert!(summary.contains(CANNOT_HEADING), "{summary}");
     }
 
-    /// NET-122: with no daemon, the names item is listed as waiting on one,
-    /// with its cause, under the summary — not under the unfixable heading
-    /// — and the items that need no daemon still run; a waiting item never
-    /// finishes the host.
     #[test]
     fn finalize_install_without_daemon_runs_the_items_that_need_none() {
         let plan = Plan {
@@ -3094,7 +2696,6 @@ mod tests {
         assert_eq!(value["items"][1]["state"], "waiting");
         assert_eq!(value["finished"], false);
 
-        // Waiting alone: nothing to run, exit 1, no finished sentence.
         let waiting = Plan {
             items: vec![Item::waiting("names", "box names", "no daemon".to_string())],
         };
@@ -3103,9 +2704,6 @@ mod tests {
         assert!(!waiting.summary().contains(FINISHED));
     }
 
-    /// NET-122: a run that added the operator to the KVM group ends with the
-    /// login note, exactly; one that installed anything else ends with the
-    /// pick-up line.
     #[test]
     fn finalize_install_kvm_group_closing_line_names_a_new_login() {
         let closing = |plan: &Plan| {
@@ -3115,7 +2713,6 @@ mod tests {
                 plan.adds_tpm_group(),
             )
         };
-        // The kvm group alone: the login line only.
         let kvm_only = Plan {
             items: vec![done("names"), missing(KVM_ID, "kvm")],
         };
@@ -3126,20 +2723,16 @@ mod tests {
             "KVM group membership starts at your next login: log out and back in, or restart \
              the daemon from a new login."
         );
-        // Other items alone: the pick-up line only.
         let without = Plan {
             items: vec![missing("names", "names"), done(KVM_ID)],
         };
         assert!(!without.adds_kvm_group() && without.installs_other_items());
         assert_eq!(closing(&without), format!("{PICKED_UP}\n"));
-        // Both: both lines, the items line first and the login line last.
         let both = Plan {
             items: vec![missing("names", "names"), missing(KVM_ID, "kvm")],
         };
         assert!(both.adds_kvm_group() && both.installs_other_items());
         assert_eq!(closing(&both), format!("{PICKED_UP}\n{NEEDS_LOGIN}\n"));
-        // The TPM device group: its own login line, after the others, and
-        // no line about running boxes for it alone.
         let tpm_only = Plan {
             items: vec![done("names"), missing(TPM_ID, "tpm")],
         };
@@ -3163,9 +2756,6 @@ mod tests {
         );
     }
 
-    /// A completed run names each item it installed with a `✓` line,
-    /// in the form a stopped run gives an installed item, and names none
-    /// that was already done.
     #[test]
     fn finalize_install_success_names_each_installed_item() {
         let plan = Plan {
@@ -3200,8 +2790,6 @@ mod tests {
         );
     }
 
-    /// `--undo` takes `--show` only with `--script`: `--undo --show` alone
-    /// is refused as a usage error, the other combinations are not.
     #[test]
     fn finalize_install_undo_refuses_show_without_script() {
         let args = |show, script, undo| FinalizeInstallArgs {
@@ -3218,10 +2806,6 @@ mod tests {
         assert_eq!(undo_flags_refusal(&args(true, false, false)), None);
     }
 
-    /// NET-122: without a terminal the run goes through `sudo -n`, and when
-    /// that cannot run quietly the run is refused with the file route and
-    /// exit 1 — never a prompt nothing can answer. A cached credential
-    /// still runs the step.
     #[test]
     fn finalize_install_without_tty_exits_one_with_script_pointer() {
         assert_eq!(
@@ -3242,8 +2826,7 @@ mod tests {
             SCRIPT_POINTER,
             "f=$(mktemp) && min finalize-install --show --script > \"$f\" && sudo sh \"$f\""
         );
-        // `--undo` refused the same way points at its own script, never
-        // at the install's: following the pointer must remove, not install.
+        // `--undo` points at its own script: following the pointer must remove, not install.
         let RunDecision::Refuse { message, .. } = run_decision(false, false, UNDO_SCRIPT_POINTER)
         else {
             panic!("a prompt with no terminal is refused");
@@ -3255,9 +2838,6 @@ mod tests {
         );
     }
 
-    /// A run, and `--show --script`, print the short summary: a ✓ or ✗ per
-    /// item and what a missing one costs today, without what the step
-    /// changes.
     #[test]
     fn finalize_install_run_prints_the_summary_without_the_steps() {
         let plan = Plan {
@@ -3278,9 +2858,6 @@ mod tests {
         assert_eq!(finished.brief(), finished.summary());
     }
 
-    /// NET-122: `--show` names what is missing — a ✓ or ✗ per item, what a
-    /// missing one costs today and what the step changes — and nothing in
-    /// it is a script, a prompt or an elevation.
     #[test]
     fn finalize_install_show_names_missing_items_without_prompt() {
         let plan = Plan {
@@ -3308,9 +2885,6 @@ mod tests {
         );
     }
 
-    /// NET-122: the JSON report carries the schema, every item's stable id
-    /// and state, and the one-bit exit status — 1 while anything is not
-    /// done, 0 once everything is.
     #[test]
     fn finalize_install_show_json_carries_stable_item_ids_and_exit_status() {
         let plan = Plan {
@@ -3346,9 +2920,6 @@ mod tests {
         );
     }
 
-    /// NET-122: a run writes the exact script `--show --script` prints to
-    /// a file only the operator can read, and elevates once — `sudo sh`
-    /// of that file. The closing line is the one the spec names.
     #[test]
     fn finalize_install_runs_the_script_with_one_elevation() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3369,9 +2940,6 @@ mod tests {
         assert_eq!(PICKED_UP, "Running boxes pick this up on their next start.");
     }
 
-    /// The script is one header over the missing items' blocks, in order:
-    /// its lead-in names the items, it says how it is shown and that it
-    /// runs as root, and `set -eu` precedes every step.
     #[test]
     fn finalize_install_script_is_one_header_over_the_missing_items() {
         let plan = Plan {
@@ -3400,8 +2968,6 @@ mod tests {
         assert_eq!(script.matches("#!/bin/sh").count(), 1, "{script}");
     }
 
-    /// The names item from its verdict: done, missing with the facts and
-    /// the step's block, or blocked by the note's cause.
     #[test]
     fn names_item_follows_its_verdict() {
         use crate::resolver::NamesVerdict;
@@ -3455,9 +3021,6 @@ mod tests {
         assert!(!script.contains("#!/bin/sh"), "{script}");
     }
 
-    /// D3472: when the port is held with no channel and the installed DNS
-    /// service is not running, `--show` offers the step that reinstalls it
-    /// at that port, with a script, and does not report the item waiting.
     #[test]
     fn finalize_install_show_offers_reinstall_for_a_failing_answerer() {
         use crate::resolver::{AnswererStep, BootUnit, Hook, RangeStep, VerifiedSource};
@@ -3481,8 +3044,6 @@ mod tests {
                 requirement: None,
             },
         };
-        // The service an upgrade leaves behind speaks the protocol before
-        // this daemon's, and refuses the daemon on its channel.
         let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
         let previous = daemon - 1;
         let behind = format!(
@@ -3522,9 +3083,6 @@ mod tests {
             );
             let shown = plan.script().expect("--show --script prints a script");
             assert!(shown.starts_with("#!/bin/sh\n"), "{shown}");
-            // The fixture's copy source is a quotable path, so the step
-            // carries the copy: the script replaces the installed program
-            // with the pinned bytes.
             assert!(today.contains("; this step"), "{today}");
             let group = if cfg!(target_os = "macos") {
                 "wheel"
@@ -3547,13 +3105,9 @@ mod tests {
                 "the script replaces the installed copy: {shown}"
             );
         }
-        // A service that holds, or none at all, is no reinstall: the caller
-        // reports the item waiting on a daemon, as before.
         for service in [AnswererStep::Installed, AnswererStep::Absent] {
             assert!(reinstall_item(&detection, port, Some(true), &verified(service)).is_none());
         }
-        // A failing service with no verified copy source is no reinstall
-        // either: `--show` has no copy to carry.
         let unavailable = AnswererStep::SourceUnavailable {
             service: Box::new(AnswererStep::NotRunning),
             reason: "no copy of minzoned ships beside min".to_string(),
@@ -3561,9 +3115,6 @@ mod tests {
         assert!(reinstall_item(&detection, port, Some(true), &unavailable).is_none());
     }
 
-    /// The names item's facts are a list in the summary and one line in
-    /// the JSON, which carries no layout; a carried service step joins the
-    /// step text as this platform's list reads.
     #[test]
     fn names_item_lists_its_facts_in_the_summary_only() {
         use crate::resolver::{AnswererInstall, NamesVerdict};
@@ -3620,12 +3171,6 @@ mod tests {
         assert!(names.get("today_list").is_none(), "{names}");
     }
 
-    /// The user-namespace item's table: not an item where the kernel does
-    /// not restrict, done when the profile is loaded and attaches the
-    /// daemon, blocked without user namespaces or a parser, and otherwise
-    /// a step that writes both files from the bytes it carries and loads
-    /// the profile — appending the daemon's path only where the stock
-    /// tunable does not name it.
     #[test]
     fn userns_item_table() {
         use linux::{UsernsFacts, userns_item_over};
@@ -3688,8 +3233,6 @@ mod tests {
         }
         assert!(!script.contains("minimald.d/local"), "{script}");
 
-        // A daemon outside the stock paths: attached by the local tunable,
-        // and the profile already loaded does not count until it names it.
         let dev = UsernsFacts {
             daemon: Some("/opt/minimal/bin/minimald".to_string()),
             ..restricted.clone()
@@ -3722,10 +3265,8 @@ mod tests {
             ItemState::Done
         );
 
-        // `$HOME/.local/bin/minimald` is stock only where `@{HOME}` reaches:
-        // `/home/<user>` and `/root`. A home elsewhere is any other path,
-        // attached through the local tunable, and the profile alone does
-        // not count there.
+        // `$HOME/.local/bin/minimald` is stock only where `@{HOME}` reaches: `/home/<user>` and
+        // `/root`.
         for (home, stock) in [
             ("/home/alice", true),
             ("/root", true),
@@ -3766,8 +3307,6 @@ mod tests {
             "another user's home is not this user's @{{HOME}}"
         );
 
-        // A path an AppArmor tunable cannot name is a fact no script fixes,
-        // never a silently dropped attachment.
         for path in [
             "/opt/my minimal/minimald",
             "/opt/min#1/minimald",
@@ -3783,10 +3322,6 @@ mod tests {
         }
     }
 
-    /// The table's presence reads the way minimald reads it: the marker
-    /// with exactly one well-formed mask record beside it. A marker alone
-    /// (a failed re-install), a malformed record, or two records that
-    /// disagree is not installed; one record, or two that agree, is.
     #[test]
     fn classifier_table_presence_needs_the_marker_and_one_mask_record() {
         use linux::recorded_mask;
@@ -3815,10 +3350,6 @@ mod tests {
         assert_eq!(recorded_mask(root), None, "a record without the marker");
     }
 
-    /// BEP-018: the QUIC block helper item is done when the helper
-    /// and its sudoers drop-in are root-owned. Otherwise it names the
-    /// helper's path and the step that installs it, the classifier step's
-    /// helper-only mode, and a run carries the classifier step once.
     #[test]
     fn finalize_install_names_the_quic_block_helper() {
         use linux::{
@@ -3826,7 +3357,6 @@ mod tests {
             Quic443HelperFacts, classifier_item_over, quic443_helper_item_over,
             sudo_listing_names_nopasswd,
         };
-        // The paths are the ones the classifier step installs to.
         let script = crate::resolver::CLASSIFIER_SCRIPT;
         assert!(script.contains(&format!(
             "QUIC443_HELPER=${{MINIMAL_OVERRIDE_QUIC443_HELPER:-{QUIC443_HELPER_PATH}}}"
@@ -3914,7 +3444,6 @@ mod tests {
             );
         }
 
-        // What blocks the classifier step blocks the helper too.
         let unmounted = ClassifierFacts {
             mount: Cgroup2Mount::Absent,
             ..classifier
@@ -3933,7 +3462,6 @@ mod tests {
             "{blocked:?}"
         );
 
-        // With the classifier missing as well, a run carries its step once.
         let bare = ClassifierFacts {
             table_present: false,
             recorded_mask: None,
@@ -3961,9 +3489,7 @@ mod tests {
         );
     }
 
-    /// The classifier step's staged and kept copies left in `dir`: the
-    /// exclusive names the helper and classifier blocks make, and the
-    /// `.prev` an earlier release used.
+    /// The classifier step's staged and kept copies left in `dir`.
     fn staged_copies(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .map(|entries| {
@@ -3979,8 +3505,6 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// A host where the classifier step and the QUIC block helper are both
-    /// missing, and nothing blocks either: the two items, in plan order.
     fn classifier_and_quic443_helper_missing(sock: &str) -> [Item; 2] {
         use linux::{
             Cgroup2Mount, ClassifierFacts, Quic443HelperFacts, classifier_item_over,
@@ -4008,10 +3532,6 @@ mod tests {
         ]
     }
 
-    /// The helper has a block of its own, the classifier step's
-    /// helper-only mode, and the script runs it ahead of the classifier
-    /// step. A classifier step that refuses then leaves the helper
-    /// installed, and the script still ends with the refusal's status.
     #[test]
     fn quic443_helper_installs_when_classifier_step_refuses() {
         use crate::resolver::{ANSWERER_PROGRAM_DIR, CLASSIFIER_PROGRAM_PATH, CLASSIFIER_SCRIPT};
@@ -4044,8 +3564,6 @@ mod tests {
             "the helper's block runs ahead of the classifier step: {script}"
         );
 
-        // The step stubbed: its helper-only mode installs, and the full
-        // install refuses as over a connection-mark conflict.
         let installed = root.path().join("helper-installed");
         let stub = format!(
             "#!/bin/sh\n\
@@ -4087,10 +3605,6 @@ mod tests {
         );
     }
 
-    /// The helper's block runs just ahead of the classifier step, after the
-    /// blocks that come before that step in plan order. A helper step that
-    /// fails does not stop the script: the classifier step still runs, and
-    /// the script ends with the helper step's status.
     #[test]
     fn quic443_helper_failure_lets_later_blocks_run() {
         use crate::resolver::{ANSWERER_PROGRAM_DIR, CLASSIFIER_PROGRAM_PATH, CLASSIFIER_SCRIPT};
@@ -4147,8 +3661,6 @@ mod tests {
             "the helper's block runs ahead of the classifier step: {script}"
         );
 
-        // The step stubbed: its helper-only mode fails, and every other
-        // call installs.
         let stub = format!(
             "#!/bin/sh\n\
              for arg in \"$@\"; do\n\
@@ -4183,12 +3695,9 @@ mod tests {
         );
     }
 
-    /// The whole finalize-install script for the three items that write
-    /// into the program directory: the names item with its DNS service
-    /// copy, the classifier step and the QUIC block helper. Every host path
-    /// is moved under `root`, and `lib` stands for the program directory.
-    /// The classifier step is stubbed: its run marks `marks/classifier`,
-    /// its helper-only run `marks/quic443`.
+    /// Builds the finalize-install script for the names item, the classifier step and the QUIC
+    /// block helper, with every host path under `root` and `lib` as the program directory. The
+    /// classifier step is stubbed: its run marks `marks/classifier`, its helper-only run `marks/quic443`.
     fn writing_blocks_script(
         root: &std::path::Path,
         lib: &std::path::Path,
@@ -4244,8 +3753,6 @@ mod tests {
         .replace("/sys/class/net", &at("sys"))
     }
 
-    /// Every file under `dir`, with its mode and length, and `dir`'s own
-    /// mode: what a step that writes there would change.
     fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
         use std::os::unix::fs::MetadataExt as _;
         let mut out = Vec::new();
@@ -4263,10 +3770,6 @@ mod tests {
         out
     }
 
-    /// #4120 review: a program directory that group or others can write is
-    /// refused by every step that writes into it, not only the DNS step.
-    /// The whole script runs, the directory is exactly as it was before,
-    /// and each writing step says it refused and what it did not install.
     #[test]
     fn every_step_refuses_a_writable_program_directory() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4312,10 +3815,8 @@ mod tests {
         }
     }
 
-    /// #4115 for every writing step: with the program directory behind a
-    /// root-owned link to a closed directory (Fedora atomic's
-    /// `/usr/local -> ../var/usrlocal`), no step refuses the directory, and
-    /// the classifier step and the QUIC block helper install through it.
+    /// Models Fedora atomic's `/usr/local -> ../var/usrlocal`: a root-owned link to a closed
+    /// directory is not a refused program directory.
     #[test]
     fn every_step_accepts_a_program_directory_behind_a_root_owned_link() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4361,11 +3862,6 @@ mod tests {
         );
     }
 
-    /// A DNS step that refuses ends its own block and not the
-    /// script. The statements after the failed one in that block do not
-    /// run, so no refusal is weakened, and the deny-all egress step after it
-    /// still installs, as does the item after that. The script ends with the
-    /// status of the first step that failed.
     #[test]
     fn deny_all_installs_after_the_dns_step_refuses() {
         use crate::resolver::{ANSWERER_PROGRAM_DIR, CLASSIFIER_SCRIPT};
@@ -4413,7 +3909,6 @@ mod tests {
         let plan = Plan {
             items: vec![names, classifier, helper, kvm],
         };
-        // The step stubbed: every call installs.
         let stub = format!(
             "#!/bin/sh\n\
              for arg in \"$@\"; do\n\
@@ -4455,10 +3950,6 @@ mod tests {
         );
     }
 
-    /// The script around the blocks: it starts the status at 0, runs each
-    /// block in a subshell of its own under `set -e` with the script's
-    /// `set -e` lifted around it, records the first status that is not 0,
-    /// and exits with it.
     #[test]
     fn finalize_install_script_runs_each_block_on_its_own() {
         let plan = Plan {
@@ -4490,9 +3981,6 @@ mod tests {
         );
     }
 
-    /// After a script that stopped with an error, the run reports each item
-    /// the script carried on its own line: the helper installed, the
-    /// classifier not. An item that was done before the run is not listed.
     #[test]
     fn summary_reports_each_item_after_classifier_refusal() {
         use linux::{Cgroup2Mount, ClassifierFacts, Quic443HelperFacts, quic443_helper_item_over};
@@ -4538,13 +4026,6 @@ mod tests {
         );
     }
 
-    /// The classifier item's table: done on the marker with a current copy
-    /// of the step and enabled units (or no systemctl to owe them to);
-    /// blocked by another account's tree, by root, by the mount, or by an
-    /// account or socket path outside the block's allowlists; otherwise
-    /// missing, with its step — a marker over a stale copy, or over units
-    /// that did not install, included, so a re-run refreshes what the units
-    /// run and retries what a failed run left out.
     #[test]
     fn classifier_item_table() {
         use linux::{Cgroup2Mount, ClassifierFacts, cgroup2_mount_from, classifier_item_over};
@@ -4590,7 +4071,6 @@ mod tests {
             classifier_item_over(&installed, "alice", sock).state,
             ItemState::Done
         );
-        // No systemctl: no unit is owed, and the step alone is the install.
         assert_eq!(
             classifier_item_over(
                 &ClassifierFacts {
@@ -4649,11 +4129,6 @@ mod tests {
             assert_eq!(item.id, "classifier");
             assert!(item.cause.as_deref().unwrap().contains(word), "{item:?}");
         }
-        // The installed step with the running daemon outside its leaf: its
-        // remedy spells both names into the root block, so an unsafe name is
-        // the same refusal there, with or without a stopped placer, and no
-        // block is rendered. A healthy install read under such a name stays
-        // done, and a stopped placer alone names neither.
         let installed = ClassifierFacts {
             table_present: true,
             recorded_mask: Some(0x3000_0000),
@@ -4713,11 +4188,6 @@ mod tests {
              (--network host_ip with --deny-all-egress)"
         );
         assert!(item.step.as_deref().unwrap().contains("every daemon start"));
-        // The marker over a stale copy: the step is there, but the one the
-        // units run is not this build's, so it is missing again and the
-        // block (the same block) refreshes it. A host installed the old way
-        // (the script by hand, `--pid` per restart) has the marker and no
-        // copy, and reads the same.
         let stale = classifier_item_over(
             &ClassifierFacts {
                 table_present: true,
@@ -4739,8 +4209,6 @@ mod tests {
             stale.script, item.script,
             "one block installs and refreshes"
         );
-        // The marker and the copy over units that did not install (a run
-        // that died at systemctl): missing, so the next run retries them.
         let unitless = classifier_item_over(
             &ClassifierFacts {
                 units_enabled: Some(false),
@@ -4750,10 +4218,7 @@ mod tests {
             sock,
         );
         assert_eq!(unitless.state, ItemState::Missing, "{unitless:?}");
-        // An unplaced daemon places no box, so its deny-all box runs
-        // unenforced, and so does one after a reboot
-        // that loses the tree. Any one missing unit or link lands here, so the
-        // sentence says "can".
+        // Any one missing unit or link lands here, so the sentence says "can".
         let today = unitless.today.as_deref().unwrap();
         for words in [
             "units are missing or not enabled",
@@ -4762,7 +4227,6 @@ mod tests {
         ] {
             assert!(today.contains(words), "{unitless:?}");
         }
-        // A stale copy on a mount the tree cannot live in is still the mount's fault.
         assert_eq!(
             classifier_item_over(
                 &ClassifierFacts {
@@ -4776,9 +4240,6 @@ mod tests {
             .state,
             ItemState::Cannot
         );
-        // A tree delegated to another account is that account's install:
-        // never Done for this one, never replaced by this one, whatever
-        // else the host looks like.
         for facts in [
             installed,
             bare,
@@ -4824,20 +4285,6 @@ mod tests {
         }
     }
 
-    /// The classifier step leaves the daemon placed on every start without
-    /// a root step of its own, and the tree in place after a reboot: the
-    /// install writes the step from the bytes this binary carries to a
-    /// root-owned copy (atomically, beside the target then moved over it,
-    /// so a unit firing mid-write never runs half a script; no fetch, no
-    /// placeholder, no source identity), runs it, and installs a boot
-    /// oneshot that re-runs it plus a socket unit the daemon connects to at
-    /// start, whose per-connection service runs the step's
-    /// `--place-listener` — so a daemon restart is placed by the manager,
-    /// never by a per-restart `--pid`.
-    /// The boot unit and a refresh re-apply the mask the loaded table
-    /// records, since a reboot empties the cgroupfs record. A
-    /// `--ct-mark-mask` that differs from the record re-runs the step
-    /// with the new bits, and one that matches leaves the item done.
     #[test]
     fn classifier_boot_unit_reapplies_a_recorded_mask() {
         use crate::resolver::CLASSIFIER_PROGRAM_PATH;
@@ -4913,12 +4360,6 @@ mod tests {
         );
     }
 
-    /// A step that is installed while the running
-    /// daemon stands outside its leaf is its own state. The item names the
-    /// daemon by its pid, and its step is the step's --place-listener for
-    /// the holder of the daemon's socket alone, never the whole install
-    /// again and never a pid read before the block runs. A placed daemon, or none
-    /// running, leaves the item done.
     #[test]
     fn classifier_item_names_an_unplaced_daemon() {
         use crate::resolver::CLASSIFIER_PROGRAM_PATH;
@@ -4984,10 +4425,6 @@ mod tests {
             !script.contains("systemctl start"),
             "a listening placer is not started again: {script}"
         );
-        // The units are installed but the placement socket is stopped (a
-        // boot that dropped its job, or `systemctl stop`): the daemon that
-        // runs now may be placed, but the next start is not, so the item is
-        // not done and its block starts the socket again.
         let placer_down = classifier_item_over(
             &ClassifierFacts {
                 placer_listening: Some(false),
@@ -5015,8 +4452,6 @@ mod tests {
             !script.contains("--place-listener") && !script.contains("cat >"),
             "the block only starts the socket: {script}"
         );
-        // Both at once: the block starts the socket, then places the
-        // running daemon, so this daemon and every later start are placed.
         let both = classifier_item_over(
             &ClassifierFacts {
                 unplaced_daemon: Some(4242),
@@ -5051,7 +4486,6 @@ mod tests {
             start < place,
             "the socket starts before the daemon is placed: {script}"
         );
-        // No systemctl on the host: no placer is owed, so none is missing.
         assert_eq!(
             classifier_item_over(
                 &ClassifierFacts {
@@ -5065,8 +4499,6 @@ mod tests {
             .state,
             ItemState::Done
         );
-        // A step that is not installed is the install's item, whatever the
-        // daemon's placement: the install places the daemon too.
         let bare = classifier_item_over(
             &ClassifierFacts {
                 table_present: false,
@@ -5084,12 +4516,8 @@ mod tests {
         );
     }
 
-    /// The daemon's pid is the lock's holder as the kernel lists it, never
-    /// a waiter and never a holder without the file open. The listing's
-    /// device is the superblock's, which on btrfs differs from the `st_dev`
-    /// a `stat` of the lock file gives (the subvolume's anonymous device),
-    /// so only the inode is matched and the holder is confirmed by its open
-    /// file.
+    /// The listing's device is the superblock's, which on btrfs differs from the `st_dev` of a
+    /// `stat` on the lock file (the subvolume's anonymous device), so only the inode is matched.
     #[test]
     fn a_lock_holder_is_found_by_inode_and_confirmed_by_its_open_file() {
         use std::os::unix::fs::MetadataExt as _;
@@ -5100,16 +4528,13 @@ mod tests {
         std::fs::write(&other, b"").unwrap();
         let meta = std::fs::metadata(&lock).unwrap();
         let (dev, ino) = (meta.dev(), meta.ino());
-        // A stand-in /proc: 4242 has the lock file open, 7373 only another
-        // file, and 5151 (the waiter) the lock file too.
         let proc = dir.path().join("proc");
         for (pid, target) in [(4242, &lock), (7373, &other), (5151, &lock)] {
             let fd = proc.join(pid.to_string()).join("fd");
             std::fs::create_dir_all(&fd).unwrap();
             std::os::unix::fs::symlink(target, fd.join("3")).unwrap();
         }
-        // The listing's device is never this file's st_dev, as on a btrfs
-        // subvolume: one major above it (glibc's decoding of st_dev).
+        // glibc's decoding of `st_dev`. The listed major is one above it, as on a btrfs subvolume.
         let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
         let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
         let listed = format!("{:02x}:{minor:02x}", major + 1);
@@ -5121,18 +4546,12 @@ mod tests {
         );
         assert_eq!(linux::lock_holders(&locks, ino), vec![7373, 4242]);
         assert_eq!(linux::lock_holder(&proc, &locks, dev, ino), Some(4242));
-        // Another device's file with the same inode is not this lock.
         assert_eq!(linux::lock_holder(&proc, &locks, dev ^ 1, ino), None);
-        // Nobody holds a lock on another inode.
         assert_eq!(linux::lock_holder(&proc, &locks, dev, ino + 1), None);
-        // A holder whose fds cannot be read is not confirmed.
         let only_unreadable = format!("1: FLOCK  ADVISORY  WRITE 9999 {listed}:{ino} 0 EOF\n");
         assert_eq!(linux::lock_holder(&proc, &only_unreadable, dev, ino), None);
     }
 
-    /// A lock holder anywhere under the tree, a box leaf among them, is not
-    /// an unplaced daemon: only a cgroup outside the tree is reported, and a
-    /// listing with no unified line is unknown, never outside.
     #[test]
     fn a_holder_under_the_tree_is_not_unplaced() {
         use std::path::Path;
@@ -5156,9 +4575,6 @@ mod tests {
         }
     }
 
-    /// A run given `--minimal-dir` placed that
-    /// directory's daemon, so the restart note's two commands carry the same
-    /// flag, and a run without one names neither.
     #[test]
     fn the_restart_note_names_the_minimal_dir_it_was_given() {
         use linux::{
@@ -5175,7 +4591,6 @@ mod tests {
             "Then run min ls --provider local --minimal-dir /home/alice/m, which starts"
         ));
         assert!(!note.contains('\''));
-        // A relative directory prints absolute, as the daemon resolves it.
         let cwd = std::env::current_dir().expect("a working directory");
         let abs = cwd.join("m").display().to_string();
         let relative = daemon_running_note(Some("m"));
@@ -5258,8 +4673,6 @@ mod tests {
             format!(": > {CLASSIFIER_TREE_RECORD}\n"),
             format!("cat > {CLASSIFIER_UNIT_SERVICE_PATH} <<"),
             format!("ExecStart={CLASSIFIER_PROGRAM_PATH} --user 'alice'\n"),
-            // The earlier path pair goes, and the
-            // placement is a socket in /run the daemon connects to.
             "systemctl disable --now minimald-place.path 2>/dev/null || true\n".to_string(),
             format!("rm -f {LEGACY_PLACE_UNIT_PATH_PATH} {LEGACY_PLACE_UNIT_SERVICE_PATH}\n"),
             format!("cat > {PLACE_UNIT_SERVICE_PATH} <<"),
@@ -5301,9 +4714,6 @@ mod tests {
                     .any(|line| !line.starts_with('#') && line.contains("systemctl")),
             "the step runs before and outside the systemd guard: {step_part}"
         );
-        // The daemon already listening is placed once the units are in,
-        // with or without systemd, and a run that found it running says how
-        // to restart it when the socket unit will place the restarted daemon.
         let (_, after_units) = unit_part
             .split_once("place_units=yes\nfi\n")
             .expect("the unit guard closes");
@@ -5383,10 +4793,6 @@ mod tests {
         );
     }
 
-    /// The classifier block run for real under a scratch root, with the
-    /// step stubbed: one that refuses leaves the copy the units run and
-    /// the units themselves as they were, and one that installs replaces
-    /// the copy and goes on to the units.
     #[test]
     fn a_refused_classifier_step_keeps_the_installed_copy_and_units() {
         use crate::resolver::{ANSWERER_PROGRAM_DIR, CLASSIFIER_SCRIPT};
@@ -5399,12 +4805,10 @@ mod tests {
         const OLD_COPY: &str = "#!/bin/sh\necho the previous step\n";
         const OLD_UNIT: &str = "[Unit]\nDescription=the previous unit\n";
 
-        /// Runs the block under a fresh scratch root, with the step
-        /// replaced by `stub` and, when `installed` is set, a previous copy
-        /// and units already in place. Without `systemd` the block takes its
-        /// no-systemctl branch. Returns the root, the exit code, the scratch
-        /// paths of the copy and the units directory, and what the block
-        /// printed.
+        /// Runs the block under a fresh scratch root with the step replaced by `stub`. `installed`
+        /// puts a previous copy and units in place, and without `systemd` the block takes its
+        /// no-systemctl branch. Returns the root, the exit code, the scratch paths of the copy and
+        /// the units directory, and what the block printed.
         fn run_block(
             stub: &str,
             installed: bool,
@@ -5443,8 +4847,6 @@ mod tests {
             std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
                 .expect("an executable stub");
 
-            // The daemon's socket is under the root too, so every path the
-            // block acts on is the root's.
             let sock = root.path().join("home/alice/ssh.sock");
             let item = classifier_item_over(
                 &ClassifierFacts {
@@ -5531,8 +4933,6 @@ mod tests {
             "a refused step never reaches the placement: {printed}"
         );
 
-        // The step's --place-listener found the
-        // running daemon holding its socket, so the run says to restart it.
         let installing = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || \
                           echo \"placed 4242 in the daemon leaf (it holds $4)\"\nexit 0\n";
         let (root, code, copy, units, printed) = run_block(installing, true, true);
@@ -5565,8 +4965,6 @@ mod tests {
             "{log}"
         );
 
-        // No daemon holds the socket: the run has no daemon to restart, and
-        // prints nothing about the placement.
         let nobody = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || \
                       echo \"no process holds $4: nothing to place\"\nexit 0\n";
         let (_nobody, code, _, _, printed) = run_block(nobody, true, true);
@@ -5575,8 +4973,6 @@ mod tests {
             !printed.contains(PLACE_NO_HOLDER) && !printed.contains(DAEMON_RUNNING_NOTE),
             "no daemon, no restart note: {printed}"
         );
-        // A placement that succeeds and leaves a holder where it stands: the
-        // lines about that holder print, and the progress line does not.
         let leaving = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || {\n\
                        echo \"no holder of $4 was found on the first pass; scanned again\"\n\
                        echo \"left 4243 alone: it holds $4 but its cgroup could not be read\"\n\
@@ -5592,8 +4988,6 @@ mod tests {
                 && !printed.contains("scanned again"),
             "a holder left unplaced is reported: {printed}"
         );
-        // A placement that fails: its own lines still print, the run exits
-        // with its status, and there is no restart note.
         let failing = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || \
                        { echo \"could not place 4242 (it holds $4)\"; exit 5; }\nexit 0\n";
         let (_failing, code, _, _, printed) = run_block(failing, true, true);
@@ -5602,9 +4996,6 @@ mod tests {
             printed.contains("could not place 4242") && !printed.contains(DAEMON_RUNNING_NOTE),
             "a failed placement prints its lines and no restart note: {printed}"
         );
-        // No systemctl: the running daemon is placed live, but a restart
-        // would leave it outside its leaf with no unit to place it, so the
-        // run says nothing about restarting it.
         let (_bare, code, _, _, printed) = run_block(installing, true, false);
         assert_eq!(code, Some(0));
         assert!(
@@ -5636,8 +5027,6 @@ mod tests {
                 "the step still prints {line:?}"
             );
         }
-        // The note names the one command that stops the running boxes and then the daemon,
-        // and the block can echo it whole.
         assert!(
             DAEMON_RUNNING_NOTE
                 .contains("restart the daemon. Run min host stop local0 --provider local,")
@@ -5653,8 +5042,6 @@ mod tests {
         assert!(!DAEMON_RUNNING_NOTE.contains('\''));
     }
 
-    /// The plan offers the `kvm` group item to the VM provider, and to the
-    /// native one when `/dev/kvm` is there but does not open.
     #[test]
     fn kvm_item_is_offered_where_kvm_is_there_but_closed() {
         use linux::{kvm_item_over, native_kvm_item, offers_native_kvm_item};
@@ -5698,8 +5085,6 @@ mod tests {
         assert_eq!(done.step, None);
     }
 
-    /// The KVM item's table: done when the device opens, a group step on
-    /// permission denied, blocked when the device is not there.
     #[test]
     fn kvm_item_table() {
         use linux::{in_kvm_group, kvm_item_over};
@@ -5757,9 +5142,6 @@ mod tests {
         assert!(!in_kvm_group("", "alice"));
     }
 
-    /// The TPM device item's table: no item on a host with no TPM device,
-    /// done when the device opens, a step for the device's own group on
-    /// permission denied, and blocked where no group membership opens it.
     #[test]
     fn tpm_item_table() {
         use linux::{device_group, tpm_item_over};
@@ -5857,7 +5239,6 @@ mod tests {
             )
         );
 
-        // The group is the device node's own, by its group id.
         let group = "root:x:0:\ntss:x:111:\ntpmusers:x:977:bob\n";
         assert_eq!(device_group(group, 111, 0o020_660), Some("tss"));
         assert_eq!(device_group(group, 977, 0o020_660), Some("tpmusers"));
@@ -5875,8 +5256,6 @@ mod tests {
         );
     }
 
-    /// The note after a file-held key names `min finalize-install` only
-    /// where that command has a step that opens the TPM device.
     #[test]
     fn tpm_access_note_is_for_a_missing_tpm_item_alone() {
         use linux::tpm_item_over;
@@ -5916,10 +5295,6 @@ mod tests {
         assert_eq!(tpm_access_note_over(Some(&missing(KVM_ID, "kvm"))), None);
     }
 
-    /// Formerly BEP-047: the VM users item creates
-    /// `minimal-vmm` and `minimal-gvproxy`, the host dir at 0710 group
-    /// `minimal-vmm`, `vmm/`, the gvproxy, gvproxy config and gate dirs, and
-    /// the sudoers drop-in, and reads as done once all of them hold.
     #[test]
     fn finalize_install_creates_the_split_users_dirs_and_drop_in() {
         use linux::*;
@@ -5973,12 +5348,8 @@ mod tests {
         ] {
             assert!(script.contains(line), "missing {line:?} in:\n{script}");
         }
-        // Root never changes the state dir by path: each component is
-        // entered with `cd -P` after a symlink check, and only `.` changes.
         assert!(script.contains("  [ ! -L 'home' ] ||"), "{script}");
         assert!(script.contains("  cd -P -- 'local-minvmd0'\n"), "{script}");
-        // A component swapped for a symlink after the `-L` test fails the
-        // physical path check, before root changes anything.
         assert!(
             script.contains("  [ \"$(pwd -P)\" = '/home' ] ||"),
             "{script}"
@@ -5990,7 +5361,6 @@ mod tests {
             "missing {vmm_check:?} in:\n{script}"
         );
         assert!(!script.contains("chmod 0710 /home"), "{script}");
-        // No member list is replaced, so no other login is removed.
         assert!(!script.contains("gpasswd -M"), "{script}");
         // A swap between the `-L` test and the `cd -P` moves the walk out
         // of the directory it was in. Every `cd -P` keeps the inode of `.`
@@ -6043,7 +5413,6 @@ mod tests {
             "the script installs this drop-in"
         );
 
-        // Every user, group, directory and the drop-in in place: done.
         let dir = |uid, gid, mode| {
             Some(DirFact {
                 uid,
@@ -6071,8 +5440,6 @@ mod tests {
             ..fresh.clone()
         };
         assert_eq!(vm_users_item_over(&finished).state, ItemState::Done);
-        // A gate dir without setgid, a host dir at the wrong mode, or a
-        // stale drop-in each make the step run again.
         for broken in [
             VmUsersFacts {
                 gate_dir: dir(991, 990, 0o710),
@@ -6089,7 +5456,6 @@ mod tests {
         ] {
             assert_eq!(vm_users_item_over(&broken).state, ItemState::Missing);
         }
-        // A binary the login can change is no rule's binary.
         let writable = VmUsersFacts {
             minvmd: Err("/home/alice/.local/bin/minvmd is not a root-owned binary".to_string()),
             ..fresh.clone()
@@ -6098,8 +5464,6 @@ mod tests {
         assert_eq!(blocked.state, ItemState::Cannot);
         assert!(blocked.script.is_none());
         assert!(root_owned_binary(Path::new("/nonexistent/minvmd")).is_err());
-        // Another login in a group is never removed: the item refuses and
-        // names it, and runs nothing.
         let shared = VmUsersFacts {
             group: finished
                 .group
@@ -6118,8 +5482,6 @@ mod tests {
             cause.contains("`sudo gpasswd -d bob minimal-vmm`"),
             "{cause}"
         );
-        // No host dir yet: the script has nothing to walk into, so the
-        // item refuses, and the rest of the plan still runs.
         let no_host_dir = VmUsersFacts {
             host_dir: None,
             ..fresh.clone()

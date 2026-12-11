@@ -1,19 +1,11 @@
-//! The `min` binary's telemetry against a real (in-process) minimald: the
-//! caller's trace crosses into the CLI and on to the daemon, ambient
-//! `OTEL_*` alone exports nothing, and a collector that never answers
-//! costs a command little and prints nothing.
+//! The `min` binary's telemetry against an in-process minimald.
 //!
-//! The daemon runs in this test process, so a [`SpanLog`] installed as the
-//! process's subscriber sees its spans (process-wide, not `set_default`: a
-//! thread-local subscriber in one of several parallel libtest threads can
-//! miss callsites another thread registered first); a test picks its own
-//! spans out by the trace id it sent. The CLI runs as
-//! a child process whose environment starts with every `OTEL_*`,
-//! `MINIMAL_*`, `DO_NOT_TRACK`, `TRACEPARENT` and `RUST_LOG` variable
-//! removed, and writes its spans to a spool the test reads.
-// The in-process daemon's async bodies are deep: rustc's default query depth (128)
-// overflows computing their layout (`queries overflow the depth limit!`), as the
-// daemon crates themselves already declare.
+//! The daemon's spans are read from a process-wide [`SpanLog`] by trace id. A thread-local
+//! subscriber could miss callsites that another parallel libtest thread registered first. The CLI
+//! runs as a child process with every `OTEL_*`, `MINIMAL_*`, `DO_NOT_TRACK`, `TRACEPARENT` and
+//! `RUST_LOG` variable removed.
+// The in-process daemon's async bodies are deep: rustc's default query depth (128) overflows
+// computing their layout (`queries overflow the depth limit!`).
 #![recursion_limit = "256"]
 #![cfg(target_os = "linux")]
 #![expect(
@@ -39,8 +31,6 @@ use tracing_subscriber::layer::SubscriberExt as _;
 // one process, and a shared id would let one test see another's spans.
 const PARENT: &str = "b7ad6b7169203331";
 
-/// Runs the compiled `min` against the harness daemon with a stripped
-/// telemetry environment plus `env`; returns its output and wall time.
 async fn run_min_env(
     args: &GlobalArgs,
     env: &[(&str, &str)],
@@ -84,7 +74,6 @@ fn private_tempdir() -> tempfile::TempDir {
         .unwrap()
 }
 
-/// Every span in the spool files under `dir`.
 fn spool_spans(dir: &Path) -> Vec<Value> {
     let mut spans = Vec::new();
     for e in std::fs::read_dir(dir).unwrap() {
@@ -101,7 +90,6 @@ fn spool_spans(dir: &Path) -> Vec<Value> {
     spans
 }
 
-/// The process-wide [`SpanLog`], installed on first use.
 fn span_log() -> SpanLog {
     static LOG: std::sync::OnceLock<SpanLog> = std::sync::OnceLock::new();
     LOG.get_or_init(|| {
@@ -120,8 +108,6 @@ fn named<'a>(spans: &'a [Value], name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {name} span in {spans:#?}"))
 }
 
-/// A loopback listener that accepts and never answers: a collector gone
-/// silent. Returns its URL and a count of the connections it accepted.
 fn tarpit() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -137,11 +123,6 @@ fn tarpit() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     (url, accepted)
 }
 
-/// TEL-021 across both process boundaries: `min ls` run inside
-/// a caller's trace (`TRACEPARENT`) records its `cmd` span as the caller's
-/// child and `client.rpc` under it, and the daemon's `rpc` spans for its
-/// calls are the `cmd` span's children (the CLI sends one context per
-/// process), all in the caller's trace.
 #[tokio::test]
 async fn a_traced_min_ls_joins_the_callers_trace() {
     const TRACE: &str = "0af7651916cd43dd8448eb211c803101";
@@ -173,13 +154,10 @@ async fn a_traced_min_ls_joins_the_callers_trace() {
     assert_eq!(rpc["traceId"], TRACE);
     assert_eq!(rpc["parentSpanId"], cmd["spanId"], "client.rpc under cmd");
 
-    // `min ls` asks the version, then lists.
     let served = log.find("rpc", "trace_id", TRACE);
     let names: Vec<_> = served.iter().filter_map(|s| s.field("rpc")).collect();
     assert_eq!(
         names,
-        // `min ls` reads the host rows (ListSessions), then lists the boxes
-        // as `min box list --all` does.
         [
             "minimald-v1-GetVersion",
             "minimald-v1-ListSessions",
@@ -197,12 +175,7 @@ async fn a_traced_min_ls_joins_the_callers_trace() {
     }
 }
 
-/// `min` with its telemetry off (`DO_NOT_TRACK=1` here; not
-/// opting in, or `OTEL_SDK_DISABLED`, decide the same) tells the daemon so
-/// on every channel and sends no `TRACEPARENT`, even with one inherited:
-/// the daemon's `rpc` spans for its calls are marked `telemetry=opt-out`,
-/// have no parent, and none carries the inherited trace id. That the
-/// daemon exports nothing of them is minimald's
+/// That the daemon exports nothing of the opted-out spans is minimald's
 /// `an_opted_out_request_leaves_no_daemon_span`.
 #[tokio::test]
 async fn an_opted_out_min_sends_no_traceparent_and_its_daemon_spans_are_marked() {
@@ -252,9 +225,6 @@ async fn an_opted_out_min_sends_no_traceparent_and_its_daemon_spans_are_marked()
     }
 }
 
-/// TEL-001: an ambient OTLP endpoint (a developer's shell, a CI
-/// runner) without `MINIMAL_TELEMETRY=1` opens no connection to it and
-/// spools nothing.
 #[tokio::test]
 async fn ambient_otel_alone_opens_no_connection() {
     let (_daemon, args) = common::setup().await;
@@ -276,16 +246,9 @@ async fn ambient_otel_alone_opens_no_connection() {
     assert!(!dir.exists(), "nothing spooled");
 }
 
-/// TEL-010, TEL-012: against a collector that
-/// accepts and never answers, `min ls` takes little longer than with
-/// telemetry off (it took 2 s longer before the CLI's exit flush was
-/// bounded) and prints none of the SDK's export errors.
-///
-/// Each side is the fastest of [`RUNS`] interleaved runs, so one run slowed
-/// by a loaded host does not decide the comparison. The allowance is the
-/// exit wait's bound (TEL-010, TEL-N01: `CLI_EXIT_FLUSH` plus 250 ms) with
-/// as much again for scheduling: a silent collector that blocked the exit
-/// past its bound still fails, by the 2 s it once cost.
+/// Each side is the fastest of `RUNS` interleaved runs, so one run slowed by a loaded host does not
+/// decide the comparison. The allowance is the exit wait's bound, `CLI_EXIT_FLUSH` plus 250 ms,
+/// with as much again for scheduling.
 #[tokio::test]
 async fn a_silent_collector_costs_min_ls_little_and_prints_nothing() {
     const RUNS: usize = 3;
@@ -322,9 +285,6 @@ async fn a_silent_collector_costs_min_ls_little_and_prints_nothing() {
     );
 }
 
-// ---- plan T7 and T11: the join tests ----
-
-/// One span as the collector received it, from the OTLP/protobuf body.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct SentSpan {
     name: String,
@@ -372,7 +332,6 @@ fn proto_fields(mut b: &[u8]) -> Vec<(u64, &[u8])> {
     out
 }
 
-/// Every span in the trace requests (`/v1/traces`) `col` received.
 fn sent_spans(col: &Collector) -> Vec<SentSpan> {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut spans = Vec::new();
@@ -406,7 +365,6 @@ fn sent_spans(col: &Collector) -> Vec<SentSpan> {
     spans
 }
 
-/// The same four fields for every span in the spool files under `dir`.
 fn spooled_spans(dir: &Path) -> Vec<SentSpan> {
     spool_spans(dir)
         .iter()
@@ -419,14 +377,11 @@ fn spooled_spans(dir: &Path) -> Vec<SentSpan> {
         .collect()
 }
 
-/// A stub OTLP/HTTP collector on 127.0.0.1: answers every request with an
-/// empty 200 and keeps its path and body.
 struct Collector {
     url: String,
     requests: Requests,
 }
 
-/// Each request a [`Collector`] received: its path and body.
 type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
 
 fn collector() -> Collector {
@@ -476,16 +431,8 @@ fn collector() -> Collector {
     Collector { url, requests }
 }
 
-/// Plan T7: `MINIMAL_TELEMETRY=1
-/// min ls` against a local collector. The CLI's `cmd` span reaches the
-/// collector as a root (no caller's trace here: the CLI starts one), the
-/// daemon's `rpc` spans for the version check and the listing are that
-/// `cmd` span's children in the same trace, and the spool holds the very
-/// records the collector got: the same spans, the same ids.
-///
-/// The daemon is the test harness's, in this process, with no exporter of
-/// its own: its spans are read from the process's subscriber by the trace
-/// id. minimald's own export to a collector is `otel_shutdown_integration`.
+/// The daemon has no exporter of its own. minimald's own export to a collector is
+/// `otel_shutdown_integration`.
 #[tokio::test]
 async fn a_traced_min_ls_lands_in_one_trace_and_in_the_spool() {
     let log = span_log();
@@ -529,8 +476,6 @@ async fn a_traced_min_ls_lands_in_one_trace_and_in_the_spool() {
     let names: Vec<_> = served.iter().filter_map(|s| s.field("rpc")).collect();
     assert_eq!(
         names,
-        // `min ls` reads the host rows (ListSessions), then lists the boxes
-        // as `min box list --all` does.
         [
             "minimald-v1-GetVersion",
             "minimald-v1-ListSessions",
@@ -553,7 +498,6 @@ async fn a_traced_min_ls_lands_in_one_trace_and_in_the_spool() {
     assert_eq!(sent, spooled, "the spool holds what the collector got");
 }
 
-/// Every span the daemon recorded in `trace`.
 fn in_trace(log: &SpanLog, trace: &str) -> Vec<minimald::test_harness::LoggedSpan> {
     log.spans()
         .into_iter()
@@ -561,9 +505,6 @@ fn in_trace(log: &SpanLog, trace: &str) -> Vec<minimald::test_harness::LoggedSpa
         .collect()
 }
 
-/// A session of the harness daemon, named `name`, whose project declares
-/// the task `tp`, which prints the `TRACEPARENT` its box was given
-/// (`TP=none` without one) where a box can start.
 async fn session_with_tp_task(daemon: &common::TestDaemon, name: &str) -> String {
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, FinalizeSession,
@@ -601,9 +542,8 @@ async fn session_with_tp_task(daemon: &common::TestDaemon, name: &str) -> String
 const TP_TASK_MFILE: &str = "[tasks.tp]\nbash = \"echo TP=${TRACEPARENT:-none}\"\n";
 const TP_SHELL: &str = "echo TP=${TRACEPARENT:-none}";
 
-/// `min` on a pseudo-terminal (`script(1)`; `min session attach` refuses
-/// a stdin that is not a TTY), with `stdin` written to it and then closed,
-/// as [`run_min_env`] otherwise.
+/// Runs `min` on a pseudo-terminal (`script(1)`), because `min session attach` refuses a stdin that
+/// is not a TTY.
 async fn run_min_tty(
     args: &GlobalArgs,
     env: &[(&str, &str)],
@@ -655,17 +595,12 @@ async fn run_min_tty(
         .unwrap()
 }
 
-/// One verb's run: its `min`'s output and the `cmd` span from its own spool.
 struct VerbRun {
     verb: &'static str,
     out: std::process::Output,
     cmd: Option<SentSpan>,
 }
 
-/// The three verbs, each run as its own `min` with `env` and a spool of
-/// its own: `min box exec`, `min session attach` (its shell fed on stdin)
-/// and `min task run` (a task box of its own). `min session run` is gone,
-/// and no box verb runs a task in an existing box.
 async fn run_the_verbs(
     daemon: &common::TestDaemon,
     args: &GlobalArgs,
@@ -720,8 +655,6 @@ async fn run_the_verbs(
     runs
 }
 
-/// The daemon span a verb's request opens: its name, and the start of its
-/// `command` field where the verb names one.
 fn daemon_request(verb: &str) -> (&'static str, Option<&'static str>) {
     match verb {
         "exec" => ("exec", None),
@@ -732,7 +665,6 @@ fn daemon_request(verb: &str) -> (&'static str, Option<&'static str>) {
     }
 }
 
-/// The daemon's request span for `verb` under the CLI's cmd span `cmd_span`.
 fn request_span<'a>(
     spans: &'a [minimald::test_harness::LoggedSpan],
     verb: &str,
@@ -746,28 +678,10 @@ fn request_span<'a>(
     })
 }
 
-/// Run `min box
-/// exec`, `min session attach` and `min task run` with telemetry on inside
-/// a caller's trace. Each `min`'s `cmd` span joins
-/// that trace at the collector and in the spool alike, and the daemon's
-/// span for each verb's request (`exec` for exec and task run,
-/// `attach` for attach) is that `cmd` span's child in the same trace. A
-/// nested `min` given the `TRACEPARENT` that names the exec's daemon span
-/// (what the daemon hands the box once that span is exported)
-/// continues the trace as that span's child. With telemetry off
-/// (`DO_NOT_TRACK=1`, a caller's `TRACEPARENT` inherited) nothing crosses:
-/// nothing is sent or spooled, every verb's daemon span is marked
-/// `telemetry=opt-out`, and none joins the inherited trace.
-///
-/// What needs more than this in-process harness, and where it is proved:
-/// the harness has no packages, so no verb's box process starts (each
-/// request is refused at the spawn, after its span); and its daemon has no
-/// exporter, so it hands a box no `TRACEPARENT` (`box_traceparent`). That
-/// a box gets the value only on opt-in is TEL-023's unit tests
-/// (`an_unrecorded_exec_span_gives_the_box_no_traceparent`); a `min` inside
-/// a box joining through the in-box helper is minimald's
-/// `a_min_in_a_box_joins_the_outer_trace_through_the_helper_prefix`; and
-/// the whole path on a real VM is lab scenario 715h.
+/// The harness has no packages, so each verb's request is refused at the spawn, after its span, and
+/// its daemon has no exporter, so it hands a box no `TRACEPARENT`. Those are proved in minimald by
+/// `an_unrecorded_exec_span_gives_the_box_no_traceparent` and
+/// `a_min_in_a_box_joins_the_outer_trace_through_the_helper_prefix`.
 #[tokio::test]
 async fn exec_run_attach_and_task_run_share_the_commands_trace() {
     const TRACE: &str = "0af7651916cd43dd8448eb211c803111";
@@ -826,8 +740,6 @@ async fn exec_run_attach_and_task_run_share_the_commands_trace() {
         }
     }
 
-    // A nested `min`, handed what the box would get, continues the trace
-    // under the exec's daemon span.
     let exec_span_id = exec_span_id.unwrap();
     let handed = format!("00-{TRACE}-{exec_span_id}-01");
     let nested_spool = private_tempdir();
@@ -857,7 +769,6 @@ async fn exec_run_attach_and_task_run_share_the_commands_trace() {
         "the nested min is the exec span's child"
     );
 
-    // Telemetry off: nothing crosses.
     const INHERITED: &str = "0af7651916cd43dd8448eb211c80319e";
     let off_col = collector();
     let inherited = format!("00-{INHERITED}-{PARENT}-01");

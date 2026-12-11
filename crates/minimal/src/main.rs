@@ -1,8 +1,7 @@
 //! The minimal CLI which pairs/talks-with minimald.
 
 // The in-process daemon's async bodies are deep: rustc's default query depth (128)
-// overflows computing their layout (`queries overflow the depth limit!`), as the
-// daemon crates themselves already declare.
+// overflows computing their layout (`queries overflow the depth limit!`).
 #![recursion_limit = "256"]
 use std::io::IsTerminal as _;
 use std::process::ExitCode;
@@ -14,7 +13,6 @@ use tracing_subscriber::{
     EnvFilter, Layer, fmt, fmt::MakeWriter, prelude::*, registry::LookupSpan,
 };
 
-/// Custom main: handle shell completion requests before launching the async world.
 fn main() -> ExitCode {
     clap_complete::CompleteEnv::with_factory(minimal::Cli::command)
         .var(minimal::COMPLETE_VAR)
@@ -55,15 +53,12 @@ async fn run() -> ExitCode {
         };
     }
 
-    // Parse before installing the subscriber, so the shell completion handler can
-    // be configured to log to stderr instead of stdout.
+    // The subscriber depends on the parsed command, so parse first.
     let cli = minimal::Cli::try_parse().unwrap_or_else(|err| {
         let args: Vec<String> = std::env::args_os()
             .skip(1)
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        // A usage mistake gets one line of help in place of the parser's
-        // usage block, and the same exit code.
         if let Some(problem) = minimal::usage_problem(&err, &args) {
             minimal::human_output::to_stderr(
                 &problem.render(minimal::human_output::Style::for_stderr()),
@@ -80,21 +75,19 @@ async fn run() -> ExitCode {
         return code;
     }
 
-    // OTel export (opt-in: MINIMAL_TELEMETRY=1 plus an OTLP endpoint; see
-    // mlog::otel): the layers are None when off and carry their own
-    // info-level filter when on; the console keeps its own filter, with the
-    // OTel SDK's errors silenced.
+    // OTel export is opt-in (MINIMAL_TELEMETRY=1 plus an OTLP endpoint). The console keeps its
+    // own filter, with the OTel SDK's errors silenced.
     mlog::otel::init("minimal-cli");
-    // A CLI lives for one command: its exit flush is short, so a collector
-    // that is down or silent never shows in a command's wall time.
+    // A CLI lives for one command: a short exit flush keeps a collector that is down or silent
+    // out of a command's wall time.
     mlog::otel::set_exit_flush(mlog::otel::CLI_EXIT_FLUSH);
     let filter = mlog::otel::quiet(filter);
     let registry = tracing_subscriber::registry()
         .with(mlog::otel::span_layer())
         .with(mlog::otel::log_layer());
-    // `min dash` owns the terminal (alternate screen); a log line landing on
-    // stdout/stderr would corrupt the frame. Log to <state>/dash.log
-    // instead, discarding if the state dir can't be written.
+    // `min dash` owns the terminal (alternate screen), so a log line on stdout/stderr would
+    // corrupt the frame. Logs go to <state>/dash.log, or nowhere if the state dir can't be
+    // written.
     if matches!(cli.command, Some(minimal::Command::Dash)) {
         // Honor `--minimal-dir` so an isolated daemon's logs stay isolated.
         let base = cli
@@ -153,23 +146,18 @@ async fn run() -> ExitCode {
     }
     mlog::otel::report_init();
 
-    // The output mode the run is under, read before the CLI is consumed:
-    // the error path keys on it (below), so a machine-output run answers a
-    // failure with its own contract rather than a plain-text line.
+    // Read before `minimal::run` consumes the CLI.
     let output_mode = machine_output_mode(&cli);
 
     // Only `version` writes its output through a fallible writer; a broken
     // pipe from any other command (e.g. a daemon socket) is a real failure.
     let quiet_on_closed_pipe = matches!(cli.command, Some(minimal::Command::Version));
 
-    // The daily update check: reads its cache, spawns the
-    // detached check when one is due, prints a notice once per new release.
     // Never waits, never fails the command.
     minimal::update_check::before_command(&cli.global_args, &cli.command);
 
     let result = minimal::run(cli).await;
-    // Flush exported telemetry (bounded; a no-op when export is off). What
-    // the bound cuts off is in the spool already.
+    // Bounded flush. What the bound cuts off is in the spool already.
     mlog::otel::shutdown(mlog::otel::CLI_EXIT_FLUSH);
     if let Err(e) = result {
         // A reader of stdout that went away (`min type show session |
@@ -187,10 +175,8 @@ async fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Publish `--vm` before the command runs. A name the naming rule refuses
-/// is a usage error, so it ends with exit 2, as a command line `min` cannot
-/// parse does. The text is unchanged. `None` means the run goes
-/// on.
+/// A name the naming rule refuses is a usage error, so the run ends with exit 2. `None` means the
+/// run goes on.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "a closed stderr has no reader left to tell; the exit status is \
@@ -205,7 +191,6 @@ fn answer_vm_name(
     Some(ExitCode::from(USAGE_EXIT_CODE))
 }
 
-/// The exit code of a usage error in the architecture's exit-code table.
 const USAGE_EXIT_CODE: u8 = 2;
 
 /// Whether stdout is a pipe whose reader has gone away, so a broken pipe
@@ -222,7 +207,6 @@ fn stdout_reader_gone() -> bool {
             .is_some_and(|r| r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP))
 }
 
-/// [`answer_failure_styled`] with plain text, as a pipe gets it.
 #[cfg(test)]
 fn answer_failure(
     e: &anyhow::Error,
@@ -241,10 +225,8 @@ fn answer_failure(
     )
 }
 
-/// How a failed run ends: the exit code, and what goes to `stderr`. The run's
-/// stdout is not a parameter, so a failure writes nothing there. An error
-/// that [`minimal::human_errors::problem_for`] knows prints its text for a
-/// person, in `style`. Any other prints `error: {e:#}`.
+/// Writes nothing to stdout. An error that [`minimal::human_errors::problem_for`] knows prints its
+/// text for a person, in `style`. Any other prints `error: {e:#}`.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "a closed stderr has no reader left to tell; the exit status is \
@@ -258,27 +240,21 @@ fn answer_failure_styled(
     style: minimal::human_output::Style,
     stderr: &mut dyn std::io::Write,
 ) -> ExitCode {
-    // A task's non-zero exit (`min task run`) is a status to relay, not
-    // an error to print — the task's own output already streamed through
-    // (the git-remote helper's ExitCode precedent).
+    // A task's non-zero exit (`min task run`) is a status to relay, not an error to print: the
+    // task's own output already streamed through.
     if let Some(&minimal::task::TaskExit(code)) = e.downcast_ref::<minimal::task::TaskExit>() {
         if let Some(hint) = alias_hint {
             let _ = writeln!(stderr, "{hint}");
         }
         return ExitCode::from(code);
     }
-    // A machine-output run answers its failure with the one
-    // `min/v1/error` object a client parses, written by the
-    // shared output writer, keyed on the output mode the run was under
-    // rather than on the command. The object is the contract, so there is
-    // no second, plain-text line to print for the same failure, only the
-    // non-zero status.
+    // A machine-output run answers with the one `min/v1/error` object a client parses, so no
+    // plain-text line follows for the same failure, only the non-zero status.
     if machine_mode {
         return match machine_mode_answer(e) {
             MachineModeAnswer::Quiet => ExitCode::from(141),
             MachineModeAnswer::Object(failure) => {
-                // BCLI-042: an old spelling's hint is the object's `hint`
-                // field, with no separate line.
+                // An old spelling's hint goes in the object's `hint` field, not on its own line.
                 let failure = match alias_hint {
                     Some(hint) => failure.with_alias_hint(hint),
                     None => failure,
@@ -312,12 +288,11 @@ fn answer_failure_styled(
             let _ = writeln!(stderr, "error: {e:#}");
         }
     }
-    // CFW-004, CFW-007: a client file that was not saved before the command
-    // failed still gets its path, its cause and the lines to change.
+    // A client file that was not saved before the command failed still gets its path, its cause
+    // and the lines to change.
     minimal::client_file::flush_deferred_into(stderr);
-    // BCLI-013: a wait that its `--timeout` ended gives the next step on
-    // its own line, as the machine-mode object gives it in `hint`. The
-    // person's text carries its next steps already.
+    // A wait that its `--timeout` ended gives the next step on its own line, unless the person's
+    // text carries its next steps already.
     if problem.is_none()
         && let Some(timed_out) = e.downcast_ref::<minimal::BoxTimedOut>()
         && !timed_out.hint().is_empty()
@@ -330,100 +305,49 @@ fn answer_failure_styled(
     ExitCode::from(failure_exit_code(e))
 }
 
-/// The exit code a failed run ends with, from the architecture's reserved
-/// codes ("Exit codes"): 2 when a running box holds the name a create
-/// asked for (`minimald_rpc::HeldNameRefusal`) or a removal without
-/// `--force` finds the box running (`minimal::BoxRunningRefusal`) or a run
-/// names an entry with a terminal (`minimal::task::RunNeedsTerminal`) or
-/// a task with a lifetime other than `until_complete`
-/// (`minimal::task::RunLifetimeRefused`) or puts one of its network flags
-/// among the task's arguments (`minimal::task::RunFlagMisplaced`), 3
-/// when the activation refused the box spec
-/// (`boxes::core::bep::ActivationRefused`) or found the project's
-/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a run's task
-/// sets a variable its box keeps (`minimal::task::RunSetsConnectionVar`)
-/// or gives no command its box can start
-/// (`minimal::task::TaskCommandRefused`), a client
-/// `config.toml`'s `trusted_cas` invalid
-/// (`minimal::config::TrustedCasConfigInvalid`), or a GitHub
-/// grant undeliverable (`minimal::GrantNotDelivered`), 7 when the VM host could not
-/// be reached to register or resume an own-address box's row (provider/host
-/// unreachable), 8 when the host refused the registration for want
-/// of addresses (insufficient resources), the code a box address refusal
-/// carries (`minimal::BoxAddressRefusal`: 2 when a name matches boxes on
-/// more than one host, 4 when the address names no box, 7 when a host did
-/// not answer the lookup), the code a `min box exec` refusal carries
-/// (`minimal::BoxExecRefusal`: 2 for `-t` without a terminal or a box that
-/// is not running or stopped before the command started, 4 for a box
-/// removed before the command started, 5 when its spec
-/// turns exec off or its network rules could not be applied to the
-/// command), the code an `--exec
-/// <id>` refusal of `min box stop`, `logs` or `wait` carries
-/// (`minimal::BoxExecIdRefusal`: 2 for text that is not an exec id, 4 for an
-/// exec the box does not have), the code a start
-/// refusal carries (`minimal::StartEntryRefusal`: 4 when the start does not
-/// find the entry, 2 when it cannot pick or start it), 2 when a start needs a terminal
-/// it does not have (`minimal::StartNeedsTerminal`) or asks for a held name
-/// (`minimal::StartNameHeld`), 2 when an entry's attributes do not fit the
-/// start or the run (`minimal::EntryVerbRefusal`), 2 when an attach cannot get its row back
-/// because another box holds the name (`minimal::RowNotBack`), 124 when an exec ran past its own timeout
-/// (`minimal::BoxExecTimedOut`) or a box ran past its own timeout or a
-/// `min box wait --timeout` ran out (`minimal::BoxTimedOut`), and 1, the unspecified error,
-/// for everything else — a refusal the host answered included. Both
-/// output modes end with the same code.
+/// 1, the unspecified error, is the code for any error not matched below, a refusal the host
+/// answered included. Both output modes end with the same code.
 fn failure_exit_code(e: &anyhow::Error) -> u8 {
-    // BEP-008/009/010/017/056: a box spec refused at activation.
     if let Some(refused) = e.downcast_ref::<boxes::core::bep::ActivationRefused>() {
         return refused.exit_code();
     }
-    // BEP-003: a create refusal only the daemon made, such as a
-    // non-GitHub broker grant on a host a proxy serves, keeps its exit code.
+    // A create refusal only the daemon made keeps its exit code.
     if let Some(refused) = e.downcast_ref::<minimal::DaemonCreateRefusal>() {
         return refused.exit_code.max(1);
     }
-    // BCLI-004: `min box rm` of a running box without `--force`.
     if e.downcast_ref::<minimal::BoxRunningRefusal>().is_some() {
         return minimal::BoxRunningRefusal::EXIT_CODE;
     }
-    // BCLI-010: `min task run` or `min box run` of an entry with a terminal.
     if e.downcast_ref::<minimal::task::RunNeedsTerminal>()
         .is_some()
     {
         return minimal::task::RunNeedsTerminal::EXIT_CODE;
     }
-    // BCLI-010: a run's arguments that its task's `args` schema refuses.
     if e.downcast_ref::<minimal::task::TaskArgsRefused>().is_some() {
         return minimal::task::TaskArgsRefused::EXIT_CODE;
     }
-    // BCLI-010: a run whose task gives no command its box can start.
     if e.downcast_ref::<minimal::task::TaskCommandRefused>()
         .is_some()
     {
         return minimal::task::TaskCommandRefused::EXIT_CODE;
     }
-    // BCLI-010: a run whose task's lifetime is not `until_complete`.
     if e.downcast_ref::<minimal::task::RunLifetimeRefused>()
         .is_some()
     {
         return minimal::task::RunLifetimeRefused::EXIT_CODE;
     }
-    // BOX-243: a run whose task sets a variable its box keeps for its
-    // proxy or git credential helper.
     if e.downcast_ref::<minimal::task::RunSetsConnectionVar>()
         .is_some()
     {
         return minimal::task::RunSetsConnectionVar::EXIT_CODE;
     }
-    // `min task run` or `min box run` with a network flag among the task's
-    // arguments: a usage error.
     if e.downcast_ref::<minimal::task::RunFlagMisplaced>()
         .is_some()
     {
         return minimal::task::RunFlagMisplaced::EXIT_CODE;
     }
-    // BCLI-034: a network flag the box's network mode refuses is a usage
-    // error (2). A project file, a task name, a loadout name or a local
-    // host that is not there is a thing not found (4).
+    // A network flag the box's network mode refuses is a usage error (2). A missing project file,
+    // task, loadout or local host is not found (4).
     if e.downcast_ref::<minimal::NetworkFlagRefusal>().is_some() {
         return minimal::NetworkFlagRefusal::EXIT_CODE;
     }
@@ -445,86 +369,64 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     {
         return minimal::hosts::LocalHostNotFound::EXIT_CODE;
     }
-    // BCLI-078: a task's `minimal.toml` that does not load exits 3.
     if e.downcast_ref::<minimal::task::TaskFileInvalid>().is_some() {
         return minimal::task::TaskFileInvalid::EXIT_CODE;
     }
-    // BCLI-058: `min box rename` to a name BOX-010 refuses: 3 for a name
-    // that breaks a naming rule, 2 for a name another box has.
+    // A rename to a refused name: 3 for a name that breaks a naming rule, 2 for a name another
+    // box has.
     if let Some(refusal) = e.downcast_ref::<minimal::BoxRenameRefusal>() {
         return refusal.exit_code();
     }
-    // BCLI-074: `min box restart` refused, such as for a box that runs to
-    // completion (exit 2). The refusal carries its own code, never 0.
+    // The refusal carries its own code, never 0.
     if let Some(refusal) = e.downcast_ref::<minimald_rpc::RestartRefusal>() {
         return refusal.exit_code.max(1);
     }
-    // BCLI-007: `min box resume --detach` refused, such as for a box with
-    // no terminal (exit 2). The refusal carries its own code, never 0.
+    // The refusal carries its own code, never 0.
     if let Some(refusal) = e.downcast_ref::<minimald_rpc::ResumeRefusal>() {
         return refusal.exit_code.max(1);
     }
-    // BCLI-005: `min box prune` off a terminal without `--yes`.
     if e.downcast_ref::<minimal::PruneNeedsYes>().is_some() {
         return minimal::PruneNeedsYes::EXIT_CODE;
     }
-    // BOX-160: a start or a run of an entry whose attributes do not fit
-    // the verb.
     if e.downcast_ref::<minimal::EntryVerbRefusal>().is_some() {
         return minimal::EntryVerbRefusal::EXIT_CODE;
     }
-    // BCLI-029: a start off a terminal of an entry with a terminal.
     if e.downcast_ref::<minimal::StartNeedsTerminal>().is_some() {
         return minimal::StartNeedsTerminal::EXIT_CODE;
     }
-    // BCLI-071, BCLI-072: a start that cannot pick or start its entry.
     if let Some(refusal) = e.downcast_ref::<minimal::StartEntryRefusal>() {
         return refusal.exit_code();
     }
-    // BCLI-069: a start whose name a running box holds.
     if e.downcast_ref::<minimal::StartNameHeld>().is_some() {
         return minimal::StartNameHeld::EXIT_CODE;
     }
-    // NET-138: an attach whose row did not come back; 2 when another box
-    // holds the name, 1 otherwise.
+    // 2 when another box holds the name, 1 otherwise.
     if let Some(refusal) = e.downcast_ref::<minimal::RowNotBack>() {
         return refusal.exit_code();
     }
-    // BOX-163: a create under a name a running box holds.
     if e.downcast_ref::<minimald_rpc::HeldNameRefusal>().is_some() {
         return minimald_rpc::HeldNameRefusal::EXIT_CODE;
     }
-    // NET-060: a project `minimal.toml` whose session entry the start
-    // cannot pick refuses the activation with exit 2.
     if e.downcast_ref::<minimal::SessionEntryUndecided>().is_some() {
         return minimal::SessionEntryUndecided::EXIT_CODE;
     }
-    // An invalid project `minimal.toml` refuses the activation with exit 3.
     if e.downcast_ref::<minimal::ProjectFileInvalid>().is_some() {
         return 3;
     }
-    // So does a client `config.toml` whose `trusted_cas` is not valid.
     if e.downcast_ref::<minimal::config::TrustedCasConfigInvalid>()
         .is_some()
     {
         return 3;
     }
-    // `min box spec` of a project whose `minimal.toml` does not load
-    // exits 3, as the start does.
     if e.downcast_ref::<minimal::SpecFileInvalid>().is_some() {
         return minimal::SpecFileInvalid::EXIT_CODE;
     }
-    // A `network` key a task box does not apply is the project file
-    // refusing the command the same way, so it ends with exit 3 too.
     if e.downcast_ref::<minimal::TaskNetworkUnapplied>().is_some() {
         return minimal::TaskNetworkUnapplied::EXIT_CODE;
     }
-    // A secret named for a library service, with rule flags of its own.
     if e.downcast_ref::<minimal::SecretRuleConflict>().is_some() {
         return minimal::SecretRuleConflict::EXIT_CODE;
     }
-    // BCLI-019, BCLI-020: `min type` of a project whose box types do not
-    // load exits 3, and `min type show` of a name that is no type exits 4.
     if e.downcast_ref::<minimal::BoxTypesInvalid>().is_some() {
         return minimal::BoxTypesInvalid::EXIT_CODE;
     }
@@ -534,16 +436,14 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::BoxTypeUnsupported>().is_some() {
         return minimal::BoxTypeUnsupported::EXIT_CODE;
     }
-    // BEP-007: a GitHub grant the box cannot receive in its environment.
     if e.downcast_ref::<minimal::GrantNotDelivered>().is_some() {
         return 3;
     }
-    // BEP-108: a credential that no rule approves for the project (2), or
-    // that a rule or the person denies (5).
+    // 2 when no rule approves the credential for the project, 5 when a rule or the person
+    // denies it.
     if let Some(refused) = e.downcast_ref::<minimal::credential_approval::CredentialRefusal>() {
         return refused.exit_code();
     }
-    // BEP-106: a `[credential-rules]` table that is not valid.
     if e.downcast_ref::<boxes::credential_rules::CredentialRulesError>()
         .is_some()
     {
@@ -559,50 +459,39 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     {
         return 8;
     }
-    // BCLI-002, BCLI-064: a box address that names no single box.
     if let Some(refused) = e.downcast_ref::<minimal::BoxAddressRefusal>() {
         return refused.exit_code();
     }
-    // BCLI-068, BCLI-007, BCLI-009, BCLI-032: `min box attach`, `min box
-    // resume` or `min session attach` refused, or its connection failed.
     if let Some(refused) = e.downcast_ref::<minimal::BoxAttachRefusal>() {
         return refused.exit_code();
     }
-    // BCLI-053: `min box exec -t` without a terminal, or into a box that is
-    // not running (2), or whose spec turns exec off (5).
     if let Some(refused) = e.downcast_ref::<minimal::BoxExecRefusal>() {
         return refused.exit_code();
     }
-    // BCLI-055, BCLI-056, BCLI-057: `--exec <id>` on `min box stop`, `logs`
-    // or `wait` with text that is not an exec id (2), or an exec id the box
-    // does not have (4).
+    // `--exec <id>` of `min box stop`, `logs` or `wait`: 2 for text that is not an exec id,
+    // 4 for an exec id the box does not have.
     if let Some(refused) = e.downcast_ref::<minimal::BoxExecIdRefusal>() {
         return refused.exit_code();
     }
-    // BCLI-053: an exec that its own timeout ended.
     if e.downcast_ref::<minimal::BoxExecTimedOut>().is_some() {
         return minimal::BoxExecTimedOut::EXIT_CODE;
     }
-    // BCLI-013, BCLI-014: a box that its own timeout ended, or a `min box
-    // wait --timeout` that ran out.
     if e.downcast_ref::<minimal::BoxTimedOut>().is_some() {
         return minimal::BoxTimedOut::EXIT_CODE;
     }
-    // BCLI-018: `min init` refused a request (2) or a type (3).
+    // `min init` refused a request (2) or a type (3).
     if let Some(refusal) = e.downcast_ref::<minimal::InitRefusal>() {
         return refusal.code;
     }
-    // BCLI-034, BCLI-062: `min box cp` of a file the box does not have, or
-    // does not allow reading.
+    // `min box cp`: 4 for a file the box does not have, 5 for one it does not allow reading.
     if let Some(refused) = e.downcast_ref::<minimal::BoxFileRefusal>() {
         return refused.exit_code();
     }
     1
 }
 
-/// Whether the error's root cause is a broken pipe: the writer's reader
-/// closed before all output was written. Rust ignores SIGPIPE by default, so
-/// this surfaces as an `io::Error` of kind `BrokenPipe` instead of a signal.
+/// Whether any cause in the chain is a broken pipe. Rust ignores SIGPIPE by default, so a closed
+/// reader surfaces as an `io::Error` of kind `BrokenPipe` instead of a signal.
 fn is_broken_pipe(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         cause
@@ -611,27 +500,17 @@ fn is_broken_pipe(e: &anyhow::Error) -> bool {
     })
 }
 
-/// How a machine-output run answers a failure.
 #[derive(Debug, PartialEq, Eq)]
 enum MachineModeAnswer {
-    /// The reader of the document went away: exit 141 (the shell's SIGPIPE
-    /// convention) with nothing on stderr, which nobody is reading either.
+    /// The reader of the document went away: exit 141 (the shell's SIGPIPE convention) with
+    /// nothing on stderr.
     Quiet,
-    /// The one `min/v1/error` object, on stderr.
     Object(minimal::MachineModeFailure),
 }
 
-/// The machine-mode answer to a failed run, shared by every command that
-/// takes `-o json`: in a machine mode every failure is the one error object
-/// (or, for a reader that hung up, nothing). A walk's own failure is the
-/// payload it already failed into. A broken pipe means the consumer hung
-/// up, so the run exits quietly. A failure the command tagged as its own
-/// document write ([`minimal::OutputWriteError`]) is `output_failed`, so a
-/// script can tell it from a crash. A VM host that could not be reached is
-/// `host_unreachable`, and one out of addresses `insufficient_resources`,
-/// beside the exit codes [`failure_exit_code`] gives them. Anything else is
-/// `unspecified`, the exit table's unspecified error, with the chain as its
-/// message and no hint, because nothing about it is known to name a remedy.
+/// A failure the command tagged as its own document write ([`minimal::OutputWriteError`]) is
+/// `output_failed`. Anything unmapped is `unspecified`, with the chain as its message and no hint,
+/// because nothing about it names a remedy.
 fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
     if let Some(failure) = e.downcast_ref::<minimal::MachineModeFailure>() {
         return MachineModeAnswer::Object(failure.clone());
@@ -667,8 +546,7 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             "on the host, run `min box audit <box>`".to_string(),
         ));
     }
-    // BEP-003, Gatehouse §6.2: a refused activation with a defined error
-    // answers with that error and its next step.
+    // A refused activation with a defined error answers with that error and its next step.
     if let Some((code, hint)) = e
         .downcast_ref::<boxes::core::bep::ActivationRefused>()
         .and_then(|refused| {
@@ -684,9 +562,8 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             hint,
         ));
     }
-    // The same, for a refusal only the daemon made. The daemon's
-    // reply carries the defined error and its next step.
-    // A code this build does not define answers `unspecified` below.
+    // The same for a refusal only the daemon made. A code this build does not define falls
+    // through to `unspecified`.
     if let Some(refused) = e.downcast_ref::<minimal::DaemonCreateRefusal>()
         && let Some(code) = refused.code.as_deref().and_then(|code| {
             [
@@ -703,8 +580,7 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             refused.hint.clone(),
         ));
     }
-    // N137 (Karl, #4006): `min host show -o json` of a name no local host
-    // has is `not_found`, the kind its exit code 4 stands for.
+    // A name no local host has is `not_found`, the kind exit code 4 stands for.
     if e.downcast_ref::<minimal::hosts::LocalHostNotFound>()
         .is_some()
     {
@@ -714,7 +590,6 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             "run `min host list` to see the local hosts".to_string(),
         ));
     }
-    // BCLI-020: `min type show` of a name that is no type is `not_found`.
     if e.downcast_ref::<minimal::BoxTypeNotFound>().is_some() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
             "not_found",
@@ -722,7 +597,6 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             minimal::BoxTypeNotFound::HINT.to_string(),
         ));
     }
-    // BCLI-053: an exec that its own timeout ended is `timeout`.
     if let Some(timed_out) = e.downcast_ref::<minimal::BoxExecTimedOut>() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
             minimal::BoxExecTimedOut::CODE,
@@ -730,8 +604,7 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             timed_out.hint().to_string(),
         ));
     }
-    // BCLI-013, BCLI-014: a box timeout is `timeout`, and a wait timeout is
-    // `wait_timeout`.
+    // A box timeout is `timeout`, and a wait timeout is `wait_timeout`.
     if let Some(timed_out) = e.downcast_ref::<minimal::BoxTimedOut>() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
             timed_out.code(),
@@ -739,8 +612,8 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             timed_out.hint().to_string(),
         ));
     }
-    // BCLI-033: a box address refusal answers with the error kind its exit
-    // code stands for: `not_found` (4), `host_unreachable` (7) or `ambiguous` (2).
+    // A box address refusal answers with the error kind its exit code stands for:
+    // `not_found` (4), `host_unreachable` (7) or `ambiguous` (2).
     if let Some(refused) = e.downcast_ref::<minimal::BoxAddressRefusal>() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
             refused.code(),
@@ -748,9 +621,8 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             refused.hint().to_string(),
         ));
     }
-    // N4 (Karl, #4006): `min box show --network -o yaml` names the formats
-    // `--network` takes. The schema has no code for a usage error, so the
-    // code stays `unspecified`.
+    // `min box show --network -o yaml` names the formats `--network` takes. The schema has no code
+    // for a usage error, so the code stays `unspecified`.
     if let Some(refused) = e.downcast_ref::<minimal::NetworkFlagRefusal>()
         && refused.message == minimal::BOX_SHOW_NETWORK_YAML
     {
@@ -776,8 +648,7 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
     ))
 }
 
-/// A cheaply clonable writer over the dash log file: every clone writes
-/// through the same opened file (append mode) instead of re-opening it.
+/// A writer over the shared dash log file: each clone appends through it without re-opening.
 struct DashLog(std::sync::Arc<std::fs::File>);
 
 impl std::io::Write for DashLog {
@@ -831,8 +702,8 @@ where
 
 /// The plain console format: `warning: <message>` for WARN, `error: <message>`
 /// for ERROR, and the bare message for INFO and below. A message that already
-/// starts with `help:` is written as a help line with no level prefix. Span
-/// context is omitted on purpose: these lines are for a person, not debugging.
+/// starts with `help:` is written as a help line with no level prefix. Span context is omitted
+/// because these lines are for a person.
 struct PlainFormat;
 
 impl<S, N> FormatEvent<S, N> for PlainFormat
@@ -864,8 +735,6 @@ where
     }
 }
 
-/// Captures the event's `message` field, so the formatter can decide whether
-/// to prefix a level.
 #[derive(Default)]
 struct MessageVisitor(Option<String>);
 
@@ -883,57 +752,36 @@ impl tracing::field::Visit for MessageVisitor {
     }
 }
 
-/// Whether a run is under the machine output mode: the command's `-o`, the
-/// flag the architecture's machine-output contract hangs on — `json` for
-/// `min box show -o json` and `jsonl` for `min box audit -o jsonl`.
-/// `false` for every text run, and for a command that has not taken a
-/// machine `-o` yet, which is the same thing to the error path: its failure
-/// is a plain-text line. The error path keys on this, so a command joins
-/// the machine mode by growing an `output` flag, and nothing else about its
-/// error path changes.
+/// Whether the run is under a machine output mode, from the command's `-o` or `--json`. A text run,
+/// and a command with no machine mode, answers a failure with a plain-text line.
 fn machine_output_mode(cli: &minimal::Cli) -> bool {
     match &cli.command {
-        // Architecture line 379: a `-o jsonl` failure is one `min/v1/error`
-        // object too.
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Audit(args),
         })) => args.output == Some(minimal::BoxAuditOutputFormat::Jsonl),
-        // Architecture line 383: a `min box list -o json` failure is one
-        // `min/v1/error` object.
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::List(args),
         })) => args.output() == Some(minimal::BoxListOutputFormat::Json),
-        // BCLI-016: a `min box events -o jsonl` failure is one
-        // `min/v1/error` object too.
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Events(args),
         })) => args.output == Some(minimal::BoxEventsOutputFormat::Jsonl),
-        // BCLI-033: a `min box show -o json|yaml` failure is one
-        // `min/v1/error` object.
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Show(args),
         })) => args.output.is_some(),
-        // BCLI-013, BCLI-033: a `min box wait -o json` failure, a
-        // `wait_timeout` among them, is one `min/v1/error` object.
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Wait(args),
         })) => args.output.is_some(),
-        // A `min host show -o json` failure is one
-        // `min/v1/error` object.
         Some(minimal::Command::Host(minimal::HostArgs {
             command: minimal::HostCommand::Show(args),
         })) => args.output.is_some(),
-        // gominimal/minimal#4006: a `min host list -o json` failure is one
-        // `min/v1/error` object.
         Some(minimal::Command::Host(minimal::HostArgs {
             command: minimal::HostCommand::List(args),
         })) => args.output.is_some(),
-        // `min ls --json` and `min ls -o json` write `min box list --all -o
-        // json`'s array, so a failure is its error object too.
+        // `min ls --json` and `-o json` write `min box list --all -o json`'s array, so a failure
+        // is its error object too.
         Some(minimal::Command::Ls(args)) => {
             args.json || args.output == Some(minimal::BoxListOutputFormat::Json)
         }
-        // BCLI-019, BCLI-020: `min type list|show -o json|yaml|toml`.
         Some(minimal::Command::Type(minimal::TypeArgs {
             command: minimal::TypeCommand::List(minimal::TypeListArgs { output }),
         })) => output.is_some(),
@@ -944,28 +792,18 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
     }
 }
 
-/// The machine-mode error object, encoded as one line by the shared output
-/// writer: the `min/v1/error` stamp, the `code` a script branches on, the
-/// message, and the hint — nothing else on the line, and no line beside it.
 #[cfg(test)]
 fn machine_mode_error_line(failure: &minimal::MachineModeFailure) -> anyhow::Result<String> {
     Ok(minimal::output::error_line(failure)?)
 }
 
-/// The machine-mode error emitter: writes the one `min/v1/error` object on
-/// stderr, the only thing the mode puts there on any failure, so a client
-/// parses a failure the same way it parses the document. A command that
-/// takes `-o json` fails its walk into [`minimal::MachineModeFailure`] —
-/// carried through the `anyhow` chain, the way [`minimal::task::TaskExit`]
-/// is — and needs nothing else. `min ls --json` and its kin are untouched:
-/// their failure stays the plain-text line it always was.
+/// Writes the one `min/v1/error` object on stderr, the only thing a machine-mode failure writes.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "a closed stderr has no reader left to tell; the exit status is \
               the failure's answer either way"
 )]
 fn emit_machine_mode_error(stderr: &mut dyn std::io::Write, failure: &minimal::MachineModeFailure) {
-    // One object, one line. The exit code is non-zero either way.
     let _ = minimal::output::write_error(stderr, failure);
 }
 
@@ -974,9 +812,6 @@ mod tests {
     use super::*;
     use minimal::Command;
 
-    /// BCLI-019, BCLI-020: `min type` exits 3 when the project's box types
-    /// do not load, and 4 for a name that is no type. Its `-o` forms are a
-    /// machine mode, and the unknown name is `not_found` there.
     #[test]
     fn type_refusals_exit_3_and_4() {
         let parse = toml::from_str::<toml::Table>("[").unwrap_err();
@@ -1018,15 +853,11 @@ mod tests {
         }
     }
 
-    /// A bare `min` (no subcommand) keeps stdout clean: the non-TTY twin
-    /// promises pipelines an empty stdout, so its tracing must go to stderr.
     #[test]
     fn bare_min_is_a_stdout_contract() {
         assert!(stdout_is_data_contract(&None));
     }
 
-    /// `min task run` streams the task's stdout, so tracing must route to
-    /// stderr there like the other stdout contracts.
     #[test]
     fn task_run_is_a_stdout_contract() {
         let cmd = Some(Command::Task(minimal::TaskArgs {
@@ -1043,8 +874,6 @@ mod tests {
         assert!(stdout_is_data_contract(&cmd));
     }
 
-    /// A `MakeWriter` that appends to a shared buffer, so tests can assert on
-    /// the exact rendered log line.
     struct BufferWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for BufferWriter {
@@ -1058,8 +887,6 @@ mod tests {
         }
     }
 
-    /// Without `RUST_LOG`, a warning renders as `warning: <message>` — no
-    /// timestamp and no target.
     #[test]
     fn console_layer_renders_plain_warning() {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1076,8 +903,6 @@ mod tests {
         assert_eq!(out, "warning: lifecycle_hooks is unknown key=\"value\"\n");
     }
 
-    /// A WARN event whose message already starts with `help:` renders as a
-    /// bare help line, with no level prefix.
     #[test]
     fn console_layer_renders_help_line_without_level() {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1097,7 +922,6 @@ mod tests {
         );
     }
 
-    /// An ERROR event renders as `error: <message>`.
     #[test]
     fn console_layer_renders_plain_error() {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1114,8 +938,6 @@ mod tests {
         assert_eq!(out, "error: something failed key=\"value\"\n");
     }
 
-    /// With `RUST_LOG` set, the full tracing format (timestamp and target) is
-    /// kept for debugging.
     #[test]
     fn console_layer_keeps_full_format_with_rust_log() {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1141,13 +963,6 @@ mod tests {
         );
     }
 
-    /// The error path's key: a `-o json` run is a machine-output run, a text
-    /// run is not, and a command that has not taken `-o json` yet is not
-    /// either — the same three-way split the subscriber gate makes, read
-    /// before the CLI is consumed so the failed run can still be asked what
-    /// mode it was in.
-    /// A walk's payload, a hung-up reader, a tagged document write and any
-    /// other failure each get their own machine-mode answer.
     #[test]
     fn machine_mode_answers_write_failures() {
         let walk = minimal::MachineModeFailure::new(
@@ -1193,10 +1008,6 @@ mod tests {
         }
     }
 
-    // BEP-003, Gatehouse §6.2: a refused grant box reads as its defined
-    // error under `-o json`, with the refusal's next step as the hint.
-    // #3276: a create refusal only the daemon made exits with the code the
-    // daemon gave it, and `-o json` answers with its defined error.
     #[test]
     fn daemon_only_broker_refusal_exits_5_with_its_code() {
         let refused = |code: Option<&str>| {
@@ -1217,7 +1028,6 @@ mod tests {
             }
             other => panic!("a refusal is an object, got {other:?}"),
         }
-        // A code this build does not define keeps the exit code.
         let err = refused(Some("a_code_from_a_newer_daemon"));
         assert_eq!(failure_exit_code(&err), 5);
         match machine_mode_answer(&err) {
@@ -1262,7 +1072,6 @@ mod tests {
              [defaults.session.secrets] in minimal.toml"
         );
 
-        // A refusal with no defined error stays `unspecified`.
         let failure = answer(BepRefusal::SteeringOffWithProxyEnv {
             table: Some("[defaults.session.network.bep]".into()),
         });
@@ -1270,8 +1079,6 @@ mod tests {
         assert!(failure.hint().is_empty());
     }
 
-    /// An `unspecified` object still carries the `hint` key, empty, so
-    /// every error object has `code`, `message` and `hint`.
     #[test]
     fn machine_mode_error_line_keeps_an_empty_hint() {
         let line = machine_mode_error_line(&minimal::MachineModeFailure::new(
@@ -1284,10 +1091,6 @@ mod tests {
         assert!(line.contains(r#""code":"unspecified""#), "got {line}");
     }
 
-    /// BCLI-033: a failure under a machine output mode is one `min/v1/error`
-    /// object on stderr with `code`, `message` and `hint`, and no
-    /// plain-text line. The text mode keeps its `error:` line. Both end
-    /// with the same exit code.
     #[test]
     fn machine_mode_error_object_on_stderr() {
         let failures = [
@@ -1331,9 +1134,6 @@ mod tests {
         assert_eq!(object["hint"], "`min box list` lists the boxes there are");
     }
 
-    /// BCLI-042, BCLI-046: an old spelling's hint on a failed run is the
-    /// error object's `hint` field in a machine output mode, with no
-    /// separate line. The text mode prints it after its `error:` line.
     #[test]
     fn alias_hint_is_the_error_objects_hint() {
         let hint = "local-minimald is now called local.";
@@ -1363,8 +1163,6 @@ mod tests {
         };
         assert!(!machine_output_mode(&cli));
 
-        // `min ls --json` and `min ls -o json` are machine modes; the table,
-        // `-o wide` included, is not.
         for (argv, machine) in [
             (&["min", "ls", "--json"][..], true),
             (&["min", "ls", "-o", "json"][..], true),
@@ -1375,7 +1173,6 @@ mod tests {
             assert_eq!(machine_output_mode(&cli), machine, "{argv:?}");
         }
 
-        // `min box audit -o jsonl` is a machine mode, its text form is not.
         for (output, machine) in [
             (Some(minimal::BoxAuditOutputFormat::Jsonl), true),
             (None, false),
@@ -1394,8 +1191,6 @@ mod tests {
             assert_eq!(machine_output_mode(&cli), machine);
         }
 
-        // `min box list -o json` and `--json` are a machine mode, its table
-        // form is not.
         for (json, output, machine) in [
             (false, Some(minimal::BoxListOutputFormat::Json), true),
             (true, None, true),
@@ -1416,7 +1211,6 @@ mod tests {
             assert_eq!(machine_output_mode(&cli), machine);
         }
 
-        // `min box events -o jsonl` is a machine mode, its text form is not.
         for (output, machine) in [
             (Some(minimal::BoxEventsOutputFormat::Jsonl), true),
             (None, false),
@@ -1435,7 +1229,6 @@ mod tests {
             assert_eq!(machine_output_mode(&cli), machine);
         }
 
-        // Its defined refusal answers with its own code.
         match machine_mode_answer(&anyhow::Error::new(minimal::AuditSelfUnsupportedUnenrolled)) {
             MachineModeAnswer::Object(failure) => {
                 assert_eq!(failure.code(), "audit_self_unsupported_unenrolled");
@@ -1444,11 +1237,6 @@ mod tests {
         }
     }
 
-    /// The one object a machine-output failure answers with: a
-    /// `min/v1/error` stamp, the `code` a script branches on, the message,
-    /// and the hint — one line, nothing else, so a client parses a failure
-    /// the same way it parses the document. Pinned here, beside the emitter
-    /// that writes it.
     #[test]
     fn machine_mode_error_object_is_one_stamped_line() {
         let failure = minimal::MachineModeFailure::new(
@@ -1488,9 +1276,6 @@ mod tests {
         );
     }
 
-    /// BCLI-033: under `min box show -o json`, a box that is not found is
-    /// one `min/v1/error` object on stderr. The text form is not a machine
-    /// mode.
     #[test]
     fn box_show_output_json_writes_box_with_execs_refusal_as_error_object() {
         for (output, machine) in [
@@ -1620,8 +1405,6 @@ mod tests {
         }
     }
 
-    /// BCLI-071, BCLI-072: a start that does not find its entry exits 4,
-    /// not found. Every other start refusal exits 2.
     #[test]
     fn start_entry_refusals_exit_with_their_codes() {
         use minimal::{StartEntryRefusal, StartVerb};
@@ -1657,8 +1440,6 @@ mod tests {
         }
     }
 
-    /// A run with one of its network flags among the task's arguments is a
-    /// usage error: it ends with 2.
     #[test]
     fn misplaced_run_flag_exits_2() {
         let err = anyhow::Error::new(minimal::task::RunFlagMisplaced::new(
@@ -1668,8 +1449,6 @@ mod tests {
         assert_eq!(failure_exit_code(&err), 2, "{err:#}");
     }
 
-    /// An attach whose row did not come back ends with 2 when another box
-    /// holds its name, and with 1 otherwise.
     #[test]
     fn row_not_back_exit_codes() {
         let held = anyhow::Error::new(minimal::RowNotBack::NameHeld {
@@ -1683,9 +1462,6 @@ mod tests {
         assert_eq!(failure_exit_code(&not_back), 1, "{not_back:#}");
     }
 
-    /// BCLI-053: an exec that its own timeout ended ends the run with 124
-    /// in both output modes, and a machine-mode run answers it with the
-    /// `timeout` object. The exec refusals end with 2 and 5.
     #[test]
     fn exec_timeout_returns_124_from_exec_and_wait_exec_in_machine_mode() {
         for timed_out in [
@@ -1764,10 +1540,6 @@ mod tests {
         }
     }
 
-    /// BCLI-013, BCLI-014: a box that its own timeout ended, and a `min box
-    /// wait --timeout` that ran out, end the run with 124 in both output
-    /// modes. A machine-mode run answers the first with the `timeout`
-    /// object and the second with the `wait_timeout` object.
     #[test]
     fn run_verbs_and_wait_timeout_return_124_with_code_timeout() {
         for (timed_out, code) in [
@@ -1804,8 +1576,6 @@ mod tests {
                 ExitCode::from(124)
             );
             let text = String::from_utf8(stderr).unwrap();
-            // A wait that ran out prints the person's text, which names the
-            // box by its name (#4006). A box its timeout ended keeps its line.
             let want = match timed_out.problem() {
                 Some(problem) => problem.render(minimal::human_output::Style::plain()),
                 None => format!("error: {timed_out}\n"),
@@ -1813,9 +1583,7 @@ mod tests {
             assert_eq!(text, want);
         }
 
-        // `min task run` and `min box run`: a box that its timeout ended
-        // exits 124 and answers `timeout`. The run printed its own timeout
-        // line, so human mode adds nothing.
+        // The run printed its own timeout line, so human mode adds nothing.
         let e = minimal::task::run_outcome(Some(124), true, "web").unwrap_err();
         assert_eq!(failure_exit_code(&e), 124);
         match machine_mode_answer(&e) {
@@ -1853,8 +1621,6 @@ mod tests {
         assert!(stderr.is_empty());
     }
 
-    /// BCLI-018: `min init` ends with 2 when it gets more than one type
-    /// flag, and with 3 for a type this release refuses.
     #[test]
     fn init_refusals_exit_with_their_codes() {
         for (refusal, code) in [
@@ -1879,8 +1645,6 @@ mod tests {
         }
     }
 
-    /// BCLI-034: `min box cp` ends with 4 for a file the box does not have,
-    /// and 5 for a file the box does not allow reading.
     #[test]
     fn box_file_refusals_exit_with_their_codes() {
         for (refusal, code) in [
@@ -1904,8 +1668,6 @@ mod tests {
         }
     }
 
-    /// BCLI-007, BCLI-009, BCLI-032: the refusals of `min box resume` and
-    /// `min session attach` end the run with their exit codes.
     #[test]
     fn resume_and_session_attach_refusals_map_to_exit_codes() {
         let id = boxes::SessionId::parse_str("0199f000-0000-7000-8000-000000000001").unwrap();
@@ -1957,7 +1719,6 @@ mod tests {
             let err = anyhow::Error::new(refusal);
             assert_eq!(failure_exit_code(&err), code, "{err:#}");
         }
-        // A refusal of `min box resume --detach` carries its own code.
         for code in [2, 3] {
             let err = anyhow::Error::new(minimald_rpc::ResumeRefusal {
                 exit_code: code,
@@ -1967,11 +1728,6 @@ mod tests {
         }
     }
 
-    /// A VM host that could not be reached ends the run with 7 —
-    /// provider/host unreachable — found through every context the
-    /// activation adds over it, and a machine-mode run answers it with the
-    /// `host_unreachable` object and the same code. Any other failure stays
-    /// the unspecified error, 1, in both modes.
     #[test]
     fn host_unreachable_exits_7_in_both_output_modes() {
         let unreachable = minimal_client::box_registration::HostUnreachable::over(
@@ -2001,10 +1757,6 @@ mod tests {
         }
     }
 
-    /// BEP-008: a box spec the activation refused ends the run with exit 3,
-    /// through the context the activation adds over it, and the message
-    /// names each missing host. `cmd::session`'s test of the same name
-    /// proves the refusal comes before the create.
     #[test]
     fn activation_refuses_grant_before_create_with_exit_3() {
         let refused = boxes::core::bep::ActivationRefused {
@@ -2021,8 +1773,6 @@ mod tests {
         );
     }
 
-    /// BEP-007: a GitHub grant the box cannot receive ends the run with
-    /// exit 3, through the context the activation adds over it.
     #[test]
     fn an_undeliverable_grant_ends_with_exit_3() {
         let refused = minimal::GrantNotDelivered::NotSealed {
@@ -2032,8 +1782,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 3);
     }
 
-    /// BCLI-005: `min box prune` off a terminal without `--yes` ends with
-    /// exit 2, and the text names `--yes`.
     #[test]
     fn prune_off_tty_needs_yes_exits_2() {
         let e = anyhow::Error::new(minimal::PruneNeedsYes);
@@ -2048,9 +1796,6 @@ mod tests {
         );
     }
 
-    /// BCLI-004: `min box rm` of a running box without `--force` ends with
-    /// exit 2 in both output modes. The text mode prints the refusal, which
-    /// names `--force`, on stderr.
     #[test]
     fn rm_running_box_refuses_naming_force_with_exit_2() {
         let e = anyhow::Error::new(minimal::BoxRunningRefusal::new("web"));
@@ -2072,10 +1817,6 @@ mod tests {
         assert_eq!(object["schema"], "min/v1/error");
     }
 
-    /// Exit codes: an invalid project `minimal.toml` ends the run with
-    /// exit 3, through the context the activation adds over it.
-    /// `cmd::session`'s test of the same name proves the refusal comes
-    /// before the create and carries this type.
     #[test]
     fn activation_refuses_unloadable_project_file_before_create() {
         let invalid = minimal::ProjectFileInvalid {
@@ -2085,8 +1826,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 3);
     }
 
-    /// Exit codes: a client `config.toml` whose `trusted_cas` is not valid
-    /// ends the run with exit 3, through any context over it.
     #[test]
     fn invalid_client_trusted_cas_exits_3() {
         let invalid = minimal::config::TrustedCasConfigInvalid(
@@ -2099,11 +1838,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 3);
     }
 
-    /// A task's `minimal.toml` that sets a `network` key a task box
-    /// does not apply refuses the run with exit 3, the code an invalid
-    /// project file ends with, through the context the run adds over it.
-    /// `task`'s test of the same name proves the refusal names the key, the
-    /// table and the next step.
     #[test]
     fn task_network_key_a_task_does_not_apply_exits_3() {
         let e = anyhow::Error::new(minimal::TaskNetworkUnapplied {
@@ -2119,8 +1853,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 3);
     }
 
-    /// BCLI-034: `--ingress`, `--dynamic-ingress` or `--network none`
-    /// refused for the box's network mode ends with exit 2, through context.
     #[test]
     fn network_flag_refusal_exits_2() {
         let e = anyhow::Error::new(minimal::NetworkFlagRefusal {
@@ -2130,8 +1862,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 2);
     }
 
-    /// BCLI-034: `min task run` with no `minimal.toml` ends with exit 4,
-    /// through context.
     #[test]
     fn project_file_not_found_exits_4() {
         let e = anyhow::Error::new(minimal::task::ProjectFileNotFound {
@@ -2142,8 +1872,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 4);
     }
 
-    /// BCLI-034: `min task run` of a task name that `minimal.toml` does
-    /// not declare ends with exit 4, through context.
     #[test]
     fn task_not_found_exits_4() {
         let e = anyhow::Error::new(minimal::task::TaskNotFound {
@@ -2154,8 +1882,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 4);
     }
 
-    /// BCLI-034: a `--loadout` name with no loadout file ends with exit 4,
-    /// through context.
     #[test]
     fn loadout_not_found_exits_4() {
         let e = anyhow::Error::new(minimal::loadouts::LoadoutNotFound {
@@ -2165,8 +1891,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 4);
     }
 
-    /// BCLI-034: `min host start` or `stop` of a name no local host has
-    /// ends with exit 4, through context.
     #[test]
     fn local_host_not_found_exits_4() {
         let e = anyhow::Error::new(minimal::hosts::LocalHostNotFound {
@@ -2176,10 +1900,6 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 4);
     }
 
-    /// N137 (Karl, #4006): `min host show -o json` of a name no local host
-    /// has answers the `not_found` object, and still exits 4. The bytes are
-    /// pinned in a fixture of their own: this one change to machine output
-    /// is deliberate.
     #[test]
     fn json_output_fixture_host_show_not_found() {
         let hosts = Vec::new();
@@ -2197,10 +1917,6 @@ mod tests {
         minimal::output::json_fixtures::assert_fixture("host-show-not-found.jsonl", &object);
     }
 
-    /// N4 (Karl, #4006): `min box show --network -o yaml` answers an error
-    /// object whose hint names the formats `--network` takes, and exits 2.
-    /// The bytes are pinned in a fixture written by hand: this change to
-    /// machine output is deliberate.
     #[test]
     fn json_output_fixture_box_show_network_yaml() {
         let e = anyhow::Error::new(minimal::NetworkFlagRefusal {
@@ -2214,8 +1930,6 @@ mod tests {
         minimal::output::json_fixtures::assert_fixture("box-show-network-yaml.jsonl", &object);
     }
 
-    /// BCLI-078: `min task run` with a `minimal.toml` that does not load
-    /// ends with exit 3, through context, and prints the task text.
     #[test]
     fn task_file_invalid_exits_3() {
         let e = anyhow::Error::new(minimal::task::TaskFileInvalid {
@@ -2227,8 +1941,6 @@ mod tests {
         let code = answer_failure(&e, false, false, None, &mut stderr);
         let printed = String::from_utf8(stderr).unwrap();
         assert_eq!(code, ExitCode::from(3), "{printed}");
-        // #4006: the person's text opens with the file. The `-o json`
-        // message keeps the task text.
         assert!(
             printed.starts_with("error: minimal.toml: the `harness` key"),
             "{printed}"
@@ -2240,8 +1952,6 @@ mod tests {
         assert!(!printed.contains("Cannot start the box"), "{printed}");
     }
 
-    /// An invalid project `minimal.toml` that does not parse prints its TOML
-    /// parse error once, and the run ends with exit 3.
     #[test]
     fn invalid_project_file_prints_toml_error_once() {
         let error = mfile::entry::read_entries(b"[boxes.dev\ntype = \"session\"\n")
@@ -2253,7 +1963,6 @@ mod tests {
         let code = answer_failure(&e, false, false, None, &mut stderr);
         let printed = String::from_utf8(stderr).unwrap();
         assert_eq!(code, ExitCode::from(3), "{printed}");
-        // #4006: the file first, and no "does not load".
         assert!(
             printed.starts_with("error: minimal.toml: invalid TOML: TOML parse error"),
             "{printed}"
@@ -2265,10 +1974,6 @@ mod tests {
         assert!(!printed.contains("Cannot show the spec"), "{printed}");
     }
 
-    /// A variable that a selected loadout sets to another value than the
-    /// entry does refuses the start with exit 3. The refusal names the two
-    /// layers, as the expansion's labels name them, and not that the
-    /// project's `minimal.toml` does not load.
     #[test]
     fn loadout_var_conflict_does_not_say_the_project_file_does_not_load() {
         let conflict = || mfile::Error::LoadoutVarConflict {
@@ -2297,10 +2002,6 @@ mod tests {
         }
     }
 
-    /// Every refusal that `is_in_project_file` places outside the project's
-    /// file prints with no project-file lead, on the create and on `min box
-    /// spec`, and exits 3. Each case is a variant and a layer the predicate
-    /// answers false for.
     #[test]
     fn refusals_outside_the_project_file_print_no_project_file_lead() {
         let var_key = |key: &str, table: Option<&str>, file: &str| mfile::Error::RetiredVarKey {
@@ -2403,8 +2104,6 @@ mod tests {
         }
     }
 
-    /// A retired variable key refuses with the project-file lead when
-    /// `minimal.toml` sets it, and without it when a loadout file does.
     #[test]
     fn retired_var_key_says_the_project_file_does_not_load_only_for_minimal_toml() {
         let printed = |file: &str, in_project_file| {
@@ -2419,7 +2118,6 @@ mod tests {
             let _ = answer_failure(&e, false, false, None, &mut stderr);
             String::from_utf8(stderr).unwrap()
         };
-        // #4006: a refusal in minimal.toml names the file once, first.
         let project = printed("minimal.toml", true);
         assert_eq!(
             project,
@@ -2436,9 +2134,6 @@ mod tests {
         assert!(!loadout.contains("does not load"), "{loadout}");
     }
 
-    /// `min box spec` of a project whose `minimal.toml` does not load says
-    /// that the spec cannot show, not that the box cannot start, and the
-    /// run ends with exit 3.
     #[test]
     fn invalid_project_file_for_box_spec_says_spec_cannot_show() {
         let error = mfile::entry::read_entries(b"[boxes.dev\ntype = \"session\"\n")
@@ -2448,8 +2143,6 @@ mod tests {
         let code = answer_failure(&e, false, false, None, &mut stderr);
         let printed = String::from_utf8(stderr).unwrap();
         assert_eq!(code, ExitCode::from(3), "{printed}");
-        // #4006: the person's text opens with the file, and does not say
-        // that it does not load. The `-o json` message keeps the `Display`.
         assert!(
             printed.starts_with("error: minimal.toml: invalid TOML: TOML parse error"),
             "{printed}"
@@ -2466,8 +2159,6 @@ mod tests {
         assert_eq!(printed.matches("TOML parse error").count(), 1, "{printed}");
     }
 
-    /// A project `minimal.toml` that cannot be read prints its io error
-    /// once, and the run ends with exit 3.
     #[test]
     fn invalid_project_file_prints_toml_error_once_for_io() {
         let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied here");
@@ -2486,8 +2177,6 @@ mod tests {
         );
     }
 
-    /// A broken pipe anywhere in the error chain is classified as such, so
-    /// `min version | head -1` can exit quietly instead of printing an error.
     #[test]
     fn broken_pipe_is_detected_through_the_chain() {
         let io = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed");
@@ -2498,10 +2187,6 @@ mod tests {
         assert!(!is_broken_pipe(&other));
     }
 
-    /// BCLI-034: each error kind ends with the exit code the exit-code
-    /// table gives it, and the machine-mode object names the same kind.
-    /// The [proposed] rows (8, `insufficient_resources`, and 5's provider
-    /// quota) are outside the requirement, so they are not pinned here.
     #[test]
     fn exit_code_table() {
         let address = |s: &str| s.to_owned();
@@ -2534,8 +2219,8 @@ mod tests {
                 "host_unreachable",
                 7,
             ),
-            // `min box` on a host that is not running, and on one that did
-            // not answer its probe, as `address.rs` types them.
+            // A host that is not running, and one that did not answer its probe, as `address.rs`
+            // types them.
             (
                 minimal_client::box_registration::HostUnreachable::error(
                     "Host local-minvmd0 is not running.",
@@ -2594,7 +2279,6 @@ mod tests {
                 panic!("a failure is an error object: {err:#}");
             };
             assert_eq!(failure.code(), kind, "{err:#}");
-            // Both output modes end with the same code.
             for machine in [false, true] {
                 assert_eq!(
                     answer_failure(&err, machine, false, None, &mut Vec::new()),
@@ -2605,8 +2289,6 @@ mod tests {
         }
     }
 
-    /// BCLI-034: a `--vm` name the naming rule refuses is a usage error. It
-    /// ends with 2 before the command runs, and keeps its text.
     #[test]
     fn exit_code_table_invalid_vm_name_is_usage() {
         let cli = minimal::Cli::try_parse_from(["min", "--vm=-bad", "version"])
@@ -2622,9 +2304,7 @@ mod tests {
         assert_eq!(answer_vm_name(&cli.global_args, &mut Vec::new()), None);
     }
 
-    /// The refusals whose text for a person #4006 rewrote, each with its
-    /// exit code. Their `Display`, and so the `-o json` object, is the one
-    /// they had before.
+    /// The refusals whose text for a person differs from their `Display`, each with its exit code.
     fn reworded_refusals() -> Vec<(anyhow::Error, u8)> {
         let id = "0190a3c4-0000-7000-8000-000000000000";
         vec![
@@ -2687,9 +2367,6 @@ mod tests {
         ]
     }
 
-    /// gominimal/minimal#4006: the `-o json` error object of each refusal
-    /// whose text for a person changed, byte for byte. A machine-mode run
-    /// keeps the object it had.
     #[test]
     fn json_output_fixture_reworded_errors() {
         const FIXTURE: &str = "errors-reworded.jsonl";
@@ -2704,8 +2381,8 @@ mod tests {
         // The library's check: the variable writes a missing fixture only,
         // and a fixture that exists is always compared.
         minimal::output::json_fixtures::assert_fixture(FIXTURE, &objects);
-        // A typed verb that found a box of another type answers with the
-        // object of a box that is not there, as it did.
+        // A typed verb that found a box of another type answers with the object of a box that is
+        // not there.
         let not_found = |e: minimal::BoxAddressRefusal| {
             let mut object = Vec::new();
             let _ = answer_failure(&anyhow::Error::new(e), true, false, None, &mut object);
@@ -2724,9 +2401,6 @@ mod tests {
         );
     }
 
-    /// gominimal/minimal#4006: the same refusals, as a person reads them:
-    /// `error:` and one sentence, then at most two next steps, with the
-    /// box named by its name and the file named first.
     #[test]
     fn reworded_errors_print_one_shape_for_a_person() {
         let notes = format!(
@@ -2768,9 +2442,6 @@ mod tests {
         }
     }
 
-    /// gominimal/minimal#4006: a usage mistake prints one `error:` line
-    /// and a next step, in place of the parser's usage block, and ends
-    /// with exit 2 as the parser's refusal does.
     #[test]
     fn usage_mistakes_get_a_line_of_help() {
         let problem = |argv: &[&str]| {
@@ -2821,9 +2492,8 @@ mod tests {
             problem(&["min", "box", "exec", "web", "ls", "-la"]).as_deref(),
             Some("error: Put -- before the command:\n    min box exec web -- ls -la\n")
         );
-        // #4006 review: a step is a command to paste. A folder with a space
-        // stays one argument, and the `--` goes before the refused command
-        // word, not before the box of the same name.
+        // A step is a command to paste. A folder with a space stays one argument, and the `--`
+        // goes before the refused command word, not before the box of the same name.
         assert_eq!(
             problem(&[
                 "min",

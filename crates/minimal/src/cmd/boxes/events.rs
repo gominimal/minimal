@@ -1,33 +1,17 @@
-//! `min box events` and `min box cp`: what the daemon recorded for a box,
-//! and a file copied out of a box. Both read a box that has stopped or
-//! exited as well as a running one, because the daemon keeps a stopped
-//! box's events and files until the box is removed.
-//!
-//! `min box events <box> | --parent <box> [-o jsonl] [--follow]` replays
-//! the box's event stream as the daemon reads it.
-//! `--follow` replays and then tails. `--parent` merges the streams of
-//! every child of a box. `min box cp <box>:<path> <local>` copies one file
-//! out of the box over its `sftp` subsystem, which serves a stopped or
-//! exited box from its retained files.
-//!
-//! The box is found by its address on any local host.
+//! `min box events` and `min box cp`: the events the daemon recorded for a box, and a file copied
+//! out of a box. Both work on a stopped or exited box, because the daemon keeps its events and
+//! files until the box is removed.
 
 use super::*;
 
 use crate::output::{ObjectType, OutputMode, Rendered, write_object};
 use minimald_rpc::ReadEventsUpdate;
 
-/// One box event as `min box events` renders it. Its machine form is the
-/// event's own fields beside the `min/v1/event` stamp: `ts`, `box`,
-/// `parent`, `type` and `data`. `ts` is an RFC 3339 UTC string, as every
-/// machine-mode timestamp is. The label, the child's name under
-/// `--parent`, shows in the text form only.
+/// The label, the child's name under `--parent`, shows in the text form only.
 #[derive(Debug)]
 pub(crate) struct EventRow(pub boxes::events::BoxEvent, pub Option<String>);
 
 impl EventRow {
-    /// The event's time as RFC 3339 UTC with milliseconds, or the raw
-    /// milliseconds when they are out of the range a date can hold.
     fn ts(&self) -> String {
         let ts = self.0.ts;
         i64::try_from(ts)
@@ -40,8 +24,6 @@ impl EventRow {
     }
 }
 
-/// The machine form of an [`EventRow`]: the [`boxes::events::BoxEvent`]
-/// fields under their wire names, with `ts` as a string.
 #[derive(serde::Serialize)]
 struct EventRowWire<'a> {
     #[serde(rename = "box")]
@@ -70,31 +52,20 @@ impl serde::Serialize for EventRow {
 impl Rendered for EventRow {
     const TYPE: ObjectType = ObjectType::Event;
 
-    /// One event line, `  <HH:MM:SS>  <what happened>`, with the child's
-    /// name after the time under `--parent`. The heading that names the
-    /// box and the day is [`EventText`]'s, which `min box events` writes
-    /// through.
     fn text(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
         let line = event_line(&self.0, self.1.as_deref(), false, false);
         writeln!(out, "{line}")
     }
 }
 
-/// How `min box events` writes its text (gominimal/minimal#4006): the box's
-/// name in bold and the day, then one line for each event, and the name
-/// and the new day again when the day changes.
 pub(crate) struct EventText {
-    /// The box the heading names: the box, or the parent under `--parent`.
     pub(crate) name: String,
-    /// The boxes whose entrypoint is a shell, a session box's, by id, so a
-    /// rename keeps them.
+    /// By id, so a rename keeps them.
     pub(crate) shells: std::collections::HashSet<boxes::BoxId>,
     pub(crate) style: crate::human_output::Style,
-    /// Whether a follow says on stderr when it waits for new events.
     pub(crate) waiting: bool,
     day: Option<chrono::NaiveDate>,
-    /// The boxes that have started once, by id, so a later start reads
-    /// `started again` across a rename.
+    /// By id, so a later start reads `started again` across a rename.
     started: std::collections::HashSet<boxes::BoxId>,
 }
 
@@ -114,9 +85,6 @@ impl EventText {
         }
     }
 
-    /// Writes `event` of the box `label` names, with the label on the line
-    /// when `labelled`. What the text knows of the box is keyed by the
-    /// event's box id, so a rename keeps it whatever the label says.
     pub(crate) fn write(
         &mut self,
         out: &mut dyn std::io::Write,
@@ -150,16 +118,13 @@ impl EventText {
         writeln!(out, "{line}")
     }
 
-    /// The line that says a follow waits for more, dim, for stderr.
     pub(crate) fn waiting(style: crate::human_output::Style) -> String {
         style.dim("waiting for new events (ctrl-c to stop)…")
     }
 }
 
-/// `  <HH:MM:SS>  [<label>  ]<what happened>`: the event's time in local
-/// time and [`event_words`]. A rename's line names the box by the name the
-/// event records it had, so a label read after the rename does not print
-/// `api  renamed to api`.
+/// A rename's line names the box by the name the event records it had, so a label read after the
+/// rename does not print `api  renamed to api`.
 fn event_line(
     event: &boxes::events::BoxEvent,
     label: Option<&str>,
@@ -186,12 +151,6 @@ fn event_line(
     line
 }
 
-/// What an event says happened, in words (gominimal/minimal#4006):
-/// `created`, `started`, `started again` for a later start, `detached`,
-/// `shell exited (code 0)` for a session box's shell, `exited (code 3)`,
-/// `stopped`, `stopped (hangup)`, `stopped for a restart`, `timed out`,
-/// `ran out of memory`, `renamed to <name>`. Any other event is its type
-/// in words and its `data` as `key value` pairs.
 pub(crate) fn event_words(event: &boxes::events::BoxEvent, shell: bool, again: bool) -> String {
     use boxes::events::BoxEventType;
     let data = &event.data;
@@ -267,17 +226,10 @@ pub(crate) fn event_words(event: &boxes::events::BoxEvent, shell: bool, again: b
     }
 }
 
-/// An event's type in words: its wire name with spaces for underscores,
-/// `exec started` for `exec_started`.
 pub(crate) fn event_kind_words(kind: boxes::events::BoxEventType) -> String {
     kind.name().replace('_', " ")
 }
 
-/// An event's `data` as `key value` pairs, comma-separated, each key with
-/// spaces for underscores: `reason exit, exit code 0`. How the box ended
-/// comes first: the reason, the exit code and the signal. A string prints
-/// as it is, with its control characters escaped, a list of strings or
-/// numbers as its items, and anything else as JSON.
 pub(crate) fn event_details(data: &boxes::events::EventData) -> String {
     use serde_json_lenient::Value;
     let value_words = |value: &Value| -> String {
@@ -323,30 +275,13 @@ pub(crate) fn event_details(data: &boxes::events::EventData) -> String {
         .join(", ")
 }
 
-/// A file `min box cp` could not open in the box, for a reason with its
-/// own exit code: 4 when the box has no such file, 5 when the box does
-/// not allow the read.
 #[derive(Debug)]
 pub enum BoxFileRefusal {
-    /// The box has no file at the path.
-    NotFound {
-        /// The box as the person named it.
-        address: String,
-        /// The path in the box.
-        path: String,
-    },
-    /// The box does not allow the read.
-    PermissionDenied {
-        /// The box as the person named it.
-        address: String,
-        /// The path in the box.
-        path: String,
-    },
+    NotFound { address: String, path: String },
+    PermissionDenied { address: String, path: String },
 }
 
 impl BoxFileRefusal {
-    /// The exit code the command ends with: 4 for not found, 5 for
-    /// permission denied.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::NotFound { .. } => 4,
@@ -368,7 +303,6 @@ impl std::fmt::Display for BoxFileRefusal {
 
 impl std::error::Error for BoxFileRefusal {}
 
-/// `min box events`.
 pub(crate) async fn cmd_box_events(
     global: &GlobalArgs,
     args: BoxEventsArgs,
@@ -389,10 +323,6 @@ pub(crate) async fn cmd_box_events(
 }
 
 #[cfg(test)]
-/// `min box events` over the local `hosts`: resolves the box, opens a read
-/// of its events, or of each child's events under `--parent`, and writes
-/// each event to `out` in the mode `-o` names. A note for the person goes
-/// to `err`.
 pub(crate) async fn box_events_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     args: &BoxEventsArgs,
@@ -410,8 +340,6 @@ pub(crate) async fn box_events_on_hosts(
     .await
 }
 
-/// [`box_events_on_hosts`] with the text in `style`. With `waiting`, a
-/// follow says on stderr when it has caught up and waits for new events.
 pub(crate) async fn box_events_on_hosts_in(
     hosts: Vec<crate::cmd::list::LocalHost>,
     args: &BoxEventsArgs,
@@ -447,8 +375,6 @@ pub(crate) async fn box_events_on_hosts_in(
     } else {
         Vec::new()
     };
-    // Each stream with the name its errors call the box by: the address the
-    // person typed, or a child's name, or its id when it has none.
     let ids: Vec<(boxes::BoxId, String)> = if args.parent.is_some() {
         let children = child_labels(&listing, resolved.box_id);
         // Under --follow a parent with no child yet is still followed: a
@@ -483,7 +409,6 @@ pub(crate) async fn box_events_on_hosts_in(
         let lines = open_events_read(&mut client, *id, label, args.follow).await?;
         reads.push((label.clone(), lines));
     }
-    // Under --parent each line names the child it is about.
     let labelled = args.parent.is_some();
     let text = (mode == OutputMode::Text).then(|| {
         let name = listing
@@ -522,8 +447,6 @@ pub(crate) async fn box_events_on_hosts_in(
     written
 }
 
-/// The ids of the boxes `listing` names as children of `parent`, in the
-/// order the listing gives them.
 pub(crate) fn child_boxes(
     listing: &[minimald_rpc::BoxListingEntry],
     parent: boxes::BoxId,
@@ -535,8 +458,6 @@ pub(crate) fn child_boxes(
         .collect()
 }
 
-/// Each child of `parent` in `listing`, with the name its errors call it
-/// by: its name, or its id when it has none.
 fn child_labels(
     listing: &[minimald_rpc::BoxListingEntry],
     parent: boxes::BoxId,
@@ -554,7 +475,6 @@ fn child_labels(
         .collect()
 }
 
-/// Opens the read of the events of box `id`, which errors call `label`.
 async fn open_events_read(
     client: &mut client::Client,
     id: boxes::BoxId,
@@ -570,9 +490,7 @@ async fn open_events_read(
     })
 }
 
-/// The lines of one read of a box's events, one update in each.
 pub(crate) trait EventLines: Send + 'static {
-    /// The next line, or `None` once the daemon ended the read.
     fn next_line(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Option<String>, anyhow::Error>> + Send;
@@ -584,20 +502,14 @@ impl EventLines for client::SubsystemLines {
     }
 }
 
-/// Where `--parent --follow` lists the boxes and opens the read of a new
-/// child: the parent's host, or a stand-in in the tests.
 pub(crate) trait ChildSource: Send + 'static {
-    /// The lines of one read that [`ChildSource::open`] gives.
     type Lines: EventLines;
 
-    /// Every box on the host.
     fn list(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Vec<minimald_rpc::BoxListingEntry>, anyhow::Error>>
     + Send;
 
-    /// Opens the followed read of the events of box `id`, which errors
-    /// call `label`.
     fn open(
         &mut self,
         id: boxes::BoxId,
@@ -605,7 +517,6 @@ pub(crate) trait ChildSource: Send + 'static {
     ) -> impl std::future::Future<Output = Result<Self::Lines, anyhow::Error>> + Send;
 }
 
-/// The host of the parent, through its client.
 pub(crate) struct HostChildren(client::Client);
 
 impl ChildSource for HostChildren {
@@ -624,8 +535,6 @@ impl ChildSource for HostChildren {
     }
 }
 
-/// How often `--parent --follow` lists the parent's children again to
-/// find a child that is new since the follow started.
 pub(crate) const CHILD_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long one listing, or one open of a new child's read, can take
@@ -642,26 +551,18 @@ pub(crate) const CHILD_OPEN_TRIES: u32 = 5;
 /// with the list error. A shorter outage keeps the follow and its streams.
 pub(crate) const CHILD_LIST_TRIES: u32 = 5;
 
-/// The state `--parent --follow` keeps to add the stream of each new child
-/// of `parent` to the follow.
 pub(crate) struct ChildWatch<S> {
     source: S,
     parent: boxes::BoxId,
-    /// The parent as the person named it.
     address: String,
     /// The children whose read is in the follow, or is open and waits for
     /// its first update. Only children the last listing showed stay here.
     seen: std::collections::HashSet<boxes::BoxId>,
-    /// For each new child whose read did not open, the number of times in
-    /// a row that it failed.
     failed: std::collections::HashMap<boxes::BoxId, u32>,
-    /// The number of listings in a row that failed.
     list_failures: u32,
 }
 
 impl<S: ChildSource> ChildWatch<S> {
-    /// A watch of the children of `parent`, which the person named
-    /// `address`. The children in `followed` are already in the follow.
     pub(crate) fn new(
         source: S,
         parent: boxes::BoxId,
@@ -678,11 +579,8 @@ impl<S: ChildSource> ChildWatch<S> {
         }
     }
 
-    /// Lists the boxes again and opens a read for each child of the parent
-    /// that is not in the follow yet. Each read comes with the child's id
-    /// and name. `None` once the parent is removed: no new child can come
-    /// then. A child that the last listing before that showed, and that is
-    /// not in the follow yet, is never added.
+    /// Returns `None` once the parent is removed. A child shown only by a listing before that is
+    /// never added.
     async fn new_children(
         &mut self,
     ) -> Result<Option<Vec<(boxes::BoxId, String, S::Lines)>>, anyhow::Error> {
@@ -748,10 +646,8 @@ impl<S: ChildSource> ChildWatch<S> {
         Ok(Some(reads))
     }
 
-    /// Takes the first update of the read of the new child `id`. A refusal
-    /// before the first event, such as for a child removed after the
-    /// listing, means the read did not open: the next listing that shows
-    /// the child opens it again.
+    /// A refusal before the first event, such as for a child removed after the listing, means the
+    /// read did not open, and the next listing that shows the child opens it again.
     fn first_update(
         &mut self,
         id: boxes::BoxId,
@@ -769,10 +665,8 @@ impl<S: ChildSource> ChildWatch<S> {
         }
     }
 
-    /// Counts one more failure in a row of the read of `id`, and returns
-    /// `e` once the read failed [`CHILD_OPEN_TRIES`] times. A child that the
-    /// listings keep showing but whose read never opens ends the follow
-    /// with the error, not a silent gap.
+    /// Returns `e` once the read failed [`CHILD_OPEN_TRIES`] times in a row, so a child that never
+    /// opens ends the follow with the error, not a silent gap.
     fn not_opened(&mut self, id: boxes::BoxId, e: anyhow::Error) -> Result<(), anyhow::Error> {
         let tries = self.failed.entry(id).or_insert(0);
         *tries += 1;
@@ -784,9 +678,6 @@ impl<S: ChildSource> ChildWatch<S> {
     }
 }
 
-/// The next update of the read of the box `label` names, or `None` once it
-/// ended. A `Failed` update and a stream that ends early are errors, which
-/// name the box by `label`. The detail goes to the log.
 async fn next_event<L: EventLines>(
     label: &str,
     lines: &mut L,
@@ -845,8 +736,6 @@ async fn next_event<L: EventLines>(
     }
 }
 
-/// Reads each stream to its end, then writes the events of all of them in
-/// time order. With `labelled`, each text line names its stream.
 async fn replay_events(
     reads: Vec<(String, client::SubsystemLines)>,
     mode: OutputMode,
@@ -873,13 +762,8 @@ async fn replay_events(
     Ok(())
 }
 
-/// Writes each event of every stream as it arrives: first the events each
-/// box kept, then each new one, until every followed box is removed or the
-/// command is interrupted. With a `watch`, the stream of each new child of
-/// the parent joins the follow, and the follow lasts until the parent is
-/// removed as well. The watch runs in its own task, so a slow listing or
-/// open never holds back the output of the streams already in the follow.
-/// With a `watch`, each text line names the child it is about.
+/// The watch runs in its own task, so a slow listing or open never holds back the output of the
+/// streams already in the follow.
 pub(crate) async fn follow_events<S: ChildSource>(
     reads: Vec<(String, S::Lines)>,
     watch: Option<ChildWatch<S>>,
@@ -937,7 +821,6 @@ pub(crate) async fn follow_events<S: ChildSource>(
     Ok(())
 }
 
-/// The name a `renamed` event gives its box, or `None` for any other event.
 fn renamed_to(event: &boxes::events::BoxEvent) -> Option<&str> {
     if event.kind != boxes::events::BoxEventType::Renamed {
         return None;
@@ -948,8 +831,6 @@ fn renamed_to(event: &boxes::events::BoxEvent) -> Option<&str> {
         .and_then(serde_json_lenient::Value::as_str)
 }
 
-/// The name a `renamed` event records its box had, or `None` for any other
-/// event and for a box that had no name.
 fn renamed_from(event: &boxes::events::BoxEvent) -> Option<&str> {
     if event.kind != boxes::events::BoxEventType::Renamed {
         return None;
@@ -961,19 +842,13 @@ fn renamed_from(event: &boxes::events::BoxEvent) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-/// How long a follow's stream is quiet before the follow says it waits.
 const CAUGHT_UP: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// One update of a followed stream, as the output loop takes it, with the
-/// name of the box it is about.
 type Next = Result<Option<(String, boxes::events::BoxEvent)>, anyhow::Error>;
 
-/// Where the reader of a new child says how its first update went.
 type FirstUpdate = tokio::sync::mpsc::UnboundedSender<(boxes::BoxId, Result<(), anyhow::Error>)>;
 
-/// Sends each update of the read of the box `label` names to `tx`, until
-/// the read ends. With `first`, the read is of a new child: an error before
-/// its first event goes to the watch on `first`, not to the output.
+/// With `first`, the read is of a new child, and an error before its first event goes to the watch.
 async fn read_stream<L: EventLines>(
     mut label: String,
     mut lines: L,
@@ -1011,9 +886,6 @@ async fn read_stream<L: EventLines>(
     }
 }
 
-/// Lists the children of the watched parent each [`CHILD_POLL`], and adds a
-/// reader for each new one, until the parent is removed. Then it waits for
-/// the readers it added. An error that ends the follow goes to `tx`.
 async fn watch_children<S: ChildSource>(
     mut watch: ChildWatch<S>,
     tx: tokio::sync::mpsc::Sender<Next>,
@@ -1050,7 +922,6 @@ async fn watch_children<S: ChildSource>(
     while readers.join_next().await.is_some() {}
 }
 
-/// `min box cp`.
 pub(crate) async fn cmd_box_cp(global: &GlobalArgs, args: BoxCpArgs) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
@@ -1058,9 +929,6 @@ pub(crate) async fn cmd_box_cp(global: &GlobalArgs, args: BoxCpArgs) -> Result<(
     Ok(())
 }
 
-/// `min box cp` over the local `hosts`: reads the file `source` names,
-/// `<box>:<path>`, from the box, and writes it to `destination`. Returns
-/// the path it wrote.
 pub(crate) async fn box_cp_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     source: &str,
@@ -1102,10 +970,8 @@ pub(crate) async fn box_cp_on_hosts(
     copied.map(|_| target)
 }
 
-/// Streams the file at `path` in the box `box_id`, which the person named
-/// `address`, into `target`. The bytes go to a temporary file beside
-/// `target`, which is renamed into place only when the whole file arrived,
-/// so a failed copy leaves no file at `target`. Returns the bytes copied.
+/// The bytes go to a temporary file beside `target`, which is renamed into place only when the
+/// whole file arrived, so a failed copy leaves no file at `target`.
 async fn copy_box_file(
     client: &mut client::Client,
     box_id: boxes::BoxId,
@@ -1201,7 +1067,6 @@ async fn copy_box_file(
 mod text_tests {
     use super::*;
 
-    /// Three events of one box: its creation, a rename, and its exit.
     fn events() -> Vec<boxes::events::BoxEvent> {
         let id = boxes::BoxId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
         let event = |ts: u64, kind, data: serde_json_lenient::Value| boxes::events::BoxEvent {
@@ -1231,7 +1096,6 @@ mod text_tests {
         ]
     }
 
-    /// The local `HH:MM:SS` of `ms`.
     fn clock(ms: u64) -> String {
         chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(ms).unwrap())
             .unwrap()
@@ -1240,8 +1104,6 @@ mod text_tests {
             .to_string()
     }
 
-    /// The proposal's events of a session box: created, started, detached,
-    /// its shell's exit, a second start, and a stop.
     fn session_events() -> Vec<boxes::events::BoxEvent> {
         let id = boxes::BoxId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
         let event = |ts: u64, kind, data: serde_json_lenient::Value| boxes::events::BoxEvent {
@@ -1284,9 +1146,6 @@ mod text_tests {
         String::from_utf8(out).unwrap()
     }
 
-    /// gominimal/minimal#4006: the proposal's `min box events`: the box's
-    /// name in bold and the day, then `HH:MM:SS  <what happened>` lines in
-    /// words, with no box id.
     #[test]
     fn box_events_text_matches_the_proposal() {
         let events = session_events();
@@ -1322,7 +1181,6 @@ mod text_tests {
             rendered(crate::human_output::Style::forced(true, false)),
             piped
         );
-        // The waiting line of a follow is dim.
         assert_eq!(
             crate::human_output::marked(&EventText::waiting(crate::human_output::Style::forced(
                 true, true
@@ -1331,11 +1189,6 @@ mod text_tests {
         );
     }
 
-    /// gominimal/minimal#4211: a replay labels every line of a child with
-    /// the name it has now. What the text knows of the box is keyed by its
-    /// id, so after two renames a later start still reads `started again`
-    /// and its shell's exit `shell exited`. Each rename's line names the box
-    /// by the name the event records it had.
     #[test]
     fn box_events_text_keeps_the_box_across_renames() {
         let id = boxes::BoxId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
@@ -1400,8 +1253,6 @@ mod text_tests {
         );
     }
 
-    /// Each ending in words, and the line `EventRow` writes alone, with the
-    /// child's name after the time under `--parent`.
     #[test]
     fn box_events_words() {
         let mut events = events();
@@ -1450,14 +1301,11 @@ mod text_tests {
             String::from_utf8(out).unwrap(),
             format!("  {}  one  created\n", clock(1_765_317_783_000))
         );
-        // A value a box controls prints with its control characters
-        // escaped.
         let mut data = boxes::events::EventData::new();
         data.insert("new_name".to_owned(), "a\u{1b}[2Jb".into());
         assert_eq!(event_details(&data), "new name a\\u{1b}[2Jb");
     }
 
-    /// gominimal/minimal#4006: `min box events -o jsonl`, byte for byte.
     #[test]
     fn json_output_fixture_box_events() {
         let mut out = Vec::new();

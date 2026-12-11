@@ -1,29 +1,18 @@
-//! `min box show`: one box record with its state, how it ended and the
-//! identity it runs under, and the provider and host it runs on (BOX-159,
-//! rendered as BCLI-003 pulls it forward into the first slice). The box is
-//! found by its address on any local host.
+//! `min box show`: one box record with its state, identity, provider and host. The box is found
+//! by its address on any local host.
 
 use super::*;
 
-/// The refusal of `min box show --network -o yaml`: the policy has a text
-/// form and a JSON document, and no YAML one.
 pub const BOX_SHOW_NETWORK_YAML: &str = "`min box show --network` does not write YAML. \
      Run it with `-o json`, or with no `-o` for text.";
 
-/// The `-o json` hint of [`BOX_SHOW_NETWORK_YAML`]: the formats
-/// `--network` takes (N4, #4006).
 pub const BOX_SHOW_NETWORK_YAML_HINT: &str =
     "min box show --network writes text, or JSON with -o json";
 
-/// Shows one box: its record, its state with how it ended, and its
-/// identity, and the provider and host it runs on. `target` is a box
-/// address: the box's id, a unique start of its id, its name, or
-/// `provider/host/name`, looked up on every local host.
 pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), anyhow::Error> {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
-    // The policy has a text form and a JSON document, and no YAML one: the
-    // usage error comes before any box is looked up.
+    // The usage error comes before any box is looked up.
     if args.network && args.output == Some(BoxShowOutputFormat::Yaml) {
         return Err(NetworkFlagRefusal {
             message: BOX_SHOW_NETWORK_YAML.to_owned(),
@@ -35,8 +24,6 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
         resolve_box_on_local_hosts(global, &args.target, "box show").await?;
     let mut client = box_host_client(&host).await?;
     if args.network {
-        // BCLI-025: the box's effective network policy, with the ports it
-        // published while running.
         let record = stored_box_record(&mut client, id)
             .await
             .inspect_err(|error| {
@@ -113,8 +100,7 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
     Ok(())
 }
 
-/// When box `id` was created: the time a UUIDv7 id holds (Karl's ruling E
-/// on gominimal/minimal#3937). `None` for an id of another version.
+/// When box `id` was created: the time a UUIDv7 id holds. `None` for an id of another version.
 pub(crate) fn box_created(id: boxes::SessionId) -> Option<chrono::DateTime<chrono::Utc>> {
     let uuid: &uuid::Uuid = id.as_ref();
     if uuid.get_version_num() != 7 {
@@ -124,9 +110,6 @@ pub(crate) fn box_created(id: boxes::SessionId) -> Option<chrono::DateTime<chron
     chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
 }
 
-/// What `min box show` reads beside the record:
-/// the box's ports and whether the host stores its spec. A read that fails
-/// leaves its part `None`, and the text shows `-` for it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ShowDetails {
     /// The ports the box declared, then the ports it published at runtime,
@@ -150,9 +133,6 @@ pub(crate) struct ShowDetails {
     pub(crate) entry_named_alike: bool,
 }
 
-/// One port of a box as `min box show` shows it: the host side, the port
-/// in the box, and whether the box published it at runtime or
-/// declared it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ShownPort {
     pub(crate) proto: String,
@@ -259,10 +239,7 @@ async fn show_details(client: &mut client::Client, id: boxes::SessionId) -> Show
     }
 }
 
-/// One box as `min box show -o` writes it: the `min/v1/box`
-/// object with the fields the text form shows, and the box's live execs
-/// as `min/v1/exec` objects in `execs`. A value the record does not carry
-/// is `null` in JSON, and is left out of YAML.
+/// A value the record does not carry is `null` in JSON, and is left out of YAML.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ShownBoxDoc {
     schema: &'static str,
@@ -283,8 +260,7 @@ pub(crate) struct ShownBoxDoc {
     identity: &'static str,
     provider: String,
     host: String,
-    /// The box's address, egress posture and
-    /// enforcement, as `min box list -o json` names them.
+    /// These three fields carry the names `min box list -o json` gives them.
     loopback_address: Option<String>,
     egress_posture: Option<serde_json_lenient::Value>,
     host_ip_enforcement: Option<serde_json_lenient::Value>,
@@ -297,16 +273,13 @@ pub(crate) struct ShownBoxDoc {
     /// Whether the host stores the box's spec, which `min box spec <BOX>`
     /// prints. `null` when the host did not answer.
     spec_stored: Option<bool>,
-    /// When the box was created, from its id, and its last terminal
-    /// activity, both RFC 3339 UTC, and its terminal's title (ruling E).
+    /// When the box was created, from its id, and its last terminal activity, both RFC 3339 UTC.
     created: Option<String>,
     last_activity: Option<String>,
     title: Option<String>,
     execs: Vec<ShownExecDoc>,
 }
 
-/// One live exec of a box, as a `min/v1/exec` object.
-/// `mode` is `tty`, `detached` or `attached`, as the text form says.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ShownExecDoc {
     schema: &'static str,
@@ -315,9 +288,8 @@ pub(crate) struct ShownExecDoc {
     argv: Vec<String>,
 }
 
-/// How an exec meets its client, in the words `min box show` prints. A
-/// terminal exec is `tty`, the word its `exec_started` event stores and
-/// `min box exec --tty` takes.
+/// A terminal exec is `tty`, the word its `exec_started` event stores and `min box exec --tty`
+/// takes.
 fn exec_mode_word(mode: &minimald_rpc::exec::ExecMode) -> &'static str {
     match mode {
         minimald_rpc::exec::ExecMode::Tty => "tty",
@@ -326,7 +298,6 @@ fn exec_mode_word(mode: &minimald_rpc::exec::ExecMode) -> &'static str {
     }
 }
 
-/// The identity a box runs under, in the words `min box show` prints.
 fn identity_word(identity: &minimald_rpc::BoxIdentity) -> &'static str {
     match identity {
         minimald_rpc::BoxIdentity::None => "none",
@@ -334,8 +305,6 @@ fn identity_word(identity: &minimald_rpc::BoxIdentity) -> &'static str {
     }
 }
 
-/// The document `min box show -o` writes for `shown`, on `host` of
-/// `provider`, with nothing read beside the record.
 #[cfg(test)]
 pub(crate) fn shown_box_doc(
     shown: &minimald_rpc::ShowBoxResponse,
@@ -345,7 +314,6 @@ pub(crate) fn shown_box_doc(
     shown_box_doc_with(shown, &ShowDetails::default(), provider, host)
 }
 
-/// [`shown_box_doc`] with the `details` read beside the record.
 pub(crate) fn shown_box_doc_with(
     shown: &minimald_rpc::ShowBoxResponse,
     details: &ShowDetails,
@@ -405,12 +373,6 @@ pub(crate) fn shown_box_doc_with(
     }
 }
 
-/// Writes one box in `format`: one pretty JSON object or one YAML
-/// mapping. Both carry the same document.
-///
-/// # Errors
-///
-/// Fails when the document does not encode or `out` fails.
 #[cfg(test)]
 pub(crate) fn render_box_show_as(
     out: &mut impl std::io::Write,
@@ -422,11 +384,6 @@ pub(crate) fn render_box_show_as(
     render_box_show_doc_as(out, format, &shown_box_doc(shown, provider, host))
 }
 
-/// Writes `doc` in `format`, as [`render_box_show_as`] describes.
-///
-/// # Errors
-///
-/// Fails when the document does not encode or `out` fails.
 pub(crate) fn render_box_show_doc_as(
     out: &mut impl std::io::Write,
     format: BoxShowOutputFormat,
@@ -447,9 +404,7 @@ pub(crate) fn render_box_show_doc_as(
     }
 }
 
-/// Writes `table` as a YAML block mapping at `indent`, in the order of
-/// its keys. The keys of a box document are plain words, so they need no
-/// quotes.
+/// The keys of a box document are plain words, so they need no quotes.
 fn yaml_table(out: &mut String, table: &toml_edit::Table, indent: usize) {
     let pad = " ".repeat(indent);
     for (key, item) in table.iter() {
@@ -477,8 +432,6 @@ fn yaml_table(out: &mut String, table: &toml_edit::Table, indent: usize) {
     }
 }
 
-/// Writes the rest of the line for `value`: ` <scalar>` and a newline, or
-/// a newline and a block sequence at `indent` for a non-empty array.
 fn yaml_value(out: &mut String, value: &toml_edit::Value, indent: usize) {
     match value {
         toml_edit::Value::Array(items) if !items.is_empty() => {
@@ -503,8 +456,8 @@ fn yaml_value(out: &mut String, value: &toml_edit::Value, indent: usize) {
     }
 }
 
-/// `text` as a double-quoted YAML scalar. A control character is escaped,
-/// so a command line in the document cannot reach a terminal raw.
+/// A control character is escaped, so a command line in the document cannot reach a terminal
+/// raw.
 fn yaml_quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('"');
@@ -524,8 +477,6 @@ fn yaml_quote(text: &str) -> String {
     quoted
 }
 
-/// The kind of daemon `host` is: a VM host for the `local-minvmd`
-/// provider, else the native daemon.
 pub(crate) fn local_host_kind(host: &crate::cmd::list::LocalHost) -> paths::HostKind {
     if host.provider == crate::cmd::list::LOCAL_MINVMD_PROVIDER {
         paths::HostKind::Minvmd
@@ -534,18 +485,6 @@ pub(crate) fn local_host_kind(host: &crate::cmd::list::LocalHost) -> paths::Host
     }
 }
 
-/// Writes the effective network policy of the box `record` names, on the
-/// host `client` talks to, a host of `host_kind`: the rules the
-/// gate enforces, the ports the box published while running, and the
-/// listen ports the audit log held back. With `json`, it writes the one
-/// `min/v1/session-policy` document in their place.
-///
-/// `min box show <box> --network` and `min session policy` both render
-/// through this.
-///
-/// # Errors
-///
-/// Fails when the daemon cannot give the effective policy, or `out` fails.
 pub(crate) async fn write_box_network(
     out: &mut impl std::io::Write,
     client: &mut client::Client,
@@ -553,8 +492,6 @@ pub(crate) async fn write_box_network(
     host_kind: paths::HostKind,
     json: bool,
 ) -> Result<(), anyhow::Error> {
-    // BCLI-024: the VPN networks the box's stored spec keeps, from the
-    // entry and from `--vpn-network-names`.
     let vpn_network_names = stored_vpn_network_names(client, record.id).await;
     if json {
         return write_box_policy_json(out, client, record, host_kind, &vpn_network_names).await;
@@ -563,8 +500,8 @@ pub(crate) async fn write_box_network(
     // prefix reaches the same box they do.
     let box_id = record.id.to_string();
 
-    // The daemon resolves the effective egress, because
-    // the rollout phase and its opt-out are the daemon's own facts.
+    // The daemon resolves the effective egress, because the rollout phase and its opt-out are
+    // the daemon's own facts.
     use minimald_rpc::{GetEffectiveSessionPolicy, GetEffectiveSessionPolicyRequest};
     let lookup = match SessionLookup::parse(&box_id) {
         SessionLookup::Id(id) => GetEffectiveSessionPolicyRequest::Id(id),
@@ -575,11 +512,9 @@ pub(crate) async fn write_box_network(
         .await
         .context("GetEffectiveSessionPolicy RPC failed")?;
 
-    // NET-079's per-box enforcement answers beside the rules, over its own
-    // runtime-facts reply — never as a field on the policy, because the
-    // policy struct is `deny_unknown_fields`. A client that cannot get it
-    // — an older daemon, a box mid-teardown — renders the rules with no
-    // enforcement row, silently.
+    // The enforcement comes over the runtime-facts reply, not as a policy field, because the
+    // policy struct is `deny_unknown_fields`. A client that cannot get it renders the rules
+    // with no enforcement row.
     let facts_lookup = match SessionLookup::parse(&box_id) {
         SessionLookup::Id(id) => minimald_rpc::GetSessionRuntimeFactsRequest::Id(id),
         SessionLookup::Name(n) => minimald_rpc::GetSessionRuntimeFactsRequest::Name(n),
@@ -591,13 +526,11 @@ pub(crate) async fn write_box_network(
         Ok(minimald_rpc::Errorable::Ok(facts)) => Some(facts),
         Ok(minimald_rpc::Errorable::Err { .. }) | Err(_) => None,
     };
-    // — the rows that make a `min net expose` visible rather than
-    // only permitted. The text walk warns on stderr and prints no section
-    // when the daemon cannot list them.
+    // When the daemon cannot list the live ingress rows, a warning goes to stderr and the
+    // section is left out.
     let live = fetch_live_ingress_degrading(client, &box_id).await;
 
-    // NET-171: a read that fails shows no build box. The box's own policy
-    // stands either way.
+    // A read that fails shows no build box. The box's own policy stands either way.
     let build_boxes = match client
         .oneshot_rpc::<minimald_rpc::ShowBox>(minimald_rpc::ShowBoxRequest { id: record.id })
         .await
@@ -622,10 +555,6 @@ pub(crate) async fn write_box_network(
     write_vpn_network_names(out, &vpn_network_names)
 }
 
-/// The `network.vpn_network_names` of the spec box `id` stores, in its
-/// order. Empty when the box stores no spec, its spec lists no
-/// names, or the host cannot give the spec. A failure goes to the log, and
-/// the policy still shows.
 pub(crate) async fn stored_vpn_network_names(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -658,12 +587,6 @@ pub(crate) async fn stored_vpn_network_names(
         .collect()
 }
 
-/// Writes the text rows of the box's VPN networks, one name to a row,
-/// under the policy. Writes nothing when `names` is empty.
-///
-/// # Errors
-///
-/// Fails when `out` fails.
 pub(crate) fn write_vpn_network_names(
     out: &mut impl std::io::Write,
     names: &[String],
@@ -680,14 +603,6 @@ pub(crate) fn write_vpn_network_names(
     Ok(())
 }
 
-/// Writes the text form of a box's effective network policy: `policy` for a
-/// box of `network` mode on a host of `host_kind`, with the runtime `facts`
-/// the host gave, if any, the `live` ports the box published, and the
-/// `build_boxes` running for it.
-///
-/// # Errors
-///
-/// Fails when `out` fails.
 pub(crate) fn render_box_network(
     out: &mut impl std::io::Write,
     policy: &boxes::EffectiveBoxPolicy,
@@ -701,14 +616,11 @@ pub(crate) fn render_box_network(
     let shared_port_collisions = facts
         .map(|facts| facts.shared_port_collisions.as_slice())
         .unwrap_or_default();
-    // The fabric the display builds the baseline set from: the microVM
-    // backend's run path builds its registry and the helper's enumeration
-    // from the default plan, so that is the plan the display can name for
-    // it. The native daemon's own per-daemon switch is a plan the reply
-    // does not carry, so that arm passes `None` and the block is left out.
+    // The microVM backend builds its registry and the helper's enumeration from the default
+    // plan, so that plan names the baseline set. The native daemon's own switch plan is not in
+    // the reply, so that arm passes `None` and the block is left out.
     let fabric = (host_kind == paths::HostKind::Minvmd).then_some(switch::SwitchSubnet::default());
-    // NET-160: the host exposures row turns on the host kind itself, not on
-    // `fabric`.
+    // The host exposures row turns on the host kind, not on `fabric`.
     let native_host = host_kind == paths::HostKind::Minimald;
     format_policy_on_host(
         out,
@@ -733,9 +645,6 @@ pub(crate) fn render_box_network(
     Ok(())
 }
 
-/// The record box `id` has on the host `client` talks to, with the network
-/// mode and the policy it was created with. `None` when the host has no box
-/// with that id.
 pub(crate) async fn stored_box_record(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -748,10 +657,7 @@ pub(crate) async fn stored_box_record(
     Ok(response.record)
 }
 
-/// The id of the box `target` names in one host's `listing`, as
-/// [`match_on_host`] finds it, except that a full id that is not listed is
-/// still given back. When no box matches, the refusal names `host` and ends
-/// with `remedy`.
+/// As [`match_on_host`], except that a full id that is not listed is still given back.
 #[cfg(test)]
 pub(crate) fn find_listed_box(
     listing: &[minimald_rpc::BoxListingEntry],
@@ -772,10 +678,8 @@ pub(crate) fn find_listed_box(
     }
 }
 
-/// The next step the single-host not-found refusal of
-/// [`find_listed_box`] gives on `host`. With several hosts, the box can be
-/// on another VM, so the refusal names `--vm`. A named VM's host is
-/// `<name>.<base>`, as `ssh_host_alias` names it.
+/// With several hosts, the box can be on another VM, so the refusal names `--vm`. A named VM's
+/// host is `<name>.<base>`, as `ssh_host_alias` names it.
 #[cfg(test)]
 pub(crate) fn not_found_remedy(host: &str, several_hosts: bool) -> String {
     if !several_hosts {
@@ -788,12 +692,8 @@ pub(crate) fn not_found_remedy(host: &str, several_hosts: bool) -> String {
     )
 }
 
-/// The `Spec:` value `min box show` prints for a box created before
-/// Minimal 0.8, which has no stored spec.
 pub(crate) const SPEC_NOT_STORED: &str = "not stored (created before Minimal 0.8)";
 
-/// Writes one box record as [`render_box_show_in`] describes, in plain
-/// words, with nothing read beside the record.
 #[cfg(test)]
 pub(crate) fn render_box_show(
     out: &mut impl std::io::Write,
@@ -805,9 +705,6 @@ pub(crate) fn render_box_show(
 }
 
 #[cfg(test)]
-/// [`render_box_show`] with the `details` read beside the record, and the
-/// project root under `home` written from `~`, in
-/// plain words.
 pub(crate) fn render_box_show_with(
     out: &mut impl std::io::Write,
     shown: &minimald_rpc::ShowBoxResponse,
@@ -827,10 +724,6 @@ pub(crate) fn render_box_show_with(
     )
 }
 
-/// The state line of `min box show` (gominimal/minimal#4006): `running`,
-/// `exited with code 3`, `exited with code 129 (hangup)`, `stopped
-/// (terminated)`, `timed out` or `ran out of memory`, with the colour
-/// [`super::list::box_state_words`] gives the same state.
 pub(crate) fn box_state_sentence(record: &minimald_rpc::BoxListingEntry) -> String {
     let short = super::list::box_state_words(record).words;
     match (record.state.as_str(), record.reason.as_deref()) {
@@ -846,8 +739,6 @@ pub(crate) fn box_state_sentence(record: &minimald_rpc::BoxListingEntry) -> Stri
     }
 }
 
-/// When a box was created, as `min box show` prints it: `Dec 9 10:11` in
-/// local time, with the year when it is not this year's.
 pub(crate) fn created_words(at: chrono::DateTime<chrono::Utc>) -> String {
     let local = at.with_timezone(&chrono::Local);
     if chrono::Datelike::year(&local) == chrono::Datelike::year(&chrono::Local::now()) {
@@ -857,12 +748,6 @@ pub(crate) fn created_words(at: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-/// [`render_box_show_with`] in `style` (gominimal/minimal#4006): the box's
-/// name in bold with its type and state, the state green running, red for
-/// a failure and dim otherwise, then aligned `Project`, `Created`, `Disk`,
-/// `Network` and `ID` lines, and the commands that read the box next. A
-/// line the record has no value for is left out. A parent, ports, a
-/// terminal title, live execs and build boxes print when the box has them.
 pub(crate) fn render_box_show_in(
     out: &mut impl std::io::Write,
     shown: &minimald_rpc::ShowBoxResponse,
@@ -887,7 +772,6 @@ pub(crate) fn render_box_show_in(
     }
     writeln!(out, "{first}")?;
 
-    // `ux-proj  ~/ux-proj  (entry fail)`, the root dim.
     let project = {
         let name = record.project_name.as_deref().map(printable);
         let root = record.project_root.as_ref().map(|root| {
@@ -909,8 +793,7 @@ pub(crate) fn render_box_show_in(
     let lines = [
         ("Project", project),
         ("Created", box_created(record.box_id).map(created_words)),
-        // BCLI-006: the disk a reap of the box frees. The daemon gives it
-        // only for a stopped or exited box.
+        // The disk a reap of the box frees, given only for a stopped or exited box.
         (
             "Disk",
             ended.then_some(shown.disk_bytes).flatten().map(format_disk),
@@ -924,14 +807,10 @@ pub(crate) fn render_box_show_in(
         // A program in the box sets the title, so its control characters
         // are escaped before they reach this terminal.
         ("Title", record.title.as_deref().map(printable)),
-        // A box that a release before 0.8 created has no stored
-        // spec, and the line says why.
         (
             "Spec",
             shown.created_before_0_8.then(|| SPEC_NOT_STORED.to_owned()),
         ),
-        // BCLI-003: whether a person wrote the name or Minimal derived it,
-        // and the identity the box runs under (BOX-140).
         (
             "Name",
             record
@@ -954,8 +833,6 @@ pub(crate) fn render_box_show_in(
             writeln!(out, "  {label:<width$}  {value}")?;
         }
     }
-    // BCLI-067: one row for each live exec, with its id, whether it holds a
-    // terminal, and its command.
     if !shown.live_execs.is_empty() {
         writeln!(out)?;
         writeln!(out, "  Live execs")?;
@@ -1008,9 +885,7 @@ pub(crate) fn render_box_show_in(
     Ok(())
 }
 
-/// What the signal numbered `signal` means, in a word, for the signals
-/// that end a box most often. These numbers are the same on Linux and
-/// macOS.
+/// These numbers are the same on Linux and macOS.
 pub(crate) fn signal_word(signal: u8) -> Option<&'static str> {
     Some(match signal {
         1 => "hangup",
@@ -1024,9 +899,6 @@ pub(crate) fn signal_word(signal: u8) -> Option<&'static str> {
     })
 }
 
-/// The `Ports` line of `min box show`: each declared port, then each port
-/// published at runtime, or `none`. `-` when the host gave neither. When
-/// one read failed, the line says which after the ports the other gave.
 fn ports_line(details: &ShowDetails) -> String {
     let mut line = match &details.ports {
         // No port is known, and a read that failed may hold some, so the
@@ -1050,7 +922,6 @@ fn ports_line(details: &ShowDetails) -> String {
     line
 }
 
-/// What one build box may reach, in a person's words.
 fn build_box_reach(build: &minimald_rpc::RunningBuildBox) -> String {
     if build.no_network {
         return "no network".to_string();
@@ -1083,9 +954,6 @@ fn build_box_reach(build: &minimald_rpc::RunningBuildBox) -> String {
     }
 }
 
-/// Writes the block of the build boxes running for a box, and nothing when
-/// none runs. Their reach is theirs: the box's own rules do not
-/// change.
 pub(crate) fn write_build_boxes(
     out: &mut impl std::io::Write,
     builds: &[minimald_rpc::RunningBuildBox],
@@ -1100,11 +968,8 @@ pub(crate) fn write_build_boxes(
     Ok(())
 }
 
-/// `word` as a shell reads it back as one word: as it is when it holds only
-/// safe characters, in single quotes when its other characters print, and
-/// in `$'...'` with escapes when it holds a control character. So a newline
-/// or a terminal escape in an exec's argv never breaks the row or reaches
-/// the terminal raw.
+/// A newline or a terminal escape in an exec's argv never breaks the row or reaches the terminal
+/// raw.
 pub(crate) fn shell_word(word: &str) -> String {
     let safe = !word.is_empty()
         && word
@@ -1139,9 +1004,6 @@ pub(crate) fn shell_word(word: &str) -> String {
     quoted
 }
 
-/// Formats a disk figure in bytes in the largest binary unit that keeps it
-/// at 1 or more, with one decimal above bytes: `512 B`, `4.0 KiB`,
-/// `1.5 GiB`.
 pub(crate) fn format_disk(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
@@ -1165,8 +1027,6 @@ pub(crate) fn format_disk(bytes: u64) -> String {
 mod build_box_tests {
     use super::*;
 
-    /// NET-171: the block says what each build box may reach, and that it
-    /// is the build box's reach. No build box, no block.
     #[test]
     fn policy_shows_build_box_egress() {
         let declared = boxes::EgressPolicy {
@@ -1224,11 +1084,6 @@ mod build_box_tests {
         assert!(none.is_empty());
     }
 
-    /// `min box show` names the box's address,
-    /// egress and ports, and whether its spec is stored, and its Project line
-    /// reads as the listing's.
-    /// Whether a line of `text` holds the words of `line`, whatever the
-    /// spaces between them.
     fn has_words(text: &str, line: &str) -> bool {
         let words: Vec<&str> = line.split_whitespace().collect();
         text.lines()
@@ -1292,23 +1147,17 @@ mod build_box_tests {
             String::from_utf8(out).unwrap()
         };
         let text = render(&details);
-        // gominimal/minimal#4006: the aligned lines of the proposal. The
-        // address and the last activity are `min box list -o wide`'s.
         let _ = active;
         for line in [
             "Project webapp ~/src/webapp".to_string(),
             format!("Created {}", created_words(created)),
             "Title vim notes.md".to_string(),
-            // An address of its own with no enforcement reported: own IP,
-            // even though the address is no fallback.
             "Network own IP · allow list".to_string(),
             "Ports tcp :3000 → :3000, tcp 127.0.64.2:8080 → :8080 (runtime)".to_string(),
             "→ min box spec web the settings it runs with".to_string(),
         ] {
             assert!(has_words(&text, &line), "{line:?} in:\n{text}");
         }
-        // A name that could reach another box, or an entry for
-        // `min box spec`, gives way to the id in the commands.
         let id = shown.record.box_id.to_string();
         let text = render(&ShowDetails {
             entry_named_alike: true,
@@ -1342,8 +1191,6 @@ mod build_box_tests {
         for command in named {
             assert!(command.ends_with(&id), "{command} in:\n{text}");
         }
-        // A box with no ports has no Ports line, and one whose spec the
-        // host does not store names no `min box spec`.
         let text = render(&ShowDetails {
             ports: Some(Vec::new()),
             declared_unread: false,
@@ -1353,8 +1200,6 @@ mod build_box_tests {
         });
         assert!(!text.contains("Ports"), "{text}");
         assert!(!text.contains("min box spec"), "{text}");
-        // One whose runtime ports could not be read says so after the
-        // declared ones.
         let text = render(&ShowDetails {
             ports: Some(vec![port(":3000", 3000, false)]),
             declared_unread: false,
@@ -1369,8 +1214,6 @@ mod build_box_tests {
             ),
             "{text}"
         );
-        // A failed policy read keeps the runtime ports and says which read
-        // failed, in the text and in the document.
         let declared_failed = ShowDetails {
             ports: Some(vec![port("127.0.64.2:8080", 8080, true)]),
             declared_unread: true,
@@ -1396,10 +1239,7 @@ mod build_box_tests {
         assert_eq!(doc["ports"][0]["host"], "127.0.64.2:8080");
         assert_eq!(doc["declared_ports_unread"], true);
         assert_eq!(doc["runtime_ports_unread"], false);
-        // gominimal/minimal#4006: with neither read, nothing is known, so
-        // the line is left out.
         assert!(!render(&ShowDetails::default()).contains("Ports"));
-        // Both reads failed: the line keeps both notes after `-`.
         let both_failed = ShowDetails {
             ports: None,
             declared_unread: true,
@@ -1416,8 +1256,6 @@ mod build_box_tests {
             "{}",
             render(&both_failed)
         );
-        // With the declared read failed and no runtime port, the box may
-        // still declare ports, so the line does not say `none`.
         let nothing_known = ShowDetails {
             ports: Some(Vec::new()),
             declared_unread: true,
@@ -1433,8 +1271,6 @@ mod build_box_tests {
             "{}",
             render(&nothing_known)
         );
-
-        // The document carries the same facts.
         let doc =
             serde_json_lenient::to_value(shown_box_doc_with(&shown, &details, "local", "local0"))
                 .unwrap();
@@ -1448,11 +1284,7 @@ mod build_box_tests {
         );
         assert_eq!(doc["last_activity"], "2026-12-02T21:30:05Z");
         assert_eq!(doc["title"], "vim notes.md");
-        // A UUIDv7 id holds its creation time: 0x0199e0a00000 ms.
         assert_eq!(created.timestamp_millis(), 0x0199_e0a0_0000);
-
-        // A program in the box sets the title, so the text escapes its
-        // control characters: no escape sequence reaches the terminal.
         let mut hostile = shown.clone();
         hostile.record.title = Some("vim\u{1b}[2J\u{1b}]0;owned\u{7}".to_string());
         let mut out = Vec::new();
@@ -1463,7 +1295,6 @@ mod build_box_tests {
             text.contains("Title") && text.contains("vim\\u{1b}[2J"),
             "{text}"
         );
-        // N187: a tab in the title prints as its escape, not as a tab.
         let mut tabbed = shown.clone();
         tabbed.record.title = Some("make\tbuild".to_string());
         let mut out = Vec::new();
@@ -1524,10 +1355,6 @@ mod ending_tests {
         }
     }
 
-    /// N140 (gominimal/minimal#4006): an exit code above 128 names the
-    /// signal it stands for, so 129 is a hangup, 137 killed and 143
-    /// terminated, and a plain exit says only its code. The list's STATE
-    /// cell and `min box show`'s state line say the same ending.
     #[test]
     fn box_state_names_the_signal_behind_an_exit_code() {
         let cases = [

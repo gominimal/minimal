@@ -1,9 +1,5 @@
-//! Auto-spawn logic for minvmd (R4.5).
-//!
-//! Before connecting to the minvmd UDS, the CLI reads the minvmd state. If it is
-//! not running it spawns `minvmd run --detach` and waits (with a timeout) for the
-//! UDS to become available. This runs on both macOS (Hypervisor.framework) and
-//! Linux (KVM); on any other target it is a no-op.
+//! Starts the daemon the CLI talks to when it is not running, and waits for one to stop.
+//! On targets with no daemon backend these are no-ops.
 
 use std::io;
 use std::path::Path;
@@ -19,14 +15,11 @@ use std::time::{Duration, Instant};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use minvmd::lifecycle::Lifecycle;
 
-/// Default timeout in seconds to wait for the UDS when spawning minvmd (R4.5).
+/// Default timeout in seconds to wait for the UDS when spawning minvmd.
 ///
-/// A cold VM boot (kernel bring-up + the in-VM minimald init: mount,
-/// pivot_root, networking) was observed at ~22–28s before the bridge socket
-/// accepts, and is slower under host load, so the default carries margin above
-/// minvmd's own READY wait. This is an upper bound — the spawn returns as soon
-/// as the UDS is ready — so it only costs time on a genuinely slow/failed boot.
-/// Override with [`SPAWN_TIMEOUT_ENV`].
+/// A cold VM boot takes about 22 to 28 s before the bridge socket accepts, and longer under host
+/// load, so the default carries margin above minvmd's own READY wait. Override with
+/// [`SPAWN_TIMEOUT_ENV`].
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const DEFAULT_SPAWN_TIMEOUT_SECS: u64 = 75;
 
@@ -34,9 +27,8 @@ const DEFAULT_SPAWN_TIMEOUT_SECS: u64 = 75;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const SPAWN_TIMEOUT_ENV: &str = "MINIMAL_SPAWN_TIMEOUT_SECS";
 
-/// The minvmd UDS-readiness wait, overridable via [`SPAWN_TIMEOUT_ENV`]. A
-/// non-numeric, empty, or zero value falls back to [`DEFAULT_SPAWN_TIMEOUT_SECS`]
-/// — a zero timeout would give the boot no readiness window.
+/// The minvmd UDS-readiness wait, overridable via [`SPAWN_TIMEOUT_ENV`]. A non-numeric, empty, or
+/// zero value falls back to [`DEFAULT_SPAWN_TIMEOUT_SECS`], because zero gives the boot no window.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn spawn_timeout_secs() -> u64 {
     std::env::var(SPAWN_TIMEOUT_ENV)
@@ -46,27 +38,19 @@ fn spawn_timeout_secs() -> u64 {
         .unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS)
 }
 
-/// How long the autospawn wait may run before the CLI narrates it with a
-/// spinner. Warm boots and session starts connect in well under this and stay
-/// silent; only a cold VM boot (observed ~22–28 s; up to ~1 min under host
-/// load) crosses the threshold and shows the narration line.
+/// How long the autospawn wait may run before the CLI shows a spinner. Warm boots connect in well
+/// under this, and only a cold VM boot crosses it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const BOOT_SPINNER_DELAY: Duration = Duration::from_secs(2);
 
-/// The narration shown once the autospawn wait crosses [`BOOT_SPINNER_DELAY`].
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const BOOT_NARRATION: &str = "Starting the Minimal VM (first run only, ~1 min)…";
 
-/// The actionable error for a failed or timed-out `minvmd run --detach`: it
-/// names the daemon, tells the user to retry, and points at `min bug` for a
-/// diagnostic bundle. `stderr` is minvmd's own captured failure output.
-/// When it carries the proxy's refusal over an unreadable audit log, the
-/// error keeps that whole refusal, with its `--quarantine-unreadable` step,
-/// and asks for that step before a retry: a bare retry meets the same
-/// refusal.
+/// The error for a failed or timed-out `minvmd run --detach`, built from minvmd's captured
+/// `stderr`. A refusal over an unreadable audit log is kept whole and asks for its
+/// `--quarantine-unreadable` step before a retry, because a bare retry meets the same refusal.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn boot_failure_error(stderr: &str) -> io::Error {
-    // A newer build wrote the box state: the refusal is the whole error.
     // A retry meets the same refusal, so no retry advice follows it.
     if let Some(refusal) = state_refusal(stderr) {
         return io::Error::other(StateRefusal(refusal));
@@ -83,8 +67,7 @@ fn boot_failure_error(stderr: &str) -> io::Error {
     let detail = stderr.trim();
     let detail = detail.strip_prefix("Error: ").unwrap_or(detail);
     let stop = if detail.ends_with('.') { "" } else { "." };
-    // A host without usable KVM fails the same way on every retry, and the
-    // text names its own fix, so no retry advice follows it.
+    // A host without usable KVM fails on every retry, and the text names its own fix.
     if detail.contains("/dev/kvm") {
         return io::Error::other(format!(
             "the Minimal VM (minvmd) failed to start: {detail}{stop}"
@@ -96,11 +79,9 @@ fn boot_failure_error(stderr: &str) -> io::Error {
     ))
 }
 
-/// A daemon's refusal of a box state that a newer build wrote, as the
-/// error that [`ensure_daemon_running`] returns. Its text is the whole
-/// message for the user. [`is_state_refusal`] finds it, so that a caller
-/// adds no "failed to start" lead in front of it: the daemon refused on
-/// purpose and changed nothing.
+/// A daemon's refusal of a box state that a newer build wrote, as the error that
+/// [`ensure_daemon_running`] returns. Its text is the whole message, so a caller finds it with
+/// [`is_state_refusal`] and adds no "failed to start" lead.
 #[derive(Debug)]
 pub struct StateRefusal(pub(crate) String);
 
@@ -119,8 +100,7 @@ pub fn is_state_refusal(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<StateRefusal>())
 }
 
-/// The refusal of a newer box state in a daemon's `stderr`, from its first
-/// word to the end of its line. minvmd and the native minimald both print it.
+/// The refusal of a newer box state in a daemon's `stderr`, to the end of its line.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn state_refusal(stderr: &str) -> Option<String> {
     let at = stderr.rfind(boxes::store::NEWER_STATE_FORMAT_LEAD)?;
@@ -128,11 +108,9 @@ fn state_refusal(stderr: &str) -> Option<String> {
     Some(line.trim_end().to_owned())
 }
 
-/// What a failed VM start adds when the VM provider is the default only
-/// because `/dev/kvm` runs VMs ([`crate::hosts::vm_chosen_by_kvm`]): why
-/// the VM was chosen, and how to keep the native provider. No fallback to
-/// the native provider is made for the person: it would drop the VM's
-/// isolation without asking.
+/// What a failed VM start adds when the VM provider is the default only because `/dev/kvm` runs
+/// VMs ([`crate::hosts::vm_chosen_by_kvm`]). There is no fallback to the native provider, because
+/// it would drop the VM's isolation.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const VM_CHOSEN_BY_KVM_NOTE: &str = "min used the VM provider because /dev/kvm \
      opens for you. To use the native provider instead, set MIN_PROVIDER=local or put \
@@ -144,37 +122,27 @@ fn vm_chosen_by_kvm_error(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{error}\n{VM_CHOSEN_BY_KVM_NOTE}"))
 }
 
-/// Poll interval while waiting for a shutting-down minvmd to reach a terminal
-/// state before deciding whether to spawn.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const STOPPING_POLL_MS: u64 = 100;
 
-/// Max time to wait for an in-progress `minvmd stop` (SIGTERM → SIGKILL, ~5 s)
-/// to finish before giving up with a clear error.
+/// Max time to wait for an in-progress `minvmd stop` (SIGTERM then SIGKILL, ~5 s).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const STOPPING_WAIT_SECS: u64 = 6;
 
-/// Max time to wait, after the daemon acknowledges a `Shutdown`, for the VM to
-/// finish going down. Covers the guest's connection drain (5 s grace), its
-/// poweroff, and the supervisor's state write.
+/// Max time to wait, after the daemon acknowledges a `Shutdown`, for the VM to finish going down:
+/// the guest's connection drain (5 s grace), its poweroff, and the supervisor's state write.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const STOPPED_WAIT_SECS: u64 = 20;
 
-/// What to do given the lifecycle read from the minvmd state.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
-    /// minvmd is already up (or coming up); nothing to do.
     AlreadyRunning,
-    /// minvmd is shutting down; wait for it to reach a terminal state first.
     WaitForStopping,
-    /// minvmd is not running; spawn it.
     Spawn,
 }
 
-/// Pure mapping from a lifecycle state to the action the CLI should take. Kept
-/// separate from the I/O so it can be exhaustively unit-tested. `Lifecycle` is
-/// `#[non_exhaustive]`, so any future state is treated conservatively as "spawn".
+/// `Lifecycle` is `#[non_exhaustive]`, so any future state is treated as "spawn".
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn classify(lifecycle: Lifecycle) -> Decision {
     match lifecycle {
@@ -185,15 +153,8 @@ fn classify(lifecycle: Lifecycle) -> Decision {
     }
 }
 
-/// Check whether minvmd needs to be spawned, and spawn it if necessary (R4.5).
-///
-/// - Reads the minvmd state from `minvmd.toml`, via `effective_state` so a
-///   dead daemon's leftovers read as `Stopped` rather than wedging the CLI.
-/// - If already running/starting, returns immediately.
-/// - If stopping, waits for the shutdown to finish, then spawns.
-/// - Otherwise spawns `minvmd run --detach` with a timeout.
-///
-/// On targets with no minvmd backend this is a no-op (see below).
+/// Spawn `minvmd run --detach` unless minvmd is running or starting, waiting out a shutdown first.
+/// The state is read through `effective_state`, so a dead daemon's leftovers read as `Stopped`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
     let host_dir = crate::client::resolve_host_dir(minimal_dir, true)?;
@@ -205,48 +166,35 @@ pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
             return Ok(());
         }
         Decision::WaitForStopping => {
-            // `minvmd stop` can take up to ~5 s (SIGTERM → SIGKILL escalation),
-            // so a fixed short sleep usually leaves the daemon still Stopping.
-            // Spawning then would make the new `minvmd run` bail on its own
-            // Stopping guard, surfacing an opaque 8 s UDS timeout. Instead poll
-            // until it reaches a terminal state, re-reading on each tick.
+            // Spawning while it is Stopping makes the new `minvmd run` bail on its own Stopping
+            // guard and surface an opaque UDS timeout.
             tracing::info!("minvmd is stopping; waiting for it to finish");
             let deadline = Instant::now() + Duration::from_secs(STOPPING_WAIT_SECS);
             loop {
                 thread::sleep(Duration::from_millis(STOPPING_POLL_MS));
                 match classify(state_dir.effective_state()?.lifecycle) {
-                    // Something else restarted it in the meantime.
                     Decision::AlreadyRunning => return Ok(()),
-                    // Shutdown completed; fall through to spawn.
                     Decision::Spawn => break,
                     Decision::WaitForStopping if Instant::now() >= deadline => {
                         return Err(io::Error::other(
                             "minvmd is still stopping after waiting; try again shortly",
                         ));
                     }
-                    // Still stopping; keep polling.
                     Decision::WaitForStopping => continue,
                 }
             }
         }
-        Decision::Spawn => {
-            // Not running; will spawn below.
-        }
+        Decision::Spawn => {}
     }
 
-    // Not running; spawn minvmd run --detach with timeout (R4.5).
     let timeout_secs = spawn_timeout_secs();
     tracing::debug!("spawning minvmd run --detach with timeout {timeout_secs}");
     let mut cmd = Command::new("minvmd");
-    // Forward the state-dir override so the daemon binds the socket where
-    // this client will look for it.
+    // The daemon must bind the socket where this client will look for it.
     if let Some(dir) = minimal_dir {
         cmd.arg("--minimal-state-dir").arg(dir);
     }
-    // Forward the VM name too, so the daemon this spawns serves the same
-    // named VM this client resolved its state dir and socket under.
-    // The default VM needs no flag — its paths are unchanged
-    // — and a named one must not spawn a second default VM.
+    // A named VM must not spawn a second default VM. The default VM needs no flag.
     let vm = crate::client::vm_name();
     if vm != paths::DEFAULT_VM_NAME {
         cmd.arg("--vm").arg(vm);
@@ -255,19 +203,15 @@ pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
         .arg("--detach")
         .arg("--timeout")
         .arg(timeout_secs.to_string());
-    // The CLI's trace context, so the minvmd it starts (and, through the
-    // supervisor and the guest boot line, the VM it boots) joins this
-    // invocation's trace. minvmd adopts it only with telemetry on.
+    // minvmd adopts the trace context only with telemetry on.
     cmd.env(
         minimald_rpc::trace::TRACEPARENT_ENV,
         minimal_client::trace_context().traceparent(),
     );
 
-    // `minvmd run --detach` blocks until the VM is serving (or times out): a
-    // cold first boot can sit here for up to ~1 min. Run it on a thread (so
-    // `.output()` keeps draining its pipes) and narrate the wait with a spinner
-    // once it crosses BOOT_SPINNER_DELAY — a warm boot finishes first and stays
-    // quiet, and the bar is TTY-gated by the shared MultiProgress.
+    // `minvmd run --detach` blocks until the VM is serving, up to ~1 min on a cold first boot.
+    // It runs on a thread so `.output()` keeps draining its pipes. The bar is TTY-gated by the
+    // shared MultiProgress.
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(cmd.output());
@@ -287,8 +231,6 @@ pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
             }
         }
     };
-    // Clear the spinner before the outcome (Ok connect, or the error below)
-    // surfaces, so the narration line does not linger above it.
     if let Some(bar) = bar {
         bar.finish_and_clear();
     }
@@ -303,7 +245,6 @@ pub fn ensure_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<()> {
     Ok(())
 }
 
-/// On targets without a minvmd backend (e.g. Windows), auto-spawn is a no-op.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn ensure_minvmd_running(_minimal_dir: Option<&Path>) -> io::Result<()> {
     tracing::debug!("ensure_minvmd_running is a no-op on this platform");
@@ -312,15 +253,11 @@ pub fn ensure_minvmd_running(_minimal_dir: Option<&Path>) -> io::Result<()> {
 
 /// Wait for a shutting-down minvmd to reach a terminal lifecycle state.
 ///
-/// The `Shutdown` RPC is acknowledged when the guest *starts* going down: the
-/// daemon still has to drain its connections and power the VM off, and the
-/// supervisor has to reap the VMM child, before the state file reads `Stopped`.
-/// Returning to the user before then hands the next command a `Running` state
-/// whose VM is already gone — it would connect to a dead bridge socket instead
-/// of spawning a fresh VM (#730).
+/// The `Shutdown` RPC is acknowledged when the guest starts going down, before the state file reads
+/// `Stopped`. Returning earlier would hand the next command a `Running` state whose VM is gone, and
+/// it would connect to a dead bridge socket instead of spawning a fresh VM.
 ///
-/// Reads via `effective_state`, so a supervisor that died without writing
-/// `Stopped` still resolves rather than pinning the wait to its deadline.
+/// Reads via `effective_state`, so a supervisor that died without writing `Stopped` still resolves.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn wait_for_minvmd_stopped(minimal_dir: Option<&Path>) -> io::Result<()> {
     let host_dir = crate::client::resolve_host_dir(minimal_dir, true)?;
@@ -333,9 +270,7 @@ pub fn wait_for_minvmd_stopped(minimal_dir: Option<&Path>) -> io::Result<()> {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            // The hint must name the VM this command was driving: a bare
-            // `minvmd stop` forces the *default* VM down and leaves a named
-            // one wedged.
+            // A bare `minvmd stop` forces the default VM down and leaves a named one wedged.
             let stop_hint = match crate::client::vm_name() {
                 paths::DEFAULT_VM_NAME => "minvmd stop".to_owned(),
                 vm => format!("minvmd --vm {vm} stop"),
@@ -349,11 +284,8 @@ pub fn wait_for_minvmd_stopped(minimal_dir: Option<&Path>) -> io::Result<()> {
     }
 }
 
-/// Wait for the daemon the CLI talks to to finish shutting down. The minvmd
-/// backend has a VM to tear down, and its lifecycle state to observe. A native
-/// minimald has no lifecycle file, so the wait is for its socket to stop
-/// accepting: until then the next command would connect to the departing
-/// daemon instead of starting a fresh one.
+/// Wait for the daemon the CLI talks to to finish shutting down. A native minimald has no
+/// lifecycle file, so the wait is for its socket to stop accepting.
 #[cfg(target_os = "macos")]
 pub fn wait_for_daemon_stopped(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Result<()> {
     let _ = use_minvmd;
@@ -367,17 +299,14 @@ pub fn wait_for_daemon_stopped(use_minvmd: bool, minimal_dir: Option<&Path>) -> 
     }
     let sock = crate::client::resolve_socket_path(minimal_dir, false)
         .map_err(|e| io::Error::other(format!("resolving native minimald socket path: {e}")))?;
-    // A daemon of this build closes its listener as soon as it answers
-    // `Shutdown`; an older one keeps it bound through its connection drain,
-    // so the drain and a margin bound the wait.
+    // A daemon of this build closes its listener as soon as it answers `Shutdown`. An older one
+    // keeps it bound through its connection drain, so the drain and a margin bound the wait.
     wait_for_minimald_unlistening(&sock, minimald_rpc::SHUTDOWN_DEPARTURE_WAIT)
 }
 
-/// Linux native (DM2): wait, bounded by `wait`, until the daemon's socket no
-/// longer accepts a connection ([`minimald_socket_live`] reads it as not
-/// running). The socket is `local-minimald<N>/ssh.sock`, which no minvmd
-/// bridge serves (the two backends own distinct host dirs), so what answers
-/// there is the daemon that was asked to stop.
+/// Wait, bounded by `wait`, until the daemon's socket no longer accepts a connection. The socket
+/// is `local-minimald<N>/ssh.sock`, which no minvmd bridge serves, so what answers there is the
+/// daemon that was asked to stop.
 #[cfg(target_os = "linux")]
 fn wait_for_minimald_unlistening(socket_path: &Path, wait: Duration) -> io::Result<()> {
     let deadline = Instant::now() + wait;
@@ -406,11 +335,8 @@ pub fn wait_for_daemon_stopped(use_minvmd: bool, minimal_dir: Option<&Path>) -> 
 
 /// Ensure the daemon the CLI will talk to is running, spawning it if needed.
 ///
-/// Backend selection:
-/// - macOS: always via minvmd (libkrun/Hypervisor.framework; there is no native
-///   macOS minimald). `use_minvmd`/`minimal_dir` are ignored.
-/// - Linux: native minimald on the host (DM2) by default; the minvmd microVM
-///   (DM1) when `use_minvmd` is set.
+/// macOS always uses minvmd, because there is no native macOS minimald, and ignores the arguments.
+/// Linux uses the native minimald unless `use_minvmd` is set.
 #[cfg(target_os = "macos")]
 pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Result<()> {
     let _ = use_minvmd;
@@ -421,8 +347,7 @@ pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io
 pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Result<()> {
     if use_minvmd {
         return ensure_minvmd_running(minimal_dir).map_err(|error| {
-            // A refusal is not a failed VM start, so the provider note
-            // does not apply to it.
+            // A refusal is not a failed VM start, so the provider note does not apply.
             if !is_state_refusal(&error) && crate::hosts::vm_chosen_by_kvm() {
                 vm_chosen_by_kvm_error(&error)
             } else {
@@ -435,27 +360,16 @@ pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io
     ensure_minimald_running(&sock, minimal_dir)
 }
 
-/// On targets without an auto-spawn backend, this is a no-op.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Result<()> {
     let _ = (use_minvmd, minimal_dir);
     Ok(())
 }
 
-/// Whether the daemon the CLI talks to is currently up — the question
-/// [`ensure_daemon_running`] answers before deciding to spawn, exposed for
-/// callers that must *not* spawn. `min host stop` is the case: without this it can
-/// only discover an already-down daemon by failing to connect to it, which is a
-/// connect error (or, against a stale socket, a timeout) for what is really the
-/// goal state.
+/// Whether the daemon the CLI talks to is currently up, for callers that must not spawn it, such
+/// as `min host stop`. Each backend uses the probe its `ensure_*` counterpart gates its spawn on.
 ///
-/// Backend selection mirrors [`ensure_daemon_running`] exactly, and each backend
-/// uses the same probe its `ensure_*` counterpart gates its spawn on, so the two
-/// cannot disagree about what "running" means.
-///
-/// This is a point-in-time answer, not a lease: the daemon can go down between
-/// the probe and the caller's connect. Callers must still handle a failed
-/// connect — this only keeps the *expected* case off that path.
+/// The answer is a point in time, so a caller must still handle a failed connect.
 #[cfg(target_os = "macos")]
 pub fn is_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Result<bool> {
     let _ = use_minvmd;
@@ -472,23 +386,18 @@ pub fn is_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Re
     Ok(minimald_socket_live(&sock))
 }
 
-/// With no backend to probe, report "running" so the caller falls through to its
-/// connect and surfaces whatever that says — the behaviour before this probe
-/// existed. Claiming "not running" here would silently turn every such call into
-/// a no-op on a platform we cannot actually observe.
+/// With no backend to probe, reports "running" so the caller falls through to its connect.
+/// Reporting "not running" would silently turn every such call into a no-op.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn is_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Result<bool> {
     let _ = (use_minvmd, minimal_dir);
     Ok(true)
 }
 
-/// Whether a minvmd-backed VM is up. Read through `effective_state`, like the
-/// rest of this module: a supervisor that died without writing `Stopped` leaves
-/// `Running` behind, and that is a stopped VM, not a reachable one.
+/// Whether a minvmd-backed VM is up. A supervisor that died without writing `Stopped` leaves
+/// `Running` behind, which `effective_state` reads as stopped.
 ///
-/// `is_active` counts `Stopping` as running: a VM mid-shutdown still holds the
-/// socket, and a `stop` against it should ride out that shutdown rather than
-/// return as though the VM were already down.
+/// `is_active` counts `Stopping` as running, so a `stop` rides out the shutdown.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<bool> {
     let host_dir = crate::client::resolve_host_dir(minimal_dir, true)?;
@@ -496,21 +405,15 @@ fn is_minvmd_running(minimal_dir: Option<&Path>) -> io::Result<bool> {
     Ok(state_dir.effective_state()?.lifecycle.is_active())
 }
 
-/// Linux native (DM2): the daemon is up exactly when its socket accepts a
-/// connection. There is no lifecycle file for this backend — minimald owns the
-/// socket for its whole lifetime, so reachability *is* the liveness signal.
+/// The native daemon is up exactly when its socket accepts a connection.
 ///
-/// Only two failures *prove* nothing is listening: a missing socket file, and a
-/// refused connection (the stale file a killed daemon leaves behind — nothing
-/// unlinks it). Every other connect error — a path over `SUN_LEN`, a directory
-/// we cannot traverse — means we could not tell, and is deliberately reported as
-/// live: the caller then attempts its own connect and surfaces the real error,
-/// instead of this probe converting a broken socket path into a confident (and
-/// wrong) "the daemon is not running".
+/// Only a missing socket file and a refused connection (the stale file a killed daemon leaves
+/// behind) prove nothing is listening. Any other connect error, such as a path over `SUN_LEN` or a
+/// directory that cannot be traversed, reads as live, so the caller's own connect surfaces the real
+/// error.
 ///
-/// The connect never waits. A listener whose accept queue is full would make
-/// a blocking connect wait for room, without a bound; asked without waiting,
-/// it answers would-block, which is a listener and so reads as live.
+/// The connect never waits, because a blocking connect to a listener with a full accept queue waits
+/// without bound. Without waiting it answers would-block, which reads as live.
 #[cfg(target_os = "linux")]
 fn minimald_socket_live(socket_path: &Path) -> bool {
     match connect_without_waiting(socket_path) {
@@ -522,9 +425,8 @@ fn minimald_socket_live(socket_path: &Path) -> bool {
     }
 }
 
-/// One connect to the Unix socket at `socket_path` that returns at once: the
-/// connection, or the error, which is `WouldBlock` when a listener is there
-/// and its accept queue is full.
+/// One connect to the Unix socket at `socket_path` that returns at once. The error is
+/// `WouldBlock` when a listener's accept queue is full.
 #[cfg(target_os = "linux")]
 fn connect_without_waiting(socket_path: &Path) -> io::Result<std::os::fd::OwnedFd> {
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
@@ -541,10 +443,8 @@ fn connect_without_waiting(socket_path: &Path) -> io::Result<std::os::fd::OwnedF
     Ok(fd)
 }
 
-/// Linux native (DM2): if the SSH socket is not already accepting connections,
-/// spawn `minimald run --detach --instance-num 0`. minimald daemonizes itself
-/// (setsid) and only returns once it is listening, so this fail-fasts on a
-/// non-zero exit.
+/// If the SSH socket is not accepting connections, spawn `minimald run --detach --instance-num 0`.
+/// minimald daemonizes itself and returns only once it is listening.
 #[cfg(target_os = "linux")]
 fn ensure_minimald_running(socket_path: &Path, minimal_dir: Option<&Path>) -> io::Result<()> {
     if minimald_socket_live(socket_path) {
@@ -553,10 +453,8 @@ fn ensure_minimald_running(socket_path: &Path, minimal_dir: Option<&Path>) -> io
     }
 
     tracing::info!("spawning native minimald run --detach");
-    // Forward the state-dir override so the spawned daemon binds the same socket
-    // `resolve_socket_path` resolved above; otherwise minimald would default to
-    // `$XDG_STATE_HOME/minimal` and the CLI would later connect to the override
-    // socket and fail. minimald's flag is `--minimal-state-dir`.
+    // Without the override minimald defaults to `$XDG_STATE_HOME/minimal`, and the CLI would
+    // connect to a different socket.
     let mut cmd = Command::new("minimald");
     if let Some(dir) = minimal_dir {
         cmd.arg("--minimal-state-dir").arg(dir);
@@ -616,8 +514,6 @@ mod tests {
         assert_eq!(classify(Lifecycle::Stopping), Decision::WaitForStopping);
     }
 
-    /// A failed/timed-out boot must surface an actionable error: it names the
-    /// daemon, tells the user to retry, and points at `min bug`.
     #[test]
     fn boot_failure_error_is_actionable() {
         let msg = boot_failure_error("timed out after 75s").to_string();
@@ -629,8 +525,6 @@ mod tests {
         assert!(msg.contains("Re-run"), "suggests retrying: {msg}");
     }
 
-    /// D1229: minvmd's report of the proxy's unreadable audit log refusal
-    /// reaches the user whole, with the step that names the flag.
     #[test]
     fn a_vm_the_kvm_default_chose_says_so_when_it_fails() {
         assert_eq!(
@@ -649,9 +543,6 @@ mod tests {
         );
     }
 
-    /// A daemon that refuses a newer box state: min prints the refusal as
-    /// the error, from the VM and from the native minimald alike, with no
-    /// retry advice.
     #[test]
     fn boot_failure_error_for_a_state_refusal() {
         let refusal = format!(
@@ -692,8 +583,6 @@ mod tests {
         assert!(msg.contains("min bug"), "{msg}");
     }
 
-    /// A host without KVM: one period after the VM's text, which ends in
-    /// one, and no retry advice, which cannot help.
     #[test]
     fn boot_failure_without_kvm_has_one_period_and_no_retry() {
         let stderr = "Error: /dev/kvm not found: the KVM kernel module is not loaded or the \
@@ -704,7 +593,6 @@ mod tests {
         assert!(!msg.contains(".."), "{msg}");
         assert!(!msg.contains("Re-run your command"), "{msg}");
         assert!(!msg.contains("Error:"), "one error label: {msg}");
-        // Another failure keeps the retry advice, after one period.
         let msg = boot_failure_error("the VM did not answer.\n").to_string();
         assert_eq!(
             msg,
@@ -714,7 +602,6 @@ mod tests {
         );
     }
 
-    /// The state dir a `--minimal-dir` override resolves to.
     fn state_dir_for(minimal_dir: &std::path::Path) -> StateDir {
         StateDir::new(crate::client::resolve_host_dir(Some(minimal_dir), true).unwrap()).unwrap()
     }
@@ -728,9 +615,8 @@ mod tests {
         wait_for_minvmd_stopped(Some(tmp.path())).expect("a stopped VM needs no waiting");
     }
 
-    /// A supervisor that died without writing `Stopped` leaves `Running` behind
-    /// but drops the alive lock. That is a stopped VM, not one still going down:
-    /// the wait must resolve it, not sit out its deadline.
+    /// A supervisor that died without writing `Stopped` leaves `Running` behind but drops the alive
+    /// lock. The wait must resolve it, not sit out its deadline.
     #[test]
     fn wait_resolves_stale_running_state_from_a_dead_supervisor() {
         let tmp = tempfile::tempdir().unwrap();
@@ -765,9 +651,6 @@ mod tests {
         assert!(!is_daemon_running(true, Some(tmp.path())).unwrap());
     }
 
-    /// The case the probe exists for: a supervisor that died without writing
-    /// `Stopped` leaves `Running` behind. Trusting that would send `stop` at a
-    /// socket nobody serves — the connect error the probe is meant to avoid.
     #[test]
     fn minvmd_is_not_running_on_stale_running_state_from_a_dead_supervisor() {
         let tmp = tempfile::tempdir().unwrap();
@@ -791,8 +674,6 @@ mod tests {
         assert!(is_daemon_running(true, Some(tmp.path())).unwrap());
     }
 
-    /// A VM mid-shutdown still holds the socket, so `stop` should ride out its
-    /// shutdown rather than report it already down.
     #[test]
     fn minvmd_stopping_still_counts_as_running() {
         let tmp = tempfile::tempdir().unwrap();
@@ -824,9 +705,8 @@ mod tests {
         assert!(is_daemon_running(false, Some(tmp.path())).unwrap());
     }
 
-    /// A crashed minimald leaves its socket file behind — std's `UnixListener`
-    /// does not unlink on drop, and neither does a SIGKILL. The file existing is
-    /// therefore not liveness; only a connect that is answered is.
+    /// A crashed minimald leaves its socket file behind, because `UnixListener` does not unlink on
+    /// drop and neither does SIGKILL.
     #[cfg(target_os = "linux")]
     #[test]
     fn native_minimald_is_not_running_when_the_socket_file_is_stale() {
@@ -841,11 +721,8 @@ mod tests {
         assert!(!is_daemon_running(false, Some(tmp.path())).unwrap());
     }
 
-    /// A connect error that is not "refused" or "missing" leaves liveness
-    /// unknown, and unknown must not read as "not running": that would report a
-    /// clean stop for a socket path no daemon could ever bind, hiding the real
-    /// error the caller's own connect is about to give. A path past `SUN_LEN` is
-    /// the reachable case (a long `--minimal-dir`).
+    /// A path past `SUN_LEN` (a long `--minimal-dir`) leaves liveness unknown, which must not read
+    /// as "not running".
     #[cfg(target_os = "linux")]
     #[test]
     fn native_minimald_unknown_liveness_defers_to_the_callers_connect() {
@@ -864,8 +741,6 @@ mod tests {
         assert!(is_daemon_running(false, Some(&long)).unwrap());
     }
 
-    /// `min host stop` against a native daemon returns only once its socket stops
-    /// accepting: the wait ends when the listener closes, not before.
     #[cfg(target_os = "linux")]
     #[test]
     fn native_stop_waits_until_the_socket_stops_accepting() {
@@ -892,8 +767,6 @@ mod tests {
         );
     }
 
-    /// A socket that nothing listens on (the file a stopped daemon leaves) is
-    /// a stopped daemon at once.
     #[cfg(target_os = "linux")]
     #[test]
     fn native_stop_wait_returns_at_once_on_a_refusing_socket() {
@@ -905,8 +778,6 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
-    /// A socket that keeps accepting is a daemon that did not stop: the wait
-    /// gives up at its bound and says so.
     #[cfg(target_os = "linux")]
     #[test]
     fn native_stop_wait_is_bounded_and_reports_a_daemon_still_listening() {
@@ -928,17 +799,13 @@ mod tests {
         );
     }
 
-    /// The probe never waits for room in a listener's accept queue. A full
-    /// queue is a listener: it reads as live at once, and the bounded wait
-    /// still ends at its bound. A blocking connect would wait there for as
-    /// long as the daemon accepted nothing.
+    /// A full accept queue reads as live at once, where a blocking connect would wait.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_liveness_probe_does_not_wait_on_a_full_accept_queue() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("ssh.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        // Shrink the accept queue so a couple of connects fill it.
         nix::sys::socket::listen(
             &listener,
             nix::sys::socket::Backlog::new(0).expect("a zero backlog"),
@@ -956,8 +823,7 @@ mod tests {
             }
         }
 
-        // A probe that waited for room would not come back: it is asked on
-        // a thread, and the answer is waited for with a bound.
+        // A probe that waited would not come back, so it runs on a thread with a bounded wait.
         let (answer, answered) = std::sync::mpsc::channel();
         let probed = sock.clone();
         std::thread::spawn(move || {
