@@ -348,11 +348,11 @@ pub struct SwitchRelay {
     switch_to_tap: JoinHandle<io::Result<()>>,
     reset_writer: Option<JoinHandle<io::Result<()>>>,
     box_reset_writer: Option<JoinHandle<io::Result<()>>>,
-    /// The session gate whose records this relay ends. Dropping the relay is
+    /// The box gate whose records this relay ends. Dropping the relay is
     /// the session's stop, and a reply-flow record is an admission the box's
     /// own ingress earned (NET-040's answer half) — so it must not outlive
     /// the relay that delivered the flow's opening packet: whatever the box
-    /// still owes after its session stops is new traffic its own egress
+    /// still owes after its box stops is new traffic its own egress
     /// rules decide. The gate is shared, not owned: [`BoxGate`]'s other
     /// holders — the [`LIVE_GATES`] table, a harness — outlive the relay, and
     /// the clear is what makes the records end with the stop rather than
@@ -617,7 +617,7 @@ async fn connect_switch_vsock(cid: u32, port: u32) -> io::Result<tokio_vsock::Vs
 
 /// The node's DNS layer on the daemon's own relay (NET-003, NET-136): the
 /// same DNS gate a box's relay carries, built for the guest's root namespace
-/// — no session policy, so it declares no names and pins nothing, keyed to
+/// — no box policy, so it declares no names and pins nothing, keyed to
 /// the switch's resolver at the gateway and to the daemon's own address as
 /// the source its frames carry. What it does on this relay is the egress
 /// leg's half of the gate: an AAAA, HTTPS or SVCB lookup to the resolver is
@@ -657,7 +657,7 @@ fn infrastructure_deny_set(subnet: SwitchSubnet) -> egress::InfrastructureDenySe
 /// ([`node_dns_layer`]): ungated like every daemon relay — the daemon is not
 /// a box, and its frames, and those of the host-address boxes sharing its
 /// namespace, are decided by the guest's table and the host-side gate, not
-/// a session's rules — while the namespace's lookups to the switch's
+/// a box's rules — while the namespace's lookups to the switch's
 /// resolver ride the node's DNS layer on their way out (NET-003). The
 /// guest's root egress attaches through it ([`attach_node_to_switch_vsock`]).
 pub(crate) fn spawn_node_relay<R, W>(
@@ -728,7 +728,7 @@ where
 
 /// [`spawn_relay`], with the node's DNS layer the daemon's own relay carries
 /// ([`spawn_node_relay`]); `None` for every other relay, whose DNS gate, if
-/// any, is its session gate's own. `announce` is [`spawn_relay`]'s — whether
+/// any, is its box gate's own. `announce` is [`spawn_relay`]'s — whether
 /// the relay's first frame is the lease announcement.
 #[allow(clippy::too_many_arguments)]
 fn spawn_relay_with<R, W>(
@@ -765,12 +765,12 @@ where
     // rate limiter, whose keys keep every rule's line independent. Its reset
     // channels' receiving halves leave the gate here — once, whoever else
     // already holds a clone: one toward the switch, one toward the box. The
-    // relay handle holds the gate too, so the relay's end — the session's
+    // relay handle holds the gate too, so the relay's end — the box's
     // stop — can end the box's inbound-flow records with it (NET-040's answer
     // half).
     let resets_rx = gate.as_ref().and_then(|gate| gate.take_resets());
     let box_resets_rx = gate.as_ref().and_then(|gate| gate.take_box_resets());
-    // NET-073: a session relay publishes its gate under its lease, so a
+    // NET-073: a box relay publishes its gate under its lease, so a
     // sibling's relay can consult the box's own egress rules at connect time.
     // The daemon's own relay (`gate` is `None`) is not a box and publishes
     // nothing.
@@ -888,7 +888,7 @@ async fn write_box_resets(
 /// tap → switch: read a raw Ethernet frame, reject it if its source is not the
 /// lease the relay was attached with (NET-084 — the daemon's own relay
 /// included), notice frames to the deprecated literal host address (NET-004),
-/// apply the session's egress verdict to what remains (NET-062 —
+/// apply the box's egress verdict to what remains (NET-062 —
 /// dropped frames never reach the switch and are not answered, save the one
 /// drop a DNS pin lifts, NET-066), answer the box's own AAAA/HTTPS/SVCB
 /// lookups (NET-136), record the outbound UDP flow of every datagram this leg
@@ -947,7 +947,7 @@ where
         // address resolution either. A rejected frame is simply
         // not written on — a drop is not a reset — and opens no conntrack
         // window (the record below only sees frames past this check); the
-        // rejection says so once per lease per minute, naming the session,
+        // rejection says so once per lease per minute, naming the box,
         // the lease and the source the frame carried.
         let summary = egress::summarize(&buf[..n]);
         if let Some(reason) = egress::foreign_source(&summary, reject.lease.octets()) {
@@ -1272,7 +1272,7 @@ fn is_legacy_host_literal(frame: &[u8], alias: Ipv4Addr) -> bool {
         && frame[30..34] == alias.octets()
 }
 
-/// Emits NET-004's deprecation notice on the egress relay leg: when a session
+/// Emits NET-004's deprecation notice on the egress relay leg: when a box
 /// box sends frames to the documented literal host address, the relay says
 /// so — rate-limited, naming the box and [`HOST_MIN_INTERNAL`].
 struct LegacyHostNotice {
@@ -1288,7 +1288,7 @@ struct LegacyHostNotice {
     /// spelling of it ([`SwitchSubnet::documented_host_literal`]). `None` when
     /// the literal is the switch's own alias, or the switch does not map it.
     switch_alias: Option<Ipv4Addr>,
-    /// The session gate's limiter, shared so one relay keeps one clock: its
+    /// The box gate's limiter, shared so one relay keeps one clock: its
     /// keys keep the notice's line independent of any policy warning's (the
     /// notice logs under its own rule key).
     limiter: Arc<PolicyWarnLimiter>,
@@ -1351,15 +1351,15 @@ impl LegacyHostNotice {
 /// NET-084's rejection notice on the egress relay leg: when a relay's tap
 /// emits a frame whose source is not the lease the relay was attached with,
 /// the relay rejects it — the frame never reaches the switch — and says so,
-/// once per lease per minute, naming the session, the lease, and the source
+/// once per lease per minute, naming the box, the lease, and the source
 /// the rejected frame carried.
 struct ForeignSourceReject {
     /// The lease the relay was attached with: the one source address its
     /// frames may carry, and what the rejection line names as the lease.
     lease: Ipv4Addr,
     /// The relay's identity in the log — the gate's label (the box's lease,
-    /// for a session relay) or the lease itself for the daemon's own relay,
-    /// which is not a session.
+    /// for a box relay) or the lease itself for the daemon's own relay,
+    /// which is not a box.
     label: String,
     /// The limiter shared with the relay's other warns: the gate's when there
     /// is one, so every rule's line on one relay keeps its own interval; a
@@ -1413,7 +1413,7 @@ impl ForeignSourceReject {
 ///
 /// The connect-time half of the box-zone conjunction asks, for a bare SYN
 /// arriving at a box's relay, who the *source* is and what the source's own
-/// egress rules say — which only the source's own relay knows. Each session
+/// egress rules say — which only the source's own relay knows. Each box
 /// relay publishes its gate here at spawn ([`register_live_gate`]); a target's
 /// relay looks the source up through [`live_gate`]. Membership is the
 /// sibling-box classification itself: only session relays register, so the
@@ -1436,7 +1436,7 @@ static LIVE_GATES: LazyLock<Mutex<HashMap<Ipv4Addr, Weak<BoxGate>>>> =
 /// [`UdpConntrack`] bound, sized for the same burst-of-attach picture.
 const LIVE_GATES_SWEEP_AT: usize = 4096;
 
-/// Publishes a session relay's gate under its lease in [`LIVE_GATES`], sweeping
+/// Publishes a box relay's gate under its lease in [`LIVE_GATES`], sweeping
 /// dead entries first when the table is at its threshold.
 fn register_live_gate(lease: Ipv4Addr, gate: &Arc<BoxGate>) {
     let mut gates = LIVE_GATES.lock().expect("live gate table poisoned");
@@ -1446,7 +1446,7 @@ fn register_live_gate(lease: Ipv4Addr, gate: &Arc<BoxGate>) {
     gates.insert(lease, Arc::downgrade(gate));
 }
 
-/// Publishes `gate` under `lease` the way a session relay's spawn does, for
+/// Publishes `gate` under `lease` the way a box relay's spawn does, for
 /// the tests that drive a box with no relay behind it: the runtime expose
 /// finds the box's gate through [`live_gate`], as it does in production.
 #[cfg(test)]
@@ -1523,7 +1523,7 @@ pub(super) fn address_referenced(addr: Ipv4Addr) -> bool {
 }
 
 /// A PTask's compiled network policy, applied at the relay bridge — gvproxy
-/// v0.8.9 enforces nothing per client, so both directions of the session's
+/// v0.8.9 enforces nothing per client, so both directions of the box's
 /// traffic are decided here:
 ///
 /// - **Egress** (`tap → switch`) — every frame is decided by the pure verdict
@@ -1537,8 +1537,8 @@ pub(super) fn address_referenced(addr: Ipv4Addr) -> bool {
 ///   its window (NET-066) — and the box's AAAA, HTTPS and SVCB lookups
 ///   toward the switch's resolver are answered NODATA here, never written
 ///   on (NET-136).
-/// - **Ingress** (`switch → tap`, UC6 / finding #2) — session↔session (and
-///   daemon→session) traffic is subject to the *target* PTask's ingress
+/// - **Ingress** (`switch → tap`, UC6 / finding #2) — box↔box (and
+///   daemon→box) traffic is subject to the *target* PTask's ingress
 ///   policy:
 ///   - **TCP** — a stateless SYN gate: a new inbound connection (a bare SYN)
 ///     to a port the target did not declare is dropped; established/return
@@ -1557,7 +1557,7 @@ pub(super) fn address_referenced(addr: Ipv4Addr) -> bool {
 pub struct BoxGate {
     /// TCP destination ports the target accepts new inbound connections on — the
     /// *internal* ports of its TCP `port_mappings` (what the sandbox listens on,
-    /// and what both a peer session and the host-publish forwarder dial). An empty
+    /// and what both a peer box and the host-publish forwarder dial). An empty
     /// set denies every inbound SYN (the own-IP default-block posture).
     allowed: HashSet<u16>,
     /// TCP ports the box's *processes* published by listening on them
@@ -1981,7 +1981,7 @@ fn steered_hosts(policy: &boxes::BoxPolicy) -> Vec<&str> {
 }
 
 impl BoxGate {
-    /// Builds a gate from a session's whole policy: the declared internal ports
+    /// Builds a gate from a box's whole policy: the declared internal ports
     /// per transport (TCP and UDP separately) drive the inbound half, the
     /// compiled egress rules the outbound half, and `subnet` names the switch
     /// the relay is attached to — whose gateway is the resolver the egress
@@ -3268,9 +3268,9 @@ impl BoxGate {
     }
 
     /// Ends the box's inbound-flow records — the one line ingress revocation
-    /// and session stop both reduce to (NET-040's answer half): a record is
+    /// and box stop both reduce to (NET-040's answer half): a record is
     /// an admission the box's own ingress earned, so it goes with the
-    /// ingress that earned it and with the session that published the port.
+    /// ingress that earned it and with the box that published the port.
     /// The at-cap counter is the box's history and stays.
     pub fn end_inbound_flows(&self) {
         self.flows.clear();
@@ -3330,7 +3330,7 @@ fn reply_tuple(pkt: &L4Packet) -> egress::FlowTuple {
     )
 }
 
-/// The session's half of the reply-flow record (NET-040's answer half): the
+/// The box's half of the reply-flow record (NET-040's answer half): the
 /// per-box table of inbound flows the ingress leg delivered, held behind one
 /// mutex both legs share — the ingress leg records, the egress leg looks a
 /// reply up — with the two one-shot flags the observability lines read.
@@ -3466,9 +3466,9 @@ impl ReplyFlowGate {
 impl Drop for BoxGate {
     /// The gate's teardown flush: every count its audit still holds unsaid is
     /// said now, in the one audit format, because nothing after the gate
-    /// exists to carry one — a count the session's last window was still
+    /// exists to carry one — a count the box's last window was still
     /// holding would otherwise be the audit's one silent loss, dropped with
-    /// the gate that counted it. The last handle going away is the session's
+    /// the gate that counted it. The last handle going away is the box's
     /// own end: both relay legs are done with the gate, and the live-gate
     /// table holds it only weakly.
     fn drop(&mut self) {
@@ -3547,20 +3547,20 @@ pub fn declared_request_ports(policy: Option<&boxes::BoxPolicy>) -> BTreeSet<u16
         .unwrap_or_default()
 }
 
-/// The compiled egress rules a session's own outbound frames are decided by
+/// The compiled egress rules a box's own outbound frames are decided by
 /// on the relay ([`BoxGate::egress`]), keyed to `subnet`'s resolver — the
 /// same compilation for the hostname proxy's caller check (NET-070), so a
-/// session's egress declaration cannot mean one thing on the switch and
+/// box's egress declaration cannot mean one thing on the switch and
 /// another through the proxy (NET-071). `lease` is the box's address on that
 /// switch, compiled into the rules as the one source its frames may carry
 /// (NET-084). The Box Egress Proxy's address on `subnet` is compiled in for
-/// every session, lane or no lane (NET-134): a session that declared a
+/// every box, lane or no lane (NET-134): a box that declared a
 /// credentialed upstream carries its lane with it, so the relay — the first
 /// leg a box's frame must clear, before it ever reaches the shared switch —
 /// admits the proxy's listener beside the rules exactly as the host-side gate
 /// on the far side does, and a deny-all box that declared the lane reaches
 /// the proxy's acceptor while the same rules hold everything else, the
-/// listener's port and protocol included; a session that declared none
+/// listener's port and protocol included; a box that declared none
 /// carries the address alone, so the relay drops every frame to it ahead of
 /// the rules, the listener's own triple included — the address is
 /// infrastructure no egress rule opens, the lane alone admits the listener,
@@ -3761,7 +3761,7 @@ pub enum ProxiedRequest {
 
 /// Why a proxied request was refused: which declaration was violated, under
 /// which rule, and the other side's address — the facts a proxied refusal's
-/// warn line carries beside the proxy's own (host, session, port).
+/// warn line carries beside the proxy's own (host, box, port).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// The relay's rule name for this refusal (R2.7's `rule_matched`): an
@@ -3778,7 +3778,7 @@ pub struct Refusal {
 }
 
 /// Decides one proxied request (NET-069, NET-070, NET-071). `caller` is the
-/// live session the request's peer address names — `None` when it names no
+/// live box the request's peer address names — `None` when it names no
 /// live box, which is what a host-side client (the developer's browser, the
 /// daemon's own lanes) is: no box's egress declaration to honour, so only the
 /// target's ingress half decides. `route` is the target the request resolved
@@ -4404,7 +4404,7 @@ where
         }
         // Inbound ingress gate (finding #2): drop a new TCP connection or an
         // unsolicited UDP datagram to a port the target PTask did not declare, so a
-        // peer session or the daemon tap cannot reach undeclared listeners on the
+        // peer box or the daemon tap cannot reach undeclared listeners on the
         // shared switch. Replies to the PTask's own egress pass (TCP: ACK set; UDP:
         // matched by the conntrack).
         //
@@ -4539,7 +4539,7 @@ async fn write_tap_frame(tap: &Arc<AsyncFd<std::fs::File>>, frame: &[u8]) -> io:
 #[cfg(test)]
 pub(crate) mod tests {
     // `pub(crate)`: `net::dns_gate`'s tests drive the same relay harness —
-    // its sessions stand in front of the same relay legs this module proves —
+    // its boxes stand in front of the same relay legs this module proves —
     // so the harness items below are shared rather than copied.
     use super::*;
 
@@ -4929,7 +4929,7 @@ pub(crate) mod tests {
         assert!(!gate.allowed.contains(&18080)); // external port is not the listener
         assert!(gate.udp_allowed.contains(&53)); // UDP internal port
         assert!(!gate.udp_allowed.contains(&80)); // the TCP mapping is not a UDP port
-        // A no-ingress own-IP session denies every new inbound connection/datagram.
+        // A no-ingress own-IP box denies every new inbound connection/datagram.
         let empty = BoxGate::for_box(
             "x".into(),
             Ipv4Addr::new(100, 64, 0, 9),
@@ -5123,7 +5123,7 @@ pub(crate) mod tests {
         pub(crate) box_end: std::fs::File,
         /// The gvproxy side of the duplex: the relay's framed output.
         pub(crate) switch: tokio::io::DuplexStream,
-        /// The session gate the relay decides by — the same gate the relay
+        /// The box gate the relay decides by — the same gate the relay
         /// holds, not a copy: the reply-flow proofs read the records the
         /// ingress leg holds and the counter the cap keeps, through the
         /// table the legs themselves decide by.
@@ -8920,7 +8920,7 @@ pub(crate) mod tests {
     /// the switch — an IPv4 frame sent from another box's address, or an ARP
     /// frame announcing one as its sender protocol address, whatever
     /// protocol type the ARP claims — and the
-    /// rejection says so, once per lease per minute, naming the session, the
+    /// rejection says so, once per lease per minute, naming the box, the
     /// lease and the source the frame carried. Frames from the lease itself
     /// are untouched, and a rejected frame opens no conntrack window (its
     /// "reply" is unsolicited inbound and is refused too).
@@ -8978,7 +8978,7 @@ pub(crate) mod tests {
              reached the switch"
         );
 
-        // The rejection line names the session, the lease and the source,
+        // The rejection line names the box, the lease and the source,
         // and is rate-limited: a flood of spoofed frames says one line.
         for _ in 0..3 {
             harness.box_end.write_all(&spoofed).unwrap();
@@ -9520,7 +9520,7 @@ pub(crate) mod tests {
 
     /// A reply-flow record ends four ways, and only those: at the box's FIN
     /// or an RST from either end of its own conversation, at its window's
-    /// edge, and at revocation — where session stop lands too, ending the
+    /// edge, and at revocation — where box stop lands too, ending the
     /// records with the relay. The client's FIN is a half-close and ends
     /// nothing (`reply_record_survives_the_client_half_close`).
     #[tokio::test]
@@ -9608,7 +9608,7 @@ pub(crate) mod tests {
             .expect("the switch side stays open");
         assert_eq!(next, sentinel, "a revoked ingress admits no reply");
 
-        // Session stop ends the records with the relay: the gate outlives
+        // Box stop ends the records with the relay: the gate outlives
         // it — a harness holds it here — and the records do not.
         deliver_inbound(&mut harness, &syn).await;
         assert_delivered(&mut harness, &syn).await;

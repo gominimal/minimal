@@ -31,15 +31,15 @@ pub(super) enum Message {
     /// reply with it; `Unchecked` with what failed when neither can be
     /// computed.
     GetAtRisk(oneshot::Sender<minimald_rpc::SessionDeltaResponse>),
-    /// Build a command that runs `program` inside this session's sandbox, for
+    /// Build a command that runs `program` inside this box's sandbox, for
     /// the caller to give stdio to and spawn. The host builds it because only
-    /// the host can: it holds the session process (whose namespaces are joined)
-    /// and the guard (which knows the session's current environment).
+    /// the host can: it holds the box process (whose namespaces are joined)
+    /// and the guard (which knows the box's current environment).
     CommandInBox {
         program: std::ffi::OsString,
         args: Vec<std::ffi::OsString>,
-        /// Layered over the session's own variables, replacing on a
-        /// shared key. Empty for callers that want the session
+        /// Layered over the box's own variables, replacing on a
+        /// shared key. Empty for callers that want the box
         /// environment verbatim.
         extra_env: std::collections::BTreeMap<String, String>,
         reply: oneshot::Sender<Result<std::process::Command, crate::nsenter::NsenterError>>,
@@ -69,7 +69,7 @@ pub(super) enum Message {
     /// Test-only: shorten this host's stall bound ([`OUTPUT_STALL_TIMEOUT`])
     /// so a test can prove in milliseconds what the real bound would take the
     /// full 30 s to decide. The bound lives on the host, not the binding, so
-    /// a test whose host was built inside a session reaches it through its
+    /// a test whose host was built inside a box reaches it through its
     /// [`HostHandle`].
     #[cfg(test)]
     SetOutputStallTimeout(std::time::Duration),
@@ -418,8 +418,8 @@ impl HostHandle {
         !self.sender.is_closed()
     }
 
-    /// Builds a command that runs `program` inside this session's sandbox,
-    /// joining the namespaces of the running session process.
+    /// Builds a command that runs `program` inside this box's sandbox,
+    /// joining the namespaces of the running box process.
     ///
     /// The returned command has no stdio configured: that belongs to whoever is
     /// wiring it up (an SSH exec channel pipes all three, an interactive
@@ -427,7 +427,7 @@ impl HostHandle {
     ///
     /// # Errors
     ///
-    /// The session process having exited, its namespaces being unreadable, or
+    /// The box process having exited, its namespaces being unreadable, or
     /// the host having stopped between this call and its reply.
     pub async fn command_in_box<I, S>(
         &self,
@@ -443,12 +443,12 @@ impl HostHandle {
     }
 
     /// [`Self::command_in_box`], with `extra_env` layered over the
-    /// session's own variables.
+    /// box's own variables.
     ///
     /// Separate rather than an extra parameter on the common form
     /// because [`crate::nsenter::Injection::with_env`] *replaces* the
     /// environment outright — merging has to happen host-side, where
-    /// the session's variables live, and every caller that doesn't need
+    /// the box's variables live, and every caller that doesn't need
     /// it should keep saying so by not passing anything.
     pub async fn command_in_box_env<I, S>(
         &self,
@@ -538,7 +538,7 @@ impl HostHandle {
         recv.await.unwrap_or(EntrypointIoTake::HostGone)
     }
 
-    /// Returns what a destroy of the session's workspace would lose: the
+    /// Returns what a destroy of the box's workspace would lose: the
     /// VCS-exact at-risk report when the workspace is a git repository, the
     /// changed-since-activation rows otherwise, and `Unavailable` when
     /// neither can be computed or the host is gone (a dead host reads as
@@ -625,7 +625,7 @@ pub struct HostAttrs {
     /// When the last byte was sent to the process from a binding.
     pub(crate) stdin_last: Option<SystemTime>,
 
-    /// The launch's own placement outcome for this session's host-address
+    /// The launch's own placement outcome for this box's host-address
     /// box (NET-079, design §7.2's "declared and enforced" attribute):
     /// `PerBox` when the launch placed the box in a classifier leaf of its
     /// own, `None` when the box ran with the host's address and no leaf —

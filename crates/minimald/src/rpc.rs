@@ -152,7 +152,7 @@ async fn serve_list_sessions(
             // refuses shows nothing here exactly as its launch refused it.
             // A record that fails to read degrades to `None`: nothing said
             // is the same silence the other surfaces read as "not a
-            // host-address session", so one unreadable record fails no
+            // host-address box", so one unreadable record fails no
             // listing.
             let ids: Vec<BoxId> = infos.iter().map(|i| i.id).collect();
             let (enforcement, facts): (Vec<_>, Vec<_>) =
@@ -430,7 +430,7 @@ pub(crate) fn session_record_response(record: Option<boxes::Record>) -> GetSessi
 
 /// Stand-in for `box_name` on the lifecycle records when the session
 /// carries no user-assigned name. `BoxConfig::name` is `None` for an
-/// anonymous session, and an absent field reads like a logging bug.
+/// anonymous box, and an absent field reads like a logging bug.
 pub(crate) const ANONYMOUS_SESSION: &str = "<anonymous>";
 
 /// The egress rule counts a session config parses to, one per egress field.
@@ -479,7 +479,7 @@ async fn serve_create_session(
             // The version gate, made by the RPC the activation path was
             // already sending rather than by a `GetVersion` ahead of it
             // (#1251). Checked here, before the manager allocates anything,
-            // because the failure this closes is precisely a session that
+            // because the failure this closes is precisely a box that
             // exists and then gets torn down by its own caller's cleanup:
             // refusing after `create_session` would reproduce it.
             if let Some(asserted) = req.must_match_version.as_deref()
@@ -589,7 +589,7 @@ async fn serve_create_session(
                              the reply names it"
                         );
                     }
-                    // Tag the session to this connection so it is reaped if
+                    // Tag the box to this connection so it is reaped if
                     // the client drops before finalizing it (e.g. Ctrl-C at
                     // the gating prompt) — see [`ConnectionHandle`] and the
                     // teardown reap in `server.rs`.
@@ -793,7 +793,7 @@ fn unenrolled_refusal_reply(refusal: &boxes::core::bep::ActivationRefused) -> Cr
 /// daemon-owned launch record — written only by the box's own launch, on
 /// the record's `host_ip_enforcement` field, never an attr — and displayed
 /// as that record lowered by the host's current fact, so the key is
-/// removed whatever the session's network mode, and whatever value it
+/// removed whatever the box's network mode, and whatever value it
 /// carries.
 const HOST_IP_ENFORCEMENT_ATTR: &str = "host_ip_enforcement";
 
@@ -845,7 +845,7 @@ fn refuse_unhanded_vm_box(
 /// host's cgroup tree decides, and the box declares egress at all. In the
 /// guest the start-up line and each launch's own record already say the
 /// interim's state, and a guest's causes name its image's builder rather
-/// than anything the person starting a session could run; an own-address
+/// than anything the person starting a box could run; an own-address
 /// box's verdict is decided on address leases, so there is no per-box state
 /// to advise about; and a box that declared nothing asked for no enforcement,
 /// so there is nothing to tell it the host cannot enforce — the host fact
@@ -1329,13 +1329,13 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// `ConfigureLoadout`: composes a created session's loadout from the
+/// `ConfigureLoadout`: composes a created box's loadout from the
 /// project config in its workspace plus the client's contribution.
-/// Resolves the session's live actor and routes the contribution to it;
+/// Resolves the box's live actor and routes the contribution to it;
 /// the actor composes and either promotes its record `Pending → Active`
 /// (`Ready`) or parks awaiting a verdict (`Pending`).
 ///
-/// A compose failure leaves the session alive and unconfigured, so it
+/// A compose failure leaves the box alive and unconfigured, so it
 /// surfaces as an `Errorable::Err` the client can act on (fix the project
 /// and retry, or abort) rather than a transport failure. An unknown id —
 /// including an actor that died between resolve and delivery — is a
@@ -1410,7 +1410,7 @@ async fn serve_prepare_build_boxes(
 }
 
 /// `SubmitVerdict`: the client's per-item decisions for a `Pending`
-/// session. Resolves the session's live actor and routes the verdict
+/// box. Resolves the box's live actor and routes the verdict
 /// to it; the actor runs `resume_from_verdict` and promotes its
 /// record `Pending → Active`. Replies with `Errorable::Ok(BoxStep)`
 /// where the `BoxStep` is `Active { id }` on success or
@@ -1450,7 +1450,7 @@ async fn serve_submit_verdict(
 /// `Active`. Gated on the patches-ready marker being present
 /// under `<workspace>/patches/`; a missing marker (client crashed
 /// mid-upload, or skipped the patches upload entirely) surfaces
-/// as `Errorable::Err`. Idempotent on already-Active sessions.
+/// as `Errorable::Err`. Idempotent on already-Active boxes.
 async fn serve_finalize_session(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2154,7 +2154,7 @@ async fn serve_shutdown(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
             let mngr = s.box_manager().await;
             Ok(match mngr.shutdown(req.force).await {
                 Ok(()) => {
-                    // With the sessions drained, run the clean-stop steps in
+                    // With the boxes drained, run the clean-stop steps in
                     // their fixed order (see [`clean_stop_steps`]): every fd
                     // the daemon holds write-open under the state volume is
                     // closed before the quiesce, so a caller-driven VMM
@@ -2350,7 +2350,7 @@ async fn serve_get_session_policy(
                     error: "no session found".to_string(),
                 }),
                 // R2.6: return the policy configured at launch from the live
-                // session record, not a hardcoded default.
+                // box record, not a hardcoded default.
                 Some(record) => Ok(Errorable::Ok(record.policy)),
             }
         })
@@ -2618,7 +2618,7 @@ async fn serve_get_session_runtime_facts(
 /// with the loadout or project that declared it.
 ///
 /// Read from the persisted composition snapshot, so it answers for a
-/// session with no running host and survives a daemon restart. A session
+/// box with no running host and survives a daemon restart. A box
 /// whose snapshot is missing (activated before snapshots existed, or
 /// reaped mid-write) reports an empty list rather than failing: "no
 /// hooks recorded" is the honest answer, and there is nothing to run.
@@ -2633,8 +2633,8 @@ async fn serve_get_session_hooks(
                 minimald_rpc::GetSessionHooksRequest::Id(id) => BoxKeyPredicate::Id(id),
                 minimald_rpc::GetSessionHooksRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
-            // The record first, only to tell "no such session" from "a
-            // session with nothing recorded" — both of which the
+            // The record first, only to tell "no such box" from "a
+            // box with nothing recorded" — both of which the
             // composition read answers with `None`.
             if mngr
                 .get_record(predicate.clone())
@@ -2647,8 +2647,8 @@ async fn serve_get_session_hooks(
                 });
             }
             // Read-only: `get_composition` goes to the store rather than
-            // the actor, so listing a stopped session's hooks does not
-            // start it. Reporting on a session is not a reason to run one.
+            // the actor, so listing a stopped box's hooks does not
+            // start it. Reporting on a box is not a reason to run one.
             let composition = mngr
                 .get_composition(predicate)
                 .await
@@ -2691,7 +2691,7 @@ async fn serve_session_delta(
 /// `GetSessionScreen` (`min dash` Preview section): a read-only snapshot of the
 /// session's terminal screen. Unlike attach, this mints nothing and resizes
 /// nothing — a session with no live host answers with an error the TUI
-/// renders as "session not active".
+/// renders as "box not active".
 async fn serve_get_session_screen(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -3137,7 +3137,7 @@ pub(crate) const STREAM_WORKSPACE_HOOK_SCRIPTS: &str =
 /// Marker file the hook-script unpacker drops after a successful
 /// atomic swap. `FinalizeSession` requires it before promoting a
 /// session whose composition declares external hook scripts, so a
-/// client that skipped the upload can't leave an `Active` session
+/// client that skipped the upload can't leave an `Active` box
 /// whose hooks reference files that were never staged.
 pub(crate) const HOOKS_READY_MARKER: &str = ".hooks_ready";
 
@@ -3338,9 +3338,9 @@ pub(crate) struct WorkspaceUploadInFlight(Option<crate::box_actor::BoxHandle>);
 
 impl WorkspaceUploadInFlight {
     /// Marks the upload in flight. Refused, marking nothing, when the
-    /// session is no longer unconfigured: an upload belongs to the create
+    /// box is no longer unconfigured: an upload belongs to the create
     /// flow, ahead of the configure, and one into a composed or configured
-    /// session's tree is not part of it.
+    /// box's tree is not part of it.
     pub(crate) async fn begin(handle: crate::box_actor::BoxHandle) -> Result<Self, String> {
         handle
             .set_workspace_upload_in_flight(true)
@@ -3386,7 +3386,7 @@ async fn unpack_workspace_files(
     let (box_handle, paths) = upload_box_handle(s, config).await?;
     // Emitted once the upload has a destination and before a single byte is
     // pulled, so a transfer that wedges mid-stream still leaves a record
-    // saying which session it was for. Its pair is the complete/failed
+    // saying which box it was for. Its pair is the complete/failed
     // record in the caller.
     tracing::info!("workspace upload started");
 
@@ -3415,8 +3415,8 @@ async fn unpack_workspace_files(
         .build()
         .unpack(paths.working.as_utf8_path())
         .await;
-    // The unpack error wins when both fail: a session destroyed mid-upload
-    // fails the clear too, and "session is gone" would hide why the
+    // The unpack error wins when both fail: a box destroyed mid-upload
+    // fails the clear too, and "box is gone" would hide why the
     // unpack stopped.
     let cleared = upload.finish().await;
     unpacked.map_err(|e| format!("unpack failed: {e}"))?;
@@ -3465,7 +3465,7 @@ struct UnpackTarget {
     /// failure, not against legitimate volume.
     max_entry_bytes: u64,
     /// Serializes the swap against another upload on the same stream
-    /// and session.
+    /// and box.
     lock: Arc<tokio::sync::Mutex<()>>,
     /// Noun for error messages — "patch", "hook script".
     label: &'static str,
@@ -3486,9 +3486,9 @@ struct UnpackTarget {
 ///
 /// Each entry's **permission bits** are reproduced on disk, masked to
 /// the standard nine. That is what carries a patched script's exec bit
-/// and a patched secret's `0600` into the session; ownership is not
+/// and a patched secret's `0600` into the box; ownership is not
 /// carried at all — every file here belongs to the daemon, and the
-/// sandbox's user namespace maps that to the session user.
+/// sandbox's user namespace maps that to the box user.
 ///
 /// On success, drops `target.marker` under `target.dir`. The write
 /// order matters: the marker only appears once every entry is on disk,
@@ -3507,7 +3507,7 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     } = target;
 
     // Per-upload unique staging path so two concurrent uploads for
-    // the same session never share a staging tree. The nanosecond
+    // the same box never share a staging tree. The nanosecond
     // clock is fine as a discriminator — the swap lock below
     // serializes the install, so we don't need a strong guarantee
     // against collisions, only against name reuse across the two
@@ -3769,7 +3769,7 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     loop_result?;
 
     // Serialize the swap + marker-write against any other in-flight
-    // upload on this stream for this session. Two concurrent uploads
+    // upload on this stream for this box. Two concurrent uploads
     // would otherwise race on the live dir — one's `RENAME_EXCHANGE`
     // could observe an unexpected mid-swap state, or the marker could
     // get written pointing at the wrong upload's contents. The staging

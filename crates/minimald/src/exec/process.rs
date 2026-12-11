@@ -913,7 +913,7 @@ pub struct TokioExec {
     /// Environment variables to strip from the child process. Used to
     /// keep Git repository-location variables inherited from the daemon
     /// from redirecting `git init` / `git upload-pack` away from the
-    /// session workspace.
+    /// box workspace.
     pub drop_env: BTreeSet<String>,
 }
 
@@ -926,7 +926,7 @@ impl Exec for TokioExec {
 
     /// One program (`git receive-pack`, `git upload-pack`): input it leaves
     /// unread after closing its stdin has no other reader, as for a
-    /// session exec.
+    /// box exec.
     fn unread_stdin(&self) -> UnreadStdin {
         UnreadStdin::Discard
     }
@@ -954,7 +954,7 @@ impl Exec for TokioExec {
 /// Git environment variables that relocate a repository away from the
 /// process working directory. Inheriting any of these from the daemon
 /// would make `git init` / `git upload-pack` target a repository other
-/// than the session workspace, so they are stripped from the child
+/// than the box workspace, so they are stripped from the child
 /// process.
 pub(super) fn git_repo_location_env() -> BTreeSet<String> {
     [
@@ -1004,8 +1004,8 @@ impl BoxProgram {
     }
 }
 
-/// An [`Exec`] that runs a command *inside* the session's sandbox, joining the
-/// namespaces of the running session process.
+/// An [`Exec`] that runs a command *inside* the box's sandbox, joining the
+/// namespaces of the running box process.
 #[derive(Debug, Clone)]
 pub struct BoxExec {
     pub program: BoxProgram,

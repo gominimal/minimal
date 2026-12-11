@@ -47,7 +47,7 @@ pub(super) fn host_ip_enforcement(
 /// The daemon's one node fact about per-box egress enforcement (NET-079):
 /// whether this host can decide a host-address box's egress verdict per box,
 /// and — while it cannot — the cause it cannot. One fact for the whole node,
-/// because nothing it rests on is a session's: the decision reads the host's
+/// because nothing it rests on is a box's: the decision reads the host's
 /// own cgroup tree, its mount table, and the loaded table's effect, and the
 /// cause names a state of the host, not of any box on it. The daemon's
 /// start-up read seeds it ([`set_host_ip_enforcement_fact`]'s caller in
@@ -58,7 +58,7 @@ pub(super) fn host_ip_enforcement(
 ///
 /// Held as a process-global rather than a field on the server's state for
 /// the same reason: the start-up read that seeds it runs before any server
-/// exists. It is the node's half of every surface that shows a session: the
+/// exists. It is the node's half of every surface that shows a box: the
 /// create reply states it outright (no box has launched yet to have its own
 /// outcome), each read surface's refusal gate answers over its cause, and
 /// the listing and the runtime-facts reply lower a box's own launch record
@@ -110,7 +110,7 @@ impl HostIpEnforcementFact {
     }
 }
 
-/// The fact itself: the cell every surface that shows a session reads, in
+/// The fact itself: the cell every surface that shows a box reads, in
 /// the state the daemon's start-up read left it — `none`, with no cause, the
 /// state of a daemon that has not read its host yet. Const-initializable,
 /// so the one lock it sits behind is taken only by the reads and writes
@@ -123,7 +123,7 @@ pub(super) static HOST_IP_ENFORCEMENT_FACT: std::sync::Mutex<HostIpEnforcementFa
 
 /// Sets the fact from a decision the classifier read — the one write path
 /// both its writers go through: the daemon's start-up read, which owns the
-/// host before any session exists, and each host-address launch's
+/// host before any box exists, and each host-address launch's
 /// [`re_read_classifier_fact`], whose re-read keeps the fact current in the
 /// face of the table's own effect changing under it. `pub` because the
 /// start-up read is the daemon binary's (`main`), which owns the fact before
@@ -140,7 +140,7 @@ pub fn set_host_ip_enforcement_fact(decision: &crate::net::classifier::Decision)
     fact.cause = decision.cause();
 }
 
-/// The fact as it stands, copied out for a surface that shows a session —
+/// The fact as it stands, copied out for a surface that shows a box —
 /// the copy is two machine words, so the lock is held for the copy alone and
 /// never across a decision a re-read is making.
 pub(crate) fn host_ip_enforcement_fact() -> HostIpEnforcementFact {
@@ -179,7 +179,7 @@ pub(crate) fn clear_host_ip_enforcement_fact() {
 /// unplaced stays `none` for its life, whatever a later launch of another
 /// box decided, because the outcome belongs to the launch that produced
 /// it, not to the node as it stands now. Only a host-address box that has
-/// not launched yet — a created session, or one whose launch never minted
+/// not launched yet — a created box, or one whose launch never minted
 /// a host — shows the fact alone.
 ///
 /// The refusal half is the launch's own gate —
@@ -359,7 +359,7 @@ pub(super) fn live_classifier_reading(
 /// the decision rests on is the table's *effect* (design §7.4) — a marker
 /// survives whatever emptied the table and the refusal does not, and a
 /// kept reading would survive it the same way — and the surfaces that show
-/// a session read the fact, so they show this read's state and not one a
+/// a box read the fact, so they show this read's state and not one a
 /// re-read has replaced.
 ///
 /// The mount table rides back out beside the decision because the launch
@@ -549,7 +549,7 @@ pub(crate) async fn re_read_if_moved(
 /// Creates the classifier leaf this session's host-address box is placed in
 /// (NET-079), under the tree the privileged step installs on a native host
 /// (`scripts/install-host-classifier.sh`) and the guest daemon mounts for
-/// itself, named by the session's id: the leaf belongs to a session, not to
+/// itself, named by the box's id: the leaf belongs to a box, not to
 /// a display name a person can type twice.
 ///
 /// The tree has to be *real* first — on this host's cgroup2, and in the
@@ -565,18 +565,18 @@ pub(crate) async fn re_read_if_moved(
 /// root-owned mount root above the tree for a daemon still in `user.slice`.
 /// [`sandbox::classifier::probe_child_placement`] performs the migration
 /// with a throwaway child first, so the box's own join never runs where it
-/// cannot succeed: an unplaceable session is decided here, at the launch,
+/// cannot succeed: an unplaceable box is decided here, at the launch,
 /// not by a box that dies with `127` in a closure whose stderr reaches no
 /// log.
 ///
 /// `Ok(None)` means this host places no box: the tree is absent, or the
-/// daemon cannot place a child in it. The session still launches, and its
+/// daemon cannot place a child in it. The box still launches, and its
 /// box runs unenforced — NET-079's exception, that a host which cannot
 /// decide per box never refuses the box or its connections on that ground.
 ///
-/// `Err` means the leaf exists but cannot be this session's: another session
+/// `Err` means the leaf exists but cannot be this box's: another box
 /// holds it, which a fresh launch of the same id cannot tolerate — two
-/// sessions in one leaf would decide both their verdicts together.
+/// boxes in one leaf would decide both their verdicts together.
 pub(super) async fn create_session_leaf(
     root: &std::path::Path,
     mountinfo: Option<&str>,
@@ -699,8 +699,8 @@ pub(super) async fn create_session_leaf(
             );
             Ok(None)
         }
-        // A leaf named by this session's id that survives the reclaim is
-        // another session's, and the refusal below says so: two sessions in
+        // A leaf named by this box's id that survives the reclaim is
+        // another box's, and the refusal below says so: two boxes in
         // one leaf would decide both their verdicts together.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(e) => {
@@ -714,18 +714,18 @@ pub(super) async fn create_session_leaf(
     }
 }
 
-/// Creates the session's classifier leaf, reclaiming a leftover empty one.
+/// Creates the box's classifier leaf, reclaiming a leftover empty one.
 ///
 /// The sweep at daemon start takes the empty leaves a daemon death leaves
 /// behind, but it cannot take one made after it ran: a daemon that died
 /// between creating the leaf and spawning the box into it leaves a leaf a
-/// fresh launch of the same session id then finds. Whether that leaf is a
-/// leftover or another session's is not for this code to guess — the
+/// fresh launch of the same box id then finds. Whether that leaf is a
+/// leftover or another box's is not for this code to guess — the
 /// kernel's own emptiness test tells them apart, and it is the same
 /// primitive [`sandbox::classifier::remove_box_leaf`] runs: an `rmdir`,
 /// which the kernel refuses while the cgroup holds a process. A leftover
 /// goes and the leaf is created again for this launch; a leaf that stays
-/// belongs to a live session, and the refusal names the `rmdir` that
+/// belongs to a live box, and the refusal names the `rmdir` that
 /// refused, so what a person reads is what would have had to be true for
 /// the leaf to have been reclaimable.
 ///
@@ -908,7 +908,7 @@ pub(super) fn refused_unenforced_host_address_box(
 /// *current* state, the one the notice names, so a leaf placed over a table
 /// that is not deciding advises exactly like a box nothing placed. What
 /// this predicate does not carry is the launch's audience — a launch
-/// minted for lifecycle hooks advises nobody (a hook run is not a session
+/// minted for lifecycle hooks advises nobody (a hook run is not a box
 /// start), which the launch itself folds in over
 /// [`SandboxLauncher::for_hooks`]. Pure over its inputs, so the gate is
 /// pinned where it is written.

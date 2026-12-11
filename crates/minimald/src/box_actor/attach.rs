@@ -6,13 +6,13 @@ pub enum AttachError {
     SpawnFailed(std::io::Error),
     NoPty,
     ContextCreationFailed(String),
-    /// The session's networking policy is incompatible with its network mode
+    /// The box's networking policy is incompatible with its network mode
     /// (R2.1): e.g. an egress section on a non-`OwnIp` PTask.
     InvalidPolicy(boxes::PolicyError),
     /// Configuring the loadout of an as-yet-unconfigured session, on the way
     /// into the attach, failed.
     LoadoutFailed(std::io::Error),
-    /// Recording the launch's egress-enforcement outcome on the session
+    /// Recording the launch's egress-enforcement outcome on the box
     /// record (NET-079) failed: the box the launch minted was killed and
     /// the attach failed, because a host-address box whose record says
     /// nothing about it must not run as though it had an outcome — the
@@ -188,7 +188,7 @@ impl BoxActor {
                 // there is no terminal) but indistinguishable from "nothing
                 // changed" unless it is said out loud. Logged because the
                 // silence here has already cost one debugging session: the
-                // symptom is a session whose `TERM` never follows the client,
+                // symptom is a box whose `TERM` never follows the client,
                 // and this line is the difference between reading it off and
                 // guessing at it.
                 _ => tracing::info!(
@@ -251,7 +251,7 @@ impl BoxActor {
             // Refuse it too while the creating connection is live, unless
             // that connection is the one attaching: it is mid-activation —
             // before its upload, or after it and before its
-            // `ConfigureLoadout` — and configuring the session from elsewhere
+            // `ConfigureLoadout` — and configuring the box from elsewhere
             // would compose an empty contribution against a workspace it has
             // not finished with, then refuse the creator's own configure.
             if self.creator.as_ref().is_some_and(|creator| {

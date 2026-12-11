@@ -64,7 +64,7 @@ fn a_clean_exit_says_nothing_beyond_the_prompt() {
 /// The regression this all exists for. A SIGKILLed container reaches the
 /// binding as the *same* `EIO` a clean exit does, so before the exit
 /// reason was carried through it rendered the identical silent prompt —
-/// a killed session impersonating one the user ended.
+/// a killed box impersonating one the user ended.
 #[test]
 fn a_signalled_container_is_named_not_silently_passed_off_as_an_exit() {
     let cause = TeardownCause {
@@ -599,7 +599,7 @@ fn truecolor_screen(sz: WinSize) -> Vec<u8> {
 /// the channel right there. russh parks a write while the client's window is
 /// spent, so a client whose terminal made the redraw bigger than its unread
 /// window, and that never read, stopped the host loop for good: no probes
-/// answered, no output pumped, every other client of the session frozen.
+/// answered, no output pumped, every other client of the box frozen.
 /// The redraw now goes to the new binding as its first message, written on
 /// the binding's own task and raced against the shed like any stdout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -964,7 +964,7 @@ async fn a_shell_exit_hands_the_binding_the_codes_that_leave_mouse_mode() {
 }
 
 /// The host's unwind codes are deliberately *narrow*: it has a screen
-/// model, so it emits only the modes this session actually set. That is
+/// model, so it emits only the modes this box actually set. That is
 /// the whole reason the daemon-side set is better than the `min` client's
 /// blind fallback, and it is what keeps `\x1b[?1049l` — the one sequence
 /// that is not inert against a terminal on the normal buffer — off the
@@ -1091,7 +1091,7 @@ async fn reap_log_host(name: &str) -> (Host<MockProcess, ()>, HostHandle) {
     .expect("failed to build host")
 }
 
-/// The captured log lines that name session `name`.
+/// The captured log lines that name box `name`.
 fn reap_lines(capture: &crate::test_harness::CaptureWriter, name: &str) -> Vec<String> {
     let field = format!("session={name} ");
     capture
@@ -1552,7 +1552,7 @@ async fn write_connection_env_renders_every_form() {
     assert_eq!(back.len(), 2, "{json}");
 }
 
-/// The launcher baseline seeds the session's identity plus the
+/// The launcher baseline seeds the box's identity plus the
 /// once-only orientation banner pair: the session name verbatim in
 /// `MINIMAL_SESSION_NAME`, the self-unsetting `PROMPT_COMMAND`
 /// trigger, and a STATIC `MINIMAL_MOTD` template that defers the
@@ -1623,7 +1623,7 @@ fn layer_box_env_seeds_baseline_banner() {
     // with the default chord as the unset fallback.
     assert!(motd.contains("detach: %s"));
     assert!(motd.contains("${MINIMAL_DETACH_HINT:-ctrl-] then d}"));
-    // The blueprint clause tests the session workspace itself at
+    // The blueprint clause tests the box workspace itself at
     // print time — both mfile layouts — pinned to the same constant
     // that is the shell's initial cwd.
     assert!(motd.contains("[ -f /workbench/minimal.toml ]"));
@@ -2666,7 +2666,7 @@ async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end(
     let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
 }
 
-/// The seal a lifecycle hook is injected with follows the session's own.
+/// The seal a lifecycle hook is injected with follows the box's own.
 /// `hook_plan` is the one place the daemon decides what a hook runs in, so it
 /// is where the none-box socket-family seal has to arrive: a hook joins the
 /// session's namespaces rather than being forked from the filtered shell, so
@@ -2703,7 +2703,7 @@ async fn hook_injections_carry_the_box_s_none_box_seal() {
         // The stand-in shell forks its child a moment after `spawn` returns,
         // so the leader may not exist on the first ask. A real session runs
         // its hooks long after launch; give the stand-in the same courtesy,
-        // bounded so a session that can never plan says so rather than hang.
+        // bounded so a box that can never plan says so rather than hang.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let plan = loop {
             if let Some(plan) = host.hook_plan(crate::hooks::HookEvent::Attach) {
@@ -3170,11 +3170,11 @@ fn which_undecided_host_address_boxes_are_refused_and_with_what_words() {
 /// A leaf a fresh launch finds, and what it may be (NET-079): a leftover
 /// from a daemon death the start sweep could not have seen — the daemon died
 /// between creating the leaf and spawning the box into it — or another
-/// session's, which the same session id cannot be. The kernel's own
+/// box's, which the same box id cannot be. The kernel's own
 /// emptiness test tells them apart, and it is the `rmdir` of
 /// [`sandbox::classifier::remove_box_leaf`]: a cgroup holding a process
 /// cannot be removed, so a leftover that goes was nobody's and one that
-/// stays belongs to a session the daemon no longer knows. Driven over a
+/// stays belongs to a box the daemon no longer knows. Driven over a
 /// stand-in tree, where the modelled kernel files stand in for the members:
 /// the reclaims are the same code paths, and only the emptiness test is the
 /// kernel's.
@@ -3214,11 +3214,11 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
         "the reclaimed leaf is this session's, recreated"
     );
 
-    // A leaf that still holds a session: over a real tree the kernel refuses
+    // A leaf that still holds a box: over a real tree the kernel refuses
     // the rmdir while the cgroup holds a process; over this stand-in the
     // modelled procs file stands in for the members, and the refusal is the
     // same `rmdir`'s. The launch is refused rather than placing this box in
-    // another session's cgroup, and the refusal names the test that refused.
+    // another box's cgroup, and the refusal names the test that refused.
     model_cgroup_files(&leaf);
     let held = super::create_or_reclaim_box_leaf(tree.path(), &id, verdict)
         .expect_err("a leaf another session holds is not taken over");
@@ -3244,7 +3244,7 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
 }
 
 /// What the launch's leaf placement means for the box's egress record — the
-/// declared-and-enforced attribute a session carries from its launch
+/// declared-and-enforced attribute a box carries from its launch
 /// (design §7.2): the placement is the outcome the launch records, never
 /// the node fact re-read beside it, because the record is the box's own
 /// launch outcome, not the host's state as it stands now. A host-address
@@ -3620,7 +3620,7 @@ fn launcher_in(network_mode: boxes::NetworkMode, state_path: &std::path::Path) -
     launcher_with(network_mode, state_path, boxes::BoxPolicy::default())
 }
 
-/// The same launcher carrying the session's policy, so a test can launch a
+/// The same launcher carrying the box's policy, so a test can launch a
 /// box with the declaration it is proving something about: the verdict the
 /// classifier decides a host-address box by is read off this policy
 /// (NET-079), and nothing else about the launcher changes.
@@ -3650,7 +3650,7 @@ fn launcher_with(
         box_addresses: None,
         composition: None,
         box_handle: crate::box_actor::WeakBoxHandle::dangling(),
-        // The tests here drive the session's own launches unless one sets
+        // The tests here drive the box's own launches unless one sets
         // the purpose itself (`a_hook_launch_does_not_advise_unenforced_placement`).
         for_hooks: false,
         // Production's root; a test that drives the launch over a stand-in
@@ -4480,7 +4480,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
 /// resolver-hook advisory it is modelled on (NET-122, design §7.1) advises on
 /// every session start, so two launches on one daemon each write the record
 /// the launch emits at its placement decision — attributed to its session,
-/// carrying the same text the session's banner gets and the decision in the
+/// carrying the same text the box's banner gets and the decision in the
 /// machine spelling a reader greps for (`host_ip_enforcement`, spelled
 /// `per_box` / `none`).
 ///
@@ -4596,7 +4596,7 @@ async fn the_unenforced_record_fires_on_every_launch_and_carries_the_field() {
 /// start on the daemon's log, and the banner would be written into a hook pty
 /// nobody reads. The same tree-less host, the same native host-address mode:
 /// the session's own launch records the advisory, the hook launch — whose box
-/// is placed (or left unenforced) exactly like the session's — stays silent.
+/// is placed (or left unenforced) exactly like the box's — stays silent.
 ///
 /// The record is the form this box can observe: the banner's write sits after
 /// the env build, which fails on this box's unit-test graph before any pty is
@@ -4642,7 +4642,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
         launcher.classifier_mountinfo = Some(String::new());
     };
 
-    // The session's own launch, first: its record is the control that keeps
+    // The box's own launch, first: its record is the control that keeps
     // the absence below honest — if the advisory stopped firing entirely,
     // both launches would be silent and the absence would prove nothing.
     let mut box_launcher = launcher_in(NetworkMode::HostNet, state.path());
@@ -4670,7 +4670,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
     );
 
     // The hook launch: the same launch with the hook purpose on, which is
-    // how the session's hook path mints it (`launch_host_for_hooks`).
+    // how the box's hook path mints it (`launch_host_for_hooks`).
     let mut hook_launcher = launcher_in(NetworkMode::HostNet, state.path());
     hook_launcher.for_hooks = true;
     tree_less(&mut hook_launcher);
@@ -4693,7 +4693,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
     // The hook launch got to the placement decision: the tree-absent note
     // `create_session_leaf` records per launch is not the advisory and is
     // not gated with it, so its presence pins the launch's path to the same
-    // point the session's launch recorded from — the absence below is the
+    // point the box's launch recorded from — the absence below is the
     // gate, not an early exit.
     assert!(
         logged.lines().any(|line| {
@@ -4721,7 +4721,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
 /// never reaches it. The notice is the interim's own words, because no
 /// installer exists inside a
 /// microVM: the person to tell is the image's builder, not whoever holds
-/// the session, so no command is named. Pinned as data, so the gate and
+/// the box, so no command is named. Pinned as data, so the gate and
 /// the text are decided where they are written.
 #[test]
 fn the_guests_unenforced_host_address_box_advises_with_the_interim() {
@@ -4772,7 +4772,7 @@ fn the_guests_unenforced_host_address_box_advises_with_the_interim() {
 
     // The guest's notice: the interim's words, the machine spelling of the
     // state, and no install command — there is no privileged step a person
-    // can run inside the microVM the session is in.
+    // can run inside the microVM the box is in.
     let notice = super::unenforced_placement_notice(true, None);
     assert!(
         notice.contains("guest-side classifier enforcement is not available yet"),
@@ -4969,7 +4969,7 @@ fn a_guests_placed_unenforced_host_address_box_advises_at_its_start() {
     // can enforce (the deny-all section, here) — and the reads lower it to
     // the unenforced state the table leaves the box in while it cannot
     // decide, never raise the placement to a verdict nothing is enforcing,
-    // so the banner spells `none` and the advisory fires at every session
+    // so the banner spells `none` and the advisory fires at every box
     // start of the box.
     let recorded = super::host_ip_enforcement(
         NetworkMode::HostNet,
@@ -5043,7 +5043,7 @@ fn a_guests_placed_unenforced_host_address_box_advises_at_its_start() {
 
     // The record's own text: the interim's words and the machine spelling,
     // and no installer — there is no privileged step to run inside the
-    // microVM the session is in.
+    // microVM the box is in.
     let notice = super::unenforced_placement_notice(true, Some(&leaf));
     assert!(
         notice.contains("guest-side classifier enforcement is not available yet")
@@ -5088,7 +5088,7 @@ const ASK_SWITCH: std::net::Ipv4Addr = std::net::Ipv4Addr::new(100, 64, 128, 21)
 const ASK_LOOPBACK: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 64, 21);
 
 /// Finalizes one dynamic-ingress box and returns its id alongside a handle to
-/// its session actor, which is what a runtime port-publish request reaches.
+/// its box actor, which is what a runtime port-publish request reaches.
 async fn dynamic_ingress_box(
     server: &TestServer,
     client: &mut crate::test_harness::TestClient,
@@ -5314,7 +5314,7 @@ async fn expose_ask_human_deny_refused() {
 /// the dialog drained beside it, a session that printed more than the mailbox
 /// holds while the human thought wedged the pty feed behind it — and the
 /// stall bound shed the very client the dialog was waiting on, answering the
-/// ask as the human's refusal. Here the bound is shortened, the session is
+/// ask as the human's refusal. Here the bound is shortened, the box is
 /// made to print throughout the dialog, and the human answers only after the
 /// bound has passed: the attach survives, the answer is the one that
 /// publishes, the output that printed arrives, and the decision is audited
@@ -5382,7 +5382,7 @@ async fn expose_ask_answered_after_the_stall_bound_publishes() {
         "the dialog's lead-in names the box and the port: {rendered}"
     );
 
-    // The session prints for the whole time the human is thinking — several
+    // The box prints for the whole time the human is thinking — several
     // mailbox-loads, so a binding that stopped draining would have wedged
     // the pty feed behind it. Fed into the pty rather than the channel,
     // which is the point: the dialog holds the channel's reader.
@@ -6016,9 +6016,9 @@ async fn expose_ask_after_detaching_is_refused_by_the_live_host() {
     assert!(closed, "the channel should close after the detach chord");
 
     // The host is live — asserted, not presumed, because a dead host would
-    // take the session's no-host shortcut and answer the same words from a
+    // take the box's no-host shortcut and answer the same words from a
     // different place, and this test exists to pin the live one. The probe
-    // goes through the session to the running host, and `Some` answers only
+    // goes through the box to the running host, and `Some` answers only
     // from a live host.
     tokio::time::timeout(Duration::from_secs(5), handle.get_attrs())
         .await
@@ -6630,7 +6630,7 @@ async fn expose_ask_without_client_refused() {
 /// the local audit log — the publish an allowing box made and the refusal the
 /// deny-all default answered an un-enrolled box with alike — each as one
 /// parseable record naming the box, the port, the decision, who decided it,
-/// and the outcome, so the log reads without the session it was about.
+/// and the outcome, so the log reads without the box it was about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_unenrolled_decision_audited() {
     let server = TestServer::new().await;

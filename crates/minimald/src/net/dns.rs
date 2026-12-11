@@ -410,7 +410,7 @@ impl fmt::Display for Hostname {
 }
 
 /// Where a box name routes: the upstream socket a request forwards on, and the
-/// session that owns the name — what a request "resolved to", which the proxy's
+/// box that owns the name — what a request "resolved to", which the proxy's
 /// refusal logs carry for the diagnostics bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
@@ -611,7 +611,7 @@ impl Route {
         }
     }
 
-    /// The session that owns the name — what a request to it resolved to.
+    /// The box that owns the name — what a request to it resolved to.
     #[must_use]
     pub fn box_name(&self) -> &str {
         &self.box_name
@@ -791,7 +791,7 @@ pub struct InterimPublish {
     pub hand: Option<Ipv4Addr>,
 }
 
-/// Who a proxied request came from (NET-070): the live session the request's
+/// Who a proxied request came from (NET-070): the live box the request's
 /// peer address names, at the switch lease its box holds, with the compiled
 /// egress rules its own outbound frames are decided by — the same rules a
 /// request from it is put to, exactly as a direct connection from it would be
@@ -805,7 +805,7 @@ pub struct Caller {
     /// The address the caller's proxied connections come from: the switch
     /// lease its box holds, or the node's address for a host-address box.
     lease: Ipv4Addr,
-    /// The caller's session name, for the refusal log.
+    /// The caller's box name, for the refusal log.
     name: String,
     /// The caller's compiled egress rules, as the relay decides its own
     /// frames by ([`super::switch::compiled_egress`]) — compiled at the join
@@ -821,7 +821,7 @@ impl Caller {
         self.lease
     }
 
-    /// The caller's session name.
+    /// The caller's box name.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -835,7 +835,7 @@ impl Caller {
     }
 }
 
-/// The name and egress declaration of a live session, kept by stable id
+/// The name and egress declaration of a live box, kept by stable id
 /// ([`HostnameRegistry::callers`]) until its lease joins onto them and either
 /// ends. The declaration is held uncompiled: the lease that completes it
 /// arrives by a different path than the registration does, so the rules are
@@ -870,7 +870,7 @@ pub enum ZoneEntry {
     Absent,
     /// A box or node holds the name.
     Held {
-        /// The session that owns it (its owner in the zone table).
+        /// The box that owns it (its owner in the zone table).
         owner: String,
         /// The A answer a host-OS lookup gets (NET-127), or `None` when the
         /// name is held at an address the host may not be told: NODATA.
@@ -881,7 +881,7 @@ pub enum ZoneEntry {
 /// One row of the box-zone table the daemon's state dump carries (NET-006's
 /// "which names does this daemon hold"): the name, the A address it answers at
 /// on the host — `null` when held without one, so the table reports the box
-/// exists without claiming it is published on the host — and the session that
+/// exists without claiming it is published on the host — and the box that
 /// owns it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ZoneRow {
@@ -889,13 +889,13 @@ pub struct ZoneRow {
     pub name: String,
     /// The host-answerable A address, if the name has one.
     pub address: Option<Ipv4Addr>,
-    /// The session that owns the name.
+    /// The box that owns the name.
     pub owner: String,
 }
 
 /// An in-memory registry of live PTask box names, owned by the sessions manager
 /// (one per `minimald`). It maps each live PTask's box name to the route a
-/// host-side proxy forwards its requests on, and tracks the reverse (session →
+/// host-side proxy forwards its requests on, and tracks the reverse (box →
 /// box name) so a name is withdrawn when its session exits.
 #[derive(Debug)]
 pub struct HostnameRegistry {
@@ -917,7 +917,7 @@ pub struct HostnameRegistry {
     /// native node's address is the host loopback itself, and it asks for
     /// nothing.
     node: Ipv4Addr,
-    /// Published own-address state, by stable session id (NET-010): the
+    /// Published own-address state, by stable box id (NET-010): the
     /// address and ports an `OwnIp` box's declaration publishes at, from
     /// finalize until destroy. Only what a creator handed: the daemon has no
     /// address of its own to stand in with — the shared-address interim this
@@ -949,7 +949,7 @@ pub struct HostnameRegistry {
     /// publish.
     own_bound: HashMap<BoxId, BTreeSet<SocketAddrV4>>,
     /// Where each hand-over is sent as it is made ([`Self::hand_over`]),
-    /// for the sessions manager to bind the new holder's forward while its
+    /// for the box manager to bind the new holder's forward while its
     /// box runs ([`Self::notify_hand_overs`]). `None` leaves a hand-over a
     /// change of record alone, bound at the new holder's next attach.
     hand_overs: Option<tokio::sync::mpsc::UnboundedSender<(PortHandOver, crate::traced::Caller)>>,
@@ -995,11 +995,11 @@ pub struct HostnameRegistry {
     last_host_launch: u64,
     /// box name → the route a host-side proxy forwards its requests on.
     by_host: HashMap<Hostname, Route>,
-    /// session name → its live registration, for withdrawal on exit.
+    /// box name → its live registration, for withdrawal on exit.
     by_box: HashMap<String, Registration>,
     /// Reported `OwnIp` leases, by stable session id (see [`OwnAddress`]).
     own: HashMap<BoxId, OwnAddress>,
-    /// The name and egress declaration of every live session, by stable id
+    /// The name and egress declaration of every live box, by stable id
     /// — the facts that check a proxied request's *caller* (NET-070).
     /// Recorded by [`Self::register_caller`] at hostname registration, before
     /// the box has a lease, so the join is ready the moment it attaches.
@@ -1007,7 +1007,7 @@ pub struct HostnameRegistry {
     /// The sessions registered as `HostNet` boxes
     /// ([`Self::register_host_net`]): they hold no switch lease by design, so
     /// a caller fact without a lease is an unreported own-address lease only
-    /// for a session that is not in this set (NET-070).
+    /// for a box that is not in this set (NET-070).
     host_net: HashSet<BoxId>,
     /// The own-address boxes whose attach is running and has not reported
     /// its switch lease yet ([`Self::begin_lease_attach`]). Only these make
@@ -1016,7 +1016,7 @@ pub struct HostnameRegistry {
     /// lease at all (NET-070).
     attaching: HashSet<BoxId>,
     /// The lease-to-session map that names a caller (NET-070): the switch
-    /// address a proxied request's peer resolves to a session with. Reserved
+    /// address a proxied request's peer resolves to a box with. Reserved
     /// switch addresses never appear in it — the switch hands a PTask a lease
     /// inside its lease range, never one of its own reserved addresses (the
     /// gateway, the host alias, the daemon) — so a peer at a reserved address
@@ -1192,7 +1192,7 @@ impl HostnameRegistry {
 
     /// Sets the node's host loopback address — the address the answerer's
     /// record holds for this node (NET-129) — and returns the registry, for
-    /// the sessions manager to build its registry with at init, after it has
+    /// the box manager to build its registry with at init, after it has
     /// asked. `HostNet` boxes answer at it.
     #[must_use]
     pub fn with_node_address(mut self, node: Ipv4Addr) -> Self {
@@ -1339,7 +1339,7 @@ impl HostnameRegistry {
     /// returns the name. Emits the R3.5 `registered` tracing event.
     /// `box_id` is the stable, unique identifier carried in that event for
     /// log correlation; `box_name` is the registry key (mutable, and
-    /// reusable after the session exits), so both are emitted.
+    /// reusable after the box exits), so both are emitted.
     fn register(&mut self, box_id: BoxId, box_name: &str, route: Route) -> Hostname {
         let hostname = Hostname::for_ptask(box_name);
         let address = route.address();
@@ -1407,7 +1407,7 @@ impl HostnameRegistry {
     /// held from finalize to destroy** whether or not a client is attached.
     /// A box nobody handed an address registers nothing: `None`, the name
     /// absent until the creator's hand publishes one. `declared` is the
-    /// session's own ingress declaration as the ports a request may name
+    /// box's own ingress declaration as the ports a request may name
     /// ([`super::switch::declared_request_ports`]) — a plain set, because an
     /// own-address box is always gated and a declaration of none is the
     /// deny-all posture, not an open gate; this is the half of the route that
@@ -1426,7 +1426,7 @@ impl HostnameRegistry {
             .map(|route| self.register(box_id, box_name, route))
     }
 
-    /// Records the facts that check this session as the *caller* of a proxied
+    /// Records the facts that check this box as the *caller* of a proxied
     /// request (NET-070): its name and its egress declaration, as launch
     /// recorded it, over the switch its own relay is attached to — so the
     /// rules a request from it is put to are the ones its own outbound frames
@@ -1462,7 +1462,7 @@ impl HostnameRegistry {
     /// ([`super::switch::compiled_egress`]), so the caller's rules carry the
     /// lease a request from it is put to as the one source its frames may
     /// carry (NET-084) and the two surfaces decide by one rule set (NET-071).
-    /// `None` when the lease names no session — which is what a host-side
+    /// `None` when the lease names no box — which is what a host-side
     /// caller (the developer's browser, the daemon's own lanes) is, and what a
     /// host-address session is too: neither has a box on the switch. A
     /// host-address box is named by the socket it connects from instead
@@ -1511,7 +1511,7 @@ impl HostnameRegistry {
         })
     }
 
-    /// Whether any live session with caller facts holds no switch lease: a
+    /// Whether any live box with caller facts holds no switch lease: a
     /// host-address box, or a box whose lease is not reported yet. While
     /// none does, no connection from the node's address can be a box's, so
     /// the proxy does not look up who owns the connecting socket. A stopped
@@ -1593,10 +1593,10 @@ impl HostnameRegistry {
     /// an address the publish surface cannot bind, so every forward the box
     /// would bind there fails with `EADDRNOTAVAIL`. The name rides along
     /// because the move re-registers the box's route at the interim; a
-    /// publish whose session holds no registered name (one whose name
-    /// another session took over) is not listed — its next
+    /// publish whose box holds no registered name (one whose name
+    /// another box took over) is not listed — its next
     /// finalize is the moment its ask runs again, through the verdict-gated
-    /// reads the session actor makes.
+    /// reads the box actor makes.
     #[must_use]
     pub fn own_publishes_in_reserved_range(&self) -> Vec<(BoxId, String, Ipv4Addr, BTreeSet<u16>)> {
         let mut publishes: Vec<_> = self
@@ -1695,9 +1695,9 @@ impl HostnameRegistry {
     /// goes through the name's hostname, which is case-folded, so it also
     /// finds a route registered under a name that differs from
     /// `box_name` only in ASCII case; and whether that route is this
-    /// session's own is decided by the `BoxId` it was registered
-    /// under, never by the name — two sessions can share one registry
-    /// name outright (two unnamed sessions whose project directories
+    /// box's own is decided by the `BoxId` it was registered
+    /// under, never by the name — two boxes can share one registry
+    /// name outright (two unnamed boxes whose project directories
     /// share a basename), so a same-named owner is not necessarily self.
     #[must_use]
     pub fn hostname_held_by_another(&self, box_id: BoxId, box_name: &str) -> Option<String> {
@@ -1720,7 +1720,7 @@ impl HostnameRegistry {
     /// lease is kept by the stable `box_id` — a later rename re-registers
     /// against the same lease without a fresh report — until
     /// [`Self::forget_own_address`] drops it at session end. Reporting also
-    /// joins the lease onto the session's caller facts ([`Self::by_lease`]),
+    /// joins the lease onto the box's caller facts ([`Self::by_lease`]),
     /// so a proxied request from this box is checked against its own egress
     /// declaration (NET-070); the applied external→internal map the attach
     /// path hands over is the route's declared set here — the declaration of
@@ -1758,7 +1758,7 @@ impl HostnameRegistry {
             .map(|route| self.register(box_id, box_name, route))
     }
 
-    /// Drops an ended session's lease fact — and its caller fact with it. The
+    /// Drops an ended box's lease fact — and its caller fact with it. The
     /// route itself was already withdrawn by [`Self::deregister`]; this keeps
     /// the registry from outliving the box it pointed at, so a later session
     /// reusing the stable id — or the name — cannot route at a dead address,
@@ -2092,7 +2092,7 @@ impl HostnameRegistry {
     }
 
     /// The address a session's box publishes at, if it has one — for the
-    /// session actor to keep across a rename or re-register without leasing a
+    /// box actor to keep across a rename or re-register without leasing a
     /// second address for the same box (NET-010).
     #[must_use]
     pub fn published_own_address(&self, box_id: BoxId) -> Option<Ipv4Addr> {
@@ -2100,7 +2100,7 @@ impl HostnameRegistry {
     }
 
     /// The switch lease an own-address box's running PTask last reported
-    /// ([`Self::report_own_address`]), by stable session id — the address a
+    /// ([`Self::report_own_address`]), by stable box id — the address a
     /// forward published for the box delivers to, the same one its declared
     /// ports' forwards name. Read only beside [`Self::published_own_address`]
     /// by the session that owns the box: the lease is per-spawn, so it is a
@@ -2111,7 +2111,7 @@ impl HostnameRegistry {
     }
 
     /// Withdraws a destroyed box's publish and returns the address it held,
-    /// for the session actor to release into the allocator (NET-010) — the
+    /// for the box actor to release into the allocator (NET-010) — the
     /// lease's other half, at the same place the release is logged. A box
     /// whose publish is gone stops answering at the address: its name is
     /// withdrawn by [`Self::deregister`] in the same deregister. The box's
@@ -2235,19 +2235,19 @@ impl HostnameRegistry {
 
     /// Withdraws `box_name`'s box name, returning it if one was registered.
     /// Emits the R3.5 `deregistered` tracing event only when an entry is
-    /// actually removed, so calling it for an unregistered session is a silent
+    /// actually removed, so calling it for an unregistered box is a silent
     /// no-op. The event carries the same stable `box_id` the matching
     /// `registered` event did, and formats `ip` with `Display` to match it.
     pub fn deregister(&mut self, box_name: &str) -> Option<Hostname> {
         let Registration { id, hostname } = self.by_box.remove(box_name)?;
-        // Remove the host route only when it still belongs to this session.
-        // Two live sessions can fold to the same hostname: a named session
+        // Remove the host route only when it still belongs to this box.
+        // Two live boxes can fold to the same hostname: a named box
         // whose name differs from another's only in ASCII case (records that
         // predate case-insensitive name uniqueness), and, still today, two
-        // unnamed sessions whose project directories' basenames fold
+        // unnamed boxes whose project directories' basenames fold
         // together (`/x/App` and `/y/app`), since `registry_name` falls back
         // to the basename. The later registration owns the route, so the
-        // other session's deregistration must leave it in place.
+        // other box's deregistration must leave it in place.
         match self.by_host.entry(hostname.clone()) {
             Entry::Occupied(entry) if entry.get().box_name() == box_name => {
                 let route = entry.remove();
@@ -2289,8 +2289,8 @@ impl HostnameRegistry {
     /// reported, and the name that says "reachable here" is never left
     /// standing over the ports that are not). Gated by id rather than the
     /// name alone: the same `box_name` is reusable, and a rename that has
-    /// already re-registered — or a later session that has taken the name —
-    /// must not have its registration withdrawn by this session's failure.
+    /// already re-registered — or a later box that has taken the name —
+    /// must not have its registration withdrawn by this box's failure.
     pub fn withdraw_own_name(&mut self, box_id: BoxId, box_name: &str) {
         let ours = self
             .by_box
@@ -2587,13 +2587,13 @@ pub(crate) fn host_component(host_header: &str) -> &str {
 // do on its own: the kernel's socket table is the one list of addresses that
 // is global to the whole host whatever record granted them, and every
 // reserved-range address a live publish holds that this record does not name
-// is reported — once at this daemon's start, and again at every session
+// is reported — once at this daemon's start, and again at every box
 // start on it, like a port collision, so a grant a second root's daemon
 // makes after this one booted is still reported.
 
 /// The answerer's record of granted addresses, under the daemon's state
 /// root — the one directory every daemon instance on this host shares
-/// (`minimal_state_dir`; the session store under it is shared the same way,
+/// (`minimal_state_dir`; the box store under it is shared the same way,
 /// which is what makes a box's session id a host-global key below).
 #[cfg(target_os = "linux")]
 const LEASE_RECORD_FILE: &str = "loopback-leases.json";
@@ -2616,8 +2616,8 @@ const LEASE_LOCK_FILE: &str = "loopback-leases.lock";
 pub enum LeaseNamespace {
     /// One box, by the session's stable id — the identifier the session
     /// store keys records by, unique across every daemon instance on the
-    /// host, and stable across the daemon restarts a resumed session
-    /// survives. *Not* the session's name, which a user may reuse for the
+    /// host, and stable across the daemon restarts a resumed box
+    /// survives. *Not* the box's name, which a user may reuse for the
     /// next box the moment this one exits.
     Box {
         #[serde(rename = "session")]
@@ -2661,7 +2661,7 @@ struct LeaseEntry {
 pub enum LoopbackGrant {
     /// The address the namespace holds — granted now, or already in the
     /// record: a namespace that already holds one is answered with it, which
-    /// is how a resumed session takes its address back after a restart
+    /// is how a resumed box takes its address back after a restart
     /// without ever holding it in memory.
     Granted(Ipv4Addr),
     /// Every address the answerer may grant on this host is held: the
@@ -2810,7 +2810,7 @@ impl RangeVerdict {
 /// holds a hand the verdict has not vouched for: a bounded wait for the
 /// verdict to land ([`LoopbackLeaseBook::await_vouch_for`]), so the name
 /// publishes once at its final address rather than moving under a live
-/// session's clients.
+/// box's clients.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct LoopbackLeaseBook {
@@ -2873,7 +2873,7 @@ pub struct LoopbackLeaseBook {
 /// first finalize holding an unvouched hand may wait for the range verdict
 /// to land (NET-123 §7.1). It is one deadline for the whole daemon, not a
 /// per-call wait: the deferred walk starts with the daemon, so a verdict
-/// that has not landed this long after the start is not one a session's
+/// that has not landed this long after the start is not one a box's
 /// start should be held for, and every waiter is answered by the same
 /// instant. A verdict that lands inside it publishes the hand; one that
 /// does not publishes the `127.0.0.1` interim, which the present landing's
@@ -2949,7 +2949,7 @@ impl LoopbackLeaseBook {
     /// After a close every method answers as over a closed book: grants
     /// withhold ([`LoopbackGrant::RecordUnavailable`]), and releases,
     /// sweeps, and collision reports report nothing — which is the
-    /// shutdown-time answer anyway, since the manager stops every session
+    /// shutdown-time answer anyway, since the manager stops every box
     /// before it closes the book. Closing an already-closed book is a
     /// no-op.
     pub fn close(&self) {
@@ -3043,7 +3043,7 @@ impl LoopbackLeaseBook {
     /// counted from the daemon's start ([`HAND_VERDICT_WAIT`]), so waiters
     /// never add up and all return together. A walk that has not answered by
     /// then is answered as "not vouched", so the caller publishes the
-    /// `127.0.0.1` interim rather than holding the session's start for a
+    /// `127.0.0.1` interim rather than holding the box's start for a
     /// probe the landing sweep will settle the moment it lands. A waiter
     /// woken late re-reads the verdict before the deadline decides, so a
     /// verdict landing in the same instant as the bound is still answered by
@@ -3181,7 +3181,7 @@ impl LoopbackLeaseBook {
         let Ok(mut entries) = self.read() else {
             return LoopbackGrant::RecordUnavailable;
         };
-        // The namespace may already hold an address — a resumed session
+        // The namespace may already hold an address — a resumed box
         // asking again after a restart, or a re-finalize. Answering with the
         // recorded one is what keeps a box's address stable across the
         // restart, and costs no second line in the record.
@@ -3248,7 +3248,7 @@ impl LoopbackLeaseBook {
         Some(address)
     }
 
-    /// Re-derives the record from the sessions that are still live: every
+    /// Re-derives the record from the boxes that are still live: every
     /// box whose session is gone from `live` loses its grant, and the
     /// addresses it freed come back.
     ///
@@ -3257,7 +3257,7 @@ impl LoopbackLeaseBook {
     /// as it re-registers their names — but a box whose session was destroyed
     /// while no daemon was running must not keep its address, or a host that
     /// cycles its boxes would run the pool down without a live box on it.
-    /// `live` is the session store's set of ids, which is shared by every
+    /// `live` is the box store's set of ids, which is shared by every
     /// daemon on the host the same way this record is, so the sweep is the
     /// answerer's own view of liveness, not one daemon's.
     ///
@@ -3265,7 +3265,7 @@ impl LoopbackLeaseBook {
     /// seconds the record stamps grants with, and it bounds the sweep: a
     /// line stamped at or after it is one some daemon granted while this one
     /// was starting — the race the liveness snapshot alone cannot see, since
-    /// another daemon's fresh grant is for a session this daemon read the
+    /// another daemon's fresh grant is for a box this daemon read the
     /// store before — so the sweep leaves such lines to liveness, and
     /// nothing is freed that a live neighbour may just have handed out. A
     /// line stamped before it predates this daemon, so no daemon granted it
@@ -3304,7 +3304,7 @@ impl LoopbackLeaseBook {
             .iter()
             .filter(|entry| match entry.namespace {
                 // The node's grant is for the node's lifetime, not a
-                // session's: never swept, whatever liveness says.
+                // box's: never swept, whatever liveness says.
                 LeaseNamespace::Node => false,
                 LeaseNamespace::Box { box_id: session } => {
                     !live.contains(&session) && entry.granted_at < daemon_start
@@ -3447,7 +3447,7 @@ fn namespace_holding(
 /// One warn line for `address`, a reserved local address a live publish
 /// holds on this host that no grant in this daemon's record names
 /// (NET-010) — the line both collision reports emit, the daemon's start and
-/// a session's, so the two say the same thing the same way and a
+/// a box's, so the two say the same thing the same way and a
 /// diagnostics bundle's daemon-log tail reads them as one report.
 #[cfg(target_os = "linux")]
 pub(crate) fn warn_publish_collision(address: Ipv4Addr) {
@@ -5376,7 +5376,7 @@ mod tests {
             Some("myservice".to_string())
         );
 
-        // After the session exits the entry is gone and the proxy no longer
+        // After the box exits the entry is gone and the proxy no longer
         // routes it.
         let removed = reg
             .deregister("myservice")
@@ -5397,7 +5397,7 @@ mod tests {
     /// same declared ports the attach path's map applied (NET-069). The
     /// lease and the publish are both kept by the stable session id, so a
     /// rename re-registers without a fresh report or a fresh address, and
-    /// only the session's end drops them.
+    /// only the box's end drops them.
     #[test]
     fn own_ip_name_is_held_from_finalize_at_the_published_address() {
         let mut reg = HostnameRegistry::new("dev", false);
@@ -5461,8 +5461,8 @@ mod tests {
         assert_eq!(route.box_name(), "web");
 
         // A rename withdraws and re-registers against the same lease and the
-        // same published address, passing the session's declared ports as the
-        // session actor does.
+        // same published address, passing the box's declared ports as the
+        // box actor does.
         reg.deregister("web");
         assert!(
             reg.register_own_ip(BoxId::nil(), "web", declared_ports())
@@ -5477,7 +5477,7 @@ mod tests {
             "the re-registration carries the same declared ports and address"
         );
 
-        // At session end the publish and the lease fact are dropped with the
+        // At box end the publish and the lease fact are dropped with the
         // name: nothing of the destroyed box's routes or addresses survives.
         assert_eq!(
             reg.unpublish_own_address(BoxId::nil()),
@@ -5494,7 +5494,7 @@ mod tests {
 
     /// The declared ingress ports of [`leased_ports`] as the session actor
     /// passes them ([`crate::net::switch::declared_request_ports`] over the
-    /// session's policy): the published external ports.
+    /// box's policy): the published external ports.
     fn declared_ports() -> BTreeSet<u16> {
         BTreeSet::from([18080])
     }
@@ -5533,7 +5533,7 @@ mod tests {
         );
     }
 
-    /// A session id from a literal UUID, distinct per test: the registry holds
+    /// A box id from a literal UUID, distinct per test: the registry holds
     /// publish and lease state by id, so two boxes in one registry must have
     /// two ids — sharing [`BoxId::nil`] would fake a collision and a
     /// shared publish.
@@ -5675,7 +5675,7 @@ mod tests {
         let port = BTreeSet::from([8080u16]);
 
         // One box publishing on the node's shared address, one on an address
-        // of its own — both registered from finalize, as the session actor
+        // of its own — both registered from finalize, as the box actor
         // does.
         reg.publish_own_address(shared, "shared", node, port.clone());
         reg.register_own_ip(shared, "shared", port.clone());
@@ -6060,7 +6060,7 @@ mod tests {
 
     /// NET-129: a shared port has exactly one holder. A standing holder
     /// keeps it whatever the ids of the boxes that publish after it; when
-    /// the holder is destroyed the port passes to the lowest session id
+    /// the holder is destroyed the port passes to the lowest box id
     /// still publishing it — the box created earliest — and to that box
     /// only, so the other box still yields, now to the new holder. The
     /// hand-over is returned as data, one entry, and names nothing a box at
@@ -6537,7 +6537,7 @@ mod tests {
             "a port nobody holds takes its next publish cleanly"
         );
 
-        // A release on a port the session still declares hands nothing over.
+        // A release on a port the box still declares hands nothing over.
         let second_ports = BTreeSet::from([7070u16]);
         reg.publish_own_address(second, "second", node, second_ports.clone());
         reg.record_dynamic_hold(second, node, 7070);
@@ -6724,7 +6724,7 @@ mod tests {
 
     /// The deprecated three-label form resolves to the same entry as the
     /// two-label one (NET-002). Matching keys on the `<host-id>` label, so a
-    /// dotted session name is not stripped at the wrong label.
+    /// dotted box name is not stripped at the wrong label.
     #[test]
     fn legacy_three_label_resolves_to_the_same_entry() {
         let mut reg = HostnameRegistry::new("local", false);
@@ -6760,15 +6760,15 @@ mod tests {
         assert_eq!(host_component("[::1]"), "[::1]");
     }
 
-    /// Deregistering a session that was never registered is a silent no-op, so
-    /// the manager can call it unconditionally on session teardown.
+    /// Deregistering a box that was never registered is a silent no-op, so
+    /// the manager can call it unconditionally on box teardown.
     #[test]
     fn deregister_unknown_box_is_a_noop() {
         let mut reg = HostnameRegistry::new("dev", false);
         assert_eq!(reg.deregister("ghost"), None);
     }
 
-    /// Two sessions whose names differ only in ASCII case fold to the same
+    /// Two boxes whose names differ only in ASCII case fold to the same
     /// hostname. Deregistering the first must leave the second's route in
     /// place, and deregistering the second must not panic.
     #[test]
@@ -6779,14 +6779,14 @@ mod tests {
         reg.register_host_net(BoxId::nil(), "case-r");
 
         // The second registration overwrote the shared hostname route, so the
-        // name resolves to the second session.
+        // name resolves to the second box.
         assert_eq!(
             reg.resolve("case-r.min.internal")
                 .map(|r| r.box_name().to_string()),
             Some("case-r".to_string())
         );
 
-        // Deregistering the first session must not withdraw the second's route.
+        // Deregistering the first box must not withdraw the second's route.
         assert_eq!(
             reg.deregister("Case-R").map(|h| h.as_str().to_string()),
             Some("case-r.min.internal".to_string())
@@ -6797,7 +6797,7 @@ mod tests {
             Some("case-r".to_string())
         );
 
-        // Deregistering the second session removes the route without panicking.
+        // Deregistering the second box removes the route without panicking.
         assert_eq!(
             reg.deregister("case-r").map(|h| h.as_str().to_string()),
             Some("case-r.min.internal".to_string())
@@ -6889,7 +6889,7 @@ mod tests {
         let namespace = LeaseNamespace::Box { box_id: box_id(5) };
 
         // The daemon that first granted, then the one that starts after it —
-        // the same session resuming on the second.
+        // the same box resuming on the second.
         let first = lease_book(&state_root);
         let granted = match first.grant(namespace) {
             LoopbackGrant::Granted(address) => address,
@@ -7089,7 +7089,7 @@ mod tests {
     /// The sweep's race guard: a grant another daemon made while this one
     /// was starting is not this sweep's to free, however stale the liveness
     /// snapshot this daemon took — the snapshot was read from the store
-    /// before the granting session ever appeared in it. The stamp bounds
+    /// before the granting box ever appeared in it. The stamp bounds
     /// the sweep; the next daemon, starting after the grant, is the one
     /// whose sweep liveness alone decides it.
     #[cfg(target_os = "linux")]
@@ -7481,7 +7481,7 @@ mod tests {
     /// verdict landing inside the bound vouches for the hand, an absent one
     /// refuses it at once, and a verdict that never lands has the deadline
     /// answered as "not vouched" so the caller publishes the interim
-    /// instead of holding the session's start forever. The deadline here is
+    /// instead of holding the box's start forever. The deadline here is
     /// moved to tens of milliseconds away so the expiry is proven without
     /// the real deadline's five seconds.
     #[cfg(target_os = "linux")]

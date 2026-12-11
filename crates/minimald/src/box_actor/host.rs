@@ -751,7 +751,7 @@ pub(super) fn watch_entrypoint_exit(
     (watched, watch)
 }
 
-/// Where in the session lifecycle a host launch is happening, which decides
+/// Where in the box lifecycle a host launch is happening, which decides
 /// whether the launch has to wait for an `Active` record.
 ///
 /// Only [`BoxActor::finalize`]'s launch is `Activating`. Every other
@@ -775,7 +775,7 @@ pub(super) enum LaunchPhase {
 ///
 /// A hook's own timeout is capped at
 /// [`MAX_HOOK_TIMEOUT`](boxes::core::lifecyclehook::MAX_HOOK_TIMEOUT)
-/// to keep one from holding a session open, but nothing bounds how many
+/// to keep one from holding a box open, but nothing bounds how many
 /// hooks a composition may carry — so without a total, N of them at the
 /// cap would hold a destroy for N×5 minutes and defeat the point. This
 /// is that total. Wide enough that an honest teardown never meets it;
@@ -788,7 +788,7 @@ pub(super) const TEARDOWN_HOOK_BUDGET: std::time::Duration = std::time::Duration
 /// Nothing else about a host launch is time-bounded, because every other
 /// caller is a user waiting on their own attach. A teardown is not: the
 /// hooks are a courtesy and the destroy is the contract, so the launch
-/// gets a deadline and the session is torn down either way. Generous
+/// gets a deadline and the box is torn down either way. Generous
 /// enough to cover a cold cache on a loaded box — this is a backstop
 /// against a wedge, not a performance budget.
 pub(super) const HOOK_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -796,7 +796,7 @@ pub(super) const HOOK_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration:
 /// Deadline for a read-only probe of a session's host — the terminal
 /// attributes and the screen snapshot.
 ///
-/// Spawning those probes off the session actor (see
+/// Spawning those probes off the box actor (see
 /// [`BoxActor::handle_message`]) keeps the *actor* responsive, but says
 /// nothing about the spawned task: against a host that never answers, an
 /// unbounded probe outlives every caller that gave up on it. Nor does it
@@ -810,7 +810,7 @@ pub(super) const HOOK_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration:
 ///
 /// So the probe is bounded here too, not only at its callers: a task that
 /// cannot answer within the deadline ends, and the caller reads the same
-/// `None` a session with no running host already reports.
+/// `None` a box with no running host already reports.
 ///
 /// [`crate::box_manager::BoxManager`] bounds these probes again on its own
 /// mainloop. That is not redundant — this deadline covers a wedged *host*,
@@ -1156,7 +1156,7 @@ impl BoxActor {
                 }
                 // Signal the process to die, then stop its runtime loop so the
                 // sandbox files backing its rootfs are released before the
-                // caller removes the session's directory tree. The wait is
+                // caller removes the box's directory tree. The wait is
                 // bounded and aborts a wedged loop rather than parking shutdown
                 // behind it — see [`BoxActor::kill_and_stop_loop`].
                 Self::kill_and_stop_loop(&host, &mut task, for_shutdown).await;
@@ -1174,7 +1174,7 @@ impl BoxActor {
         );
     }
 
-    /// Launches a host for this session.
+    /// Launches a host for this box.
     ///
     /// The one path all callers take: [`Self::attach`], which has a client
     /// channel and passes it in as `progress` so the sandbox coming up is
@@ -1383,7 +1383,7 @@ impl BoxActor {
                 paths,
                 sz,
                 channel: None,
-                // Mint a handle to this session ID in the sessions actor/manager.
+                // Mint a handle to this box ID in the sessions actor/manager.
                 control: Some(BoxControl::new(self.manager.clone(), record.id)),
                 delta,
                 archives_dir,
@@ -1618,7 +1618,7 @@ impl BoxActor {
             == Some(true)
     }
 
-    /// Records the launch's own placement outcome on this session's record
+    /// Records the launch's own placement outcome on this box's record
     /// (NET-079): `per_box` when the launch placed this session's
     /// host-address box in a classifier leaf of the host's tree, `none` when
     /// it did not. The box's record of its own launch, in the daemon-owned
@@ -1631,7 +1631,7 @@ impl BoxActor {
     /// though it had one, so the caller kills the box this launch minted
     /// and fails the launch on `Err`. That is what keeps a record with no
     /// outcome meaning "never launched", which is the state the reads'
-    /// fall-back answers for a created session
+    /// fall-back answers for a created box
     /// (`displayed_host_ip_enforcement`).
     pub(super) async fn record_launch_outcome(
         &self,
@@ -1751,7 +1751,7 @@ impl BoxActor {
         }
     }
 
-    /// Hands back this session's host, launching one if none is running.
+    /// Hands back this box's host, launching one if none is running.
     ///
     /// Unlike [`Self::attach`] there is no channel: the host is minted with
     /// nothing bound to it, because the caller wants the *sandbox* — to run a
@@ -2345,7 +2345,7 @@ impl BoxActor {
         outcome
     }
 
-    /// True when this session's composition declares at least one script for
+    /// True when this box's composition declares at least one script for
     /// `event`. Gates the headless host launches ([`Self::finalize`]'s and
     /// [`Self::run_detach_hooks`]'s): without it, a transition would pay for
     /// a sandbox no hook is going to use.
@@ -2362,11 +2362,11 @@ impl BoxActor {
             .any(|ph| event.script_of(ph.hook()).is_some())
     }
 
-    /// Runs this session's hooks for `event` headlessly, minting a host
+    /// Runs this box's hooks for `event` headlessly, minting a host
     /// first when none is running.
     ///
     /// The launch is what makes this reliable. A hook runs *inside* the
-    /// session, so it needs a process whose namespaces it can join, and
+    /// box, so it needs a process whose namespaces it can join, and
     /// neither teardown transition is guaranteed one: the host slot outlives
     /// the host process, so a session whose shell has exited still holds a
     /// handle to a host that can no longer run anything, and a session that
@@ -2393,13 +2393,13 @@ impl BoxActor {
         }
         // `Attached`, not `Activating`: both transitions only happen once the
         // session is `Active`, so neither has reason to skip the status gate.
-        // A session torn down before it activated (an aborted finalize leaves
+        // A box torn down before it activated (an aborted finalize leaves
         // it `Materializing`) is refused here and skips its hooks — teardown
         // for setup that never completed.
         //
         // Timed out rather than simply awaited: this runs on the destroy
         // path, and building a sandbox reaches the filesystem, the package
-        // cache, and (for an own-IP session) the network switch. A session
+        // cache, and (for an own-IP box) the network switch. A box
         // must always be destroyable, so a launch that wedges has to cost
         // its hooks rather than the whole teardown.
         match tokio::time::timeout(

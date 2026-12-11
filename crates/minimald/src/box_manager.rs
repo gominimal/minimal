@@ -27,7 +27,7 @@ use composables::{
 };
 pub use handle::{BoxControl, BoxManagerHandle, WeakBoxManagerHandle};
 
-/// A short summary of the metadata of a session.
+/// A short summary of the metadata of a box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxInfo {
     pub id: BoxId,
@@ -36,13 +36,13 @@ pub struct BoxInfo {
     /// `ListSessions` so a client can match sessions against the current
     /// working directory without a per-session `GetSessionRecord` round-trip.
     pub project_path: paths::HostAbsPath,
-    /// The session's lifecycle status, surfaced so a client picker can
+    /// The box's lifecycle status, surfaced so a client picker can
     /// render a state glyph.
     pub status: boxes::BoxState,
     pub attrs: Option<HostAttrs>,
 }
 
-/// A key you can use to identify a session.
+/// A key you can use to identify a box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxKeyPredicate {
     Id(BoxId),
@@ -87,7 +87,7 @@ impl BoxIdNotMinted {
 /// many creates this daemon has refused because a host-address box's
 /// declaration named rules the classifier cannot enforce while the host
 /// decided per box. Process-global like the fact it reads — the count is
-/// the daemon's, not a session's — and only counted here: a launch
+/// the daemon's, not a box's — and only counted here: a launch
 /// refused on the same ground is that launch's own refusal, logged beside
 /// the box it refused, never a create this counter saw.
 static REFUSED_UNENFORCEABLE_CREATES: std::sync::atomic::AtomicU64 =
@@ -243,7 +243,7 @@ async fn create_host_ip_fact(
 /// Assemble a [`boxes::Record`] from the out-of-band session
 /// config and the SSH-supplied username, then validate its policy.
 /// Returns `Err(io::InvalidInput)` if the policy is incompatible
-/// with the network mode (R2.1) — so an invalid session is never
+/// with the network mode (R2.1) — so an invalid box is never
 /// written to the store. The `id` field is left as `nil`; the store
 /// mints the record's box id at `create` time.
 ///
@@ -358,7 +358,7 @@ impl<T> Responder<T> {
 }
 
 /// CreateSession payload — boxed so it doesn't dominate
-/// `ManagerMessage`'s size (the variant carries a full session
+/// `ManagerMessage`'s size (the variant carries a full box
 /// config; other variants are just a few words).
 #[derive(Debug)]
 struct CreateSessionMsg {
@@ -2606,7 +2606,7 @@ enum ManagerMessage {
         Responder<Option<(boxes::Record, boxes::store::DiskBox)>>,
     ),
     GetBox(BoxKeyPredicate, Responder<Option<BoxHandle>>),
-    /// The handle of the session's live actor, if it has one. Read-only
+    /// The handle of the box's live actor, if it has one. Read-only
     /// against the `running` map: unlike [`GetBox`](Self::GetBox)
     /// it never starts an actor, so a stopped box stays without one. Linux
     /// only, like the publish-move receiver that asks it: on macOS minimald
@@ -2616,26 +2616,26 @@ enum ManagerMessage {
     /// Snapshot a running session's terminal screen (`min dash`'s
     /// `GetSessionScreen`). Read-only against the `running` map — unlike
     /// [`GetBox`](Self::GetBox) it never starts an actor, and a
-    /// session with no live host answers `None`.
+    /// box with no live host answers `None`.
     GetScreen(
         BoxKeyPredicate,
         Responder<Option<minimald_rpc::ScreenSnapshot>>,
     ),
-    /// Read a session's persisted composition snapshot. Read-only
+    /// Read a box's persisted composition snapshot. Read-only
     /// against the store — like [`GetRecord`](Self::GetRecord) and
     /// unlike [`GetBox`](Self::GetBox), it never starts an
-    /// actor, so inspecting a stopped session leaves it stopped.
+    /// actor, so inspecting a stopped box leaves it stopped.
     GetComposition(
         BoxKeyPredicate,
         Responder<Option<boxes::core::compose::Composition>>,
     ),
-    /// How many session actors are live. Test-only, and the only way
+    /// How many box actors are live. Test-only, and the only way
     /// to observe the read-only-ness of [`GetRecord`](Self::GetRecord)
     /// and [`GetComposition`](Self::GetComposition) — "did that query
     /// start an actor?" is otherwise invisible from outside.
     #[cfg(test)]
     RunningCount(Responder<usize>),
-    /// The ids of the live session actors, in the order the `running`
+    /// The ids of the live box actors, in the order the `running`
     /// map holds them. Test-only: it shows that the holder keeps its boxes
     /// in box id order, which is their creation order.
     #[cfg(test)]
@@ -2643,7 +2643,7 @@ enum ManagerMessage {
     CreateSession(Box<CreateSessionMsg>),
     /// A create that carries the box's spec (BOX-068).
     CreateBox(Box<CreateBoxMsg>),
-    /// Destroy a session; with `true`, only if it has not finished
+    /// Destroy a box; with `true`, only if it has not finished
     /// activating (`None` when it was kept).
     DeleteBox(BoxId, bool, Responder<Option<Vec<String>>>),
     /// Reap the box `id` only if its record is `stopped` or `exited` and
@@ -2660,7 +2660,7 @@ enum ManagerMessage {
     HandOverName(NameHandOver, Responder<Option<BoxId>>),
     Shutdown(bool, Responder<Result<(), ()>>),
     /// Bring up the actor of every `Active` record whose box owns a name,
-    /// so a restarted daemon routes the names of the sessions it restored
+    /// so a restarted daemon routes the names of the boxes it restored
     /// (see [`BoxManagerHandle::resume_active_boxes`]). Answers with how many
     /// actors it started.
     #[cfg(target_os = "linux")]
@@ -2673,7 +2673,7 @@ enum ManagerMessage {
     /// Fire-and-forget: drop the name claim of a resume that ended, as
     /// refused or as running (BOX-025). A no-op for an id with no claim.
     ReleaseNameClaim(BoxId),
-    /// Fire-and-forget: drop the `running` entry for a session whose actor
+    /// Fire-and-forget: drop the `running` entry for a box whose actor
     /// terminated on its own (abort, failed verdict resume, create failure).
     /// A no-op for an id already removed; ids are never reused, so a stale
     /// evict can't remove a fresh actor.
@@ -2728,7 +2728,7 @@ impl ManagerMessage {
 /// Follows the actor pattern.
 #[derive(Debug)]
 pub struct BoxManager {
-    /// Cancelled once a shutdown proceeds, before any session is stopped.
+    /// Cancelled once a shutdown proceeds, before any box is stopped.
     /// Shared with every [`BoxManagerHandle`], so a command the shutdown ends
     /// can tell (see [`BoxManagerHandle::is_shutting_down`]).
     in_shutdown: CancellationToken,
@@ -2762,10 +2762,10 @@ pub struct BoxManager {
     weak_self: WeakBoxManagerHandle,
 
     /// Daemon-scoped mctx state (config, stdlib_dir, vcs, cache) cloned
-    /// into each session actor, which composes its loadout and builds its
+    /// into each box actor, which composes its loadout and builds its
     /// per-session `mctx::Context` on top. Built once at daemon startup by
     /// the caller (which keeps its own handle on it, for the housekeeping
-    /// that runs outside any session) and shared here behind an `Arc`.
+    /// that runs outside any box) and shared here behind an `Arc`.
     daemon_ctx: Arc<mctx::DaemonContext>,
 
     minimal_state_dir: DaemonAbsPath,
@@ -2798,7 +2798,7 @@ pub struct BoxManager {
     loopback: Arc<crate::net::dns::LoopbackLeaseBook>,
 
     /// Whether this daemon opted out of the deny-all egress default
-    /// (NET-077), threaded from the server config into every session actor
+    /// (NET-077), threaded from the server config into every box actor
     /// so each one resolves its own effective egress (NET-074) the same way
     /// the RPC path does.
     deny_all_opt_out: bool,
@@ -2811,7 +2811,7 @@ pub struct BoxManager {
 }
 
 impl BoxManager {
-    /// Launches a sessions manager managing sessions in
+    /// Launches a box manager managing boxes in
     /// the given minimal state dir. `home` is where it looks for the
     /// node-local proxy's published identity.
     pub async fn init(
@@ -2952,7 +2952,7 @@ impl BoxManager {
         let (hostnames, loopback) = {
             // This daemon's start, on the record's own clock: the stamp the
             // sweep's race guard reads. A grant another daemon on this host
-            // makes from this moment on — most importantly for a session
+            // makes from this moment on — most importantly for a box
             // whose record the liveness snapshot below was read without —
             // is never this sweep's to free, so a stopped host's fresh
             // grants survive this daemon's start rather than being read as
@@ -3097,7 +3097,7 @@ impl BoxManager {
                 // The blocking work below — the book's std-Mutex'd flock and
                 // the registry's std RwLock, not the awaited walk — is a
                 // deliberate choice, not an oversight: it is the same class
-                // of ask a session actor's own `lease_loopback_address`
+                // of ask a box actor's own `lease_loopback_address`
                 // makes on the same runtime, and both are bounded by the
                 // other holders' critical sections (a small-file
                 // read-modify-write, a registry read), so neither parks a
@@ -3153,13 +3153,13 @@ impl BoxManager {
             #[cfg(all(test, target_os = "linux"))]
             loopback: Arc::clone(&loopback),
         };
-        // A non-owning path back to this actor, handed to each spawned session
+        // A non-owning path back to this actor, handed to each spawned box
         // so its binding can request destruction (see `weak_self`).
         let weak_self = handle.downgrade();
         // NET-129: each shared-address port the registry hands to a new
         // holder is passed to that box's session, which binds the port's
         // forward if the box is running. Off the registry's lock and off
-        // the session that made the hand-over, which may be the destroyed
+        // the box that made the hand-over, which may be the destroyed
         // holder this manager is still waiting on.
         #[cfg(target_os = "linux")]
         {
@@ -3212,7 +3212,7 @@ impl BoxManager {
             root.in_scope(|| crate::traced::spawn(serve));
         }
         // #2748: each move of a box's publish is passed to that box's
-        // session, which binds its declared ports at the new address and
+        // box, which binds its declared ports at the new address and
         // moves the forwards its `min net expose` bound at the old one, if
         // the box is running. Off the registry's lock, like the hand-overs
         // above. Only a live actor is asked: the landing moves stopped boxes
@@ -3464,7 +3464,7 @@ impl RangeWalk {
                 // The shutdown shape: a daemon that went down mid-walk has
                 // closed its book, and the grant that comes back is the
                 // closed book's, not a fault on the host — the manager stops
-                // every session before it closes, so there is nothing left
+                // every box before it closes, so there is nothing left
                 // to publish an interim for either. An unreadable record
                 // lands here too, said at the same level: neither is a
                 // verdict about this host's range.
@@ -3760,7 +3760,7 @@ pub(crate) fn draw_interim_upgrades(
 /// address it was drawn — under the write lock, and only if the box still
 /// exists. The draw ran outside every registry lock, so between it and this
 /// the box may have been destroyed, its name taken over by a
-/// rename or a later session, or its publish moved off the interim by its
+/// rename or a later box, or its publish moved off the interim by its
 /// own next registration; names are first-writer-owned, so any of those
 /// means the move publishes nothing. `true` when the move was made, `false`
 /// when it was discarded. A discarded box whose publish is gone — the
@@ -3788,7 +3788,7 @@ pub(crate) fn draw_interim_upgrades(
 /// The re-check is a runtime one, not an ordering argument: the landing
 /// runs on the deferred walk's own spawned task
 /// ([`crate::box_manager::BoxManager::init`]), never through the manager's
-/// mailbox or a session actor's, so a destroy can land anywhere between
+/// mailbox or a box actor's, so a destroy can land anywhere between
 /// the draw's enumeration, its grant, and this apply.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_interim_upgrade(
@@ -3868,13 +3868,13 @@ pub(crate) fn apply_interim_upgrade(
     false
 }
 
-/// The ids of every session record the store holds: the store's whole live
-/// set, not this daemon's. The session store lives under the shared state
+/// The ids of every box record the store holds: the store's whole live
+/// set, not this daemon's. The box store lives under the shared state
 /// root, so every daemon instance on the host reads the same set — which is
 /// what makes a box's session id a host-global key, and the answerer's
 /// start-time sweep ([`crate::net::dns::LoopbackLeaseBook::release_dead_boxes`])
 /// a verdict about the *host*, not about which daemon happened to restart:
-/// a grant is dead exactly when its session is gone from the store, however
+/// a grant is dead exactly when its box is gone from the store, however
 /// many daemons are running.
 #[cfg(target_os = "linux")]
 async fn live_box_ids(
@@ -4473,16 +4473,16 @@ pub(crate) struct EndedBox {
 /// attributes [`ManagerMessage::List`] reports, and the screen snapshot
 /// [`ManagerMessage::GetScreen`] answers with.
 ///
-/// A probe crosses two more actor mailboxes — the session actor, then its
+/// A probe crosses two more actor mailboxes — the box actor, then its
 /// host — either of which can legitimately be mid-operation. The manager's
 /// mainloop is serial and is the single entry point for *every* session RPC,
 /// so it must never wait on one of them without a bound: a session that could
 /// not answer once wedged `min ls`, `min session ...` and even `Shutdown`
 /// daemon-wide until the daemon was killed. A session that misses the
-/// deadline reports no `attrs` / no screen, which is what a session with no
+/// deadline reports no `attrs` / no screen, which is what a box with no
 /// running host already reports.
 ///
-/// Aliases the session actor's bound on the same probes rather than picking
+/// Aliases the box actor's bound on the same probes rather than picking
 /// its own number, so the two hops cannot drift apart.
 const HOST_PROBE_TIMEOUT: std::time::Duration = crate::box_actor::HOST_PROBE_TIMEOUT;
 
@@ -4513,13 +4513,13 @@ impl BoxManager {
     /// on-disk record if the session is known but not running. Shared by
     /// every manager operation that needs a session actor.
     ///
-    /// The store is consulted *before* the running map so a session mid-
+    /// The store is consulted *before* the running map so a box mid-
     /// self-teardown (its actor deleted the record but hasn't been evicted
     /// yet) resolves to `None` rather than a dying handle. Record status
     /// doesn't gate resolution: the actor's state machine decides which
     /// operations are valid, including for a `Pending` record brought up
     /// without its (in-memory only, so long-gone) compose state — such a
-    /// session resolves to an unconfigured `Draft` that can be re-configured
+    /// box resolves to an unconfigured `Draft` that can be re-configured
     /// or aborted, rather than to an unreachable record.
     async fn resolve_box(
         &mut self,
@@ -4538,9 +4538,9 @@ impl BoxManager {
         // Being torn down: the record outlives the actor by the length of
         // its teardown task, and a session in that window is gone, not idle.
         // Checked before `running`: a cleanup destroy leaves its actor there
-        // while the actor decides (it may keep the session), and a handle
+        // while the actor decides (it may keep the box), and a handle
         // given out meanwhile would queue behind that destroy, against a
-        // session the system may have ended by the time it is served.
+        // box the system may have ended by the time it is served.
         if self
             .tearing_down
             .lock()
@@ -4555,7 +4555,7 @@ impl BoxManager {
         // Not running, start it! The find above is an await, so a teardown
         // can delete the record and leave the tearing-down set before the
         // check that follows it; the actor then fails to read a record that
-        // is gone, and that is "no such session" to the caller, not an error.
+        // is gone, and that is "no such box" to the caller, not an error.
         let h = match BoxActor::run(self.box_config(handle)).await {
             Ok(h) => h,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -4565,7 +4565,7 @@ impl BoxManager {
         Ok(Some(h))
     }
 
-    /// Whether the session that answers to `name` is in the tearing-down
+    /// Whether the box that answers to `name` is in the tearing-down
     /// set: `None` when no record answers to it any more (a teardown that
     /// ended since the caller's collision). A store error reads as
     /// `Some(false)`: the caller then reports the plain collision it
@@ -4595,7 +4595,7 @@ impl BoxManager {
     /// `stopped`, so this resume skips it, and the box's next attach resumes
     /// it from its stored spec (BOX-025). What this resume still finds
     /// `Active` is a record whose box is still live, plus a run's box, which
-    /// it destroys (NET-131). A session's name is
+    /// it destroys (NET-131). A box's name is
     /// registered when its actor starts ([`BoxActor::run`]), and a restarted
     /// daemon otherwise starts an actor only when an RPC first names the
     /// session, so until then the name of a session `min ls` lists as active
@@ -4622,9 +4622,9 @@ impl BoxManager {
     /// A record whose box name is already routed for another session is not
     /// resumed: [`crate::net::dns::HostnameRegistry`] lets the later
     /// registration take the route over, and a restart must not move a name
-    /// from one session to another. The check keys on the session id, not
-    /// the name — two restored sessions can share one registry name
-    /// outright (two unnamed sessions whose project directories share a
+    /// from one box to another. The check keys on the box id, not
+    /// the name — two restored boxes can share one registry name
+    /// outright (two unnamed boxes whose project directories share a
     /// basename), the pair the store's name-uniqueness check never sees, as
     /// well as fold to one hostname. That record keeps the lazy path.
     /// A record that cannot be read, or whose actor fails to start, is
@@ -5016,7 +5016,7 @@ impl BoxManager {
         }
     }
 
-    /// The spawn-time config for a session actor backing `record`. The one
+    /// The spawn-time config for a box actor backing `record`. The one
     /// place the daemon-scoped dependencies are gathered, so the create and
     /// bring-up-from-disk paths can't hand their actors different worlds.
     fn box_config(&self, record: BoxRecordHandle) -> BoxActorConfig {
@@ -5037,7 +5037,7 @@ impl BoxManager {
         }
     }
 
-    /// Allocate a session's record and bring its actor up as `Draft`.
+    /// Allocate a box's record and bring its actor up as `Draft`.
     /// Compose is *not* driven from here: the client's `cmd_activate` runs
     /// its own workspace upload (`WorkspaceFilesTarZst`) after the
     /// returned id, then sends a separate `ConfigureLoadout` RPC that the
@@ -5047,7 +5047,7 @@ impl BoxManager {
     /// populated once the upload has landed.
     ///
     /// If the actor can't be spawned the record is rolled back — the caller
-    /// never received an id, so nothing else could ever reach the session to
+    /// never received an id, so nothing else could ever reach the box to
     /// abort it, and a `Pending` record left parked would hold its name
     /// hostage.
     #[tracing::instrument(
@@ -5574,15 +5574,15 @@ impl BoxManager {
         } else {
             let handle = match create(record).await {
                 Ok(handle) => handle,
-                // The name may be held by a session whose destroy is still
+                // The name may be held by a box whose destroy is still
                 // running (its record outlives its actor by the length of the
                 // teardown task, a stalled clone's connect timeout at worst):
                 // say so, rather than report a plain collision the user cannot
-                // see in `min ls`, where that session is no longer listed.
+                // see in `min ls`, where that box is no longer listed.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // The teardown runs beside this mainloop, so it can end
                     // between the collision and the re-read: a record gone by
-                    // then was a session destroyed meanwhile, and the name is
+                    // then was a box destroyed meanwhile, and the name is
                     // free now, so take it. Once: a second collision is a
                     // session created meanwhile, which is a plain collision.
                     let Some(name) = name.clone() else {
@@ -5841,11 +5841,11 @@ impl BoxManager {
     /// Handles a specific message recieved by the manager.
     async fn handle_message(&mut self, msg: ManagerMessage) {
         match msg {
-            // Lists all sessions.
+            // Lists all boxes.
             ManagerMessage::List(r) => {
                 let running = &self.running;
                 let store = &self.store;
-                // A session being torn down is gone here as it is to the
+                // A box being torn down is gone here as it is to the
                 // resolver: its record outlives its actor only by the length
                 // of the teardown task.
                 let tearing_down = self
@@ -5947,7 +5947,7 @@ impl BoxManager {
                 })
                 .await;
             }
-            // Gets the record for a specific session.
+            // Gets the record for a specific box.
             ManagerMessage::GetRecord(pred, r) => {
                 let tearing_down = self
                     .tearing_down
@@ -6031,8 +6031,8 @@ impl BoxManager {
                 })
                 .await;
             }
-            // Get the session actor for the predicate, starting it
-            // if the session is known but not running.
+            // Get the box actor for the predicate, starting it
+            // if the box is known but not running.
             ManagerMessage::GetBox(pred, r) => {
                 r.handle(self.resolve_box(pred)).await;
             }
@@ -6042,7 +6042,7 @@ impl BoxManager {
                 r.handle(async move { Ok::<_, BoxManagerError>(running) })
                     .await;
             }
-            // Snapshot a running session's screen without starting its
+            // Snapshot a running box's screen without starting its
             // actor. A name resolves through the store to its id, then the
             // `running` map answers only for live actors.
             ManagerMessage::GetScreen(pred, r) => {
@@ -6085,12 +6085,12 @@ impl BoxManager {
                             .await;
                         });
                     }
-                    // Unknown session, or known but not running: answered
+                    // Unknown box, or known but not running: answered
                     // here, since neither touches a host.
                     other => r.handle(async move { other.map(|_| None) }).await,
                 }
             }
-            // Create a session: allocate the record (as `Pending`) and spawn
+            // Create a box: allocate the record (as `Pending`) and spawn
             // the session actor. Composing the loadout and promoting the
             // record still belong to the actor; the RPC handler drives that
             // step inline against the freshly-spawned actor, so the client
@@ -6133,7 +6133,7 @@ impl BoxManager {
                     });
                 responder.handle(async move { created }).await;
             }
-            // Deletes a session: see `delete_box`.
+            // Deletes a box: see `delete_box`.
             ManagerMessage::DeleteBox(id, only_if_unfinalized, r) => {
                 self.destroy_box(id, only_if_unfinalized, r).await;
             }
@@ -6153,9 +6153,9 @@ impl BoxManager {
             }
             ManagerMessage::Shutdown(force, r) => {
                 r.handle(async {
-                    // Busy sessions (a `Draft` awaiting its verdict, or a
+                    // Busy boxes (a `Draft` awaiting its verdict, or a
                     // live host) block an unforced shutdown. Idle actors
-                    // don't: every created session now has one, so mere
+                    // don't: every created box now has one, so mere
                     // existence can't be the guard or a create-and-
                     // disconnect client would wedge unforced shutdowns
                     // forever.
@@ -6168,7 +6168,7 @@ impl BoxManager {
                     }
 
                     self.in_shutdown.cancel();
-                    // Stop live sessions. Each actor kills its host and
+                    // Stop live boxes. Each actor kills its host and
                     // withdraws its own PTask hostname (R3.5) on the way
                     // down; records — and, with them, the loopback grants
                     // their boxes would resume at — are kept, since shutdown
@@ -6272,10 +6272,10 @@ impl BoxManager {
                 return;
             }
         };
-        // A destroy only for an unfinished session (inbox#690) goes
+        // A destroy only for an unfinished box (inbox#690) goes
         // to a live actor unclaimed: the actor decides, after any
         // finalize ahead of it in its mailbox, and evicts itself if
-        // it destroys. An idle session has no finalize in flight, so
+        // it destroys. An idle box has no finalize in flight, so
         // its record answers: a finished one is kept, an unfinished
         // one takes the unconditional path below.
         if only_if_unfinalized {
@@ -6302,13 +6302,13 @@ impl BoxManager {
                 // In the tearing-down set until the actor answers, as
                 // an unconditional destroy is for its whole teardown:
                 // a second destroy is refused rather than queued
-                // behind this one (where it would destroy a session
+                // behind this one (where it would destroy a box
                 // this one reports kept), a listing skips the
-                // session rather than reading a record the actor may
+                // box rather than reading a record the actor may
                 // be deleting, and a resolve finds nothing (the actor
-                // stays in `running`, unclaimed, since the session
+                // stays in `running`, unclaimed, since the box
                 // may be kept; the set is what hides it). A kept
-                // session leaves the set with the answer, and is
+                // box leaves the set with the answer, and is
                 // listed and resolved again.
                 let tearing_down = Arc::clone(&self.tearing_down);
                 let handle = handle.clone();
@@ -6330,8 +6330,8 @@ impl BoxManager {
                             // yet evicted) reads as destroyed above,
                             // and may have died without deleting its
                             // record. Only a destroyed answer removes
-                            // a leftover: a kept session's record is
-                            // the session. `NotFound` is the normal,
+                            // a leftover: a kept box's record is
+                            // the box. `NotFound` is the normal,
                             // already-deleted case.
                             if answer.is_some()
                                 && let Err(e) = handle.delete().await
@@ -6344,7 +6344,7 @@ impl BoxManager {
                         .await;
                         // Out of the set before the answer goes out: a
                         // caller that reads the record or the listing on
-                        // the reply must not find a kept session still
+                        // the reply must not find a kept box still
                         // hidden behind the set.
                         drop(release);
                         r.handle(async { answer }).await;
@@ -6368,7 +6368,7 @@ impl BoxManager {
                 }
             }
         }
-        // One teardown per session: a second destroy that lands
+        // One teardown per box: a second destroy that lands
         // while the first runs is refused rather than brought up
         // as a fresh actor whose hooks would run again.
         let tearing_down = Arc::clone(&self.tearing_down);
@@ -6390,13 +6390,13 @@ impl BoxManager {
             .await;
             return;
         }
-        // Teardown belongs to the actor, so an idle session gets
+        // Teardown belongs to the actor, so an idle box gets
         // one brought up rather than having its record deleted
         // out from under it. That used to be a fair shortcut —
-        // "nothing to undo" — but a session's `on_destroy` hooks
+        // "nothing to undo" — but a box's `on_destroy` hooks
         // now run on this path, and skipping the actor skipped
-        // them silently for any session whose actor had been
-        // reaped (every session, after a daemon restart).
+        // them silently for any box whose actor had been
+        // reaped (every box, after a daemon restart).
         //
         // Claimed here, brought up and torn down on a task of its
         // own: the mainloop awaits neither the actor's start (a
@@ -6419,7 +6419,7 @@ impl BoxManager {
                 };
                 r.handle(async {
                     // A shutdown that began after this destroy was
-                    // accepted: an idle session is not brought up
+                    // accepted: an idle box is not brought up
                     // now (a fresh actor and sandbox while shutdown
                     // waits on this task). The destroy is refused, as
                     // one that arrived during shutdown is above, and
@@ -6450,7 +6450,7 @@ impl BoxManager {
                             // restart-orphaned `Materializing` one is the
                             // known case — must still be destroyable, so
                             // fall through to deleting it directly. A
-                            // session that cannot be torn down is worse
+                            // box that cannot be torn down is worse
                             // than one torn down without its hooks.
                             Err(e) => {
                                 tracing::warn!(
@@ -7755,7 +7755,7 @@ mod create_stamp_tests {
         DaemonAbsPath::try_new(p.to_str().unwrap()).unwrap()
     }
 
-    /// A manager over fresh state and cache directories, its sessions on
+    /// A manager over fresh state and cache directories, its boxes on
     /// the mock launcher, so no create here starts a real box.
     async fn manager() -> (TempDir, TempDir, BoxManagerHandle) {
         let state = TempDir::new().unwrap();

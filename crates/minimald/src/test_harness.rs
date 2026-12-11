@@ -430,9 +430,9 @@ impl TestServer {
         ListedExec(entry)
     }
 
-    /// Bring a session up (make it "live") by looking it up in the
-    /// sessions manager. A persisted session is not "live" until
-    /// `get_box` is called, which starts the session actor.
+    /// Bring a box up (make it "live") by looking it up in the
+    /// box manager. A persisted box is not "live" until
+    /// `get_box` is called, which starts the box actor.
     pub async fn bring_box_up(&self, box_id: boxes::BoxId) {
         let mngr = self.state.box_manager().await;
         mngr.get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
@@ -441,10 +441,10 @@ impl TestServer {
             .expect("session should be retrievable");
     }
 
-    /// Seed a project mfile into a session's daemon-side workspace,
+    /// Seed a project mfile into a box's daemon-side workspace,
     /// standing in for the client's `WorkspaceFilesTarZst` upload.
     ///
-    /// The composer reads a session's project config out of its workspace,
+    /// The composer reads a box's project config out of its workspace,
     /// never from the record's `project_path` — that's a path on the
     /// *client's* machine. So a test that wants `ConfigureLoadout` to see a
     /// project seeds it here, between `CreateSession` and `ConfigureLoadout`,

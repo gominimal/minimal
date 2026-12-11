@@ -209,7 +209,7 @@ impl ExposedMapping {
 
 /// A declared port's forwarder, owned by the daemon (NET-121): the mapping the
 /// switch bound for it, the internal port it forwards to, and — when the box
-/// carries a session gate — that gate, which the forwarder's own
+/// carries a box gate — that gate, which the forwarder's own
 /// [`revoke`](Self::revoke) drives. `revoke` refuses the port at the relay's
 /// ingress legs, terminates the connections the gate holds, and only then
 /// unexposes. The patched switch's unexpose closes the forward's listener and
@@ -908,7 +908,7 @@ fn handed_bind(
 
 /// Removes every forward in `bound` from the switch's `control_sock` (R2.3
 /// teardown on PTask exit). Best-effort: a failed unexpose is logged and the
-/// rest still attempted, since teardown runs on the session-end path where there
+/// rest still attempted, since teardown runs on the box-end path where there
 /// is no caller left to propagate to. A bound forward that comes down says one
 /// info line (NET-121), naming the port it unbound — the unbind half of the
 /// per-forwarder bind/unbind pair the daemon log carries. A forward a
@@ -2067,7 +2067,7 @@ const MAX_CONTROL_RESPONSE: u64 = 64 * 1024;
 /// probes a given forwarder — the one that publishes through it, and a host
 /// gvproxy has one of those (the second-daemon-on-a-host shape is native,
 /// where the local bind probe runs instead) — so no concurrent walk can
-/// collide on it. That daemon walks at its start and again at each session
+/// collide on it. That daemon walks at its start and again at each box
 /// start, and [`RANGE_WALK_TURN`] runs those walks one at a time. A round
 /// that finds the port already held at an address (a box's forward or a
 /// host_ip mirror) counts that address as bound. The host-side egress gate
@@ -2167,7 +2167,7 @@ pub enum Proto {
 impl Proto {
     /// The transport Minimal's policies name, for a frame whose protocol is
     /// one of the three declared ones. `IpProto` is `#[non_exhaustive]`, so a
-    /// variant a later sessions adds has no rendering here yet and logs as
+    /// variant a later boxes adds has no rendering here yet and logs as
     /// `none` — the drop still names its rule.
     #[must_use]
     pub fn from_ipproto(proto: IpProto) -> Self {
@@ -2212,7 +2212,7 @@ impl fmt::Display for Proto {
 /// single drop, and a box hitting several rules in the same minute is still
 /// heard once per rule. The relay's egress enforcement
 /// ([`switch`](super::switch)) and its ingress counterpart share one limiter
-/// per session gate, each under its own rule key — with the one exception
+/// per box gate, each under its own rule key — with the one exception
 /// that a DNS refusal adds the refused name to its key
 /// ([`warn_dns_refusal`](Self::warn_dns_refusal)), because its requirement
 /// is the name and the answer per refusal.
@@ -3870,7 +3870,7 @@ mod tests {
         use super::forwarder_probe::spawn_forwarder_answering;
 
         /// A declared forwarder bound at `local`, as `apply_ingress` builds
-        /// one, with no session gate behind it.
+        /// one, with no box gate behind it.
         pub(super) fn declared_at(local: &str) -> PortForwarder {
             PortForwarder {
                 mapping: ExposedMapping {

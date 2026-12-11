@@ -80,7 +80,7 @@ struct RuntimeIngressState {
 }
 
 /// The ports a box published at runtime with its own `min net expose`
-/// (NET-044), shared between its session actor — which publishes, lists and
+/// (NET-044), shared between its box actor — which publishes, lists and
 /// unbinds them at stop — and the guard of the spawn they deliver to. A
 /// runtime forward delivers to that spawn's lease, and leases are per-spawn,
 /// so the forwards follow the declared ones: the spawn's teardown unbinds
@@ -161,7 +161,7 @@ impl RuntimeIngress {
     }
 
     /// The box stopped: takes the forwards bound at a hand-over, for the
-    /// session actor to release as declared forwards are.
+    /// box actor to release as declared forwards are.
     pub(crate) fn take_handed(&self) -> Vec<crate::net::policy::PortForwarder> {
         let mut state = self.state();
         state.attached.clear();
@@ -294,7 +294,7 @@ impl RuntimeIngress {
         Ok(())
     }
 
-    /// Takes the one runtime forward published for `port`, for the session
+    /// Takes the one runtime forward published for `port`, for the box
     /// actor to unbind: the publish it recorded is being withdrawn because
     /// its allow could not be audited (NET-046). `None` when no forward for
     /// the port is recorded — a spawn's end took it first.
@@ -324,7 +324,7 @@ impl RuntimeIngress {
 }
 
 impl OwnAddressReporter {
-    /// Builds the reporter for one session's launches.
+    /// Builds the reporter for one box's launches.
     #[must_use]
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn new(
@@ -338,7 +338,7 @@ impl OwnAddressReporter {
         }
     }
 
-    /// The same reporter, sharing `runtime_ingress` with the session actor
+    /// The same reporter, sharing `runtime_ingress` with the box actor
     /// that publishes into it.
     #[must_use]
     pub(crate) fn with_runtime_ingress(mut self, runtime_ingress: RuntimeIngress) -> Self {
@@ -472,7 +472,7 @@ pub(crate) fn attached_lease(
 /// lease, a tap and a switch attach. An unrecognised mode (`NetworkMode` is
 /// `#[non_exhaustive]`) gets the empty namespace, the safe direction.
 ///
-/// `policy` is the launch's whole session policy — the own-IP relay gate carries
+/// `policy` is the launch's whole box policy — the own-IP relay gate carries
 /// it in both directions (egress verdict per NET-062/063/064, inbound
 /// default-block per finding #2), while other modes have no relay to gate;
 /// `None` attaches ungated. The session launcher passes the box's *effective*
@@ -708,7 +708,7 @@ impl std::fmt::Debug for HostIpAddressNetwork {
 
 /// Which cohort subtree a host-address box's declaration places its leaf in
 /// (NET-079) — the deny subtree when the declaration admits no destination,
-/// the allow subtree otherwise. The leaf's *placement* is the session
+/// the allow subtree otherwise. The leaf's *placement* is the box
 /// launcher's (a migration the daemon makes); what the provider selects is
 /// the subtree, because the plan it builds for the box is decided by the
 /// same verdict its connections are.
@@ -1004,14 +1004,14 @@ struct Reserved {
 
 /// An own-IP network: leases an address from the per-host gvproxy switch before
 /// the sandbox starts, then relays the sandbox's own tap onto that switch,
-/// gated by the session's policy — its declared egress enforced on the
+/// gated by the box's policy — its declared egress enforced on the
 /// relay's outbound leg, its static ingress forwards applied and inbound
 /// ports gated on the other (R1.5/R2.3, NET-062).
 struct OwnIpNetwork {
     switch: Arc<Mutex<SwitchClient>>,
     /// Registered as the PTask's `*.min.internal` hostname on attach (R3.1).
     identity: String,
-    /// The launch's whole session policy, carried into the relay gate.
+    /// The launch's whole box policy, carried into the relay gate.
     policy: Option<boxes::BoxPolicy>,
     /// The registry handle the lease is reported through on attach, so the
     /// box's proxy route exists exactly while the lease does (NET-001). `None`

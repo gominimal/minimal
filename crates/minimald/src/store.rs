@@ -8,7 +8,7 @@ use paths::DaemonAbsPath;
 use std::fmt;
 use tokio::sync::{mpsc, oneshot};
 
-/// The different ways to identify a session record.
+/// The different ways to identify a box record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordPredicate {
     Id(BoxId),
@@ -76,8 +76,8 @@ struct CreateDerived {
     fresh: bool,
 }
 
-/// The session store actor. Mediates reading, writing, and enumerating
-/// session records.
+/// The box store actor. Mediates reading, writing, and enumerating
+/// box records.
 pub struct Store {
     receiver: mpsc::Receiver<StoreMessage>,
     weak_self: WeakStoreHandle,
@@ -89,7 +89,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Launches the session store actor, managing session records in
+    /// Launches the box store actor, managing box records in
     /// the given minimal state dir.
     pub async fn init(minimal_state_dir: DaemonAbsPath) -> Result<StoreHandle, std::io::Error> {
         Self::init_with_mint(minimal_state_dir, BoxId::mint).await
@@ -257,7 +257,7 @@ impl Store {
     }
 }
 
-/// The handle to the session store.
+/// The handle to the box store.
 #[derive(Debug, Clone)]
 pub struct StoreHandle {
     sender: mpsc::Sender<StoreMessage>,
@@ -272,7 +272,7 @@ impl StoreHandle {
         }
     }
 
-    /// Returns a handle to every session record known to this store.
+    /// Returns a handle to every box record known to this store.
     pub async fn handles(&self) -> Result<Vec<BoxRecordHandle>, std::io::Error> {
         let (send, recv) = oneshot::channel();
         // Ignore send errors - the recv will also fail.
@@ -354,7 +354,7 @@ impl StoreHandle {
     }
 }
 
-/// A handle to read or write a specific session record. All mutations to
+/// A handle to read or write a specific box record. All mutations to
 /// a specific record are mediated through one of these handles.
 #[derive(Debug, Clone)]
 pub struct BoxRecordHandle {
@@ -363,7 +363,7 @@ pub struct BoxRecordHandle {
 }
 
 impl BoxRecordHandle {
-    /// Returns the session ID this handle corresponds to.
+    /// Returns the box ID this handle corresponds to.
     pub fn id(&self) -> &BoxId {
         self.k.id()
     }
@@ -381,7 +381,7 @@ impl BoxRecordHandle {
         recv.await.expect("corresponding store is dead")
     }
 
-    /// Returns the current state of the session record.
+    /// Returns the current state of the box record.
     pub async fn record(&self) -> Result<Record, std::io::Error> {
         let (send, recv) = oneshot::channel();
         // Ignore send errors - the recv will also fail.
@@ -393,7 +393,7 @@ impl BoxRecordHandle {
         recv.await.expect("corresponding store is dead")
     }
 
-    /// Overwrites the contents of the session record with the given value.
+    /// Overwrites the contents of the box record with the given value.
     pub async fn write(&self, new: Record) -> Result<(), std::io::Error> {
         let (send, recv) = oneshot::channel();
         // Ignore send errors - the recv will also fail.
@@ -417,9 +417,9 @@ impl BoxRecordHandle {
         recv.await.expect("corresponding store is dead")
     }
 
-    /// Loads the persisted composition snapshot for this session, if
+    /// Loads the persisted composition snapshot for this box, if
     /// one exists. Returns `Ok(None)` when the sidecar is absent
-    /// (pre-sidecar session, or composition was never assembled). A
+    /// (pre-sidecar box, or composition was never assembled). A
     /// corrupt sidecar surfaces as an error so the caller can log it
     /// and fall back to baseline.
     pub async fn load_composition(
@@ -434,7 +434,7 @@ impl BoxRecordHandle {
         recv.await.expect("corresponding store is dead")
     }
 
-    /// Atomically persists the composition snapshot for this session
+    /// Atomically persists the composition snapshot for this box
     /// (tmp + rename). Called at composition-assembly time so a
     /// restart can re-apply the exact composition that was approved at
     /// `min session activate` time.
@@ -456,9 +456,9 @@ impl BoxRecordHandle {
     }
 
     /// Loads the persisted workspace delta-baseline sidecar for this
-    /// session, if one exists. Returns `Ok(None)` when the sidecar is
-    /// absent (pre-sidecar session, or the baseline was never
-    /// persisted). The payload is opaque bytes; the session actor owns
+    /// box, if one exists. Returns `Ok(None)` when the sidecar is
+    /// absent (pre-sidecar box, or the baseline was never
+    /// persisted). The payload is opaque bytes; the box actor owns
     /// its format.
     pub async fn load_delta_baseline(&self) -> Result<Option<Vec<u8>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
@@ -471,7 +471,7 @@ impl BoxRecordHandle {
     }
 
     /// Atomically persists the workspace delta-baseline sidecar for this
-    /// session (tmp + rename). Written once at first arm so a daemon
+    /// box (tmp + rename). Written once at first arm so a daemon
     /// restart keeps the activation-time baseline instead of
     /// re-snapshotting an already-modified workspace.
     pub async fn store_delta_baseline(&self, payload: Vec<u8>) -> Result<(), std::io::Error> {
@@ -557,7 +557,7 @@ mod tests {
         DaemonAbsPath::try_new(tmp.path().to_str().unwrap()).unwrap()
     }
 
-    /// A minimal session record carrying the given name.
+    /// A minimal box record carrying the given name.
     fn record_named(name: &str) -> Record {
         Record {
             id: BoxId::nil(),
@@ -685,7 +685,7 @@ mod tests {
             .expect("record should resolve")
     }
 
-    /// The set of session ids the store currently holds, read via `handles`.
+    /// The set of box ids the store currently holds, read via `handles`.
     async fn stored_ids(store: &StoreHandle) -> BTreeSet<BoxId> {
         store
             .handles()
@@ -718,7 +718,7 @@ mod tests {
         let (store, ids) = store_seeded_with(&tmp, [record_named("solo")]).await;
 
         let handle = open(&store, RecordPredicate::Id(ids[0])).await;
-        // The handle names the session it resolved...
+        // The handle names the box it resolved...
         assert_eq!(*handle.id(), ids[0]);
         // ...and reads back the seeded record contents.
         let record = handle.record().await.unwrap();
@@ -788,7 +788,7 @@ mod tests {
 
     /// The actor is the single owner of the record, so a write through one
     /// handle is visible through an independently obtained handle for the same
-    /// session — there is no per-handle cached state to go stale.
+    /// box — there is no per-handle cached state to go stale.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn writes_are_visible_through_an_independently_obtained_handle() {
         let tmp = TempDir::new().unwrap();
@@ -809,7 +809,7 @@ mod tests {
 
     /// The loader rejects a write whose record id doesn't match the key (id is
     /// the immutable primary key); the actor surfaces that error to the caller
-    /// rather than swallowing it. Uses a second session's id as the mismatch so
+    /// rather than swallowing it. Uses a second box's id as the mismatch so
     /// the test needs no direct uuid construction.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn write_with_a_mismatched_id_is_rejected() {
@@ -857,7 +857,7 @@ mod tests {
         );
     }
 
-    /// Deleting one session leaves the others untouched — only the targeted
+    /// Deleting one box leaves the others untouched — only the targeted
     /// record is dropped from the store.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn delete_leaves_other_boxes_intact() {
@@ -875,7 +875,7 @@ mod tests {
         assert_eq!(*survivor.id(), ids[0]);
     }
 
-    /// Two handles can name the same session; once one deletes it, a read
+    /// Two handles can name the same box; once one deletes it, a read
     /// through the other (now stale) handle fails cleanly with `NotFound`
     /// rather than resurrecting — or panicking the actor over — the removed
     /// record. Guards the store's reliance on the loader's id-strict lookup.

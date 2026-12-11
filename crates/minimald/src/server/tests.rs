@@ -248,7 +248,7 @@ async fn shutdown_rpc_drives_run_to_return_once_the_client_disconnects() {
             .await;
         assert_eq!(resp, ShutdownResponse::ShuttingDown);
         // Dropping `client` closes the connection, so the drain sees the
-        // last in-flight session finish and `run` returns without waiting
+        // last in-flight box finish and `run` returns without waiting
         // out the grace period.
     }
 
@@ -571,8 +571,8 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_boxes() {
     let dir = TempDir::new().unwrap();
     let (run, sock) = spawn_server(&dir);
 
-    // Connection A: create a Pending session (no ConfigureLoadout) AND a
-    // fully-finalized Active session, then drop the connection.
+    // Connection A: create a Pending box (no ConfigureLoadout) AND a
+    // fully-finalized Active box, then drop the connection.
     let (pending_id, active_id) = {
         let mut client = connect_uds(&sock).await;
         let pending = client
@@ -623,7 +623,7 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_boxes() {
     let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
 }
 
-/// TEL-022: the reap of a session its creating connection left
+/// TEL-022: the reap of a box its creating connection left
 /// unfinalized is that CreateSession's cleanup: its span is a child of the
 /// CreateSession `rpc` span, in the client's trace, and so is the record
 /// read it sends. Under the connection's `conn` span alone it was a trace
@@ -655,7 +655,7 @@ async fn the_reap_of_an_unfinalized_box_joins_its_creators_trace() {
             .await
             .unwrap();
         // `client` dropped here → connection closes → the teardown reaps
-        // the still-Pending session.
+        // the still-Pending box.
     }
 
     // Wait for the reap span to close, not merely to open: its record read
@@ -707,7 +707,7 @@ async fn the_reap_of_an_unfinalized_box_joins_its_creators_trace() {
 /// lands after the creator is gone but before that reap is refused — the
 /// creator-only gate holds until the reap is done — rather than running
 /// the Draft shortcut, which would scaffold a root `minimal.toml` over
-/// the half-uploaded tree and could carry the session to `Active` ahead
+/// the half-uploaded tree and could carry the box to `Active` ahead
 /// of the reap, alive behind a layout conflict. The teardown is parked
 /// just before its reap, so the attach lands in exactly that window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -831,7 +831,7 @@ async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused(
         "the refused attach must leave the session unfinalized for the reap"
     );
 
-    // Let the teardown go on: the reap finds the session still
+    // Let the teardown go on: the reap finds the box still
     // unfinalized and deletes it.
     let _ = release.send(());
     let mut reaped = false;
@@ -2646,7 +2646,7 @@ async fn local_zone_routes_on_an_instance_scoped_registry() {
 
     // The two-label name, the instance's own three-label zone, and the
     // `local` zone a pre-instance name lives in all route; another
-    // daemon's zone does not, and neither does an unknown session under
+    // daemon's zone does not, and neither does an unknown box under
     // any of them.
     let read = registry.read().unwrap();
     assert!(read.resolve("web.min.internal:8080").is_some());

@@ -35,11 +35,11 @@ use tokio_util::sync::CancellationToken;
 
 mod helpers;
 
-/// How many sessions may run their `on_destroy` hooks at once, daemon-wide.
-/// A destroy used to run on the session manager's loop, one at a time; off
+/// How many boxes may run their `on_destroy` hooks at once, daemon-wide.
+/// A destroy used to run on the box manager's loop, one at a time; off
 /// it (inbox#710) nothing else bounds how many sandboxed hook runs a caller
-/// that destroys many sessions at once can drive. Past this a destroy waits
-/// for a slot, its session still in the manager's tearing-down set.
+/// that destroys many boxes at once can drive. Past this a destroy waits
+/// for a slot, its box still in the manager's tearing-down set.
 const DESTROY_HOOK_RUNS_MAX: usize = 4;
 
 /// The slots [`DESTROY_HOOK_RUNS_MAX`] counts.
@@ -71,7 +71,7 @@ use launcher::*;
 pub(crate) use ports::*;
 pub(crate) use setup::*;
 
-/// The paths on the daemon relevant to a session's internals.
+/// The paths on the daemon relevant to a box's internals.
 #[derive(Debug)]
 pub struct BoxPaths {
     pub working: DaemonAbsPath,
@@ -86,7 +86,7 @@ pub struct BoxPaths {
     /// Where the daemon stages client-uploaded external lifecycle-hook
     /// scripts (`WorkspaceHookScriptsTarZst` unpacks under this dir,
     /// keyed by the script's staged path). Like `patches`, it may not
-    /// exist yet — a session whose hooks are all inline never uploads
+    /// exist yet — a box whose hooks are all inline never uploads
     /// anything here.
     pub hooks: DaemonAbsPath,
 }
@@ -95,15 +95,15 @@ pub struct BoxPaths {
 /// is spawned through [`BoxActor::run`] with one of these, whether it is
 /// backed by a freshly allocated record (the `CreateSession` path) or an
 /// existing one being brought up from disk (the `GetBox` path); what the
-/// session *is* comes from its record, not from the spawn site.
+/// box *is* comes from its record, not from the spawn site.
 pub(crate) struct BoxActorConfig {
     pub minimal_state_dir: DaemonAbsPath,
     pub minimal_cache_dir: DaemonAbsPath,
     pub daemon_ctx: Arc<mctx::DaemonContext>,
 
-    /// Handle to this session's record.
+    /// Handle to this box's record.
     pub record: BoxRecordHandle,
-    /// Handle to the session manager, powers operations initiated within the session.
+    /// Handle to the box manager, powers operations initiated within the box.
     pub manager: WeakBoxManagerHandle,
 
     pub net_switch: Arc<Mutex<crate::net::SwitchClient>>,
@@ -154,12 +154,12 @@ pub(super) struct PendingResume {
     minted_host: bool,
 }
 
-/// Lifecycle-dependent state of a session actor: the multi-step create flow
-/// as a state machine. Session-lifetime state (record snapshot, dirs,
+/// Lifecycle-dependent state of a box actor: the multi-step create flow
+/// as a state machine. Box-lifetime state (record snapshot, dirs,
 /// tracker, handles) lives on [`BoxActor`] itself.
 #[derive(Debug)]
 enum BoxInner {
-    /// Session allocated but is accumulating configuration / not yet started.
+    /// Box allocated but is accumulating configuration / not yet started.
     Draft {
         /// Daemon-side resume state for [`resume_from_verdict`], stashed by a
         /// [`ComposeOutcome::Pending`] loadout. `None` before the loadout is
@@ -174,7 +174,7 @@ enum BoxInner {
     Active {
         /// The finalized [`Composition`] this session was created with.
         /// `None` only when the sidecar is missing or corrupt on a
-        /// session brought up from disk after a daemon restart —
+        /// box brought up from disk after a daemon restart —
         /// [`load_composition`] logs a warning and the launcher
         /// falls back to its baseline set in that case.
         ///
@@ -190,7 +190,7 @@ enum BoxInner {
     },
 }
 
-/// How a session actor's mainloop ended, deciding whether the actor still
+/// How a box actor's mainloop ended, deciding whether the actor still
 /// needs to notify the manager to drop its `running` entry. Manager-initiated
 /// terminations (`Stop`, `Destroy`) already removed the entry on the manager
 /// side; actor-initiated ones (`Abort`, a failed verdict resume) must evict
@@ -466,10 +466,10 @@ enum BoxMessage {
     /// Abort a `Draft` session: delete its record and stop the actor.
     /// Refused with `InvalidInput` on an `Active` session (use `Destroy`).
     Abort(oneshot::Sender<Result<(), std::io::Error>>),
-    /// Rename the session: persist the new name through the record handle,
+    /// Rename the box: persist the new name through the record handle,
     /// refresh the in-memory snapshot, and relink the PTask hostname.
     Rename(String, oneshot::Sender<Result<(), std::io::Error>>),
-    /// Whether this session blocks an unforced daemon shutdown: a `Draft`
+    /// Whether this box blocks an unforced daemon shutdown: a `Draft`
     /// holding compose state (a client is mid create flow, and stopping
     /// would strand it) or an `Active` with a minted host. A `Draft` that
     /// was merely created isn't busy — nothing is in flight to strand.
@@ -527,7 +527,7 @@ enum BoxMessage {
     /// (NET-077), read by the task path so a task resolves its session's
     /// effective egress (NET-074) the same way the launcher does.
     GetDenyAllOptOut(oneshot::Sender<bool>),
-    /// Hand back the session's composition, if it has one. Sourced from
+    /// Hand back the box's composition, if it has one. Sourced from
     /// the persisted snapshot: `BoxActor::run` loads it at spawn, so this
     /// answers for an actor brought up from disk after a restart.
     GetComposition(oneshot::Sender<Option<Arc<Composition>>>),
@@ -537,12 +537,12 @@ enum BoxMessage {
     /// Hand back an `Arc` clone of this session's hook-scripts-upload lock,
     /// see [`BoxActor::hook_scripts_upload_lock`].
     GetHookScriptsUploadLock(oneshot::Sender<Arc<Mutex<()>>>),
-    /// Mark one `WorkspaceFilesTarZst` upload into this session as
+    /// Mark one `WorkspaceFilesTarZst` upload into this box as
     /// started (true) or finished (false), see
     /// [`BoxActor::workspace_uploads_in_flight`]. The ack fires once the
     /// actor has applied the change, so a Begin is visible to an attach
     /// before the upload pulls its first byte. It carries whether the
-    /// change was applied: a Begin is refused unless the session is still
+    /// change was applied: a Begin is refused unless the box is still
     /// unconfigured (`Draft { pending: None }`), since an upload comes
     /// before the configure in the create flow. One already composed and
     /// awaiting its verdict is refused too: the upload would change the
@@ -550,7 +550,7 @@ enum BoxMessage {
     /// holds the other side, refusing while any upload is in flight.
     SetWorkspaceUploadInFlight(bool, oneshot::Sender<bool>),
     /// Register a live direct-tcpip forward relay as belonging to this
-    /// session, so teardown takes it down too: a session that goes away
+    /// box, so teardown takes it down too: a box that goes away
     /// aborts its forwards rather than leaving relays pointing into a box
     /// that no longer exists.
     TrackForward(tokio::task::AbortHandle),
@@ -596,7 +596,7 @@ enum BoxMessage {
     /// `ports`, the declared ports it holds at `to`, and unbind their
     /// forwards at `from`, then move the forwards its `min net expose`
     /// bound at `from`, if the box is running, so they listen where its
-    /// name answers. Sent by the sessions manager for each move the name
+    /// name answers. Sent by the box manager for each move the name
     /// registry makes, to a box whose actor runs. Linux only, as the
     /// registry's hand-overs are: on macOS minimald runs inside the Linux guest.
     #[cfg(target_os = "linux")]
@@ -666,7 +666,7 @@ enum BoxMessage {
     HoldUntil(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
 
-/// Manages one session, from the moment its record is allocated: the create
+/// Manages one box, from the moment its record is allocated: the create
 /// flow (compose → `Draft` → verdict → `Active`) runs as the
 /// [`BoxInner`] state machine, and the actor owns its record's writes
 /// and deletion, its PTask hostname, its held composition, and its host.
@@ -681,7 +681,7 @@ pub struct BoxActor {
     minimal_cache_dir: DaemonAbsPath,
     daemon_ctx: Arc<mctx::DaemonContext>,
 
-    /// Store-backed handle to this session's record.
+    /// Store-backed handle to this box's record.
     record: BoxRecordHandle,
 
     /// The daemon's shared PTask hostname registry (see
@@ -694,7 +694,7 @@ pub struct BoxActor {
     /// where the box's own host loopback address comes from at finalize and
     /// where it goes back at destroy. Every ask is a synchronous
     /// read-modify-write under the record's own lock file — never held across
-    /// an `.await` — so the session needs no lock of its own around it and
+    /// an `.await` — so the box needs no lock of its own around it and
     /// two daemons on one host cannot both be granted one address.
     #[cfg(target_os = "linux")]
     loopback: Arc<crate::net::dns::LoopbackLeaseBook>,
@@ -729,7 +729,7 @@ pub struct BoxActor {
     /// This box's runtime publications, whichever of the two runtime surfaces
     /// made them — the `min net expose` path or the listen watcher the
     /// launch's plan starts — each port with its owner. Built fresh by the
-    /// session's launcher for the spawn it is about to run, so a respawn
+    /// box's launcher for the spawn it is about to run, so a respawn
     /// starts empty and the expose path below reads the same set the box's
     /// watcher does: a port the one published is answered by the other as
     /// published already, and never bound twice.
@@ -742,15 +742,15 @@ pub struct BoxActor {
     pending_asks: Vec<PendingAsk>,
 
     /// The counter behind [`AskId`]: the actor mints one id per ask it parks,
-    /// so ids are unique within the session and monotonic in route order —
+    /// so ids are unique within the box and monotonic in route order —
     /// and carry no meaning beyond that.
     next_ask_id: u64,
 
-    /// The root of this session's operation tree - tracks long-running
+    /// The root of this box's operation tree - tracks long-running
     /// operations for display.
     tracker: OpTracker,
 
-    /// Session state machine.
+    /// Box state machine.
     inner: BoxInner,
 
     /// Workspace baseline for the shell-exit prompt, armed once and reused
@@ -781,7 +781,7 @@ pub struct BoxActor {
     /// completes.
     workspace_uploads_in_flight: usize,
 
-    /// The liveness of the connection that created this session, while it
+    /// The liveness of the connection that created this box, while it
     /// is still open. That connection owns the activation — upload,
     /// `ConfigureLoadout`, `FinalizeSession` — from `CreateSession` until
     /// the session leaves `Draft`, so an attach from any other connection
@@ -792,11 +792,11 @@ pub struct BoxActor {
     /// `ConfigureLoadout` would then be refused. The creator's own attach
     /// is let through: it knows where its activation stands. This
     /// keeps upgrading after the creator's connection closes, until that
-    /// connection's teardown has reaped the sessions it left unfinalized:
+    /// connection's teardown has reaped the boxes it left unfinalized:
     /// the gate holds over a dying creator's `Draft` until the `Draft` is
     /// gone, and only then stops upgrading. So the shortcut is
     /// open to the creator's own connection, and otherwise only for a
-    /// session with no live creator: one restored from disk or created
+    /// box with no live creator: one restored from disk or created
     /// in-process (`None`).
     creator: Option<std::sync::Weak<()>>,
 
@@ -808,12 +808,12 @@ pub struct BoxActor {
     /// [`crate::box_manager::BoxManager::weak_self`].
     manager: WeakBoxManagerHandle,
 
-    /// A non-owning handle to this session, handed to the runtime objects
+    /// A non-owning handle to this box, handed to the runtime objects
     /// we spawns (e.g. build [`SideOp`]s) so they can reach back into
-    /// the session.
+    /// the box.
     weak_self: WeakBoxHandle,
 
-    /// Cancelled once a destroy of this session proceeds, before the destroy
+    /// Cancelled once a destroy of this box proceeds, before the destroy
     /// stops the host. Shared with every [`BoxHandle`], so a command the
     /// destroy ends can tell (see [`BoxHandle::is_destroying`]).
     destroying: CancellationToken,
@@ -900,10 +900,10 @@ pub struct BoxActor {
     /// path reads it through the handle for the same resolution.
     deny_all_opt_out: bool,
 
-    /// The live direct-tcpip forwards opened for this session: one abort
+    /// The live direct-tcpip forwards opened for this box: one abort
     /// handle per relay the connection layer spawned. Pruned as relays
     /// finish; every live one is aborted by [`BoxActor::stop_running`], so a
-    /// session that goes away takes its forwards down with it (NET-105).
+    /// box that goes away takes its forwards down with it (NET-105).
     forwards: Vec<tokio::task::AbortHandle>,
 
     /// Whether [`Self::finalize`] resolves the composition's package names
@@ -1046,7 +1046,7 @@ impl BoxActor {
         }
     }
 
-    /// Create the session's backing directories (workspace, home, cache).
+    /// Create the box's backing directories (workspace, home, cache).
     fn create_dirs(object: &DiskBox) -> Result<(), std::io::Error> {
         std::fs::create_dir_all(object.workspace_path())?;
         std::fs::create_dir_all(object.home_path())?;
@@ -1054,7 +1054,7 @@ impl BoxActor {
         Ok(())
     }
 
-    /// Launches the actor for a session — the one path onto which every
+    /// Launches the actor for a box — the one path onto which every
     /// session actor is spawned. The initial state machine state is derived
     /// from the record alone: an `Active` record comes up ready to attach
     /// with its composition restored from the snapshot sidecar (or, if the
@@ -1109,7 +1109,7 @@ impl BoxActor {
             // reap's delete failing (permissions, EIO) and being
             // logged-and-skipped, or a future code path adding a
             // spawn that bypasses the reap — refuse to bring the
-            // actor up. Every alternative gets a session into a
+            // actor up. Every alternative gets a box into a
             // bad shape:
             //
             //   * `BoxInner::Draft { pending: None }` would let
@@ -1192,7 +1192,7 @@ impl BoxActor {
         let actor = Self::assemble(conf, receiver, inner, weak_self, destroying.clone());
 
         // Register the PTask hostname before the actor goes live, so the
-        // route exists by the time the caller can observe the session
+        // route exists by the time the caller can observe the box
         // (R3.1/R3.6). A `Draft` session has nothing to route to yet, so
         // `register_hostname` no-ops until its loadout finalizes.
         //
@@ -1270,7 +1270,7 @@ impl BoxActor {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = host;
     }
 
-    /// Tears the session down for good: its `on_destroy` hooks (failures
+    /// Tears the box down for good: its `on_destroy` hooks (failures
     /// reported, never obeyed), its host, its hostname, its record. Returns
     /// one line per hook that failed.
     async fn destroy_now(&mut self) -> Result<Vec<String>, std::io::Error> {
@@ -1287,7 +1287,7 @@ impl BoxActor {
             .await;
         }
         // Before `stop_running`: a destroy hook runs *inside* the
-        // session, so the sandbox it joins has to still exist — or
+        // box, so the sandbox it joins has to still exist — or
         // be minted, which is what this does when the session's
         // shell has already gone. Failures are reported back to the
         // destroying client, never obeyed: a session must stay
@@ -1322,7 +1322,7 @@ impl BoxActor {
             })
             .collect();
         // Cancelled immediately before `stop_running`, which is what
-        // ends the session's commands, so a command that ends there
+        // ends the box's commands, so a command that ends there
         // can see why. Not before the hooks: they can take seconds,
         // and a command that finishes on its own meanwhile was not
         // stopped by the destroy.
@@ -1335,7 +1335,7 @@ impl BoxActor {
         // Withdraw the hostname before the fallible record delete, so
         // a delete failure leaves a stale on-disk record (repairable
         // on restart) but never a stale routing entry pointing at a
-        // destroyed session (R3.5). The session is ending for good, so
+        // destroyed box (R3.5). The box is ending for good, so
         // its lease fact goes with it.
         #[cfg(target_os = "linux")]
         self.deregister_hostname(true).await;
@@ -1415,7 +1415,7 @@ impl BoxActor {
     /// a shared-address box answers NODATA until it runs again.
     async fn mark_name_stopped(&self) {
         // NET-013: a stop keeps the grant and the registry's publish
-        // row — the session still exists, a resume brings the same
+        // row — the box still exists, a resume brings the same
         // box back, and its address is its own until destroy.
         // NET-128: the name stays held but a shared-address box
         // answers NODATA while stopped, so the node's own listener
@@ -1427,7 +1427,7 @@ impl BoxActor {
             // must not fail open either: the box is stopped whether or
             // not its record reads, and a shared-address name left
             // answering would let a dead box speak for the node's own
-            // listener. The marker is keyed by the session id, which
+            // listener. The marker is keyed by the box id, which
             // the actor holds without the record, so when the network
             // mode cannot be read the name is marked stopped on the
             // `Active` half of the route gate alone.
@@ -2783,9 +2783,9 @@ impl BoxActor {
         }
     }
 
-    /// Handles a specific message recieved by the session.
+    /// Handles a specific message recieved by the box.
     ///
-    /// Returns [`ControlFlow::Break`] when the session has terminated and
+    /// Returns [`ControlFlow::Break`] when the box has terminated and
     /// the actor loop should exit.
     async fn handle_message(&mut self, msg: BoxMessage) -> ControlFlow<Teardown> {
         match msg {
@@ -2904,7 +2904,7 @@ impl BoxActor {
             BoxMessage::Abort(r) => match &self.inner {
                 // Abort is Draft-only: delete the record, then stop. The
                 // record delete happens before the reply so a post-reply
-                // store read never sees the aborted session.
+                // store read never sees the aborted box.
                 BoxInner::Draft { .. } => {
                     let _ = r.send(self.record.clone().delete().await);
                     return ControlFlow::Break(Teardown::SelfInitiated);
@@ -3240,7 +3240,7 @@ impl BoxActor {
 /// The test seam for the spec each launch was handed: the test launcher
 /// records, per launch, the [`box_runtime::LaunchSpec`] the actor handed
 /// it, so a test can prove the actor hands over the stored spec and keeps
-/// its hold for the next launch. Keyed by session id, like the seams below.
+/// its hold for the next launch. Keyed by box id, like the seams below.
 #[cfg(test)]
 pub(crate) mod launch_spec_seam {
     use std::collections::HashMap;
@@ -3279,7 +3279,7 @@ pub(crate) mod launch_spec_seam {
 /// would bind the box's declared forwards at
 /// ([`crate::net::provider::OwnAddressReporter::published_address`]), so a
 /// test can prove the publish precedes the launch — the order finalize's
-/// activate-hook launch depends on (#2070). Keyed by session id, like the
+/// activate-hook launch depends on (#2070). Keyed by box id, like the
 /// seams below, so tests running beside each other in one process never
 /// read each other's launches.
 #[cfg(all(test, target_os = "linux"))]
@@ -3290,7 +3290,7 @@ pub(crate) mod launch_publish_seam {
 
     use boxes::BoxId;
 
-    /// What each launch of one session found published, in launch order.
+    /// What each launch of one box found published, in launch order.
     type Launches = Vec<Option<Ipv4Addr>>;
 
     static OBSERVED: Mutex<Option<HashMap<BoxId, Launches>>> = Mutex::new(None);
@@ -3514,7 +3514,7 @@ pub(crate) mod resume_launch_seam {
 }
 
 /// The test seam for a launch whose outcome cannot be recorded (NET-079):
-/// a test names a session whose launch-record write fails, and gets back
+/// a test names a box whose launch-record write fails, and gets back
 /// the flag the session's box's network teardown sets — the observable
 /// that the launch killed the box it could not record. Keyed by session
 /// id, so tests running beside each other in one process never fail each
@@ -3606,7 +3606,7 @@ pub(crate) mod held_release_seam {
 /// test seeds the failure that lands there for one session id, and the mint
 /// applies it to the host it just launched before wiring the channel. The
 /// take is once: a failure belongs to the mint that reads it, and a session a
-/// test seeded nothing for mints an ordinary host. Keyed by session id, like
+/// test seeded nothing for mints an ordinary host. Keyed by box id, like
 /// the launch-record seam, so tests running beside each other in one process
 /// never answer each other's mints.
 ///
@@ -3636,7 +3636,7 @@ pub(crate) mod mint_attach_seam {
 
     static SEEDED: Mutex<Option<HashMap<BoxId, Failure>>> = Mutex::new(None);
     // Held for the daemon's lifetime so a wedged handle's mailbox never
-    // drains: an undrained mailbox is what keeps it wedged. Keyed by session
+    // drains: an undrained mailbox is what keeps it wedged. Keyed by box
     // id, like SEEDED, so tests running beside each other in one process keep
     // their own stand-in's mailbox.
     static WEDGED_MAILBOXES: Mutex<Option<HashMap<BoxId, WedgedMailbox>>> = Mutex::new(None);
@@ -3653,7 +3653,7 @@ pub(crate) mod mint_attach_seam {
 
     /// Applies the failure seeded for `id`, if any, to the host this mint
     /// just launched. Once: the seeded failure is taken, not borrowed, so a
-    /// later mint of the same session mints an ordinary host. Takes the
+    /// later mint of the same box mints an ordinary host. Takes the
     /// launched pair and hands it back so the mint's binding needs no
     /// mutation the non-test build would flag as unused.
     pub(crate) async fn apply(id: BoxId, mut launched: super::LaunchedHost) -> super::LaunchedHost {
@@ -3709,9 +3709,9 @@ pub(crate) mod mint_attach_seam {
 /// and the session's test launcher builds the plan from them for the spawn
 /// it is about to run, sharing the box's publication set the way a real
 /// launch's plan does. The take is once: a plan belongs to the launch that
-/// reads it, and a session a test seeded nothing for launches with no
+/// reads it, and a box a test seeded nothing for launches with no
 /// watcher at all, the way a launch that could gather no plan does. Keyed
-/// by session id, like the launch-record seam, so tests running beside each
+/// by box id, like the launch-record seam, so tests running beside each
 /// other in one process never answer each other's launches.
 #[cfg(test)]
 pub(crate) mod listen_plan_seam {
@@ -3742,7 +3742,7 @@ pub(crate) mod listen_plan_seam {
     static SEEDED: Mutex<Option<HashMap<BoxId, Seeded>>> = Mutex::new(None);
 
     /// The publication sets the seeded launches handed back, keyed by the
-    /// session whose launch built them: the same set the launch's plan
+    /// box whose launch built them: the same set the launch's plan
     /// carried and its actor reads, so a test can hold a reservation in it
     /// the way the actor's own publish would.
     static HANDED_BACK: Mutex<Option<HashMap<BoxId, BoxPublications>>> = Mutex::new(None);
@@ -3766,8 +3766,8 @@ pub(crate) mod listen_plan_seam {
     }
 
     /// The launcher's half of the hand-back: a seeded launch records the
-    /// publication set it built — the one its plan carries and its session's
-    /// actor reads — under the session's id, so [`publications_of`] answers
+    /// publication set it built — the one its plan carries and its box's
+    /// actor reads — under the box's id, so [`publications_of`] answers
     /// with the real set the launch is running on, not a parallel fixture
     /// of it.
     pub(super) fn hand_back(id: BoxId, publications: BoxPublications) {
@@ -3872,9 +3872,9 @@ impl BoxHandle {
 
 // `pub(crate)`: the env channel's tests reach the stand-in forwarder and the
 // session fixtures this module owns, so a reply's honesty is read against a
-// real session's publish rather than a parallel fixture of it; and the
+// real box's publish rather than a parallel fixture of it; and the
 // session-host tests, which host the runtime port-publish ask tests (NET-045)
-// and drive them through the session actor's own flow, reuse them too.
+// and drive them through the box actor's own flow, reuse them too.
 /// Whether a record in `status` is kept by
 /// [`BoxMessage::DestroyIfUnfinalized`]. Only a box that has not finished
 /// activating (`Pending`, `Materializing`) is destroyed. An `Active` box and

@@ -109,7 +109,7 @@ fn task_start_dir_honours_inherit_cwd() {
     assert_eq!(notice.lines().count(), 1, "one line: {notice:?}");
 }
 
-/// A session record carrying `mode`, with everything else at its default.
+/// A box record carrying `mode`, with everything else at its default.
 #[cfg(target_os = "linux")]
 fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
     boxes::Record {
@@ -236,9 +236,9 @@ async fn a_task_takes_the_network_of_its_box() {
         "an own-IP task gets its own namespace"
     );
     assert!(matches!(plan.resolver(), sandbox::Resolver::Nameservers(_)));
-    // Its own identity on the switch, and the session's *effective*
+    // Its own identity on the switch, and the box's *effective*
     // egress (NET-074) — resolved under the phase this build ships, so
-    // the same rules the session's own gate enforces, whatever the
+    // the same rules the box's own gate enforces, whatever the
     // rollout leaves in force — but none of its ingress, because the
     // session's PTask is attached at the same time. The gate exists only
     // where that egress has rules, so the answer follows the shipped
@@ -257,7 +257,7 @@ async fn a_task_takes_the_network_of_its_box() {
     );
     own_ip.abandon().await;
 
-    // No name: the session id, rather than an empty hostname.
+    // No name: the box id, rather than an empty hostname.
     let unnamed = super::task_network(
         &record_with(boxes::NetworkMode::OwnIp),
         &switch,
@@ -911,7 +911,7 @@ async fn an_exec_ended_by_shutdown_writes_the_notice_to_stderr() {
     }
 }
 
-/// An exec the session's destroy ends is told why the same way: the
+/// An exec the box's destroy ends is told why the same way: the
 /// bridge stops the command when the destroy token fires, and the
 /// notice lands on stderr after whatever the command itself wrote
 /// there. The command's own status still passes through. One that
@@ -2135,7 +2135,7 @@ async fn a_client_lost_after_an_input_bound_ends_an_exec_whose_output_write_wait
 /// `poll_write` (`channels/io/tx.rs`) reuses a send it has started: a write
 /// that has to wait first takes its bytes and keeps them with the send, and
 /// the next `poll_write` finishes that kept send, whatever bytes it is
-/// given, and reports the kept bytes' length. The session takes nothing
+/// given, and reports the kept bytes' length. The box takes nothing
 /// until the test sets `taking`, and wakes no writer when it does, so only
 /// a later poll finds out. Every write that has to wait wakes `parked`.
 struct HeldChunkChannel {
@@ -2153,12 +2153,12 @@ struct HeldChunkHandles {
 }
 
 impl HeldChunkHandles {
-    /// Lets the session take messages again; no writer is woken.
+    /// Lets the box take messages again; no writer is woken.
     fn start_taking(&self) {
         self.taking.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Every byte the session has taken so far.
+    /// Every byte the box has taken so far.
     fn sent(&self) -> Vec<u8> {
         self.sent.lock().unwrap().clone()
     }
@@ -2236,7 +2236,7 @@ async fn a_channel_given_up_part_way_is_not_written_again() {
     let relayed = super::write_unless_lost(&mut channel, b"twenty bytes of data", &lost).await;
     assert!(matches!(relayed, super::Relayed::Lost), "{relayed:?}");
     assert!(channel.is_cut());
-    // The session takes messages again, but nothing reaches it.
+    // The box takes messages again, but nothing reaches it.
     session.start_taking();
     let relayed = channel.write(b"notice").await;
     assert!(matches!(relayed, super::Relayed::Cut), "{relayed:?}");
@@ -2375,7 +2375,7 @@ async fn nothing_is_written_through_a_channel_after_a_write_to_it_was_given_up()
     timeout(Duration::from_secs(10), killed.notified())
         .await
         .expect("a client lost during the write has its command killed");
-    // The session takes messages again; then the command ends as the kill
+    // The box takes messages again; then the command ends as the kill
     // has it, 128 + SIGKILL, during a shutdown, so the shutdown notice is due.
     session.start_taking();
     status_tx.send(Some(137)).unwrap();
@@ -4893,7 +4893,7 @@ wait"#;
     /// to the leader's group and to every other group of the session, then
     /// SIGKILL to what is left. The job here ignores SIGTERM, so only the
     /// SIGKILL ends it. The unit tests cannot run the shim binary, so this
-    /// drives the session calls the shim makes.
+    /// drives the box calls the shim makes.
     #[test]
     fn stop_exec_ends_process_group_of_every_tty_job() {
         use std::os::unix::process::CommandExt as _;
@@ -5121,7 +5121,7 @@ mod end_to_end {
 
     /// Creates a fresh session through the public CreateSession RPC
     /// and returns its id, mirroring how a real client sets up state
-    /// before running commands against the session.
+    /// before running commands against the box.
     async fn fresh_box(client: &mut TestClient) -> BoxId {
         create_configured_box(client, "exec-test", "/tmp").await
     }
@@ -5137,7 +5137,7 @@ mod end_to_end {
     }
 
     /// An exec request the daemon does not service itself is handed to the
-    /// session's sandbox — and must never run on the daemon's own
+    /// box's sandbox — and must never run on the daemon's own
     /// filesystem.
     ///
     /// The marker file is what pins that: had the command run here, it
@@ -5253,7 +5253,7 @@ mod end_to_end {
     /// disconnects, the daemon ends the exec and the box keeps running.
     /// The client opens the exec and then drops its connection while the
     /// exec is open or just after the daemon accepts it. A new client must
-    /// still find the session in the daemon's own list.
+    /// still find the box in the daemon's own list.
     #[tokio::test]
     async fn exec_client_loss_ends_exec_keeps_box_record() {
         use std::time::Duration;
@@ -5536,14 +5536,14 @@ mod end_to_end {
     }
 
     /// A command that merely *looks* like one of the daemon's own belongs
-    /// to the session, and reaches it.
+    /// to the box, and reaches it.
     ///
     /// This is the contract that replaced prefix-sniffing: the daemon used
     /// to claim every command starting with `min ` and refuse the ones it
-    /// did not recognise, which made a session's own `min` binary
+    /// did not recognise, which made a box's own `min` binary
     /// unreachable through exec (gominimal/inbox#558). Now only the
     /// `min://` scheme addresses the daemon, so `min checkx` is just a
-    /// command — routed to the session, and never run on the daemon's own
+    /// command — routed to the box, and never run on the daemon's own
     /// filesystem.
     ///
     /// The marker file pins the second half: had it run here, it would
@@ -5592,7 +5592,7 @@ mod end_to_end {
     /// An argv reaches the session as words, not as a line for some shell
     /// to re-split — the fix for gominimal/inbox#558. The mock harness has
     /// no sandbox, so what is provable here is that the form is accepted
-    /// and routed to the session rather than refused or run on the daemon.
+    /// and routed to the box rather than refused or run on the daemon.
     #[tokio::test]
     async fn an_argv_form_is_accepted_and_routed_to_the_box() {
         let server = TestServer::new().await;

@@ -57,7 +57,7 @@ struct PackageAttrs {
 /// `read_only` is ignored (minimal is copy-based). An entry that
 /// doesn't decode is an error, not a skip: this extractor feeds a
 /// credential filter, so an entry nobody can classify must never
-/// reach the session.
+/// reach the box.
 fn extract_package_attrs(b: &graph::BuildSpec) -> Result<PackageAttrs, std::io::Error> {
     Ok(PackageAttrs {
         state_wiring: extract_state_wiring(b)?,
@@ -218,7 +218,7 @@ pub(crate) fn resolve_project_ctx_and_graph(
     // `CreateSession` and `ConfigureLoadout`. Not from the client's
     // filesystem — `project_path` in the record names a location on
     // the client, but this is a `DaemonAbsPath` pointing at the
-    // session's daemon-side workspace tree, so `find_mfile` reads
+    // box's daemon-side workspace tree, so `find_mfile` reads
     // from a filesystem the daemon actually has (works on every
     // deployment model, including DM1 where the daemon lives inside
     // a VM).
@@ -349,7 +349,7 @@ pub(crate) fn build_composables(
     // side) and the graph-level `Stack`'s own build/runtime lists.
     // `BTreeSet` handles sort + dedup in one pass. Consumed twice
     // below — once folded into `top_level_names` for the closure
-    // walk, once moved into the effective Session block so those
+    // walk, once moved into the effective Box block so those
     // packages actually land in the sandbox.
     //
     // When the client sent the box's expanded entry (BOX-068), the entry
@@ -399,7 +399,7 @@ pub(crate) fn build_composables(
         set.into_iter().collect()
     };
 
-    // Synthesize the Session block ProjectComposable materializes.
+    // Synthesize the Box block ProjectComposable materializes.
     // Short-circuit when there's clearly nothing to contribute:
     // no project packages, no on-disk `[session]` block, no
     // graph-Stack `build_env_vars`. Skips the `mfile.session.clone()`
@@ -529,7 +529,7 @@ pub(crate) struct ComposedGraph {
 /// ([`mctx::Context`], nickel-`Rc`-carrying errors) never cross one.
 /// `project_path` is where the mfile is *read* from — the session's
 /// daemon-side workspace. `declared_path` is where the project lives on
-/// the user's machine, taken from the session record: the two are
+/// the user's machine, taken from the box record: the two are
 /// different filesystems, and only the second is a stable identity for
 /// the project (see [`build_composables`]).
 ///
@@ -735,7 +735,7 @@ mod tests {
     /// composition path, the same env vars and `/state/<prefix>`
     /// state-dir set that the pre-composition
     /// [`graph::SetupForPackages::build`] path produced. Blocks a
-    /// silent regression when Phase 3 flipped the session sandbox
+    /// silent regression when Phase 3 flipped the box sandbox
     /// off the `SetupForPackages` output.
     ///
     /// Only env-vars and state-dirs are compared here — Phase 2
@@ -852,7 +852,7 @@ mod tests {
     /// `"Credential"`, anything that didn't match — an entry with no
     /// class, or a `decode::AttrValue` that rendered enum tags some
     /// other way — was treated as "not a credential" and staged into
-    /// the session. Now it is an error naming the package to go and
+    /// the box. Now it is an error naming the package to go and
     /// fix.
     #[test]
     fn an_unclassifiable_fs_mapping_fails_extraction() {

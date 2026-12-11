@@ -27,9 +27,9 @@ pub(super) struct HookPlan {
 /// spawned for a previous one — a process's `environ` cannot be rewritten from
 /// outside, so the value is published to a file the shell re-reads, at every
 /// prompt and before every command, through the hooks `crate::env` installs
-/// into the session rootfs. Written from the daemon's side of the session home
+/// into the box rootfs. Written from the daemon's side of the box home
 /// rather than through the sandbox: it is the same directory, and it works
-/// before the session has anything running to inject into.
+/// before the box has anything running to inject into.
 ///
 /// Best-effort. A failure here costs a stale `TERM` in the shell, which must
 /// never be allowed to refuse an attach.
@@ -126,7 +126,7 @@ pub(super) async fn run_hook_plan(plan: HookPlan) {
     // No budget: the only event still routed through the host is
     // `on_attach`, which runs on the user's terminal under a command
     // they can interrupt. Teardown is budgeted where it runs, on the
-    // session actor.
+    // box actor.
     for o in crate::hooks::run_hooks(&plan.commands, &ctx, plan.event, plan.output, None).await {
         if o.failed() {
             tracing::warn!(

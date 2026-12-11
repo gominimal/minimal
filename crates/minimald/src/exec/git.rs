@@ -1,4 +1,4 @@
-//! `git-receive-pack` and `git-upload-pack` against a session's
+//! `git-receive-pack` and `git-upload-pack` against a box's
 //! workspace.
 
 use super::*;
@@ -7,7 +7,7 @@ use super::*;
 /// workspace) on channel `id`.
 ///
 /// Runs in a `git_receive` span that adopts the client's `TRACEPARENT`: the
-/// session lookup and the spawned receive-pack process's work are its
+/// box lookup and the spawned receive-pack process's work are its
 /// children, so a push is one trace with the CLI's (TEL-022).
 pub(super) async fn handle_git_receive(
     ident: &str,
@@ -216,7 +216,7 @@ pub(super) async fn handle_git_receive(
     Ok(())
 }
 
-/// The line a fetch, clone or ls-remote of a session without a repository
+/// The line a fetch, clone or ls-remote of a box without a repository
 /// leaves on stderr.
 pub(super) const NO_REPOSITORY_NOTICE: &str = "session has no repository yet\n";
 
@@ -298,7 +298,7 @@ pub(super) async fn handle_git_upload(
         let dotgit_dir = paths.working.as_utf8_path().join(".git");
         if let Ok(false) = tokio::fs::try_exists(&dotgit_dir).await {
             // A read-only request (ls-remote, fetch, clone) must not create
-            // a repository in the session workspace: `git init` would write
+            // a repository in the box workspace: `git init` would write
             // a `.git` directory as the daemon user on an operation the
             // client believes is read-only, and would turn an
             // uploaded/generated workspace into a repo with an unborn

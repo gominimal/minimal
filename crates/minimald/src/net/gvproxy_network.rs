@@ -232,7 +232,7 @@ impl NetGuard for OwnIpGuard {
 /// [`ControlChannel::Unix`] reaches the gvproxy the daemon spawned (DM2),
 /// [`ControlChannel::Vsock`] the one `minvmd` owns on the host (DM1/3/4).
 ///
-/// The relay is gated by the session's whole policy: the egress leg enforces
+/// The relay is gated by the box's whole policy: the egress leg enforces
 /// its declared egress rules (NET-062/063/064), the ingress leg its declared
 /// inbound ports. The lease the box was allocated goes into the relay either
 /// way: the egress leg rejects any frame whose source is not it (NET-084), so
@@ -642,7 +642,7 @@ async fn finish_own_ip_attach(
     };
 
     // One info line per bound forwarder (NET-040, NET-121): the host address
-    // it is reachable at, the port, and the session it belongs to — so the
+    // it is reachable at, the port, and the box it belongs to — so the
     // daemon log tail (and the `min bug` bundle carrying it) shows each
     // forwarder bind and its result when a publish goes wrong. Reported from
     // `exposed` — the forwards the switch actually accepted, 1:1 with the
@@ -676,7 +676,7 @@ async fn finish_own_ip_attach(
 
     // Register this PTask's two-label name — with the deprecated three-label
     // forms beside it (NET-002) — pointing at its current lease, so peer
-    // sessions can resolve it (finding #3 / UC6). Done for *every* own-IP
+    // boxes can resolve it (finding #3 / UC6). Done for *every* own-IP
     // PTask, even with no ingress: resolvable names are how peers find each other,
     // and the ingress gate independently governs reachability. The host label
     // is this daemon instance's own id — carried by the switch, same as the

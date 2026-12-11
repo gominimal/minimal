@@ -48,7 +48,7 @@ pub struct Pty {
     /// Exists so a caller that needs the terminal *later* — a lifecycle
     /// hook wanting a real tty for `[ -t 1 ]` and `tput` — can open a
     /// short-lived descriptor and close it again, instead of retaining
-    /// a spare slave fd for the session's lifetime. Retaining one is
+    /// a spare slave fd for the box's lifetime. Retaining one is
     /// precisely the leak the `set_cloexec` comment below warns about:
     /// while any slave fd stays open the master never sees EOF, so the
     /// host never observes the shell exiting and the session is never

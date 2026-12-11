@@ -1,6 +1,6 @@
 //! Workspace-change detection for the shell-exit prompt.
 //!
-//! A [`DeltaSource`] pairs a baseline snapshot of the session's workspace,
+//! A [`DeltaSource`] pairs a baseline snapshot of the box's workspace,
 //! taken before the session process launches, with the workspace root, so the
 //! shell-exit prompt can lead with the files that changed during the session.
 //! Detection is best-effort throughout: both walks are bounded by
@@ -90,7 +90,7 @@ pub(crate) struct DeltaSource {
 impl DeltaSource {
     /// Takes the baseline snapshot of `root` on the blocking pool, bounded by
     /// [`WALK_TIMEOUT`]. Returns `None` when the workspace cannot be walked
-    /// in time — change detection is then disabled for the session's lifetime
+    /// in time — change detection is then disabled for the box's lifetime
     /// rather than misreporting or stalling activation.
     pub(crate) async fn arm(root: PathBuf) -> Option<Arc<Self>> {
         let tips_root = root.clone();
@@ -201,7 +201,7 @@ const WIRE_BASELINE_VERSION: u32 = 1;
 /// tree.
 ///
 /// The workspace root is deliberately not part of the payload: the loader
-/// rebinds the snapshot to the session's current workspace path, so a
+/// rebinds the snapshot to the box's current workspace path, so a
 /// relocated state dir cannot resurrect a stale absolute path.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WireBaseline {
@@ -209,7 +209,7 @@ struct WireBaseline {
     /// One row per baseline entry, or `None` for an arm that yielded no
     /// baseline (the walk timed out). Persisting that outcome keeps
     /// change detection disabled across restarts — the alternative,
-    /// re-arming after a restart, would snapshot a tree the session has
+    /// re-arming after a restart, would snapshot a tree the box has
     /// already modified and misreport it as clean.
     baseline: Option<Vec<WireSigRow>>,
     /// [`DeltaSource::start_tips`]. Absent from a baseline saved before the

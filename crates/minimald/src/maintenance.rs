@@ -4,7 +4,7 @@
 //! build artifacts nothing reads any more, plus the sandbox, task and temp
 //! directories of executions whose process is long gone. `mip cache clean`
 //! does this on demand for a project; here the same [`op::CleanCache`] runs
-//! for the daemon, with every live session's packages held back.
+//! for the daemon, with every live box's packages held back.
 //!
 //! In the microVM there is a second half to it. Unlinking files inside the
 //! guest returns blocks to ext4 and nothing else: the data volume is mounted
@@ -13,7 +13,7 @@
 //! their disk. So every clean that ran is followed by an `FITRIM`
 //! ([`guest::trim_state_volume`](crate::guest::trim_state_volume)), which is
 //! what actually punches the freed extents out of the image. Blocks the
-//! sessions themselves free between cleans would otherwise wait out the whole
+//! boxes themselves free between cleans would otherwise wait out the whole
 //! [`CLEAN_INTERVAL`], so the trim also runs alone every [`TRIM_INTERVAL`].
 //!
 //! Cleaning is an actor, not a bare timer, because there is more than one way
@@ -41,7 +41,7 @@ use crate::box_manager::Responder;
 use crate::server::ServerStateHandle;
 
 /// How long after startup the first clean runs. Late enough to stay out of the
-/// way of a daemon that is still coming up (and of the session a user is
+/// way of a daemon that is still coming up (and of the box a user is
 /// probably waiting on), early enough that a machine whose daemon restarts
 /// often still gets cleaned.
 const STARTUP_DELAY: Duration = Duration::from_secs(5 * 60);
@@ -60,7 +60,7 @@ const CLEAN_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const TRIM_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// How long a cache entry must have gone unread before it is reclaimed. Packages
-/// needed by sessions are retained separately.
+/// needed by boxes are retained separately.
 const UNUSED_FOR: Duration = Duration::from_secs(5 * 24 * 60 * 60);
 
 /// What the maintenance actor accepts.
@@ -118,8 +118,8 @@ impl Maintenance {
                     Some(MaintenanceMessage::CleanNow { older_than, events, responder }) => {
                         let older_than = older_than.unwrap_or(UNUSED_FOR);
                         // A clean is daemon-internal work: give it a span of its own, so the
-                        // session-manager messages it sends (List, then GetBox per active
-                        // session) are its children instead of a root trace each.
+                        // box-manager messages it sends (List, then GetBox per active
+                        // box) are its children instead of a root trace each.
                         let report = tracing::Instrument::instrument(
                             clean(&self.state, older_than, events),
                             tracing::info_span!("maintenance.clean", trigger = "request"),
@@ -247,7 +247,7 @@ pub(crate) fn spawn(state: ServerStateHandle, shutdown: CancellationToken) -> Ma
     MaintenanceHandle { sender, abort }
 }
 
-/// One clean: work out what every session still needs, then reclaim everything
+/// One clean: work out what every box still needs, then reclaim everything
 /// else that has gone cold. Private to the actor — every caller arrives through
 /// [`MaintenanceHandle`], which is what keeps this from running twice at once.
 ///
@@ -266,7 +266,7 @@ async fn clean(
 
     // The keep set is the whole safety story: everything not in it is a
     // deletion candidate. A partial answer is therefore unusable — if any
-    // session can't say what it needs, skip the clean rather than reclaim
+    // box can't say what it needs, skip the clean rather than reclaim
     // something it was still using.
     let keep = match box_manager.needed_packages().await {
         Ok(keep) => keep,
@@ -451,14 +451,14 @@ mod tests {
             .unwrap();
     }
 
-    /// A clean reclaims cold cache entries but not the ones a live session
+    /// A clean reclaims cold cache entries but not the ones a live box
     /// still needs — the whole point of routing the keep set through the
-    /// sessions manager.
+    /// box manager.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn clean_keeps_what_a_box_needs_and_drops_the_rest() {
         let (_dir, state, maintenance) = daemon().await;
 
-        // A session that needs exactly one package, and the hash it resolves.
+        // A box that needs exactly one package, and the hash it resolves.
         let mngr = state.box_manager().await;
         let _id = crate::box_manager::tests::active_box_needing(&mngr, "sess", "pkg-a").await;
         let needed: Vec<SpecHash> = mngr.needed_packages().await.unwrap().into_iter().collect();
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(left, vec![needed[0].clone()], "the cold entry should go");
     }
 
-    /// With no sessions at all the keep set is empty, so a cold entry goes —
+    /// With no boxes at all the keep set is empty, so a cold entry goes —
     /// and the clean still completes cleanly (the sweep dirs exist, the temp
     /// dir included).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

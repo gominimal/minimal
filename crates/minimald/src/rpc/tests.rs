@@ -129,7 +129,7 @@ async fn clean_cache_streams_progress_then_a_terminal_done() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
-    // Two cold entries — nothing has read them, and no session needs them.
+    // Two cold entries — nothing has read them, and no box needs them.
     // Their metadata says they were written an hour ago. Their directories'
     // mtimes, which a clean judges them by, are a minute before the cutoff
     // the request sets, so they are in scope.
@@ -238,7 +238,7 @@ async fn stream_workspace_files_rejects_unknown_box() {
     );
 }
 
-/// A workspace upload belongs to the create flow: one into a session
+/// A workspace upload belongs to the create flow: one into a box
 /// that has already been configured and finalized is refused, and
 /// nothing it carries lands in the live tree.
 #[tokio::test]
@@ -272,7 +272,7 @@ async fn stream_workspace_files_refuses_a_configured_box() {
     );
 }
 
-/// A session whose loadout has composed and is parked awaiting its
+/// A box whose loadout has composed and is parked awaiting its
 /// verdict (`Draft { pending: Some(..) }`) is past the upload's place in
 /// the create flow too: an upload would change the tree under a
 /// composition already computed, so it is refused and lands nothing.
@@ -286,7 +286,7 @@ async fn stream_workspace_files_refuses_a_box_awaiting_its_verdict() {
         .unwrap()
         .id;
     // A daemon-collected var must be gated by the client, so the
-    // configure parks the session instead of finalizing it.
+    // configure parks the box instead of finalizing it.
     server
         .seed_workspace_mfile(box_id, "[defaults.session.env_vars]\nRUST_LOG = \"info\"\n")
         .await;
@@ -523,7 +523,7 @@ async fn stream_workspace_files_preserves_entry_modes() {
 ///
 /// setuid is masked off: the header arrives over the wire, so a
 /// peer must not be able to ask the daemon to create a setuid file
-/// in a session's tree. (`async_tar::Archive::unpack`, which
+/// in a box's tree. (`async_tar::Archive::unpack`, which
 /// handles the workspace stream, drops it for the same reason.)
 #[tokio::test]
 async fn stream_workspace_patches_preserves_entry_modes() {
@@ -669,7 +669,7 @@ async fn upload_and_collect_stderr(
     String::from_utf8_lossy(&stderr).into_owned()
 }
 
-/// Resolve a session's staged-patches and staged-hooks dirs.
+/// Resolve a box's staged-patches and staged-hooks dirs.
 async fn staged_dirs(
     server: &TestServer,
     box_id: BoxId,
@@ -1114,7 +1114,7 @@ async fn create_session_shows_in_get_and_list() {
             id,
             name: Some("my-session".to_string()),
             project_path: Some(HostAbsPath::try_new("/uwu").unwrap()),
-            // A freshly-created session that hasn't been configured yet
+            // A freshly-created box that hasn't been configured yet
             // sits in `Pending` until `ConfigureLoadout` promotes it.
             status: boxes::BoxState::Pending,
             // /uwu is not a git repository, so the probe yields nothing.
@@ -1168,8 +1168,8 @@ fn installed_cohort_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
     (tree, root, mountinfo)
 }
 
-/// The classifier-advisory lines this session's create produced (the
-/// NET-079 observability contract). Attributed by session id, because
+/// The classifier-advisory lines this box's create produced (the
+/// NET-079 observability contract). Attributed by box id, because
 /// under libtest the capture buffer is shared by every test in the
 /// binary — assertions on it say `contains`, never `equals`.
 fn classifier_lines(log: &str, box_id: &BoxId) -> Vec<String> {
@@ -1283,7 +1283,7 @@ async fn native_host_advises_classifier_install_without_prompt() {
         "the advisory names what a person may run; it never asks: {advisory}"
     );
 
-    // One line per advisory-carrying create, attributed by the session
+    // One line per advisory-carrying create, attributed by the box
     // it carried — the cause, the command when one applies, and the
     // enforcement the reply states for the host-address box.
     let tail = capture.contents();
@@ -1327,7 +1327,7 @@ async fn native_host_advises_classifier_install_without_prompt() {
 }
 
 /// NET-079: while the host cannot decide per box, a host-address box's
-/// create reply and every surface that reads the session after the
+/// create reply and every surface that reads the box after the
 /// create all say its egress is not enforced per box — the reply so a
 /// client can say it at once, the listing a picker reads without a
 /// round trip per session, and the runtime-facts reply
@@ -1404,7 +1404,7 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
          launch wrote, lowered by the host's current fact, got: {attrs:?}"
     );
 
-    // The surfaces that read a session after the create derive their
+    // The surfaces that read a box after the create derive their
     // answer from the same fact the reply stated: the listing a picker
     // reads without a round trip per session, and the runtime-facts
     // reply `min session policy` renders. All of them agree by
@@ -1699,7 +1699,7 @@ fn fact_of(decision: &classifier::Decision) -> crate::box_runtime::HostIpEnforce
     crate::box_runtime::host_ip_enforcement_fact()
 }
 
-/// The listing entry's enforcement for one session: the read surface the
+/// The listing entry's enforcement for one box: the read surface the
 /// re-read proof asserts on, so each leg of it says only what changed.
 async fn listed_enforcement(
     client: &mut TestClient,
@@ -1741,7 +1741,7 @@ async fn facts_enforcement(
 /// so the table can read as refusing (a host that decides per box), as
 /// removed (the marker standing over a table whose refusal is gone), and
 /// as reinstalled, with the listing answering after each read the
-/// daemon's own launches answer through. The session is a host-address
+/// daemon's own launches answer through. The box is a host-address
 /// box created over the start-up default fact — nothing read, nothing
 /// decided — so the create gate that refuses a declaration's
 /// unenforceable rules refuses nothing here, and the listing's answer is
@@ -2428,7 +2428,7 @@ async fn await_launch_echo(channel: &mut russh::Channel<russh::client::Msg>, lin
 
 /// NET-079's "recorded as such" belongs to the box, not the node: each
 /// host-address box's own launch records its placement outcome on the
-/// session record, and every read surface shows that record — lowered to
+/// box record, and every read surface shows that record — lowered to
 /// `none` when the host cannot decide per box, never raised above the
 /// placement the launch made. Driven end to end over the daemon's own
 /// attach path, the launches a session's start takes: boxes A and B
@@ -2635,7 +2635,7 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
 
     // The observability half: one info line per host-address box launch,
     // each carrying the outcome its own launch recorded, attributed to
-    // the session it belongs to — the placement for A and B, the
+    // the box it belongs to — the placement for A and B, the
     // placement that did not happen for C.
     let logged = capture.contents();
     for (id, expected, label) in [
@@ -2713,7 +2713,7 @@ async fn an_unplaced_launch_stays_none_after_the_host_decides() {
 
 /// NET-079's state is the host's verdict, so no client may assert it:
 /// the daemon strips its own `host_ip_enforcement` key from a create's
-/// attrs unconditionally — whatever the session's network mode, whatever
+/// attrs unconditionally — whatever the box's network mode, whatever
 /// the value — and every read surface answers from the daemon's own
 /// fact. An own-address box carrying the assertion shows no enforcement
 /// anywhere (its verdict is decided on leases, so there is no per-box
@@ -2859,10 +2859,10 @@ async fn own_ip_create_has_no_classifier_advisory() {
 }
 
 /// NET-079's advisory, the other half of where it applies: a daemon
-/// running inside a microVM never carries it, whatever its sessions are
+/// running inside a microVM never carries it, whatever its boxes are
 /// and whatever its fact holds — the guest's start-up line and each
 /// launch's own record say the interim's state, and its causes name an
-/// image's builder rather than anything the person starting a session
+/// image's builder rather than anything the person starting a box
 /// could run. Pinned pure over the create's gate: the test harness
 /// builds native daemons only, so the guest arm is the gate's, with the
 /// same cause and declaration a native host-address create advises on as
@@ -3175,7 +3175,7 @@ async fn create_succeeds_once_the_user_namespace_verdict_clears() {
 ///
 /// A matching assertion is invisible; a differing one fails the call with
 /// the skew message *and leaves nothing behind* — which is the whole
-/// point, since the failure this closes is a session that exists and is
+/// point, since the failure this closes is a box that exists and is
 /// then destroyed by its own caller's cleanup. An absent assertion (an
 /// older client) behaves exactly as this RPC always did.
 #[tokio::test]
@@ -3273,7 +3273,7 @@ fn absent_range_probe() -> crate::net::loopback::RangeProbe {
 
 /// The one session-start probe line this session's create produced: the
 /// record that carries the probe's result and the surface it picked
-/// (NET-123's observability contract). Attributed by session id, because
+/// (NET-123's observability contract). Attributed by box id, because
 /// under libtest the capture buffer is shared by every test in the
 /// binary — assertions on it say `contains`, never `equals`.
 fn probe_line(log: &str, box_id: &BoxId) -> String {
@@ -3989,7 +3989,7 @@ async fn get_session_policy_returns_the_policy_configured_at_launch() {
     assert_eq!(policy.ingress, None);
 }
 
-/// Creates an own-address session carrying `policy` and returns the
+/// Creates an own-address box carrying `policy` and returns the
 /// whole create reply — the box shape the deny-all default is about
 /// (NET-074): an own-address box, whatever its egress declaration.
 /// Tests that only need the box take [`own_ip_box`].
@@ -4009,7 +4009,7 @@ async fn own_ip_create_reply(
         .unwrap()
 }
 
-/// Creates an own-address session carrying `policy` and returns its id —
+/// Creates an own-address box carrying `policy` and returns its id —
 /// [`own_ip_create_reply`] for a caller that needs only the box.
 async fn own_ip_box(client: &mut TestClient, name: &str, policy: BoxPolicy) -> BoxId {
     own_ip_create_reply(client, name, policy).await.id
@@ -4469,7 +4469,7 @@ async fn create_session_errors_if_name_not_unique() {
 /// The `session created` log line names the session's network mode beside
 /// its id and name, in the CLI's `--network` spellings (`none` / `host_ip`
 /// / `own_ip`) so the bundle's tail reads like the command a person typed.
-/// Attributed by session id, because under libtest the capture buffer is
+/// Attributed by box id, because under libtest the capture buffer is
 /// shared by every test in the binary — assertions on it say `contains`,
 /// never `equals`.
 #[tokio::test]
@@ -4518,7 +4518,7 @@ async fn create_session_rejects_policy_incompatible_with_network_mode() {
     let mut client = server.connect().await;
 
     // NET-065: an egress policy on a none (`NoNet`) box is rejected at
-    // declaration time, so the invalid session is never stored. Egress on
+    // declaration time, so the invalid box is never stored. Egress on
     // a host-address box is accepted (NET-120), so `NoNet` is the only
     // mode that still refuses it.
     let egress = EgressPolicy {
@@ -4543,7 +4543,7 @@ async fn create_session_rejects_policy_incompatible_with_network_mode() {
         )
     );
 
-    // The rejected session left nothing behind in the store.
+    // The rejected box left nothing behind in the store.
     let mngr = server.state.box_manager().await;
     assert!(mngr.list().await.unwrap().is_empty());
 }
@@ -4584,7 +4584,7 @@ async fn create_session_rejects_static_ingress_on_host_net() {
         )
     );
 
-    // The rejected session left nothing behind in the store.
+    // The rejected box left nothing behind in the store.
     let mngr = server.state.box_manager().await;
     assert!(mngr.list().await.unwrap().is_empty());
 }
@@ -4595,7 +4595,7 @@ async fn rename_session_propagates_into_the_running_session() {
     let mut client = server.connect().await;
     let box_id = fresh_box(&mut client).await;
 
-    // Bring the session up before renaming, so the rename has to reach the
+    // Bring the box up before renaming, so the rename has to reach the
     // live actor's in-memory record rather than only touching disk.
     let mngr = server.state.box_manager().await;
     let handle = mngr
@@ -4612,7 +4612,7 @@ async fn rename_session_propagates_into_the_running_session() {
         .await;
     assert_eq!(resp, Errorable::Ok(RenameSessionResponse));
 
-    // The record held by the running session reflects the new name...
+    // The record held by the running box reflects the new name...
     let record = handle.record().await.unwrap();
     assert_eq!(record.name.as_deref(), Some("renamed"));
     // ...while its id is untouched by the rename.
@@ -4634,7 +4634,7 @@ async fn rename_session_to_its_current_name_is_an_error() {
     let mut client = server.connect().await;
     let box_id = fresh_box(&mut client).await;
 
-    // `fresh_box` names the session "stream-test"; renaming it to that
+    // `fresh_box` names the box "stream-test"; renaming it to that
     // same name must fail rather than silently no-op.
     let resp = client
         .call::<RenameSession>(&RenameSessionRequest {
@@ -4789,7 +4789,7 @@ async fn shutdown_rejects_further_box_work_once_shut_down() {
         .await;
     assert_eq!(resp, ShutdownResponse::ShuttingDown);
 
-    // After shutdown the manager refuses to bring sessions up, so even a
+    // After shutdown the manager refuses to bring boxes up, so even a
     // lookup for a well-formed id is rejected rather than answered.
     let mngr = server.state.box_manager().await;
     assert!(
@@ -4830,7 +4830,7 @@ async fn shutdown_without_force_refuses_while_a_box_is_live() {
         .await;
     assert_eq!(resp, ShutdownResponse::SessionsLive);
 
-    // The refusal left the daemon fully operational: the live session is
+    // The refusal left the daemon fully operational: the live box is
     // still reachable and no shutdown flag was latched.
     let mngr = server.state.box_manager().await;
     assert!(
@@ -4922,7 +4922,7 @@ async fn shutdown_with_force_tears_down_live_boxes() {
         .await;
     assert_eq!(resp, ShutdownResponse::ShuttingDown);
 
-    // ...and, being in shutdown, refuses to hand out sessions afterwards,
+    // ...and, being in shutdown, refuses to hand out boxes afterwards,
     // with the refusal text the client matches on.
     let refused = mngr
         .get_box(BoxKeyPredicate::Id(box_id))

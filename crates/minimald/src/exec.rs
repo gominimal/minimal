@@ -191,7 +191,7 @@ pub(crate) async fn handle_exec(
     };
 
     // The exec span (which adopts the client's TRACEPARENT) is opened before
-    // the session lookup, so the manager's GetBox is a child of the
+    // the box lookup, so the manager's GetBox is a child of the
     // caller's trace instead of a root of its own.
     let (span, traceparent) = exec_span(&config, box_id, &argv);
     let trace_env = minimald_rpc::taskenv::trace_env(
@@ -229,7 +229,7 @@ pub(crate) async fn handle_exec(
 
     // Logged for every accepted form, before the dispatch that decides which
     // one it is: an operator reading the log should see what a client asked to
-    // run, whether it was serviced by the daemon, handed to the session, or
+    // run, whether it was serviced by the daemon, handed to the box, or
     // refused below. The command is scrubbed so a credential passed as an
     // argument never lands in the log verbatim. For a client that opted out
     // of telemetry the line says so and carries no command at all: the log
@@ -1590,14 +1590,14 @@ mod trace_tests {
 
     const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
     const PARENT: &str = "b7ad6b7169203331";
-    /// A session id no fresh server knows.
+    /// A box id no fresh server knows.
     const UNKNOWN: &str = "6f1c1f9e-5a1b-4c2d-8e3f-000000000001";
 
     fn traceparent() -> String {
         format!("00-{TRACE}-{PARENT}-01")
     }
 
-    /// What a fresh server answers `command` for a session it does not
+    /// What a fresh server answers `command` for a box it does not
     /// know: a command for the box is answered as one whose box was
     /// removed before it started, so its channel closes (#4099). Every
     /// other form, a git verb or an exec wait among them, is refused at the
@@ -1715,7 +1715,7 @@ mod trace_tests {
     }
 
     /// #4099: only a command for the box is answered as removed. An exec
-    /// wait for a session the server does not know is refused at the
+    /// wait for a box the server does not know is refused at the
     /// request layer, so a wait never reads a removal as the exec's end.
     #[tokio::test]
     async fn an_exec_wait_for_an_unknown_box_is_refused() {
@@ -1732,7 +1732,7 @@ mod trace_tests {
     }
 
     /// TEL-021, TEL-022: an exec adopts the client's `TRACEPARENT`,
-    /// and its session lookup is a child of the exec span. TEL-043: the command
+    /// and its box lookup is a child of the exec span. TEL-043: the command
     /// line on the span is scrubbed of secrets.
     #[tokio::test]
     async fn an_exec_box_lookup_runs_in_the_exec_span() {
@@ -1752,7 +1752,7 @@ mod trace_tests {
     /// sees nothing of it or of what ran in it, while the same exec from a
     /// client that did not opt out exports its `exec` span. The file log
     /// still has the span, marked `telemetry=opt-out`, with unsampled ids
-    /// its session lookup shares, and no command line.
+    /// its box lookup shares, and no command line.
     ///
     /// The lookup's own `sessions.manager.message` span is a root that
     /// adopts the request's ids through `mlog::otel::align`, which asks the
@@ -1838,7 +1838,7 @@ mod trace_tests {
         );
     }
 
-    /// TEL-022: a push's session lookup runs in the
+    /// TEL-022: a push's box lookup runs in the
     /// `git_receive` span, in the client's trace.
     #[tokio::test]
     async fn a_git_receive_lookup_runs_in_its_span() {
@@ -1846,7 +1846,7 @@ mod trace_tests {
         assert_lookup_in(&log, "git_receive");
     }
 
-    /// TEL-022: a fetch's session lookup runs in the
+    /// TEL-022: a fetch's box lookup runs in the
     /// `git_upload` span, in the client's trace.
     #[tokio::test]
     async fn a_git_upload_lookup_runs_in_its_span() {

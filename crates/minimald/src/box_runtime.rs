@@ -1,9 +1,9 @@
-//! The running state of an active session.
+//! The running state of an active box.
 //!
 //! The [`Pty`] struct owns a master/slave pseudo-terminal pair created via
 //! `openpty(3)`, exposing its file descriptors and window-size controls.
 //!
-//! The [`Host`] struct holds the running state of an active session.
+//! The [`Host`] struct holds the running state of an active box.
 
 use async_dialog::Selection;
 use russh::Channel;
@@ -74,10 +74,10 @@ pub(crate) struct HostExit {
     pub(crate) requested: bool,
 }
 
-/// The state of the session process.
+/// The state of the box process.
 ///
 /// Generic over the [`BoxProcess`] it supervises and the [`BoxLauncher`]
-/// guard kept alive for the session, so the runtime loop can be driven against a
+/// guard kept alive for the box, so the runtime loop can be driven against a
 /// real sandboxed process or a test double.
 pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// Channel for actor messages via [`HostHandle`].
@@ -98,7 +98,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     sz: WinSize,
     /// In-memory representation of the terminal state.
     parser: vt100::Parser<ParserEventHandler>,
-    /// The session process.
+    /// The box process.
     process: P,
     /// The pty-master failure that unwound the host, held from the moment
     /// [`Host::step`] hit it until [`Host::mainloop`] has reaped the process.
@@ -173,7 +173,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// and any launch that staged no plan).
     listen_watcher: Option<crate::net::listeners::ListenWatcher>,
 
-    /// The session's hostname-registry marker (NET-128): marked running when
+    /// The box's hostname-registry marker (NET-128): marked running when
     /// this host's `mainloop` starts and stopped when it returns, so a name
     /// the box shares with its node answers NODATA while no host is running.
     /// `None` for hosts built without one (tests, and a task's host).
@@ -205,7 +205,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     // the prompt then renders without a delta.
     delta: Option<Arc<DeltaSource>>,
 
-    // The session's workspace root, kept for the at-risk assessment
+    // The box's workspace root, kept for the at-risk assessment
     // (`Message::GetAtRisk`): the VCS mode needs the tree path even when
     // the baseline snapshot could not be armed.
     workspace_root: std::path::PathBuf,
@@ -220,7 +220,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     seal_injection: bool,
 
     /// The box's classifier leaf (NET-079): handed to every process injected
-    /// into this session so it joins the leaf — in the shim, before it joins
+    /// into this box so it joins the leaf — in the shim, before it joins
     /// the box's namespaces, from the daemon's own cgroup namespace where the
     /// leaf is reachable. `None` on a host that places no box.
     #[cfg_attr(test, allow(dead_code))]
@@ -280,12 +280,12 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     // the idle gap elapses and the candidate is flushed to the PTY as data.
     chord_flush_deadline: Option<tokio::time::Instant>,
 
-    // Keeps launcher-owned resources (the session's `Env`, which owns the
+    // Keeps launcher-owned resources (the box's `Env`, which owns the
     // sandbox files backing the running process's rootfs along with the context
-    // and graph) alive for as long as this host (and thus the session process)
+    // and graph) alive for as long as this host (and thus the box process)
     // lives. Declared last so it is dropped after `process`: the process is torn
     // down before the sandbox files backing its rootfs are removed. Also read,
-    // via `BoxGuard`, for the session's current environment.
+    // via `BoxGuard`, for the box's current environment.
     guard: G,
 }
 
@@ -316,7 +316,7 @@ pub(crate) struct HostParams {
     pub box_id: boxes::BoxId,
     pub composition: Option<Arc<boxes::core::compose::Composition>>,
     pub connection_env: ConnectionEnv,
-    /// The session's hostname-registry marker (NET-128): the host marks the
+    /// The box's hostname-registry marker (NET-128): the host marks the
     /// box's name running when it takes over and stopped when it exits, so a
     /// name the box shares with its node answers NODATA while a dead box's
     /// listeners would otherwise be spoken for by the node's own. `None` for
@@ -451,7 +451,7 @@ pub(crate) fn placed_injection_command(
 
 /// How long the reap after a master read's `EIO` runs before the host logs
 /// that it is still waiting. That `EIO` is logged at debug and the reap line
-/// after it says how the session ended, but a process that closes every slave
+/// after it says how the box ended, but a process that closes every slave
 /// fd and keeps running gives the same `EIO`, and its reap does not return.
 /// This line is then the stuck host's only record above debug.
 const REAP_AFTER_EIO_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1131,7 +1131,7 @@ pub(crate) fn host_kind_of(transport: crate::net::SwitchTransport) -> paths::Hos
 /// stable session id, so the host can mark its box's name running when it
 /// starts and stopped when it exits. Held by [`HostParams`] and copied into
 /// the [`Host`], because the mark belongs to the *host's* lifetime, not the
-/// session's — a session whose host has exited keeps its name *held* (never
+/// box's — a box whose host has exited keeps its name *held* (never
 /// NXDOMAIN, so the box's name is not negatively cached), answering NODATA
 /// at a shared address until a host runs again.
 #[cfg(target_os = "linux")]
@@ -1187,7 +1187,7 @@ impl NameMarker {
 }
 
 impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
-    /// The PID of hakoniwa's container supervisor for this session.
+    /// The PID of hakoniwa's container supervisor for this box.
     ///
     /// Correct as a handle for every namespace the sandbox unshared *except*
     /// the PID namespace — which is what the own-IP tap wiring uses it for. To
@@ -1211,7 +1211,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         crate::nsenter::session_leader_pid(self.process.container_pid())
     }
 
-    /// Builds a command that runs `program` inside this session's sandbox.
+    /// Builds a command that runs `program` inside this box's sandbox.
     ///
     /// # Errors
     ///
@@ -1378,7 +1378,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// loop, so the owner can await full teardown (process reaped, sandbox guard
     /// dropped) after issuing a [`HostHandle::kill`], and the per-box egress
     /// enforcement this launch placed the box under (NET-079) — the launch's
-    /// own outcome, carried out beside the host it produced so the session
+    /// own outcome, carried out beside the host it produced so the box
     /// can record it on the box's behalf without asking the running host
     /// back for what its launch already decided.
     pub async fn spawn<L>(
@@ -1498,7 +1498,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // the listening sockets of the process the launch names the box's
         // leader (whose `/proc` entry reads the whole box's network
         // namespace) and keeps the box's published ports in step with them
-        // until the session ends. A launch that carried no plan — no
+        // until the box ends. A launch that carried no plan — no
         // lease, no published address — starts no watcher, and none of its
         // ports is published by listening.
         //
@@ -1575,7 +1575,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             box_dir,
             // The launch decided the box's egress verdict posture before
             // anything was reserved; the attributes carry that decision so
-            // the session can say which it runs under (design §7.2's
+            // the box can say which it runs under (design §7.2's
             // declared-and-enforced attribute).
             attrs: HostAttrs {
                 host_ip_enforcement,
@@ -1631,7 +1631,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         } else {
             // No client to bind, so nothing calls `attach` — publish anyway,
             // so a host minted headlessly still has the files in place before
-            // anything in the session looks for them.
+            // anything in the box looks for them.
             host.publish_connection_env().await;
         }
 
@@ -1660,9 +1660,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             match self.process.try_wait() {
                 Ok(Some(exit_code)) => {
                     // This is the host's own account, at info because it is the
-                    // moment a live session stops being one. `try_wait` logged
+                    // moment a live box stops being one. `try_wait` logged
                     // the same hakoniwa reason already, but from the process
-                    // handle, which has no span and so names no session —
+                    // handle, which has no span and so names no box —
                     // repeat it here, where it is attributable, for the same
                     // reason the pty/step path does.
                     let exit = self.process.exit_reason();
@@ -1711,7 +1711,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     });
                 }
                 Ok(None) => {}
-                // Previously silent: a `wait` that fails ends the session
+                // Previously silent: a `wait` that fails ends the box
                 // exactly like an exit does, and left no trace at all.
                 Err(e) => {
                     tracing::warn!(
@@ -1788,7 +1788,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 // with the same abnormal reason an OOM kill does, and a warn
                 // for every destroy would bury the deaths nobody asked for.
                 //
-                // So is the ordinary end of a session: a master read's `EIO`
+                // So is the ordinary end of a box: a master read's `EIO`
                 // (still in `pending`, which only a non-`EIO` error left
                 // empty above) and an exit the process made on its own
                 // (`pty_reap_log_level`). Everything else stays a warning,
@@ -1869,7 +1869,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // the network attachment tears down: the stop withdraws every port
         // the box's processes published by listening — the gate refusing
         // each first, the forward after — so no runtime-published forward
-        // outlives the tap it delivers through, and no session ends with a
+        // outlives the tap it delivers through, and no box ends with a
         // port published on its address. Declared forwards are not this
         // call's: they come down with the attachment below (NET-121).
         if let Some(watcher) = self.listen_watcher.take() {
@@ -1971,11 +1971,11 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// that can tell them apart.
     fn record_pty_err(&mut self, op: PtyOp, e: std::io::Error) {
         // `errno` and `kind` are logged as their own fields, not left inside the
-        // rendered message: this is the one line that says whether a session
+        // rendered message: this is the one line that says whether a box
         // died of the expected EIO-on-exit (5), of an `EINTR` (4) that the read
         // loop treated as fatal rather than retrying, or of something else
         // entirely. The expected one is debug (`pty_err_log_level`): the reap
-        // line that follows says how the session ended.
+        // line that follows says how the box ended.
         if pty_err_log_level(op, &e) == tracing::Level::DEBUG {
             tracing::debug!(
                 session_id = %self.box_id,
@@ -2212,7 +2212,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             Some(msg) = self.receiver.recv() => {
                 match msg {
                     Message::Kill(for_shutdown) => {
-                        // The other way a session ends: someone asked it to.
+                        // The other way a box ends: someone asked it to.
                         // Without this line a destroy, a daemon shutdown and a
                         // shell that died on its own are indistinguishable in
                         // the log — they all end with the host loop returning.
@@ -2225,7 +2225,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         self.kill_requested = true;
                         // A daemon shutdown says so. A stop or a removal that
                         // ends in this kill says that instead (BCLI-068), so
-                        // the binding does not report a vanished session.
+                        // the binding does not report a vanished box.
                         if (for_shutdown || self.box_end.is_some())
                             && let Some(binding) = self.remote.take() {
                                 // If there was a binding we just swapped out, tell it to
@@ -2309,7 +2309,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         None => {
                             // The plan's observability line: one info line per
                             // refusal for want of a client, naming the box and
-                            // the port — and the one line the session-level
+                            // the port — and the one line the box-level
                             // no-host shortcut never says, so a refusal read
                             // off the log can be told to have come from a
                             // live host that found nobody on it.
@@ -2774,7 +2774,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // a write while the client's ssh window is exhausted, so writing it
         // on the host loop let one client that stopped reading before its
         // redraw was written stall the host loop, and every other client of
-        // the session with it.
+        // the box with it.
         let redraw = (!skip_flush).then(|| {
             self.parser.screen_mut().set_size(sz.rows, sz.cols);
             self.parser.screen().state_formatted()

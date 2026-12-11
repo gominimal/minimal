@@ -25,7 +25,7 @@ pub enum BuildOutcome {
     Success,
     /// The build errored; the string is the (rendered) failure.
     Failed(String),
-    /// The build was cancelled before completing (e.g. the session tore down).
+    /// The build was cancelled before completing (e.g. the box tore down).
     Cancelled,
 }
 
@@ -48,7 +48,7 @@ pub enum CheckOutcome {
     Completed { failed: bool },
     /// The run errored before checking everything; the string is the failure.
     Failed(String),
-    /// The run was cancelled before completing (e.g. the session tore down).
+    /// The run was cancelled before completing (e.g. the box tore down).
     Cancelled,
 }
 
@@ -428,7 +428,7 @@ impl SideOp {
         &self.id
     }
 
-    /// Called by the session when it is being shut down.
+    /// Called by the box when it is being shut down.
     pub(crate) async fn shutdown(self) {
         self.cancel.cancel();
         if let Err(e) = self.handle.await {
@@ -439,13 +439,13 @@ impl SideOp {
     /// Kicks off a build side-op wired to a single structured sink, returning
     /// the op alongside the receiver end that streams its [`BuildEvent`]s until
     /// the build completes (at which point the sender is dropped and the
-    /// receiver closes). The session actor stores the op and hands the receiver
+    /// receiver closes). The box actor stores the op and hands the receiver
     /// to whoever requested the build so it can render progress.
     ///
     /// `box_name` is the box's name, as `min ls` shows it, which a refused
     /// build names (NET-155).
     ///
-    /// Should only be called from the session actor.
+    /// Should only be called from the box actor.
     pub(crate) async fn spawn_build(
         box_handle: WeakBoxHandle,
         box_name: String,
@@ -563,10 +563,10 @@ impl SideOp {
     /// Kicks off a check side-op wired to a single structured sink, returning
     /// the op alongside the receiver end that streams a [`CheckUpdate`] per
     /// checked object until the run completes (at which point the sender is
-    /// dropped and the receiver closes). The session actor stores the op and
+    /// dropped and the receiver closes). The box actor stores the op and
     /// hands the receiver to whoever requested the run so it can render results.
     ///
-    /// Should only be called from the session actor.
+    /// Should only be called from the box actor.
     pub(crate) async fn spawn_check(
         box_handle: WeakBoxHandle,
         opts: CheckOpts,
@@ -711,7 +711,7 @@ impl SideOp {
     /// dropped and the receiver closes). `buffer` bounds the queued updates; a
     /// subscriber that stops draining stalls the assembly.
     ///
-    /// Should only be called from the session actor.
+    /// Should only be called from the box actor.
     pub(crate) async fn spawn_materialize(
         box_handle: WeakBoxHandle,
         box_name: String,

@@ -82,7 +82,7 @@ const MAX_DATAGRAM: usize = 4096;
 
 /// The box-zone lookup the answerer performs for each in-zone query, factored
 /// like [`super::proxy::HostRoute`] so the answering core is decoupled from
-/// how the table is shared (the sessions manager owns the live registry) and
+/// how the table is shared (the box manager owns the live registry) and
 /// testable against a bare registry.
 pub trait Zone: Send + Sync + 'static {
     /// What the box zone holds for a full `<name>.min.internal` name: held
@@ -1486,7 +1486,7 @@ fn surface_channel_lost(status: &AnswererStatus, erroring: &mut bool, why: &str)
 }
 
 /// In every state this is called from, this daemon neither hosts the
-/// answerer nor publishes to one, so the port its session replies report is
+/// answerer nor publishes to one, so the port its box replies report is
 /// cleared with it: a daemon that hosted or published before keeps no stale
 /// `zone_answerer_port` that says the port it lost is its own, and a reader
 /// that trusts the daemon's report over the status (`min ls`'s `DNS SERVICE`
@@ -1782,7 +1782,7 @@ async fn acquire_at(
                 // box's carve-out must name is the manager-held answerer's
                 // recorded one — the bind the publish reached, and the
                 // cell the plan-time check reads. The port the status and
-                // the session replies name is the same recorded one, the
+                // the box replies name is the same recorded one, the
                 // service's own bind: this daemon's hook port can be
                 // pinned elsewhere than where the service serves, and the
                 // answerer actually serving is the service.
@@ -2585,7 +2585,7 @@ mod tests {
     }
 
     /// The answerer over a fresh registry, sharing it the way the daemon does
-    /// (behind the same `RwLock` the sessions manager hands out).
+    /// (behind the same `RwLock` the box manager hands out).
     fn answerer(
         reg: HostnameRegistry,
         scope: AnswerScope,
@@ -2964,7 +2964,7 @@ mod tests {
         .expect("the legacy form is answered");
         assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
 
-        // A withdrawn name is unknown again once its session ends.
+        // A withdrawn name is unknown again once its box ends.
         let shared = Arc::new(std::sync::RwLock::new(registry(false)));
         shared.write().unwrap().deregister("web");
         let answ = ZoneAnswerer::new(Arc::clone(&shared), AnswerScope::Native);

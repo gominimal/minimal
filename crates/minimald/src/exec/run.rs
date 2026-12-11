@@ -1,13 +1,13 @@
-//! The exec forms the daemon runs against a session: a command in the
-//! session sandbox, `min://package/build` and `min://check`.
+//! The exec forms the daemon runs against a box: a command in the
+//! box sandbox, `min://package/build` and `min://check`.
 
 use super::*;
 
 /// Runs `argv` inside the session's sandbox, streamed over the SSH channel.
 ///
 /// The fallback for every exec request the daemon does not service itself. It
-/// needs the session's sandbox up, which [`BoxExec`] arranges — launching a
-/// host for an idle session if there isn't one.
+/// needs the box's sandbox up, which [`BoxExec`] arranges — launching a
+/// host for an idle box if there isn't one.
 // Left positional: a single call site that immediately packs the arguments into
 // an `ExecTask`, so a struct would be single-use ceremony.
 #[allow(clippy::too_many_arguments)]

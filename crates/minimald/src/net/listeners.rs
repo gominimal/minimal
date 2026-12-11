@@ -163,7 +163,7 @@ const PUBLISH_RETRY_CAP: Duration = Duration::from_secs(30);
 /// The one deadline every attempt of an *admitted*-port report shares: the
 /// VM host daemon answers a report from memory, so a report that outlives
 /// this is a host that is not answering. The publish waiting on it holds
-/// the session's actor, so the bound covers the attempts as a whole — the
+/// the box's actor, so the bound covers the attempts as a whole — the
 /// dials, the reply waits and the backoffs between them — and each attempt
 /// gets an equal share of it ([`attempt_deadline`]), so a reply that never
 /// arrives still leaves the later attempts their turn.
@@ -227,14 +227,14 @@ enum BoxReportChannel {
 /// their session's reports ride: the harness runs on a native-shaped
 /// `ControlChannel::Unix`, which carries no report channel of its own, so a
 /// test that owes a report door seeds one for its switch's control socket
-/// and every report that session makes derives to the seeded door —
+/// and every report that box makes derives to the seeded door —
 /// consulted on every call, never taken once, so the watcher's repeated
 /// polls reach the stand-in exactly the expose path's own reports do.
 #[cfg(test)]
 static VM_REPORT_SEAM: LazyLock<Mutex<HashMap<std::path::PathBuf, std::path::PathBuf>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Seed a stand-in report door for the session whose switch control socket
+/// Seed a stand-in report door for the box whose switch control socket
 /// is `control_socket` (tests only, T94): the door at `door` answers every
 /// port report that session makes, speaking the VM host daemon's own wire —
 /// one JSON request line in, one JSON reply line back.
@@ -249,7 +249,7 @@ pub(crate) fn seed_vm_report_door_for_tests(
         .insert(control_socket.to_path_buf(), door.into());
 }
 
-/// Clear the stand-in report door seeded for `control_socket`, so a session
+/// Clear the stand-in report door seeded for `control_socket`, so a box
 /// a test has finished with reports nowhere again (tests only).
 #[cfg(test)]
 pub(crate) fn clear_vm_report_door_for_tests(control_socket: &Path) {
@@ -1228,7 +1228,7 @@ impl ListenPlan {
     /// Assembles the plan from the facts its launch holds. The gate must be
     /// the one the box's relay registered — the gate the connections a
     /// publication forwards are admitted by on their way through the
-    /// relay — and the publication set must be the one the session's
+    /// relay — and the publication set must be the one the box's
     /// runtime expose surface reads, so the two surfaces never bind the
     /// same port. `state_dir` is the daemon's state directory, the one the
     /// runtime expose path audits its decisions under, so both surfaces'
@@ -1402,7 +1402,7 @@ struct PublicationEntry {
     /// its owner lists it from this set: the listen watcher's publications
     /// (NET-044), committed with [`Reservation::record_listed`]. `None` for
     /// a pending entry, and for the expose path's publications, whose rows
-    /// the session's runtime-ingress table holds beside their forwarders.
+    /// the box's runtime-ingress table holds beside their forwarders.
     listed: Option<minimald_rpc::LiveMapping>,
 }
 
@@ -1418,7 +1418,7 @@ struct PublicationEntry {
 /// The set belongs to one *launch*, not to the session for good: the
 /// session's launcher ([`crate::box_actor::Session::box_launcher`])
 /// builds a fresh one for the spawn it is about to run, hands it to the
-/// launcher beside the plan, and the session actor reads the same one — so
+/// launcher beside the plan, and the box actor reads the same one — so
 /// a respawn starts with an empty set by construction, never with the
 /// entries of a spawn whose box has gone, and the set is bounded by the
 /// ports one box has published, never grown over the daemon's life.
@@ -1507,7 +1507,7 @@ impl BoxPublications {
     /// `min session policy` (NET-044), in port order: one per port the
     /// watcher published and has not withdrawn. A pending reservation lists
     /// nothing, and neither does a publication of the expose path — its row
-    /// is the session's runtime-ingress table's — so a port is never listed
+    /// is the box's runtime-ingress table's — so a port is never listed
     /// twice, and a row goes the moment its entry does: the listener's
     /// close, or a revocation.
     pub fn listen_rows(&self) -> Vec<minimald_rpc::LiveMapping> {
@@ -1791,7 +1791,7 @@ pub enum Leader {
 }
 
 /// The running watcher: what a host holds for its box's lifetime, stopped by
-/// [`Self::stop`] at session end. Stopping is the one other thing the
+/// [`Self::stop`] at box end. Stopping is the one other thing the
 /// watcher does — its loop polls, and everything it published comes down
 /// before `stop` returns, so no runtime-published forward outlives its box.
 pub struct ListenWatcher {
@@ -3140,7 +3140,7 @@ impl WatchState {
                 // the closing listener held is never left unheld while
                 // another box waits on it. Said here beside the withdraw,
                 // as the hand-over's own line; the registry has already sent
-                // each to the sessions manager.
+                // each to the box manager.
                 let bound = bound_address(&mapping).unwrap_or(self.plan.published);
                 for hand_over in self.plan.release_dynamic_hold(bound, port) {
                     tracing::info!(

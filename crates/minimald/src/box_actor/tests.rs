@@ -15,7 +15,7 @@ const GIVE_UP: Duration = Duration::from_secs(600);
 
 /// A probe of a host that never answers has to end on its own deadline.
 ///
-/// The session actor forwards `GetHostScreen` (and, through the host slot,
+/// The box actor forwards `GetHostScreen` (and, through the host slot,
 /// the listing's attrs probe takes the same bounded path) to a spawned
 /// task so the actor stays responsive, but nothing cancels that task:
 /// dropping the caller's receiver does not stop a spawned future. Left
@@ -214,7 +214,7 @@ fn with_userns_hint_appends_the_diagnosis_and_keeps_the_kind() {
     );
 }
 
-/// Reads the session record for `id`, or `None` once it has been deleted.
+/// Reads the box record for `id`, or `None` once it has been deleted.
 async fn record_exists(client: &mut TestClient, id: BoxId) -> bool {
     client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(id))
@@ -223,7 +223,7 @@ async fn record_exists(client: &mut TestClient, id: BoxId) -> bool {
         .is_some()
 }
 
-/// Creates a fresh, configured session on the server and returns its id.
+/// Creates a fresh, configured box on the server and returns its id.
 async fn create_session(client: &mut TestClient) -> BoxId {
     create_configured_box(client, "shell-test", "/uwu").await
 }
@@ -352,7 +352,7 @@ async fn attach_to_an_unconfigured_box_configures_it_rather_than_failing() {
 /// streaming must be refused, not shortcut into `configure_loadout`:
 /// mid-upload the workspace is half-populated, and the default the
 /// Draft shortcut scaffolds against it conflicts with the layout the
-/// upload is about to land — wedging the session behind a layout
+/// upload is about to land — wedging the box behind a layout
 /// error no retry can clear. The refusal leaves the workspace
 /// untouched (nothing is scaffolded). Two overlapping uploads keep
 /// attaches refused until both have finished, and an upload whose guard
@@ -829,7 +829,7 @@ async fn shell_round_trips_stdin_to_stdout_then_tears_down() {
 /// The shell-exit prompt leads with the files changed since activation:
 /// write a file into the session's workspace while the shell is live, then
 /// exit it and expect the delta header and the changed-file row above the
-/// prompt. Answered with the default (keep), so the session survives.
+/// prompt. Answered with the default (keep), so the box survives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shell_exit_prompt_lists_files_changed_since_activation() {
     let server = TestServer::new().await;
@@ -908,14 +908,14 @@ async fn shell_exit_prompt_lists_files_changed_since_activation() {
         "prompt should list the added file; got: {prompt_out:?}"
     );
 
-    // Keep (the default) must leave the session intact.
+    // Keep (the default) must leave the box intact.
     assert!(
         record_exists(&mut client, box_id).await,
         "keep must not delete the session record"
     );
 }
 
-/// Resolves a live session's handle and workspace paths.
+/// Resolves a live box's handle and workspace paths.
 async fn box_paths(server: &TestServer, box_id: BoxId) -> crate::box_actor::BoxPaths {
     server
         .state
@@ -1466,7 +1466,7 @@ async fn terminate_option_deletes_box_and_closes_channel() {
 /// middle save-then-delete lane: selecting it (a down-arrow then Enter,
 /// the same keystrokes that pick delete when nothing changed) writes an
 /// archive of the changed files under the daemon's archives dir and only
-/// then destroys the session, exactly like the delete lane.
+/// then destroys the box, exactly like the delete lane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn save_option_archives_changed_files_then_deletes_box() {
     let server = TestServer::new().await;
@@ -1549,7 +1549,7 @@ async fn save_option_archives_changed_files_then_deletes_box() {
         "channel should close after the save + delete completes"
     );
 
-    // The session is gone, like the plain delete lane.
+    // The box is gone, like the plain delete lane.
     assert!(
         !record_exists(&mut client, box_id).await,
         "save-then-delete must remove the session record"
@@ -1960,13 +1960,13 @@ async fn unbound_subcommand_swallows_and_cancels_command_mode() {
     );
 }
 
-/// A session's composition persists across a daemon restart: the
+/// A box's composition persists across a daemon restart: the
 /// sidecar written at composition-assembly time is read back when
 /// the actor is respawned from disk, so the launcher sees the same
 /// packages and vars instead of falling back to the baseline set.
-/// This is the core fix for issue #849 — "session composition state
+/// This is the core fix for issue #849 — "box composition state
 /// is in-memory only: daemon restart drops loadout packages/vars
-/// for existing sessions."
+/// for existing boxes."
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn composition_survives_actor_restart() {
     let server = TestServer::new().await;
@@ -2006,7 +2006,7 @@ async fn composition_survives_actor_restart() {
     );
 }
 
-/// When the sidecar is missing (e.g. a session that predated the
+/// When the sidecar is missing (e.g. a box that predated the
 /// sidecar, or a corrupt filesystem), the actor still spawns — but
 /// with no composition, so the launcher falls back to its baseline
 /// set. The operator sees a warning log rather than a silent drop.
@@ -2023,7 +2023,7 @@ async fn missing_sidecar_falls_back_to_baseline() {
         .unwrap()
         .expect("session should resolve");
 
-    // Delete the sidecar to simulate a pre-sidecar session or a
+    // Delete the sidecar to simulate a pre-sidecar box or a
     // corrupt filesystem. The composition sidecar lives at
     // `<session-root>/composition.json`, a sibling of `record.json`;
     // derive it from the workspace path (`<root>/tree`).
@@ -2408,9 +2408,9 @@ async fn launch_refuses_unreadable_stored_spec() {
 }
 
 /// NET-079's "recorded as such" is not best-effort: a host-address box
-/// whose launch cannot write its outcome onto the session record does not
+/// whose launch cannot write its outcome onto the box record does not
 /// run as though it had one. The launch kills the box it minted and fails
-/// with `LaunchRecordUnwritable`, the session holds no host, and the record
+/// with `LaunchRecordUnwritable`, the box holds no host, and the record
 /// keeps no outcome — so no read surface ever answers for a box that ran
 /// without one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2516,10 +2516,10 @@ async fn a_mint_whose_host_wedges_reports_busy_instead_of_death() {
 
 // ---- lifecycle hooks -------------------------------------------------
 //
-// Hooks run inside the session, which under test means the host-side
+// Hooks run inside the box, which under test means the host-side
 // command `box_runtime::Host::command_in_box` builds for the mock
 // launcher. What these cover is the wiring above that: which transitions
-// run hooks, when they run relative to teardown, and whether a session
+// run hooks, when they run relative to teardown, and whether a box
 // with no live host gets one minted first.
 
 /// A hook body that records having run by creating `marker`. A redirect
@@ -2653,7 +2653,7 @@ async fn await_marker(marker: &std::path::Path) -> bool {
 /// the project tree, which the activation already uploads. Counting
 /// a project's external script here would demand an upload nobody
 /// sends — and no project could declare one at all, because the
-/// session would fail to finalize every time.
+/// box would fail to finalize every time.
 #[test]
 fn only_uploaded_hook_scripts_gate_the_finalize() {
     use super::{Composition, composition_needs_staged_scripts};
@@ -2890,7 +2890,7 @@ async fn rename_session_republishes_minimal_session_name() {
     let mut channel = client.open_shell(box_id).await;
     await_echo(&mut channel).await;
 
-    // Rename the session.
+    // Rename the box.
     let resp = client
         .call::<RenameSession>(&RenameSessionRequest {
             id: box_id,
@@ -3133,7 +3133,7 @@ async fn a_failing_activate_hook_blocks_the_box() {
 // The session e2e asserts exactly that, against a real sandbox and a
 // real pty ("lifecycle hooks: the four transitions").
 //
-/// Destroy runs the session's `on_destroy` hooks in the ordinary case:
+/// Destroy runs the box's `on_destroy` hooks in the ordinary case:
 /// a session with a live host, which the hooks join rather than
 /// replace. `DestroySession` answers only once they have run, so the
 /// marker is there by the time the call returns — no polling.
@@ -3155,7 +3155,7 @@ async fn destroy_runs_its_destroy_hooks_against_a_live_host() {
     .await;
 
     // Bring a host up and leave it running, so destroy meets the state
-    // it has always handled: a session with somewhere to run.
+    // it has always handled: a box with somewhere to run.
     let manager = server.state.box_manager().await;
     let handle = manager
         .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
@@ -3271,9 +3271,9 @@ async fn destroy_runs_its_hooks_for_a_box_that_was_never_attached() {
     );
 }
 
-/// A destroy hook that fails is reported, not obeyed: the session is
+/// A destroy hook that fails is reported, not obeyed: the box is
 /// still torn down and its record still deleted, and the destroying
-/// client is told which hook failed and how. A session that a bad hook
+/// client is told which hook failed and how. A box that a bad hook
 /// could pin would be unremovable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_destroy_hook_still_destroys_the_box() {
@@ -3369,7 +3369,7 @@ async fn detach_runs_its_detach_hooks_after_the_shell_exits() {
     );
 }
 
-/// A session that declares nothing for a transition runs nothing — and
+/// A box that declares nothing for a transition runs nothing — and
 /// in particular is not made to pay for a sandbox launch on the way out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_box_with_no_destroy_hook_runs_nothing_on_destroy() {
@@ -3399,7 +3399,7 @@ async fn a_box_with_no_destroy_hook_runs_nothing_on_destroy() {
     assert!(!record_exists(&mut client, box_id).await);
 }
 
-/// The staged patch's permission bits reach the session home. This
+/// The staged patch's permission bits reach the box home. This
 /// is the last hop of the chain that keeps a patched script
 /// executable — the uploader puts the source's mode on the tar
 /// header, the unpacker applies it to the staged file, and this
@@ -3710,7 +3710,7 @@ async fn box_has_no_idle_stop() {
         Some(boxes::BoxState::Active),
     );
 
-    // And none of the stop paths' lines is in the log for this session.
+    // And none of the stop paths' lines is in the log for this box.
     // Scoped to lines naming it (by name, or by id for the reap line, which
     // carries no name): under libtest the buffer is shared with neighbours.
     let box_id_str = box_id.to_string();
@@ -3941,7 +3941,7 @@ fn declared_port() -> u16 {
 }
 
 /// An own-address session's config: a box that declares one published port —
-/// the ingress a publish is made of (NET-010) — under the session `name`.
+/// the ingress a publish is made of (NET-010) — under the box `name`.
 fn own_ip_box_req(name: &str) -> minimald_rpc::CreateSessionRequest {
     minimald_rpc::CreateSessionRequest::new(
         name,
@@ -4977,7 +4977,7 @@ async fn each_box_gets_own_loopback_address() {
 /// daemon's record never names — the shape no `EADDRINUSE` ever reports,
 /// because the collision is on the address, not a port — bound here *after*
 /// the daemon has started, so the report that names it below can only be the
-/// session's.
+/// box's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_start_reports_a_publish_no_grant_names() {
     let handed = std::net::Ipv4Addr::new(127, 0, 64, 9);
@@ -5174,7 +5174,7 @@ async fn create_handed_own_ip_box_with_hook(
 /// forwards at the box's published address and fails with "no published
 /// address handed" when there is none (NET-010, NET-121). So finalize
 /// publishes the address and registers the name before the hook launch:
-/// the launch finds the hand already published, the hook runs, the session
+/// the launch finds the hand already published, the hook runs, the box
 /// comes back `Active`, and its name answers at the hand.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6061,7 +6061,7 @@ async fn stopped_shared_address_box_resumes_at_its_address_through_actor() {
     );
 }
 
-/// NET-128 fail-closed: a Stop whose session record cannot be read still
+/// NET-128 fail-closed: a Stop whose box record cannot be read still
 /// marks the box's name stopped. The marker is keyed by the session id the
 /// actor holds without the record, so a shared-address name never keeps
 /// answering (or routing) for a box that is no longer there.
@@ -6136,7 +6136,7 @@ async fn stop_with_unreadable_record_still_marks_name_stopped() {
 
 /// NET-010's durability half (design §7.1): the hand is the record's row,
 /// not the daemon's memory — a creator wrote the box's addresses into the
-/// session's record at create, and the registry's publish is derived from
+/// box's record at create, and the registry's publish is derived from
 /// it — so a daemon that restarts re-derives its live boxes' published
 /// addresses from the record rather than starting from an empty table. The
 /// restarted daemon below adopts nothing by itself: a box's resumed session
@@ -6193,7 +6193,7 @@ async fn a_restarted_daemon_re_derives_the_box_s_address_from_the_answerer() {
         "the second box publishes at its own hand, not the first box's"
     );
 
-    // "Restart the daemon": stop every session the way a daemon that is
+    // "Restart the daemon": stop every box the way a daemon that is
     // going down stops them — records kept, publishes kept; a stop is not
     // a destroy — then tear the first server down and boot a second one on
     // the same state root, whose record still carries every box's hand.
@@ -6205,7 +6205,7 @@ async fn a_restarted_daemon_re_derives_the_box_s_address_from_the_answerer() {
         .await
         .expect("a forced shutdown has nothing left to refuse it");
     let stopped = capture.contents();
-    // Scoped by session name, not by word alone: the capture buffer is
+    // Scoped by box name, not by word alone: the capture buffer is
     // process-wide and under libtest (`just test-cross`, minimald's macOS
     // coverage) every test in the binary shares it, so a scoped assertion is
     // the honest form even when no other test here releases. What this check
@@ -6279,7 +6279,7 @@ async fn a_restarted_daemon_re_derives_the_box_s_address_from_the_answerer() {
     );
 }
 
-/// The session that owns `name`'s route in `server`'s registry, if any.
+/// The box that owns `name`'s route in `server`'s registry, if any.
 #[cfg(target_os = "linux")]
 async fn route_owner(server: &TestServer, name: &str) -> Option<String> {
     server
@@ -6293,7 +6293,7 @@ async fn route_owner(server: &TestServer, name: &str) -> Option<String> {
         .map(|route| route.box_name().to_owned())
 }
 
-/// Stops every session the way a daemon going down does (records kept),
+/// Stops every box the way a daemon going down does (records kept),
 /// then boots a second server on the same state root. The harness never
 /// runs `Server::run`, so nothing on the new server is resumed yet.
 #[cfg(target_os = "linux")]
@@ -6603,7 +6603,7 @@ async fn a_restored_box_that_fails_to_resume_does_not_stop_the_others() {
 
     let server = restart(server, client).await;
     let mut client = server.connect().await;
-    // A file where the session's home directory belongs: the actor's
+    // A file where the box's home directory belongs: the actor's
     // bring-up cannot create its directories, so it fails to start.
     std::fs::remove_dir_all(home.as_utf8_path()).unwrap();
     std::fs::write(home.as_utf8_path(), b"not a directory").unwrap();
@@ -6727,8 +6727,8 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         "the refusal is logged naming the holder, got: {logged}"
     );
 }
-/// Two restored sessions that share one registry name outright: two unnamed
-/// sessions named `twins`: the first derives it from its project
+/// Two restored boxes that share one registry name outright: two unnamed
+/// boxes named `twins`: the first derives it from its project
 /// directory, and the second has it as a store written before BOX-007 can
 /// hold it. A requested name never takes a kept box's name. The restart
 /// sets both `stopped` (BOX-154). The first attach resumes its box and routes the
@@ -6832,7 +6832,7 @@ async fn a_restored_box_sharing_another_boxes_registry_name_is_refused_on_resume
 /// own verdict has, and that actor's registration is the resumed box's.
 ///
 /// That registration runs inside the manager's own message handling, so it
-/// must not wait: a wait there would park every other session's operation
+/// must not wait: a wait there would park every other box's operation
 /// behind it. The hand it finds on the record is not vouched for yet, so the
 /// box publishes at the `127.0.0.1` interim at once — the RPC returns well
 /// inside a deadline held open for a minute — and the walk's present landing
@@ -7611,7 +7611,7 @@ async fn a_box_destroyed_between_enumeration_and_grant_is_released_once() {
 }
 
 /// The registration's own promotion is ordered against a destroy by the
-/// session's mailbox, not by a runtime check: a first finalize waiting at
+/// box's mailbox, not by a runtime check: a first finalize waiting at
 /// the verdict deadline holds the actor, so a destroy sent meanwhile queues
 /// behind it. When the present landing wakes the wait, the box publishes at
 /// its hand first and the queued destroy removes it after — and no name is
@@ -9593,7 +9593,7 @@ async fn a_hand_over_bind_the_switch_refuses_leaves_the_election_standing() {
 /// directly with no timers: a registration that took the `127.0.0.1` interim
 /// moves to its hand once the verdict vouches for it — whether the name is
 /// still unregistered (a first finalize) or already its own (a resume) —
-/// and stays on the interim under an absent verdict, or when another session
+/// and stays on the interim under an absent verdict, or when another box
 /// holds the name.
 #[test]
 fn the_write_lock_promotion_moves_an_interim_to_a_vouched_hand_only() {
@@ -9634,7 +9634,7 @@ fn the_write_lock_promotion_moves_an_interim_to_a_vouched_hand_only() {
         None
     );
 
-    // Present, the name already this session's own (a resume): the hand.
+    // Present, the name already this box's own (a resume): the hand.
     reg.publish_own_address(me, "promo", Ipv4Addr::LOCALHOST, BTreeSet::new());
     reg.register_own_ip(me, "promo", BTreeSet::new());
     assert!(reg.name_held_by(me, "promo"));
@@ -10184,7 +10184,7 @@ fn request_port(request: &str) -> Option<u16> {
     local.rsplit_once(':')?.1.parse().ok()
 }
 
-/// NET-043: the session-create info line names the dynamic ingress stance
+/// NET-043: the box-create info line names the dynamic ingress stance
 /// and the range the record holds, resolved the way the box runs them —
 /// an absent stance reads as the deny the policy module evaluates it as,
 /// not as a missing fact — so a diagnostics bundle's daemon-log tail shows
@@ -11926,7 +11926,7 @@ async fn expose_publishes_at_the_registered_address() {
 }
 
 /// The stopped-box half of the publish: Stop keeps the record `active`, its
-/// grant and its publish row (NET-013), so the session still resolves — but
+/// grant and its publish row (NET-013), so the box still resolves — but
 /// the actor its record resurrects holds no host, and a publish needs a box
 /// standing behind it. The request is refused with the not-running typed
 /// error, the switch is asked nothing, no mapping is listed, and the one
@@ -13221,7 +13221,7 @@ async fn listen_watcher_skips_an_expose_owned_port() {
     );
 
     // The box stops and the expose's publication comes down with it — the
-    // session's own teardown sweep, the publisher's withdrawal.
+    // box's own teardown sweep, the publisher's withdrawal.
     handle.stop().await;
     let requests = served_naming(&served, loopback, port);
     assert_eq!(
@@ -13977,7 +13977,7 @@ async fn revocation_during_in_flight_bind_leaves_no_forward() {
 /// expose's alike, whichever owner holds each port — and the publication
 /// set the launch ran on names nothing after it. Neither ownership rule
 /// could take both down (the watcher never withdraws the expose's; the
-/// session's own sweep never sees the watcher's), so the revocation is the
+/// box's own sweep never sees the watcher's), so the revocation is the
 /// one path that owns both, and it answers to neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revocation_withdraws_regardless_of_owner() {
@@ -14017,7 +14017,7 @@ async fn revocation_withdraws_regardless_of_owner() {
 
     // The box stops, and the stop is a revocation: both publications come
     // down, each exactly once — the watcher's by its own withdrawal, the
-    // expose's by the session's sweep — and the set the launch ran on
+    // expose's by the box's sweep — and the set the launch ran on
     // names neither port afterwards, whoever owned them.
     handle.stop().await;
     let listen_records = served_naming(&served, loopback, listen_port);
@@ -20007,7 +20007,7 @@ async fn restart_box_in(server: &TestServer, id: BoxId) -> Result<bool, super::R
 ///
 /// A refused restart of an ended box ends the actor it started, and the
 /// manager evicts that actor a moment later. A restart sent in between
-/// reaches the ending actor and is answered "The session ended before its
+/// reaches the ending actor and is answered "The box ended before its
 /// restart finished." So this waits for the eviction before it returns, as
 /// [`stop_through_daemon`] does after a stop.
 async fn restart_refusal(server: &TestServer, id: BoxId) -> minimald_rpc::RestartRefusal {

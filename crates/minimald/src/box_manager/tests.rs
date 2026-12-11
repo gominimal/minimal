@@ -8,14 +8,14 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use tempfile::TempDir;
 
-/// A stand-in for the client-side project path a session record
+/// A stand-in for the client-side project path a box record
 /// carries — the identity the composer stamps onto the project's
 /// contributions, distinct from the daemon workspace it reads.
 fn declared_path() -> paths::HostAbsPath {
     paths::HostAbsPath::try_new("/home/dev/myproject").unwrap()
 }
 
-/// Resolves the session's live actor and peeks its held
+/// Resolves the box's live actor and peeks its held
 /// [`Composition`](boxes::core::compose::Composition).
 async fn peek_composition(
     mngr: &BoxManagerHandle,
@@ -30,7 +30,7 @@ async fn peek_composition(
         .expect("the session actor should hold a composition")
 }
 
-/// Resolves the session's live actor.
+/// Resolves the box's live actor.
 async fn box_handle(mngr: &BoxManagerHandle, id: BoxId) -> BoxHandle {
     mngr.get_box(BoxKeyPredicate::Id(id))
         .await
@@ -54,7 +54,7 @@ async fn seed_workspace_mfile(mngr: &BoxManagerHandle, id: BoxId, contents: &str
     .unwrap();
 }
 
-/// Creates a session, seeds `mfile` into its workspace, and configures
+/// Creates a box, seeds `mfile` into its workspace, and configures
 /// its loadout with an empty client contribution — the whole create
 /// flow a client drives, in one call. Returns the manager and the id
 /// alongside the compose outcome.
@@ -82,7 +82,7 @@ async fn create_and_configure(
 /// the Pending path: a daemon-collected var must be gated by the client.
 const PENDING_VAR_MFILE: &str = "[defaults.session.env_vars]\nRUST_LOG = \"info\"\n";
 
-/// Drives a session to the point of awaiting a verdict: created,
+/// Drives a box to the point of awaiting a verdict: created,
 /// workspace seeded with [`PENDING_VAR_MFILE`], loadout configured and
 /// come back `Pending`. Returns the manager, the id, and the wire
 /// response carrying the pending var.
@@ -164,7 +164,7 @@ async fn create_active_box_with(mngr: &BoxManagerHandle, config: minimald_rpc::B
 }
 
 /// [`create_active_box_with`] carrying a client contribution —
-/// the way a test gets lifecycle hooks into a session's composition.
+/// the way a test gets lifecycle hooks into a box's composition.
 async fn create_active_box_contributing(
     mngr: &BoxManagerHandle,
     config: minimald_rpc::BoxConfig,
@@ -193,7 +193,7 @@ async fn manager() -> (TempDir, TempDir, BoxManagerHandle) {
 
 /// A manager rooted at existing state and cache directories, so a
 /// test can stand a second one up over the first's store — the way
-/// a daemon restart sees a session it never started.
+/// a daemon restart sees a box it never started.
 async fn manager_over(state: &std::path::Path, cache: &std::path::Path) -> BoxManagerHandle {
     let state = state.to_path_buf();
     let cache = cache.to_path_buf();
@@ -262,7 +262,7 @@ async fn get_screen_answers_whether_or_not_a_box_resolves() {
     );
 
     // A live actor that never launched a host: resolves, so the probe
-    // is spawned, and the session reports no screen.
+    // is spawned, and the box reports no screen.
     let id = create_active_box(&mngr).await;
     assert!(
         mngr.get_screen(BoxKeyPredicate::Id(id))
@@ -283,7 +283,7 @@ async fn get_screen_answers_whether_or_not_a_box_resolves() {
     assert_eq!(mngr.list().await.unwrap().len(), 1);
 }
 
-/// Destroying a known-but-not-running session removes its record so it no
+/// Destroying a known-but-not-running box removes its record so it no
 /// longer resolves or lists, and frees its name for reuse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn destroy_removes_a_non_running_box() {
@@ -304,13 +304,13 @@ async fn destroy_removes_a_non_running_box() {
     let _ = create_active_box(&mngr).await;
 }
 
-/// Destroying a session whose actor is not running must still go
+/// Destroying a box whose actor is not running must still go
 /// through that actor, because teardown is the actor's job — and now
-/// includes running the session's `on_destroy` hooks.
+/// includes running the box's `on_destroy` hooks.
 ///
 /// The shortcut this replaced ("never spawned, so nothing to undo —
 /// just remove the record") predated hooks and skipped them in
-/// silence for every session whose actor had been reaped, which after
+/// silence for every box whose actor had been reaped, which after
 /// a daemon restart is all of them. Asserted through the live-actor
 /// count: the destroy has to bring one up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -343,7 +343,7 @@ async fn destroying_an_idle_box_goes_through_its_actor() {
     )
     .await;
 
-    // A second manager over the same store knows the session from disk
+    // A second manager over the same store knows the box from disk
     // and has never run it — a daemon restart's view, and the state the
     // old shortcut applied to.
     let restarted = manager_over(state.path(), cache.path()).await;
@@ -616,7 +616,7 @@ async fn delete_after_a_failed_resume_teardown_runs_the_destroy_hooks_once() {
 }
 
 /// The run-owned check takes only the boxes it marked: a plain
-/// session in the same store survives the restart. The restart sets it
+/// box in the same store survives the restart. The restart sets it
 /// `stopped` and keeps it (BOX-154), and the resume does not bring it
 /// back: its next attach does (BOX-025).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -738,7 +738,7 @@ async fn resume_teardown_keeps_the_route_of_a_same_named_box() {
     );
 }
 
-/// Reading a session's composition must not resurrect it.
+/// Reading a box's composition must not resurrect it.
 ///
 /// `min session hooks` is a report, and a report has no business
 /// starting what it reports on — `get_box` would, since it
@@ -750,7 +750,7 @@ async fn reading_a_composition_does_not_start_the_box() {
     let (state, cache, mngr) = manager().await;
     let id = create_active_box(&mngr).await;
 
-    // A second manager over the same store: it knows the session
+    // A second manager over the same store: it knows the box
     // from disk and has never run it, which is the state a daemon
     // restart leaves and the one where "did this start an actor?"
     // is answerable.
@@ -761,7 +761,7 @@ async fn reading_a_composition_does_not_start_the_box() {
         "a fresh manager should not have started anything",
     );
 
-    // The read answers for the session...
+    // The read answers for the box...
     let composition = restarted
         .get_composition(BoxKeyPredicate::Id(id))
         .await
@@ -806,7 +806,7 @@ async fn destroy_tears_down_a_running_box() {
     );
 
     // The destroy cascade completed: the record is gone, and a fresh
-    // get_box no longer resolves the (now removed) session.
+    // get_box no longer resolves the (now removed) box.
     assert!(
         mngr.get_record(BoxKeyPredicate::Id(id))
             .await
@@ -825,7 +825,7 @@ async fn destroy_tears_down_a_running_box() {
 
 /// A destroy that waits on its actor must not hold the mainloop. Here
 /// the wait is an `on_destroy` hook that sleeps; in the lab (710d) it
-/// was the reap of a session whose actor sat inside a stalled
+/// was the reap of a box whose actor sat inside a stalled
 /// package-graph clone after its client gave up, and `min ls` queued
 /// behind it for 70 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -930,7 +930,7 @@ async fn shutdown_waits_for_a_teardown_in_flight() {
 /// A resume during a teardown brings up nothing for it: the record is
 /// still there (it outlives the actor by the teardown's length) and has
 /// no actor in `running`, which is what resume looks for, but the
-/// session is being destroyed, not idle. Without the tearing-down check a
+/// box is being destroyed, not idle. Without the tearing-down check a
 /// resume mid-teardown started a second actor on the record the first
 /// was about to delete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -985,7 +985,7 @@ async fn a_resume_during_a_teardown_does_not_bring_the_box_up() {
     );
 }
 
-/// A session being torn down is gone to everyone else: a second destroy
+/// A box being torn down is gone to everyone else: a second destroy
 /// in the window is refused, a resolve finds nothing, and the
 /// `on_destroy` hook runs once. With the teardown off the mainloop the
 /// window is real (the first review of #2224 found it): without the
@@ -1021,7 +1021,7 @@ async fn a_second_destroy_during_a_teardown_runs_no_hook_twice() {
         let mngr = mngr.clone();
         crate::traced::spawn(async move { mngr.delete_box(id).await })
     };
-    // Once the first destroy holds the session.
+    // Once the first destroy holds the box.
     until_claimed(&mngr, id).await;
 
     let second = mngr.delete_box(id).await;
@@ -1060,7 +1060,7 @@ async fn a_second_destroy_during_a_teardown_runs_no_hook_twice() {
     );
 }
 
-/// A create whose name is held by a session still being torn down says
+/// A create whose name is held by a box still being torn down says
 /// so, rather than reporting a plain collision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_during_a_teardown_names_the_destroy() {
@@ -1104,7 +1104,7 @@ async fn a_create_during_a_teardown_names_the_destroy() {
 }
 
 /// Waits until a destroy has claimed `id`: from that moment the
-/// listing no longer shows it (a session in the tearing-down set is
+/// listing no longer shows it (a box in the tearing-down set is
 /// gone to it), so a test can act on the teardown window itself rather
 /// than on a guess at how long reaching it takes.
 async fn until_claimed(mngr: &BoxManagerHandle, id: BoxId) {
@@ -1117,7 +1117,7 @@ async fn until_claimed(mngr: &BoxManagerHandle, id: BoxId) {
     .expect("the destroy never claimed the session");
 }
 
-/// A cleanup destroy (`only_if_unfinalized`) keeps a session that
+/// A cleanup destroy (`only_if_unfinalized`) keeps a box that
 /// finished activating and destroys one that did not (inbox#690).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cleanup_destroy_keeps_a_finished_box() {
@@ -1154,9 +1154,9 @@ async fn a_cleanup_destroy_keeps_a_finished_box() {
 }
 
 /// The race inbox#690 is about, pinned: a cleanup destroy queued in the
-/// session's mailbox behind a finalize that is still running waits for
-/// it, and keeps the session it finished. While the cleanup is in
-/// flight the session is in the tearing-down set: a second destroy is
+/// box's mailbox behind a finalize that is still running waits for
+/// it, and keeps the box it finished. While the cleanup is in
+/// flight the box is in the tearing-down set: a second destroy is
 /// refused, and a listing skips it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cleanup_destroy_queued_behind_a_running_finalize_keeps_the_box() {
@@ -1211,8 +1211,8 @@ async fn a_cleanup_destroy_queued_behind_a_running_finalize_keeps_the_box() {
     assert_eq!(listed[0].status, boxes::BoxState::Active);
 }
 
-/// A cleanup destroy that does destroy — the session never finished —
-/// leaves a listing whole: the session is skipped while its actor
+/// A cleanup destroy that does destroy — the box never finished —
+/// leaves a listing whole: the box is skipped while its actor
 /// deletes the record, and gone after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listing_survives_a_cleanup_destroy_of_an_unfinished_box() {
@@ -1530,8 +1530,8 @@ async fn submit_verdict_on_active_box_returns_wrong_state() {
     }
 }
 
-/// Aborting a Draft session through its handle deletes the
-/// record and stops the actor; the session no longer resolves
+/// Aborting a Draft box through its handle deletes the
+/// record and stops the actor; the box no longer resolves
 /// (the actor evicted itself from the manager's running map, and
 /// the record is gone).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1563,7 +1563,7 @@ async fn abort_via_handle_deletes_pending_box() {
 /// A verdict the composer can't apply (a denied project item)
 /// faults, but isn't terminal: the session stays `Pending` and
 /// resumable, so the client can correct the verdict and re-submit
-/// rather than lose the session to a mis-gated item.
+/// rather than lose the box to a mis-gated item.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn denying_verdict_faults_and_leaves_box_resumable() {
     let (_state, _cache, mngr, id, response) = create_pending_box().await;
@@ -1599,7 +1599,7 @@ async fn denying_verdict_faults_and_leaves_box_resumable() {
     );
 
     // The compose state survived the fault: a corrected verdict still
-    // finalizes the same session.
+    // finalizes the same box.
     let step = handle
         .submit_verdict(approve_all(id, &response))
         .await
@@ -1607,9 +1607,9 @@ async fn denying_verdict_faults_and_leaves_box_resumable() {
     assert_eq!(step, BoxStep::Materialized { id });
 }
 
-/// Renaming a session that owns no PTask hostname route (NoNet here)
+/// Renaming a box that owns no PTask hostname route (NoNet here)
 /// must not touch the registry: it is keyed by name alone, so an
-/// ungated deregister would withdraw an unrelated routable session's
+/// ungated deregister would withdraw an unrelated routable box's
 /// route that shares the same *derived* name (both unnamed, projects
 /// with the same basename).
 #[cfg(target_os = "linux")]
@@ -1617,7 +1617,7 @@ async fn denying_verdict_faults_and_leaves_box_resumable() {
 async fn rename_of_unroutable_box_leaves_other_routes_alone() {
     let (state, _cache, mngr) = manager().await;
 
-    // The NoNet session derives "app" from its project's basename, and
+    // The NoNet box derives "app" from its project's basename, and
     // another box's "app" route stands in the registry. A requested name
     // never takes a kept box's name (BOX-007), so the route is registered
     // here as a store written before that rule could leave it.
@@ -1651,7 +1651,7 @@ async fn rename_of_unroutable_box_leaves_other_routes_alone() {
         .await
         .expect("rename should succeed");
 
-    // The routable session's route survived the other session's rename.
+    // The routable box's route survived the other box's rename.
     assert!(
         mngr.hostnames()
             .write()
@@ -1695,7 +1695,7 @@ async fn dead_actor_handle_reads_error_instead_of_panicking() {
     );
 }
 
-/// A Draft session refuses context creation — there is no
+/// A Draft box refuses context creation — there is no
 /// workspace-rooted context to build until composition
 /// finalizes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1725,7 +1725,7 @@ async fn idle_box_does_not_block_unforced_shutdown() {
         .expect("an idle session should not block unforced shutdown");
 }
 
-/// A Draft session (mid create flow, awaiting its verdict) is
+/// A Draft box (mid create flow, awaiting its verdict) is
 /// busy: it blocks an unforced shutdown until the client
 /// finalizes or aborts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1739,7 +1739,7 @@ async fn draft_box_blocks_unforced_shutdown() {
 /// `CreateSession` against a `project_path` that has a real
 /// `minimal.toml` shouldn't error out — the mfile parse
 /// succeeds and graph resolution is attempted; both feed
-/// nowhere (yet), and the session persists `Active` on the
+/// nowhere (yet), and the box persists `Active` on the
 /// empty-contribution fast path.
 ///
 /// The bare `minimal.toml` fixture must resolve to a graph:
@@ -1764,7 +1764,7 @@ async fn configure_loadout_with_real_project_mfile_succeeds() {
 /// default declares land in the composition — and from there in the
 /// launcher's package set, which is its baseline unioned with the
 /// composition's packages and nothing else. Scaffolding after the
-/// compose (as `build_context` alone used to) left a session running
+/// compose (as `build_context` alone used to) left a box running
 /// without the packages its own workspace mfile declared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configure_loadout_scaffolds_missing_mfile_into_composition() {
@@ -1852,7 +1852,7 @@ async fn project_composable_contribution_reaches_composer() {
     );
 }
 
-/// A finalized loadout leaves the session's actor live and holding its
+/// A finalized loadout leaves the box's actor live and holding its
 /// composition — the actor `get_box` resolves is the same one the
 /// create flow spawned, composition intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1869,7 +1869,7 @@ async fn created_box_actor_holds_its_composition() {
     );
 }
 
-/// Writes `pkg` as a package of the session's own workspace layer, so its
+/// Writes `pkg` as a package of the box's own workspace layer, so its
 /// graph resolves the name with no upstream layer (and no network) in play.
 async fn seed_workspace_package(mngr: &BoxManagerHandle, id: BoxId, pkg: &str) {
     let paths = box_handle(mngr, id).await.paths().await.unwrap();
@@ -1920,8 +1920,8 @@ pub(crate) async fn active_box_needing(mngr: &BoxManagerHandle, name: &str, pkg:
     id
 }
 
-/// The manager's answer is the union of what each session answered, and
-/// each session resolved its own package against its own workspace.
+/// The manager's answer is the union of what each box answered, and
+/// each box resolved its own package against its own workspace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn needed_packages_unions_across_boxes() {
     let (_state, _cache, mngr) = manager().await;
@@ -1938,7 +1938,7 @@ async fn needed_packages_unions_across_boxes() {
     assert_eq!(mngr.needed_packages().await.unwrap(), want);
 }
 
-/// A session that hasn't composed yet has no workspace context to resolve,
+/// A box that hasn't composed yet has no workspace context to resolve,
 /// so it is skipped rather than faulting the whole union.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn needed_packages_skips_boxes_that_arent_active() {
@@ -1972,7 +1972,7 @@ async fn finalize_with_package_check(
 }
 
 /// [`finalize_with_package_check`] up to, not including, the finalize:
-/// returns the configured session's handle so a test can change the
+/// returns the configured box's handle so a test can change the
 /// workspace or the actor between compose and finalize.
 async fn configure_with_package_check(
     extra: &[&str],
@@ -2002,7 +2002,7 @@ async fn configure_with_package_check(
     (state, cache, mngr, id, handle)
 }
 
-/// Removes local package `pkg` from the session's workspace, so a graph
+/// Removes local package `pkg` from the box's workspace, so a graph
 /// evaluated after this no longer declares it.
 async fn remove_workspace_package(mngr: &BoxManagerHandle, id: BoxId, pkg: &str) {
     let paths = box_handle(mngr, id).await.paths().await.unwrap();
@@ -2013,7 +2013,7 @@ async fn remove_workspace_package(mngr: &BoxManagerHandle, id: BoxId, pkg: &str)
 
 /// Finalize judges the names the compose-time graph declared and does
 /// not evaluate the graph again: a package removed from the workspace
-/// after compose still counts as declared, so the session activates
+/// after compose still counts as declared, so the box activates
 /// with a verdict. The control is the next test, where the same removal
 /// is seen by an actor that must evaluate the graph itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2218,7 +2218,7 @@ async fn finalize_with_resolvable_packages_still_activates() {
 }
 
 /// A check that cannot resolve the graph within its deadline steps
-/// aside instead of failing the finalize: the session activates with
+/// aside instead of failing the finalize: the box activates with
 /// its unknown name unresolved, which the launch reports at first
 /// exec, exactly as before the check existed. This is the daemon-side
 /// bound on the work the check adds to the `FinalizeSession`

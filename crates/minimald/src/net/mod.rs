@@ -600,7 +600,7 @@ pub struct SwitchClient {
     /// the serving transition lands ([`Self::set_hostname_proxy_port`] hands
     /// the count back), and dropped only at detach — the box keeps its
     /// openingless rules until then, so the transition never clears it, and
-    /// a launch that reads it after the bind still tells its session. A set
+    /// a launch that reads it after the bind still tells its box. A set
     /// keyed by lease, so one box is counted once and a box that left is not
     /// counted.
     hostname_proxy_stranded: std::collections::HashSet<Ipv4Addr>,

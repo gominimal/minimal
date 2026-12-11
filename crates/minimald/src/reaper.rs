@@ -12,7 +12,7 @@
 //! driver reaps the `tokio::process::Child`ren it spawned by pid, and the
 //! session host blocks in hakoniwa's `Child::wait()` on its container's pid.
 //! A `waitpid(-1)` in the same process would take those exit statuses first,
-//! turning a normal session exit into a hang or a wrong exit code.
+//! turning a normal box exit into a hang or a wrong exit code.
 //!
 //! So pid 1 splits in two before it does anything else: [`split_init`]
 //! forks, the daemon carries on in the child, and pid 1 stays behind as a

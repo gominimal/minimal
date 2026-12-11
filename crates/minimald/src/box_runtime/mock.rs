@@ -54,7 +54,7 @@ impl ProcessBackend for MockBackend {
     }
 }
 
-/// A launched session process backed by a plain host [`std::process::Child`].
+/// A launched box process backed by a plain host [`std::process::Child`].
 #[cfg(test)]
 pub(crate) type MockProcess = HostProcess<MockBackend>;
 
@@ -81,7 +81,7 @@ pub(crate) struct MockLauncher {
     /// `HostNet`/`NoNet`).
     net_guard: Option<Box<dyn sandbox::NetGuard>>,
     /// The placement outcome this mock launch reports (NET-079): seeded by
-    /// the session's test launcher from the daemon's one node fact —
+    /// the box's test launcher from the daemon's one node fact —
     /// `per_box` when the fact's cause says the tree is there to place a
     /// leaf in (`fact_places_a_leaf`), `none` when it does not — so a test
     /// that injects a classifier reading and re-reads the fact has the
@@ -116,7 +116,7 @@ impl MockLauncher {
     }
 
     /// A mock whose launch carries `host_ip_enforcement` as its placement
-    /// outcome — the value the session's test launcher seeds from the
+    /// outcome — the value the box's test launcher seeds from the
     /// daemon's node fact, so a test's launches record each box's own
     /// outcome over the fact a test's injected reading set.
     pub(crate) fn with_host_ip_enforcement(host_ip_enforcement: HostIpEnforcement) -> Self {

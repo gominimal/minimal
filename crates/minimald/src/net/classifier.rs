@@ -2723,7 +2723,7 @@ fn run_guest_child_bounded(
 /// The bound covers the child the boot spawned, not anything that child
 /// backgrounded: no process group is set, so a process a script left
 /// behind keeps its own pipes open past the kill, and is bounded by the
-/// session's lifetime instead — the same caveat the hook runner's own
+/// box's lifetime instead — the same caveat the hook runner's own
 /// bound keeps.
 fn wait_for_child_bounded(
     mut child: std::process::Child,
@@ -4820,7 +4820,7 @@ mod tests {
         );
         // The two cohorts are distinct: a deny-all box is never in the allow
         // subtree, and no other box is in its leaf — the leaf is named by
-        // its session and sits in the subtree its declaration picked.
+        // its box and sits in the subtree its declaration picked.
         assert_ne!(
             leaf.dir().parent(),
             Some(

@@ -4,7 +4,7 @@
 use super::*;
 
 /// Emit one `tracing::info!` per item the launcher folds into the
-/// session — packages, vars, and patches — tagging each with its
+/// box — packages, vars, and patches — tagging each with its
 /// provenance so an operator can trace "where did `EDITOR=hx` come
 /// from?" back to the loadout / project / package that contributed
 /// it.
@@ -13,7 +13,7 @@ use super::*;
 /// `socat`) log with `source = "launcher-baseline"` so they can be
 /// distinguished from composition contributions. Patches and hooks
 /// still log even though the launcher can't act on them yet — an
-/// operator inspecting a session should see the intent even when
+/// operator inspecting a box should see the intent even when
 /// the plumbing is deferred.
 ///
 /// Var values are logged at `debug` (separate call) rather than
@@ -76,7 +76,7 @@ pub(super) fn log_box_contents(
     // see `Composition::lifecycle_hooks`), so the log reads in the
     // order the transitions will fire. Execution is still deferred, so
     // this records intent rather than an outcome; an operator
-    // inspecting a session should be able to see which scripts it
+    // inspecting a box should be able to see which scripts it
     // carries and where each came from before any of them runs.
     for h in comp.lifecycle_hooks() {
         let src = boxes::core::source::Provenanced::source(h);
@@ -115,9 +115,9 @@ pub(super) fn log_box_contents(
 pub(crate) trait BoxLauncher {
     /// The running-process handle this launcher produces.
     type Process: BoxProcess;
-    /// A value held for the session's lifetime, for its `Drop` (it owns the
+    /// A value held for the box's lifetime, for its `Drop` (it owns the
     /// sandbox files backing the running process's rootfs) and as the live view
-    /// of the session's environment. Dropped after [`Self::Process`].
+    /// of the box's environment. Dropped after [`Self::Process`].
     type Guard: BoxGuard;
 
     /// Launches the session's shell, placing its host-address box in a
@@ -507,24 +507,24 @@ impl ChildPipes {
 /// The `:` keeps it apart from any variable name a task can declare.
 pub(crate) const START_DIR_KEY: &str = "minimal:start-dir";
 
-/// Where a command should start in a session, and with what environment.
+/// Where a command should start in a box, and with what environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct BoxEnvironment {
-    /// Absolute path inside the sandbox: `/workbench` for a session.
+    /// Absolute path inside the sandbox: `/workbench` for a box.
     pub(crate) cwd: String,
-    /// The composed session variables, layout defaults included, plus anything
-    /// installed into the session since it launched.
+    /// The composed box variables, layout defaults included, plus anything
+    /// installed into the box since it launched.
     pub(crate) vars: BTreeMap<String, String>,
 }
 
-/// The launcher-owned value a [`Host`] holds for its session's lifetime.
+/// The launcher-owned value a [`Host`] holds for its box's lifetime.
 ///
 /// Primarily a `Drop` guard — it owns the sandbox files backing the running
-/// process's rootfs — but it is also the live handle to the session's
+/// process's rootfs — but it is also the live handle to the box's
 /// environment.
 pub(crate) trait BoxGuard: Send + 'static {
     /// The working directory and environment a command should run with in this
-    /// session, as of now.
+    /// box, as of now.
     fn command_environment(&self) -> BoxEnvironment;
 }
 
@@ -549,7 +549,7 @@ pub(crate) struct Launched<P, G> {
     pub(super) master: OwnedFd,
     /// Handle used to wait on / signal the launched process.
     pub(super) process: P,
-    /// Kept alive for the session; see [`BoxLauncher::Guard`].
+    /// Kept alive for the box; see [`BoxLauncher::Guard`].
     pub(super) guard: G,
     /// The per-sandbox network attachment (own-IP switch wiring), if any. Torn
     /// down explicitly via [`sandbox::NetGuard::teardown`] at session end.
@@ -570,9 +570,9 @@ pub(crate) struct Launched<P, G> {
     /// filter is inherited only by children of the filtered process.
     pub(super) seal_injection: bool,
     /// The box's classifier leaf (NET-079): the cgroup its egress verdict is
-    /// decided on, and the one every process of the session — injected ones
+    /// decided on, and the one every process of the box — injected ones
     /// included — is placed in. `None` on a host that places no box: the tree
-    /// is absent, and while a native session then runs unenforced rather than
+    /// is absent, and while a native box then runs unenforced rather than
     /// refused on that ground, a guest's host-address launch is refused
     /// instead (design §7.1).
     pub(super) leaf: Option<sandbox::config::ClassifierLeaf>,
@@ -764,7 +764,7 @@ pub(crate) struct AttachEnv {
 }
 
 impl AttachEnv {
-    /// The connection half as a map, for merging into a session environment.
+    /// The connection half as a map, for merging into a box environment.
     pub(crate) fn connection_env(&self) -> ConnectionEnv {
         self.connection.iter().cloned().collect()
     }
@@ -792,7 +792,7 @@ impl AttachEnv {
 /// rather than treating it as a launch-time constant.
 pub(crate) type ConnectionEnv = std::collections::BTreeMap<String, String>;
 
-/// Where the session home lives inside the sandbox.
+/// Where the box home lives inside the sandbox.
 ///
 /// Derived from the same `sandbox` constant the sandbox mounts it from
 /// (`crate::env::HOME_ROOT` is the same value; this module cannot use that one
@@ -1023,7 +1023,7 @@ pub(crate) struct SandboxLauncher {
     /// Shared per-host gvproxy switch. Used only for
     /// [`NetworkMode::OwnIp`] launches.
     pub(crate) net_switch: std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>>,
-    /// The session's whole network policy — declared egress enforced by the
+    /// The box's whole network policy — declared egress enforced by the
     /// switch relay's outbound leg (NET-062/063/064), static ingress port
     /// mappings applied on the switch once this `OwnIp` PTask attaches and
     /// inbound ports gated on its other leg, removed on exit. Unused by other
@@ -1037,7 +1037,7 @@ pub(crate) struct SandboxLauncher {
     /// (T66), when it was registered: the switch address this `OwnIp` PTask
     /// attaches with instead of drawing one, and the published loopback
     /// address the host side names the box by. Ignored by every other
-    /// network mode; `None` for a session the activating client did not
+    /// network mode; `None` for a box the activating client did not
     /// register, which self-allocates on a native host and is refused on a
     /// VM host, where the in-VM daemon draws nothing (NET-138).
     pub(crate) box_addresses: Option<boxes::BoxAddresses>,
@@ -1082,14 +1082,14 @@ pub(crate) struct SandboxLauncher {
     pub(crate) classifier_mountinfo: Option<String>,
     /// The box's runtime publications, built fresh for the spawn this
     /// launcher is about to run: the one set this launch's listen plan and
-    /// the session actor's runtime expose path both read, so a port the
+    /// the box actor's runtime expose path both read, so a port the
     /// one published is never bound by the other (NET-047's never-contend
     /// half, and the answer `min net expose` gets when the listener
     /// watcher published its port first).
     pub(crate) publications: crate::net::listeners::BoxPublications,
     /// The daemon's state directory, handed to this launch's listen plan:
     /// its watcher appends each listen it publishes to the audit log under
-    /// it, the one the session's runtime expose path audits in (NET-046).
+    /// it, the one the box's runtime expose path audits in (NET-046).
     pub(crate) state_dir: std::path::PathBuf,
     /// The CAs, each PEM-encoded, that this launch adds to the box's own
     /// trust store (BEP-011), as [`super::launch_trust_cas`] reads them from
@@ -1111,7 +1111,7 @@ pub(crate) struct SandboxLauncher {
 ///
 /// A [`hakoniwa::Child`] does not terminate when dropped, so anything
 /// that lets one go without killing it orphans the sandbox — a process
-/// still holding the session's rootfs after the session it belonged to
+/// still holding the box's rootfs after the box it belonged to
 /// is gone. The `Err` arms between the spawn and the handoff reap
 /// explicitly; this is what catches the third way out, a **cancelled**
 /// launch future. There is a real caller: a teardown transition bounds
@@ -1204,7 +1204,7 @@ pub(super) fn kill_abandoned_box(supervisor: u32) {
 /// own `Drop`, which is what a teardown transition bounding its launch with
 /// a timeout (`box_actor::HOOK_LAUNCH_TIMEOUT`) takes. This guard owns the
 /// leaf until `release` hands it to the [`SandboxBackend`] that keeps it for
-/// the session's lifetime.
+/// the box's lifetime.
 ///
 /// Declared *before* the [`SpawnedProcessGuard`] it shares the launch with,
 /// so an abandoned launch drops in the opposite order: the process is reaped
@@ -1238,7 +1238,7 @@ impl Drop for BoxLeafGuard {
         let Some(leaf) = self.leaf.take() else {
             return;
         };
-        // The same shape the session-end teardown's `Drop` uses: this leaf's
+        // The same shape the box-end teardown's `Drop` uses: this leaf's
         // box was SIGKILLed and reaped by the [`SpawnedProcessGuard`] dropped
         // just before it (the guard is declared after this one, so the launch's
         // own drop order runs the process first), and a just-reaped box's
@@ -1321,7 +1321,7 @@ pub(super) async fn report_box_closure(
                     if say_closure_line(line, &box_name) {
                         // The box's fate is known: the closure died, and it
                         // died having said so. The daemon owes the tree one
-                        // line per launch, not a file per session.
+                        // line per launch, not a file per box.
                         let _ = tokio::fs::remove_file(&report).await;
                         return;
                     }
@@ -1454,7 +1454,7 @@ impl BoxLauncher for SandboxLauncher {
         self.spec.entrypoint()
     }
 
-    // The session env, kept alive for the session's lifetime (it owns the
+    // The box env, kept alive for the box's lifetime (it owns the
     // sandbox files backing the running process's rootfs). The own-IP switch
     // attachment, when present, travels separately as `Launched::net_guard` and
     // is torn down explicitly at session end.
@@ -1537,7 +1537,7 @@ impl BoxLauncher for SandboxLauncher {
         // [`SandboxLauncher::for_hooks`]): it gates the advisory below, never
         // the placement itself — a hook launch's box is placed like any
         // other's, or runs unenforced like any other's; only the advice is
-        // for the session's audience.
+        // for the box's audience.
         let for_hooks = self.for_hooks;
         // `graph_from_all_packages` is CPU-heavy (nickel evaluation,
         // graph construction) — run it on the blocking pool so it
@@ -1732,10 +1732,10 @@ impl BoxLauncher for SandboxLauncher {
         // resolver-hook advisory this is modelled on (NET-122, design §7.1)
         // advises on every session start, the install hint it carries is the
         // answer to a host without the tree, and silencing every launch
-        // after the first takes the notice away from exactly the session a
+        // after the first takes the notice away from exactly the box a
         // person is about to work in. In the guest the hint is not what the
         // state means — there is no installer to run there — so the notice
-        // is the interim's own words, and the session that just started is
+        // is the interim's own words, and the box that just started is
         // told at its own start, both here in the daemon's log and in the
         // pty banner below, never per daemon and never for a hook run.
         //
@@ -1935,7 +1935,7 @@ impl BoxLauncher for SandboxLauncher {
         // For the log line on the fallback path, which fires after
         // `name` has moved into `EnvArgs`.
         let box_label = name.clone();
-        // Log every item that will (or would) end up in the session,
+        // Log every item that will (or would) end up in the box,
         // tagged with its provenance. Patches and lifecycle hooks are
         // included even though the launcher can't act on them yet —
         // an operator inspecting logs should see the intent.
@@ -1956,7 +1956,7 @@ impl BoxLauncher for SandboxLauncher {
                     .with_session_id(session_id)
                     .with_packages(packages)
                     .with_resolved_env_vars(env_vars)
-                    // Session envs source package attrs (env_state_wiring,
+                    // Box envs source package attrs (env_state_wiring,
                     // env_dir/file_mappings) exclusively through the
                     // composer so they're subject to user policy. Task-run
                     // uses a different `Env::build` (mctx::env::Env) and
@@ -2046,8 +2046,8 @@ impl BoxLauncher for SandboxLauncher {
             // the record for that same decision went to the daemon's log at
             // the placement decision, which no client reads (issue #1773
             // tracks carrying it out). The person about to type in this
-            // session is the one whose egress is not being decided, and the
-            // state is the deployment's, not the session's, so the notice
+            // box is the one whose egress is not being decided, and the
+            // state is the deployment's, not the box's, so the notice
             // says what would change it. A guest's *refused* box never gets
             // this far, its launch being refused (design §7.1) — but the
             // guest's other host-address boxes do, and say the interim's
@@ -2218,8 +2218,8 @@ impl BoxLauncher for SandboxLauncher {
         // read-only cgroup2 mount of its namespace root, or the recorded
         // tmpfs fallback with the errno that forced it — or the errno that
         // killed the pre-exec closure before the program ran, which is the
-        // one place a `127` ever reaches a daemon log. Nothing in the session
-        // waits on it; the session is up while this reads.
+        // one place a `127` ever reaches a daemon log. Nothing in the box
+        // waits on it; the box is up while this reads.
         if let Some(leaf) = leaf.as_ref() {
             let report = env.closure_report_path(leaf);
             let session = box_label.clone();
@@ -2421,8 +2421,8 @@ impl BoxLauncher for SandboxLauncher {
             master,
             process: SandboxProcess::new(SandboxBackend {
                 child: process.release(),
-                // The backend owns the leaf from here: it is what the session
-                // is placed in, and its removal at session end is the last
+                // The backend owns the leaf from here: it is what the box
+                // is placed in, and its removal at box end is the last
                 // thing the box owes.
                 leaf: leaf_guard.take().map(BoxLeafGuard::release),
                 init_end,
@@ -2432,11 +2432,11 @@ impl BoxLauncher for SandboxLauncher {
             tty_path,
             seal_injection,
             // The launch's own placement outcome for this box, so the
-            // session can record it without re-deriving it from things a
+            // box can record it without re-deriving it from things a
             // person never sees.
             host_ip_enforcement: enforcement,
             // The copy the host keeps, so every process injected into the
-            // session can join the same leaf.
+            // box can join the same leaf.
             leaf,
             // The box's listen plan, and with it the one handoff to the
             // host that runs the box: taken when the host builds, so a

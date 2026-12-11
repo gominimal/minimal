@@ -40,7 +40,7 @@ pub(crate) const SHELL_EXIT_KEEP_REGISTERED: &str = "Exit, keeping the session's
 /// port.
 pub(crate) const ASK_PROMPT: &str = "Allow the publish to the host?";
 
-/// How much session output one ask dialog (NET-045) parks on the binding's
+/// How much box output one ask dialog (NET-045) parks on the binding's
 /// behalf while the human thinks. The dialog runs beside a drain of the
 /// binding's mailbox rather than on top of it — a dialog that let the mailbox
 /// fill would wedge the pty feed behind it (see [`Binding::run`]) — but a
@@ -49,7 +49,7 @@ pub(crate) const ASK_PROMPT: &str = "Allow the publish to the host?";
 /// ([`OUTPUT_STALL_TIMEOUT`]) — not this park — decides what happens to the
 /// binding. This side has no byte park of its own to compare against; the
 /// size is a memory bound chosen so that a dialog with a slow human survives
-/// anything a session realistically prints while one is up, without letting a
+/// anything a box realistically prints while one is up, without letting a
 /// chatty box hold an unbounded buffer hostage to an answer.
 pub(super) const ASK_HELD_OUTPUT: usize = 4 * 1024 * 1024;
 
@@ -131,7 +131,7 @@ pub(super) const DELTA_ROWS_SHOWN: usize = 10;
 /// names the exit it ends in.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum MainloopExitReason {
-    /// The host is gone: no session left to relay for.
+    /// The host is gone: no box left to relay for.
     HostGone,
     /// The client detached.
     Detach,
@@ -149,7 +149,7 @@ pub(super) enum MainloopExitReason {
     ProcessExited,
     /// The daemon is shutting down.
     Shutdown,
-    /// The host shed this binding: its mailbox stopped taking session output
+    /// The host shed this binding: its mailbox stopped taking box output
     /// within [`OUTPUT_STALL_TIMEOUT`].
     Shed,
 }
@@ -296,7 +296,7 @@ impl TeardownCause {
     /// - the shell did not exit under its own control. This arrives as that
     ///   same expected `EIO`, so the prompt's "Session shell process exited"
     ///   is indistinguishable from the user having typed `exit` — the one case
-    ///   where a killed session silently impersonates a clean one.
+    ///   where a killed box silently impersonates a clean one.
     pub(super) fn notices(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(e) = self
@@ -363,7 +363,7 @@ pub(super) fn pty_err_log_level(op: PtyOp, e: &std::io::Error) -> tracing::Level
 ///
 /// Info when a `read(2)` on the master failed with [`EIO_ON_EXIT`] (the one
 /// failure [`pty_err_log_level`] logs at debug) and the reap found an exit
-/// the process made on its own: the ordinary end of a session. A warning
+/// the process made on its own: the ordinary end of a box. A warning
 /// when the error was anything else, a write or a readiness wait that failed
 /// with `EIO` included, when the process ended on a signal or a container
 /// failure, or when the reap failed and there is no account.
@@ -588,7 +588,7 @@ impl Binding {
         // analysis stalls without that correlation.
         // The session name rides the span too: the channel id correlates these
         // lines with the connection's `accepted connection`/`closed` pair, but
-        // only the name says *which* session an operator's report is about.
+        // only the name says *which* box an operator's report is about.
         //
         // A root of its own, linked to whatever spawned it (the host loop, or
         // the request that launched the host): a binding lives as long as
@@ -711,7 +711,7 @@ impl Binding {
                 // started: a rename that lands mid-dialog takes effect for
                 // what follows it, not for a line already on the screen.
                 let dialog_name = self.name.clone();
-                // The session output that arrives while the human thinks,
+                // The box output that arrives while the human thinks,
                 // parked — see the drain below — and flushed once the
                 // terminal is the relay's again.
                 let mut held: Vec<u8> = Vec::new();
@@ -809,7 +809,7 @@ impl Binding {
                                         farewell = Some(Farewell::BoxEnded(end, unwind_codes));
                                         break;
                                     }
-                                    // The host is gone: no session left to
+                                    // The host is gone: no box left to
                                     // publish for, and nobody to answer for.
                                     None => break,
                                 }
@@ -1053,7 +1053,7 @@ impl Binding {
                     &mut w,
                 )
                 .await;
-                // Closes the loop on a vanished session: whether the record is
+                // Closes the loop on a vanished box: whether the record is
                 // still there afterwards is decided here, and a `Kept` can come
                 // from an explicit choice, a cancel, or a failed delete.
                 tracing::info!(?disposition, "shell-exit prompt answered");
@@ -1434,7 +1434,7 @@ impl Binding {
         let select = async_dialog::Select::new()
             .with_prompt(SHELL_EXIT_PROMPT)
             .items(items);
-        // Loops only while a save attempt fails: the session is left
+        // Loops only while a save attempt fails: the box is left
         // intact and the prompt re-renders so the user can still pick keep
         // or delete explicitly. Cancel/EOF always exits as a keep, so the
         // exit path can never block permanently.
@@ -1445,7 +1445,7 @@ impl Binding {
                     ExitChoice::Keep => break false,
                     ExitChoice::Delete => break true,
                     // Delete only ever follows a confirmed save: a failed
-                    // archive write keeps the session and re-prompts.
+                    // archive write keeps the box and re-prompts.
                     ExitChoice::SaveThenDelete => {
                         let dest = archive_dest
                             .as_ref()
@@ -1509,6 +1509,6 @@ impl Binding {
 pub(super) enum ExitDisposition {
     /// The session survives the shell that exited.
     Kept,
-    /// The session was torn down, running its `on_destroy` hooks on the way.
+    /// The box was torn down, running its `on_destroy` hooks on the way.
     Destroyed,
 }

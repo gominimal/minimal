@@ -132,7 +132,7 @@ pub(super) fn spawn_failed_notice(err: &impl Display) -> String {
     format!("failed to spawn process: {err}\n")
 }
 
-/// The line an exec the session's destroy ended leaves on stderr, for the
+/// The line an exec the box's destroy ended leaves on stderr, for the
 /// same reason: the client is told why its command stopped, not handed a
 /// bare 137 with nothing on the wire to explain it.
 pub(super) const DESTROYED_NOTICE: &[u8] = b"the session was destroyed; the command was stopped\n";

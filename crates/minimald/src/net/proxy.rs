@@ -105,11 +105,11 @@ const OWNER_LOOKUP_WAIT: Duration = Duration::from_secs(5);
 /// on, or `None` if no live PTask owns it. The host resolver is never consulted.
 ///
 /// Beside the routing table itself, the lookup names a *caller*: the live
-/// session a request's peer address resolves to, whose egress rules the
+/// box a request's peer address resolves to, whose egress rules the
 /// request is put to (NET-070).
 ///
 /// Factored as a trait so the routing core is decoupled from how the table is
-/// shared (the sessions manager owns the live registry).
+/// shared (the box manager owns the live registry).
 pub trait HostRoute: Send + Sync + 'static {
     /// Resolves a `Host:`-header host to the route its requests forward on.
     fn resolve_host(&self, host: &str) -> Option<super::dns::Route>;
@@ -536,7 +536,7 @@ impl<T: HostRoute> Router<T> {
 
     /// The route the authority's host resolves to, or `None` if no live PTask
     /// owns it — what [`Self::route`] turns into a socket, and what a
-    /// connection handler needs when it must name the session a request
+    /// connection handler needs when it must name the box a request
     /// resolved to in its logs.
     fn resolve(&self, host: &str) -> Option<super::dns::Route> {
         self.table.resolve_host(host)
@@ -932,7 +932,7 @@ where
 
     // The shared verdict, before the proxy dials anything: a request the
     // switch's own gates would refuse is refused here, where the host, the
-    // session and the port are all in hand, rather than dialed into a gate
+    // box and the port are all in hand, rather than dialed into a gate
     // that would only drop the SYN — a dropped SYN is a silent connect hang,
     // not a refusal (NET-001, NET-014, NET-069, NET-070, NET-071).
     let upstream_addr = match (router.verdict)(caller.as_ref(), &route, port) {
@@ -1980,7 +1980,7 @@ async fn write_refusal_status<C: AsyncWrite + Unpin>(
 /// names every refused request. A refusal whose host resolved but whose
 /// request still cannot be forwarded — a policy verdict refused it, or its
 /// upstream refused the connection — is logged by its own call site, which
-/// adds the session it resolved to.
+/// adds the box it resolved to.
 fn log_refusal(host: Option<&str>, reason: &str, status: &str) {
     match host {
         Some(host) => tracing::warn!(
@@ -2087,7 +2087,7 @@ mod tests {
             "expected a routed 200, got: {routed}"
         );
 
-        // After the session exits the route is withdrawn: the proxy no longer
+        // After the box exits the route is withdrawn: the proxy no longer
         // forwards the hostname.
         shared.write().unwrap().deregister("myservice");
         let not_found = proxy_get(proxy_addr, &authority).await;
@@ -2230,7 +2230,7 @@ mod tests {
     /// publishes (NET-001): a request naming any other port — an unrelated one
     /// or the internal port number behind the map — is refused with
     /// `403 Forbidden`, the body saying the port is not published, and a warn
-    /// line naming the host, the session, the port and the reason, instead of
+    /// line naming the host, the box, the port and the reason, instead of
     /// dialing a port the box's ingress gate would
     /// drop (a dropped SYN is a silent connect hang, not a refusal).
     #[tokio::test]
@@ -2496,7 +2496,7 @@ mod tests {
             "expected the no-route reason, got: {logged}"
         );
 
-        // The connect-failure refusal adds the session the host resolved to.
+        // The connect-failure refusal adds the box the host resolved to.
         assert!(
             logged.contains(r#"session="web""#),
             "expected the connect-failure refusal to name the resolved session, got: {logged}"
@@ -5316,7 +5316,7 @@ mod tests {
         OwnAddressOnSwitch,
         /// An `OwnIp` box on a native host: the published-loopback model —
         /// the request's port is the published external one, and the
-        /// session's own registration carries the declared set.
+        /// box's own registration carries the declared set.
         OwnAddressNative,
     }
 
@@ -5511,7 +5511,7 @@ mod tests {
                         declared_request_ports(Some(&target_policy)),
                     );
                     reg.report_own_address(target, "web", target_lease, applied);
-                    // The session's own registration carries the declared
+                    // The box's own registration carries the declared
                     // set, as `BoxActor::register_hostname` passes it.
                     reg.register_own_ip(
                         target,
@@ -5521,7 +5521,7 @@ mod tests {
                 }
             }
             // The caller, when the request is a box's: its egress declaration
-            // as the session actor records it, and its lease, which the join
+            // as the box actor records it, and its lease, which the join
             // compiles the rules with.
             let caller = from_a_box.then(|| {
                 let client = BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
@@ -5702,7 +5702,7 @@ mod tests {
 
             // The creator's hand published the box's address; the attach
             // path's report — an applied map with no mappings — and then the
-            // session actor's own registration, as a rename makes it, both
+            // box actor's own registration, as a rename makes it, both
             // follow it: both must leave the route deny-all.
             reg.publish_own_address(
                 target,
