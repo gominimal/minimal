@@ -336,10 +336,18 @@ pub fn link_collision(src: &Path, dst: &Path) -> LinkCollision {
 /// autotools build then regenerates `configure` (`make` sees it older than `configure.ac`) and dies in
 /// `missing autoconf`. The copy is opened for reading: it carries the source's mode, and a tarball's
 /// `0444` would refuse a write open, where `futimens` needs the file's owner, which this process is.
+///
+/// A copy that fails removes what it wrote. The caller found no file at `dst`, and a later call
+/// keeps a file it finds there, so a partial copy left in place would stand for the whole file.
 fn copy_keeping_mtime(src: &Path, meta: &std::fs::Metadata, dst: &Path) -> std::io::Result<()> {
-    std::fs::copy(src, dst)?;
-    let mtime = meta.modified()?;
-    std::fs::File::open(dst)?.set_times(std::fs::FileTimes::new().set_modified(mtime))
+    let copied = std::fs::copy(src, dst).and_then(|_| {
+        let mtime = meta.modified()?;
+        std::fs::File::open(dst)?.set_times(std::fs::FileTimes::new().set_modified(mtime))
+    });
+    if copied.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    copied
 }
 
 /// Creates a hardlink farm in dst representing files in src, recursively.
@@ -1025,6 +1033,27 @@ mod tests {
         let copied = std::fs::metadata(&dst).unwrap();
         assert_eq!(copied.permissions().mode() & 0o777, 0o444);
         assert_eq!(copied.modified().unwrap(), old);
+    }
+
+    /// A cross-device copy that fails part-way leaves no file at the destination, so the next
+    /// call copies the whole file. A file left there would be kept as it is. The source is
+    /// `/proc/self/mem`: it opens as a regular file and its first read fails, after the copy
+    /// has created the destination.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cross_device_copy_that_fails_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("lib.so");
+        let broken = Path::new("/proc/self/mem");
+        let meta = std::fs::metadata(broken).unwrap();
+        super::copy_keeping_mtime(broken, &meta, &dst).unwrap_err();
+        assert!(!dst.exists(), "the failed copy left a file behind");
+
+        let src = dir.path().join("whole");
+        std::fs::write(&src, "whole").unwrap();
+        let meta = std::fs::metadata(&src).unwrap();
+        super::copy_keeping_mtime(&src, &meta, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"whole");
     }
 
     use super::*;

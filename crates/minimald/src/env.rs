@@ -28,9 +28,7 @@ use std::fs::Permissions;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -1580,32 +1578,41 @@ impl BoxChannel {
                 }
             }
         }
-        let rootfs = self.rootfs.as_utf8_path().as_std_path().to_path_buf();
-        let hardlink = spawn_blocking(move || {
-            pkg_dirs
-                .iter()
-                .try_for_each(|src| common::hardlink_dir_contents(src, &rootfs))
-        })
-        .await;
-        match hardlink {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                let _ = writeln!(stream, "error: hardlinking: {e}");
-                return;
-            }
-            Err(e) => {
-                let _ = writeln!(stream, "error: spawn: {e}");
-                return;
-            }
+        if let Err(e) = self.link_packages(newly_needed, pkg_dirs).await {
+            let _ = writeln!(stream, "error: {e}");
+            return;
         }
 
-        self.has_packages.extend(newly_needed);
         let _ = writeln!(
             stream,
             "msg:Installed {}",
             pkgs.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")
         );
         self.graph = new_graph;
+    }
+
+    /// Links the files of each directory of `dirs` into the box's root
+    /// filesystem, then counts `packages` as held. A link that fails counts
+    /// none of them, so the next install links them all again.
+    ///
+    /// # Errors
+    ///
+    /// The text of the error line, after `error: `.
+    async fn link_packages(
+        &mut self,
+        packages: Vec<BuildSpecRef>,
+        dirs: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        let rootfs = self.rootfs.as_utf8_path().as_std_path().to_path_buf();
+        spawn_blocking(move || {
+            dirs.iter()
+                .try_for_each(|src| common::hardlink_dir_contents(src, &rootfs))
+        })
+        .await
+        .map_err(|e| format!("spawn: {e}"))?
+        .map_err(|e| format!("hardlinking: {e}"))?;
+        self.has_packages.extend(packages);
+        Ok(())
     }
 
     /// NET-080: the context this install's fetches are recorded under — the
@@ -8234,6 +8241,38 @@ exit $rc
             vec!["msg:Already installed: uroot".to_string()],
             "unexpected output: {lines:?}"
         );
+    }
+
+    /// A package counts as held only after every file of the install is
+    /// linked. An install whose link fails holds none of its packages, and
+    /// the next install links them all.
+    #[tokio::test]
+    async fn a_package_is_held_only_after_its_files_are_linked() {
+        let (_state, rootfs, _cwd, mut chan) = setup_channel();
+        let uroot = *chan.graph.by_name("uroot").expect("fakerepo has uroot");
+        let cache = tempfile::tempdir().unwrap();
+        let (first, second) = (cache.path().join("first"), cache.path().join("second"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::write(first.join("tool"), "tool").unwrap();
+
+        let error = chan
+            .link_packages(vec![uroot], vec![first.clone(), second.clone()])
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("hardlinking: "), "{error}");
+        assert!(rootfs.path().join("tool").exists());
+        assert!(
+            chan.has_packages.is_empty(),
+            "a failed link counted a package"
+        );
+
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(second.join("lib"), "lib").unwrap();
+        chan.link_packages(vec![uroot], vec![first, second])
+            .await
+            .unwrap();
+        assert!(rootfs.path().join("lib").exists());
+        assert_eq!(chan.has_packages, HashSet::from([uroot]));
     }
 
     /// A resolved env var shaped `/state/<prefix>` seeds a state
