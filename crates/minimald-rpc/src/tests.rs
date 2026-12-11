@@ -2263,10 +2263,15 @@ fn reap_and_prune_requests_round_trip() {
     let req = PruneBoxesRequest {
         older_than_secs: Some(86_400),
         parent: Some(parent),
+        force: true,
     };
     assert_eq!(round_trip(&req), req);
     let bare: PruneBoxesRequest = serde_json_lenient::from_str("{}").expect("deserialize");
     assert_eq!(bare, PruneBoxesRequest::default());
+    assert!(
+        !bare.force,
+        "a prune request without `force` keeps boxes that hold work"
+    );
 
     let entry = BoxListingEntry {
         type_root: None,
@@ -2296,10 +2301,18 @@ fn reap_and_prune_requests_round_trip() {
     };
     assert_eq!(round_trip(&reap), reap);
     let prune = PruneBoxesResponse {
-        reaped: vec![entry],
+        reaped: vec![entry.clone()],
         failed: vec![PruneFailure {
             box_id: parent,
             error: "running".to_string(),
+        }],
+        kept: vec![PruneKept {
+            record: entry,
+            at_risk: SessionDeltaResponse::ChangedWithCommits {
+                rows: vec![],
+                unpushed_commits: 1,
+                commits: vec!["precious".to_string()],
+            },
         }],
     };
     assert_eq!(round_trip(&prune), prune);
@@ -2352,6 +2365,7 @@ fn preview_prune_and_show_disk_round_trip() {
         name_origin: boxes::NameOrigin::Written,
     };
     let preview = PreviewPruneResponse {
+        kept: vec![],
         matched: vec![
             PrunePreviewEntry {
                 record: entry.clone(),

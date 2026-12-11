@@ -17965,7 +17965,7 @@ async fn show_and_prune_dry_run_report_disk() {
     let tally = prune_hosts(
         local_hosts(&global).unwrap(),
         false,
-        box_prune_request(None, None),
+        box_prune_request(None, None, false),
         PruneMode::DryRun,
     )
     .await
@@ -18053,6 +18053,92 @@ async fn show_and_prune_dry_run_report_disk() {
     );
     assert_eq!(format_disk(512), "512 B");
     assert_eq!(format_disk(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
+}
+
+// gominimal/minimal#4276: a prune keeps a box that `min box rm` would refuse,
+// and names it with the same lines `rm` shows for its work, in the real run
+// and in the dry run alike. A run that only kept boxes says what it kept,
+// never that no box is stopped.
+#[test]
+fn prune_names_the_boxes_it_keeps_with_their_work() {
+    let kept = vec![
+        minimald_rpc::PruneKept {
+            record: address_entry("0199e0a0-0000-7000-8000-000000000001", "fx-pc", "stopped"),
+            at_risk: minimald_rpc::SessionDeltaResponse::ChangedWithCommits {
+                rows: vec![],
+                unpushed_commits: 1,
+                commits: vec!["precious".to_owned()],
+            },
+        },
+        minimald_rpc::PruneKept {
+            record: address_entry("0199e0a0-0000-7000-8000-000000000002", "old", "exited"),
+            at_risk: minimald_rpc::SessionDeltaResponse::Unchecked {
+                path: "/state/boxes/x/tree".to_owned(),
+                error: "there is no readable record of the files from when the box started"
+                    .to_owned(),
+            },
+        },
+    ];
+    assert_eq!(
+        kept_lines(&kept, false),
+        [
+            "Kept 2 boxes that hold work that removing them deletes:",
+            "  fx-pc",
+            "    1 commit not pushed to any remote:",
+            "      precious",
+            "  old",
+            "    Its files could not be checked for changes.",
+            "    Checking /state/boxes/x/tree failed: there is no readable record of the files \
+             from when the box started.",
+            "To remove them anyway, run the same min box prune command with --force, or min \
+             box rm <box> --force for one box.",
+        ]
+    );
+    let one = &kept[..1];
+    assert_eq!(
+        kept_lines(one, true)[0],
+        "Would keep 1 box that holds work that removing it deletes:"
+    );
+    assert_eq!(
+        kept_lines(one, true).last().unwrap(),
+        "To remove it anyway, run the same min box prune command with --force, or min box rm \
+         <box> --force for one box."
+    );
+    assert!(kept_lines(&[], false).is_empty());
+
+    // A run that removed nothing and kept a box says what it kept, not that
+    // no box is stopped.
+    let only_kept = PruneTally {
+        kept: one.to_vec(),
+        ..PruneTally::default()
+    };
+    let mut out = Vec::new();
+    finish_prune(
+        &only_kept,
+        PruneSelectors::default(),
+        &mut out,
+        &mut Vec::new(),
+    )
+    .expect("keeping a box is not a failure");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.starts_with("Kept 1 box that holds work"), "{text}");
+    assert!(!text.contains("Nothing to remove"), "{text}");
+    let mut out = Vec::new();
+    finish_prune_dry_run(
+        &only_kept,
+        PruneSelectors::default(),
+        false,
+        crate::human_output::Style::plain(),
+        &mut out,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.starts_with("Would keep 1 box that holds work"),
+        "{text}"
+    );
+    assert!(!text.contains("Nothing to remove"), "{text}");
 }
 
 // BCLI-006: the unit follows the value as it prints, at every boundary.
@@ -19172,7 +19258,7 @@ async fn task_list_shows_exited_until_pruned() {
     prune_hosts(
         local_hosts(&global).unwrap(),
         false,
-        box_prune_request(None, None),
+        box_prune_request(None, None, false),
         PruneMode::Remove,
     )
     .await
@@ -23299,7 +23385,7 @@ async fn task_run_logs_wait_list_end_to_end() {
             let prune = prune_hosts(
                 local_hosts(&global).unwrap(),
                 false,
-                box_prune_request(None, None),
+                box_prune_request(None, None, false),
                 PruneMode::Remove,
             )
             .await;
@@ -25753,7 +25839,7 @@ async fn retained_box_management_end_to_end() {
         let dry = match prune_hosts(
             hosts(),
             false,
-            box_prune_request(None, None),
+            box_prune_request(None, None, false),
             PruneMode::DryRun,
         )
         .await
@@ -25810,7 +25896,7 @@ async fn retained_box_management_end_to_end() {
             let pruned = prune_hosts(
                 hosts(),
                 false,
-                box_prune_request(None, None),
+                box_prune_request(None, None, false),
                 PruneMode::Remove,
             )
             .await;

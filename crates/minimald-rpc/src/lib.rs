@@ -3992,6 +3992,23 @@ pub struct PruneBoxesRequest {
     /// does not narrow the prune.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionId>,
+    /// Reap a matched box even when it holds work that a reap deletes,
+    /// such as changed files or commits no remote has, as `min box rm
+    /// --force` does. Without it, such a box is kept and named in the
+    /// answer's `kept` (gominimal/minimal#4276).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+/// A box that a [`PruneBoxes`] or a [`PreviewPrune`] matched and keeps,
+/// because it holds work that a reap deletes, or its work could not be
+/// checked, and the request did not set `force` (gominimal/minimal#4276).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneKept {
+    /// The box's record.
+    pub record: BoxListingEntry,
+    /// What the check found, as a [`SessionDelta`] for the box answers.
+    pub at_risk: SessionDeltaResponse,
 }
 
 /// A box that a [`PruneBoxes`] matched and did not reap.
@@ -4017,6 +4034,10 @@ pub struct PruneBoxesResponse {
     /// Every box the prune matched and did not reap, in box id order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<PruneFailure>,
+    /// Every box the prune matched and kept, because it holds work, in box
+    /// id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PruneKept>,
 }
 
 impl OneshotSshRpc for PruneBoxes {
@@ -4053,6 +4074,10 @@ pub struct PreviewPruneResponse {
     /// Every box a prune with these selectors reaps now, in box id order.
     #[serde(default)]
     pub matched: Vec<PrunePreviewEntry>,
+    /// Every box a prune with these selectors matches and keeps, because it
+    /// holds work, in box id order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PruneKept>,
 }
 
 impl OneshotSshRpc for PreviewPrune {
@@ -4225,6 +4250,25 @@ pub enum SessionDeltaResponse {
     /// session, no running host, no baseline, or the bounded computation
     /// failed. The caller cannot claim anything about the workspace.
     Unavailable,
+}
+
+impl SessionDeltaResponse {
+    /// Whether the answer proves the box holds nothing that a reap deletes:
+    /// everything committed and pushed, or nothing changed since it started.
+    /// Every other answer, an unchecked one included, is work at risk, and
+    /// `min box rm` and `min box prune` both keep the box for it.
+    #[must_use]
+    pub fn nothing_at_risk(&self) -> bool {
+        match self {
+            Self::Vcs {
+                uncommitted,
+                unpushed_commits,
+                ..
+            } => uncommitted.is_empty() && *unpushed_commits == 0,
+            Self::ChangedSinceActivation { rows } => rows.is_empty(),
+            Self::ChangedWithCommits { .. } | Self::Unchecked { .. } | Self::Unavailable => false,
+        }
+    }
 }
 
 impl OneshotSshRpc for SessionDelta {
