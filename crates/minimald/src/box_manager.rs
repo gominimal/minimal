@@ -1478,8 +1478,8 @@ fn ended_at(events: &[BoxEvent]) -> Option<std::time::SystemTime> {
 /// flight: its record is `pending` or `materializing` (#4279).
 fn still_being_created_stop_refusal(id: SessionId) -> String {
     format!(
-        "Box `{id}` is still being created, so it was not stopped. \
-         Run `min box stop {id}` again once `min ls` shows it running."
+        "Box `{id}` {} Run `min box stop {id}` again once `min ls` shows it running.",
+        minimald_rpc::STILL_BEING_CREATED_STOP_MARK
     )
 }
 

@@ -385,6 +385,12 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::BoxRunningRefusal>().is_some() {
         return minimal::BoxRunningRefusal::EXIT_CODE;
     }
+    // #4279: `min box stop` of a box whose create is still in flight.
+    if e.downcast_ref::<minimal::BoxBeingCreatedRefusal>()
+        .is_some()
+    {
+        return minimal::BoxBeingCreatedRefusal::EXIT_CODE;
+    }
     // BCLI-010: `min task run` or `min box run` of an entry with a terminal.
     if e.downcast_ref::<minimal::task::RunNeedsTerminal>()
         .is_some()
@@ -2045,6 +2051,26 @@ mod tests {
             String::from_utf8(stderr).unwrap(),
             "error: Prune removes boxes. Pass --yes to confirm, \
              or --dry-run to see what it would remove.\n"
+        );
+    }
+
+    /// #4279: `min box stop` of a box whose create is still in flight ends
+    /// with exit 2, the code for a state that does not admit the operation,
+    /// and prints the daemon's refusal on stderr.
+    #[test]
+    fn stop_of_a_box_being_created_exits_2() {
+        let message = format!(
+            "Box `b` {} Run `min box stop b` again once `min ls` shows it running.",
+            minimald_rpc::STILL_BEING_CREATED_STOP_MARK
+        );
+        let e = anyhow::Error::new(minimal::BoxBeingCreatedRefusal::new(message.clone()));
+        assert_eq!(failure_exit_code(&e), 2);
+        let mut stderr = Vec::new();
+        let code = answer_failure(&e, false, false, None, &mut stderr);
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!("error: {message}\n")
         );
     }
 

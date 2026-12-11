@@ -7952,10 +7952,10 @@ proof_box_stop_while_creating_is_refused() {
 
   mnl box stop "$sc_name" </dev/null >"$WORK/stop-creating.stop.out" 2>"$WORK/stop-creating.stop.err"
   rc=$?
-  if [ "$rc" -eq 0 ] \
+  if [ "$rc" -ne 2 ] \
     || grep -q "Stopped" "$WORK/stop-creating.stop.out" "$WORK/stop-creating.stop.err" \
     || ! grep -q "is still being created, so it was not stopped" "$WORK/stop-creating.stop.err"; then
-    echo "::error::'min box stop $sc_name' of a $sc_seen box exited $rc (expected non-zero, a refusal that says the box is still being created, and no Stopped line)"
+    echo "::error::'min box stop $sc_name' of a $sc_seen box exited $rc (expected exit 2, a refusal that says the box is still being created, and no Stopped line)"
     cat "$WORK/stop-creating.stop.out" "$WORK/stop-creating.stop.err" 2>/dev/null || true
     wait "$sc_pid" || true
     mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true

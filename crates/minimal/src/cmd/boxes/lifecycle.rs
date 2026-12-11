@@ -440,6 +440,34 @@ pub struct BoxRunningRefusal {
     cause: RmRefusalCause,
 }
 
+/// The daemon's refusal of `min box stop` for a box whose create is still in
+/// flight (#4279). `main` ends the command with [`Self::EXIT_CODE`]: the
+/// box's state does not admit a stop. The text is the daemon's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxBeingCreatedRefusal {
+    message: String,
+}
+
+impl BoxBeingCreatedRefusal {
+    /// The exit code `min box stop` ends with on this refusal.
+    pub const EXIT_CODE: u8 = 2;
+
+    /// The refusal carrying the daemon's `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for BoxBeingCreatedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BoxBeingCreatedRefusal {}
+
 /// Why `min box rm` without `--force` refused the box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RmRefusalCause {
@@ -569,7 +597,9 @@ pub(crate) fn box_rm_request(id: boxes::SessionId, force: bool) -> minimald_rpc:
 /// The error for a daemon answer to a verb on the box `target` names. A
 /// box removed after its address resolved is the not-found refusal.
 pub(crate) fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
-    if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
+    if error.contains(minimald_rpc::STILL_BEING_CREATED_STOP_MARK) {
+        BoxBeingCreatedRefusal::new(error).into()
+    } else if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
         BoxAddressRefusal::NotFound {
             address: target.to_owned(),
         }
@@ -2197,6 +2227,13 @@ mod tests {
             .await
             .expect_err("a pending box is not stopped");
         assert_eq!(error.to_string(), refusal(pending));
+        assert_eq!(
+            error
+                .downcast_ref::<BoxBeingCreatedRefusal>()
+                .map(|_| BoxBeingCreatedRefusal::EXIT_CODE),
+            Some(2),
+            "the refusal ends min box stop with exit 2"
+        );
         assert!(out.is_empty(), "no stop line: {out:?}");
 
         let materializing = minimald::test_harness::create_unfinalized_session(

@@ -4119,6 +4119,11 @@ pub struct DestroySessionRequest {
 /// sides read the one constant rather than each spelling the text.
 pub const UNKNOWN_SESSION_ID_LEAD: &str = "no session with ID";
 
+/// The words of a `StopBox` refusal for a box whose create is still in
+/// flight (#4279). The client finds the refusal by them, and ends `min box
+/// stop` with exit 2: the box's state does not admit a stop.
+pub const STILL_BEING_CREATED_STOP_MARK: &str = "is still being created, so it was not stopped.";
+
 /// The response for a [`DestroySession`] RPC.
 ///
 /// Carries the session's failed `on_destroy` hooks, so the client can
