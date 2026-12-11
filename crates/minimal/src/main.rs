@@ -520,10 +520,10 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::SpecFileInvalid>().is_some() {
         return minimal::SpecFileInvalid::EXIT_CODE;
     }
-    // A `network` key a task box does not apply is the project file
-    // refusing the command the same way, so it ends with exit 3 too.
-    if e.downcast_ref::<minimal::TaskNetworkUnapplied>().is_some() {
-        return minimal::TaskNetworkUnapplied::EXIT_CODE;
+    // A run command's mount table in a table of the entry's type is the
+    // project file refusing the command the same way.
+    if e.downcast_ref::<minimal::TypeSetsRunMounts>().is_some() {
+        return minimal::TypeSetsRunMounts::EXIT_CODE;
     }
     // A secret named for a library service, with rule flags of its own.
     if e.downcast_ref::<minimal::SecretRuleConflict>().is_some() {
@@ -1039,9 +1039,7 @@ mod tests {
             command: minimal::TaskCommand::Run(minimal::TaskRunArgs {
                 task: "build".to_string(),
                 name: None,
-                network: None,
-                egress: minimal::EgressArgs::default(),
-                other: minimal::BoxOverrideArgs::default(),
+                overrides: minimal::StartOverrideArgs::default(),
                 detach: false,
                 args: vec![],
             }),
@@ -2122,26 +2120,6 @@ mod tests {
             },
         );
         let e = anyhow::Error::new(invalid).context("starting the box");
-        assert_eq!(failure_exit_code(&e), 3);
-    }
-
-    /// #3252: a task's `minimal.toml` that sets a `network` key a task box
-    /// does not apply refuses the run with exit 3, the code an invalid
-    /// project file ends with, through the context the run adds over it.
-    /// `task`'s test of the same name proves the refusal names the key, the
-    /// table and the next step.
-    #[test]
-    fn task_network_key_a_task_does_not_apply_exits_3() {
-        let e = anyhow::Error::new(minimal::TaskNetworkUnapplied {
-            message: "[tasks.build] in minimal.toml sets network.quic443, which is \
-                      not applied to a task box."
-                .to_owned(),
-        })
-        .context("running the task");
-        assert_eq!(
-            failure_exit_code(&e),
-            minimal::TaskNetworkUnapplied::EXIT_CODE
-        );
         assert_eq!(failure_exit_code(&e), 3);
     }
 

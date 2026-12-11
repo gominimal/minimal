@@ -8469,13 +8469,12 @@ fi
 # entry opens, and the host_ip box can. Then the task box's egress rules:
 # with no rules an own-IP task run reaches no external name (NET-074), and
 # a task whose entry declares `mode = "own_ip"` and one allowed name
-# reaches that name and not another. The own-IP and host_ip legs (the
-# task-run ones too: `min task run` refuses own_ip on a VM host) are
-# native-only: on a VM lane a task self-allocates a switch address the
-# host-side table holds no row for, so the egress gate drops its traffic
-# (NET-085, until NET-138 registers every box), and the listener is on the
-# CI host while every task runs in the guest. So a VM lane asserts nothing
-# here: it prints the known_gap line and no OK line. Own seeded project (the
+# reaches that name and not another. The own-IP and host_ip legs, the
+# task-run ones too, are native-only. The task runs here write no box
+# name, and on a VM host `min task run` refuses own_ip for a run with no
+# written name. The listener is on the CI host while every task runs in
+# the guest, so the loopback legs prove nothing there. So a VM lane
+# asserts nothing here: it prints the known_gap line and no OK line. Own seeded project (the
 # shared seed declares no tasks), switch-gated like the own-IP proofs above
 # (a task in an own-IP session needs the tap the switch carries):
 # MINVMD_GVPROXY_BIN on a VM lane, E2E_NATIVE_SWITCH on the native one.
@@ -8740,7 +8739,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   tn_own_proven=1
   else
-    known_gap task_network_inherits_session "own-IP/host_ip task legs on a VM lane: a task self-allocates a switch address the host-side table holds no row for, so the egress gate drops its traffic (NET-085, closed by NET-138); the host listener is also unreachable from the guest"
+    known_gap task_network_inherits_session "own-IP/host_ip task legs on a VM lane: these task runs write no box name, and min task run refuses own_ip on a VM host for a run with no written name; the host listener is also unreachable from the guest"
   fi
 
   kill "$TN_LISTENER_PID" 2>/dev/null || true
@@ -15792,9 +15791,9 @@ proof_task_first_connection_finds_its_lane() {
 # grant runs headless with no sign-in prompt. The task's command sees
 # GH_TOKEN as a sealed value and NODE_EXTRA_CA_CERTS set to the box's added
 # CAs, no plaintext token appears in its output, and `git ls-remote` of a
-# github.com repository succeeds through the proxy. A task box applies no
-# network.bep, so its steering is dns and it gets no proxy variables. A run
-# on a VM host refuses own_ip, so both runs use host_ip. A VM host that
+# github.com repository succeeds through the proxy. The tasks declare no
+# network.bep, so their steering is dns and they get no proxy variables.
+# Both runs use host_ip. A VM host that
 # decides per box refuses a host_ip allow list, so the runs declare none,
 # and a host_ip box with no egress section admits every name. The
 # repository is E2E_BEP_PRIVATE_REPO when set, else a public one. A twin task with no grant sees no GH_TOKEN, and

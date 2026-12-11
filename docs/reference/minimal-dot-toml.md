@@ -138,9 +138,6 @@ RUST_LOG = "debug"   # sessions get debug, and every other entry gets info
 RUST_BACKTRACE = "1"   # this session gets RUST_LOG = "debug" too
 ```
 
-A task takes its `env_vars` from its own entry table, as
-[tasks](./tasks.md) says.
-
 `env_vars` is the key that sets variables, in `minimal.toml` and in a
 loadout file. Minimal reads the older keys `vars` and `vars_lenient` as
 `env_vars`, with a hint. See [Legacy tables](#legacy). A name in
@@ -445,13 +442,10 @@ the service as it is.
 An entry of a `[box_types]` type takes the type's `defaults`, its `network`
 among them. So `min session start` starts an entry whose type extends
 `session`, and `min task run` runs an entry whose type extends `task`.
-A task's box takes the `packages` of its type's `defaults` and the
-`network` keys that a task box applies, as `min task run` in the CLI
-reference says. Another `network` key in a layer the task expands from,
-`[defaults]` included, refuses its run with exit code 3, so put a key meant
-only for sessions in `[defaults.session]`. An `ingress` does not refuse the
-run when a more specific table sets `mode = "none"`, or when the run uses
-`--network none`, because that mode clears it. A task's box takes its
+A task's box takes the `packages`, the `network` keys and the `env_vars`
+of every layer the task expands from, `[defaults]` included, as a session
+box does. Put a key meant only for sessions in `[defaults.session]`. A
+task's box takes its
 [`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
 the task expands from, `[defaults]` included, and the task's own table wins.
 A `lifetime` other than `until_complete` in any of those layers refuses the
@@ -878,15 +872,11 @@ type's built-in root decides which type noun reaches it:
 - A type whose root is `session` starts with `min session start <entry>` or
   `min box start <entry>`.
 - A type whose root is `task` runs with `min task run <entry>` or
-  `min box run <entry>`. Set its `env_vars` and `patches` on the entry. A
-  type whose `defaults`, or whose `[defaults.<type>]`, sets either key fails
-  to run with exit code 3, and the error names the key and the table.
+  `min box run <entry>`. Set its `patch` table on the entry. A type whose
+  `defaults`, or whose `[defaults.<type>]`, sets a `patch` table fails to
+  run with exit code 3, and the error names the table.
 - A type whose root is `box` starts with `min box start <entry>` or runs
-  with `min box run <entry>`. An entry of the type `box` that sets an action
-  key, such as `exec` or `bash`, follows every rule of an entry whose root is
-  `task`. It takes its `env_vars` and `patches` from its own table only, so
-  the values of `[defaults]` do not reach its box. It applies only the `network` keys that a task box applies,
-  and it does not apply `network.bep`.
+  with `min box run <entry>`.
 
 `min type list` lists the types the project can use, and `min type show
 <name>` shows one type's chain, defaults and constraints. `min box spec
