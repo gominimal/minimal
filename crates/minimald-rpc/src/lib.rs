@@ -62,11 +62,46 @@ pub trait OneshotSshRpc {
 }
 
 /// A convinence wrapper to let a response type be able to carry an error.
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+///
+/// On the wire it is untagged: the response itself, or `{"error": "..."}`.
+/// It decodes the refusal first: an object with a string `error` field is
+/// a refusal, whatever other fields it carries, as a coded refusal does
+/// ([`CreateSessionReply`]). No response has a top-level `error` field. A
+/// response whose fields are all optional parses from any object, so tried
+/// first it would read every refusal as a success (#4279: a refused
+/// `StopBox` printed that the box stopped).
+#[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Errorable<S: std::fmt::Debug + PartialEq> {
     Ok(S),
     Err { error: String },
+}
+
+impl<'de, S> Deserialize<'de> for Errorable<S>
+where
+    S: Deserialize<'de> + std::fmt::Debug + PartialEq,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The refusal's wire form. Other fields beside `error` are read
+        /// past.
+        #[derive(Deserialize)]
+        struct Refusal {
+            error: String,
+        }
+
+        /// The refusal first, then the response.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire<S> {
+            Err(Refusal),
+            Ok(S),
+        }
+
+        Ok(match Wire::<S>::deserialize(deserializer)? {
+            Wire::Err(Refusal { error }) => Self::Err { error },
+            Wire::Ok(response) => Self::Ok(response),
+        })
+    }
 }
 
 impl<S: std::fmt::Debug + PartialEq> Errorable<S> {
@@ -3194,11 +3229,11 @@ fn is_false(v: &bool) -> bool {
 /// activation is headless and its output goes to the daemon log. A
 /// *failing* activate hook fails the whole RPC instead, so anything
 /// listed here succeeded.
-/// `deny_unknown_fields` is load-bearing, not tidiness. [`Errorable`] is
-/// `#[serde(untagged)]`, so it tries `Ok(S)` first and takes it if it
-/// parses — and a struct whose every field is optional parses from *any*
-/// object, including `{"error": "..."}`. Without this, every failed
-/// finalize would decode as a successful one with no hooks.
+/// `deny_unknown_fields`: a struct whose every field is optional parses
+/// from *any* object, including `{"error": "..."}`. [`Errorable`] decodes
+/// a refusal before the response, and this keeps a failed finalize from
+/// decoding as a successful one with no hooks wherever the type is
+/// decoded on its own.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FinalizeSessionResponse {

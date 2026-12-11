@@ -4,13 +4,9 @@ use boxes::wire::request::{ContributionResponse, WireContribution};
 /// A failed finalize must decode as an error, not as a success with
 /// nothing in it.
 ///
-/// [`Errorable`] is `#[serde(untagged)]`, so it takes `Ok(S)` if `S`
-/// parses at all — and a response whose fields are all optional
-/// parses from any object, an error payload included. Adding
-/// `activate_hooks` reopened exactly that hole, and the symptom is
-/// silent: every activation, including a failing one, reads as
-/// successful. `deny_unknown_fields` is what closes it, and this is
-/// what keeps it closed.
+/// A response whose fields are all optional parses from any object, an
+/// error payload included, and the symptom is silent: every activation,
+/// including a failing one, reads as successful.
 #[test]
 fn a_finalize_error_does_not_decode_as_a_successful_finalize() {
     let err: Errorable<FinalizeSessionResponse> =
@@ -2712,4 +2708,97 @@ fn create_session_refusal_carries_its_code() {
         r#"{"error":"A session with that name already exists"}"#,
         "a refusal with no code keeps the old wire form"
     );
+}
+
+/// #4279: a refused `StopBox` decodes as the refusal. `StopBoxResponse`
+/// has only optional fields, so a decode that tried the response first
+/// read the refusal as a stop, and `min box stop` printed that a box still
+/// being created had stopped.
+#[test]
+fn a_stop_refusal_does_not_decode_as_a_stop() {
+    let refused: Errorable<StopBoxResponse> = serde_json_lenient::from_str(
+        r#"{"error":"Box `0` is still being created, so it was not stopped."}"#,
+    )
+    .expect("a refusal decodes");
+    assert_eq!(
+        refused,
+        Errorable::Err {
+            error: "Box `0` is still being created, so it was not stopped.".to_string()
+        }
+    );
+    let stopped: Errorable<StopBoxResponse> =
+        serde_json_lenient::from_str(r#"{"exit_code":null,"signal":15}"#).expect("a stop decodes");
+    assert_eq!(
+        stopped,
+        Errorable::Ok(StopBoxResponse {
+            exit_code: None,
+            signal: Some(15),
+            already_exited: false,
+        })
+    );
+    let bare: Errorable<StopBoxResponse> =
+        serde_json_lenient::from_str("{}").expect("a stop with no fields decodes");
+    assert_eq!(bare, Errorable::Ok(StopBoxResponse::default()));
+}
+
+/// #4279: an `Errorable` reads an object with a string `error` field as a
+/// refusal, whatever its response type accepts and whatever other fields
+/// the refusal carries. Every other value is the response. Each form
+/// round-trips.
+#[test]
+fn errorable_reads_a_string_error_as_a_refusal() {
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Lenient {
+        #[serde(default)]
+        count: Option<u32>,
+    }
+    let refused: Errorable<Lenient> =
+        serde_json_lenient::from_str(r#"{"error":"no"}"#).expect("a refusal decodes");
+    assert_eq!(
+        refused,
+        Errorable::Err {
+            error: "no".to_string()
+        }
+    );
+    let coded: Errorable<Lenient> =
+        serde_json_lenient::from_str(r#"{"error":"no","code":"x","exit_code":2}"#)
+            .expect("a coded refusal decodes");
+    assert_eq!(
+        coded,
+        Errorable::Err {
+            error: "no".to_string()
+        }
+    );
+    let answered: Errorable<Lenient> =
+        serde_json_lenient::from_str(r#"{"count":2}"#).expect("a response decodes");
+    assert_eq!(answered, Errorable::Ok(Lenient { count: Some(2) }));
+    let not_a_string: Errorable<serde_json_lenient::Value> =
+        serde_json_lenient::from_str(r#"{"error":{"kind":"unknown_session_id"}}"#)
+            .expect("a response decodes");
+    assert!(matches!(not_a_string, Errorable::Ok(_)));
+    for value in [
+        Errorable::Ok(StopBoxResponse::default()),
+        Errorable::Ok(StopBoxResponse {
+            exit_code: Some(0),
+            signal: None,
+            already_exited: true,
+        }),
+        Errorable::Err {
+            error: "refused".to_string(),
+        },
+    ] {
+        let wire = serde_json_lenient::to_string(&value).expect("encodes");
+        let read: Errorable<StopBoxResponse> =
+            serde_json_lenient::from_str(&wire).expect("decodes");
+        assert_eq!(read, value);
+    }
+    let fault = Errorable::Ok(boxes::wire::request::BoxStep::Fault {
+        error: boxes::wire::errors::WireError::UnknownSessionId,
+    });
+    let wire = serde_json_lenient::to_string(&fault).expect("encodes");
+    let read: Errorable<boxes::wire::request::BoxStep> =
+        serde_json_lenient::from_str(&wire).expect("decodes");
+    assert_eq!(read, fault, "a fault step is a response: {wire}");
+    let vec_ok: Errorable<Vec<u32>> = serde_json_lenient::from_str("[1,2]").expect("decodes");
+    assert_eq!(vec_ok, Errorable::Ok(vec![1, 2]));
 }
