@@ -8439,13 +8439,12 @@ pub(crate) async fn activate_box(
     // box, and the VM host daemon is what starts the proxy. A project that
     // does not read here starts nothing: the check below reports it. A box
     // that ends with its run keeps the check first.
-    let sign_in_uses: Vec<String> =
-        project_egress_for(&utf8_path, options.entry.as_deref(), args.network)
-            .map(|egress| egress.uses)
-            .unwrap_or_default()
-            .into_iter()
-            .chain(selected_loadout_uses(&early_selected))
-            .collect();
+    let sign_in_uses: Vec<String> = project_egress(&utf8_path, options.entry.as_deref())
+        .map(|egress| egress.uses)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(selected_loadout_uses(&early_selected))
+        .collect();
     if daemon_starts_before_project_check(
         daemon_host_kind(global),
         run.is_some(),
