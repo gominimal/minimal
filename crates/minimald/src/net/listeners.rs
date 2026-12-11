@@ -515,14 +515,14 @@ pub(crate) async fn host_row_standing(
 pub(crate) async fn build_row_standing(
     control: &ControlChannel,
     task_address: Ipv4Addr,
-    session_id: boxes::BoxId,
+    box_id: boxes::BoxId,
 ) -> Option<bool> {
     row_standing_read(
         control,
         minimald_rpc::RowStandingRequest {
             switch_address: task_address,
             box_id: None,
-            build_row_of: Some(session_id),
+            build_row_of: Some(box_id),
         },
     )
     .await

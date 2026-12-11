@@ -9842,7 +9842,7 @@ pub(crate) fn dynamic_ingress_box_req(
         .policy
         .ingress
         .as_mut()
-        .expect("own_ip_session_req always declares an ingress policy");
+        .expect("own_ip_box_req always declares an ingress policy");
     ingress.port_mappings.clear();
     ingress.dynamic_ingress = mode;
     ingress.dynamic_allowed_range = range;
@@ -9903,7 +9903,7 @@ fn declared_and_dynamic_ingress_box_req(
         .policy
         .ingress
         .as_mut()
-        .expect("own_ip_session_req always declares an ingress policy");
+        .expect("own_ip_box_req always declares an ingress policy");
     ingress.port_mappings = vec![boxes::PortMapping {
         external_port: 3000,
         internal_port: 3000,

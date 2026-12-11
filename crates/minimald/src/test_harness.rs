@@ -892,7 +892,7 @@ pub async fn finalize_configured_box(client: &mut TestClient, id: BoxId) {
     {
         minimald_rpc::Errorable::Ok(_) => {}
         minimald_rpc::Errorable::Err { error } => {
-            panic!("FinalizeSession failed in create_configured_session: {error}");
+            panic!("FinalizeSession failed in create_configured_box: {error}");
         }
     }
 }

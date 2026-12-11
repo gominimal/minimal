@@ -878,7 +878,7 @@ impl BoxManagerHandle {
     /// measured: the daemon log names the box and the error, and no figure
     /// stands in for it.
     async fn box_disk_bytes(&self, record: &boxes::Record) -> Option<u64> {
-        let box_id = record.box_id.unwrap_or(record.id);
+        let registered_box_id = record.box_id.unwrap_or(record.id);
         let (send, recv) = Responder::channel();
         // A send error means the manager is gone: the recv fails as well.
         let _ = self
@@ -906,7 +906,7 @@ impl BoxManagerHandle {
             Ok(bytes) => Some(bytes),
             Err(error) => {
                 tracing::warn!(
-                    box_id = %box_id,
+                    box_id = %registered_box_id,
                     session_id = %record.id,
                     %error,
                     "box disk: the disk the box holds cannot be measured; it has no figure"
@@ -1252,7 +1252,7 @@ impl BoxManagerHandle {
         older_than: std::time::Duration,
         now: std::time::SystemTime,
     ) -> bool {
-        let box_id = record.box_id.unwrap_or(record.id);
+        let registered_box_id = record.box_id.unwrap_or(record.id);
         let events = match self.box_events(record.id).await {
             Ok(mut reader) => reader.read_new(),
             Err(error) => Err(error),
@@ -1261,7 +1261,7 @@ impl BoxManagerHandle {
             Ok(events) => events,
             Err(error) => {
                 tracing::info!(
-                    box_id = %box_id,
+                    box_id = %registered_box_id,
                     session_id = %record.id,
                     %error,
                     "prune: the box's events cannot be read; the age selector skips it"
@@ -1273,7 +1273,7 @@ impl BoxManagerHandle {
             Some(ended) => now.duration_since(ended).is_ok_and(|age| age >= older_than),
             None => {
                 tracing::info!(
-                    box_id = %box_id,
+                    box_id = %registered_box_id,
                     session_id = %record.id,
                     "prune: the box has no exited event; the age selector skips it"
                 );
@@ -5618,15 +5618,15 @@ impl BoxManager {
             };
             (handle, created_name)
         };
-        let session_id = *handle.id();
-        let box_id = session_id;
+        let box_id = *handle.id();
+        let registered_box_id = box_id;
         let parent_field = parent.map_or_else(|| "none".to_string(), |p: BoxId| p.to_string());
         let span = tracing::Span::current();
-        span.record("box_id", tracing::field::display(box_id));
+        span.record("box_id", tracing::field::display(registered_box_id));
         span.record("parent", parent_field.as_str());
         tracing::info!(
-            session_id = %session_id,
-            box_id = %box_id,
+            session_id = %box_id,
+            box_id = %registered_box_id,
             box_type = %box_type,
             parent = %parent_field,
             project_root = ?project_root.as_ref().map(paths::HostAbsPath::as_str),
@@ -5646,7 +5646,7 @@ impl BoxManager {
         };
         if let Err(e) = write_box_event(&object, BoxEventType::Created, EventData::new()) {
             tracing::warn!(
-                session_id = %session_id,
+                session_id = %box_id,
                 error = %e,
                 "could not write the box's created event; deleting the record"
             );
@@ -5662,7 +5662,7 @@ impl BoxManager {
             match stored {
                 Ok(path) => {
                     tracing::info!(
-                        session_id = %session_id,
+                        session_id = %box_id,
                         spec_bytes = bytes.len(),
                         spec_path = %path.as_str(),
                         lifecycle_hooks = ?stored_hooks,
@@ -5673,7 +5673,7 @@ impl BoxManager {
                     // created.
                     for section in &unenforced {
                         tracing::warn!(
-                            session_id = %session_id,
+                            session_id = %box_id,
                             section = ?section,
                             "the box spec carries a section this daemon does not \
                              enforce; the box is created without it"
@@ -5682,7 +5682,7 @@ impl BoxManager {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        session_id = %session_id,
+                        session_id = %box_id,
                         error = %e,
                         "could not store the box spec; deleting the record"
                     );
@@ -5690,7 +5690,7 @@ impl BoxManager {
                         && del_err.kind() != NotFound
                     {
                         tracing::warn!(
-                            session_id = %session_id,
+                            session_id = %box_id,
                             error = %del_err,
                             "failed to delete the session record after the spec \
                              was not stored; it will linger until it is deleted explicitly",
@@ -5705,8 +5705,8 @@ impl BoxManager {
         seed.creator = creator;
         match BoxActor::run(seed).await {
             Ok(box_handle) => {
-                self.running.insert(session_id, box_handle);
-                Ok((session_id, host_ip_fact, created_name))
+                self.running.insert(box_id, box_handle);
+                Ok((box_id, host_ip_fact, created_name))
             }
             // The actor never started, so no one else will delete the
             // record. Best-effort: the spawn error is what the client needs
@@ -5717,7 +5717,7 @@ impl BoxManager {
                     && del_err.kind() != NotFound
                 {
                     tracing::warn!(
-                        session_id = %session_id,
+                        session_id = %box_id,
                         error = %del_err,
                         "failed to delete the session record after a create \
                          failure; it will linger until it is deleted explicitly",

@@ -346,7 +346,8 @@ pub(crate) fn injection_leaf(
     }
 }
 
-/// Builds the command that runs `injection` in the box `box_id`, placed in
+/// Builds the command that runs `injection` in the box `registered_box_id`,
+/// placed in
 /// the box's classifier leaf `leaf`. Every process the daemon injects into a
 /// box takes this path, an exec and a lifecycle hook alike, so none of them
 /// runs in the daemon's own leaf (NET-079). `host_ip_enforced` says whether
@@ -359,7 +360,7 @@ pub(crate) fn injection_leaf(
 /// The injection's own errors; see [`crate::nsenter::Injection::command`].
 pub(crate) fn placed_injection_command(
     injection: crate::nsenter::Injection,
-    box_id: &str,
+    registered_box_id: &str,
     leaf: Option<&sandbox::config::ClassifierLeaf>,
     host_ip_enforced: bool,
     cohort: &'static std::sync::Mutex<crate::net::classifier::CohortQuic443>,
@@ -369,8 +370,8 @@ pub(crate) fn placed_injection_command(
     // happen from (see [`Injection::with_classifier_leaf`]). BEP-018:
     // while the `host_ip` cohort blocks UDP 443, the cohort's blocked
     // leaf instead, so an exec or a hook cannot escape the block.
-    let box_id = box_id.to_string();
-    let (joined_leaf, adopt) = injection_leaf(&box_id, leaf.cloned(), cohort);
+    let registered_box_id = registered_box_id.to_string();
+    let (joined_leaf, adopt) = injection_leaf(&registered_box_id, leaf.cloned(), cohort);
     let injection = match joined_leaf {
         Some(leaf) => injection.with_classifier_leaf(leaf),
         None => injection,
@@ -387,7 +388,7 @@ pub(crate) fn placed_injection_command(
     let own = leaf
         .filter(|_| host_ip_enforced)
         .map(|leaf| leaf.dir().to_path_buf());
-    let session_id = box_id.clone();
+    let box_id = registered_box_id.clone();
     if let Some(own) = own
         && let Err(error) = report_spawned_pid(&mut command, move |pid| {
             // Pinned first: the shim can exit and its pid be reused
@@ -418,7 +419,7 @@ pub(crate) fn placed_injection_command(
             // forked before it went is still moved.
             let joined = joined || !alive();
             if let Err(refused) =
-                settle_injection(&box_id, pid, adopt, joined, &own, cohort, &moves)
+                settle_injection(&registered_box_id, pid, adopt, joined, &own, cohort, &moves)
             {
                 match &shim {
                     Some(shim) => kill_pinned(shim),
@@ -427,7 +428,7 @@ pub(crate) fn placed_injection_command(
                 }
                 let stopped = stop_stranded(&refused.stranded, &own, &moves);
                 tracing::warn!(
-                    box_id,
+                    box_id = registered_box_id,
                     shim_pid = pid,
                     pid = refused.pid,
                     error = %refused.error,
@@ -439,7 +440,7 @@ pub(crate) fn placed_injection_command(
         })
     {
         tracing::warn!(
-            %session_id,
+            session_id = %box_id,
             %error,
             "cannot check a process injected under the host-address cohort's UDP 443 \
              block after it joins its leaf; it can escape the block or stay blocked \

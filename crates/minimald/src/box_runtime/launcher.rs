@@ -1463,7 +1463,7 @@ impl BoxLauncher for SandboxLauncher {
     async fn launch(
         self,
         guest: bool,
-        session_id: boxes::BoxId,
+        box_id: boxes::BoxId,
         name: String,
         username: String,
         paths: BoxPaths,
@@ -1510,14 +1510,14 @@ impl BoxLauncher for SandboxLauncher {
         // composes nothing, and a VM restarted since. Idempotent.
         if guest && !self.system_cas.is_empty() {
             let system_cas = self.system_cas;
-            let box_id = session_id.to_string();
+            let registered_box_id = box_id.to_string();
             if let Err(error) = crate::traced::spawn_blocking(move || {
-                super::add_system_cas(&box_id, &system_cas);
+                super::add_system_cas(&registered_box_id, &system_cas);
             })
             .await
             {
                 tracing::warn!(
-                    box_id = %session_id,
+                    box_id = %box_id,
                     %error,
                     "could not add the box's trusted CAs to the VM's trust store"
                 );
@@ -1649,7 +1649,7 @@ impl BoxLauncher for SandboxLauncher {
                 &classifier_root,
                 mountinfo.as_deref(),
                 guest,
-                &session_id,
+                &box_id,
                 &box_name,
                 classifier_verdict,
                 decision.can_decide_per_box(),
@@ -1953,7 +1953,7 @@ impl BoxLauncher for SandboxLauncher {
             // the launch future's layout overruns rustc's query depth (128).
             let mut env_args =
                 crate::env::EnvArgs::new(name, paths.working, paths.home, state_base, session)
-                    .with_session_id(session_id)
+                    .with_session_id(box_id)
                     .with_packages(packages)
                     .with_resolved_env_vars(env_vars)
                     // Box envs source package attrs (env_state_wiring,
@@ -2271,7 +2271,7 @@ impl BoxLauncher for SandboxLauncher {
         // so the launch fails closed: the `Err` drops `process` first, which
         // reaps the box before its program leaves the gate.
         if matches!(network_mode, NetworkMode::HostNet) {
-            require_host_address_box_namespace(session_id, process.get_mut().id())?;
+            require_host_address_box_namespace(box_id, process.get_mut().id())?;
         }
         // A shell's gate opens here. A program's gate stays shut through
         // the attach and goes back with the launch, for the box actor to
@@ -2408,7 +2408,7 @@ impl BoxLauncher for SandboxLauncher {
                     own_address
                         .as_ref()
                         .map(crate::net::provider::OwnAddressReporter::registry),
-                    session_id,
+                    box_id,
                 ))
             }
             _ => None,
