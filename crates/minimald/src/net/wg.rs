@@ -1,25 +1,7 @@
-//! WireGuard mesh peer for authenticated remote PTask-to-PTask access (Unit 4).
+//! WireGuard mesh peer that advertises the local switch subnet and carries packets for remote
+//! switches over an encrypted tunnel. Compiled only under the `networking-wg` feature.
 //!
-//! `minimald` joins a WireGuard mesh as a **subnet-router** peer: it advertises
-//! its local gvproxy switch subnet (see [`super`]) as the AllowedIPs other
-//! peers route to, so a packet for a remote PTask's switch IP is carried over
-//! the encrypted tunnel to the `minimald` that owns that switch and injected
-//! onto it (Tailscale-style subnet-router model, R4.1/R4.2).
-//!
-//! The WireGuard data plane is [`boringtun`] — a pure-Rust implementation, so
-//! no Go/cgo toolchain is pulled into the build (spec Design Considerations).
-//! Every per-peer [`boringtun::noise::Tunn`] is driven by one async pump task
-//! ([`Mesh::start`]) over a single UDP socket: it encrypts outbound IP packets,
-//! decrypts inbound datagrams onto a tunnel sink, completes handshakes, and
-//! keeps a live [status snapshot](MeshHandle::status) for the `GetMeshStatus`
-//! RPC (R4.6).
-//!
-//! The whole module is compiled only under the `networking-wg` feature, so the
-//! default `minimald` build carries no WireGuard code (R4.7).
-//!
-//! Covers R4.1 (subnet-router peer, key generation), R4.2 (remote PTask reach
-//! over the tunnel), R4.5 (auth-failure logging with no topology leak), R4.6
-//! (mesh-status snapshot), and R4.7 (feature-gated).
+//! One pump task ([`start`]) drives every [`boringtun::noise::Tunn`] over a single UDP socket.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -34,28 +16,24 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-/// Largest datagram the pump reads or writes. A WireGuard data packet is the
-/// inner MTU plus the fixed transport overhead; 1500 + 80 covers it.
+/// A WireGuard data packet is the inner MTU plus the transport overhead: 1500 + 80.
 const MAX_DATAGRAM: usize = 1580;
 
-/// How often the pump services per-peer timers (keepalive, rekey, handshake
-/// retransmit). WireGuard's own resolution is one second; a quarter-second tick
-/// keeps handshake latency low without busy-spinning.
+/// How often the pump services per-peer timers. A tick under WireGuard's one-second timer
+/// resolution keeps handshake latency low.
 const TIMER_TICK: Duration = Duration::from_millis(250);
 
-/// Standard WireGuard persistent-keepalive interval (seconds) for a configured
-/// peer, so an established session survives NAT/firewall idle timeouts.
+/// Persistent-keepalive interval in seconds, so a session survives NAT and firewall idle timeouts.
 const PERSISTENT_KEEPALIVE: u16 = 25;
 
-/// Errors produced while configuring or running the WireGuard mesh.
+/// Errors from configuring or running the mesh.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WgError {
     /// A base64 WireGuard key was malformed or not 32 bytes.
     #[error("invalid WireGuard key: {0}")]
     InvalidKey(String),
-    /// A CIDR string (`a.b.c.d/n`) for an advertised subnet or AllowedIPs entry
-    /// could not be parsed.
+    /// A CIDR string could not be parsed.
     #[error("invalid CIDR {value:?}: {reason}")]
     InvalidCidr { value: String, reason: String },
     /// Binding the mesh UDP listener failed.
@@ -67,8 +45,7 @@ pub enum WgError {
     },
 }
 
-/// A 32-byte WireGuard public key, rendered as standard base64 (the format
-/// `wg`/`wg-quick` use, so v1 manual key exchange is copy-paste compatible).
+/// A 32-byte WireGuard public key, rendered as standard base64 as `wg` does.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WgPublicKey([u8; 32]);
 
@@ -118,27 +95,21 @@ impl fmt::Display for WgPublicKey {
     }
 }
 
-// A public key is not a secret, but its Debug is still the opaque base64 rather
-// than 32 raw bytes — keeps logs readable and consistent with Display.
 impl fmt::Debug for WgPublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "WgPublicKey({})", self.to_base64())
     }
 }
 
-/// A WireGuard private key plus its derived public key.
-///
-/// The [`StaticSecret`] is never logged, serialized through [`Debug`], or
-/// exposed; only [`public`](Self::public) and an explicit
-/// [`private_base64`](Self::private_base64) (for persisting a generated key to
-/// a config the operator controls) leave the type.
+/// A WireGuard private key plus its derived public key. The secret leaves the type only
+/// through [`private_base64`](Self::private_base64).
 pub struct Keypair {
     secret: StaticSecret,
     public: WgPublicKey,
 }
 
 impl Keypair {
-    /// Generates a fresh keypair from the OS CSPRNG (R4.1 key generation).
+    /// Generates a fresh keypair from the OS CSPRNG.
     #[must_use]
     pub fn generate() -> Self {
         let secret = StaticSecret::random_from_rng(rand_core::OsRng);
@@ -146,8 +117,7 @@ impl Keypair {
         Self { secret, public }
     }
 
-    /// Rebuilds a keypair from a base64-encoded private key (manual v1 key
-    /// exchange / config load).
+    /// Rebuilds a keypair from a base64-encoded private key.
     ///
     /// # Errors
     ///
@@ -164,24 +134,20 @@ impl Keypair {
         Ok(Self { secret, public })
     }
 
-    /// This node's public key, the identity peers reference and the mesh-status
-    /// RPC reports.
+    /// This node's public key.
     #[must_use]
     pub fn public(&self) -> WgPublicKey {
         self.public
     }
 
-    /// The base64 private key, for persisting a freshly [generated](Self::generate)
-    /// key into operator-owned config. Never logged by this module.
+    /// The base64 private key.
     #[must_use]
     pub fn private_base64(&self) -> String {
         base64::engine::general_purpose::STANDARD.encode(self.secret.to_bytes())
     }
 }
 
-/// An IPv4 CIDR (`addr/prefix`) used for advertised subnets and per-peer
-/// AllowedIPs. A `/32` names a single host; the mesh is IPv4-only (spec
-/// non-goal: IPv6 within the switch).
+/// An IPv4 CIDR (`addr/prefix`) for advertised subnets and per-peer AllowedIPs. The mesh is IPv4-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ipv4Cidr {
     addr: Ipv4Addr,
@@ -212,7 +178,7 @@ impl Ipv4Cidr {
         }
     }
 
-    /// Whether `ip` falls within this CIDR — the AllowedIPs routing test.
+    /// Whether `ip` falls within this CIDR.
     #[must_use]
     pub fn contains(self, ip: Ipv4Addr) -> bool {
         u32::from(ip) & self.mask() == u32::from(self.addr) & self.mask()
@@ -244,20 +210,16 @@ impl FromStr for Ipv4Cidr {
     }
 }
 
-/// A configured mesh peer (R4.1 — manual key exchange in v1).
+/// A configured mesh peer.
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
-    /// Human-readable peer name, reported in mesh status. Never sent over the
-    /// wire and never revealed to an unauthenticated caller (R4.5).
+    /// Reported in mesh status. Never sent over the wire or revealed to an unauthenticated caller.
     pub name: String,
     /// The peer's WireGuard public key.
     pub public_key: WgPublicKey,
-    /// The peer's UDP endpoint, if known. A peer with no endpoint can only be
-    /// reached after it initiates (roaming initiator).
+    /// A peer with no endpoint can only be reached after it initiates.
     pub endpoint: Option<SocketAddr>,
-    /// Subnets this peer routes for — its advertised switch subnet (and/or a
-    /// `/32` for the peer itself). Outbound packets are routed to the peer
-    /// whose AllowedIPs contain the destination.
+    /// Outbound packets go to the peer whose AllowedIPs contain the destination.
     pub allowed_ips: Vec<Ipv4Cidr>,
 }
 
@@ -267,15 +229,14 @@ pub struct MeshConfig {
     pub keypair: Keypair,
     /// UDP port the mesh listens on for WireGuard traffic.
     pub listen_port: u16,
-    /// Subnets this node advertises to the mesh — typically its gvproxy switch
-    /// subnet (R4.1 subnet-router advertisement).
+    /// Subnets this node advertises, typically its gvproxy switch subnet.
     pub advertised_subnets: Vec<Ipv4Cidr>,
     /// The configured peers.
     pub peers: Vec<PeerConfig>,
 }
 
 impl MeshConfig {
-    /// Builds a config for a fresh node with a newly generated keypair.
+    /// Builds a config with a newly generated keypair.
     #[must_use]
     pub fn generate(listen_port: u16, advertised_subnets: Vec<Ipv4Cidr>) -> Self {
         Self {
@@ -287,20 +248,17 @@ impl MeshConfig {
     }
 }
 
-/// A point-in-time view of one peer for the mesh-status RPC.
+/// A point-in-time view of one peer.
 #[derive(Debug, Clone)]
 pub struct PeerSnapshot {
     pub name: String,
     pub public_key: WgPublicKey,
     pub endpoint: Option<SocketAddr>,
-    /// Seconds since the last completed handshake, or `None` if no handshake
-    /// has completed yet.
+    /// Seconds since the last completed handshake, or `None` if none has completed.
     pub last_handshake_secs: Option<u64>,
 }
 
-/// A handle to a running mesh: read [status](Self::peers), [inject outbound
-/// packets](Self::send_outbound), and keep the pump alive (dropping the handle
-/// aborts the pump).
+/// A handle to a running mesh. Dropping it aborts the pump.
 #[derive(Debug)]
 pub struct MeshHandle {
     own_public_key: WgPublicKey,
@@ -311,7 +269,7 @@ pub struct MeshHandle {
 }
 
 impl MeshHandle {
-    /// This node's public key (the identity reported as `own_public_key`).
+    /// This node's public key.
     #[must_use]
     pub fn own_public_key(&self) -> WgPublicKey {
         self.own_public_key
@@ -323,24 +281,19 @@ impl MeshHandle {
         &self.advertised_subnets
     }
 
-    /// The current per-peer status (name, key, endpoint, last handshake).
+    /// The current per-peer status.
     #[must_use]
     pub fn peers(&self) -> Vec<PeerSnapshot> {
         self.status.borrow().clone()
     }
 
-    /// Whether the pump task is still running. The pump `break`s out of its
-    /// loop on a fatal socket error, after which the watch snapshot is frozen
-    /// and stale; callers (e.g. `GetMeshStatus`) use this to report the mesh as
-    /// no longer configured rather than serving dead peer state.
+    /// Whether the pump task is still running. After a fatal socket error the pump exits and the snapshot is stale.
     #[must_use]
     pub fn is_alive(&self) -> bool {
         !self.pump.is_finished()
     }
 
-    /// Queues an outbound IPv4 packet for encryption and routing to the peer
-    /// whose AllowedIPs contain its destination. A packet with no matching peer
-    /// is dropped by the pump.
+    /// Queues an outbound IPv4 packet for the peer whose AllowedIPs contain its destination.
     ///
     /// # Errors
     ///
@@ -360,16 +313,13 @@ impl Drop for MeshHandle {
 struct PeerRuntime {
     cfg: PeerConfig,
     tunn: Tunn,
-    /// The endpoint we last heard from / send to. Learned from the source of an
-    /// inbound datagram when the config carried none.
+    /// Learned from the source of an inbound datagram when the config carried none.
     endpoint: Option<SocketAddr>,
-    /// Whether a handshake has completed, so the transition is logged once.
+    /// Set once a handshake completes, so it is logged once.
     handshook: bool,
 }
 
-/// Starts the mesh: binds the UDP socket, builds a [`Tunn`] per peer, and
-/// spawns the pump task. Decrypted inbound IP packets are delivered to
-/// `tunnel_sink`; outbound packets are injected via [`MeshHandle::send_outbound`].
+/// Starts the mesh and delivers decrypted inbound IP packets to `tunnel_sink`.
 ///
 /// # Errors
 ///
@@ -388,12 +338,8 @@ pub async fn start(
     Ok(build_handle(config, Arc::new(socket), tunnel_sink))
 }
 
-/// Starts the mesh on a UDP socket that was already bound by the caller.
-///
-/// Used when the socket must be created inside a specific network namespace —
-/// the two-namespace UC7 integration test binds in each namespace (via `setns`)
-/// before handing the socket here. The socket is switched to non-blocking and
-/// adopted by the tokio reactor.
+/// Starts the mesh on a UDP socket the caller already bound, for a socket created inside a
+/// specific network namespace. The socket is switched to non-blocking.
 ///
 /// # Errors
 ///
@@ -414,8 +360,6 @@ pub fn start_with_socket(
     Ok(build_handle(config, Arc::new(socket), tunnel_sink))
 }
 
-/// Builds the peer runtimes, channels, and status watch, then spawns the pump.
-/// Shared by [`start`] and [`start_with_socket`].
 fn build_handle(
     config: MeshConfig,
     socket: Arc<UdpSocket>,
@@ -426,8 +370,7 @@ fn build_handle(
     let own_public_key = config.keypair.public();
     let advertised_subnets = config.advertised_subnets.clone();
 
-    // Build a Tunn per peer. The local index base must be unique per peer; a
-    // simple incrementing counter suffices (boringtun shifts it internally).
+    // The local index base must be unique per peer. boringtun shifts it internally.
     let peers: Vec<PeerRuntime> = config
         .peers
         .into_iter()
@@ -491,8 +434,6 @@ fn initial_snapshot(peers: &[PeerRuntime]) -> Vec<PeerSnapshot> {
         .collect()
 }
 
-/// The async pump: one task owns every [`Tunn`] and the single UDP socket, so
-/// no `Tunn` is shared across tasks (it is `!Sync`-friendly this way).
 async fn pump(
     socket: Arc<UdpSocket>,
     local_addr: Option<SocketAddr>,
@@ -501,8 +442,7 @@ async fn pump(
     tunnel_sink: mpsc::Sender<Vec<u8>>,
     status_tx: watch::Sender<Vec<PeerSnapshot>>,
 ) {
-    // Kick off a handshake with every peer that has a known endpoint, so the
-    // tunnel is warm before the first packet (R4.1 mesh join).
+    // Warm the tunnel before the first packet.
     let mut buf = vec![0u8; MAX_DATAGRAM];
     for peer in &mut peers {
         if let Some(endpoint) = peer.endpoint
@@ -519,7 +459,6 @@ async fn pump(
 
     loop {
         tokio::select! {
-            // Inbound encrypted datagrams from peers.
             r = socket.recv_from(&mut recv_buf) => {
                 match r {
                     Ok((n, src)) => {
@@ -533,14 +472,12 @@ async fn pump(
                     }
                 }
             }
-            // Outbound plaintext IP packets to encrypt and route.
             pkt = outbound_rx.recv() => {
                 match pkt {
                     Some(packet) => handle_outbound(&socket, &mut peers, &packet, local_addr).await,
                     None => break, // handle dropped
                 }
             }
-            // Periodic per-peer timer servicing (keepalive, rekey, retransmit).
             _ = ticker.tick() => {
                 service_timers(&socket, &mut peers).await;
                 publish_status(&mut peers, &status_tx);
@@ -549,9 +486,6 @@ async fn pump(
     }
 }
 
-/// Routes one inbound datagram to its peer, drives `decapsulate` until the
-/// network-write queue drains, and forwards any decrypted IP packet to the
-/// tunnel sink.
 async fn handle_inbound(
     socket: &UdpSocket,
     peers: &mut [PeerRuntime],
@@ -559,24 +493,14 @@ async fn handle_inbound(
     datagram: &[u8],
     tunnel_sink: &mpsc::Sender<Vec<u8>>,
 ) {
-    // Try each candidate peer in priority order until one authenticates the
-    // datagram. boringtun returns `TunnResult::Err` when the datagram does not
-    // belong to a peer's session, so a clean `Err` on the first `decapsulate`
-    // is the signal to move to the next candidate; any other result means this
-    // peer owns the datagram and we drive it to completion. Probing this way —
-    // exact endpoint match first, then every endpoint-less peer — lets a
-    // roaming peer (new source address) and any of several endpoint-less peers
-    // still be matched, instead of stopping at the single first candidate. Each
-    // datagram is decapsulated exactly once for the owning peer (the prior
-    // `Err` probes leave no lasting session state and never consume it).
+    // boringtun returns `TunnResult::Err` from the first `decapsulate` when the datagram does
+    // not belong to the peer's session, and the failed probe leaves no session state. Any other
+    // result means this peer owns the datagram.
     let mut buf = vec![0u8; MAX_DATAGRAM];
     for idx in route_candidates(peers, src) {
         let mut result = peers[idx]
             .tunn
             .decapsulate(Some(src.ip()), datagram, &mut buf);
-        // The first probe of a non-owning peer returns `Err`: skip to the next
-        // candidate. (A decode error on the *owning* peer is handled in the
-        // drain loop below, where it is logged against the authenticated peer.)
         if matches!(result, TunnResult::Err(_)) {
             continue;
         }
@@ -584,19 +508,15 @@ async fn handle_inbound(
             match result {
                 TunnResult::Done => break,
                 TunnResult::Err(e) => {
-                    // An authenticated peer's decode error: log the peer name (it
-                    // is already authenticated, so this leaks nothing new) and
-                    // the error kind, but no addresses (R4.5).
+                    // The peer is authenticated, so its name leaks nothing. No addresses are logged.
                     tracing::warn!(peer = %peers[idx].cfg.name, error = ?e, "WireGuard decapsulation error");
                     break;
                 }
                 TunnResult::WriteToNetwork(packet) => {
                     let out = packet.to_vec();
-                    // Learn/refresh the peer endpoint from where this arrived.
                     peers[idx].endpoint = Some(src);
                     let _ = socket.send_to(&out, src).await;
-                    // Per boringtun: repeat decapsulate with an empty datagram
-                    // until Done to flush any further queued network writes.
+                    // boringtun requires repeating decapsulate with an empty datagram until Done.
                     result = peers[idx].tunn.decapsulate(None, &[], &mut buf);
                 }
                 TunnResult::WriteToTunnelV4(packet, _src_ip) => {
@@ -604,21 +524,17 @@ async fn handle_inbound(
                     let _ = tunnel_sink.send(pkt).await;
                     break;
                 }
-                TunnResult::WriteToTunnelV6(_, _) => break, // IPv4-only mesh (spec non-goal)
+                TunnResult::WriteToTunnelV6(_, _) => break, // IPv4-only mesh
             }
         }
         return;
     }
-    // No candidate authenticated this datagram. Log the bare source only —
-    // never a switch IP or PTask name (R4.5: no topology in auth failures).
+    // Log the bare source only, so an auth failure leaks no topology.
     tracing::warn!(remote = %src, "WireGuard datagram from unrecognised source dropped");
 }
 
-/// The ordered list of peer indices to try for an inbound datagram: the exact
-/// endpoint match first (cheapest, the common case), then every endpoint-less
-/// peer (each a possible roaming initiator whose endpoint was not
-/// preconfigured). With v1 manual config and known endpoints the first entry
-/// almost always authenticates.
+/// Peer indices to try for an inbound datagram: the exact endpoint match, then every
+/// endpoint-less peer, any of which may be a roaming initiator.
 fn route_candidates(peers: &[PeerRuntime], src: SocketAddr) -> Vec<usize> {
     let mut candidates: Vec<usize> = Vec::new();
     if let Some(i) = peers.iter().position(|p| p.endpoint == Some(src)) {
@@ -632,8 +548,6 @@ fn route_candidates(peers: &[PeerRuntime], src: SocketAddr) -> Vec<usize> {
     candidates
 }
 
-/// Encrypts one outbound IP packet and sends it to the peer whose AllowedIPs
-/// contain the destination address (subnet-router routing, R4.2).
 async fn handle_outbound(
     socket: &UdpSocket,
     peers: &mut [PeerRuntime],
@@ -654,8 +568,7 @@ async fn handle_outbound(
         tracing::debug!(peer = %peers[idx].cfg.name, "peer endpoint unknown; cannot send yet");
         return;
     };
-    // Don't loop a packet back to ourselves if a misconfig points a peer at our
-    // own listener.
+    // A misconfigured peer may point at our own listener.
     if local_addr == Some(endpoint) {
         return;
     }
@@ -674,8 +587,6 @@ async fn handle_outbound(
     }
 }
 
-/// Services every peer's WireGuard timers, sending any keepalive/handshake the
-/// timer state machine produces.
 async fn service_timers(socket: &UdpSocket, peers: &mut [PeerRuntime]) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
     for peer in peers.iter_mut() {
@@ -688,8 +599,7 @@ async fn service_timers(socket: &UdpSocket, peers: &mut [PeerRuntime]) {
     }
 }
 
-/// Rebuilds the status snapshot from live `Tunn` stats and publishes it,
-/// logging the first completed handshake per peer (R4.1 peer-change events).
+/// Publishes a status snapshot and logs each peer's first completed handshake.
 fn publish_status(peers: &mut [PeerRuntime], status_tx: &watch::Sender<Vec<PeerSnapshot>>) {
     let snapshots = peers
         .iter_mut()
@@ -717,8 +627,7 @@ fn publish_status(peers: &mut [PeerRuntime], status_tx: &watch::Sender<Vec<PeerS
     let _ = status_tx.send(snapshots);
 }
 
-/// Builds the wire-level [`minimald_rpc::MeshStatus`] from a running mesh handle
-/// (or the disabled status when there is no mesh).
+/// Builds the [`minimald_rpc::MeshStatus`] for a mesh, or the unconfigured status for `None`.
 #[must_use]
 pub fn status_response(mesh: Option<&MeshHandle>) -> minimald_rpc::MeshStatus {
     let Some(mesh) = mesh else {
@@ -746,9 +655,7 @@ pub fn status_response(mesh: Option<&MeshHandle>) -> minimald_rpc::MeshStatus {
     )
 }
 
-/// Builds a minimal, valid IPv4 packet with a UDP-ish payload for routing the
-/// destination address through `dst_address`. Used by the data-plane tests and
-/// by callers that need a probe packet; the payload is opaque to WireGuard.
+/// Builds a minimal valid IPv4 packet carrying `payload`, for tests and probes.
 #[must_use]
 pub fn ipv4_test_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     let total_len = 20 + payload.len();
@@ -823,17 +730,8 @@ mod tests {
         assert!(s.peers.is_empty());
     }
 
-    /// Brings up two meshes on loopback, each advertising a `/32` for a fake
-    /// switch host and pointing at the other, then drives a real WireGuard
-    /// handshake and relays one IP packet A→B through the encrypted tunnel.
-    ///
-    /// This exercises the full data plane this module owns — key exchange,
-    /// handshake, AllowedIPs routing, encapsulate/decapsulate — over real UDP,
-    /// and is the runnable counterpart to the `#[ignore]` two-namespace UC7
-    /// integration test.
     #[tokio::test]
     async fn two_meshes_handshake_and_relay_a_packet() {
-        // Fake "switch" hosts each mesh advertises and routes for.
         let a_switch = Ipv4Addr::new(100, 64, 0, 2);
         let b_switch = Ipv4Addr::new(100, 65, 0, 2);
 
@@ -842,9 +740,7 @@ mod tests {
         let a_pub = a_kp.public();
         let b_pub = b_kp.public();
 
-        // Pre-bind two ephemeral loopback sockets so the test never collides with
-        // an occupied port or a parallel run; each peer needs the other's bound
-        // address up front, which `start_with_socket` lets us supply.
+        // Pre-bound ephemeral sockets avoid port collisions, and each peer needs the other's address up front.
         let a_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let b_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let a_port = a_sock.local_addr().unwrap().port();
@@ -879,7 +775,6 @@ mod tests {
         let a = start_with_socket(a_cfg, a_sock, a_sink_tx).unwrap();
         let b = start_with_socket(b_cfg, b_sock, b_sink_tx).unwrap();
 
-        // Wait for the handshake to complete (status reports a last-handshake).
         let handshook = timeout(Duration::from_secs(5), async {
             loop {
                 if a.peers().iter().any(|p| p.last_handshake_secs.is_some())
@@ -893,8 +788,6 @@ mod tests {
         .await;
         assert!(handshook.is_ok(), "mesh handshake did not complete in time");
 
-        // Send an IP packet from A destined to B's advertised switch host; it
-        // must arrive, decrypted, on B's tunnel sink.
         let payload = b"uc7-remote-ptask";
         let packet = ipv4_test_packet(a_switch, b_switch, payload);
         a.send_outbound(packet.clone()).unwrap();
@@ -908,10 +801,8 @@ mod tests {
             "decrypted packet must match what was sent"
         );
 
-        // Nothing should have leaked onto A's own sink.
         assert!(a_sink_rx.try_recv().is_err());
 
-        // Status reflects the established peer.
         let status = status_response(Some(&a));
         assert!(status.configured);
         assert_eq!(

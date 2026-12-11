@@ -1,49 +1,13 @@
-//! The box-zone answerer: the always-on loopback DNS server that answers
-//! `*.min.internal` for the host OS (design §7.1, NET-009).
+//! The box-zone answerer: a loopback DNS server that answers `*.min.internal` for the host OS.
 //!
-//! The hostname proxy ([`super::proxy`]) routes by `Host:` header; this is
-//! the other half of resolution — the DNS reply the host's own resolver gets
-//! when a process looks a box name up, no proxy variable involved. On a
-//! native host the zone is answered by the machine's *one* answerer:
-//! the root-installed `minzoned` service the manager holds
-//! when the host is hooked, and until then the interim this daemon itself
-//! hosts. The acquisition below decides which — publish-or-host, never both
-//! — over the machine-global channel (`acquire`), the same machine contract
-//! the VM host daemon's answerer (`minvmd`) keeps; a daemon running inside a
-//! microVM starts no answerer at all, and this module is the *native*
-//! deployment's half of the same semantics. The semantics are not
-//! per-deployment either way: they live in the shared decision
-//! ([`boxes::core::zone_answer`]), and what this module owns is the DNS
-//! wire — decoding a query, encoding the reply the decision's verdict
-//! names, and the SOA its negatives cite — plus the channel wire its rows
-//! publish over.
+//! This module owns the DNS wire (decoding a query, encoding the reply that the shared decision in
+//! [`boxes::core::zone_answer`] names, and the SOA its negatives cite) and the acquisition that
+//! publishes zone rows over the machine-global channel or hosts the answerer itself.
 //!
-//! Answer semantics, all decided by the shared core, and all gated on the
-//! lookup originating on this machine (NET-006 — the zone leaves the machine
-//! with *nothing*, not even a refusal, which would tell a scanner a DNS
-//! server is here):
-//!
-//! | Lookup | Reply |
-//! |---|---|
-//! | A, held with a host-answerable address | that address |
-//! | A, held without one (a box's switch lease) | NODATA |
-//! | any other type, held name | NODATA |
-//! | anything, name nothing holds | NXDOMAIN |
-//! | a name outside the box zone | NXDOMAIN, citing the root-owned SOA |
-//! | anything but a standard query | NOTIMP |
-//!
-//! Every in-zone negative — NODATA and NXDOMAIN — carries the zone's SOA in
-//! the authority section with a 15 s `minimum` (RFC 2308), so the host resolver
-//! can cache it: an uncacheable negative stalls every lookup on a
-//! macOS host, not only the zone's. Every record the answerer emits, those
-//! answers and that SOA, holds a TTL of at most 15 s. An
-//! out-of-zone NXDOMAIN cites the root-owned SOA instead
-//! ([`super::dns_gate::out_of_zone_soa_record`]), which has a 15 s minimum
-//! too: the zone's SOA never covers someone else's namespace.
-//!
-//! Nothing here issues certificates or writes audit records, and the records
-//! it can ever emit are A answers, the zone's own SOA and the root-owned SOA (NET-007: see
-//! [`super::dns::HostnameRegistry::zone_table`] for the state-dump half).
+//! Every in-zone negative carries the zone's SOA with a 15 s `minimum` (RFC 2308) so the host
+//! resolver can cache it. An uncacheable negative stalls every lookup on a macOS host. Every
+//! record the answerer emits has a TTL of at most 15 s. An out-of-zone NXDOMAIN cites the
+//! root-owned SOA ([`super::dns_gate::out_of_zone_soa_record`]) instead.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -65,29 +29,17 @@ use super::SwitchSubnet;
 use super::dns::{HOSTNAME_SUFFIX, HostnameRegistry, ZoneEntry};
 use super::proxy::BindFailure;
 
-/// Port the box-zone answerer listens on, above the hostname proxy on
-/// `:7654`. Non-privileged by design — the
-/// resolver hook that routes the zone here names it with a `port` directive
-/// (design §7.1), and an unprivileged daemon must still be able to bind it.
+/// Port the box-zone answerer listens on. It is unprivileged, so a non-root daemon can bind it.
 pub const ANSWERER_PORT: u16 = 7656;
 
-/// The `component` field every answerer log line carries, matching the
-/// proxies' `dns-proxy` convention.
 pub(crate) const COMPONENT: &str = "zone-answerer";
 
-/// Largest datagram the answerer reads: a DNS query fits far below this
-/// (queries are tens of bytes), and a larger datagram is dropped rather than
-/// buffered unbounded.
+/// Receive buffer size. A DNS query is tens of bytes.
 const MAX_DATAGRAM: usize = 4096;
 
-/// The box-zone lookup the answerer performs for each in-zone query, factored
-/// like [`super::proxy::HostRoute`] so the answering core is decoupled from
-/// how the table is shared (the sessions manager owns the live registry) and
-/// testable against a bare registry.
+/// The box-zone lookup the answerer performs for each in-zone query.
 pub trait Zone: Send + Sync + 'static {
-    /// What the box zone holds for a full `<name>.min.internal` name: held
-    /// (with or without a host-answerable A address) or absent — the
-    /// NODATA/NXDOMAIN distinction ([`super::dns::ZoneEntry`]).
+    /// What the zone holds for a full `<name>.min.internal` name.
     fn zone_entry(&self, host: &str, node: &[Ipv4Addr]) -> ZoneEntry;
 }
 
@@ -97,12 +49,9 @@ impl Zone for HostnameRegistry {
     }
 }
 
-// The daemon shares its live registry behind an `RwLock` (the sessions manager
-// mutates it; the answerer only reads it, synchronously, with no `.await`
-// held). Poison recovery matches the routing proxies' read of the same lock:
-// the registry is two HashMaps with no cross-field invariant a panicked writer
-// could half-break, and silently answering `Absent` would NXDOMAIN every live
-// box name forever, with no signal.
+// Poison recovery matches the routing proxies' read of the same lock. The registry has no
+// cross-field invariant a panicked writer could half-break, and answering `Absent` would
+// NXDOMAIN every live box name.
 impl Zone for std::sync::RwLock<HostnameRegistry> {
     fn zone_entry(&self, host: &str, node: &[Ipv4Addr]) -> ZoneEntry {
         match self.read() {
@@ -112,31 +61,18 @@ impl Zone for std::sync::RwLock<HostnameRegistry> {
     }
 }
 
-/// Which datagram sources the answerer serves: the zone leaves the
-/// machine with no answer, not even a refusal.
+/// Which datagram sources the answerer serves. An off-machine source gets no reply, not even a
+/// refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerScope {
-    /// A native host (DM2): the listener binds host loopback, so only
-    /// loopback peers reach it at all. The source is still checked per
-    /// datagram, so a misbound socket can never serve the zone to the
-    /// network.
+    /// Only loopback. The source is checked per datagram, so a misbound socket never serves the
+    /// zone to the network.
     Native,
-    /// Inside a microVM (DM1/3/4): loopback and the host-local switch's own
-    /// subnet are both on-machine — the guest's only fabric is the switch —
-    /// and anything outside them is off-host and gets nothing.
-    ///
-    /// Since the VM host daemon took over the zone for a VM-backed host, no
-    /// production daemon serves under this scope: `start_host_proxies` starts
-    /// the answerer only on a native host, and the in-VM daemon answers
-    /// nothing (`minvmd`'s host answerer answers the zone from the host's
-    /// table instead). The variant stays the scope's complete answer — the
-    /// on-machine rule it states is the one the shared decision's origin
-    /// input carries, and the tests below still prove it.
+    /// Loopback and the switch's own subnet are on-machine.
     Microvm { subnet: SwitchSubnet },
 }
 
 impl AnswerScope {
-    /// Whether a datagram from `peer` originated on this machine.
     fn allows(&self, peer: SocketAddr) -> bool {
         match peer.ip() {
             IpAddr::V4(ip) if ip.is_loopback() => true,
@@ -150,9 +86,6 @@ impl AnswerScope {
         }
     }
 
-    /// The shared decision's origin for a datagram from `peer`: on this
-    /// machine, or off it — the one input the decision is gated on
-    /// that does not come off the query itself.
     fn origin_for(&self, peer: SocketAddr) -> zone_answer::Origin {
         if self.allows(peer) {
             zone_answer::Origin::OnMachine
@@ -162,21 +95,13 @@ impl AnswerScope {
     }
 }
 
-/// The box-zone answerer: one [`Zone`] table behind the answer semantics the
-/// module docs table. Built once at daemon start and served for the daemon's
-/// lifetime ([`serve`]).
+/// The box-zone answerer over one [`Zone`] table.
 pub struct ZoneAnswerer<T: Zone = HostnameRegistry> {
-    /// The shared registry the sessions manager registers boxes into.
     zone: Arc<T>,
-    /// Which datagram sources this answerer serves.
     scope: AnswerScope,
-    /// The zone's SOA, carried by every negative, built once.
     soa: Record,
 }
 
-// Cloning shares the registry (the table is the daemon's one) and copies the
-// two built-once values. The startup driver spawns a clone into its serve
-// loop while it keeps driving the host publish with the original.
 impl<T: Zone> Clone for ZoneAnswerer<T> {
     fn clone(&self) -> Self {
         Self {
@@ -188,8 +113,7 @@ impl<T: Zone> Clone for ZoneAnswerer<T> {
 }
 
 impl<T: Zone> ZoneAnswerer<T> {
-    /// Builds an answerer over the shared `zone` table, serving the sources
-    /// `scope` allows.
+    /// Builds an answerer over `zone` that serves the sources `scope` allows.
     #[must_use]
     pub fn new(zone: Arc<T>, scope: AnswerScope) -> Self {
         Self {
@@ -201,15 +125,8 @@ impl<T: Zone> ZoneAnswerer<T> {
 
     /// The reply bytes for one datagram, or `None` to send nothing.
     ///
-    /// `None` is a decision, not a failure: a source that did not originate
-    /// on this machine gets nothing at all, and so does a datagram
-    /// that is not a standard query — no question section to answer, no id to
-    /// echo an error to, and a response reflected back at a sender is a
-    /// reflection loop, not an answer.
-    ///
-    /// This is the answerer's whole contract as a pure function of `(source,
-    /// datagram)`, so the on-machine rule and every answer class are testable
-    /// without a socket.
+    /// `None` covers an off-machine source and a datagram that is not a query. Answering a
+    /// response would start a reflection loop.
     #[must_use]
     pub fn respond(&self, peer: SocketAddr, datagram: &[u8]) -> Option<Vec<u8>> {
         let request = match Message::from_vec(datagram) {
@@ -233,10 +150,6 @@ impl<T: Zone> ZoneAnswerer<T> {
         let asked = qname.to_lowercase().to_string();
         let asked = asked.strip_suffix('.').unwrap_or(&asked);
 
-        // The lookup and the view, both resolved from this answerer's own
-        // halves, then the shared decision over them: where the datagram came
-        // from and what the registry holds for the name are this module's to
-        // say; which answer class that lookup gets is the core's.
         let lookup = zone_answer::Lookup {
             name: asked.to_string(),
             record: if qtype == RecordType::A {
@@ -248,8 +161,6 @@ impl<T: Zone> ZoneAnswerer<T> {
         };
         let view = self.zone_view(asked);
         match zone_answer::decide(&lookup, &view) {
-            // Off-host: no reply, one warn line (the only per-lookup warn
-            // there is; every answered lookup gets its own debug line below).
             zone_answer::Verdict::Silent => {
                 tracing::warn!(
                     component = COMPONENT,
@@ -260,9 +171,7 @@ impl<T: Zone> ZoneAnswerer<T> {
                 );
                 None
             }
-            // Not a standard query: answered, with the code that says so — but
-            // only where the decision answers at all: an off-host datagram
-            // already got its silence above, whatever it carried.
+            // `Silent` is matched first, so an off-host datagram never gets NotImp.
             _ if request.metadata.op_code != OpCode::Query => {
                 let reply = Message::error_msg(
                     request.metadata.id,
@@ -278,13 +187,9 @@ impl<T: Zone> ZoneAnswerer<T> {
                 );
                 reply.to_vec().ok()
             }
-            // Out of zone: this answerer is authoritative for the box zone
-            // and nothing else, so a name that strayed in (a too-broad
-            // resolver routing domain) gets NXDOMAIN citing the root-owned
-            // SOA. Not REFUSED: glibc reads REFUSED as
-            // a temporary failure and retries it. Not authoritative, and not
-            // the zone's SOA: that SOA certifies our own negatives only. The
-            // root SOA's 15 s minimum bounds how long the negative caches.
+            // Out of zone: NXDOMAIN citing the root-owned SOA. Not REFUSED, which glibc treats as
+            // a temporary failure and retries. Not the zone's SOA, which certifies only the zone's
+            // own negatives.
             zone_answer::Verdict::Refused => {
                 let reply = self.reply(
                     &request,
@@ -362,20 +267,8 @@ impl<T: Zone> ZoneAnswerer<T> {
         }
     }
 
-    /// The zone view the decision answers from: the registry's own resolution
-    /// of the asked name, as the one row it holds for it. The registry stays
-    /// the name authority — it maps the deprecated three-label form,
-    /// and the address it gives is already the answer the zone
-    /// means to give, with the host-answerable gate and the
-    /// stopped-shared-address fold applied — so its row *is* this
-    /// lookup's view: held, with the address to tell or without one, and live,
-    /// because everything this registry knows about a stopped namespace it
-    /// has already folded into that address.
-    ///
-    /// The host's own name (NET-003's host half) comes first:
-    /// `host.min.internal` at the host loopback, held by the answerer itself,
-    /// as the VM host daemon's answerer holds it. The registry is not asked
-    /// for it, so a box named `host` cannot take the host's name.
+    /// The registry's row for `asked`. `host.min.internal` is answered here at host loopback
+    /// without asking the registry, so a box named `host` cannot take the host's name.
     fn zone_view(&self, asked: &str) -> zone_answer::ZoneView {
         let mut view = zone_answer::ZoneView::new();
         if asked.eq_ignore_ascii_case(zone_answer::HOST_ROW_NAME) {
@@ -390,8 +283,7 @@ impl<T: Zone> ZoneAnswerer<T> {
         }
         if let ZoneEntry::Held { address, .. } = self
             .zone
-            // The node's own addresses travel empty today (see
-            // [`super::dns::is_host_answerable`]).
+            // No node addresses are passed (see [`super::dns::is_host_answerable`]).
             .zone_entry(asked, &[])
         {
             view.hold(
@@ -405,15 +297,8 @@ impl<T: Zone> ZoneAnswerer<T> {
         view
     }
 
-    /// The reply bytes for one answered lookup: the envelope every verdict's
-    /// reply shares — the query echoed, the rcode named, and the answer
-    /// record in the answer section when there is one — authoritative for the
-    /// zone and for nothing else (the out-of-zone NXDOMAIN is not). `soa` is
-    /// the record for the authority section. The zone's own negatives, NODATA
-    /// and NXDOMAIN, pass the zone's SOA: the record the host
-    /// resolver needs to cache the negative at all. The out-of-zone NXDOMAIN
-    /// passes the root-owned SOA, so the zone's SOA never certifies
-    /// someone else's namespace.
+    /// `soa` goes in the authority section. The out-of-zone NXDOMAIN passes the root-owned SOA
+    /// so the zone's SOA never certifies another namespace.
     fn reply(
         &self,
         request: &Message,
@@ -438,10 +323,6 @@ impl<T: Zone> ZoneAnswerer<T> {
     }
 }
 
-/// One standard DNS query for `name` of `rtype`, encoded as the wire carries
-/// it (FQDN, root dot included) — what `serve` hands [`ZoneAnswerer::respond`].
-/// Test scaffolding shared with `server`'s tests, which drive the real startup
-/// path through a socket.
 #[cfg(test)]
 pub(crate) fn encode_query(name: &str, rtype: RecordType) -> Vec<u8> {
     use hickory_proto::op::Query;
@@ -452,13 +333,8 @@ pub(crate) fn encode_query(name: &str, rtype: RecordType) -> Vec<u8> {
     msg.to_vec().expect("query encodes")
 }
 
-/// The zone's SOA record, built once per answerer: the record every negative
-/// answer carries in its authority section, so the host resolver can
-/// cache it — RFC 2308's negative TTL is this record's TTL capped by its
-/// `minimum`. The zone has no secondaries, so every field but `minimum` is
-/// inert; all of them carry the shared decision's TTL ceiling
-/// ([`zone_answer::ANSWER_TTL_SECS`]) so no number the answerer emits exceeds
-/// NET-126's bound.
+/// The zone's SOA. The zone has no secondaries, so every field but `minimum` is inert. All
+/// fields carry the shared TTL ceiling.
 fn zone_soa() -> Record {
     let apex = Name::from_utf8(format!("{HOSTNAME_SUFFIX}.")).expect("the zone apex parses");
     let mname = Name::from_utf8(format!("ns.{HOSTNAME_SUFFIX}.")).expect("the SOA mname parses");
@@ -477,21 +353,12 @@ fn zone_soa() -> Record {
     Record::from_rdata(apex, zone_answer::ANSWER_TTL_SECS, RData::SOA(soa))
 }
 
-/// Binds the box-zone answerer's UDP socket at `addr`, returning it on
-/// success. On a bind failure it returns a [`BindFailure`] carrying the reason
-/// and the remedy and logs nothing — the caller owns the failure's log line,
-/// because only it knows the retry schedule that line reports;
-/// `server::start_host_proxies` retries with backoff until the bind succeeds
-/// (NET-021's rule, applied to the answerer the same way). The success event
-/// reports the address as `reachable` for the same reason
-/// [`super::proxy::bind_listener`] does: binding only proves the address was
-/// free, and [`serve`] is what makes it answer.
+/// Binds the answerer's UDP socket at `addr`. It logs nothing on failure, because the caller's
+/// log line reports the retry schedule.
 ///
 /// # Errors
 ///
-/// Returns a [`BindFailure`] when the address cannot be bound; the OS error is
-/// carried inside the failure's reason, and its kind beside it
-/// ([`BindFailure::kind`]).
+/// Returns a [`BindFailure`] when the address cannot be bound.
 pub async fn bind_answerer(addr: SocketAddr) -> Result<UdpSocket, BindFailure> {
     match UdpSocket::bind(addr).await {
         Ok(socket) => {
@@ -514,17 +381,11 @@ pub async fn bind_answerer(addr: SocketAddr) -> Result<UdpSocket, BindFailure> {
     }
 }
 
-/// Serves the box zone on a bound socket, for the daemon's lifetime: one
-/// datagram per turn, each either answered ([`ZoneAnswerer::respond`]) or
-/// silently dropped — an off-host source, or something that is not a standard
-/// query. A reply that cannot be sent is logged and skipped: a peer that
-/// vanished mid-exchange must not take the answerer down.
+/// Serves the zone on a bound socket. A reply that cannot be sent is logged and skipped.
 ///
 /// # Errors
 ///
-/// Returns the socket's error when the receive loop fails; the daemon logs it
-/// and the answerer is gone until the daemon restarts (the same contract the
-/// proxies' serve loops hold).
+/// Returns the socket's error when the receive loop fails.
 pub async fn serve<T: Zone>(socket: UdpSocket, answerer: ZoneAnswerer<T>) -> io::Result<()> {
     let mut buf = vec![0u8; MAX_DATAGRAM];
     loop {
@@ -542,104 +403,61 @@ pub async fn serve<T: Zone>(socket: UdpSocket, answerer: ZoneAnswerer<T>) -> io:
     }
 }
 
-// ── the acquisition: publish-or-host over the machine-global channel ─────────
-//
-// NET-122's host half: on a hooked host the zone is answered by the one
-// root-installed `minzoned` service the service manager holds, and this
-// daemon is that answerer's *client* — it connects to the machine-global
-// channel, says its node id, and keeps its zone rows published there for as
-// long as the connection lives. Until the host is hooked, nothing serves
-// that channel, and the daemon hosts the interim answerer itself: the same
-// socket this module's serve loop always answered, now recorded as the
-// single-operator interim the installer's release handover takes over. The
-// two states are mutually exclusive — publish when the channel answers,
-// host only when the channel path is absent and the hook port is free —
-// and a channel that is present but refuses or times out is a surfaced
-// error, never a reason to host: an operator who installed the service
-// wants the service, and a corpse at the channel path is a fault to name,
-// not a seat to take. The wire is `minvmd`'s channel protocol, spoken by
-// the copy of it the node-side half of that crate owns; both copies must
-// stay serde-compatible, and the version the hello carries is what the
-// serving side gates on.
+// Publish when the channel answers. Host only when the channel path is absent and the hook port
+// is free. A channel that is present but refuses or times out is an error, never a reason to
+// host. The wire is `minvmd`'s channel protocol, and the node-side copy must stay
+// serde-compatible with it. The serving side gates on the hello's version.
 
-/// The channel protocol version this daemon speaks, and the installed
-/// service gates on: one number for the whole wire — the hello's fields,
-/// the publish's, the reply's. The service a NET-122 step installs answers
-/// it; a future wire bumps both sides together.
+/// One version for the whole wire: hello, publish and reply.
 const CHANNEL_PROTOCOL_VERSION: u32 = zone_answer::CHANNEL_PROTOCOL_VERSION;
 
-/// The machine-global channel socket the installed answerer service's unit
-/// holds (NET-122's host service): one per host, whatever this daemon's
-/// state dir. The same path `minvmd`'s channel protocol resolves, so a
-/// native daemon and a VM host daemon on one machine are clients of one
-/// answerer.
+/// The machine-global channel socket, one per host whatever this daemon's state dir. `minvmd`
+/// resolves the same path, so a native daemon and a VM host daemon are clients of one answerer.
 pub const GLOBAL_CHANNEL_SOCK: &str = "/run/minimal/answerer.sock";
 
-/// The installed service's marker: the socket unit file whose presence —
-/// and only whose presence — says the answerer service is installed on
-/// this host. The channel socket's path existing never says so: a stale
-/// socket file with no marker beside it is a leftover, not a service.
+/// Only this file's presence says the answerer service is installed. A stale socket file
+/// without it is a leftover.
 pub const INSTALL_MARKER: &str = "/etc/systemd/system/minzoned.socket";
 
-/// The variable that overrides [`GLOBAL_CHANNEL_SOCK`] — read only by test
-/// and debug builds (the e2e harness's), never by a release build, so no
-/// production configuration can point this daemon at another channel.
+/// Overrides [`GLOBAL_CHANNEL_SOCK`]. Read only by test and debug builds, so no release build can
+/// be pointed at another channel.
 pub const CHANNEL_SOCK_ENV: &str = "MINIMAL_ANSWERER_CHANNEL_SOCK";
 
 /// The variable that overrides [`INSTALL_MARKER`], under the same rule as
 /// [`CHANNEL_SOCK_ENV`].
 pub const INSTALL_MARKER_ENV: &str = "MINIMAL_ANSWERER_INSTALL_MARKER";
 
-/// The largest line either side of the channel will read: a publish carries
-/// one row per published namespace; anything past this bound is not one.
+/// The largest line either side of the channel reads.
 const MAX_REQUEST_LINE: usize = 64 * 1024;
 
-/// How long the acquisition waits between wake slices while its publish is
-/// held: the table-diff poll's cadence, the bound on a channel death going
-/// unnoticed (the peek below reads the held connection each slice), and the
-/// release window's poll — the one number that keeps every wait in this
-/// module short.
+/// Wake slice while a publish is held: the table-diff poll, the channel-death peek and the
+/// release window poll.
 const CONNECTION_POLL: Duration = Duration::from_millis(250);
 
-/// How long the acquisition waits before re-deciding the answerer when
-/// nothing woke it — a full re-publish, or a fresh publish-or-host pass:
-/// long enough that a live answerer sees no chatter, short enough that a
-/// channel that came up while the daemon idled is found within half a
-/// minute.
+/// How long before re-deciding the answerer when nothing woke the acquisition.
 const PORT_RECHECK: Duration = Duration::from_secs(30);
 
-/// The first backoff after a channel that is present but did not answer:
-/// doubled per retry, capped at [`PORT_RECHECK`], the same schedule the
-/// hostname proxy's startup retries on.
+/// First backoff after a present channel did not answer. Doubles per retry, capped at
+/// [`PORT_RECHECK`].
 const CHANNEL_RETRY: Duration = Duration::from_millis(250);
 
-/// How long a released interim waits for the installed service's channel
-/// before it re-binds itself (NET-122's bounded handover): the window the
-/// installer's release-then-start step fits its `systemctl start` inside.
+/// How long a released interim waits for the service's channel before it re-binds. The
+/// installer's `systemctl start` after a release must fit inside it.
 const RELEASE_WINDOW: Duration = Duration::from_secs(15);
 
-/// How long the release window polls for the service's channel and its
-/// commands ([`CONNECTION_POLL`]'s cadence).
 const RELEASE_POLL: Duration = CONNECTION_POLL;
 
-/// How long the interim waits before re-binding the hook port after its
-/// serve loop exited on its own, so a serve that fails at once does not
-/// re-bind in a hot loop.
+/// Delay before re-binding the hook port after the serve loop exited, so an instantly failing
+/// serve does not loop hot.
 const REBIND_BACKOFF: Duration = Duration::from_millis(250);
 
-/// How long any one channel exchange — a hello's reply, a publish's ack —
-/// may take before the attempt counts as a refusal: a present channel that
-/// does not answer within it is an error, never a reason to host.
+/// How long a hello's reply or a publish's ack may take before it counts as a refusal.
 const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Who answered the hello, as the reply's `holder` field names it: the
-/// installed service the manager holds. The other holder a channel can
-/// name is `minvmd`'s interim — a state a native host never publishes into
-/// (its interim channel is the per-user one, not this machine-global
-/// socket), but the word is the wire's, and the status maps both.
+/// The hello reply's `holder` for the installed service.
 const SERVICE_HOLDER: &str = "service";
 
-/// The other holder a hello can name: a daemon hosting the interim.
+/// The `holder` for a daemon hosting the interim.
 const DAEMON_HOLDER: &str = "daemon";
 
 /// A path override from `var`, honoured only in test and debug builds.
@@ -657,44 +475,28 @@ fn debug_path_override(var: &str) -> Option<PathBuf> {
     }
 }
 
-/// Resolve the machine-global answerer channel's path: the one channel the
-/// installed service holds ([`GLOBAL_CHANNEL_SOCK`]), the same for every
-/// daemon of the operator on the host whatever its state dir.
+/// The machine-global answerer channel's path.
 #[must_use]
 pub fn resolve_channel_sock() -> PathBuf {
     debug_path_override(CHANNEL_SOCK_ENV).unwrap_or_else(|| PathBuf::from(GLOBAL_CHANNEL_SOCK))
 }
 
-/// Resolve the installed service's marker ([`INSTALL_MARKER`]).
+/// The installed service's marker path.
 #[must_use]
 pub fn resolve_install_marker() -> PathBuf {
     debug_path_override(INSTALL_MARKER_ENV).unwrap_or_else(|| PathBuf::from(INSTALL_MARKER))
 }
 
-/// The paths one acquisition decides over: the machine-global channel, the
-/// install marker that says whether the service is installed, and the
-/// release window a handover waits. A test names all three; production
-/// reads them from the machine ([`acquire`]).
 #[derive(Debug, Clone)]
 pub(crate) struct AnswererPaths {
-    /// The installed service's machine-global channel.
     channel: PathBuf,
-    /// The installed service's marker file.
     marker: PathBuf,
-    /// How long a released interim waits for the service's channel before
-    /// it re-binds ([`RELEASE_WINDOW`] in production).
     release_window: Duration,
 }
 
-/// The bind the manager-held answerer is recorded at: the installed socket
-/// unit's own `ListenDatagram=`, read from the unit file that is also the
-/// install marker — the address and port the loaded table's carve-out names
-/// and the live-answerer cell takes while this daemon publishes, so a
-/// deny-all box's launch check keeps reading the answerer actually serving
-/// (T75's cell, fed here by the publish that reached it). `None` when the
-/// unit cannot be read or names no IPv4 `ListenDatagram=`: there is then
-/// no recorded bind, and none is assumed — the documented default would be
-/// a guess the cell must never hold.
+/// The `ListenDatagram=` bind the installed socket unit names, read from the unit file that is
+/// also the install marker. `None` when the unit is unreadable or names no IPv4 bind, because
+/// the documented default would be a guess.
 fn recorded_service_bind(marker: &std::path::Path) -> Option<SocketAddr> {
     std::fs::read_to_string(marker).ok().and_then(|unit| {
         unit.lines().find_map(|line| {
@@ -706,14 +508,9 @@ fn recorded_service_bind(marker: &std::path::Path) -> Option<SocketAddr> {
     })
 }
 
-/// Takes the installed service's recorded bind as the answerer actually
-/// serving while this daemon publishes: the status, the reported port and
-/// the live-answerer cell all name it. A unit whose bind cannot be read
-/// leaves all three claiming nothing — the status back at `Starting` (the
-/// pre-acquisition state, which names no port), no reported port, and the
-/// cell unset, so T75's plan-time check refuses new native deny-all
-/// launches as stale (fail-closed) — with one warn naming the unit, said
-/// once until a bind is read again.
+/// Records the service's bind as the serving answerer: the status, the reported port and the
+/// live-answerer cell. A unit whose bind cannot be read clears all three, so the plan-time check
+/// refuses new native deny-all launches as stale, and warns once until a bind is read again.
 async fn adopt_service_bind(
     state: &crate::server::ServerStateHandle,
     status: &AnswererStatus,
@@ -746,25 +543,15 @@ async fn adopt_service_bind(
     None
 }
 
-/// What this daemon knows of the answerers that may hold a stale
-/// carve-out's target, each only while it is live: its own interim's bind
-/// while its socket is open, and the installed service's recorded bind
-/// while the service's channel answers. An address match alone labels
-/// nothing — a port held at a dead answerer's bind is someone else's. The
-/// carve-out re-check classifies a held target against these.
+/// The answerers that may hold a stale carve-out's target, each only while live. An address match
+/// alone labels nothing, because a port held at a dead answerer's bind is someone else's.
 #[derive(Debug, Clone, Copy, Default)]
 struct HolderFacts {
-    /// The interim's bind, while this daemon's interim socket is open.
     interim: Option<SocketAddr>,
-    /// The installed service's recorded bind, while its channel answers.
     service: Option<SocketAddr>,
 }
 
 impl HolderFacts {
-    /// The facts from this daemon's own state and the service's liveness:
-    /// the interim's bind only while `status` says this daemon hosts it
-    /// (its socket open), and the service's recorded bind only while the
-    /// install marker names one and a connect to the channel succeeds.
     async fn of(
         paths: &AnswererPaths,
         status: &AnswererStatus,
@@ -787,31 +574,19 @@ impl HolderFacts {
     }
 }
 
-/// Who holds a stale carve-out's target, as the re-check classifies it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CarveOutHolder {
-    /// The installed service's recorded bind, held.
     ManagerHeld,
-    /// This daemon's own interim's bind, held.
     Interim,
-    /// Nothing holds the target.
     Free,
-    /// Something holds the target that is neither answerer Minimal knows:
-    /// a deny-all box's lookups reach a listener Minimal does not own.
     NonMinimal,
 }
 
-/// Probes `target` and classifies its holder against `facts`: a bind that
-/// succeeds is a free target (the probe socket is dropped at once); a
-/// target held at the interim's or the service's bind is that answerer's;
-/// a held target that is neither is a non-Minimal listener. A bind that
-/// fails for any other reason (the address is not on this host) has
-/// nothing behind it, so it reads free.
+/// Probes `target` and classifies its holder against `facts`. A bind that fails for another
+/// reason (the address is not on this host) has nothing behind it, so it reads free.
 fn classify_carve_out_target(target: SocketAddrV4, facts: &HolderFacts) -> CarveOutHolder {
-    // std's `UdpSocket::bind` sets neither SO_REUSEADDR nor SO_REUSEPORT
-    // (std sets SO_REUSEADDR only on a Unix `TcpListener`), so a holder
-    // that bound with either reuse flag still refuses this probe with
-    // AddrInUse: a held target can never read as free.
+    // std's `UdpSocket::bind` sets neither SO_REUSEADDR nor SO_REUSEPORT, so a holder that bound
+    // with either flag still refuses this probe with AddrInUse. A held target never reads free.
     match std::net::UdpSocket::bind(target) {
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
             let target = SocketAddr::V4(target);
@@ -827,89 +602,49 @@ fn classify_carve_out_target(target: SocketAddrV4, facts: &HolderFacts) -> Carve
     }
 }
 
-// ── the channel's wire ──────────────────────────────────────────────────────
-
-/// One row of a registration: the zone name (`<name>.min.internal`), the
-/// host-answerable address a lookup may be told, and the row's liveness —
-/// the registry's own zone row ([`HostnameRegistry::zone_table`]), on the
-/// wire. The registry built the row (NET-138: a registered row is
-/// host-authored by the daemon that owns the table it came from); the
-/// holder re-applies the address gate as it folds the row in, so no
-/// registration can put an address in the zone the host may not be told.
+/// One zone row on the wire. The holder re-applies the address gate as it folds the row in, so no
+/// registration can put an address in the zone that the host may not be told.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RegisteredRow {
-    /// The full zone name, as the registry holds it.
     name: String,
-    /// The address an A lookup gets, if there is one to tell.
     address: Option<Ipv4Addr>,
-    /// Whether the namespace the name names is running. The registry's
-    /// zone row has already folded everything it knows about a stopped
-    /// namespace into the address, so a live row whose address is `None`
-    /// is a held name with nothing to tell (NODATA), not a dead one.
+    /// A live row with no address is a held name with nothing to tell (NODATA), not a dead one.
     live: bool,
 }
 
-/// The first line a node sends on the channel: who is connecting, and which
-/// protocol its copy speaks. The node id is the daemon's canonical identity
-/// dir ([`node_id`]); the version is [`CHANNEL_PROTOCOL_VERSION`] as this
-/// copy holds it, and a mismatch is the one reason a healthy channel
-/// refuses a node outright.
+/// The first line a node sends on the channel. A version mismatch is the one reason a healthy
+/// channel refuses a node outright.
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
-    /// The connecting node's id.
     node: String,
-    /// The channel protocol version the connecting copy speaks.
     version: u32,
 }
 
-/// One publish over the channel: a whole table's zone rows, one line. The
-/// *message*, not the publish itself — that is the node's held connection
-/// ([`Registration`]), which outlives the line it arrived by for exactly as
-/// long as its rows are held.
+/// One publish message: a whole table's zone rows, on one line.
 #[derive(Debug, Serialize, Deserialize)]
 struct PublishRequest {
-    /// The sender's zone rows, in the registry's name order.
     rows: Vec<RegisteredRow>,
 }
 
-/// One row the serving side refused to hold, with the reason it named: the
-/// reply a publish carries names every row it did not take, so the daemon
-/// that sent it can warn about the name it lost — and about the address
-/// the host may not be told — at the moment it happens, not at the first
-/// lookup that finds the row absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RefusedRow {
-    /// The refused row's zone name.
     name: String,
-    /// Why the serving side refused it.
     reason: String,
 }
 
-/// The serving side's one-line reply to a hello or a publish: the ack a
-/// node waits for, so it knows its rows are answering before it stops
-/// trying — or the reason it is not — and, on a hello, which kind of
-/// answerer is holding the port (the installed service, or the interim
-/// holder daemon), the fact this daemon's own start line names.
 #[derive(Debug, Serialize, Deserialize)]
 struct RegistrationReply {
-    /// Whether the line was held.
     ok: bool,
-    /// The reason a line was refused, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// The rows a publish carried that were not held, with their reasons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     refused: Vec<RefusedRow>,
-    /// Who answered a hello: `service` (the installed host service) or
-    /// `daemon` (the interim holder). Absent on a publish's reply, and on
-    /// old wires.
+    /// `service` or `daemon`. Absent on a publish's reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     holder: Option<String>,
 }
 
-/// Writes one line of the channel's wire: `message` serialized, one `\n`.
-/// Every message on the channel is a single line, so the read on the other
-/// side answers a whole message per call.
+/// Every message on the channel is a single line.
 async fn write_line<T: ?Sized + Serialize>(
     stream: &mut tokio::net::UnixStream,
     message: &T,
@@ -926,10 +661,7 @@ async fn write_line<T: ?Sized + Serialize>(
     stream.flush().await
 }
 
-/// Reads one bounded reply line: the whole line inside
-/// [`CHANNEL_REPLY_TIMEOUT`], or the error that says it did not come. A
-/// reply is a single write on the other side, and a channel that is
-/// present but does not answer is an error here, never a silent pass.
+/// Reads one reply line. Callers bound it with [`CHANNEL_REPLY_TIMEOUT`].
 async fn read_reply_line(stream: &mut tokio::net::UnixStream) -> io::Result<Option<String>> {
     use tokio::io::AsyncReadExt as _;
 
@@ -958,24 +690,16 @@ async fn read_reply_line(stream: &mut tokio::net::UnixStream) -> io::Result<Opti
     }
 }
 
-/// This daemon's publish, held by the connection it arrived on: dropping
-/// this retires the rows — the connection's end is the whole withdrawal,
-/// so a daemon that exits never leaves names answering behind it — and
-/// [`send`](Self::send) re-publishes over the same connection,
-/// idempotently: the same table again replaces the same rows and changes
-/// nothing.
+/// This daemon's publish, held by the connection it arrived on. Dropping it retires the rows, so
+/// a daemon that exits never leaves names answering. Re-publishing over the same connection is
+/// idempotent.
 struct Registration {
-    /// The held connection: this publish's lifetime.
     stream: tokio::net::UnixStream,
 }
 
 impl Registration {
-    /// Re-publishes `rows` over the held connection, waiting for the
-    /// answerer's ack: a publish that did not land is not held, and the
-    /// error tells the caller to connect again. The refused rows come
-    /// back with the ack, so the caller can warn about a name it lost —
-    /// and about an address the host may not be told — when it happens,
-    /// not at the first lookup that finds the row absent.
+    /// Re-publishes `rows` and waits for the ack. An error means the publish did not land and the
+    /// caller must connect again. Refused rows come back with the ack.
     async fn send(&mut self, rows: Vec<RegisteredRow>) -> io::Result<Vec<RefusedRow>> {
         write_line(&mut self.stream, &PublishRequest { rows }).await?;
         let reply_line =
@@ -1002,10 +726,8 @@ impl Registration {
             })?;
         if !reply.ok {
             return Err(io::Error::new(
-                // PermissionDenied, not ConnectionRefused: the answerer is
-                // there and answered no — ConnectionRefused is reserved
-                // for the connect itself, the marker of a channel socket
-                // file with no listener behind it.
+                // PermissionDenied, not ConnectionRefused: ConnectionRefused marks a channel
+                // socket file with no listener, and here the answerer answered no.
                 io::ErrorKind::PermissionDenied,
                 reply
                     .error
@@ -1015,12 +737,9 @@ impl Registration {
         Ok(reply.refused)
     }
 
-    /// Whether the answerer's end of the held connection is still there:
-    /// one peeked byte, never consumed, so a reply the next publish waits
-    /// for stays its next read's. `Ok(false)` — the end closed (a service
-    /// restart): the rows this connection held are gone with it, and the
-    /// next pass reconnects and re-publishes. `Err` for anything the
-    /// socket could not say, read as the same loss.
+    /// Whether the answerer's end of the held connection is still there. One byte is peeked and
+    /// never consumed, so the next publish's reply stays unread. `Ok(false)` means the end closed
+    /// (a service restart) and the rows are gone. `Err` is read as the same loss.
     fn answerer_alive(&self) -> io::Result<bool> {
         use std::os::fd::AsRawFd as _;
 
@@ -1041,8 +760,7 @@ impl Registration {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut
             {
-                // Nothing waiting: the answerer's end has said nothing —
-                // which a live one that has nothing to say is exactly how.
+                // Nothing waiting: a live answerer with nothing to say.
                 return Ok(true);
             }
             return Err(error);
@@ -1051,34 +769,24 @@ impl Registration {
     }
 }
 
-/// What a first publish learned: the held connection, which kind of
-/// answerer holds the port (as its hello ack named it — the installed
-/// service, or the interim holder daemon; the fact this daemon's own
-/// start line repeats), and the rows the answerer refused.
 struct Published {
-    /// The held connection: this publish's lifetime.
     registration: Registration,
-    /// Which kind of answerer the rows went to.
     holder: String,
-    /// The rows the answerer refused, with their reasons.
     refused: Vec<RefusedRow>,
     /// The rows the publish carried: the held publish's diff baseline.
     carried: Vec<RegisteredRow>,
-    /// The registry generation the carried rows stood at (0 when the rows
-    /// were not read from a registry).
+    /// The registry generation the carried rows stood at, 0 when the rows were not read from a
+    /// registry.
     generation: u64,
 }
 
-/// What a connect the channel socket's own mode refused means: the
-/// socket is owner-only, so the host's DNS service is another account's.
-/// The service's uid gate says the same once a connect gets through.
+/// The socket is owner-only, so a connect refused by its mode means the DNS service is another
+/// account's.
 const FOREIGN_CHANNEL_CONNECT: &str = "the host's DNS service belongs to another account; \
      hosts with more than one operator are not supported";
 
-/// A channel connect's error, with a refusal by the socket's mode (an
-/// owner-only socket another account holds) said as
-/// [`FOREIGN_CHANNEL_CONNECT`] rather than a bare `Permission denied`.
-/// The kind stays `PermissionDenied`, the kind the gate's refusal carries.
+/// Says a refusal by the socket's mode as [`FOREIGN_CHANNEL_CONNECT`]. The kind stays
+/// `PermissionDenied`, as the gate's refusal carries.
 fn foreign_channel_connect(error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::PermissionDenied {
         io::Error::new(io::ErrorKind::PermissionDenied, FOREIGN_CHANNEL_CONNECT)
@@ -1087,12 +795,9 @@ fn foreign_channel_connect(error: io::Error) -> io::Error {
     }
 }
 
-/// Connects to the channel at `channel` and publishes `rows` over it: the
-/// hello with this node's id and protocol version, then the one publish
-/// the connection is held for. The error kinds the acquisition decides
-/// over: `NotFound` (no channel at the path), `ConnectionRefused` (a
-/// socket file with no listener behind it — a corpse), and every other
-/// failure a present channel that did not answer.
+/// Connects to the channel and publishes `rows`. The error kinds the acquisition decides over are
+/// `NotFound` (no channel at the path), `ConnectionRefused` (a socket file with no listener) and
+/// every other failure (a present channel that did not answer).
 async fn connect_and_publish(
     channel: &std::path::Path,
     node: &str,
@@ -1149,9 +854,8 @@ async fn connect_and_publish(
     })
 }
 
-/// [`connect_and_publish`] with the registry's table as it stands, read
-/// with its generation: the ack records that generation as the installed
-/// answerer's, and the published rows become the held publish's baseline.
+/// [`connect_and_publish`] with the registry's table, recording its generation as the installed
+/// answerer's.
 async fn connect_and_publish_observed(
     channel: &std::path::Path,
     node: &str,
@@ -1170,14 +874,9 @@ async fn connect_and_publish_observed(
     Ok(published)
 }
 
-/// The registry's whole zone table as the channel's rows, with the
-/// generation it stands at ([`HostnameRegistry::observe_zone`]): the same
-/// rows the serving decision would answer a lookup from, address gate and
-/// stopped-shared fold already applied by [`HostnameRegistry::zone_table`],
-/// so what publishes is what answers. Takes the write lock for the moment
-/// the table is compared. Poison recovery matches the serving side's read
-/// of the same lock: a panicked writer's half-state is answered as it
-/// stands, never silently retired.
+/// The registry's zone table as channel rows, with its generation. Takes the write lock for the
+/// comparison. Poison recovery matches the serving side: a panicked writer's half-state is
+/// answered as it stands.
 fn observed_rows_of(
     registry: &Arc<std::sync::RwLock<HostnameRegistry>>,
 ) -> (u64, Vec<RegisteredRow>) {
@@ -1196,7 +895,6 @@ fn observed_rows_of(
     (generation, rows)
 }
 
-/// The registry's acknowledgement handle, read behind its lock.
 fn publish_track_of(
     registry: &Arc<std::sync::RwLock<HostnameRegistry>>,
 ) -> crate::net::dns::ZonePublishTrack {
@@ -1206,9 +904,6 @@ fn publish_track_of(
     }
 }
 
-/// Records that the installed answerer acknowledged a publish of the table
-/// at `generation`, and says so in one debug line: the generation, the row
-/// count and how long the acknowledgement took.
 fn acknowledged_publish(
     registry: &Arc<std::sync::RwLock<HostnameRegistry>>,
     generation: u64,
@@ -1225,27 +920,17 @@ fn acknowledged_publish(
     );
 }
 
-/// This daemon's node id: the canonical identity dir the daemon runs under
-/// (its host dir), so the id is the same across restarts and
-/// across symlinked spellings of one dir, and no two instances of the
-/// daemon on one machine share one. The `#native` tail is the wire's shape
-/// — a node's id is a dir and what it runs as, the way a VM host daemon's
-/// is a dir and its VM's name.
+/// The canonical identity dir plus a `#native` tail, so the id is stable across restarts and
+/// symlinked spellings, and no two daemons on one machine share one.
 fn node_id(identity_dir: &std::path::Path) -> String {
     let canonical =
         std::fs::canonicalize(identity_dir).unwrap_or_else(|_| identity_dir.to_path_buf());
     format!("{}#native", canonical.display())
 }
 
-// ── the status the control surface answers from ──────────────────────────────
-
-/// The answer to a release or a cancel: whether it changed anything, and
-/// the sentence the daemon logged for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReleaseReply {
-    /// Whether the request changed anything.
     pub acted: bool,
-    /// What the daemon did.
     pub detail: String,
 }
 
@@ -1265,19 +950,14 @@ impl ReleaseReply {
     }
 }
 
-/// One handover request, carrying where its answer goes.
 #[derive(Debug)]
 pub(crate) enum HandoverCommand {
-    /// Stop the interim and free the port; wait for the service's channel.
+    /// Stop the interim, free the port and wait for the service's channel.
     Release(oneshot::Sender<ReleaseReply>),
     /// Re-bind the interim at once.
     Cancel(oneshot::Sender<ReleaseReply>),
 }
 
-/// What the acquisition and the control surface share: the status cell, and
-/// the handover's door — whether this daemon hosts the interim (the only
-/// state a release or a cancel can act on), and the sender the
-/// acquisition listens on for both.
 #[derive(Debug)]
 struct AnswererShared {
     status: std::sync::Mutex<minimald_rpc::ZoneAnswererStatus>,
@@ -1285,17 +965,11 @@ struct AnswererShared {
     commands: std::sync::Mutex<Option<mpsc::Sender<HandoverCommand>>>,
 }
 
-/// The acquisition's state as the surfaces read it
-/// ([`minimald_rpc::ZoneAnswererStatus`]) and the door its handover verbs
-/// knock on: a cloneable cell the acquisition writes from its own task and
-/// the daemon's control socket answers `answerer_status`, `release` and
-/// `release_cancel` from, exactly the shape `minvmd`'s control socket
-/// serves on a VM-backed host.
+/// A cloneable cell the acquisition writes from its own task and the control socket reads.
 #[derive(Debug, Clone)]
 pub(crate) struct AnswererStatus(Arc<AnswererShared>);
 
 impl AnswererStatus {
-    /// A status whose acquisition has not run yet.
     #[must_use]
     pub(crate) fn starting() -> Self {
         Self(Arc::new(AnswererShared {
@@ -1305,7 +979,6 @@ impl AnswererStatus {
         }))
     }
 
-    /// The state the acquisition last wrote.
     #[must_use]
     pub(crate) fn get(&self) -> minimald_rpc::ZoneAnswererStatus {
         self.0
@@ -1315,8 +988,6 @@ impl AnswererStatus {
             .clone()
     }
 
-    /// The acquisition's own writer: called at every pass, with the state
-    /// that pass left the machine's answerer in.
     pub(crate) fn set(&self, status: minimald_rpc::ZoneAnswererStatus) {
         *self
             .0
@@ -1333,14 +1004,11 @@ impl AnswererStatus {
             .store(hosting, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Whether this daemon hosts the interim right now.
     #[must_use]
     pub(crate) fn hosting(&self) -> bool {
         self.0.hosting.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The acquisition's end of the handover door: every release and cancel
-    /// from now on reaches the returned receiver.
     pub(crate) fn attach_commands(&self) -> mpsc::Receiver<HandoverCommand> {
         let (sender, receiver) = mpsc::channel(8);
         *self
@@ -1351,17 +1019,15 @@ impl AnswererStatus {
         receiver
     }
 
-    /// Asks the acquisition to release its interim answerer (NET-122's
-    /// handover): answered once the port is free, or as a no-op by a
-    /// daemon that hosts no interim.
+    /// Asks the acquisition to release its interim answerer. Answered once the port is free, or as
+    /// a no-op by a daemon that hosts no interim.
     #[must_use]
     pub(crate) async fn release(&self) -> ReleaseReply {
         self.ask(HandoverCommand::Release, "nothing to release")
             .await
     }
 
-    /// Asks the acquisition to cancel a release and re-bind its interim at
-    /// once; a no-op where no release is pending.
+    /// Cancels a pending release and re-binds the interim at once.
     #[must_use]
     pub(crate) async fn release_cancel(&self) -> ReleaseReply {
         self.ask(HandoverCommand::Cancel, "nothing to re-bind")
@@ -1395,7 +1061,6 @@ impl AnswererStatus {
         }
     }
 
-    /// The acquisition's side of the handover door, cloned for one ask.
     fn sender(&self) -> Option<mpsc::Sender<HandoverCommand>> {
         self.0
             .commands
@@ -1405,8 +1070,6 @@ impl AnswererStatus {
     }
 }
 
-/// Answers a command the current state cannot serve: a handover request
-/// against a daemon that hosts no interim is a no-op, whatever it asked.
 fn refuse_command(command: HandoverCommand) {
     match command {
         HandoverCommand::Release(reply) | HandoverCommand::Cancel(reply) => {
@@ -1417,12 +1080,8 @@ fn refuse_command(command: HandoverCommand) {
     }
 }
 
-/// The status a daemon that published its rows reports, by the holder its
-/// hello ack named: the manager-held service, or another daemon hosting
-/// the single-operator interim. The port it carries is the bind the
-/// answerer serving while the publish holds — the service's recorded one,
-/// [`recorded_service_bind`], which is not this daemon's hook port when
-/// the machine pins that elsewhere.
+/// The port is the serving answerer's bind ([`recorded_service_bind`]), which is not this
+/// daemon's hook port when the machine pins that elsewhere.
 fn registered_status(holder: &str, port: u16) -> minimald_rpc::ZoneAnswererStatus {
     if holder == SERVICE_HOLDER {
         minimald_rpc::ZoneAnswererStatus::ManagerHeld { port }
@@ -1431,9 +1090,6 @@ fn registered_status(holder: &str, port: u16) -> minimald_rpc::ZoneAnswererStatu
     }
 }
 
-/// The one info line at this daemon's first publish, the diagnostics
-/// contract's: publish-or-host, the hook port, the channel path — and which
-/// answerer holds the port, as its hello ack named it.
 fn announce_publish(holder: &str, port: u16, channel: &std::path::Path, node: &str) {
     let whose = match holder {
         SERVICE_HOLDER => "the manager-held answerer service",
@@ -1451,7 +1107,6 @@ fn announce_publish(holder: &str, port: u16, channel: &std::path::Path, node: &s
     );
 }
 
-/// Warns the rows a publish lost, with the reasons the answerer named.
 fn warn_refused(node: &str, refused: &[RefusedRow]) {
     for row in refused {
         tracing::warn!(
@@ -1464,15 +1119,10 @@ fn warn_refused(node: &str, refused: &[RefusedRow]) {
     }
 }
 
-/// Surfaces a channel that is present but did not answer, or a hook port
-/// some other process holds: the status names the port
-/// (`PortHeldNoChannel`, the state its readers spell "this host's names
-/// are not answered") and one first-entry warn carries `why`, because the
-/// same fault re-decided every pass needs one line, not a wall of them.
-/// A publish whose channel closed: this daemon holds no socket at the hook
-/// port while it publishes, so the loss is not [`surface_error`]'s "port held
-/// with no channel". The status reads `Starting` until the acquisition
-/// reconnects or hosts, and the warn names the loss once per streak.
+/// A publish whose channel closed. This daemon holds no socket at the hook port while it
+/// publishes, so this is not [`surface_error`]'s port held with no channel. The status reads
+/// `Starting` until the acquisition reconnects or hosts, and the warn names the loss once per
+/// streak.
 fn surface_channel_lost(status: &AnswererStatus, erroring: &mut bool, why: &str) {
     if !*erroring {
         *erroring = true;
@@ -1485,12 +1135,10 @@ fn surface_channel_lost(status: &AnswererStatus, erroring: &mut bool, why: &str)
     status.set(minimald_rpc::ZoneAnswererStatus::Starting);
 }
 
-/// In every state this is called from, this daemon neither hosts the
-/// answerer nor publishes to one, so the port its session replies report is
-/// cleared with it: a daemon that hosted or published before keeps no stale
-/// `zone_answerer_port` that says the port it lost is its own, and a reader
-/// that trusts the daemon's report over the status (`min ls`'s `DNS SERVICE`
-/// row) reads the status instead.
+/// Surfaces a channel that is present but did not answer, or a hook port another process holds:
+/// `PortHeldNoChannel` plus one warn on first entry. This daemon neither hosts nor publishes
+/// here, so its reported `zone_answerer_port` is cleared and no stale port says the lost one is
+/// its own.
 async fn surface_error(
     state: &crate::server::ServerStateHandle,
     status: &AnswererStatus,
@@ -1511,31 +1159,20 @@ async fn surface_error(
     status.set(minimald_rpc::ZoneAnswererStatus::PortHeldNoChannel { port });
 }
 
-// ── T75's residual: re-check the carve-out of live deny-all boxes ────────────
-
-/// Re-runs the stale carve-out check (the one T75 ran at plan time
-/// only) for the live deny-all boxes a bind change or clear leaves behind:
-/// a box that launched while the table's recorded carve-out named the live
-/// bind keeps its resolver pointed at that bind for its whole life, and
-/// the table — root's, loaded by the step — is not this daemon's to move,
-/// so when the live bind moves or clears the honest act left is to name
-/// every such box in this daemon's log, with the remedy the launch
-/// refusal names. The acquisition's reconnect keeps the state short: a
-/// channel loss re-hosts the interim at the hook port, and the re-check
-/// that follows a restored bind says the recovery at info.
+/// Names every live deny-all box whose resolver carve-out no longer matches the live answerer
+/// bind, with the remedy the launch refusal names. The table is root's and not this daemon's to
+/// move.
 ///
-/// `live` is the bind the caller just wrote to the live-answerer cell (or
-/// `None`, having just cleared it); `said` is the last refusal this
-/// re-check logged, so the same stale state is named once, not once per
-/// pass, and the return to a matching bind is the one info line it owes.
+/// `live` is the bind just written to the live-answerer cell, or `None` after a clear. `said` is
+/// the last refusal logged, so the same stale state is named once and the return to a matching
+/// bind logs one info line.
 async fn recheck_live_carve_outs(
     manager: &crate::box_manager::BoxManagerHandle,
     live: Option<SocketAddr>,
     facts: &HolderFacts,
     said: &mut Option<String>,
 ) {
-    // A test's stand-in for the table probe's seconds, which no test host
-    // that cannot decide per box would otherwise pay.
+    // Test stand-in for the table probe's duration.
     #[cfg(test)]
     {
         let stall = RECHECK_STALL.with(std::cell::Cell::get);
@@ -1543,19 +1180,13 @@ async fn recheck_live_carve_outs(
             tokio::time::sleep(stall).await;
         }
     }
-    // Only a host that decides a host-address box's verdict per box has
-    // boxes whose carve-out is a fact the table enforces; on any other host
-    // there is nothing to re-check and nothing a bind change could break.
+    // Only a host that decides per box has carve-outs the table enforces.
     if !crate::box_runtime::host_ip_enforcement_fact().can_decide_per_box() {
         return;
     }
-    // The recorded half of the comparison, read the same way a launch
-    // reads it — the record the step wrote beside its marker, re-read now
-    // because the table's target is the one thing that cannot have moved
-    // with the bind.
-    // The probe spawns a child under the process-wide probe lock and waits
-    // up to its own deadline, so it runs on the blocking pool, as its doc
-    // asks of an async caller: this task keeps answering the control socket.
+    // Re-read the recorded carve-out, because the table's target cannot have moved with the bind.
+    // The probe spawns a child under the process-wide probe lock, so it runs on the blocking
+    // pool and this task keeps answering the control socket.
     let recorded = crate::traced::spawn_blocking(|| {
         crate::net::classifier::decide_now(
             std::path::Path::new(sandbox::classifier::TREE_ROOT),
@@ -1571,16 +1202,12 @@ async fn recheck_live_carve_outs(
 
 #[cfg(test)]
 thread_local! {
-    /// How long [`recheck_live_carve_outs`] stalls on this thread before it
-    /// runs: zero but on an acquisition a test drives with a stall.
+    /// Stall before the re-check runs on this thread, zero unless a test sets it.
     static RECHECK_STALL: std::cell::Cell<Duration> =
         const { std::cell::Cell::new(Duration::ZERO) };
 }
 
-/// [`recheck_live_carve_outs`] over a recorded half the caller names — the
-/// split the tests drive, pinning the record a real re-check re-reads so
-/// every arm of the comparison, the matching one included, is reachable
-/// from a test.
+/// [`recheck_live_carve_outs`] over a caller-named recorded half, so tests reach every arm.
 async fn recheck_live_carve_outs_against(
     manager: &crate::box_manager::BoxManagerHandle,
     recorded: Option<SocketAddrV4>,
@@ -1591,23 +1218,14 @@ async fn recheck_live_carve_outs_against(
     let refusal = crate::net::classifier::stale_carve_out_refusal(recorded, live);
     match refusal {
         Some(why) => {
-            // Who holds the target the stale carve-out still names: the
-            // probe says whether a box's lookups reach an answerer Minimal
-            // knows, nothing, or a listener Minimal does not own.
             let holder = recorded.map(|target| (target, classify_carve_out_target(target, facts)));
             let key = format!("{why} [holder: {:?}]", holder.map(|(_, class)| class));
-            // The same stale state is named once, not once per pass: a
-            // bind change is one event a person reads once, and the
-            // acquisition's polling would otherwise re-log every box on
-            // every wake slice the state outlives. A holder that changed
-            // is a new state.
+            // Name the same stale state once, or the acquisition's polling re-logs every box each
+            // wake slice. A changed holder is a new state.
             if said.as_deref() == Some(&key) {
                 return;
             }
-            // Name every live deny-all box the change leaves behind: the
-            // boxes whose launch placed them in a leaf of their own (the
-            // record's `per_box`), over this host's addresses (HostNet),
-            // with a declaration that decides to deny.
+            // Live deny-all boxes placed per box over host addresses.
             let infos = match manager.list().await {
                 Ok(infos) => infos,
                 Err(error) => {
@@ -1680,12 +1298,7 @@ async fn recheck_live_carve_outs_against(
     }
 }
 
-// ── the acquisition loop ─────────────────────────────────────────────────────
-
-/// Drives the publish-or-host acquisition on a native host, over the
-/// machine's own channel paths, for as long as `state`'s daemon lives
-/// (`state`'s shutdown token ends it). Started by
-/// `server::start_host_proxies` beside the hostname proxy.
+/// Drives the publish-or-host acquisition until `state`'s shutdown token ends it.
 pub(crate) async fn acquire(
     state: crate::server::ServerStateHandle,
     hook_port: u16,
@@ -1706,8 +1319,7 @@ pub(crate) async fn acquire(
     .await;
 }
 
-/// [`acquire`] over paths the caller names — the tests' entry, on
-/// temporary channel paths and a bounded release window.
+/// [`acquire`] over caller-named paths.
 async fn acquire_at(
     state: crate::server::ServerStateHandle,
     hook_port: u16,
@@ -1738,18 +1350,14 @@ async fn acquire_at(
             track.set_publishing(false);
             return;
         }
-        // ── the publish arm, fresh. The installed service first, decided
-        // by its marker: its channel or nothing.
+        // The installed service first, decided by its marker: its channel or nothing.
         let installed = paths.marker.exists();
-        // A name change waits for the installed answerer's ack only while
-        // there is one to publish into.
+        // A name change waits for the installed answerer's ack only while there is one.
         track.set_publishing(installed);
         let channel = &paths.channel;
-        // A socket at the channel path with no install marker is not the
-        // installed service's channel — a corpse's leftover or a foreign
-        // program's — and this daemon treats the path as absent: the host
-        // arm below decides the answerer, never a publish into a channel
-        // nobody installed.
+        // A socket at the channel path with no install marker is a leftover or a foreign
+        // program's, so the path counts as absent and the host arm decides. Never publish into a
+        // channel nobody installed.
         let stale_global_socket = !installed && std::fs::symlink_metadata(channel).is_ok();
         if stale_global_socket && !stale_global_once {
             stale_global_once = true;
@@ -1778,14 +1386,9 @@ async fn acquire_at(
                     published_once = true;
                     announce_publish(&published.holder, hook_port, channel, &node);
                 }
-                // While this daemon publishes, the live bind a deny-all
-                // box's carve-out must name is the manager-held answerer's
-                // recorded one — the bind the publish reached, and the
-                // cell the plan-time check reads. The port the status and
-                // the session replies name is the same recorded one, the
-                // service's own bind: this daemon's hook port can be
-                // pinned elsewhere than where the service serves, and the
-                // answerer actually serving is the service.
+                // The live bind a deny-all box's carve-out must name is the service's recorded one.
+                // The status and session replies name it too, because this daemon's hook port can
+                // be pinned elsewhere than where the service serves.
                 let service_bind = adopt_service_bind(
                     &state,
                     &status,
@@ -1794,15 +1397,11 @@ async fn acquire_at(
                     &mut unit_warned,
                 )
                 .await;
-                // The publish just landed over the channel: the service is
-                // live, so its bind (when the unit names one) is its own.
-                // The re-check runs beside the held publish, never before
-                // it: on a host that decides per box it probes the table,
-                // which takes seconds, and a name change registered while
-                // the first publish was in flight waits for the held
-                // publish's ack. Run first, the probe outlasted that wait's
-                // bound, and an activate right after a daemon start
-                // returned before its name answered.
+                // The service is live, so its bind is its own. The re-check runs beside the held
+                // publish, never before it. On a host that decides per box it probes the table for
+                // seconds, and a name change registered during the first publish waits for the held
+                // publish's ack. Run first, the probe outlasted that wait's bound and an activate
+                // right after a daemon start returned before its name answered.
                 let holder_facts = HolderFacts {
                     interim: None,
                     service: service_bind,
@@ -1827,8 +1426,7 @@ async fn acquire_at(
                     ),
                 );
                 if !held {
-                    // The connection's end is the whole withdrawal: the
-                    // cell this publish fed clears with it.
+                    // The connection's end withdraws the rows, so the cell clears with it.
                     crate::net::classifier::clear_live_answerer();
                     recheck_live_carve_outs(
                         &manager,
@@ -1840,8 +1438,7 @@ async fn acquire_at(
                 }
                 continue;
             }
-            // The service is installed and its channel did not answer: an
-            // error, never a reason to host.
+            // An installed service whose channel did not answer is an error, never a reason to host.
             Err(error) if installed => {
                 surface_error(
                     &state,
@@ -1860,17 +1457,12 @@ async fn acquire_at(
                 retry = (retry * 2).min(PORT_RECHECK);
                 continue;
             }
-            // The channel's path is absent: the answerer is nobody's, and
-            // the host arm below decides this daemon's.
+            // No channel at the path: the host arm decides.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            // A refused connect names a corpse: a socket file with no
-            // listener behind it, the leftover of a service that died
-            // with its sockets unmanaged. With no marker this state is
-            // caught before the connect (above); one reaching the connect
-            // is the race between the two reads, and the host arm takes
-            // the zone answerer from here all the same. The corpse's
-            // socket file is the service manager's own path to manage,
-            // not this daemon's to remove.
+            // A refused connect is a socket file with no listener, the leftover of a dead service.
+            // Without a marker this is caught before the connect, so reaching here is a race
+            // between the two reads. The host arm takes the answerer either way. The socket file
+            // is the service manager's to remove.
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 if !stale_once {
                     stale_once = true;
@@ -1882,8 +1474,7 @@ async fn acquire_at(
                     );
                 }
             }
-            // A live channel that refuses or times out is an error, never
-            // a reason to host. Retried with backoff.
+            // A live channel that refuses or times out is an error, never a reason to host.
             Err(error) => {
                 surface_error(
                     &state,
@@ -1898,8 +1489,7 @@ async fn acquire_at(
                 continue;
             }
         }
-        // ── the host arm: no service, no channel — this daemon hosts the
-        // answerer itself, when the hook port is free.
+        // Host arm: no service and no channel, so host the answerer when the hook port is free.
         match tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, hook_port)).await {
             Ok(socket) => {
                 host_the_interim(
@@ -1919,13 +1509,10 @@ async fn acquire_at(
                 )
                 .await;
             }
-            // No answerer channel and the hook port held: the holder is no
-            // client of this machine's channel (a native minimald never
-            // holds the port while another's channel answers — it
-            // publishes), so the holder is a foreign process or a daemon
-            // of another operator, and nothing here can answer. A loud
-            // error naming the port, its holder and the remedy, retried on
-            // the recheck cadence until the port frees.
+            // The hook port is held by a process that is no client of the channel (a native
+            // minimald publishes instead of holding the port while a channel answers), so the
+            // holder is foreign or another operator's daemon. Surface an error and retry on the
+            // recheck cadence.
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 let why = channelless_holder_error(hook_port, hook_port_holder(hook_port));
                 surface_error(&state, &status, hook_port, &mut erroring, &why).await;
@@ -1943,9 +1530,8 @@ async fn acquire_at(
     }
 }
 
-/// Waits out a backoff slice while refusing every handover command that
-/// arrives: a daemon with no answerer to release is a no-op to ask, and a
-/// command is answered now rather than queued for the next pass.
+/// Waits out a backoff slice, answering every handover command now with a no-op instead of
+/// queuing it.
 async fn wait_out_commands(
     commands: &mut mpsc::Receiver<HandoverCommand>,
     bound: Duration,
@@ -1963,27 +1549,22 @@ async fn wait_out_commands(
                 refuse_command(command);
             }
             _ = tokio::time::sleep(remaining) => return,
-            // A shutdown ends the wait now, not at the end of the slice: a
-            // daemon whose hook port a foreign process holds sits in this wait
-            // for the whole recheck cadence.
+            // A shutdown ends the wait now, not at the end of the slice: a foreign process
+            // holding the hook port keeps this wait running for the whole recheck cadence.
             () = shutdown.cancelled() => return,
         }
     }
 }
 
-/// Keeps one publish held: the connection's end (peeked per wake slice), a
-/// table change (a ping when a name change waits for its ack, and a
-/// diff-poll on the [`CONNECTION_POLL`] cadence for every other change),
-/// the [`PORT_RECHECK`] bound (a full re-publish), a handover command (a
-/// no-op while publishing — there is no interim to release), or the
-/// shutdown. Returns whether the connection is still held — `false` is the
-/// withdrawal, and the registration drops with the return: the
-/// connection's end is the whole withdrawal.
+/// Keeps one publish held until the connection closes, shutdown, or a handover command (a
+/// no-op, because there is no interim to release). Returns whether the connection is still held.
+/// `false` is the withdrawal, and the registration drops with the return.
 ///
-/// The diff baseline is `carried`, the rows the first publish sent at
-/// `carried_generation`, never a fresh read: a row registered while the
-/// first publish was in flight differs from it, so it goes out at the next
-/// wake rather than at the recheck.
+/// A table change wakes it by ping when a name change waits for its ack, and by a diff poll on
+/// [`CONNECTION_POLL`] otherwise. [`PORT_RECHECK`] forces a full re-publish.
+///
+/// The diff baseline is `carried`, never a fresh read: a row registered while the first publish
+/// was in flight differs from it, so it goes out at the next wake rather than at the recheck.
 #[expect(clippy::too_many_arguments, reason = "the loop's own state, threaded")]
 async fn hold_the_publish(
     registry: &Arc<std::sync::RwLock<HostnameRegistry>>,
@@ -2021,10 +1602,8 @@ async fn hold_the_publish(
                 send_observed(registry, &mut registration, node, &mut last, false).await
             }
             _ = tokio::time::sleep(CONNECTION_POLL) => {
-                // One peeked byte per slice: the connection's end is
-                // known at the slice, not at the next full republish,
-                // which is what keeps a service restart a short absence.
-                // Anything the peek could not say reads as the same loss.
+                // One peeked byte per slice, so a service restart is noticed at the slice and stays
+                // a short absence. Anything the peek could not say reads as the same loss.
                 if !registration.answerer_alive().unwrap_or(false) {
                     surface_channel_lost(
                         status,
@@ -2050,10 +1629,8 @@ async fn hold_the_publish(
     }
 }
 
-/// Sends the registry's table over the held publish when it differs from
-/// `last`, or always with `force`, and records the generation the ack
-/// covers. A table equal to `last` is already what the answerer holds, so
-/// its generation counts as acknowledged without a send.
+/// Sends the table when it differs from `last`, or always with `force`, and records the
+/// acknowledged generation. A table equal to `last` counts as acknowledged without a send.
 async fn send_observed(
     registry: &Arc<std::sync::RwLock<HostnameRegistry>>,
     registration: &mut Registration,
@@ -2074,23 +1651,15 @@ async fn send_observed(
     Ok(())
 }
 
-/// How a release window ended.
 enum WindowEnd {
-    /// The service's channel took this daemon's publish.
     Switched(Published),
     /// A cancel arrived: re-bind now, answering it once bound.
     Cancelled(oneshot::Sender<ReleaseReply>),
-    /// The window ran out with no channel and no cancel.
     TimedOut,
 }
 
-/// Hosts the interim answerer on `socket` (NET-138's recorded interim, on
-/// a native host) until a release hands the port to the installed service
-/// and this daemon's publish lands on the service's channel — or the
-/// window the release opened runs out or is cancelled, and the interim
-/// re-binds itself. Never returns otherwise: the answerer serves from
-/// this host-authored table for the daemon's life, and a re-bind that
-/// finds the port taken is the caller's next pass to surface.
+/// Hosts the interim answerer on `socket`. Returns on shutdown, after a switch to the installed
+/// service's channel, or when a re-bind fails, which the caller's next pass surfaces.
 #[expect(clippy::too_many_arguments, reason = "the loop's own state, threaded")]
 async fn host_the_interim(
     state: &crate::server::ServerStateHandle,
@@ -2131,19 +1700,14 @@ async fn host_the_interim(
              single-operator interim: the box zone answers here, from this \
              host-authored table, until the service's install releases it"
         );
-        // The interim serves the daemon's own registry — the same answerer
-        // this module always served, stopped by its token when a release
-        // frees the port. Its exit is reported rather than polled, so the
-        // wait below hears a serve loop that ends on its own (its receive
-        // returned an error) as readily as one a release stopped.
+        // The interim serves the daemon's own registry, stopped by its token when a release
+        // frees the port. Its exit is reported through `serve_done`, so the wait below hears a
+        // serve loop that ends on its own as readily as one a release stopped.
         let answerer = ZoneAnswerer::new(Arc::clone(registry), AnswerScope::Native);
         serve_stop = CancellationToken::new();
         let stop = serve_stop.clone();
         let serve_done = Arc::new(Notify::new());
         let done = Arc::clone(&serve_done);
-        // The socket this pass serves is the one the caller bound (the
-        // first pass) or the re-bind opened (every later one); None only
-        // between the take and the assignment, never at the take itself.
         let serve_socket = socket
             .take()
             .expect("every pass enters with a bound socket");
@@ -2160,15 +1724,13 @@ async fn host_the_interim(
                     }
                 }
             }
-            // The answerer no longer serves: a carve-out that named its
-            // bind now names nothing.
+            // The answerer no longer serves, so a carve-out that named its bind names nothing.
             crate::net::classifier::clear_live_answerer();
-            // The exit the inner loop answers, whatever arm ended the
-            // serve: a stop's exit is consumed by the arm that stopped it.
+            // Wakes the inner loop whichever arm ended the serve. The arm that stopped it consumes
+            // this exit.
             done.notify_one();
         });
         serve_task = Some(task);
-        // The interim's own bind is the live one while it serves.
         let bound = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), hook_port);
         state.set_zone_answerer_port(hook_port).await;
         crate::net::classifier::set_live_answerer(bound);
@@ -2185,7 +1747,6 @@ async fn host_the_interim(
                 "re-bound the interim answerer at 127.0.0.1:{hook_port}"
             )));
         }
-        // ── serve, and wait for the handover.
         loop {
             tokio::select! {
                 biased;
@@ -2198,13 +1759,9 @@ async fn host_the_interim(
                     return;
                 }
                 _ = serve_done.notified() => {
-                    // The serve loop exited on its own: its receive
-                    // returned an error, so the port it held is already
-                    // gone. The cell it cleared is the honest one, the
-                    // re-check names the boxes that clear leaves behind,
-                    // and the interim re-binds the port it lost — the
-                    // same re-bind a cancelled window runs, one pass
-                    // later than a serve that stops answering.
+                    // The serve loop exited on its own, so its receive errored and the port is gone.
+                    // The cleared cell is the honest one, the re-check names the boxes that leaves
+                    // behind, and the interim re-binds as a cancelled window does.
                     if let Some(task) = serve_task.take() {
                         let _ = task.await;
                     }
@@ -2212,17 +1769,15 @@ async fn host_the_interim(
                     status.set_hosting(false);
                     let lost = HolderFacts::of(paths, status, None).await;
                     recheck_live_carve_outs(manager, None, &lost, carve_out_said).await;
-                    // A serve that fails at once would otherwise re-bind
-                    // in a hot loop: wait a beat first, or stop on shutdown.
+                    // A serve that fails at once would re-bind in a hot loop, so wait first.
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => return,
                         _ = tokio::time::sleep(REBIND_BACKOFF) => {}
                     }
-                    // The backoff is a window another process can take the
-                    // freed port in: classify the target again, so a
-                    // deny-all box whose lookups now reach a foreign
-                    // listener is named before the re-bind.
+                    // Another process can take the freed port during the backoff. Classify the target
+                    // again so a deny-all box whose lookups now reach a foreign listener is named
+                    // before the re-bind.
                     let lost = HolderFacts::of(paths, status, None).await;
                     recheck_live_carve_outs(manager, None, &lost, carve_out_said).await;
                     match tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, hook_port)).await {
@@ -2253,8 +1808,6 @@ async fn host_the_interim(
                             ));
                         }
                         HandoverCommand::Release(reply_to) => {
-                            // Stop the serve, free the port, answer the
-                            // release once free, and open the window.
                             serve_stop.cancel();
                             if let Some(task) = serve_task.take() {
                                 let _ = task.await;
@@ -2282,10 +1835,8 @@ async fn host_the_interim(
                                 .await
                             {
                                 WindowEnd::Switched(published) => {
-                                    // The service took the port and this
-                                    // daemon's publish landed there: from
-                                    // now on this daemon is a channel
-                                    // client.
+                                    // The service took the port and this daemon's publish
+                                    // landed, so it is a channel client from now on.
                                     *erroring = false;
                                     status.set_hosting(false);
                                     publish_track_of(registry).set_publishing(true);
@@ -2358,8 +1909,7 @@ async fn host_the_interim(
                                     );
                                 }
                             }
-                            // Re-bind: the cancel and the timeout both end
-                            // here, the interim serving again.
+                            // Cancel and timeout both re-bind.
                             match tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, hook_port))
                                 .await
                             {
@@ -2393,11 +1943,8 @@ async fn host_the_interim(
     }
 }
 
-/// The window a release opens: the service's channel is polled for, its
-/// commands are answered, and the window itself bounds the wait
-/// ([`RELEASE_WINDOW`]). Ended by the channel's publish landing
-/// ([`WindowEnd::Switched`]), a cancel ([`WindowEnd::Cancelled`]), or the
-/// deadline ([`WindowEnd::TimedOut`]).
+/// Polls for the service's channel and answers commands until its publish lands, a cancel arrives
+/// or the window runs out.
 async fn release_window(
     paths: &AnswererPaths,
     registry: &Arc<std::sync::RwLock<HostnameRegistry>>,
@@ -2414,14 +1961,11 @@ async fn release_window(
         if remaining.is_zero() {
             return WindowEnd::TimedOut;
         }
-        // The channel is tried every poll, but only once the service's
-        // install marker says the service is there: a channel that answers
-        // with no marker is a corpse or a foreign program, not the service
-        // this window waits for. The try is bounded by what is left of the
-        // window — the hello and the publish can each take
-        // [`CHANNEL_REPLY_TIMEOUT`], and a window shorter than them must
-        // not overrun on a channel that never answers — and a try that
-        // failed is just the next poll's, not the window's end.
+        // Try the channel every poll once the install marker says the service is there. A channel
+        // that answers with no marker is a corpse or a foreign program. The try is bounded by
+        // the rest of the window, because the hello and the publish can each take
+        // [`CHANNEL_REPLY_TIMEOUT`] and a shorter window must not overrun. A failed try is the
+        // next poll's.
         if paths.marker.exists() {
             let attempt = tokio::time::timeout(
                 remaining,
@@ -2432,8 +1976,7 @@ async fn release_window(
                 return WindowEnd::Switched(published);
             }
         }
-        // The next poll, from now rather than from `remaining`: the
-        // connect above may have used part of the window, and a sleep on
+        // Sleep from now, not from `remaining`: the connect may have used part of the window, and
         // the stale figure would overrun the deadline by up to a poll.
         let next_poll = deadline.min(tokio::time::Instant::now() + RELEASE_POLL);
         tokio::select! {
@@ -2459,10 +2002,8 @@ async fn release_window(
     }
 }
 
-/// The process holding UDP `127.0.0.1:port`, as its pid and executable,
-/// when this process can see it: on Linux by the socket's inode in
-/// `/proc/net/udp` and the fd that names it. `None` when it is not
-/// knowable (another user's process, a foreign kernel table).
+/// The pid and executable of the process holding UDP `127.0.0.1:port`, read from `/proc`.
+/// `None` when it is not visible, such as another user's process.
 fn hook_port_holder(port: u16) -> Option<(u32, String)> {
     let wanted = [
         format!("0100007F:{port:04X}"),
@@ -2495,10 +2036,7 @@ fn hook_port_holder(port: u16) -> Option<(u32, String)> {
     None
 }
 
-/// The error a channelless holder surfaces: the hook port is held and no
-/// channel answers, so this daemon's names answer nowhere and its boxes'
-/// registrations cannot publish. Names the port, the holder (when this
-/// process can see one) and the remedy.
+/// The error for a held hook port that no answerer channel answers.
 fn channelless_holder_error(port: u16, holder: Option<(u32, String)>) -> String {
     match holder {
         Some((pid, exe)) => format!(
@@ -2529,9 +2067,6 @@ mod tests {
     use super::super::dns::{DEFAULT_HOST_ID, is_host_answerable};
     use super::*;
 
-    /// A `MakeWriter` accumulating everything written into a shared buffer, so
-    /// a test can assert on the structured fields a `tracing` event emitted.
-    /// Same helper as `proxy`'s tests: log capture is per-module scaffolding.
     #[derive(Clone, Default)]
     struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -2558,11 +2093,8 @@ mod tests {
         }
     }
 
-    /// A registry the way the daemon fills it: a `HostNet` box `web` (its name
-    /// routes to host loopback, R3.6) and an `OwnIp` box `api` attached at a
-    /// switch lease (on a VM host its name routes straight to the lease; on a native host it keeps the published-loopback model at the
-    /// address its creator handed — the host loopback, used exactly as
-    /// handed).
+    /// A `HostNet` box `web` and an `OwnIp` box `api`. Without a switch, `api` is published at host
+    /// loopback. With one, it is attached at a switch lease.
     fn registry(on_switch: bool) -> HostnameRegistry {
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, on_switch);
         reg.register_host_net(SessionId::nil(), "web");
@@ -2583,8 +2115,6 @@ mod tests {
         reg
     }
 
-    /// The answerer over a fresh registry, sharing it the way the daemon does
-    /// (behind the same `RwLock` the sessions manager hands out).
     fn answerer(
         reg: HostnameRegistry,
         scope: AnswerScope,
@@ -2592,25 +2122,19 @@ mod tests {
         ZoneAnswerer::new(Arc::new(std::sync::RwLock::new(reg)), scope)
     }
 
-    /// A source on this machine: a host resolver's datagram, from loopback.
     fn on_host() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353)
     }
 
-    /// A source from another host: TEST-NET-3, never assigned to a real
-    /// interface.
+    /// TEST-NET-3, never assigned to a real interface.
     fn off_host() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 5353)
     }
 
-    /// A source inside a microVM's switch fabric: an `OwnIp` box's lease, one
-    /// more L2 client on the host-local switch.
     fn on_fabric() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7)), 5353)
     }
 
-    /// Sends `datagram` to `answerer` as if from `peer` and decodes the reply
-    /// it produced, if any.
     fn exchange<T: Zone>(
         answ: &ZoneAnswerer<T>,
         peer: SocketAddr,
@@ -2620,14 +2144,8 @@ mod tests {
         Some(Message::from_vec(&reply).expect("the answerer's reply decodes"))
     }
 
-    /// NET-006: the zone answers only lookups that originate on this machine.
-    /// A datagram from another host gets nothing at all — not even a REFUSED,
-    /// which would tell a scanner a DNS server is here — and one warn line per
-    /// refusal names the source and the name it asked for. Natively the
-    /// listener binds loopback, so the per-datagram check is defense in depth;
-    /// inside a microVM the listener binds in-guest and the host-local switch
-    /// fabric is the fabric the gvproxy forwarder rides, so a fabric peer is
-    /// on-machine while an off-fabric one still gets nothing.
+    /// A refused datagram gets no reply, not even REFUSED, which would tell a scanner a DNS server is
+    /// here.
     #[test]
     fn min_internal_zone_not_served_off_host() {
         let buf = CaptureWriter::default();
@@ -2640,7 +2158,6 @@ mod tests {
         let native = answerer(registry(false), AnswerScope::Native);
         let lookup = encode_query("web.min.internal.", RecordType::A);
 
-        // A lookup from this machine is answered.
         let reply = exchange(&native, on_host(), &lookup).expect("an on-host lookup is answered");
         assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
         assert!(
@@ -2648,14 +2165,11 @@ mod tests {
             "the held name answers its address"
         );
 
-        // A lookup from another host gets nothing.
         assert!(
             exchange(&native, off_host(), &lookup).is_none(),
             "an off-host lookup must get no reply at all"
         );
 
-        // ...and one warn line per refusal, naming where it came from and what
-        // it asked for.
         let log = buf.contents();
         assert!(
             log.contains("web.min.internal"),
@@ -2670,9 +2184,7 @@ mod tests {
             "the refusal must say why, got: {log}"
         );
 
-        // In a microVM the listener binds in-guest: the host-local switch
-        // fabric is on-machine (the gvproxy forwarder rides it), and a source
-        // off that fabric is off-host all the same.
+        // The gvproxy forwarder rides the switch fabric, so a fabric peer is on this machine.
         let vm = answerer(
             registry(true),
             AnswerScope::Microvm {
@@ -2689,19 +2201,6 @@ mod tests {
         );
     }
 
-    /// NET-007: no certificate and no audit record names a `*.min.internal`
-    /// name. What this task adds to the system is the answerer and the zone
-    /// table, and this proves both carry no certificate material: every
-    /// certificate-bearing or name-carrying query type — CERT, TLSA, HTTPS,
-    /// SVCB, TXT, NULL — is answered NODATA with no record of that type (the
-    /// only record types an answer ever holds are A in the answers and the
-    /// zone's own SOA in the authority), and a zone-table row serializes to
-    /// exactly the name, its address, and its owner — there is no field for
-    /// anything else to ride in.
-    ///
-    /// The rest of the requirement already holds outside this change: the
-    /// daemon holds no certificate authority, and the tree writes no audit
-    /// log for the answerer to reach for.
     #[test]
     fn min_internal_absent_from_certs_and_audit() {
         let answ = answerer(registry(false), AnswerScope::Native);
@@ -2735,8 +2234,6 @@ mod tests {
             }
         }
 
-        // The zone table the state dump gains: name, address, owner — nothing
-        // else.
         let mut rows = registry(false).zone_table(&[]);
         let row = rows.pop().expect("the registered box has a row");
         assert_eq!(row.name, "web.min.internal");
@@ -2753,14 +2250,8 @@ mod tests {
         assert_eq!(fields["owner"].as_str(), Some("web"));
     }
 
-    /// NET-124: a lookup for any record type other than A on a name a box
-    /// holds answers NODATA — an empty NOERROR, authoritative — never
-    /// NXDOMAIN: negative caching is name-wide, browsers pair A lookups with
-    /// HTTPS-type ones, and NXDOMAIN would poison the live box's name. A name
-    /// held at an address the host may not be told answers the same way for
-    /// A itself: the box exists, so its name is never negatively poisoned. So
-    /// does the zone's own apex — it is held by the answerer, which cites the
-    /// zone's SOA in every negative.
+    /// A non-A lookup on a held name answers NODATA, never NXDOMAIN. Negative caching is name-wide and
+    /// browsers pair A lookups with HTTPS ones, so NXDOMAIN would poison the name of a live box.
     #[test]
     fn non_a_in_zone_query_is_nodata() {
         let native = answerer(registry(false), AnswerScope::Native);
@@ -2793,8 +2284,6 @@ mod tests {
             );
         }
 
-        // A name held at a switch lease (an `OwnIp` box on a VM host): even an
-        // A lookup is NODATA, not NXDOMAIN — held-without-A is not absent.
         let vm = answerer(
             registry(true),
             AnswerScope::Microvm {
@@ -2814,7 +2303,6 @@ mod tests {
         );
         assert!(reply.answers.is_empty());
 
-        // The zone's own apex: held by the answerer, so NODATA.
         let reply = exchange(
             &native,
             on_host(),
@@ -2825,11 +2313,7 @@ mod tests {
         assert!(reply.answers.is_empty());
     }
 
-    /// NET-003's host half on a native host: the interim answerer answers
-    /// `host.min.internal` at the host loopback, as the VM host daemon's
-    /// answerer does, in any letter case. The row is the answerer's own, so
-    /// a box registered as `host` at another address cannot take it, and the
-    /// row stays on this machine.
+    /// The host row belongs to the answerer, so a box registered as `host` cannot take it.
     #[test]
     fn interim_answerer_answers_host_min_internal_at_loopback() {
         let mut reg = registry(false);
@@ -2855,7 +2339,6 @@ mod tests {
             );
         }
 
-        // A non-A lookup on the host row is NODATA: the name is held.
         let reply = exchange(
             &native,
             on_host(),
@@ -2865,7 +2348,6 @@ mod tests {
         assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
         assert!(reply.answers.is_empty());
 
-        // Off the machine the host row is silent, like every zone name.
         assert!(
             native
                 .respond(
@@ -2876,11 +2358,9 @@ mod tests {
         );
     }
 
-    /// NET-124's sub-requirement: every negative — NODATA and NXDOMAIN —
-    /// carries the zone's SOA record in the authority section, so the host
-    /// resolver can cache it: RFC 2308's negative TTL is that record's TTL
-    /// capped by its `minimum`, and an uncacheable negative stalls every
-    /// lookup on a macOS host, not only the zone's.
+    /// Every negative carries the zone's SOA so the host resolver can cache it. The negative TTL is the
+    /// SOA's TTL capped by its `minimum` (RFC 2308), and an uncacheable negative stalls every lookup on
+    /// a macOS host.
     #[test]
     fn negative_answers_carry_zone_authority() {
         let native = answerer(registry(false), AnswerScope::Native);
@@ -2911,8 +2391,6 @@ mod tests {
             );
         }
 
-        // Held-without-A (an `OwnIp` box on a VM host) is a negative the same
-        // way: its NODATA carries the SOA too.
         let vm = answerer(
             registry(true),
             AnswerScope::Microvm {
@@ -2928,10 +2406,6 @@ mod tests {
         assert_eq!(reply.authorities.len(), 1, "NODATA carries the zone's SOA");
     }
 
-    /// NET-125: a lookup for an in-zone name that no box or node holds answers
-    /// NXDOMAIN — authoritative, no answers, the zone's SOA so the negative
-    /// caches. A name outside the box zone gets a different NXDOMAIN: see
-    /// [`out_of_zone_name_is_nxdomain_with_root_soa`].
     #[test]
     fn unknown_in_zone_name_is_nxdomain() {
         let native = answerer(registry(false), AnswerScope::Native);
@@ -2954,7 +2428,6 @@ mod tests {
             "NXDOMAIN carries the zone's SOA"
         );
 
-        // The deprecated three-label form of an unknown name is unknown too.
         let reply = exchange(
             &native,
             on_host(),
@@ -2963,7 +2436,6 @@ mod tests {
         .expect("the legacy form is answered");
         assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
 
-        // A withdrawn name is unknown again once its session ends.
         let shared = Arc::new(std::sync::RwLock::new(registry(false)));
         shared.write().unwrap().deregister("web");
         let answ = ZoneAnswerer::new(Arc::clone(&shared), AnswerScope::Native);
@@ -2979,8 +2451,6 @@ mod tests {
             "a withdrawn name is held by nothing"
         );
 
-        // Out of zone is NXDOMAIN too, but not the zone's own: not
-        // authoritative, and it never cites the zone's SOA.
         let reply = exchange(
             &native,
             on_host(),
@@ -2992,10 +2462,8 @@ mod tests {
         crate::net::dns_gate::tests::assert_cites_root_soa(&reply);
     }
 
-    /// NET-079, issue 3020: a name outside the box zone answers NXDOMAIN
-    /// citing the root-owned SOA with a 15 s minimum, for every query type.
-    /// It is never REFUSED: glibc reads REFUSED as a temporary failure, so a
-    /// native deny-all box with a host-address resolver retried it.
+    /// Never REFUSED: glibc reads REFUSED as a temporary failure, so a native deny-all box with a
+    /// host-address resolver retries it.
     #[test]
     fn out_of_zone_name_is_nxdomain_with_root_soa() {
         let native = answerer(registry(false), AnswerScope::Native);
@@ -3015,10 +2483,8 @@ mod tests {
         }
     }
 
-    /// NET-126: every record the answerer emits — A answers, and the SOA every
-    /// negative carries — holds a TTL of at most 15 s, so a box published a
-    /// moment ago is found without reloading the host resolver and no cached
-    /// answer outlives the registry's next change.
+    /// Every record has a TTL of at most 15 s, so a newly published box is found without reloading the
+    /// host resolver and no cached answer outlives the next registry change.
     #[test]
     fn zone_answers_carry_short_ttl() {
         let native = answerer(registry(false), AnswerScope::Native);
@@ -3039,7 +2505,6 @@ mod tests {
             }
         }
 
-        // The A answer itself: exactly the cap.
         let reply = exchange(
             &native,
             on_host(),
@@ -3049,15 +2514,9 @@ mod tests {
         assert_eq!(reply.answers[0].ttl, zone_answer::ANSWER_TTL_SECS);
     }
 
-    /// NET-127: an A lookup answered for the host OS carries only an address in
-    /// the reserved local range, the node's own addresses, or `127.0.0.1`.
-    /// The guard is the gate: any other address a route might hold — a box's
-    /// switch lease, an address another host owns — answers NODATA instead of
-    /// leaking, and NODATA rather than NXDOMAIN because the box exists.
+    /// An address outside the permitted classes answers NODATA, not NXDOMAIN, because the box exists.
     #[test]
     fn host_zone_a_answers_confined_to_local_addresses() {
-        // The guard: the three permitted classes answer, everything else does
-        // not.
         let node = [Ipv4Addr::new(192, 168, 1, 20)];
         assert!(
             is_host_answerable(Ipv4Addr::LOCALHOST, &node),
@@ -3084,7 +2543,6 @@ mod tests {
             "an address another host holds does not answer"
         );
 
-        // Through the answerer: a `HostNet` box answers the host loopback...
         let native = answerer(registry(false), AnswerScope::Native);
         let reply = exchange(
             &native,
@@ -3101,8 +2559,6 @@ mod tests {
         };
         assert_eq!(*addr, Ipv4Addr::LOCALHOST);
 
-        // ...and so does an `OwnIp` box on a native host, whose name keeps the
-        // published-loopback model.
         let reply = exchange(
             &native,
             on_host(),
@@ -3114,9 +2570,6 @@ mod tests {
         };
         assert_eq!(*addr, Ipv4Addr::LOCALHOST);
 
-        // The same `OwnIp` box on a VM host routes at its lease inside the
-        // fabric; the host is told nothing — no A answer, and the zone table
-        // reports the name held without an address, not absent.
         let vm = answerer(
             registry(true),
             AnswerScope::Microvm {
@@ -3142,12 +2595,7 @@ mod tests {
         assert_eq!(api.address, None, "held-without-A, not absent");
         assert_eq!(api.owner, "api");
     }
-    // ── the acquisition's tests: publish-or-host over the
-    // machine-global channel, its bounds and its handover ──────────────────
 
-    /// A UDP port free right now, drawn the way every test in this tree
-    /// draws one: bind, read, drop. The acquisition (or the service the
-    /// test stands in for it) binds it next.
     fn free_udp_port() -> u16 {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a probe binds");
         socket
@@ -3156,19 +2604,13 @@ mod tests {
             .port()
     }
 
-    /// Binds a UDP probe at `port`, proving it free. `Err` is the reason it
-    /// is not (a holder's refusal to name).
     fn probe_udp_port(port: u16) -> std::io::Result<()> {
         std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).map(|_| ())
     }
 
-    /// Drives one acquisition as the daemon's start does, on a detached
-    /// thread of its own — a whole runtime on one OS thread, so the
-    /// thread-local log capture in `buf` sees every line the acquisition
-    /// writes (the start line, the host arm's, the release window's) and
-    /// the assertions read them: a task free to migrate across a test
-    /// runtime's workers would leave its lines on threads the capture
-    /// never covered.
+    /// Runs the acquisition on its own OS thread with a current-thread runtime, so the thread-local log
+    /// capture in `buf` sees every line. A task migrating between runtime workers would log on threads
+    /// the capture does not cover.
     fn drive(
         state: crate::server::ServerStateHandle,
         hook_port: u16,
@@ -3188,9 +2630,8 @@ mod tests {
         )
     }
 
-    /// [`drive`] with every carve-out re-check on the acquisition's thread
-    /// stalled by `stall` first, the time a host that decides per box spends
-    /// probing its table.
+    /// [`drive`] with every carve-out re-check stalled by `stall`, as a host that probes its table per
+    /// box would stall it.
     fn drive_stalled(
         state: crate::server::ServerStateHandle,
         hook_port: u16,
@@ -3221,18 +2662,12 @@ mod tests {
             .expect("the acquisition's thread spawns")
     }
 
-    /// Ends a driven acquisition (cancels its token, then joins its thread),
-    /// so the port and paths it held are free for what the test does next.
     fn end(task: std::thread::JoinHandle<()>, shutdown: &CancellationToken) {
         shutdown.cancel();
         task.join()
             .expect("the acquisition thread ends once its token is cancelled");
     }
 
-    /// Polls the status cell until it reads `wanted` — the same bounds
-    /// `minvmd`'s answerer tests give their status: a 10 s deadline in 50 ms
-    /// steps, so a settled acquisition is seen at once and a stuck one
-    /// names where it stopped.
     async fn await_status_is(
         status: &AnswererStatus,
         wanted: minimald_rpc::ZoneAnswererStatus,
@@ -3252,9 +2687,6 @@ mod tests {
         }
     }
 
-    /// Sends one A query for `name` to the answerer serving at
-    /// 127.0.0.1:port and returns the decoded reply — the proof the tests
-    /// read, a real datagram answered by a real serve loop.
     async fn query_udp(port: u16, name: &str) -> Message {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -3274,9 +2706,6 @@ mod tests {
 
     use super::stand_in::{FakeServiceHandle, fake_manager_held_service};
 
-    /// Asks the control socket at `sock` one `verb` and reads the one reply
-    /// the door answers with — the wire the install step's ask travels on,
-    /// read back as the reply the daemon's log also named.
     async fn ask_control(
         sock: &std::path::Path,
         request: minimald_rpc::BoxControlRequest,
@@ -3304,12 +2733,8 @@ mod tests {
         }
     }
 
-    /// The re-check's holder classification, each case: a free target, the
-    /// interim's held bind, the installed service's held bind, and a held
-    /// target that is neither — a non-Minimal listener. The labels need
-    /// liveness, not an address match: a foreign holder at the interim's
-    /// bind after the interim died, or at the service's bind while the
-    /// service's channel does not answer, is non-Minimal.
+    /// The labels need liveness, not an address match. A foreign holder at the interim's bind after the
+    /// interim died, or at the service's bind while its channel does not answer, is non-Minimal.
     #[tokio::test]
     async fn carve_out_target_holder_is_classified() {
         let free = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_udp_port());
@@ -3348,8 +2773,6 @@ mod tests {
             CarveOutHolder::NonMinimal
         );
 
-        // The facts as the daemon builds them: a unit recording the held
-        // target, a channel path, and this daemon's own interim state.
         let dir = tempfile::tempdir().expect("a tempdir for the unit and the channel");
         let paths = AnswererPaths {
             channel: dir.path().join("answerer.sock"),
@@ -3363,12 +2786,8 @@ mod tests {
         .expect("the unit is written");
         let status = AnswererStatus::starting();
 
-        // The interim died (this daemon hosts nothing) and a foreign
-        // process holds its bind: non-Minimal, never the interim.
         let facts = HolderFacts::of(&paths, &status, at).await;
         assert_eq!(facts.interim, None, "a dead interim is no holder");
-        // The unit records the target but no channel answers: the service
-        // is not live, so the held port is a foreign process's.
         assert_eq!(
             facts.service, None,
             "a service whose channel is dead is no holder"
@@ -3378,7 +2797,6 @@ mod tests {
             CarveOutHolder::NonMinimal
         );
 
-        // While this daemon hosts the interim, its bind is the interim's.
         status.set_hosting(true);
         assert_eq!(
             classify_carve_out_target(target, &HolderFacts::of(&paths, &status, at).await),
@@ -3386,7 +2804,6 @@ mod tests {
         );
         status.set_hosting(false);
 
-        // While the service's channel answers, its recorded bind is its own.
         let _channel = tokio::net::UnixListener::bind(&paths.channel).expect("the channel binds");
         assert_eq!(
             classify_carve_out_target(target, &HolderFacts::of(&paths, &status, None).await),
@@ -3394,14 +2811,12 @@ mod tests {
         );
     }
 
-    /// A channel socket whose mode refuses the connect itself (the
-    /// owner-only socket of another account's service) is said in a plain
-    /// sentence, the service gate's own, never a bare `Permission denied`.
+    /// A channel whose mode refuses the connect gets a plain sentence, never a bare `Permission denied`.
     #[tokio::test]
     async fn a_connect_the_socket_mode_refuses_names_the_other_account() {
         use std::os::unix::fs::PermissionsExt as _;
         if nix::unistd::geteuid().is_root() {
-            // Root connects through any mode; there is no refusal to see.
+            // Root connects through any mode, so there is no refusal to see.
             return;
         }
         let dir = tempfile::tempdir().expect("a tempdir for the channel");
@@ -3416,9 +2831,7 @@ mod tests {
         assert_eq!(refused.to_string(), FOREIGN_CHANNEL_CONNECT);
     }
 
-    /// The recorded service bind is the installed unit's own
-    /// `ListenDatagram=`, read — not a constant — and nothing at all when
-    /// the unit names none: no default is assumed.
+    /// The bind comes from the unit's `ListenDatagram=`. A unit that names none yields `None`.
     #[test]
     fn recorded_service_bind_reads_the_installed_unit() {
         let dir = tempfile::tempdir().expect("a tempdir for the unit");
@@ -3441,10 +2854,8 @@ mod tests {
         assert_eq!(recorded_service_bind(&unit), None);
     }
 
-    /// A unit whose `ListenDatagram=` cannot be read claims no bind: the
-    /// daemon still publishes, but the status names no port (`Starting`),
-    /// no answerer port is reported, the cell is never set to the
-    /// documented default, and one warn names the unit.
+    /// An unreadable `ListenDatagram=` claims no bind. The cell never takes the default and one warn
+    /// names the unit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unreadable_service_unit_leaves_the_cell_unset() {
         let buf = CaptureWriter::default();
@@ -3478,7 +2889,6 @@ mod tests {
             shutdown.clone(),
             buf.clone(),
         );
-        // The publish lands, and the warn naming the unit follows it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while service.publishes().is_empty()
             || !buf
@@ -3520,10 +2930,7 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// A unit installed on another port moves the cell: while this daemon
-    /// publishes, the status, the reported port and the live-answerer cell
-    /// all take the service's recorded bind, never the daemon's own
-    /// (pinned) hook port.
+    /// A unit on another port moves the cell, never the daemon's own pinned hook port.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_unit_on_another_port_moves_the_cell() {
         let buf = CaptureWriter::default();
@@ -3585,16 +2992,9 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// NET-122's publish arm: with the answerer service installed and its
-    /// channel answering, the native daemon publishes its zone rows there
-    /// with its node id and hosts nothing — the hook port stays free, the
-    /// status says the manager holds the answerer, the live-answerer cell
-    /// takes the service's recorded bind (the one the loaded table's
-    /// carve-out names, T75's cell fed by the publish that reached it),
-    /// and the one start line names publish-or-host, the hook port and the
-    /// channel path. The held publish also keeps following the table: a
-    /// second registration's row reaches the service without the daemon
-    /// doing anything but diffing its registry.
+    /// With the service installed and its channel answering, the daemon publishes its rows with its node
+    /// id and hosts nothing. The held publish keeps following the registry, so a second registration's
+    /// row reaches the service.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_daemon_publishes_into_the_held_answerer() {
         let buf = CaptureWriter::default();
@@ -3630,10 +3030,8 @@ mod tests {
             shutdown.clone(),
             buf.clone(),
         );
-        // The status the publish leaves: the manager holds the answerer,
-        // and the port it serves on is the service's own recorded bind —
-        // not this daemon's hook port, which can be pinned elsewhere than
-        // where the service serves.
+        // The port is the service's recorded bind, not this daemon's hook port, which can be pinned
+        // elsewhere than where the service serves.
         await_status_is(
             &status,
             minimald_rpc::ZoneAnswererStatus::ManagerHeld {
@@ -3643,7 +3041,6 @@ mod tests {
         )
         .await;
 
-        // The service saw the registry's rows: the box's name, live.
         let first = service.publishes();
         assert!(
             first
@@ -3652,22 +3049,14 @@ mod tests {
             "the first publish carries the registry's zone rows, got {first:?}"
         );
 
-        // Hosts nothing: the hook port the daemon would have hosted on is
-        // still free — the manager-held service is the answerer, and this
-        // daemon is its client.
         probe_udp_port(hook_port).expect("the hook port stays free while the daemon publishes");
 
-        // The live-answerer cell: the manager-held answerer's recorded bind,
-        // the address and port the loaded table's carve-out names, so the
-        // plan-time check reads the answerer actually serving.
         assert_eq!(
             crate::net::classifier::live_answerer(),
             Some(recorded),
             "the cell takes the service's recorded bind while the publish is held"
         );
 
-        // The one start line: publish-or-host said publish, naming the hook
-        // port and the channel path.
         let log = buf.contents();
         assert!(
             log.contains("registered this table's zone rows"),
@@ -3682,9 +3071,6 @@ mod tests {
             "the start line names the channel path, got: {log}"
         );
 
-        // The held publish follows the table: a second registration's row
-        // reaches the service over the same connection, without a restart
-        // and without a full re-publish coming first.
         server
             .state
             .sessions_manager()
@@ -3713,13 +3099,9 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// NET-122's withdrawal: the connection's end is the whole publish, so
-    /// the service's end of one — a stop, a restart the manager does not
-    /// hold the socket through — clears the live-answerer cell the publish
-    /// fed (T75's cell, the plan-time check's live half), leaving the
-    /// host to say no answerer serves rather than one that died. The
-    /// channel that no longer answers with the marker still there is the
-    /// surfaced error, never a reason to host.
+    /// The publish lasts as long as the connection, so the service ending it clears the live-answerer
+    /// cell. A channel that stops answering while the marker is present is a surfaced error, never a
+    /// reason to host.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_withdrawal_clears_the_live_answerer_cell() {
         let buf = CaptureWriter::default();
@@ -3769,8 +3151,6 @@ mod tests {
             "the cell takes the service's recorded bind while the publish is held"
         );
 
-        // The withdrawal: the service stops, so its end of the connection
-        // — the publish's whole life — ends with it, and the cell clears.
         service.stop();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -3784,8 +3164,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        // The channel that stopped answering with the marker still there
-        // is the surfaced error: the hook port stays free, never hosted.
         await_status_is(
             &status,
             minimald_rpc::ZoneAnswererStatus::PortHeldNoChannel { port: hook_port },
@@ -3803,17 +3181,11 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// NET-079's residual, re-checked live: a bind change or clear names
-    /// every live deny-all box whose carve-out the change leaves stale —
-    /// each stale state once, not once per pass — and the return to a
-    /// matching bind is the one info line the recovery owes. Driven over a
-    /// real running box (the fact a launch places per box, a deny-all
-    /// host-address box holding it), against a recorded carve-out the
-    /// caller pins so every arm of the comparison is reached.
-    // The guard is taken before the server is even built and held across
-    // the awaited creates and re-checks on purpose: the fact is
-    // process-global, so under libtest another test's create or launch in
-    // the window would answer over it too.
+    /// A bind change or clear names each live deny-all box whose carve-out it leaves stale, once per
+    /// stale state. The return to a matching bind logs one info line. The test pins the recorded
+    /// carve-out so every arm of the comparison is reached.
+    // The guard is held across the awaited creates and re-checks because the fact is process-global,
+    // so another test's create or launch in the window would answer over it.
     #[expect(
         clippy::await_holding_lock,
         reason = "the fact is process-global, so the guard must span the awaited \
@@ -3839,9 +3211,6 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
 
-        // A deny-all host-address box: the shape whose carve-out is a
-        // fact the loaded table enforces, created and finalized the way a
-        // box a person attaches is.
         let mut deny_all = crate::test_harness::create_session_req("carve-out-box", "/uwu");
         deny_all.config.policy =
             minimald_rpc::BoxPolicy::new(Some(minimald_rpc::EgressPolicy::deny_all()), None);
@@ -3863,10 +3232,8 @@ mod tests {
             .await
             .unwrap();
 
-        // The attach is the launch: the mock launcher records the fact's
-        // per-box placement, and only a running box has the attrs the
-        // re-check filters on. The shell stays bound so the box stays
-        // running through the re-checks below.
+        // The mock launcher records the fact's per-box placement on attach, and only a running box has
+        // the attrs the re-check filters on. The shell stays bound so the box keeps running.
         let channel = client.open_shell(id).await;
         let manager = server.state.sessions_manager().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -3885,10 +3252,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        // The stale-state line the re-check logs per box, and the
-        // recovery line it logs once — counted over the capture, because
-        // a stale state named once per *state*, not once per pass, is the
-        // contract this pins.
+        // The contract is one line per stale state, not one per pass, so count lines over the capture.
         let stale_lines = |log: &str| -> usize {
             log.lines()
                 .filter(|line| line.contains("no longer names the answerer actually serving"))
@@ -3900,9 +3264,6 @@ mod tests {
                 .count()
         };
 
-        // The gate itself: with the fact decided, the re-check runs over
-        // the table's own record — re-read from the host's real tree, none
-        // on this host — and the box is named for the state it reads.
         let mut said = None;
         let facts = HolderFacts::default();
         recheck_live_carve_outs(
@@ -3915,8 +3276,6 @@ mod tests {
         let after_first = stale_lines(&capture.contents());
         assert_eq!(after_first, 1, "one stale state is one line per box");
 
-        // The same stale state on a later pass says nothing: the box is
-        // named once, not once per pass.
         recheck_live_carve_outs(
             &manager,
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7001)),
@@ -3930,11 +3289,8 @@ mod tests {
             "the same stale state is never re-logged"
         );
 
-        // The recorded half is what a test pins: the comparison's every
-        // arm, the matching one included. The bind changes — a new stale
-        // state, named once.
-        // A free target, so the probe classifies it free whatever this
-        // host runs at the answerer's documented port.
+        // A free target, so the probe classifies it free whatever this host runs at the answerer's
+        // documented port.
         let recorded = SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_udp_port());
         recheck_live_carve_outs_against(
             &manager,
@@ -3951,7 +3307,6 @@ mod tests {
             "a changed bind is a new stale state, named once"
         );
 
-        // The bind clears — named once.
         recheck_live_carve_outs_against(&manager, Some(recorded), None, &facts, &mut said).await;
         let after_clear = stale_lines(&capture.contents());
         assert_eq!(
@@ -3960,9 +3315,6 @@ mod tests {
             "a cleared bind is a new stale state, named once"
         );
 
-        // The bind matches the recorded carve-out again: the one info
-        // line the recovery owes, and the state that follows re-logs
-        // nothing.
         recheck_live_carve_outs_against(
             &manager,
             Some(recorded),
@@ -3983,9 +3335,6 @@ mod tests {
             "a matching bind logs no stale state"
         );
 
-        // A foreign process takes a target no Minimal answerer holds: the
-        // box is named at ERROR as reaching a non-Minimal listener, with
-        // the command that stops it.
         let foreign =
             std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a foreign listener binds");
         let Ok(SocketAddr::V4(foreign_at)) = foreign.local_addr() else {
@@ -4016,19 +3365,11 @@ mod tests {
         crate::box_runtime::clear_host_ip_enforcement_fact();
     }
 
-    /// NET-122's host arm and its bound: with no install marker and no
-    /// channel, the daemon hosts the interim answerer itself on the hook
-    /// port — the single-operator interim — and the zone answers its own
-    /// table over real UDP. A socket at the channel path is no channel
-    /// without the marker: a corpse's leftover or a foreign program's, it
-    /// is treated as absent — the path is where the *installed service*
-    /// serves, and nobody installed one. But the host arm is the
-    /// absent-channel arm only: an installed service's channel that is
-    /// present and answers no is a surfaced error, never a reason to
-    /// host, and the hook port stays free while the daemon retries it.
+    /// A socket at the channel path without the install marker is treated as absent, because the path
+    /// is where the installed service serves. A present channel that answers no is a surfaced error,
+    /// never a reason to host.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_daemon_hosts_only_when_the_channel_is_absent() {
-        // ── no channel at all: host the interim.
         let buf = CaptureWriter::default();
         let server = crate::test_harness::TestServer::new().await;
         server
@@ -4062,7 +3403,6 @@ mod tests {
         )
         .await;
 
-        // The zone answers from the daemon's own table, over real UDP.
         let reply = query_udp(hook_port, "web.min.internal.").await;
         assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
         assert!(
@@ -4070,7 +3410,6 @@ mod tests {
             "the held name answers its address from the interim"
         );
 
-        // The start line names the interim and the port it holds.
         let log = buf.contents();
         assert!(
             log.contains("holds the host loopback answerer port itself"),
@@ -4081,7 +3420,6 @@ mod tests {
             "the start line names the hook port, got: {log}"
         );
 
-        // The cell is the interim's own bind while it serves.
         assert_eq!(
             crate::net::classifier::live_answerer(),
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), hook_port)),
@@ -4090,9 +3428,6 @@ mod tests {
 
         end(task, &shutdown);
 
-        // ── a socket at the channel path with no marker: absent, the same
-        // host arm — nothing installed answers there, whoever's socket it
-        // is, and the one line says the path was treated as absent.
         let buf = CaptureWriter::default();
         let server = crate::test_harness::TestServer::new().await;
         let unmarked = dir.path().join("unmarked.sock");
@@ -4126,8 +3461,6 @@ mod tests {
 
         end(task, &shutdown);
 
-        // ── an installed service's channel that is present and answers
-        // no: a surfaced error, never a reason to host.
         let buf = CaptureWriter::default();
         let server = crate::test_harness::TestServer::new().await;
         let channel = dir.path().join("refusing.sock");
@@ -4140,9 +3473,6 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                // The hello is read and answered no: a present channel, a
-                // refusal — the state the host arm must not take as its
-                // own.
                 let _ = read_reply_line(&mut stream).await;
                 let _ = write_line(
                     &mut stream,
@@ -4188,13 +3518,9 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// NET-122's bounded handover: the native control socket answers the
-    /// release request (the answerer service's install step is the one
-    /// asker) by stopping the interim, freeing the hook port, and waiting
-    /// the bounded window for the service's channel; with no channel ever
-    /// coming, the daemon re-binds the interim on its own and the zone
-    /// answers again — and a cancel with no release pending is the no-op
-    /// its answer says it is.
+    /// The release request stops the interim, frees the hook port and waits the bounded window for the
+    /// service's channel. With none coming, the daemon re-binds the interim. A cancel with no release
+    /// pending is a no-op.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_release_rebinds_the_interim_when_the_channel_never_comes() {
         let buf = CaptureWriter::default();
@@ -4212,8 +3538,6 @@ mod tests {
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
 
-        // The real control surface, the door the install step knocks on:
-        // beside the acquisition, as the daemon's start starts them.
         crate::rpc::spawn_answerer_control(&server.state, status.clone())
             .await
             .expect("the answerer control socket binds");
@@ -4244,7 +3568,6 @@ mod tests {
             "the interim answers before the release"
         );
 
-        // A cancel with no release pending is a no-op.
         let (acted, detail) = ask_control(
             &sock,
             minimald_rpc::BoxControlRequest::ReleaseAnswererCancel,
@@ -4255,8 +3578,6 @@ mod tests {
             "a cancel with no release pending answers a no-op: {detail}"
         );
 
-        // The release: answered once the port is free, with the sentence
-        // the log also said.
         let (acted, detail) =
             ask_control(&sock, minimald_rpc::BoxControlRequest::ReleaseAnswerer).await;
         assert!(acted, "the release is answered as acted on: {detail}");
@@ -4266,9 +3587,6 @@ mod tests {
         );
         probe_udp_port(hook_port).expect("the hook port is free while the window waits");
 
-        // No channel comes: the window runs out and the daemon re-binds its
-        // interim on its own, logging both. The probe above dropped at once,
-        // so the re-bind is the one that takes the port.
         await_status_is(
             &status,
             minimald_rpc::ZoneAnswererStatus::Holder { port: hook_port },
@@ -4293,12 +3611,9 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// A daemon that hosted the interim and then lost its hook port to a
-    /// foreign process reports no answerer port once its status names the
-    /// held port: the replies' `zone_answerer_port` is cleared with the
-    /// `PortHeldNoChannel` status, so a reader that trusts a daemon-reported
-    /// port over the status (`min ls`'s `DNS SERVICE` row) reads the status
-    /// and names the held port, as `min finalize-install --show` does.
+    /// Once the status is `PortHeldNoChannel`, `zone_answerer_port` is cleared, so a reader that prefers
+    /// the daemon-reported port over the status (`min ls`'s `DNS SERVICE` row) reads the held port from
+    /// the status.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_interim_that_loses_its_port_reports_no_answerer_port() {
         let buf = CaptureWriter::default();
@@ -4338,8 +3653,6 @@ mod tests {
             "the hosting daemon reports its interim's port"
         );
 
-        // The release frees the port, and a foreign process takes it in the
-        // window: the re-bind fails and the host arm finds the port held.
         let (acted, detail) =
             ask_control(&sock, minimald_rpc::BoxControlRequest::ReleaseAnswerer).await;
         assert!(acted, "the release is answered as acted on: {detail}");
@@ -4361,8 +3674,6 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// Waits up to `bound` for the stand-in's held rows to answer `name`
-    /// as `wanted`, and says how long it took.
     async fn await_answer(
         service: &FakeServiceHandle,
         name: &str,
@@ -4384,9 +3695,8 @@ mod tests {
         }
     }
 
-    /// The daemon side of a stand-in installed answerer whose first publish
-    /// is held unacknowledged until `gate` is notified: returns once that
-    /// first publish has reached the service.
+    /// Starts a stand-in installed answerer whose first publish stays unacknowledged until `gate` is
+    /// notified, and returns once that publish has reached the service.
     async fn drive_gated(
         server: &crate::test_harness::TestServer,
         gate: Arc<tokio::sync::Notify>,
@@ -4400,8 +3710,7 @@ mod tests {
         drive_gated_stalled(server, gate, Duration::ZERO).await
     }
 
-    /// [`drive_gated`] with the acquisition's carve-out re-checks stalled
-    /// by `stall` ([`drive_stalled`]).
+    /// [`drive_gated`] with the carve-out re-checks stalled by `stall`.
     async fn drive_gated_stalled(
         server: &crate::test_harness::TestServer,
         gate: Arc<tokio::sync::Notify>,
@@ -4449,10 +3758,8 @@ mod tests {
         (service, task, shutdown, status, dir)
     }
 
-    /// NET-011: a row registered while the daemon's first publish is still
-    /// waiting for its ack goes out at the next slice, not at the 30 s
-    /// recheck. The held publish diffs against the rows the first publish
-    /// carried, so the row is a change it sends.
+    /// A row registered while the first publish waits for its ack goes out at the next slice, not at
+    /// the 30 s recheck, because the held publish diffs against the rows the first publish carried.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn row_registered_during_first_publish_reaches_answerer() {
         let server = crate::test_harness::TestServer::new().await;
@@ -4494,12 +3801,9 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// NET-011: a box registered while the daemon's first publish is in
-    /// flight is acknowledged inside the activate's wait, even when the
-    /// carve-out re-check after that publish takes longer than the wait. The
-    /// re-check runs beside the held publish, so the held publish sends the
-    /// row while the re-check still runs. Run before it, the re-check kept
-    /// the row from the answerer past the wait's bound.
+    /// A box registered while the first publish is in flight is acknowledged inside the activate's
+    /// wait even when the carve-out re-check takes longer. The re-check runs beside the held publish,
+    /// so the publish sends the row while the re-check still runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_carve_out_recheck_does_not_hold_back_a_new_name() {
         // Longer than the 2 s the activate waits (`NAME_CHANGE_BOUND`).
@@ -4530,10 +3834,8 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// NET-011: a registration's waiter resolves only once the installed
-    /// answerer acknowledged the row, so the name answers there the moment
-    /// the wait returns. That holds for a box registered while the daemon's
-    /// first publish is in flight, and for one registered after it.
+    /// A registration's waiter resolves only once the installed answerer acknowledged the row, for a
+    /// box registered during the first publish and for one registered after it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn activated_box_name_answers_at_installed_answerer_on_return() {
         let server = crate::test_harness::TestServer::new().await;
@@ -4541,7 +3843,6 @@ mod tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         let (service, task, shutdown, status, _dir) = drive_gated(&server, Arc::clone(&gate)).await;
 
-        // The first box, while the first publish waits for its ack.
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
             reg.register_host_net(SessionId::nil(), "web");
@@ -4571,7 +3872,6 @@ mod tests {
         )
         .await;
 
-        // A later box, with the publish held.
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
             reg.register_host_net(SessionId::mint(), "api");
@@ -4591,9 +3891,8 @@ mod tests {
         end(task, &shutdown);
     }
 
-    /// NET-012: a withdrawal's waiter resolves only once the installed
-    /// answerer acknowledged a table without the row, so the name is
-    /// NXDOMAIN there the moment the wait returns.
+    /// A withdrawal's waiter resolves only once the installed answerer acknowledged a table without
+    /// the row.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn destroyed_box_name_is_nxdomain_at_installed_answerer_on_return() {
         let server = crate::test_harness::TestServer::new().await;
@@ -4628,8 +3927,6 @@ mod tests {
         );
     }
 
-    /// With no installed answerer to publish into, the daemon's own table
-    /// is what answers, so a waiter resolves at once.
     #[test]
     fn name_change_waiter_resolves_at_once_without_an_installed_answerer() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4641,14 +3938,12 @@ mod tests {
         assert!(runtime.block_on(waiter.wait(Duration::ZERO)));
     }
 
-    /// The VM host daemon's snapshot of every type the channel carries. The
-    /// installed answerer speaks this wire, and this daemon's copies of the
+    /// The VM host daemon's snapshot of every type the channel carries. This daemon's copies of the
     /// node-side types must fit it.
     const WIRE_SNAPSHOT: &str = include_str!("../../../minvmd/tests/golden/answerer_channel.json");
 
-    /// Asserts that `sent`, as this daemon writes it, fits the pinned `ty`.
-    /// It must carry every field the answerer requires and no field the
-    /// answerer does not know, each as the JSON type the answerer reads.
+    /// Asserts that `sent` carries every field the answerer requires and no field it does not know,
+    /// each as the JSON type the answerer reads.
     fn assert_fits_the_wire<T: Serialize>(types: &serde_json_lenient::Value, ty: &str, sent: &T) {
         let full = types[ty]["full"]
             .as_object()
@@ -4678,9 +3973,6 @@ mod tests {
         }
     }
 
-    /// This daemon keeps its own copies of the channel's node-side types.
-    /// They must fit the wire the VM host daemon's snapshot pins for this
-    /// protocol version, in what this daemon sends and in what it reads.
     #[test]
     fn channel_lines_fit_the_wire_snapshot() {
         let snapshot: serde_json_lenient::Value =
@@ -4707,8 +3999,6 @@ mod tests {
         assert_fits_the_wire(types, "RegisteredRow", &row);
         assert_fits_the_wire(types, "PublishRequest", &PublishRequest { rows: vec![row] });
 
-        // Both forms of the answerer's reply parse, and the refused rows a
-        // full reply carries come through whole.
         for form in ["full", "minimal"] {
             let pinned = &types["RegistrationReply"][form];
             let reply: RegistrationReply = serde_json_lenient::from_value(pinned.clone())
@@ -4736,36 +4026,26 @@ mod tests {
     }
 }
 
-/// The installed answerer service, stood in for by tests: a channel that
-/// acknowledges and records every publish, and a daemon acquisition that
-/// publishes into it.
+/// Test stand-in for the installed answerer service.
 #[cfg(test)]
 pub(crate) mod stand_in {
     use std::sync::{Arc, Mutex};
 
     use super::*;
 
-    /// The manager-held answerer's channel half, as a test stands in for
-    /// the installed service: it holds no UDP port (the test's daemon
-    /// hosts nothing, and the hook port staying free is the proof),
-    /// answers the hello with `service` as the holder, and acks and
-    /// records every publish it is sent — the witness the publish
-    /// contract's assertions read.
+    /// The channel half of the manager-held answerer. It holds no UDP port, answers the hello with
+    /// `service` as the holder, and acks and records every publish.
     pub(crate) struct FakeServiceHandle {
-        /// The row sets the service was published, in the order they came.
         publishes: Arc<Mutex<Vec<Vec<RegisteredRow>>>>,
-        /// Stops the service's accept loop (its connections close with it).
         stop: CancellationToken,
-        /// The connections the service holds — the daemon's publish rides
-        /// one — so a stop can end them: the connection's end is the whole
-        /// withdrawal, the one event a stop must produce for the daemon.
+        /// The connections the service holds, so a stop can end them. The connection's end is the
+        /// withdrawal the daemon sees.
         connections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     }
 
     impl FakeServiceHandle {
-        /// What a lookup of `name` gets from the rows the service holds now,
-        /// its newest acknowledged publish: `None` for NXDOMAIN (no row),
-        /// `Some(address)` for a held name, with no address for NODATA.
+        /// `None` is NXDOMAIN, `Some(None)` is NODATA, and `Some(Some(address))` is a held name, read from
+        /// the newest acknowledged publish.
         pub(crate) fn answer(&self, name: &str) -> Option<Option<Ipv4Addr>> {
             self.publishes
                 .lock()
@@ -4776,15 +4056,12 @@ pub(crate) mod stand_in {
                 .map(|row| row.address)
         }
 
-        /// The row sets the service was published, in the order they came.
         pub(super) fn publishes(&self) -> Vec<Vec<RegisteredRow>> {
             self.publishes.lock().unwrap().clone()
         }
 
-        /// Stops standing in for the service: the accept loop ends, and
-        /// every connection it held is dropped — the service's end of the
-        /// channel, which is what a service stopping is to the daemon
-        /// holding a publish there.
+        /// Ends the accept loop and drops every connection, which is how a service stopping looks to a
+        /// daemon holding a publish.
         pub(crate) fn stop(&self) {
             self.stop.cancel();
             for connection in self.connections.lock().unwrap().drain(..) {
@@ -4793,17 +4070,14 @@ pub(crate) mod stand_in {
         }
     }
 
-    /// Stands in for the installed answerer service at `channel`: binds the
-    /// channel's listener on the calling task (so the daemon's first
-    /// connect finds it there, never racing the service up), then serves
-    /// hellos and publishes forever.
+    /// Binds the channel listener on the calling task, so the daemon's first connect cannot race the
+    /// service up, then serves hellos and publishes.
     pub(crate) fn fake_manager_held_service(channel: std::path::PathBuf) -> FakeServiceHandle {
         fake_manager_held_service_gated(channel, None, Duration::ZERO)
     }
 
-    /// [`fake_manager_held_service`] whose first publish is recorded at once but
-    /// acknowledged only once `first_ack` is notified, when a gate is given: the
-    /// window in which a daemon's first publish is in flight.
+    /// [`fake_manager_held_service`] whose first publish is recorded at once but acknowledged only when
+    /// `first_ack` is notified.
     pub(crate) fn fake_manager_held_service_gated(
         channel: std::path::PathBuf,
         first_ack: Option<Arc<tokio::sync::Notify>>,
@@ -4901,11 +4175,9 @@ pub(crate) mod stand_in {
     /// lookup made on return finds the name only when the return waited.
     const STAND_IN_ACK_DELAY: Duration = Duration::from_millis(300);
 
-    /// A daemon publishing into a stand-in installed answerer: the service,
-    /// the install marker beside its channel, and the daemon's acquisition
-    /// on a thread of its own. Dropping it ends both.
+    /// A daemon publishing into a stand-in service, with the install marker beside its channel.
+    /// Dropping it ends both.
     pub(crate) struct InstalledStandIn {
-        /// The stand-in service.
         pub(crate) service: FakeServiceHandle,
         shutdown: CancellationToken,
         task: Option<std::thread::JoinHandle<()>>,
@@ -4913,8 +4185,6 @@ pub(crate) mod stand_in {
     }
 
     impl InstalledStandIn {
-        /// Starts the service and `state`'s acquisition against it, and
-        /// waits until the daemon's publish is held.
         pub(crate) async fn start(state: crate::server::ServerStateHandle) -> Self {
             let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
             let channel = dir.path().join("answerer.sock");

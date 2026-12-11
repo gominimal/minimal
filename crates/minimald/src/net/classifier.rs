@@ -1,67 +1,11 @@
-//! The classifier a host-address box's egress verdict is decided on:
-//! which cohort subtree a box's declaration places it in, and
-//! whether this host can decide a verdict per box at all.
+//! Places each host-address box in a cgroup leaf under `boxes/deny` or `boxes/allow`, and probes whether this host's
+//! packet filter decides per box.
 //!
-//! A host-address box shares its host's network namespace, so no address of
-//! its own can carry its verdict. The classifier decides it on the box's
-//! *cgroup* instead: the box host places each host-address box in a leaf of
-//! its own under the classifier tree, and the packet filter matches that
-//! cgroup before any source translation — the verdict is decided inside the
-//! box host while the cohort still leaves as one identity outside
-//! it.
+//! `boxes/deny` refuses every connection except the one to the box zone's answerer. `boxes/allow` refuses nothing, so
+//! declarations that need a refusal are reported by [`unenforceable_rules`]. A leaf directly under `boxes/` matches
+//! neither subtree, which [`verdict_of`] and the sandbox layer's leaf arithmetic prevent.
 //!
-//! The two subtrees are the whole vocabulary. A box whose declaration
-//! admits no destination is placed under `boxes/deny`, where the table the
-//! privileged step installs refuses every connection it opens except the
-//! one to the resolver Minimal owns for it, at that resolver's own address
-//! and port; every other box is placed under `boxes/allow`, where only the
-//! cohort's identity is carried on its traffic — nothing is refused on a
-//! box's behalf there, so a declaration that asks it to refuse something
-//! (a `deny_subnets` entry, a narrowing allow list) can never reach the
-//! subtree enforced: a host that decides per box refuses it at create and
-//! at launch, over [`unenforceable_rules`] — the vocabulary's edge, and
-//! the one predicate both paths share — because the box would run placed
-//! and looking decided while its rules went unenforced, and on a host that
-//! cannot decide per box NET-079's exception stands instead: such a box
-//! runs unenforced and is recorded as such, never refused on that ground.
-//! A leaf directly under `boxes/` sits outside both subtrees, so the
-//! refusing rule's match on the subtree would silently miss it —
-//! [`verdict_of`] and the sandbox layer's leaf arithmetic are what keep
-//! that shape out of the daemon.
-//!
-//! Flow termination is the declaration's and the kernel's, never this
-//! module's. A box's declaration is fixed at create, so tightening its
-//! egress is a recreate, not an edit of a running box's subtree; a session
-//! stop kills the leaf's processes, and their sockets close with them —
-//! the classifier owns no conntrack writer and flushes nothing, because
-//! the sockets closing *is* the termination. The rule set is fixed with
-//! the table: nothing is edited at box launch or stop.
-//!
-//! Whether the host can decide per box is read from the table's *effect*,
-//! never from a fact that merely vouches for it (design §7.4): the probe
-//! below places a short-lived child in a deny-subtree leaf and connects to
-//! a loopback listener the daemon holds, control leg first, and only a
-//! connection the filter refused reads as `per_box`. The step's presence
-//! marker says only that the installer ran — a marker survives a reboot
-//! whose table reload failed, a flush, a conflicting ruleset; the refusal
-//! does not, so the marker is the advisory's fact and the probe's is the
-//! verdict. The probe runs at daemon start and again before each
-//! host-address launch, because a table can go away between them. A host
-//! that decides nothing per box runs its host-address boxes unenforced
-//! (NET-079's exception), with the cause named at session start and the
-//! install command printed only when a command can end the cause — except
-//! the one state where the box's own declaration is the thing this host
-//! cannot honour: a deny-all box over either probe cause — the table not
-//! refusing, or its effect unreadable — would run placed and looking
-//! decided while nothing refuses it, so the launch refuses it on either
-//! kind of host, and its other host-address boxes run unenforced and say
-//! so per launch. The guest refuses on the same ground plus its own: its
-//! daemon is the only one that could have made its image load the table,
-//! so until it does, a deny-all host-address box is refused rather than
-//! run on a refusal that is not there (design §7.1) — and no installer
-//! exists for a person to run, so none is named; its other host-address
-//! boxes run unenforced like any host's and say so per launch, in the
-//! interim's words.
+//! The probe reads the table's effect because the install marker survives a reboot whose table reload failed.
 
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket,
@@ -72,21 +16,12 @@ use std::time::Duration;
 use common::fetchers::AnyUrl;
 use sandbox::config::Verdict;
 
-/// The loopback address the box zone's answerer serves at — the one
-/// destination a deny-all host-address box's connections are admitted to:
-/// the resolver Minimal owns for the box, which answers the box
-/// zone and forwards nothing. A loopback-wide exception was considered and
-/// rejected (design §4.1): the rest of the host's loopback is where the
-/// host's own services and its forwarding resolver listen, and admitting a
-/// deny-all box to them would admit it to everything upstream.
+/// The loopback address of the box zone's answerer, the one destination a deny-all host-address box may reach.
+/// The rest of loopback is not admitted, because the host's own services and its forwarding resolver listen there.
 pub const ANSWERER_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-/// The leaf a task of a box runs in, and the verdict its plan
-/// follows. A task of a host-address box shares the namespace of its box, so
-/// the task joins the box's own existing leaf: the packet filter then decides
-/// the task's connections on the box's verdict, the same as for a process the
-/// box itself starts. A task places no leaf of its own. `None` for every
-/// other mode, and for a box the host placed in no leaf.
+/// The leaf a task of a box runs in, and the verdict its plan follows. A task of a host-address box shares its
+/// box's namespace, so it joins the box's existing leaf. `None` for every other mode and for a box placed in no leaf.
 pub(crate) fn task_box_leaf(
     mode: boxes::NetworkMode,
     box_leaf: Option<&sandbox::config::ClassifierLeaf>,
@@ -103,28 +38,15 @@ pub(crate) fn task_box_leaf(
     Some((leaf, verdict))
 }
 
-/// The decision a task in `leaf`, the existing leaf of its box, plans over.
-/// A native deny leaf of a running box exists only when its launch
-/// decided per box: a launch that did not is refused, or places no leaf. So
-/// the task carries a decided decision with the carve-out the tree records
-/// now, and its plan repeats the stale carve-out check of the box launch. The
-/// task does not probe the table again. `None` for an allow leaf, whose plan
-/// makes no such check.
+/// The decision a task in `leaf` plans over. A deny leaf of a running box exists only when its launch decided per
+/// box, so the decision is decided, with the carve-out the tree records now. `None` for an allow leaf.
 pub(crate) fn task_box_decision(leaf: &sandbox::config::ClassifierLeaf) -> Option<Decision> {
     leaf.is_deny()
         .then(|| Decision::decided().with_carve_out(recorded_carve_out(&leaf.tree_root())))
 }
 
-/// Which cohort subtree `declaration` places a box's leaf in: the
-/// deny subtree is for the declaration that admits no destination — the one
-/// shape `boxes::EgressPolicy::deny_all` materializes, every `allow_*`
-/// dimension present and empty — and nothing else. A box that declares
-/// anything it can reach is placed under `allow`, where the cohort's
-/// identity is carried and nothing is refused on its behalf: the
-/// classifier's per-box enforcement is the deny-all verdict, and a
-/// declaration that admits anything is not that. An absent section is the
-/// default's to decide, never a deny-all here — the deny-all default is an
-/// own-address box's.
+/// `Deny` only for the declaration that admits nothing. An absent section is the default's to decide, not a
+/// deny-all here.
 pub(crate) fn verdict_of(declaration: Option<&boxes::EgressPolicy>) -> Verdict {
     if declaration.is_some_and(boxes::EgressPolicy::admits_nothing) {
         return Verdict::Deny;
@@ -132,35 +54,17 @@ pub(crate) fn verdict_of(declaration: Option<&boxes::EgressPolicy>) -> Verdict {
     Verdict::Allow
 }
 
-/// One rule of a host-address box's egress declaration that this host's
-/// classifier cannot enforce: the field of the declaration that
-/// names it, and — for a `deny_subnets` rule, where one entry *is* the rule
-/// — the entry. Which declarations carry which rules is
-/// [`unenforceable_rules`]'s to say; this type only carries what it named,
-/// so the refusal's words ([`unenforceable_declaration_words`]) and the log
-/// line beside them name the same rules by construction.
+/// One rule of a host-address box's declaration that this host's classifier cannot enforce: the field that names it,
+/// and for `deny_subnets` the entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UnenforceableRule {
-    /// One `deny_subnets` entry: a range the declaration subtracts from
-    /// whatever its `allow_*` lists admit, while the loaded table's one
-    /// per-box verdict — deny-all, or refuse nothing — subtracts nothing.
     DenySubnets(String),
-    /// A present `allow_subnets` list: a narrowing of the subnets the box
-    /// may reach, which the allow subtree refuses nothing to enforce on a
-    /// box's behalf.
     AllowSubnets,
-    /// A present `allow_dns_hosts` list, what [`Self::AllowSubnets`] is for
-    /// names.
     AllowDnsHosts,
-    /// A present `allow_protocols` list, what [`Self::AllowSubnets`] is for
-    /// protocols.
     AllowProtocols,
 }
 
 impl UnenforceableRule {
-    /// The rule's own spelling for the refusal's words and the log line
-    /// beside them: the field a person's declaration named, with the entry
-    /// where the rule is one.
     pub(crate) fn describe(&self) -> String {
         match self {
             Self::DenySubnets(entry) => format!("deny_subnets {entry}"),
@@ -171,26 +75,11 @@ impl UnenforceableRule {
     }
 }
 
-/// Each rule of a host-address box's egress declaration that this host's
-/// classifier cannot enforce: the loaded table's per-box
-/// vocabulary is the two subtrees — deny-all, and refuse nothing — so every
-/// `deny_subnets` entry (a partial refusal the deny subtree does not spell)
-/// and every present `allow_*` list in a declaration that is not the
-/// deny-all shape (a narrowing the allow subtree has no rule to enforce)
-/// names a rule this host decides nothing for, except an empty destination
-/// list beside a non-empty one: that list grants and narrows nothing, so it
-/// names no rule. An absent section and the
-/// deny-all shape name nothing — the first is placed under `allow` exactly
-/// as the allow-all it is, and the second is the one shape the deny
-/// subtree enforces; a `deny_subnets` entry over the deny-all shape
-/// subtracts from an admitted set that is already empty, so it names
-/// nothing there either.
+/// Each rule of the declaration that the loaded table cannot enforce: every `deny_subnets` entry and every present
+/// `allow_*` list, unless the declaration is absent or deny-all. An empty destination list beside a non-empty one
+/// names no rule.
 ///
-/// Pure over the declaration, so the create path, which reads the daemon's
-/// one node fact for the host's state, and the launch path, which re-reads
-/// the host, name the same declaration's rules whatever each read said
-/// about the host — [`refuses_unenforceable_declaration`] is the half that
-/// folds the host in.
+/// Pure over the declaration, so create and launch name the same rules.
 pub(crate) fn unenforceable_rules(
     declaration: Option<&boxes::EgressPolicy>,
 ) -> Vec<UnenforceableRule> {
@@ -208,13 +97,9 @@ pub(crate) fn unenforceable_rules(
             .flatten()
             .map(|entry| UnenforceableRule::DenySubnets(entry.clone())),
     );
-    // An empty destination list beside a non-empty one grants nothing and
-    // narrows nothing: it is the list the in-force default fills in for a
-    // box that declared only the other one (`boxes::effective_egress`). It
-    // names no rule, so the launch, which reads the resolved section, and
-    // the create, which reads the declared one, name the same rules, and a
-    // refusal names only the flags the box was started with. The deny-all
-    // shape, both lists present and empty, returned above.
+    // An empty destination list beside a non-empty one is the default's fill-in (`boxes::effective_egress`) and grants
+    // and narrows nothing. Create reads the declared section and launch the resolved one, and both must name the
+    // same rules.
     let declares = |list: &Option<Vec<String>>| list.as_ref().is_some_and(|l| !l.is_empty());
     let names_a_rule = |list: &Option<Vec<String>>, other: &Option<Vec<String>>| {
         list.is_some() && (declares(list) || !declares(other))
@@ -231,21 +116,9 @@ pub(crate) fn unenforceable_rules(
     rules
 }
 
-/// Whether a host that decides per box refuses this host-address box, and
-/// the rules it is refused over: the one predicate the create
-/// path and the launch path share — the create reads the daemon's one node
-/// fact for its `can_decide_per_box`, the launch re-reads the host for
-/// its own, and neither spells the refusal of its own — so a declaration
-/// the classifier cannot enforce is refused the same way wherever it meets
-/// a host that decides per box. That is what closes the create-then-install
-/// race (a box created on a host that could not decide, relaunched on one
-/// that can, is refused at launch) and what reaches the boxes a persisted
-/// record can still relaunch.
-///
-/// `None` on a host that cannot decide per box — NET-079's exception stands
-/// there whole: the box is created, runs unenforced and is recorded as
-/// such, never refused on this ground — and `None` for any declaration the
-/// classifier can enforce, whatever the host.
+/// The rules a host that decides per box refuses this host-address box over. `None` on a host that cannot decide per
+/// box, where the box runs unenforced, and for a declaration the classifier can enforce. Create and launch share it,
+/// so a box created on a host that could not decide and relaunched on one that can is refused at launch.
 pub(crate) fn refuses_unenforceable_declaration(
     network_mode: boxes::NetworkMode,
     can_decide_per_box: bool,
@@ -258,17 +131,7 @@ pub(crate) fn refuses_unenforceable_declaration(
     (!rules.is_empty()).then_some(rules)
 }
 
-/// The refusal's words, spelled once for the two paths that make it: each
-/// unenforced rule by the field that names it, why this host has no rule
-/// for any of them, and — at the end, where a person still reading is
-/// looking — what to do about it: remove the rules, take the mode that
-/// enforces them, or declare the one shape this host's classifier
-/// enforces — by the flag that writes it, `--deny-all-egress`, or by the
-/// `egress` section in `minimal.toml`, since the rules can come from
-/// either. A refusal that names what it refused without saying how to
-/// get the box running leaves a person with nothing to type, and the
-/// words are the typed error a client sees, so the create and the launch
-/// say the same thing about the same declaration.
+/// The refusal's text, shared by create and launch so a client sees the same words for the same declaration.
 pub(crate) fn unenforceable_declaration_words(rules: &[UnenforceableRule]) -> String {
     let named = rules
         .iter()
@@ -283,13 +146,7 @@ pub(crate) fn unenforceable_declaration_words(rules: &[UnenforceableRule]) -> St
     )
 }
 
-/// The refusal both paths return over these rules, typed once:
-/// the create's `InvalidInput` is the launch's too, so the same
-/// declaration's refusal is the same machine-mode failure wherever a
-/// client meets it — at a create, where the RPC's `InvalidInput` arm is
-/// the machine's reading of it, or at a launch, where an `io::Error`'s
-/// kind is the one thing downstream that carries it — and the words both
-/// paths log and print are the one string above.
+/// The `InvalidInput` error for these rules, the same at create and at launch.
 pub(crate) fn unenforceable_declaration_refusal(rules: &[UnenforceableRule]) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -297,15 +154,12 @@ pub(crate) fn unenforceable_declaration_refusal(rules: &[UnenforceableRule]) -> 
     )
 }
 
-/// The refusal of a host-address declaration whose rules this host cannot
-/// enforce (NET-079), as a type, so the create's reply carries its exit
-/// code: 3, the architecture's code for a configuration the run cannot use
-/// (Karl, gominimal/minimal#4006). Its text is the words above.
+/// The refusal of a host-address declaration whose rules this host cannot enforce, as a type so the create's reply
+/// carries exit code 3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnenforceableDeclaration(pub(crate) String);
 
 impl UnenforceableDeclaration {
-    /// The exit code a client ends with on this refusal.
     pub(crate) const EXIT_CODE: u8 = 3;
 }
 
@@ -317,67 +171,29 @@ impl std::fmt::Display for UnenforceableDeclaration {
 
 impl std::error::Error for UnenforceableDeclaration {}
 
-/// Why a host cannot decide a box's egress verdict per box (NET-079): the
-/// causes the requirement names, each with its own remedy or none.
+/// Why a host cannot decide a box's egress verdict per box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// The privileged step's half is missing: the cohort's subtrees, or the
-    /// loaded table's presence marker, are not installed on this host.
-    /// Installing the step ends it, so the install command is named.
+    /// The cohort's subtrees or the table's presence marker are not installed. Installing the step ends it.
     StepNotInstalled,
-    /// The host cannot confine a box: no cgroup2 mount with `nsdelegate`
-    /// covers the classifier tree, so a box's cgroup namespace is not a
-    /// delegation boundary and no leaf under it confines a process. No
-    /// command ends it — the mount is the host's to make, and the step
-    /// refuses to install over a tree no cgroup2 covers — so none is
-    /// named.
+    /// No cgroup2 mount with `nsdelegate` covers the classifier tree, so a box's cgroup namespace is no delegation
+    /// boundary. No command ends it.
     CannotConfine,
-    /// The guest's boot has not loaded the deny table: guest-side classifier
-    /// enforcement is not available yet — no guest image loads the table
-    /// today — and there is no privileged step a person can run inside a
-    /// microVM to load one, so the person to tell is the image's builder,
-    /// not whoever is holding the session. A deny-all host-address box is
-    /// refused on this ground rather than placed in a leaf that decides
-    /// nothing, so no command is named.
+    /// The guest's boot has not loaded the deny table, and no privileged step can run inside a microVM to load one.
+    /// A deny-all host-address box is refused on this ground.
     GuestTableNotLoaded,
-    /// The step's half is installed and its marker says the table loaded,
-    /// but the table is not refusing: a probe placed in a deny leaf made a
-    /// connection the deny chain would have refused — completed, refused
-    /// with an errno the chain never reads as, or never reported inside the
-    /// probe's deadline. A marker survives a reboot whose reload failed or
-    /// a flush; a refusal does not, and the refusal is the fact a `per_box`
-    /// record rests on (design §7.4), so the marker alone decides nothing
-    /// here. A deny-all host-address box over this cause is refused on
-    /// either kind of host: its declaration promises a refusal this host is
-    /// not making, and it must not run looking decided while nothing
-    /// refuses it. Reloading the table ends it, so the install command is
-    /// named.
+    /// The marker says the table loaded, but a probe in a deny leaf made a connection the deny chain would have
+    /// refused: it completed, failed with an errno the chain never produces, or did not report within the deadline.
+    /// A deny-all host-address box is refused on either kind of host. Reloading the table ends it.
     TableNotEffective,
-    /// The table's effect could not be read: the daemon's own control-leg
-    /// connection to the probe's listener failed, or no probe child could be
-    /// placed in a deny leaf — so whether the table is refusing is unknown,
-    /// and an unknown effect is not a verdict (the probe reports the least
-    /// it can prove, never the most it can guess). A deny-all host-address
-    /// box over this cause is refused on either kind of host: an unproven
-    /// refusal is not one, and the box's declaration must not run on it.
-    /// No command is named because none is known to end it: the cause says
-    /// what failed to be read, and a person reading it decides what to look
-    /// at.
+    /// The table's effect could not be read: the control-leg connection to the probe's listener failed, or no probe
+    /// child could be placed in a deny leaf. A deny-all host-address box is refused on either kind of host. No command
+    /// is known to end it.
     ProbeUnreadable,
-    /// The step is installed, but this native daemon is not in its own
-    /// leaf: the placement unit is missing or out of date, or a start
-    /// outran it. A daemon outside the tree cannot
-    /// migrate a box into a leaf, so no box it launches is placed, and an
-    /// unplaced box is never refused on a probe cause (the launch's
-    /// `refused_unenforced_host_address_box`): every host-address box, a
-    /// deny-all one included, runs unenforced. Its probe reads only as a
-    /// table whose effect could not be read, so the decision is re-spelled
-    /// over the daemon's placement ([`Decision::over_daemon_placement`]),
-    /// and the advisory says what the launch does instead of what a placed
-    /// daemon would. `min finalize-install` reinstalls the placement unit,
-    /// which places the daemon at its next start, so the install command
-    /// is named. Native only: a guest daemon outside its tree refuses every
-    /// host-address box on that ground itself.
+    /// The step is installed but this native daemon is not in its own leaf, so no box it launches is placed and every
+    /// host-address box, a deny-all one included, runs unenforced. The decision is re-spelled by
+    /// [`Decision::over_daemon_placement`]. `min finalize-install` reinstalls the placement unit. Native only: a guest
+    /// daemon outside its tree refuses every host-address box.
     DaemonNotPlaced,
 }
 
@@ -415,32 +231,9 @@ impl Cause {
         }
     }
 
-    /// What this daemon does with a host-address box on this cause, spelled
-    /// for the cause's own host: the half of the start-up line that must say
-    /// what the next launch will actually do, because the two hosts answer
-    /// a host that cannot decide per box differently. In the guest the tree
-    /// and the table were the image's own to build: a tree that cannot
-    /// confine a box leaves nothing to place one in, so every host-address
-    /// box is refused, and on a table that is not loaded — guest-side
-    /// enforcement not being available yet — a deny-all box is refused
-    /// rather than run on a refusal that is not there, while every other
-    /// box needs no verdict enforced and runs.
-    ///
-    /// Natively, the causes the step or the host's own mount can end keep
-    /// the requirement's own exception (NET-079): the boxes run unenforced
-    /// and the launch's record says so. [`Cause::GuestTableNotLoaded`]
-    /// cannot arise natively ([`decide`] spells the same state
-    /// [`Cause::StepNotInstalled`] there), so it takes the state's native
-    /// meaning. The two probe causes are the exception's one limit — the
-    /// one state where the box's own declaration is the thing this host
-    /// cannot honour: a deny-all box placed in a leaf whose table is not
-    /// refusing, or whose effect could not be read, would run looking
-    /// decided while nothing refuses it, so the launch refuses it and the
-    /// boxes that need no verdict enforced still run. The match stays
-    /// exhaustive over causes, never claiming a host kind that cannot
-    /// produce it. [`Cause::DaemonNotPlaced`] is native only; its guest arm
-    /// is the guest's own unplaced state, where no box can be placed and
-    /// every host-address box is refused.
+    /// What this daemon does with a host-address box on this cause, as the start-up line says it. A guest refuses
+    /// every box it cannot place and, over any other cause, its deny-all boxes. A native host runs its boxes
+    /// unenforced, except a deny-all box over a probe cause, which would run looking decided while nothing refuses it.
     pub fn host_ip_box_outcome(self, guest: bool) -> &'static str {
         if guest {
             return match self {
@@ -469,18 +262,9 @@ impl Cause {
         }
     }
 
-    /// The exact command that ends this cause, when one can: the step's
-    /// install when the step is what is missing — NET-079 names that one —
-    /// and nothing for a host that cannot confine a box, because installing
-    /// the step over that tree would leave the cause standing, or for a
-    /// guest whose table its own image never loaded, because the person to
-    /// tell is the image's builder and no installer exists there. A table
-    /// the marker vouches for but the probe does not names nothing either:
-    /// the marker is what the install's item reads, so with it present the
-    /// install is a no-op, not a reload. A probe that could not read the
-    /// table names nothing: no command is known to make a probe run. A
-    /// daemon outside its leaf names the install, which reinstalls the unit
-    /// that places the daemon at its next start.
+    /// The command that ends this cause, when one exists. `None` for a tree no cgroup2 covers, a guest image that never
+    /// loaded the table, a probe that could not read the table, and a table whose marker is present: the install is
+    /// then a no-op, not a reload.
     pub fn install_command(self) -> Option<String> {
         match self {
             Self::StepNotInstalled | Self::DaemonNotPlaced => {
@@ -494,32 +278,10 @@ impl Cause {
     }
 }
 
-/// The advisory a native host that cannot decide per box owes a session
-/// start whose box declares egress: what the person asked the box
-/// for, that this machine cannot enforce it yet, what the box does instead,
-/// and the two ways to enforce it — `min finalize-install`, which finishes
-/// this host's install, or an own-address start, which enforces now. Two
-/// lines, the second indented, spelled once here so the create reply `min
-/// session activate` prints verbatim, the daemon's log line for that create
-/// and the banner the launch writes into the box's pty agree by
-/// construction. A declaration that admits nothing asked for "no network
-/// access"; one with a rule the classifier has no subtree for
-/// ([`unenforceable_rules`]) asked for "limited" access; a section that
-/// lists nothing asked for nothing restrictive, so the line says only that
-/// the box declares egress. The two probe causes refuse a deny-all box at
-/// placement rather than run it unenforced ([`Cause::host_ip_box_outcome`]),
-/// so over those the line says the box is refused instead of claiming it
-/// runs. A daemon outside its leaf places no box, so nothing is refused
-/// there ([`Cause::DaemonNotPlaced`]): the box runs, and the line says
-/// so. The install is named only where running it enforces the
-/// declaration: a cause no install ends names the own-address start alone
-/// and says why the install cannot help, and a declaration the classifier
-/// cannot enforce on a host address names the own-address start alone too,
-/// because a host that finished its install refuses such a box
-/// ([`refuses_unenforceable_declaration`]) rather than enforce it. So the
-/// advisory never hands a person a command that leaves the cause standing
-/// or gets the box refused. It is never a prompt: it names what a person
-/// may run, and running it is the person's act, never the session start's.
+/// The advisory a native host that cannot decide per box owes a session start whose box declares egress. Two lines,
+/// the second indented, shared by the create reply, the daemon's log line and the launch banner. The install is named
+/// only where it ends the cause and the declaration is enforceable on a host address, because a host that finished
+/// its install refuses an unenforceable declaration ([`refuses_unenforceable_declaration`]).
 pub fn advisory_text(cause: Cause, declaration: &boxes::EgressPolicy) -> String {
     let verdict = verdict_of(Some(declaration));
     let unenforceable = !unenforceable_rules(Some(declaration)).is_empty();
@@ -559,29 +321,19 @@ pub fn advisory_text(cause: Cause, declaration: &boxes::EgressPolicy) -> String 
     format!("note: {asked}, but this machine can't enforce it yet, {outcome}.\n  {enforce}")
 }
 
-/// Whether this host can decide a host-address box's egress verdict per box,
-/// and why not when it cannot: the fact the daemon reads at
-/// start and again before each host-address launch, the create response
-/// carries, and `min session activate` turns into the advisory at session
-/// start.
+/// Whether this host can decide a host-address box's egress verdict per box, and why not when it cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     decided: bool,
     cause: Option<Cause>,
-    /// The resolver carve-out the native table recorded beside its marker
-    /// ([`recorded_carve_out`]), as the decision read it: what a native
-    /// deny-all launch compares with the live answerer bind before it runs
-    /// ([`stale_carve_out_refusal`]). `None` where none is recorded.
+    /// The resolver carve-out the native table recorded ([`recorded_carve_out`]), which a native deny-all launch
+    /// compares with the live answerer bind ([`stale_carve_out_refusal`]). `None` where none is recorded.
     carve_out: Option<SocketAddrV4>,
 }
 
 impl Decision {
-    /// A host that decides per box: its covering cgroup2 confines, the
-    /// step's subtrees and marker are there, and a probe's connection out
-    /// of a deny leaf was refused the way the loaded table refuses — the
-    /// facts a verdict needs to be decided *on* something, guest or native
-    /// alike. The refusal is the one of them a reboot empties, which is why
-    /// it, not the marker beside it, is the fact the verdict rests on.
+    /// A host that decides per box. The probe's refusal, not the marker, is the fact the verdict rests on, because a
+    /// reboot empties the refusal and leaves the marker.
     pub fn decided() -> Self {
         Self {
             decided: true,
@@ -599,17 +351,9 @@ impl Decision {
         }
     }
 
-    /// This decision as an unplaced native daemon reads it: a
-    /// [`Cause::ProbeUnreadable`] read by a daemon outside its own leaf is
-    /// re-spelled [`Cause::DaemonNotPlaced`], because such a daemon's probe
-    /// child cannot be placed, so it reads only as a table it could not
-    /// read, while the launch that follows places no box and so refuses
-    /// none. [`Cause::TableNotEffective`] is kept as read: that reading needs
-    /// a probe child placed in the deny leaf, which proves this daemon can
-    /// place a box whatever its own leaf says, and its remedy is the
-    /// table's, not the placement's. The other causes already say the boxes
-    /// run unenforced, and a decided host, a placed daemon and the guest
-    /// keep their decision as read.
+    /// Re-spells [`Cause::ProbeUnreadable`] as [`Cause::DaemonNotPlaced`] for a native daemon outside its leaf, whose
+    /// probe child cannot be placed. [`Cause::TableNotEffective`] is kept, because reading it needs a probe child
+    /// placed in the deny leaf, which proves the daemon can place a box.
     #[must_use]
     pub fn over_daemon_placement(self, guest: bool, daemon_unplaced: bool) -> Self {
         match self.cause {
@@ -637,47 +381,36 @@ impl Decision {
         self.decided
     }
 
-    /// Why not, when it cannot.
+    /// Why this host cannot decide per box, when it cannot.
     pub fn cause(&self) -> Option<Cause> {
         self.cause
     }
 }
 
-/// The name of the `host_ip` cohort's blocked leaf under the cohort's
-/// `boxes/` directory. The privileged step makes it with the rest
-/// of the tree, and its table rejects UDP to port 443 from every socket in
-/// it. Spelled the same as `QUIC443_BLOCKED_DIR` in
-/// `scripts/install-host-classifier.sh`.
+/// The cohort's leaf under `boxes/` whose sockets the table rejects UDP to port 443 from. Must match
+/// `QUIC443_BLOCKED_DIR` in `scripts/install-host-classifier.sh`.
 pub const QUIC443_BLOCKED_DIR: &str = "quic443-blocked";
 
-/// The name of the table's set of box leaves that are refused UDP to port
-/// 443. Spelled the same as `QUIC443_LEAF_SET` in
+/// The table's set of box leaves refused UDP to port 443. Must match `QUIC443_LEAF_SET` in
 /// `scripts/install-host-classifier.sh`.
 pub const QUIC443_LEAF_SET: &str = "quic443_blocked_leaves";
 
-/// The name of the guest table's set of box leaves that can open a TCP
-/// connection to the Box Egress Proxy's address. Spelled the same
-/// as `PROXY_LANE_SET` in `scripts/install-host-classifier.sh`.
+/// The guest table's set of box leaves that can open a TCP connection to the Box Egress Proxy's address. Must match
+/// `PROXY_LANE_SET` in `scripts/install-host-classifier.sh`.
 pub const PROXY_LANE_SET: &str = "bep_lane_leaves";
 
-/// The name of the guest table's chain that fences one host-address box's
-/// steering answerer at `address`: `steer_127_53_0_1` for
-/// `127.53.0.1`. One chain per answerer, so its removal touches no other
-/// rule of the table.
+/// The guest table's chain that fences the steering answerer at `address`: `steer_127_53_0_1` for `127.53.0.1`.
+/// One chain per answerer, so removing it touches no other rule.
 #[must_use]
 pub(crate) fn steering_fence_chain(address: Ipv4Addr) -> String {
     let [a, b, c, d] = address.octets();
     format!("steer_{a}_{b}_{c}_{d}")
 }
 
-/// The `nft -f` script that fences the steering answerer at
-/// `address`:`port` to the box leaf `leaf`, spelled as its path below the
-/// cgroup2 mount. A socket created in `leaf` may reach the
-/// answerer over UDP or TCP. Every other socket's packet to it is counted,
-/// logged at a bounded rate and rejected, so no other box and no other
-/// process of the guest gets this box's steered answers. The chain is a
-/// base chain of its own on the output hook, flushed before it is filled,
-/// so a second fence of one address replaces the first.
+/// The `nft -f` script that fences the steering answerer at `address`:`port` to the box leaf `leaf`, a path below the
+/// cgroup2 mount. Sockets in `leaf` may reach it over UDP or TCP. Every other packet to it is counted, logged at a
+/// bounded rate and rejected. The chain is flushed before it is filled, so a second fence of one address replaces the
+/// first.
 #[must_use]
 pub(crate) fn render_steering_fence(address: Ipv4Addr, port: u16, leaf: &Path) -> String {
     let chain = steering_fence_chain(address);
@@ -696,12 +429,9 @@ pub(crate) fn render_steering_fence(address: Ipv4Addr, port: u16, leaf: &Path) -
     )
 }
 
-/// The `nft -f` script that fences the steering answerer at
-/// `address`:`port` to no leaf at all: every socket's packet to it is
-/// counted, logged at a bounded rate and rejected. The plan sets
-/// it as soon as the answerer binds, so nothing reaches the answerer before
-/// attach knows the box's leaf and replaces it with
-/// [`render_steering_fence`].
+/// The `nft -f` script that fences the steering answerer at `address`:`port` to no leaf: every packet to it is
+/// rejected. The plan sets it when the answerer binds, until [`render_steering_fence`] replaces it once the box's
+/// leaf is known.
 #[must_use]
 pub(crate) fn render_steering_closed_fence(address: Ipv4Addr, port: u16) -> String {
     let chain = steering_fence_chain(address);
@@ -716,12 +446,8 @@ pub(crate) fn render_steering_closed_fence(address: Ipv4Addr, port: u16) -> Stri
     )
 }
 
-/// Closes the steering answerer at `address`:`port` to every leaf, until
-/// [`fence_steering_answerer`] admits the box's own.
-///
-/// # Errors
-///
-/// `nft` refuses the fence.
+/// Closes the steering answerer at `address`:`port` to every leaf, until [`fence_steering_answerer`] admits the
+/// box's own.
 pub(crate) async fn close_steering_answerer(
     nft: &Path,
     address: Ipv4Addr,
@@ -730,8 +456,6 @@ pub(crate) async fn close_steering_answerer(
     run_nft_script(nft, &render_steering_closed_fence(address, port)).await
 }
 
-/// The `nft -f` script that removes the fence of the steering answerer at
-/// `address`.
 #[must_use]
 pub(crate) fn render_steering_unfence(address: Ipv4Addr) -> String {
     let chain = steering_fence_chain(address);
@@ -751,8 +475,7 @@ pub(crate) fn unified_cgroup_path(text: &str) -> Option<PathBuf> {
         .map(|path| PathBuf::from(path.trim().trim_start_matches('/')))
 }
 
-/// Whether `rel`, a path below the cgroup2 mount, is a box leaf: a
-/// directory under the classifier tree's `boxes` directory.
+/// Whether `rel`, a path below the cgroup2 mount, is a directory under the classifier tree's `boxes` directory.
 #[must_use]
 pub(crate) fn is_box_leaf(rel: &Path) -> bool {
     let mut parts = rel.components().map(|part| part.as_os_str().to_owned());
@@ -773,20 +496,13 @@ pub(crate) fn is_safe_leaf_path(rel: &Path) -> bool {
     })
 }
 
-/// How many times a fence reads the box's cgroup before it gives up, and
-/// how long it waits between reads: the box's first process joins its own
-/// leaf before its program runs, which can be just after the launch hands
-/// the process to the network.
+/// How many times a fence reads the box's cgroup, and the wait between reads: the box's first process can join its
+/// leaf after the launch hands it to the network.
 const STEERING_FENCE_READS: usize = 20;
 const STEERING_FENCE_READ_WAIT: Duration = Duration::from_millis(50);
 
-/// The box leaf of the process `pid`, read from `/proc/<pid>/cgroup`
-/// until the process is in a box leaf, a bounded number of times.
-///
-/// # Errors
-///
-/// The file cannot be read, or the process is not in a box leaf after the
-/// last read.
+/// The box leaf of the process `pid`, read from `/proc/<pid>/cgroup` until the process is in one, at most
+/// `STEERING_FENCE_READS` times.
 pub(crate) async fn box_leaf_of(pid: u32) -> std::io::Result<PathBuf> {
     let file = format!("/proc/{pid}/cgroup");
     let mut last = None;
@@ -804,12 +520,7 @@ pub(crate) async fn box_leaf_of(pid: u32) -> std::io::Result<PathBuf> {
     )))
 }
 
-/// Runs `nft -f -` with `script` on stdin. The `nft` binary is `nft`: the
-/// guest's own in production, and a stand-in in a test.
-///
-/// # Errors
-///
-/// `nft` cannot be run, or it exits with a failure, with what it said.
+/// Runs `nft -f -` with `script` on stdin. `nft` is the guest's own in production and a stand-in in a test.
 pub(crate) async fn run_nft_script(nft: &Path, script: &str) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     let mut child = tokio::process::Command::new(nft)
@@ -825,9 +536,8 @@ pub(crate) async fn run_nft_script(nft: &Path, script: &str) -> std::io::Result<
                 format!("cannot run {}: {error}", nft.display()),
             )
         })?;
-    // nft may exit before it has read the whole script (a refusal on its first lines): the write then
-    // ends in EPIPE, and what nft said is in its stderr below, which is the error to report. Only an nft
-    // that exits 0 without reading its whole script is an error of its own.
+    // nft may exit before it has read the whole script, so the write ends in EPIPE and nft's stderr is the error to
+    // report. Only an nft that exits 0 without reading its whole script is an error of its own.
     let mut unread = false;
     if let Some(mut stdin) = child.stdin.take() {
         match stdin.write_all(script.as_bytes()).await {
@@ -861,14 +571,7 @@ pub(crate) async fn run_nft_script(nft: &Path, script: &str) -> std::io::Result<
     )))
 }
 
-/// Fences the steering answerer at `address`:`port` to the box leaf of
-/// the process `pid`: that leaf may reach it, and no other leaf
-/// may. Returns the leaf.
-///
-/// # Errors
-///
-/// The process's leaf cannot be read, its path holds a character that
-/// [`is_safe_leaf_path`] refuses, or `nft` refuses the fence.
+/// Fences the steering answerer at `address`:`port` to the box leaf of the process `pid`, and returns the leaf.
 pub(crate) async fn fence_steering_answerer(
     nft: &Path,
     address: Ipv4Addr,
@@ -892,9 +595,8 @@ pub(crate) async fn fence_steering_answerer(
     Ok(leaf)
 }
 
-/// Removes the fence of the steering answerer at `address`. A refusal is
-/// logged, not returned: the answerer is gone by then, and a fence of a
-/// gone answerer refuses only packets that nothing answers.
+/// Removes the fence of the steering answerer at `address`. A refusal is logged, not returned: the answerer is gone
+/// by then, and a fence of a gone answerer refuses only packets that nothing answers.
 pub(crate) async fn unfence_steering_answerer(nft: &Path, address: Ipv4Addr) {
     if let Err(error) = run_nft_script(nft, &render_steering_unfence(address)).await {
         tracing::debug!(
@@ -905,18 +607,15 @@ pub(crate) async fn unfence_steering_answerer(nft: &Path, address: Ipv4Addr) {
     }
 }
 
-/// The cohort's blocked leaf under the classifier tree `root`:
-/// `<root>/boxes/quic443-blocked`.
+/// The cohort's blocked leaf under the classifier tree `root`: `<root>/boxes/quic443-blocked`.
 #[must_use]
 pub fn quic443_blocked_leaf(root: &Path) -> PathBuf {
     root.join(sandbox::classifier::BOXES_DIR)
         .join(QUIC443_BLOCKED_DIR)
 }
 
-/// Whether a box's resolved `quic443` stance blocks UDP to port 443.
-/// The declared stance wins, and `auto` (also the stance of a
-/// policy that declares none) resolves on the lane's grants and steering.
-/// The same resolution the `own_ip` gate makes in `net::switch`.
+/// Whether a box's resolved `quic443` stance blocks UDP to port 443. `auto`, also the stance of a policy that declares
+/// none, resolves on the lane's grants and steering, as the `own_ip` gate in `net::switch` does.
 #[must_use]
 pub fn resolved_quic443_blocked(policy: &boxes::BoxPolicy) -> bool {
     use boxes::core::bep::{SecretGrant, Steering};
@@ -936,35 +635,25 @@ pub fn resolved_quic443_blocked(policy: &boxes::BoxPolicy) -> bool {
         .blocks(credentialed, steering)
 }
 
-/// The cgroup operations the cohort's stance is enforced with, behind a
-/// seam so a test can drive them without a kernel: read a cgroup's
-/// processes, move one process into a cgroup, name a process's parent, and
-/// add a box's own leaf to the table's blocked-leaves set or remove it.
+/// The cgroup operations the cohort's stance is enforced with, behind a seam so a test can drive them without a
+/// kernel.
 pub(crate) trait CgroupMoves {
-    /// The pids in `leaf`'s `cgroup.procs`.
     fn procs(&self, leaf: &Path) -> std::io::Result<Vec<i32>>;
-    /// Moves `pid` into `to`: one write of the pid to `to`'s
-    /// `cgroup.procs`. Inside the delegated slice this needs no capability.
+    /// Moves `pid` into `to` with one write to `to`'s `cgroup.procs`. Inside the delegated slice this needs no
+    /// capability.
     fn migrate(&self, pid: i32, to: &Path) -> std::io::Result<()>;
-    /// The parent of `pid`, `None` once it is gone.
     fn parent(&self, pid: i32) -> Option<i32>;
-    /// Adds the box leaf `leaf` to the table's set of leaves that are
-    /// refused UDP to port 443. A socket keeps the cgroup it was
-    /// created in, so this is what refuses a socket that a member opened in
-    /// its own leaf before the cohort turned blocked. The default changes
-    /// no set and fails with [`std::io::ErrorKind::Unsupported`], so a
-    /// seam that cannot change the set never counts a leaf as listed:
-    /// [`KernelMoves`] only moves processes, and the daemon's launch and
-    /// stop paths use a seam that runs the privileged helper. An
-    /// implementation logs its own refusal.
+    /// Adds `leaf` to the table's set of leaves refused UDP to port 443. A socket keeps the cgroup it was created in,
+    /// so this refuses a socket that a member opened in its own leaf before the cohort turned blocked. The default
+    /// changes no set and fails with [`std::io::ErrorKind::Unsupported`], so a seam that cannot change the set never
+    /// counts a leaf as listed. An implementation logs its own refusal.
     fn add_blocked_leaf(&self, leaf: &Path) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!("{} cannot be added to the blocked set here", leaf.display()),
         ))
     }
-    /// Removes the box leaf `leaf` from that set. The default changes no
-    /// set and fails, as [`Self::add_blocked_leaf`] says.
+    /// Removes `leaf` from that set. The default fails, as [`Self::add_blocked_leaf`] says.
     fn remove_blocked_leaf(&self, leaf: &Path) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -974,18 +663,15 @@ pub(crate) trait CgroupMoves {
             ),
         ))
     }
-    /// Adds the box leaf `leaf` to the guest table's set of leaves that
-    /// can connect to the proxy's address ([`PROXY_LANE_SET`]).
-    /// The default changes no set and fails, as
-    /// [`Self::add_blocked_leaf`] says.
+    /// Adds `leaf` to the guest table's set of leaves that can connect to the proxy's address ([`PROXY_LANE_SET`]).
+    /// The default fails, as [`Self::add_blocked_leaf`] says.
     fn add_lane_leaf(&self, leaf: &Path) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!("{} cannot be added to the lane set here", leaf.display()),
         ))
     }
-    /// Removes the box leaf `leaf` from that set. The default changes no
-    /// set and fails, as [`Self::add_blocked_leaf`] says.
+    /// Removes `leaf` from that set. The default fails, as [`Self::add_blocked_leaf`] says.
     fn remove_lane_leaf(&self, leaf: &Path) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -1020,38 +706,26 @@ impl CgroupMoves for KernelMoves {
     }
 }
 
-/// How many passes one move of a box's processes takes at most. A process
-/// that forks while the move runs leaves its child behind, so a move reads
-/// the source again until it is empty, or until this bound.
+/// How many passes one move of a box's processes takes at most. A process that forks while the move runs leaves its
+/// child behind, so a move reads the source again until it is empty or this bound.
 const COHORT_MOVE_PASSES: usize = 8;
 
-/// How far up its parents a process in the blocked leaf is followed to
-/// find the box it belongs to.
+/// How far up its parents a process in the blocked leaf is followed to find its box.
 const COHORT_OWNER_DEPTH: usize = 64;
 
-/// Why a `host_ip` box's processes could not be placed in the cohort's
-/// blocked leaf. The launch that asked for the placement fails
-/// with it, so a blocked stance never fails open. Its text ends up in the
-/// launch's refusal, after the reason that the refusal gives.
+/// Why a `host_ip` box's processes could not be placed in the cohort's blocked leaf. The launch fails with it, so a
+/// blocked stance never fails open.
 #[derive(Debug)]
 pub(crate) enum CohortPlaceError {
-    /// The cohort blocks, and this host's classifier tree has no blocked
-    /// leaf: its install predates the leaf.
+    /// The cohort blocks, and this host's classifier tree has no blocked leaf.
     NoBlockedLeaf,
-    /// A leaf's `cgroup.procs` could not be read.
     Read {
-        /// The leaf that was read.
         leaf: PathBuf,
-        /// The read's failure.
         error: std::io::Error,
     },
-    /// A live process could not be moved into the blocked leaf.
     Migrate {
-        /// The process.
         pid: i32,
-        /// The blocked leaf.
         leaf: PathBuf,
-        /// The write's failure.
         error: std::io::Error,
     },
     /// The box's own leaf still held processes after every pass.
@@ -1059,13 +733,10 @@ pub(crate) enum CohortPlaceError {
         /// The box's own leaf.
         leaf: PathBuf,
     },
-    /// The cohort blocks, and a member's own leaf could not be added to
-    /// the table's blocked-leaves set. A socket opened in that leaf before
-    /// the block would keep sending UDP 443.
+    /// The cohort blocks, and a member's own leaf could not be added to the table's blocked-leaves set. A socket
+    /// opened in that leaf before the block would keep sending UDP 443.
     Unlisted {
-        /// The member's own leaf.
         leaf: PathBuf,
-        /// The add's failure.
         error: std::io::Error,
     },
 }
@@ -1117,68 +788,41 @@ impl std::error::Error for CohortPlaceError {
     }
 }
 
-/// The `host_ip` cohort's stance on UDP to port 443: blocked
-/// when any resident member's resolved `quic443` stance is blocked. The
-/// cohort leaves as one address, so the most restrictive member wins, and
-/// a grant box costs its whole cohort HTTP/3. An `own_ip` box's stance is
-/// its own, decided at its relay, and never joins this.
+/// The `host_ip` cohort's stance on UDP to port 443: blocked when any resident member's resolved `quic443` stance is
+/// blocked. The cohort leaves as one address, so the most restrictive member wins. An `own_ip` box never joins it.
 ///
-/// Enforced by membership of the cohort's blocked leaf
-/// ([`quic443_blocked_leaf`]), never by an edit of the table: the table
-/// the privileged step loads rejects UDP to port 443 from that leaf with
-/// ICMP port unreachable. While [`Self::blocked`] is true, the processes
-/// of every resident member placed in the `allow` subtree are moved into
-/// the blocked leaf, and when the last blocking member leaves they are
-/// moved back to their own leaves. A move is a `cgroup.procs` write inside
-/// the delegated slice, which needs no CAP_NET_ADMIN. A moved process can
-/// still hold a socket it opened in its own leaf, and the socket keeps
-/// that leaf. So while the cohort blocks, the own leaf of each of those
-/// members is in the table's blocked-leaves set too
-/// ([`CgroupMoves::add_blocked_leaf`]): every leaf when the cohort turns
-/// blocked, a joining member's at its admit, and none once the last
-/// blocking member leaves. A member in the
-/// `deny` subtree stays where it is: its leaf already refuses everything
-/// but its resolver, UDP 443 included. The daemon's one cohort is
-/// [`cohort_quic443`].
+/// Enforced by membership of the blocked leaf ([`quic443_blocked_leaf`]), which the table rejects UDP to port 443
+/// from. While [`Self::blocked`] is true, the processes of every resident member in the `allow` subtree are moved
+/// into the blocked leaf, and moved back when the last blocking member leaves. A socket keeps the cgroup it was
+/// created in, so each such member's own leaf is also in the table's blocked-leaves set
+/// ([`CgroupMoves::add_blocked_leaf`]) while the cohort blocks. A member in the `deny` subtree stays where it is,
+/// because its leaf already refuses everything but its resolver. The daemon's one cohort is [`cohort_quic443`].
 ///
-/// The cohort also keeps each member's lane bit: whether the
-/// member declares a credentialed upstream that is in effect. The own leaf
-/// of each lane member in the `allow` subtree is in the guest table's
-/// [`PROXY_LANE_SET`] while it is resident
-/// ([`CgroupMoves::add_lane_leaf`]), and only a socket created in a leaf of
-/// that set can connect to the proxy's address. So a lane member is never
-/// moved into the blocked leaf. It stays in its own leaf, and its own leaf
-/// in the blocked-leaves set refuses its UDP 443. A member that declares no
-/// lane is never in the lane set.
+/// The cohort also keeps each member's lane bit: whether it declares a credentialed upstream in effect. The own leaf
+/// of each lane member in the `allow` subtree is in [`PROXY_LANE_SET`] while resident, and only a socket created in
+/// a leaf of that set can connect to the proxy's address. So a lane member is never moved into the blocked leaf, and
+/// its own leaf in the blocked-leaves set refuses its UDP 443.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CohortQuic443 {
-    /// Each resident member's resolved stance, by box id: `true` where it
-    /// blocks UDP to port 443.
+    /// Each resident member's resolved stance, by box id: `true` where it blocks UDP to port 443.
     members: std::collections::BTreeMap<String, bool>,
-    /// The blocked leaf, once learned and only while it is there. `None`
-    /// on a host whose install predates it: the stance is then logged as
-    /// not enforced, and nothing moves.
+    /// The blocked leaf, once learned. `None` on a host whose tree lacks it: the stance is then logged as not enforced
+    /// and nothing moves.
     blocked_leaf: Option<PathBuf>,
-    /// The own leaf of each resident member whose processes move: the
-    /// members placed in the `allow` subtree.
+    /// The own leaf of each resident member whose processes move, the members in the `allow` subtree.
     homes: std::collections::BTreeMap<String, PathBuf>,
-    /// The pids moved into the blocked leaf, by box id. A process in the
-    /// blocked leaf is sent home to the box whose moved pid is its own or
-    /// an ancestor's.
+    /// The pids moved into the blocked leaf, by box id. A process in the blocked leaf is sent home to the box whose
+    /// moved pid is its own or an ancestor's.
     moved: std::collections::BTreeMap<String, std::collections::BTreeSet<i32>>,
-    /// The own leaves in the table's blocked-leaves set, by box id: the
-    /// leaves whose add succeeded and that were not removed since.
+    /// The own leaves in the table's blocked-leaves set, by box id.
     listed: std::collections::BTreeMap<String, PathBuf>,
-    /// The resident members that declare a credentialed upstream in effect:
-    /// the members whose own leaf belongs in the lane set.
+    /// The resident members that declare a credentialed upstream in effect.
     lanes: std::collections::BTreeSet<String>,
-    /// The own leaves in the guest table's lane set, by box id: the leaves
-    /// whose add succeeded and that were not removed since.
+    /// The own leaves in the guest table's lane set, by box id.
     lane_listed: std::collections::BTreeMap<String, PathBuf>,
 }
 
 impl CohortQuic443 {
-    /// An empty cohort, for the daemon's one static.
     const fn new() -> Self {
         Self {
             members: std::collections::BTreeMap::new(),
@@ -1191,8 +835,7 @@ impl CohortQuic443 {
         }
     }
 
-    /// The own leaves in the guest table's lane set, as far as this cohort
-    /// knows: the adds that succeeded, less the removes.
+    /// The own leaves in the guest table's lane set.
     pub fn lane_leaves(&self) -> impl Iterator<Item = &Path> {
         self.lane_listed.values().map(PathBuf::as_path)
     }
@@ -1202,14 +845,10 @@ impl CohortQuic443 {
         self.lanes.iter().map(String::as_str)
     }
 
-    /// Brings the guest table's lane set in step with the cohort: the own
-    /// leaf of every resident lane member in the `allow` subtree, and no
-    /// other leaf. Each change logs one info line with the box,
-    /// its leaf and the lane members. A refused remove stays recorded for
-    /// the next change, unless the leaf is gone. A refused add is logged
-    /// and not recorded, so the next change tries it again. A refused add
-    /// fails closed: the member's connections to the proxy's address stay
-    /// refused, and its launch goes on.
+    /// Brings the guest table's lane set in step with the cohort: the own leaf of every resident lane member in the
+    /// `allow` subtree, and no other. Each change logs one info line. A refused remove stays recorded for the next
+    /// change, unless the leaf is gone. A refused add is logged and not recorded, so the next change retries it. It
+    /// fails closed: the member's connections to the proxy's address stay refused, and its launch goes on.
     fn sync_lane_set(&mut self, moves: &dyn CgroupMoves) {
         let want: std::collections::BTreeMap<String, PathBuf> = self
             .homes
@@ -1228,8 +867,7 @@ impl CohortQuic443 {
                 self.lane_listed.remove(&id);
                 self.log_lane_change(&id, &leaf, false);
             } else if !leaf.exists() {
-                // A gone cgroup's id is never reused: its element matches
-                // no socket.
+                // A gone cgroup's id is never reused, so its element matches no socket.
                 self.lane_listed.remove(&id);
             }
         }
@@ -1254,7 +892,6 @@ impl CohortQuic443 {
         }
     }
 
-    /// The one info line per change of the lane set.
     fn log_lane_change(&self, box_id: &str, leaf: &Path, added: bool) {
         let lane_members: Vec<&str> = self.lane_members().collect();
         if added {
@@ -1274,25 +911,18 @@ impl CohortQuic443 {
         }
     }
 
-    /// The own leaves in the table's blocked-leaves set, as far as this
-    /// cohort knows: the adds that succeeded, less the removes.
+    /// The own leaves in the table's blocked-leaves set.
     pub fn listed_leaves(&self) -> impl Iterator<Item = &Path> {
         self.listed.values().map(PathBuf::as_path)
     }
 
-    /// Brings the table's blocked-leaves set in step with the cohort: the
-    /// own leaf of every resident member whose processes move while the
-    /// cohort blocks, and no leaf while it does not. Each change logs one
-    /// info line with the leaf and the blocking members. A refused remove
-    /// stays recorded, and the next change tries it again. Only a leaf
-    /// that is gone is dropped from the record after a refused remove. A
-    /// refused add is not recorded, so the next change tries it again.
+    /// Brings the table's blocked-leaves set in step with the cohort: the own leaf of every resident member whose
+    /// processes move while the cohort blocks, and no leaf while it does not. Each change logs one info line. A refused
+    /// remove stays recorded and the next change retries it, unless the leaf is gone. A refused add is not recorded,
+    /// so the next change retries it.
     ///
-    /// # Errors
-    ///
-    /// [`CohortPlaceError::Unlisted`] for the first refused add, after
-    /// every other change was tried. Adds happen only while the cohort
-    /// blocks, so the error means a member's own leaf is not refused.
+    /// Returns [`CohortPlaceError::Unlisted`] for the first refused add, after every other change was tried. Adds
+    /// happen only while the cohort blocks, so the error means a member's own leaf is not refused.
     fn sync_leaf_set(&mut self, moves: &dyn CgroupMoves) -> Result<(), CohortPlaceError> {
         let want = if self.blocked() {
             self.homes.clone()
@@ -1310,13 +940,10 @@ impl CohortQuic443 {
                 self.listed.remove(&id);
                 self.log_set_change(&id, &leaf, false);
             } else if !leaf.exists() {
-                // The leaf's cgroup is gone. The kernel never gives its id
-                // to another cgroup, so its element matches no socket and
-                // nothing is left to remove.
+                // The leaf's cgroup is gone. The kernel never gives its id to another cgroup, so its element matches
+                // no socket.
                 self.listed.remove(&id);
             }
-            // Otherwise the leaf stays recorded, and the next change of the
-            // cohort retries the remove.
         }
         let mut refused = None;
         for (id, leaf) in want {
@@ -1336,7 +963,6 @@ impl CohortQuic443 {
         refused.map_or(Ok(()), Err)
     }
 
-    /// The one info line per change of the blocked-leaves set.
     fn log_set_change(&self, box_id: &str, leaf: &Path, added: bool) {
         let blocking: Vec<&str> = self.blocking_members().collect();
         if added {
@@ -1356,27 +982,23 @@ impl CohortQuic443 {
         }
     }
 
-    /// Records that the box `box_id` is resident in the cohort, with its
-    /// resolved stance. A box that joins again replaces its stance.
+    /// Records `box_id` as resident with its resolved stance, replacing any earlier one.
     pub fn join(&mut self, box_id: &str, blocked: bool) {
         self.members.insert(box_id.to_string(), blocked);
     }
 
-    /// Records that the box `box_id` left the cohort. Its stance stops
-    /// counting at once.
+    /// Records that `box_id` left the cohort.
     pub fn leave(&mut self, box_id: &str) {
         self.members.remove(box_id);
         self.lanes.remove(box_id);
     }
 
-    /// Whether the cohort blocks UDP to port 443: any resident member's
-    /// stance blocks it. An empty cohort blocks nothing.
+    /// Whether any resident member's stance blocks UDP to port 443.
     pub fn blocked(&self) -> bool {
         self.members.values().any(|blocked| *blocked)
     }
 
-    /// The resident members whose stance blocks, the boxes that cost the
-    /// cohort HTTP/3.
+    /// The resident members whose stance blocks.
     pub fn blocking_members(&self) -> impl Iterator<Item = &str> {
         self.members
             .iter()
@@ -1384,8 +1006,7 @@ impl CohortQuic443 {
             .map(|(id, _)| id.as_str())
     }
 
-    /// Learns where the cohort's blocked leaf is: `leaf` when it is there,
-    /// none when it is not.
+    /// Learns the blocked leaf: `leaf` when it is a directory, none when it is not.
     pub fn learn_blocked_leaf(&mut self, leaf: PathBuf) {
         self.blocked_leaf = leaf.is_dir().then_some(leaf);
     }
@@ -1395,10 +1016,8 @@ impl CohortQuic443 {
         self.blocked_leaf.as_deref()
     }
 
-    /// The leaf a process injected into `box_id` must join: the blocked
-    /// leaf while the cohort blocks and the box's processes move into it,
-    /// `None` when the box's own leaf is the right one. A lane member's
-    /// processes never move, so its answer is always `None`.
+    /// The leaf a process injected into `box_id` must join: the blocked leaf while the cohort blocks and the box's
+    /// processes move into it, else `None`. A lane member's processes never move.
     #[must_use]
     pub fn injection_leaf(&self, box_id: &str) -> Option<&Path> {
         if self.blocked() && self.homes.contains_key(box_id) && !self.lanes.contains(box_id) {
@@ -1408,12 +1027,9 @@ impl CohortQuic443 {
         }
     }
 
-    /// Records `pid`, the shim of a process injected into `box_id` while
-    /// the cohort blocked, under the box. The shim joins the blocked leaf
-    /// itself, and the record sends it and what it forks home with the box
-    /// when the block lifts. When the block lifted before this record, the
-    /// shim is sent home now. The record stays, so a shim that joins the
-    /// blocked leaf after that goes home when the next block lifts.
+    /// Records `pid`, the shim of a process injected into `box_id` while the cohort blocked. The shim joins the blocked
+    /// leaf itself, and the record sends it and what it forks home when the block lifts. When the block already
+    /// lifted, the shim is sent home now, and the record stays for the next block.
     pub(crate) fn adopt_injected(&mut self, box_id: &str, pid: i32, moves: &dyn CgroupMoves) {
         let Some(home) = self.homes.get(box_id).cloned() else {
             return;
@@ -1437,8 +1053,6 @@ impl CohortQuic443 {
         }
     }
 
-    /// Whether `pid` is recorded under `box_id`, to go home with the box
-    /// when the block lifts.
     #[cfg(test)]
     pub(crate) fn records(&self, box_id: &str, pid: i32) -> bool {
         self.moved
@@ -1446,21 +1060,15 @@ impl CohortQuic443 {
             .is_some_and(|pids| pids.contains(&pid))
     }
 
-    /// [`Self::join`], and the move that keeps the rule in step with it:
-    /// when the cohort turns blocked every member's processes move into
-    /// the blocked leaf, and when it already was, the joining box's do.
-    /// When the box re-joins with a weaker stance and was the only blocker,
-    /// every process in the blocked leaf goes home, as [`Self::depart`]
-    /// does. `home` is the box's own leaf when its processes are to move,
-    /// `None` for a box in the `deny` subtree or one placed in no leaf.
-    /// The box declares no lane: [`Self::admit_with_lane`] with `false`.
+    /// [`Self::join`], and the move that keeps the leaves in step: when the cohort turns blocked every member's
+    /// processes move into the blocked leaf, when it already was the joining box's do, and when the box was the only
+    /// blocker and re-joins with a weaker stance every process in the blocked leaf goes home, as [`Self::depart`]
+    /// does. `home` is the box's own leaf when its processes are to move, `None` for a box in the `deny` subtree or
+    /// one placed in no leaf.
     ///
-    /// # Errors
-    ///
-    /// A [`CohortPlaceError`] when the cohort blocks and a member's
-    /// processes cannot all be placed in the blocked leaf, or a member's
-    /// own leaf cannot be added to the blocked-leaves set. The box stays a
-    /// member: the caller fails its launch and calls [`Self::depart`].
+    /// Fails with a [`CohortPlaceError`] when a member's processes cannot all be placed in the blocked leaf or a
+    /// member's own leaf cannot be added to the blocked-leaves set. The box stays a member, so the caller fails its
+    /// launch and calls [`Self::depart`].
     #[cfg(test)]
     pub(crate) fn admit(
         &mut self,
@@ -1472,14 +1080,8 @@ impl CohortQuic443 {
         self.admit_with_lane(box_id, home, blocked, false, moves)
     }
 
-    /// [`Self::admit`] with the box's lane bit. A lane member's
-    /// own leaf joins the guest table's lane set while it is resident, and
-    /// its processes stay in that leaf when the cohort blocks.
-    ///
-    /// # Errors
-    ///
-    /// The [`CohortPlaceError`] of [`Self::admit`]. A refused add to the
-    /// lane set is logged and is not an error.
+    /// [`Self::admit`] with the box's lane bit. A lane member's processes stay in its own leaf when the cohort blocks.
+    /// A refused add to the lane set is logged and is not an error.
     pub(crate) fn admit_with_lane(
         &mut self,
         box_id: &str,
@@ -1526,9 +1128,8 @@ impl CohortQuic443 {
         listed
     }
 
-    /// [`Self::leave`], and the move back: when the last blocking member
-    /// leaves, every process in the blocked leaf goes back to its own box's
-    /// leaf.
+    /// [`Self::leave`], and the move back: when the last blocking member leaves, every process in the blocked leaf goes
+    /// back to its own box's leaf.
     pub(crate) fn depart(&mut self, box_id: &str, moves: &dyn CgroupMoves) {
         if !self.members.contains_key(box_id) {
             return;
@@ -1536,8 +1137,8 @@ impl CohortQuic443 {
         let was = self.blocked();
         self.leave(box_id);
         self.homes.remove(box_id);
-        // A stop cannot fail. A refused add here is a leaf whose launch
-        // already failed on it, and the helper logged the refusal.
+        // A stop cannot fail. A refused add here is a leaf whose launch already failed on it, and the helper logged the
+        // refusal.
         let _ = self.sync_leaf_set(moves);
         self.sync_lane_set(moves);
         let now = self.blocked();
@@ -1549,8 +1150,6 @@ impl CohortQuic443 {
         }
     }
 
-    /// The one info line per stance change, naming the box that flipped it
-    /// and the members that block now.
     fn log_flip(&self, box_id: &str) {
         let blocking: Vec<&str> = self.blocking_members().collect();
         tracing::info!(
@@ -1569,22 +1168,16 @@ impl CohortQuic443 {
         }
     }
 
-    /// Moves the processes of `box_id`'s own leaf into the blocked leaf.
-    /// It reads the leaf again after each pass, because a process that
-    /// forks while the move runs leaves its child behind. It ends when the
-    /// leaf is empty. A box with no own leaf to move from moves nothing.
-    ///
-    /// # Errors
-    ///
-    /// A [`CohortPlaceError`] when there is no blocked leaf, when the leaf
-    /// cannot be read, when a live process cannot be moved, or when the
+    /// Moves the processes of `box_id`'s own leaf into the blocked leaf, reading the leaf again after each pass because
+    /// a process that forks while the move runs leaves its child behind. A box with no own leaf to move from moves
+    /// nothing. Fails when there is no blocked leaf, the leaf cannot be read, a live process cannot be moved, or the
     /// leaf is not empty after [`COHORT_MOVE_PASSES`] passes.
     fn move_in(&mut self, box_id: &str, moves: &dyn CgroupMoves) -> Result<(), CohortPlaceError> {
         let Some(home) = self.homes.get(box_id).cloned() else {
             return Ok(());
         };
-        // BEP-083: a lane member stays in its own leaf, the leaf the lane
-        // set names. Its own leaf in the blocked-leaves set refuses UDP 443.
+        // A lane member stays in its own leaf, which the lane set names. Its own leaf in the blocked-leaves set refuses
+        // UDP 443.
         if self.lanes.contains(box_id) {
             return Ok(());
         }
@@ -1627,9 +1220,8 @@ impl CohortQuic443 {
         }
     }
 
-    /// Sends every process in the blocked leaf back to its own box's leaf,
-    /// after the block lifted. When `departed` left and lifted it, a process
-    /// of `departed` itself is ending with its box, and stays.
+    /// Sends every process in the blocked leaf back to its own box's leaf, after the block lifted. A process of
+    /// `departed`, which left and lifted the block, is ending with its box and stays.
     fn move_all_home(&mut self, departed: Option<&str>, moves: &dyn CgroupMoves) {
         let Some(blocked_leaf) = self.blocked_leaf.clone() else {
             self.moved.clear();
@@ -1678,8 +1270,7 @@ impl CohortQuic443 {
         self.moved.clear();
     }
 
-    /// The box a process in the blocked leaf belongs to: the one whose
-    /// moved pid is the process or one of its ancestors.
+    /// The box whose moved pid is the process or one of its ancestors.
     fn owner_of(&self, pid: i32, moves: &dyn CgroupMoves) -> Option<String> {
         let mut current = pid;
         for _ in 0..COHORT_OWNER_DEPTH {
@@ -1695,23 +1286,15 @@ impl CohortQuic443 {
     }
 }
 
-/// The daemon's one `host_ip` cohort.
 static COHORT_QUIC443: std::sync::Mutex<CohortQuic443> =
     std::sync::Mutex::new(CohortQuic443::new());
 
-/// The daemon's one `host_ip` cohort, for the launch and stop paths.
 pub(crate) fn cohort_quic443() -> &'static std::sync::Mutex<CohortQuic443> {
     &COHORT_QUIC443
 }
 
-/// A `host_ip` box joins `cohort` with its resolved stance
-/// ([`CohortQuic443::admit`]). Its processes move when it sits in the
-/// `allow` subtree of the classifier tree `root`. `lane` is the box's lane
-/// bit.
-///
-/// # Errors
-///
-/// The [`CohortPlaceError`] of [`CohortQuic443::admit`].
+/// A `host_ip` box joins `cohort` with its resolved stance ([`CohortQuic443::admit`]). Its processes move when it
+/// sits in the `allow` subtree of the classifier tree `root`.
 pub(crate) fn cohort_quic443_admit_over(
     cohort: &std::sync::Mutex<CohortQuic443>,
     root: &Path,
@@ -1729,8 +1312,7 @@ pub(crate) fn cohort_quic443_admit_over(
     cohort.admit_with_lane(box_id, home, blocked, lane, moves)
 }
 
-/// A `host_ip` box leaves `cohort` ([`CohortQuic443::depart`]). A box
-/// that never joined changes nothing.
+/// A `host_ip` box leaves `cohort` ([`CohortQuic443::depart`]). A box that never joined changes nothing.
 pub(crate) fn cohort_quic443_depart_over(
     cohort: &std::sync::Mutex<CohortQuic443>,
     box_id: &str,
@@ -1742,51 +1324,39 @@ pub(crate) fn cohort_quic443_depart_over(
     cohort.depart(box_id, moves);
 }
 
-/// A [`CgroupMoves`] over a stand-in tree, with the kernel's own meaning:
-/// a migration takes the pid out of every other cgroup and puts it in the
-/// target, and a process forked later lands where its parent is.
+/// A [`CgroupMoves`] over a stand-in tree with the kernel's meaning: a migration takes the pid out of every other
+/// cgroup and puts it in the target, and a process forked later lands where its parent is.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct StandinMoves {
-    /// Which cgroup each live pid is in.
     pub(crate) placed: std::sync::Mutex<std::collections::BTreeMap<i32, PathBuf>>,
-    /// Each pid's parent.
     pub(crate) parents: std::sync::Mutex<std::collections::BTreeMap<i32, i32>>,
-    /// The pids a migration refuses with `EACCES`, as a write to a leaf the
-    /// daemon was not delegated would.
+    /// The pids a migration refuses with `EACCES`, as a write to a leaf the daemon was not delegated would.
     pub(crate) refused: std::sync::Mutex<std::collections::BTreeSet<i32>>,
-    /// The leaves in the stand-in blocked-leaves set.
     pub(crate) listed: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
-    /// The leaves the stand-in helper refuses to add, as a host whose
-    /// helper is missing would.
+    /// The leaves the stand-in helper refuses to add, as a host whose helper is missing would.
     pub(crate) unlistable: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
-    /// The leaves the stand-in helper refuses to remove, as a transient
-    /// failure of `sudo` or `nft` would.
+    /// The leaves the stand-in helper refuses to remove, as a transient failure of `sudo` or `nft` would.
     pub(crate) unremovable: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
-    /// The leaves in the stand-in lane set.
     pub(crate) lane: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
 }
 
 #[cfg(test)]
 impl StandinMoves {
-    /// Starts `pid` in `leaf`, as a box's first process.
     pub(crate) fn spawn_in(&self, pid: i32, leaf: &Path) {
         self.placed.lock().unwrap().insert(pid, leaf.to_path_buf());
     }
 
-    /// Forks `child` from `parent`, in the parent's cgroup.
     pub(crate) fn fork(&self, parent: i32, child: i32) {
         let leaf = self.placed.lock().unwrap()[&parent].clone();
         self.placed.lock().unwrap().insert(child, leaf);
         self.parents.lock().unwrap().insert(child, parent);
     }
 
-    /// The cgroup `pid` is in now.
     pub(crate) fn where_is(&self, pid: i32) -> PathBuf {
         self.placed.lock().unwrap()[&pid].clone()
     }
 
-    /// Ends `pid`, as a box's stop does.
     pub(crate) fn kill(&self, pid: i32) {
         self.placed.lock().unwrap().remove(&pid);
     }
@@ -1849,30 +1419,20 @@ impl CgroupMoves for StandinMoves {
     }
 }
 
-/// The cgroup v2 delegation contract, the same three files the privileged
-/// step installs and refuses to run without: a delegated cgroup is its
-/// directory plus its `cgroup.procs`, `cgroup.threads` and
-/// `cgroup.subtree_control`.
+/// A delegated cgroup is its directory plus these files, the ones the privileged step refuses to run without.
 const DELEGATION_FILES: [&str; 3] = ["cgroup.procs", "cgroup.threads", "cgroup.subtree_control"];
 
-/// The loopback families the probe reads the filter over. Loopback is
-/// where the probe's own listener sits, and the two addresses are the two
-/// ways a process on this host reaches it. A family that is not enabled on
-/// this host is not probed — which is why [`Reading::Refused`] carries the
-/// families it read: a family it did not read is a family whose bypass it
-/// cannot see.
+/// The loopback families the probe reads the filter over. A family not enabled on this host is not probed, which is
+/// why [`Reading::Refused`] carries the families it read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
-    /// IPv4 loopback, where a connection the chain rejects with `icmpx
-    /// admin-prohibited` reads as EHOSTUNREACH.
+    /// IPv4 loopback, where a connection the chain rejects with `icmpx admin-prohibited` reads as EHOSTUNREACH.
     V4,
     /// IPv6 loopback, where the same rejection reads as EACCES.
     V6,
 }
 
 impl Family {
-    /// The loopback address this family probes: the address its listener
-    /// binds and its child connects to.
     pub(crate) const fn loopback(self) -> IpAddr {
         match self {
             Self::V4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1880,8 +1440,6 @@ impl Family {
         }
     }
 
-    /// The family's own spelling for the probe's log record: the address a
-    /// person reads, not the enum's.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::V4 => "127.0.0.1",
@@ -1890,43 +1448,28 @@ impl Family {
     }
 }
 
-/// The errnos by which a connection refused by the table's deny chain reads
-/// on loopback (design §4.1): `reject with icmpx admin-prohibited`
-/// surfaces as EHOSTUNREACH over IPv4 and as EACCES over IPv6, and EPERM
-/// is a security module's refusal of the same connection. Nothing else
-/// reads as the table talking — ECONNREFUSED is the probe's own listener
-/// gone, ENETUNREACH a routing answer — so a refusal outside this set is
-/// evidence the table is not what refused, and no `per_box` reading is
-/// ever built on one.
+/// The errnos by which a connection refused by the table's deny chain reads on loopback: `reject with icmpx
+/// admin-prohibited` surfaces as EHOSTUNREACH over IPv4 and EACCES over IPv6, and EPERM is a security module's refusal
+/// of the same connection. ECONNREFUSED (the probe's own listener gone) and ENETUNREACH (a routing answer) are not the
+/// table, so a refusal outside this set is never read as `per_box`.
 const REJECT_SET: [libc::c_int; 3] = [libc::EHOSTUNREACH, libc::EACCES, libc::EPERM];
 
-/// How long the parent waits for one probe child's report: the child does
-/// one migration write and one loopback connect, both of which the kernel
-/// answers in its own time, so a child that outlives this will not report —
-/// and reads as [`Observed::TimedOut`], never as a refusal. A refused
-/// connect takes about a second: the ICMP reject for the first SYN lands
-/// while `connect()` still holds the socket, so the kernel records it as a
-/// soft error and `connect()` fails only at the first SYN retransmit
-/// (initial RTO, 1 s). Three seconds outlasts that retransmit with room.
+/// How long the parent waits for one probe child's report. A child that outlives it reads as [`Observed::TimedOut`],
+/// never as a refusal. A refused connect takes about a second: the ICMP reject for the first SYN lands while
+/// `connect()` still holds the socket, so the kernel records a soft error and `connect()` fails only at the first SYN
+/// retransmit (initial RTO, 1 s). Three seconds outlasts that.
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 
-/// The transport one probe leg reaches its endpoint with. The reading at
-/// daemon start keeps the stream leg, a TCP connect, which pays the SYN
-/// retransmit described at [`PROBE_DEADLINE`] on a refusing table. The
-/// per-launch readings use the datagram leg, so a launch never waits that
-/// second: the filter's drop fails the leg's `send()` at once, with no
-/// retransmit to wait for.
+/// The transport one probe leg reaches its endpoint with. The reading at daemon start uses the stream leg, which pays
+/// the SYN retransmit described at [`PROBE_DEADLINE`] on a refusing table. Per-launch readings use the datagram leg,
+/// whose `send()` the filter's drop fails at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Leg {
-    /// A TCP connect to the endpoint's listener.
     Stream,
-    /// One UDP datagram, sent on a connected socket to the endpoint's
-    /// bound socket.
     Datagram,
 }
 
 impl Leg {
-    /// The leg's own spelling for the probe's log record.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Stream => "tcp",
@@ -1935,47 +1478,34 @@ impl Leg {
     }
 }
 
-/// How long a datagram leg whose `send()` the filter refused waits for the
-/// rejection's ICMP error to land on its socket. The rejection is made in
-/// the same `send()`, so the error is there at once or never. When it is
-/// not there, the leg reports the `send()` errno itself (EPERM, a drop).
+/// How long a datagram leg whose `send()` the filter refused waits for the rejection's ICMP error to land on its
+/// socket. The rejection is made in the same `send()`, so the error is there at once or never. Without it, the leg
+/// reports the `send()` errno itself (EPERM, a drop).
 const DATAGRAM_ERROR_WAIT_MS: libc::c_int = 50;
 
-/// How long a datagram leg whose `send()` went out waits for an ICMP error
-/// before it reads the datagram as admitted. Only a table that does not
-/// refuse, or a socket that is gone, gets here. A refusing table fails the
-/// `send()` itself, so the healthy per-launch reading never waits this.
+/// How long a datagram leg whose `send()` went out waits for an ICMP error before it reads the datagram as admitted.
+/// A refusing table fails the `send()` itself, so a healthy per-launch reading never waits this.
 const DATAGRAM_SETTLE_MS: libc::c_int = 100;
 
-/// The migration file a child writes its own pid into: `cgroup.procs`, the
-/// file the kernel makes in every cgroup2 directory and the one a stand-in
-/// tree must carry for a probe child to place itself in.
 const PROCS_FILE: &str = "cgroup.procs";
 
-/// What one probe child's connection met, with the errno where one was
-/// read: one leg of the probe, kept per family so the decision's record
-/// names the evidence it rests on and not only the verdict it settled.
+/// What one probe child's connection met, with the errno where one was read. Kept per family so the decision's
+/// record names the evidence it rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observed {
-    /// `connect()` completed: the filter admitted a connection out of a
-    /// deny leaf, which a loaded table never does.
+    /// `connect()` completed: the filter admitted a connection out of a deny leaf, which a loaded table never does.
     Connected,
     /// `connect()` was refused with this errno.
     Refused(i32),
-    /// The child never reported inside the probe's deadline — a hang, not
-    /// a refusal, and read as the least the leg can prove.
+    /// The child never reported inside the deadline: a hang, read as the least the leg can prove.
     TimedOut,
-    /// The child could not be placed in the deny leaf (this errno), so no
-    /// connection was made and the leg read nothing.
+    /// The child could not be placed in the deny leaf (this errno), so no connection was made.
     Unplaced(i32),
-    /// The child reported nothing legible: the fork failed, the pipe broke,
-    /// or the report did not decode.
+    /// The fork failed, the pipe broke, or the report did not decode.
     Silent,
 }
 
 impl Observed {
-    /// The leg's own spelling for the probe's log record, the errno
-    /// included where one was read.
     pub(crate) fn describe(self) -> String {
         match self {
             Self::Connected => "connected".to_string(),
@@ -1987,28 +1517,20 @@ impl Observed {
     }
 }
 
-/// What the probe read the table's effect as: the fact a `per_box` record
-/// rests on and no marker can vouch for (design §7.4) — a marker survives
-/// a reboot whose reload failed; the refusal it vouched for does not.
+/// What the probe read the table's effect as, the fact a `per_box` record rests on. A marker survives a reboot whose
+/// reload failed, and the refusal does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reading {
-    /// Every family read was refused with an errno in [`REJECT_SET`]: the
-    /// table is loaded and its chain is refusing, each leg's observation
-    /// carried for the record.
+    /// Every family read was refused with an errno in [`REJECT_SET`]: the table is loaded and its chain is refusing.
     Refused(Vec<(Family, Observed)>),
-    /// A family's connection met what a loaded table would not let it meet
-    /// — it completed, was refused with an errno the chain never reads as,
-    /// or never reported in time — so the table is not refusing and
-    /// `per_box` would be a claim the filter does not back.
+    /// A family's connection met what a loaded table would not let it meet: it completed, was refused with an errno the
+    /// chain never reads as, or never reported in time.
     NotRefused {
-        /// The leg that settled it, with what it met.
         because: String,
-        /// Every leg the probe ran, the evidence the record names.
         families: Vec<(Family, Observed)>,
     },
-    /// The table's effect could not be read: the daemon's own control
-    /// connection failed, or no probe child could be placed. Unknown is
-    /// not a verdict, and the reading never claims one.
+    /// The table's effect could not be read: the daemon's own control connection failed, or no probe child could be
+    /// placed. Unknown is not a verdict.
     Inconclusive {
         /// What failed, in the failing call's own words.
         because: String,
@@ -2016,19 +1538,11 @@ pub enum Reading {
 }
 
 impl Reading {
-    /// The reading a set of per-family legs settles, pure over its input —
-    /// the reject set and the every-family rule are decided here, pinned
-    /// where they are written, not inside the probe that must not decide.
-    ///
-    /// One family that connected, timed out, or was refused outside the
-    /// set settles the whole reading as [`Reading::NotRefused`]: a bypass
-    /// on any family is a full bypass, and no other leg can un-meet that
-    /// connection. A family whose leg could not be read — unplaced, or
-    /// silent — leaves the effect unseen on it, so with no positive
-    /// evidence the reading is [`Reading::Inconclusive`] rather than a
-    /// refusal that may not have survived the leg that never ran. Only
-    /// when every family it read was refused the table's own way does the
-    /// reading say [`Reading::Refused`].
+    /// The reading a set of per-family legs settles, pure over its input. One family that connected, timed out, or was
+    /// refused outside [`REJECT_SET`] settles it as [`Reading::NotRefused`], because a bypass on any family is a full
+    /// bypass. A family whose leg could not be read (unplaced or silent) leaves the effect unseen on it, so without
+    /// positive evidence the reading is [`Reading::Inconclusive`]. Only when every family read was refused the table's
+    /// own way is it [`Reading::Refused`].
     pub(crate) fn of(observations: &[(Family, Observed)]) -> Self {
         if let Some((family, observed)) = observations.iter().find(|(_, observed)| {
             matches!(observed, Observed::Connected | Observed::TimedOut)
@@ -2055,15 +1569,8 @@ impl Reading {
         Self::Refused(observations.to_vec())
     }
 
-    /// Every leg the probe ran, with what each met — the evidence behind
-    /// the reading, so a test can read the leg itself (a stand-in tree with
-    /// no table connects on every family it bound) and not only the reading
-    /// the legs settle. An inconclusive reading ran no leg it can vouch
-    /// for: its control connection failed or no child was placed, so it
-    /// names no evidence. No production surface reads a leg on its own —
-    /// the reading is what they answer with — so the accessor is the
-    /// root lane's, whose live proof pins the errno each family of a
-    /// loaded table reads.
+    /// Every leg the probe ran, with what each met. An inconclusive reading names none. No production surface reads a
+    /// leg on its own.
     pub fn legs(&self) -> Vec<(Family, Observed)> {
         match self {
             Self::Refused(legs) | Self::NotRefused { families: legs, .. } => legs.clone(),
@@ -2071,10 +1578,7 @@ impl Reading {
         }
     }
 
-    /// The probe's own record, one line naming every family it read and
-    /// what the leg there met, errno included — the evidence, spelled once
-    /// so the decision that logs it and a bundle's tail agree by
-    /// construction.
+    /// The probe's one-line record of every family read and what its leg met, errno included.
     pub fn record(&self) -> String {
         match self {
             Self::Refused(families) => format!(
@@ -2091,7 +1595,6 @@ impl Reading {
         }
     }
 
-    /// The per-family tail of the record.
     fn leg_names(families: &[(Family, Observed)]) -> String {
         families
             .iter()
@@ -2101,28 +1604,20 @@ impl Reading {
     }
 }
 
-/// The probe (NET-079, design §4.1, §7.4): reads the filter's effect the
-/// way a deny-all box's connections meet it — a short-lived child placed in
-/// a deny-subtree leaf of the daemon's delegated tree, connecting to the
-/// loopback listener the daemon holds at each `endpoints` entry.
+/// The probe: reads the filter's effect the way a deny-all box's connections meet it. A short-lived child placed in a
+/// deny-subtree leaf of the daemon's delegated tree connects to the loopback listener the daemon holds at each
+/// `endpoints` entry.
 ///
-/// The control leg runs first: the daemon connects to each listener from
-/// its own cgroup, outside the deny subtree, because a listener the daemon
-/// itself cannot reach says nothing about the filter — any probe leg to it
-/// could only have read its own listener. A control failure makes the
-/// reading inconclusive before any child is forked.
+/// The control leg runs first: the daemon connects to each listener from its own cgroup, because a listener the
+/// daemon cannot reach says nothing about the filter. A control failure makes the reading inconclusive before any
+/// child is forked.
 ///
-/// Each family then gets one child, which places itself in the probe's
-/// throwaway leaf — the one migration primitive a launch's placement probe
-/// performs too — connects once, reports both errnos over a pipe, and
-/// exits; the parent waits inside [`PROBE_DEADLINE`] and reads what the
-/// child met. No capability beyond that: no `CAP_NET_ADMIN`, no root
-/// helper, and no byte written outside the leaf the probe names after
-/// itself and removes.
+/// Each family then gets one child, which places itself in the probe's throwaway leaf, connects once, reports both
+/// errnos over a pipe and exits. The parent waits inside [`PROBE_DEADLINE`]. The probe needs no capability beyond that
+/// and writes nothing outside the leaf it names after itself and removes.
 ///
-/// `leg` names the transport. A datagram endpoint is a socket the caller
-/// holds bound for the whole reading, so it cannot be gone the way a
-/// listener can, and no control connect runs for it.
+/// `leg` names the transport. A datagram endpoint is a socket the caller holds bound for the whole reading, so it
+/// cannot be gone the way a listener can, and no control connect runs for it.
 pub(crate) fn probe_effect(root: &Path, endpoints: &[(Family, SocketAddr)], leg: Leg) -> Reading {
     let control = if leg == Leg::Stream { endpoints } else { &[] };
     for (family, addr) in control {
@@ -2136,19 +1631,15 @@ pub(crate) fn probe_effect(root: &Path, endpoints: &[(Family, SocketAddr)], leg:
         }
     }
     let leaf = probe_leaf(root);
-    // The leaf is named by the daemon's pid, so two probes in one daemon —
-    // two host-address launches read concurrently — would share it: the
-    // second would remove the first's leaf or meet it as `EEXIST` and read
-    // as unreadable. One probe holds the leaf at a time; the lock guards no
-    // data, so a poisoned one is as good as a clean one.
+    // The leaf is named by the daemon's pid, so two concurrent probes in one daemon would share it: the second would
+    // remove the first's leaf or meet `EEXIST` and read as unreadable. The lock guards no data, so a poisoned one is as
+    // good as a clean one.
     let _held = PROBE_LEAF_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A probe that died before its own cleanup leaves its leaf behind, and
-    // this probe removes it rather than wedging into it: the file first —
-    // over a stand-in tree that is the modeled `cgroup.procs` a previous
-    // probe made, while a kernel-owned one refuses removal and stays the
-    // kernel's — then the leaf itself.
+    // A probe that died before its own cleanup leaves its leaf behind, so this probe removes it. The file goes first:
+    // over a stand-in tree it is the modeled `cgroup.procs` a previous probe made, while a kernel-owned one refuses
+    // removal.
     let _ = std::fs::remove_file(leaf.join(PROCS_FILE));
     let _ = std::fs::remove_dir(&leaf);
     if let Err(cause) = std::fs::create_dir(&leaf) {
@@ -2156,11 +1647,8 @@ pub(crate) fn probe_effect(root: &Path, endpoints: &[(Family, SocketAddr)], leg:
             because: format!("making the probe's deny leaf: {cause}"),
         };
     }
-    // The kernel makes `cgroup.procs` at mkdir on cgroup2 and removes it
-    // with the cgroup; a tree with no kernel behind it — a test's
-    // stand-in — has no file for the child to write its pid into, so the
-    // probe makes the one for its own throwaway leaf, the only leaf here
-    // it would ever create, and owes its removal below.
+    // The kernel makes `cgroup.procs` at mkdir and removes it with the cgroup. A stand-in tree has no file for the
+    // child to write its pid into, so the probe makes one in its own throwaway leaf and removes it below.
     let procs = leaf.join(PROCS_FILE);
     let made_procs = !procs.exists() && std::fs::write(&procs, b"").is_ok();
     let observations = endpoints
@@ -2178,11 +1666,8 @@ pub(crate) fn probe_effect(root: &Path, endpoints: &[(Family, SocketAddr)], leg:
 /// Serializes the probes of one daemon over their one pid-named leaf.
 static PROBE_LEAF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The probe's throwaway leaf, in the deny subtree the refusing rule
-/// matches: `<root>/boxes/deny/filter-probe-<pid>`, named by this daemon's
-/// own pid so two daemons probing one tree never share one. A leaf left
-/// behind by a probe that died before its own cleanup is remade, not
-/// wedged into, by the next.
+/// The probe's throwaway leaf in the deny subtree the refusing rule matches: `<root>/boxes/deny/filter-probe-<pid>`,
+/// named by this daemon's pid so two daemons probing one tree never share one.
 fn probe_leaf(root: &Path) -> PathBuf {
     sandbox::classifier::box_leaf(
         root,
@@ -2191,16 +1676,11 @@ fn probe_leaf(root: &Path) -> PathBuf {
     )
 }
 
-/// One probe leg: forks a child, hands it the probe leaf's `cgroup.procs`
-/// and this family's listener, waits inside [`PROBE_DEADLINE`] for its
-/// report, and returns what the child's connect met. The child is killed
-/// and reaped at the deadline if it has not reported — no probe child
-/// outlives the decision it was forked for.
+/// One probe leg: forks a child, waits inside [`PROBE_DEADLINE`] for its report, and returns what the child's connect
+/// met. A child that has not reported at the deadline is killed and reaped.
 fn probe_family(procs: &Path, family: Family, addr: &SocketAddr, leg: Leg) -> (Family, Observed) {
-    // Everything the child needs is prepared before the fork, the only
-    // place allocation still may run: after the fork the child touches
-    // nothing but raw syscalls, the same pre-exec discipline a sandbox's
-    // closure keeps.
+    // Everything the child needs is prepared before the fork, the only place allocation still may run: after the
+    // fork the child touches nothing but raw syscalls.
     let c_procs = match std::ffi::CString::new(procs.as_os_str().as_encoded_bytes()) {
         Ok(c_procs) => c_procs,
         Err(_) => return (family, Observed::Unplaced(libc::EINVAL)),
@@ -2244,13 +1724,9 @@ fn probe_family(procs: &Path, family: Family, addr: &SocketAddr, leg: Leg) -> (F
     (family, observed)
 }
 
-/// The parent's half of one leg: poll the child's pipe for its report
-/// inside [`PROBE_DEADLINE`], read and reap it when it comes, kill and reap
-/// it when it does not. The report is the placement's errno then the
-/// connect's, each 0 standing for "made / completed" — so a leg that was
-/// placed and connected reads connected, and one that was placed and
-/// refused reads the refusal's errno. `fd` is the read end this half owns
-/// and `pid` the unreaped child holding its write end.
+/// The parent's half of one leg: polls the child's pipe inside [`PROBE_DEADLINE`], reads and reaps the child when it
+/// reports, kills and reaps it when it does not. The report is the placement's errno then the connect's, each 0 for
+/// success. `fd` is the read end this half owns and `pid` the unreaped child holding its write end.
 fn wait_for_report(fd: libc::c_int, pid: libc::pid_t) -> Observed {
     let mut pfd = libc::pollfd {
         fd,
@@ -2260,8 +1736,7 @@ fn wait_for_report(fd: libc::c_int, pid: libc::pid_t) -> Observed {
     // SAFETY: `poll(2)` writes into `pfd` and reads `fd`, both this half's.
     let ready = unsafe { libc::poll(&mut pfd, 1, PROBE_DEADLINE.as_millis() as libc::c_int) };
     if ready <= 0 {
-        // A timeout and an unreadable pipe are both a leg that read nothing
-        // — never a refusal — and the child never outlives either.
+        // A timeout and an unreadable pipe are both a leg that read nothing, never a refusal.
         // SAFETY: `kill(2)` and `waitpid(2)` address the child this leg
         // forked, which is reaped either way.
         unsafe {
@@ -2293,16 +1768,10 @@ fn wait_for_report(fd: libc::c_int, pid: libc::pid_t) -> Observed {
     Observed::Refused(connect)
 }
 
-/// The probe child's half, raw syscalls only: this runs between a `fork`
-/// and its `_exit`, where only async-signal-safe calls belong. The child
-/// opens the probe leaf's `cgroup.procs` for append and writes its own pid
-/// into it — the one migration primitive the placement rests on — then
-/// connects once to the family's loopback listener, whose address it
-/// rebuilds from the family and the port it is handed: the listener is
-/// bound at the family's own loopback address, so nothing of the parent's
-/// but the copy the fork made survives to borrow. It reports the
-/// placement's errno then the connect's over the pipe and exits either
-/// way.
+/// The probe child's half, raw syscalls only: it runs between a `fork` and its `_exit`, where only
+/// async-signal-safe calls belong. It writes its own pid into the probe leaf's `cgroup.procs`, connects once to the
+/// family's loopback listener, rebuilding the address from the family and the port, then reports the placement's
+/// errno and the connect's over the pipe and exits either way.
 ///
 /// # Safety
 ///
@@ -2322,9 +1791,7 @@ unsafe fn probe_child(
     // never reaches anyway.
     let procs = unsafe { libc::open(c_procs, libc::O_WRONLY | libc::O_APPEND | libc::O_CLOEXEC) };
     if procs == -1 {
-        // `Error::last_os_error` is `Error::Os(RawOsError)` around this
-        // thread's errno — no allocation, so it belongs to the
-        // async-signal-safe set the child may run.
+        // `Error::last_os_error` wraps this thread's errno without allocating, so the child may call it.
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
         tell(report, errno, 0);
         // SAFETY: `_exit(2)` never returns, so the child ends here.
@@ -2363,14 +1830,9 @@ unsafe fn probe_child(
             let mut to: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             to.sin_family = libc::AF_INET as libc::sa_family_t;
             to.sin_port = port.to_be();
-            // `s_addr` is the address in the machine's own byte order, and
-            // `INADDR_LOOPBACK` is the literal `0x7f000001` — written into
-            // `s_addr` as-is on a little-endian host it is 1.0.0.127, the
-            // wire order of 127.0.0.1's bytes reversed, so the leg connects
-            // to an address nothing listens on and reads as a timeout. The
-            // v6 arm builds its address from the address type's own octets;
-            // this arm does the same, which is `INADDR_LOOPBACK` after
-            // `htonl`.
+            // `s_addr` is in network order. `INADDR_LOOPBACK` (`0x7f000001`) written into it as-is on a
+            // little-endian host is 1.0.0.127, an address nothing listens on, and the leg reads as a timeout.
+            // Building it from the address type's octets avoids that.
             to.sin_addr = libc::in_addr {
                 s_addr: u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()),
             };
@@ -2417,16 +1879,12 @@ unsafe fn probe_child(
     unsafe { libc::_exit(0) };
 }
 
-/// The datagram leg's outcome on its connected UDP socket, raw syscalls
-/// only, as [`probe_child`] needs: 0 when the datagram went out and no
-/// error came back, else the errno that reads as what met it. A refusing
-/// table fails the `send()` itself (its drop reads as EPERM) and answers
-/// with an ICMP error, which the socket holds as its pending error:
-/// EHOSTUNREACH over IPv4 and EACCES over IPv6, the stream leg's own
-/// errnos. The pending error wins when it lands, so both legs report one
-/// errno for one refusal. A datagram that went out waits
-/// [`DATAGRAM_SETTLE_MS`] for an error, so a socket that is gone reads as
-/// ECONNREFUSED, as a stream leg to a dead listener does.
+/// The datagram leg's outcome on its connected UDP socket, raw syscalls only: 0 when the datagram went out and no
+/// error came back, else the errno that met it. A refusing table fails the `send()` itself (its drop reads as EPERM)
+/// and answers with an ICMP error the socket holds as its pending error: EHOSTUNREACH over IPv4 and EACCES over IPv6,
+/// the stream leg's own errnos. The pending error wins when it lands, so both legs report one errno for one refusal.
+/// A datagram that went out waits [`DATAGRAM_SETTLE_MS`] for an error, so a gone socket reads as ECONNREFUSED, as a
+/// stream leg to a dead listener does.
 fn datagram_outcome(socket: libc::c_int) -> libc::c_int {
     let byte = [0u8; 1];
     // SAFETY: `send(2)` reads the one byte above on the descriptor this
@@ -2471,12 +1929,9 @@ fn datagram_outcome(socket: libc::c_int) -> libc::c_int {
     }
 }
 
-/// Writes this process's own pid, decimal and newline-terminated, to `fd`
-/// with raw writes — the migration itself: a pid in `cgroup.procs` is a
-/// process in the cgroup. `format!` allocates and cannot run here, so the
-/// digits are placed by hand, most-significant first, and a pid is at most
-/// seven decimal digits on any Linux, so the newline never runs out of
-/// room. `fd` is an open file.
+/// Writes this process's own pid, decimal and newline-terminated, to the open file `fd` with raw writes. `format!`
+/// allocates and cannot run here, so the digits are placed by hand, and a pid is at most seven decimal digits on any
+/// Linux, so the newline never runs out of room.
 fn write_own_pid(fd: libc::c_int) -> bool {
     let mut text = [0u8; 8];
     // SAFETY: `getpid(2)` cannot fail.
@@ -2494,9 +1949,8 @@ fn write_own_pid(fd: libc::c_int) -> bool {
     write_all(fd, &text[at..])
 }
 
-/// One raw write of exactly `bytes`, retrying the short writes and
-/// interruptions a blocking fd can produce; `false` when the write failed
-/// for any other reason. `fd` is an open file.
+/// One raw write of exactly `bytes`, retrying short writes and interruptions. `false` when the write failed for any
+/// other reason.
 fn write_all(fd: libc::c_int, bytes: &[u8]) -> bool {
     let mut done = 0;
     while done < bytes.len() {
@@ -2513,10 +1967,8 @@ fn write_all(fd: libc::c_int, bytes: &[u8]) -> bool {
     true
 }
 
-/// The child's whole report — two native-endian words, the placement's
-/// errno then the connect's — over the pipe. A parent that has gone first
-/// loses the report with the pipe, which is the parent's problem; the
-/// child never waits on it. `fd` is the write end of the pipe.
+/// The child's whole report over the pipe `fd`: two native-endian words, the placement's errno then the connect's. A
+/// parent that has gone first loses the report with the pipe, and the child never waits on it.
 fn tell(fd: libc::c_int, placement: libc::c_int, connect: libc::c_int) {
     let words = [placement, connect];
     // SAFETY: the two words are read as the eight bytes they are.
@@ -2524,12 +1976,9 @@ fn tell(fd: libc::c_int, placement: libc::c_int, connect: libc::c_int) {
     write_all(fd, bytes);
 }
 
-/// Binds one family's probe listener on an ephemeral loopback port, retrying
-/// in the practically impossible case the kernel hands out the answerer's
-/// own: the answerer's address is the one destination the deny chain
-/// admits (NET-079's carve-out), so a probe connection landed there would
-/// be admitted by a table doing exactly what it was told and read as the
-/// table being absent.
+/// Binds one family's probe listener on an ephemeral loopback port, retrying if the kernel hands out the answerer's
+/// own. The deny chain admits that destination, so a probe connection landed there would be admitted by a working
+/// table and read as the table being absent.
 fn bind_probe_listener(family: Family) -> std::io::Result<TcpListener> {
     for _ in 0..4 {
         let listener = TcpListener::bind(SocketAddr::new(family.loopback(), 0))?;
@@ -2542,9 +1991,8 @@ fn bind_probe_listener(family: Family) -> std::io::Result<TcpListener> {
     ))
 }
 
-/// Binds one family's datagram endpoint on an ephemeral loopback port, the
-/// datagram leg's twin of [`bind_probe_listener`], with the same retry off
-/// the answerer's port: the carve-out admits UDP to that port.
+/// The datagram twin of [`bind_probe_listener`], with the same retry off the answerer's port: the carve-out admits
+/// UDP to it.
 fn bind_datagram_endpoint(family: Family) -> std::io::Result<UdpSocket> {
     for _ in 0..4 {
         let socket = UdpSocket::bind(SocketAddr::new(family.loopback(), 0))?;
@@ -2557,9 +2005,8 @@ fn bind_datagram_endpoint(family: Family) -> std::io::Result<UdpSocket> {
     ))
 }
 
-/// The datagram leg's endpoints, one per family this host's loopback can
-/// carry, with the same tolerance for a host without IPv6 loopback as
-/// [`bind_probe_listeners`].
+/// The datagram leg's endpoints, one per family this host's loopback can carry, tolerating a host without IPv6
+/// loopback as [`bind_probe_listeners`] does.
 fn bind_datagram_endpoints() -> std::io::Result<Vec<(Family, UdpSocket)>> {
     let mut sockets = Vec::new();
     for family in [Family::V4, Family::V6] {
@@ -2577,16 +2024,13 @@ fn bind_datagram_endpoints() -> std::io::Result<Vec<(Family, UdpSocket)>> {
     Ok(sockets)
 }
 
-/// The probe's listeners, one per family this host's loopback can carry.
 fn bind_probe_listeners() -> std::io::Result<Vec<(Family, TcpListener)>> {
     let mut listeners = Vec::new();
     for family in [Family::V4, Family::V6] {
         match bind_probe_listener(family) {
             Ok(listener) => listeners.push((family, listener)),
-            // A bind that fails for want of the family itself — no IPv6
-            // loopback on this host — is one family fewer to read, not an
-            // error: a host without the family cannot bypass through it,
-            // and the reading names the families it did read.
+            // A bind that fails for want of the family itself (no IPv6 loopback) is one family fewer to read, not an
+            // error: a host without the family cannot bypass through it, and the reading names the families it read.
             Err(cause)
                 if family == Family::V6
                     && matches!(
@@ -2599,51 +2043,37 @@ fn bind_probe_listeners() -> std::io::Result<Vec<(Family, TcpListener)>> {
     Ok(listeners)
 }
 
-/// The guest's own copy of the installer, `include_str!` of the very file the
-/// native lane runs — never a restatement: the script is the one authority
-/// for the tree it lays out and the table it renders, and a copy would be a
-/// second authority the moment either lane moved. The guest's load runs the
-/// script's render half only; the daemon has already made its own cgroups.
+/// The guest's copy of the installer, an `include_str!` of the file the native lane runs. The script is the one
+/// authority for the tree and the table, and the guest's load runs its render half only.
 const INSTALLER_SCRIPT: &str = include_str!("../../../../scripts/install-host-classifier.sh");
 
-/// Where the guest's `nft` and `bash` live, absolute: the render and the load
-/// both run with the environment cleared, so neither may depend on a `PATH`
-/// this daemon did not choose.
+/// Absolute paths of the guest's `nft` and `bash`: the render and the load run with the environment cleared, so
+/// neither may depend on a `PATH`.
 pub const GUEST_NFT: &str = "/usr/sbin/nft";
 pub const GUEST_BASH: &str = "/bin/bash";
 
-/// The name of the table both lanes load, and the chain a deny-all box's
-/// verdict rides on: `nft list` must show both behind the marker for a
-/// guest's decision to rest on more than the marker's existence.
+/// The table both lanes load, and the chain a deny-all box's verdict rides on: `nft list` must show both behind the
+/// marker for a guest's decision to rest on more than the marker's existence.
 pub(crate) const TABLE_NAME: &str = "minimal_class";
 const DENY_OUT_CHAIN: &str = "chain deny_out";
 
-/// The ct-mark bits the guest's own boot classifies with: the step's default,
-/// because a guest's kernel is this image's alone — there is no other
-/// ruleset whose bits could conflict, and the mask recorded beside the
-/// marker keeps the daemon's probe and the loaded table spelling one fact.
+/// The ct-mark bits the guest's boot classifies with, the step's default: a guest's kernel has no other ruleset whose
+/// bits could conflict.
 pub const GUEST_CT_MARK_MASK: u32 = 0x3000_0000;
 
-/// The installer's rehearsal seam: honoured only where a caller names a
-/// stand-in mount table, because the production call passes `None` and the
-/// guest then reads the mount table its own kernel wrote.
+/// The installer's rehearsal seam, honoured only where a caller names a stand-in mount table. The production call
+/// passes `None`, and the guest then reads the mount table its own kernel wrote.
 const REHEARSAL_MOUNTINFO_ENV: &str = "MINIMAL_OVERRIDE_CGROUP_MOUNTINFO";
 
-/// What the guest's own boot hands the installer's render: the tree this
-/// daemon mounted, the listener its deny-all boxes' lookups are steered onto,
-/// and NET-078's two source identities — which on a guest are both the
-/// guest's own address, but the render is told so, never left to assume.
+/// What the guest's boot hands the installer's render. On a guest the two source identities are both the guest's own
+/// address, and the render is told so rather than left to assume.
 pub struct GuestRender<'a> {
-    /// The tree root this daemon itself laid out: `sandbox`'s
-    /// `classifier::TREE_ROOT`, under the cgroup2 its boot mounted.
+    /// The tree root this daemon laid out (`sandbox`'s `classifier::TREE_ROOT`), under the cgroup2 its boot mounted.
     pub tree_root: &'a Path,
-    /// The guest's own DNS listener: the loopback answerer the
-    /// deny subtree's DNS-port lookups are dstnat'd onto, which refuses
-    /// every name outside the box zone and forwards the zone's A questions
-    /// to the switch gateway alone.
+    /// The loopback answerer the deny subtree's DNS-port lookups are dstnat'd onto. It refuses every name outside the
+    /// box zone and forwards the zone's A questions to the switch gateway alone.
     pub answerer_address: Ipv4Addr,
-    /// The listener's port: the answerer's own, free inside a guest where
-    /// the in-VM daemon starts no box-zone answerer.
+    /// The answerer's own port, free inside a guest where the in-VM daemon starts no box-zone answerer.
     pub answerer_port: u16,
     /// What the boxes cohort leaves as, and what everything else in the
     /// slice leaves as.
@@ -2651,43 +2081,30 @@ pub struct GuestRender<'a> {
     pub node_plane_address: IpAddr,
     /// The ct-mark bits the table classifies with.
     pub ct_mark_mask: u32,
-    /// The Box Egress Proxy's listener. The table refuses a new
-    /// TCP connection from the boxes subtree to its address, at its port or
-    /// at 443, unless the socket's own leaf is in [`PROXY_LANE_SET`].
+    /// The Box Egress Proxy's listener. The table refuses a new TCP connection from the boxes subtree to its address,
+    /// at its port or at 443, unless the socket's own leaf is in [`PROXY_LANE_SET`].
     pub proxy_listener: std::net::SocketAddrV4,
     /// A stand-in mount table, tests only.
     pub mountinfo_override: Option<&'a Path>,
 }
 
-/// How long one of the guest's own runs — the render under `bash`, the
-/// check and the load under `nft` — may run before the boot stops waiting
-/// for it. These run in pid 1 before READY, where a child that never
-/// returns would stop the daemon from ever serving and nobody is watching
-/// to interrupt it, so past the bound the child is killed and the half it
-/// was running fails as its own `GuestLoadFailure`, logged like any other.
-/// It is generous for runs that take milliseconds each, and it is the
-/// guest's bound, not the host installer's: a step a person runs under
-/// sudo is theirs to interrupt, while a boot has only this.
+/// How long one of the guest's own runs (the render under `bash`, the check and the load under `nft`) may run before
+/// the boot stops waiting. These run in pid 1 before READY, where a child that never returns would keep the daemon
+/// from ever serving, so past the bound the child is killed and the half it was running fails as its own
+/// `GuestLoadFailure`.
 const GUEST_CHILD_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long the per-launch recheck gives `nft list` to read the table back
 /// before the table reads as gone.
 const TABLE_LIST_DEADLINE: Duration = Duration::from_secs(5);
 
-/// The one line the guest's render logs, with the listener's address beside
-/// it: on a VM-backed host a deny-all host-address box's lookups are dstnat'd
-/// onto the guest's own DNS listener, which refuses every name
-/// outside the box zone and forwards the zone's A questions to the switch
-/// gateway alone.
+/// The line the guest's render logs with the listener's address beside it.
 pub const GUEST_RESOLVER_CARVE_OUT_LINE: &str = "deny-all host-address box on VM host: resolver \
      carve-out is the guest's own DNS listener, which refuses names outside the zone";
 
-/// Feeds one of the guest's own runs the bytes it reads on stdin, then
-/// waits for it, both inside the bound it is given. The feed is part of
-/// the run — a child that never reads would hold the write, and a bound
-/// that covered only the waiting would bound half of it — so the bytes go
-/// in from a thread beside the wait, and the kill that ends an overrun
-/// closes the pipe under it.
+/// Feeds one of the guest's own runs the bytes it reads on stdin, then waits for it, both inside the bound. The feed
+/// is part of the run, because a child that never reads would hold the write, so the bytes go in from a thread beside
+/// the wait and the kill that ends an overrun closes the pipe under it.
 fn run_guest_child_bounded(
     mut child: std::process::Child,
     program: &Path,
@@ -2712,19 +2129,10 @@ fn run_guest_child_bounded(
     })
 }
 
-/// Waits for one of the guest's own runs and reads it back, for as long as
-/// `bound` gives it. Past the bound the child is killed and reaped — pid 1
-/// has nobody else to collect it — and the run fails as its own error,
-/// naming the program and the bound it overran, so the half it was part of
-/// reports a `GuestLoadFailure` like any other. A child that finishes
-/// inside the bound is read the way `wait_with_output` reads it: its own
-/// output whole, with the refusing program's own words in its `stderr`.
-///
-/// The bound covers the child the boot spawned, not anything that child
-/// backgrounded: no process group is set, so a process a script left
-/// behind keeps its own pipes open past the kill, and is bounded by the
-/// session's lifetime instead — the same caveat the hook runner's own
-/// bound keeps.
+/// Waits for one of the guest's own runs and reads it back, for as long as `bound` gives it. Past the bound the child
+/// is killed and reaped, because pid 1 has nobody else to collect it, and the run fails as its own error naming the
+/// program and the bound. The bound covers the child the boot spawned, not anything that child backgrounded: no
+/// process group is set, so a process a script left behind keeps its pipes open past the kill.
 fn wait_for_child_bounded(
     mut child: std::process::Child,
     program: &Path,
@@ -2746,8 +2154,7 @@ fn wait_for_child_bounded(
             std::thread::sleep(POLL);
             continue;
         }
-        // The bound is spent. Signal the child, reap it so pid 1 does not
-        // carry it as a zombie, and fail the run in its own right: no load
+        // The bound is spent. Kill and reap the child so pid 1 does not carry a zombie, and fail the run: no load
         // happened, so nothing may be marked present behind it.
         if let Err(cause) = child.kill() {
             return Err(format!("killing {}: {cause}", program.display()));
@@ -2778,22 +2185,15 @@ fn wait_for_child_bounded(
     })
 }
 
-/// The guest's rendered table, by the guest's own rules: the installer is
-/// fed to `bash` on its stdin and told everything as argv — `bash -s --` —
-/// with the environment cleared, so no `BASH_ENV`, no `ENV` and no inherited
-/// `PATH` can tell bash what else to read, and no parameter is interpolated
-/// into script text. `--print-ruleset` prints the transaction an install
-/// would hand `nft -f`, which is the transaction the guest hands it. The
-/// run is held to the boot's own bound, [`GUEST_CHILD_DEADLINE`], and a
-/// render that outlives it is killed and fails as its own
-/// `GuestLoadFailure`.
+/// The guest's rendered table: the installer is fed to `bash` on stdin and told everything as argv (`bash -s --`)
+/// with the environment cleared, so no `BASH_ENV`, `ENV` or inherited `PATH` can tell bash what else to read and no
+/// parameter is interpolated into script text. `--print-ruleset` prints the transaction an install would hand
+/// `nft -f`. The run is held to [`GUEST_CHILD_DEADLINE`].
 pub fn render_guest_ruleset(bash: &Path, params: &GuestRender<'_>) -> Result<Vec<u8>, String> {
     render_guest_ruleset_over(bash, params, GUEST_CHILD_DEADLINE)
 }
 
-/// [`render_guest_ruleset`] with the bound the caller names, so a test can
-/// hold the run to a bound small enough to outrun; the boot's own bound
-/// everywhere else.
+/// [`render_guest_ruleset`] with the caller's bound, so a test can use one small enough to outrun.
 pub fn render_guest_ruleset_over(
     bash: &Path,
     params: &GuestRender<'_>,
@@ -2825,9 +2225,8 @@ pub fn render_guest_ruleset_over(
         // cgroup from this DSCP mark instead of from the source address.
         .arg("--cohort-dscp")
         .arg(boxes::core::egress::BOX_COHORT_DSCP.to_string())
-        // BEP-083: only a box whose own leaf is in the lane set can open a
-        // connection to the proxy's address, so a host-address box with no
-        // credentialed upstream is refused there inside the VM.
+        // Only a box whose own leaf is in the lane set can open a connection to the proxy's address, so a host-address
+        // box with no credentialed upstream is refused there inside the VM.
         .arg("--proxy-lane")
         .arg(params.proxy_listener.to_string())
         .env_clear()
@@ -2845,9 +2244,6 @@ pub fn render_guest_ruleset_over(
     let child = installer
         .spawn()
         .map_err(|cause| format!("spawning {}: {cause}", bash.display()))?;
-    // The script is read from the child's stdin, and the feed is part of
-    // the run's own bound: the helper holds both to it, and its kill ends
-    // a bash that never returned.
     let printed = run_guest_child_bounded(child, bash, INSTALLER_SCRIPT.as_bytes(), bound)?;
     if !printed.status.success() {
         return Err(String::from_utf8_lossy(&printed.stderr).trim().to_string());
@@ -2855,18 +2251,15 @@ pub fn render_guest_ruleset_over(
     Ok(printed.stdout)
 }
 
-/// What the guest's load left behind when it succeeded: the digest of the
-/// exact bytes handed to `nft`, over which no later render is ever taken.
+/// What the guest's load left behind: the digest of the exact bytes handed to `nft`, over which no later render is
+/// taken.
 #[derive(Debug)]
 pub struct GuestLoad {
     pub digest: String,
 }
 
-/// Which half of the guest's own load failed, with the run's own words —
-/// the refusing program's error, or, for a run that never answered, the
-/// bound it overran: the render, the check, the load itself, or the
-/// marker — named so the daemon's log says what to look at, and so the
-/// guest's decision stays `GuestTableNotLoaded` for every one of them.
+/// Which half of the guest's own load failed, with the run's own words: the render, the check, the load or the
+/// marker. The guest's decision stays `GuestTableNotLoaded` for every one of them.
 #[derive(Debug)]
 pub enum GuestLoadFailure {
     Render(String),
@@ -2875,20 +2268,11 @@ pub enum GuestLoadFailure {
     Marker(String),
 }
 
-/// The guest's own boot load: renders the installer's table for
-/// the tree this daemon mounted, checks it with `nft -c -f -`, loads it with
-/// `nft -f -`, and only then writes the presence marker the daemon's check
-/// reads — the same discipline the installer's own load keeps, over the
-/// same render function's bytes. The check and the load are one render's
-/// bytes, piped, never a re-render; the digest the caller logs covers
-/// exactly those bytes, the same digest the installer's own load prints.
-///
-/// A failure at any point writes no marker, so the decision below reports
-/// the guest as unable to decide per box until a boot that succeeds — and
-/// the failure is this function's to name, nft's own error included.
-/// Every run is held to the boot's own bound, [`GUEST_CHILD_DEADLINE`]: a
-/// render, check or load that never answers is killed and fails like any
-/// other refusal.
+/// The guest's own boot load: renders the installer's table for the tree this daemon mounted, checks it with
+/// `nft -c -f -`, loads it with `nft -f -`, and only then writes the presence marker. The check and the load take one
+/// render's bytes, never a re-render, and the logged digest covers exactly those bytes. A failure at any point
+/// writes no marker, so the decision reports the guest as unable to decide per box until a boot succeeds. Every run
+/// is held to [`GUEST_CHILD_DEADLINE`].
 pub fn load_guest_table(
     bash: &Path,
     nft: &Path,
@@ -2897,23 +2281,17 @@ pub fn load_guest_table(
     load_guest_table_over(bash, nft, params, GUEST_CHILD_DEADLINE)
 }
 
-/// [`load_guest_table`] with the bound the caller names, so a test can
-/// hold a run to a bound small enough to outrun; the boot's own bound
-/// everywhere else.
+/// [`load_guest_table`] with the caller's bound, so a test can use one small enough to outrun.
 pub fn load_guest_table_over(
     bash: &Path,
     nft: &Path,
     params: &GuestRender<'_>,
     bound: Duration,
 ) -> Result<GuestLoad, GuestLoadFailure> {
-    // The marker's discipline first, as the installer's re-install keeps it:
-    // a marker or a stale mask record that cannot come away means the load
-    // stops before touching the table, so nothing ever vouches for a table
-    // this boot did not render. The boot's caller drops this function's
-    // Result — the decision below is the fact's own reader, and nothing
-    // branches on the load — so the log is the one place a boot that never
-    // loaded a table says why, and every half that fails has its own line
-    // at error level, never a silent variant.
+    // Clear the marker first: a marker or stale mask record that cannot come away stops the load before it touches
+    // the table, so nothing vouches for a table this boot did not render. The boot's caller drops this function's
+    // Result, so the log is the one place a boot that never loaded a table says why, and every failing half logs at
+    // error level.
     if let Err(cause) = clear_marker_records(params.tree_root) {
         tracing::error!(
             error = %cause,
@@ -2923,11 +2301,8 @@ pub fn load_guest_table_over(
         );
         return Err(GuestLoadFailure::Marker(cause));
     }
-    // The table keys one rule on the cohort's blocked leaf, and nft
-    // resolves a cgroup path when it loads, so the leaf must stand before
-    // the check. The guest's tree is its own to build: this makes the one
-    // cgroup of it the table names that its boot does not. A leaf it cannot
-    // make is left for the check to name.
+    // The table keys one rule on the cohort's blocked leaf, and nft resolves a cgroup path when it loads, so the leaf
+    // must stand before the check. A leaf this cannot make is left for the check to name.
     let boxes = params.tree_root.join(sandbox::classifier::BOXES_DIR);
     if boxes.is_dir()
         && let Err(error) = std::fs::create_dir(quic443_blocked_leaf(params.tree_root))
@@ -2950,11 +2325,8 @@ pub fn load_guest_table_over(
             return Err(GuestLoadFailure::Render(cause));
         }
     };
-    // The check is the render's own verdict on the guest's kernel — the one
-    // expression the guest's image is being fixed to carry — and it is
-    // logged as its own line, with nft's own error when it refuses and the
-    // bound it overran when it never answers, because it is the line the
-    // image's builder reads.
+    // The check is logged as its own line, with nft's error when it refuses and the bound it overran when it never
+    // answers, because it is the line the image's builder reads.
     let checked = run_guest_nft(nft, true, &ruleset, bound);
     if let Err(cause) = checked {
         tracing::error!(
@@ -2964,10 +2336,8 @@ pub fn load_guest_table_over(
         return Err(GuestLoadFailure::Check(cause));
     }
     tracing::info!("the guest's nft -c accepted the rendered classifier table");
-    // The load: one transaction, whole or not at all, over the same bytes
-    // the check read — the ruleset's own prelude deletes any previous table
-    // first, so a failed load leaves the previous one untouched, a killed
-    // one no less: the batch never commits.
+    // The load is one transaction over the same bytes the check read. The ruleset's prelude deletes any previous table
+    // first, so a failed or killed load leaves the previous one untouched: the batch never commits.
     let loaded = run_guest_nft(nft, false, &ruleset, bound);
     if let Err(cause) = loaded {
         tracing::error!(
@@ -2977,10 +2347,8 @@ pub fn load_guest_table_over(
         return Err(GuestLoadFailure::Load(cause));
     }
     let digest = sha256_hex(&ruleset);
-    // The marker last: the mask record beside it first, then the marker —
-    // the commit point, never there without the record — and only after the
-    // load succeeded, so the marker vouches for the table this boot rendered
-    // and nothing else.
+    // The marker goes last, after the mask record beside it and only after the load succeeded, so it vouches for the
+    // table this boot rendered and nothing else.
     if let Err(cause) = write_guest_marker(params.ct_mark_mask, params.tree_root) {
         tracing::error!(
             error = %cause,
@@ -2999,10 +2367,9 @@ pub fn load_guest_table_over(
     Ok(GuestLoad { digest })
 }
 
-/// Removes the marker and every ct-mark mask record beside it, refusing a
-/// load that cannot take a stale one away: on the guest these are cgroups
-/// this daemon made, so only a daemon still holding one keeps the removal
-/// from succeeding.
+/// Removes the marker and every ct-mark mask record beside it, refusing a load that cannot take a stale one away. On
+/// the guest these are cgroups this daemon made, so only a daemon still holding one keeps the removal from
+/// succeeding.
 fn clear_marker_records(root: &Path) -> Result<(), String> {
     let marker = root.join(sandbox::classifier::TABLE_MARKER);
     if marker.exists() {
@@ -3033,9 +2400,8 @@ fn clear_marker_records(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes the mask record and then the marker beside it — the commit point,
-/// last, as the installer writes them: on real cgroupfs a directory *is* the
-/// cgroup, and both hold no process and are delegated to nobody.
+/// Writes the mask record and then the marker, the commit point, as the installer does. On real cgroupfs a directory
+/// is the cgroup, and both hold no process and are delegated to nobody.
 fn write_guest_marker(mask: u32, root: &Path) -> Result<(), String> {
     let record = root.join(format!("{MASK_RECORD_PREFIX}0x{mask:08x}"));
     std::fs::create_dir(&record).or_else(|cause| {
@@ -3061,12 +2427,9 @@ fn write_guest_marker(mask: u32, root: &Path) -> Result<(), String> {
     })
 }
 
-/// Runs the guest's `nft` over one render's bytes, with the environment
-/// cleared: `-c` asks it to parse and validate without applying, which is how
-/// the render's own table is checked before anything loads; without it the
-/// batch is applied whole. The bytes are piped, so the digest the caller
-/// names covers exactly what nft received, and the run — feed and wait
-/// both — is held to the bound the caller hands down from the boot's own.
+/// Runs the guest's `nft` over one render's bytes with the environment cleared. `-c` parses and validates without
+/// applying, and without it the batch is applied whole. The bytes are piped, so the caller's digest covers exactly
+/// what nft received, and the run is held to `bound`.
 fn run_guest_nft(nft: &Path, check: bool, ruleset: &[u8], bound: Duration) -> Result<(), String> {
     use std::process::{Command, Stdio};
 
@@ -3090,9 +2453,8 @@ fn run_guest_nft(nft: &Path, check: bool, ruleset: &[u8], bound: Duration) -> Re
     Err(String::from_utf8_lossy(&applied.stderr).trim().to_string())
 }
 
-/// The sha256 of exactly the bytes it is given — the bytes piped to nft, so
-/// a logged digest and a render's bytes can be compared off-host without
-/// re-rendering anything.
+/// The sha256 of exactly the bytes given, the ones piped to nft, so a logged digest and a render's bytes can be
+/// compared off-host.
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
@@ -3100,19 +2462,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// What the guest's recheck found when it read its own kernel's table back:
-/// listed with its deny chain, or gone with the reading's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Listing {
     Listed,
     Gone(String),
 }
 
-/// Reads the guest's loaded table back with `nft list`: the marker says the
-/// load ran, and this is the fact it cannot vouch for — a table emptied by
-/// a flush, a failed reload or a name collision leaves the marker standing.
-/// The table is there when `nft list` succeeds naming the deny chain the
-/// verdict rides on; anything else reads as gone, with nft's own error.
+/// Reads the guest's loaded table back with `nft list`. The marker says the load ran and cannot vouch that the table
+/// is still there: a flush, a failed reload or a name collision leaves the marker standing. The table is there when
+/// `nft list` succeeds naming the deny chain the verdict rides on, and anything else reads as gone, with nft's own
+/// error.
 pub(crate) fn guest_table_listed(nft: &Path) -> Listing {
     use std::process::{Command, Stdio};
 
@@ -3135,9 +2494,8 @@ pub(crate) fn guest_table_listed(nft: &Path) -> Listing {
             ));
         }
     };
-    // Bounded like every other guest child: this runs before each
-    // host-address launch, and an `nft` wedged on its netlink read must
-    // read as gone, never hold the launch forever.
+    // Bounded like every other guest child: this runs before each host-address launch, and an `nft` wedged on its
+    // netlink read must read as gone, never hold the launch forever.
     let listed = match wait_for_child_bounded(child, nft, TABLE_LIST_DEADLINE) {
         Ok(listed) => listed,
         Err(cause) => return Listing::Gone(cause),
@@ -3156,34 +2514,26 @@ pub(crate) fn guest_table_listed(nft: &Path) -> Listing {
     ))
 }
 
-/// The probe's loopback listeners, held for the daemon's life: the guest's
-/// effect probe connects to a destination the daemon itself holds, so the
-/// listener must be there before any launch reads the table's effect, not
-/// bound and dropped per reading. A listener the kernel queues against but
-/// nobody accepts would fill its backlog and read the table as
-/// inconclusive, so each one is drained by its own thread — connections
-/// are accepted and dropped, because the probe's evidence is the refused
-/// connect, never a connection's life past it.
+/// The addresses of the probe's loopback listeners, held for the daemon's life. The probe connects to a destination
+/// the daemon itself holds, so the listener must exist before any launch reads the table's effect rather than be
+/// bound and dropped per reading. Each listener is drained by its own thread, which accepts and drops connections,
+/// because a backlog nobody accepts from would fill and read the table as inconclusive.
 static HELD_PROBE_ENDPOINTS: std::sync::Mutex<Vec<(Family, SocketAddr)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// The datagram endpoints the guest's per-launch readings send to, held
-/// for the daemon's life beside the listeners above and drained the same
-/// way, so a datagram leg is never sent to a port bound for one reading.
+/// The datagram endpoints the guest's per-launch readings send to, held for the daemon's life and drained like the
+/// listeners above, so a datagram leg is never sent to a port bound for one reading.
 static HELD_DATAGRAM_ENDPOINTS: std::sync::Mutex<Vec<(Family, SocketAddr)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Binds and holds the probe's listeners, one thread per family this host's
-/// loopback can carry: the endpoints it returns are the ones the guest's
-/// readings connect to, for as long as this daemon runs. Native readings
-/// keep binding their own, held for one probe's duration — the guest's
-/// start holds them instead, because a guest that loaded its table at
-/// boot reads its effect per launch, and a listener per reading would be
-/// a port the box never saw refused.
+/// Binds and holds the probe's listeners, one thread per family this host's loopback can carry, and returns the
+/// endpoints the guest's readings connect to. Native readings bind their own, held for one probe's duration. The
+/// guest holds them for the daemon's life instead, because it reads its effect per launch and a listener per reading
+/// would be a port the box never saw refused.
 pub fn hold_probe_listeners() -> std::io::Result<Vec<(Family, SocketAddr)>> {
     let listeners = bind_probe_listeners()?;
-    // Every endpoint binds before any drain thread runs, so a failed
-    // datagram bind returns with no TCP listener served and none published.
+    // Every endpoint binds before any drain thread runs, so a failed datagram bind returns with no TCP listener served
+    // and none published.
     let sockets = bind_datagram_endpoints()?;
     let datagram_endpoints: Vec<(Family, SocketAddr)> = sockets
         .iter()
@@ -3231,8 +2581,7 @@ pub fn hold_probe_listeners() -> std::io::Result<Vec<(Family, SocketAddr)>> {
     Ok(endpoints)
 }
 
-/// Forgets the held listeners, so a test reading the guest's paths does not
-/// read the listeners another test left behind.
+/// Forgets the held listeners, so a test reading the guest's paths does not read ones another test left.
 #[cfg(test)]
 pub(crate) fn clear_probe_listeners() {
     HELD_PROBE_ENDPOINTS
@@ -3245,34 +2594,18 @@ pub(crate) fn clear_probe_listeners() {
         .clear();
 }
 
-/// The guest's own classifier boot, in the one order its halves can run in:
-/// loopback up, then the listeners the effect probe connects to
+/// The guest's own classifier boot, in the one order its halves can run in: loopback up, then the probe's listeners
 /// held for the daemon's life, then the table load.
 ///
-/// The order is the whole point of the function. The guest's kernel leaves
-/// `lo` down until something brings it up, and nothing in the boot before
-/// this step does — the daemon's own egress step, which does, runs after
-/// READY — so a listener bound on `127.0.0.1` before it is a bind on an
-/// address a guest that has not brought its loopback up does not carry:
-/// `EADDRNOTAVAIL`, and with it a daemon that holds no V4 listener, reads
-/// its loaded table's effect as unknown, and refuses every deny-all
-/// host-address box for a cause its own boot could have ended. The bind
-/// keeps its tolerance for a family this host does not carry; the order,
-/// not a wider tolerance, is what makes the V4 listener hold.
+/// The order matters. The guest's kernel leaves `lo` down until something brings it up, and nothing earlier in the
+/// boot does (the daemon's own egress step runs after READY), so a listener bound on `127.0.0.1` first fails with
+/// `EADDRNOTAVAIL`. The daemon would then hold no V4 listener, read its loaded table's effect as unknown, and refuse
+/// every deny-all host-address box.
 ///
-/// Each step is still the boot's to attempt whatever the one before it did:
-/// a loopback that will not come up, and listeners that will not bind, are
-/// logged and the boot goes on — the load is not gated on the listeners, and
-/// the decision below is the fact's own reader, so a host that cannot hold
-/// its listeners says so per launch rather than never loading a table that
-/// is still the marker's own cause.
+/// Each step is attempted whatever the one before it did: a loopback that will not come up and listeners that will
+/// not bind are logged and the boot goes on, and the load is not gated on the listeners.
 ///
-/// The steps are handed in because each is the guest's own to perform: the
-/// loopback is an interface this daemon brings up with the ioctls it has
-/// (`guest::bring_up_loopback`), the listeners are [`hold_probe_listeners`]'s
-/// to bind and drain, and the load is [`load_guest_table`]'s over the render
-/// the boot builds. A test hands in its own, so the order is what the test
-/// drives — and what it pins — rather than what it assumes.
+/// The steps are handed in so a test can drive the order.
 pub fn boot_guest_classifier(
     bring_loopback_up: impl FnOnce() -> std::io::Result<()>,
     hold: impl FnOnce() -> std::io::Result<Vec<(Family, SocketAddr)>>,
@@ -3295,17 +2628,13 @@ pub fn boot_guest_classifier(
              host-address boxes will be refused"
         );
     }
-    // The load's own Result is dropped here: nothing branches on it — the
-    // decision is the fact's own reader, and every half of the load that
-    // fails has already said why in its own error line above.
+    // The load's own Result is dropped here: nothing branches on it, and every failing half has already logged why.
     let _ = load();
 }
 
-/// Reads the table's effect over the datagram endpoints this daemon holds:
-/// the guest's per-launch reading, with the datagram leg so a launch never
-/// waits a SYN retransmit, over endpoints its boot bound, not ones bound
-/// and dropped per probe — so the probe's evidence is about the table,
-/// never about whether an endpoint happened to be there.
+/// The guest's per-launch reading over the datagram endpoints its boot bound, so the probe's evidence is about the
+/// table and never about whether an endpoint happened to be there. The datagram leg means a launch never waits a SYN
+/// retransmit.
 pub(crate) fn read_held_filter(root: &Path) -> Reading {
     read_held_filter_with(root, Leg::Datagram)
 }
@@ -3333,25 +2662,10 @@ fn read_held_filter_with(root: &Path, leg: Leg) -> Reading {
     read_over(root, &endpoints, true, leg)
 }
 
-/// Reads the table's effect on this host (NET-079, design §7.4): the probe,
-/// with its own endpoint — a destination the daemon holds on loopback, on
-/// a port other than the answerer's, is the place a deny-all box's
-/// connections would be refused. The probe connects and waits, so an async
-/// caller runs it on the blocking pool; it logs one record per run, naming
-/// the leg's transport, every family it read and what the leg there met,
-/// the errno included, and how long the reading took.
-///
-/// Every reading logs its line, the healthy refusal at info, so each
-/// launch's probe and its duration are in the log. Anything else is the
-/// state a person reading the log has to see: a control leg that did not
-/// connect, or a family that connected, timed out or failed with an errno
-/// outside the reject set. The two lanes carry it at their own levels: a
-/// guest's reading is its boot's own product, and a launch that reads
-/// anything but a refusal is the one line a bundle carries of why that
-/// guest refuses every deny-all host-address box, so it is a warn there —
-/// while the native lane is T48's and keeps the level it chose, an
-/// info a person reading a host they installed sees without being alarmed
-/// by the launch's own record beside it.
+/// Reads the table's effect with the probe over `endpoints`, and logs one record per run: the leg's transport, every
+/// family read and what its leg met, and how long the reading took. A healthy refusal logs at info. Any other
+/// reading is what a person reading the log has to see, so a guest logs it at warn: it is the one line a bundle
+/// carries of why that guest refuses every deny-all host-address box. The native lane keeps info.
 fn read_over(root: &Path, endpoints: &[(Family, SocketAddr)], guest: bool, leg: Leg) -> Reading {
     let began = std::time::Instant::now();
     let reading = probe_effect(root, endpoints, leg);
@@ -3367,18 +2681,12 @@ fn read_over(root: &Path, endpoints: &[(Family, SocketAddr)], guest: bool, leg: 
     reading
 }
 
-/// Reads the table's effect with datagram endpoints of its own, held for
-/// the probe's whole duration — the native per-launch reading, whose host
-/// binds and drops per probe.
+/// Reads the table's effect with datagram endpoints of its own, held for the probe's whole duration: the native
+/// per-launch reading.
 ///
-/// The one probe surface outside the crate: the native lane's root harness
-/// proves the *loaded* table's effect with the daemon's own probe, over a
-/// scratch tree the installer laid out — the only artifact that can
-/// produce the reading. No other caller reads a reading directly.
-///
-/// It is the per-launch reading, so it reads with the datagram leg: a
-/// launch never waits the SYN retransmit a refused TCP connect pays. The
-/// daemon-start reading keeps the TCP leg ([`decide_now`]).
+/// The one probe surface outside the crate: the native lane's root harness proves the loaded table's effect with the
+/// daemon's own probe over a scratch tree the installer laid out. It reads with the datagram leg so a launch never
+/// waits the SYN retransmit a refused TCP connect pays. The daemon-start reading keeps the TCP leg ([`decide_now`]).
 pub fn read_filter(root: &Path) -> Reading {
     let sockets = match bind_datagram_endpoints() {
         Ok(sockets) => sockets,
@@ -3415,33 +2723,18 @@ fn read_filter_at_start(root: &Path) -> Reading {
     read_over(root, &endpoints, false, Leg::Stream)
 }
 
-/// The check (NET-079, design §7.4): whether this host can decide a
-/// host-address box's egress verdict per box, and why not when it cannot.
-/// It runs at daemon start and again before each host-address launch,
-/// because the fact it rests on does not outlive the table.
+/// Whether this host can decide a host-address box's egress verdict per box, and why not when it cannot. It runs at
+/// daemon start and again before each host-address launch, because the fact does not outlive the table.
 ///
-/// Read-only over the same facts the privileged step installs — the
-/// cgroup2 the tree sits on (`nsdelegate` is what makes a box's cgroup
-/// namespace a delegation boundary, so a box cannot migrate out of its
-/// leaf), the cohort's two delegated subtrees, and the loaded table's
-/// presence marker — and then over the one fact none of those can vouch
-/// for: `read` probes the table's effect, and only a connection refused
-/// the way the loaded chain refuses turns the marker's claim into a
-/// verdict. The facts gate the probe, so a host missing the step pays no
-/// probe — and no fact is taken as evidence of another: a marker present
-/// over a table whose refusal is gone is its own cause, not a decision.
-/// Nothing here needs `CAP_NET_ADMIN`, a root helper, or a byte written
-/// outside the probe's own throwaway leaf: the step's `--pid` half, a
-/// loopback connect, and a migration the launch's placement probe performs
-/// too are all the privileges it uses.
+/// Read-only over the facts the privileged step installs: the cgroup2 the tree sits on (`nsdelegate` makes a box's
+/// cgroup namespace a delegation boundary), the cohort's two delegated subtrees and the loaded table's presence
+/// marker. Then `read` probes the table's effect, and only a connection refused the way the loaded chain refuses
+/// turns the marker's claim into a verdict. The facts gate the probe, so a host missing the step pays no probe, and a
+/// marker present over a table whose refusal is gone is its own cause. It needs no `CAP_NET_ADMIN`, no root helper and
+/// no byte written outside the probe's throwaway leaf.
 ///
-/// The guest answers the same questions, and for the same reason: its
-/// daemon is the microVM's pid 1, so the tree it mounts and the table its
-/// boot loads are its own work — and reporting a guest as decided while
-/// its table is not loaded would place a deny-all box in a leaf that
-/// decides nothing while looking decided, on the one host whose daemon is
-/// the fix. The guest's cause is named for the image's builder: no
-/// installer exists inside a microVM, so no command is named for it.
+/// The guest answers the same questions, because its daemon is the microVM's pid 1 and the tree and table are its own
+/// work. Its cause is named for the image's builder: no installer exists inside a microVM, so no command is named.
 pub(crate) fn decide(
     root: &Path,
     mountinfo: Option<&str>,
@@ -3449,10 +2742,9 @@ pub(crate) fn decide(
     read: impl FnOnce() -> Reading,
 ) -> Decision {
     decide_over(root, mountinfo, guest, read, || {
-        // The native host's facts are the installer's own artifacts, and
-        // the probe reads their effect directly; the guest is the one
-        // host whose kernel the load was handed to, so its marker is
-        // read back against that kernel before anything rests on it.
+        // The native host's facts are the installer's own artifacts, and the probe reads their effect directly. The
+        // guest's kernel is the one the load was handed to, so its marker is read back against that kernel before
+        // anything rests on it.
         if guest {
             guest_table_listed(Path::new(GUEST_NFT))
         } else {
@@ -3461,9 +2753,8 @@ pub(crate) fn decide(
     })
 }
 
-/// [`decide`] with its table's listing handed in — the guest's recheck, as
-/// the one fact the caller can name: the daemon's own call reads its kernel
-/// with `nft list`, and a test reads the listing it is pinning.
+/// [`decide`] with the table's listing handed in: the daemon's call reads its kernel with `nft list`, and a test
+/// supplies the listing it pins.
 pub(crate) fn decide_over(
     root: &Path,
     mountinfo: Option<&str>,
@@ -3471,23 +2762,17 @@ pub(crate) fn decide_over(
     read: impl FnOnce() -> Reading,
     list: impl FnOnce() -> Listing,
 ) -> Decision {
-    // The confinement half first: without `nsdelegate` a cgroup namespace
-    // is not a delegation boundary, so no leaf under this tree confines a
-    // process however installed — the cause no command clears, on either
-    // kind of host. A mount table that cannot be read is the same absence
-    // of evidence, and the check may not report a host as confining on no
-    // evidence.
+    // Without `nsdelegate` a cgroup namespace is not a delegation boundary, so no leaf under this tree confines a
+    // process however installed. No command clears it, on either kind of host. A mount table that cannot be read is
+    // the same absence of evidence.
     let confining = sandbox::classifier::cgroup2_covering(root, mountinfo.unwrap_or(""))
         .is_some_and(|(_, nsdelegate)| nsdelegate);
     if !confining {
         return Decision::undecidable(Cause::CannotConfine);
     }
-    // The step's half: the cohort's two subtrees — a box's leaf is always
-    // in one of them, so one missing is the whole step missing — and the
-    // marker the loaded table's presence rests on. Natively that is the
-    // step a person can run, so its cause names the install; in the guest
-    // it is the boot's own half, so its cause names the table and nothing
-    // can be run.
+    // The cohort's two subtrees (a box's leaf is always in one of them, so one missing is the whole step missing) and
+    // the marker the loaded table's presence rests on. Natively the cause names the install. In the guest the boot's
+    // own half is missing, so the cause names the table and nothing can be run.
     if !subtrees_delegated(root) || !table_marker_present(root) {
         return Decision::undecidable(if guest {
             Cause::GuestTableNotLoaded
@@ -3495,13 +2780,9 @@ pub(crate) fn decide_over(
             Cause::StepNotInstalled
         });
     }
-    // The guest's recheck, the one half a native host cannot need: its
-    // kernel is this daemon's own to read, so the marker's claim is checked
-    // against the table itself — `nft list` must name the table and the
-    // deny chain the verdict rides on. A table gone behind its marker is
-    // its own cause, and the probe does not run over it: a reading taken
-    // from a kernel that answers nothing would dress the absence up as the
-    // table not refusing, when the fact is the table not being there.
+    // The guest's kernel is this daemon's own to read, so the marker's claim is checked against the table itself. A
+    // table gone behind its marker is its own cause, and the probe does not run over it: a reading from a kernel with
+    // no table would dress the absence up as the table not refusing.
     if guest && let Listing::Gone(why) = list() {
         tracing::warn!(
             recheck = %why,
@@ -3509,18 +2790,12 @@ pub(crate) fn decide_over(
         );
         return Decision::undecidable(Cause::TableNotEffective);
     }
-    // The table's half, the one the facts above cannot vouch for: the
-    // marker says the install ran, not that the refusal it recorded is
-    // still in force — a reboot that lost the reload, a flush, or a
-    // conflicting ruleset leaves the marker standing over an empty filter,
-    // which is the false `per_box` this decision must not claim. Only the
-    // probe's refusal reads as decided; a connection the chain did not
-    // refuse is its own cause, and a probe that could not read the table
-    // says so and claims nothing.
+    // The marker says the install ran, not that the refusal it recorded is still in force: a reboot that lost the
+    // reload, a flush or a conflicting ruleset leaves it standing over an empty filter. Only the probe's refusal
+    // reads as decided.
     match read() {
-        // A native table's carve-out is read with the verdict, so the
-        // launch compares the target this table admits with the live
-        // answerer bind; a guest's table carries none.
+        // A native table's carve-out is read with the verdict, so the launch compares the target this table admits with
+        // the live answerer bind. A guest's table carries none.
         Reading::Refused(_) if guest => Decision::decided(),
         Reading::Refused(_) => Decision::decided().with_carve_out(recorded_carve_out(root)),
         Reading::NotRefused { .. } => Decision::undecidable(Cause::TableNotEffective),
@@ -3535,14 +2810,9 @@ pub(crate) fn decide_over(
     }
 }
 
-/// [`decide`] with its probes attached: the decision the daemon reads, over
-/// the tree, mount table, and host kind its caller names for it — the
-/// daemon's own in every production path. A native host binds a listener
-/// per reading, held for the probe's duration; the guest connects to the
-/// listener its boot holds, because its reading is per launch and the
-/// listener must not be a port that was refused only when the probe was
-/// looking. The probe connects and waits, so an async caller runs it on
-/// the blocking pool.
+/// [`decide`] with its probes attached, over the tree, mount table and host kind the caller names. A native host
+/// binds a listener per reading, held for the probe's duration. The guest connects to the listener its boot holds,
+/// because its reading is per launch. The probe connects and waits, so an async caller runs it on the blocking pool.
 pub fn decide_now(root: &Path, mountinfo: Option<&str>, guest: bool) -> Decision {
     decide(root, mountinfo, guest, || {
         if guest {
@@ -3553,35 +2823,16 @@ pub fn decide_now(root: &Path, mountinfo: Option<&str>, guest: bool) -> Decision
     })
 }
 
-/// The leaf the daemon's own fetches are recorded as leaving from: its own,
-/// where this daemon stands in one — the leaf it entered at start, or the one
-/// the installer's `--pid` step placed a native daemon in — and `None` where
-/// it does not.
-///
-/// This is the one fact of [`record_node_plane_fetch`] that is about the
-/// *host* rather than about the fetch, so it is read, not assumed: a daemon
-/// that starts outside the tree never gets in, because its entry is a
-/// migration whose common ancestor this account cannot write to from outside
-/// (the reason the step's `--pid` half exists), and a host without the step
-/// has no tree to stand in at all — on both, the record must not claim a
-/// leaf. Read the way the placement is written ([`enter_daemon_leaf`] at
-/// start, `--pid` natively): this process's own pid among the members of its
-/// leaf's `cgroup.procs`, the one place a cgroup's membership is stated, so
-/// no path is derived here from a mount table a host may spell some other
-/// way. A leaf that is not there, or one this daemon is not in, reads as
-/// what it is: no leaf of the daemon's own.
-///
-/// [`enter_daemon_leaf`]: sandbox::classifier::enter_daemon_leaf
+/// The leaf the daemon's own fetches leave from, or `None` where this daemon is not in one.
+/// Membership is read from the leaf's `cgroup.procs`, so no path is derived from a mount table.
 pub fn daemon_fetch_leaf(root: &Path) -> Option<&'static str> {
     daemon_in_leaf(root)
         .ok()?
         .then_some(sandbox::classifier::DAEMON_LEAF)
 }
 
-/// Whether this process is among the members of its daemon leaf's
-/// `cgroup.procs`, read once. `Err` is a leaf that is not there
-/// (`NotFound`) or one whose members could not be read; [`unplaced_over`]
-/// keeps the two apart.
+/// Whether this process is among the members of its daemon leaf's `cgroup.procs`.
+/// `Err` is a missing leaf (`NotFound`) or members that could not be read.
 pub fn daemon_in_leaf(root: &Path) -> std::io::Result<bool> {
     let members = std::fs::read_to_string(sandbox::classifier::daemon_leaf(root).join(PROCS_FILE))?;
     Ok(members
@@ -3589,68 +2840,41 @@ pub fn daemon_in_leaf(root: &Path) -> std::io::Result<bool> {
         .any(|member| member.trim().parse::<u32>() == Ok(std::process::id())))
 }
 
-/// Whether one read of the daemon leaf ([`daemon_in_leaf`]) counts this
-/// daemon as standing outside it: every read but one that finds this
-/// process among the leaf's members does, on purpose.
-///
-/// The only cause this re-spells is an unreadable probe
-/// ([`Decision::over_daemon_placement`]), which [`decide`] reaches only
-/// past its step checks, so a host without the step keeps
-/// [`Cause::StepNotInstalled`] whatever this says. Over an unreadable
-/// probe, the box that follows either runs unenforced (not placed) or is
-/// refused at launch (placed). Saying the box can still reach the network
-/// is wrong only in the second case, where the box is refused anyway.
-/// Keeping the probe's "refuses to start the box" would be wrong in the
-/// first, claiming a refusal for a box that has the network.
-/// So a daemon not proven in its leaf counts as
-/// unplaced: a leaf read whole without this process, a missing leaf beside
-/// an installed tree, and a leaf whose members could not be read. Pure:
-/// start-up logs that read error once, and a launch's re-read does not.
-///
-/// Counting the daemon unplaced never changes a launch's outcome: the
-/// launcher places a box by its own migration probe
-/// (`create_session_leaf`), and the gate refuses a placed deny-all box over
-/// [`Cause::DaemonNotPlaced`] as it does over [`Cause::ProbeUnreadable`].
-/// Only the words of a box that is not placed change, to the ones that are
-/// true of it.
+/// Whether one read of the daemon leaf counts this daemon as outside it: every result
+/// except finding this process among the members, including a missing leaf and unreadable members.
+/// Counting a placed daemon as unplaced changes only the advisory's words: the launcher places a
+/// box by its own migration probe, and a placed deny-all box is refused over either probe cause.
 pub fn unplaced_over(in_leaf: &std::io::Result<bool>) -> bool {
     !matches!(in_leaf, Ok(true))
 }
 
-/// Whether this daemon stands outside a daemon leaf the step installed,
-/// over one fresh read of it ([`unplaced_over`]).
+/// Whether this daemon is outside its leaf, over one fresh read.
 pub fn daemon_unplaced(root: &Path) -> bool {
     unplaced_over(&daemon_in_leaf(root))
 }
 
-/// How long a daemon waits for the placer to finish: the placer scans every
-/// process's fd table and looks once more after a second when it finds no
-/// holder, so a few seconds cover it on a loaded host.
+/// The placer scans every process's fd table and scans again after a second when it finds no
+/// holder, so a few seconds cover a loaded host.
 pub const PLACE_REQUEST_WAIT: Duration = Duration::from_secs(5);
 
 /// What asking the placement unit for a placement came to.
 #[derive(Debug)]
 pub enum PlaceRequest {
-    /// The placer ran and closed the connection. Whether it placed this
-    /// daemon is [`daemon_fetch_leaf`]'s to read.
+    /// The placer closed the connection. That does not say it placed the daemon.
     Answered,
-    /// No placer listens: the socket is not there, refuses, or is not this
-    /// account's to reach.
+    /// No placer listens: the socket is missing, refuses, or is not this account's to reach.
     NoPlacer(std::io::Error),
-    /// The placer accepted the connection but did not close it in time, or
-    /// the read failed.
+    /// The placer did not close the connection in time, or the read failed.
     NoAnswer(std::io::Error),
 }
 
-/// Asks the placement unit at `socket` to place this daemon in its leaf,
-/// and waits up to `wait` for the placer to finish. Call it once
-/// the daemon's own listener is bound, because the placer finds the daemon
-/// as that socket's holder. The connection carries nothing: systemd starts
-/// one placer per connection and closes the connection when it exits.
+/// Asks the placement unit at `socket` to place this daemon in its leaf and waits up to `wait`
+/// for it to finish. Call it once the daemon's listener is bound, because the placer finds the
+/// daemon as that socket's holder. The connection carries nothing: systemd starts one placer per
+/// connection and closes it when the placer exits.
 ///
-/// The daemon connects to a socket systemd holds in `/run` because SELinux
-/// policy can deny systemd a watch on a socket under the account's home;
-/// connecting to a socket systemd itself created needs no such permission.
+/// The socket is one systemd holds in `/run`, because SELinux policy can deny systemd a watch on
+/// a socket under the account's home.
 pub fn request_daemon_placement(socket: &Path, wait: Duration) -> PlaceRequest {
     use std::io::Read as _;
     let mut stream = match std::os::unix::net::UnixStream::connect(socket) {
@@ -3671,36 +2895,12 @@ pub fn request_daemon_placement(socket: &Path, wait: Duration) -> PlaceRequest {
     }
 }
 
-/// NET-080: the node-plane record for the daemon's own fetches — one line
-/// per fetch the daemon itself makes, naming the box the fetch was made
-/// for, the host it left for, and the object it brought back, which is the
-/// line a diagnostics bundle's daemon-log tail reads each fetch from. One
-/// call per fetch, the caller naming the four.
+/// Logs one line per fetch the daemon itself makes: the box it was made for, the host, the
+/// object, and `leaf` where the daemon stands in one.
 ///
-/// The fetch a `min add` inside a host-address box triggers is the
-/// *daemon's*, never the box's: the build runs in the daemon's own process,
-/// outside every box on every host, so a deny-all box's declaration refuses
-/// nothing of it and the fetch completes on the same host while the box
-/// reaches nothing (the root lane's `snat_identity_is_seen_by_the_peer`
-/// reads the identity the node plane's own rule gives a real peer, under a
-/// loaded table). The fact is otherwise invisible: a fetch that completes
-/// says nothing about whose it was, and a person reading a bundle for why
-/// the box's install worked while the box's own connects are refused has
-/// this record to answer with.
-///
-/// `leaf` is the one claim that is about the host rather than the fetch —
-/// that the daemon stands in a leaf of its own beside the cohort, so the
-/// loaded chain's refusing match cannot cover it. That holds where the
-/// step's tree is installed and this daemon was placed in it, and not on a
-/// host without the step or a daemon still outside the slice, so it is the
-/// caller's to pass ([`daemon_fetch_leaf`]) and the line makes it only
-/// where it holds: named as the leaf the fetch left from where the daemon
-/// is in one, and spelled out as absent where it is not — a reader on an
-/// unclassified host is told the fetch was the daemon's own process's, not
-/// that it left a leaf no tree there holds. One line per fetch, at info,
-/// with the box, the host, the leaf it left from where there is one, and
-/// the object — a fetch is an event, not a meter, so no byte counts and no
-/// deduplication: each fetch is recorded, and nothing else is.
+/// A fetch a `min add` in a box triggers is the daemon's, made in its own process outside every
+/// box, so a deny-all box's declaration refuses nothing of it. `leaf` comes from
+/// [`daemon_fetch_leaf`], so the line names no leaf on a host without one.
 pub fn record_node_plane_fetch(box_id: &str, leaf: Option<&str>, host: &str, object: &str) {
     match leaf {
         Some(leaf) => tracing::info!(
@@ -3723,19 +2923,11 @@ pub fn record_node_plane_fetch(box_id: &str, leaf: Option<&str>, host: &str, obj
     }
 }
 
-/// The host a fetch location is fetched from, spelled for the two forms the
-/// configured remote cache takes: the mirror URL's own host, or the bucket
-/// a GCS location names. The mirror's host is read from the URL the
-/// newtype holds — its own `host_str` for the host, its own `port` for the
-/// port — never from a rendering of it: a `Debug` print is a formatting
-/// choice of the newtype's, and a spelling that changes with it changes
-/// which host the record names while nothing else does. The port rides the
-/// one rule every fetch kind's host field carries: a mirror on a
-/// non-default port is named with it, one on https's own default without.
+/// The host a fetch from the configured remote cache is recorded as: the mirror URL's host and
+/// port, or the GCS bucket. The mirror's host is read from the URL's fields, not from its `Debug`
+/// rendering.
 pub(crate) fn cache_host(location: &AnyUrl) -> String {
     match location {
-        // The mirror is an https location, so the one port rule reads its
-        // scheme as https: 443 is the default it drops.
         AnyUrl::Https(https) => {
             host_field(https.host_str().unwrap_or_default(), https.port(), "https")
         }
@@ -3743,14 +2935,8 @@ pub(crate) fn cache_host(location: &AnyUrl) -> String {
     }
 }
 
-/// The port a fetch record's host field carries, one rule for both
-/// spellings a fetch's host is read from — the configured cache's
-/// location and a source URL: the port the fetch's URL spells, kept when
-/// it is not the scheme's own default and dropped when it is (443 for
-/// `https`, 80 for `http`). A non-default port is the one way two
-/// fetches of the same host differ, so the record keeps it the same way
-/// for every fetch kind; a default port is a fact the scheme already
-/// says, so the field never carries it.
+/// The port a fetch record's host field keeps: none when it is the scheme's default
+/// (443 for `https`, 80 for `http`).
 fn kept_port(scheme: &str, port: Option<u16>) -> Option<u16> {
     match (scheme, port) {
         ("https", Some(443)) | ("http", Some(80)) => None,
@@ -3758,9 +2944,6 @@ fn kept_port(scheme: &str, port: Option<u16>) -> Option<u16> {
     }
 }
 
-/// The host a fetch's record names — `host` with the port [`kept_port`]
-/// keeps — one spelling for both spellings the host is read from, so the
-/// field reads the same way whatever the fetch left for.
 fn host_field(host: &str, port: Option<u16>, scheme: &str) -> String {
     match kept_port(scheme, port) {
         Some(port) => format!("{host}:{port}"),
@@ -3768,10 +2951,8 @@ fn host_field(host: &str, port: Option<u16>, scheme: &str) -> String {
     }
 }
 
-/// Whether the cohort's two subtrees are there as the step delegates them:
-/// each directory with its delegation-contract files. Their absence is the
-/// step not having run, not a host that cannot confine — the covering
-/// cgroup2 was checked first.
+/// Whether the cohort's two subtrees exist with their delegation files. Their absence means the
+/// step has not run.
 fn subtrees_delegated(root: &Path) -> bool {
     [Verdict::Deny, Verdict::Allow].iter().all(|verdict| {
         let subtree = root
@@ -3783,30 +2964,15 @@ fn subtrees_delegated(root: &Path) -> bool {
     })
 }
 
-/// Whether the loaded table's presence marker is there, with the ct-mark
-/// mask it classifies with recorded beside it: the directory the step
-/// writes only after its `nft -f` transaction succeeded, and the record
-/// naming the two bits that transaction rendered — the facts that say the
-/// installer ran and say what it classifies with; the probe says whether
-/// the refusal it recorded is still in force. A marker without its record
-/// is a step that did not finish — the state a failed re-install leaves —
-/// and reads the same as no step at all.
+/// Whether the table's presence marker exists with the ct-mark mask record beside it. The step
+/// writes the marker only after its `nft -f` transaction succeeds, so a marker without the record
+/// is an unfinished install and reads as no step.
 fn table_marker_present(root: &Path) -> bool {
     root.join(sandbox::classifier::TABLE_MARKER).is_dir() && recorded_ct_mark_mask(root).is_some()
 }
 
-/// The ct-mark mask the loaded table classifies cohort and node plane
-/// with, as the step recorded it beside the presence marker — the one fact
-/// of the table's classification half a probe with no `CAP_NET_ADMIN` can
-/// read, the way the marker itself is the one fact it can read of the
-/// table's presence. Only the record's prefix is this side's spelling
-/// (scripts/install-host-classifier.sh writes the same one): which two
-/// bits an install chose is the record's to say, never a default this
-/// probe assumes, and an install run with `--ct-mark-mask` is as
-/// installed as one run without. One well-formed value or nothing: a
-/// record that cannot be parsed, or two that disagree, is a step this
-/// probe cannot read the classification of, and an unreadable
-/// classification is no classification.
+/// The ct-mark mask the step recorded beside the presence marker, which a probe without
+/// `CAP_NET_ADMIN` can read. `None` unless exactly one well-formed value is recorded.
 fn recorded_ct_mark_mask(root: &Path) -> Option<u32> {
     let recorded = std::fs::read_dir(root).ok()?;
     let mut mask = None;
@@ -3826,11 +2992,8 @@ fn recorded_ct_mark_mask(root: &Path) -> Option<u32> {
     mask
 }
 
-/// The resolver carve-out the loaded native table admits, as the step
-/// recorded it beside the presence marker: a cgroup named
-/// `carve-out-<address>-<port>` (`CARVE_OUT_RECORD_PREFIX` in
-/// scripts/install-host-classifier.sh). One well-formed record or nothing:
-/// two that disagree name no one target.
+/// The resolver carve-out the step recorded beside the presence marker, as a cgroup named
+/// `carve-out-<address>-<port>`. `None` unless exactly one well-formed record exists.
 fn recorded_carve_out(root: &Path) -> Option<SocketAddrV4> {
     let recorded = std::fs::read_dir(root).ok()?;
     let mut target = None;
@@ -3850,48 +3013,33 @@ fn recorded_carve_out(root: &Path) -> Option<SocketAddrV4> {
     target
 }
 
-/// The prefix of the carve-out record the privileged step writes beside the
-/// presence marker.
+/// Must match `CARVE_OUT_RECORD_PREFIX` in scripts/install-host-classifier.sh.
 const CARVE_OUT_RECORD_PREFIX: &str = "carve-out-";
 
-/// The address and port the daemon's zone answerer is bound at while it
-/// serves, set where the bind is recorded (`server.rs`, beside
-/// `set_zone_answerer_port`) and cleared when the answerer stops — the live
-/// bind a native table's carve-out must name.
+/// The address the daemon's zone answerer is bound at while it serves.
 static LIVE_ANSWERER: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
 
-/// Records the address and port the answerer actually bound.
 pub(crate) fn set_live_answerer(bound: SocketAddr) {
     *LIVE_ANSWERER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bound);
 }
 
-/// Clears the live bind: the answerer stopped serving, so a carve-out that
-/// named it now names nothing, and deny-all launches read as stale.
 pub(crate) fn clear_live_answerer() {
     *LIVE_ANSWERER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-/// The answerer's live bind, while it serves.
 pub(crate) fn live_answerer() -> Option<SocketAddr> {
     *LIVE_ANSWERER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether a native deny-all launch over a table that decides per box must
-/// be refused because the table's carve-out is stale, and the words that say
-/// so: the recorded target is not the live answerer bind, no answerer is
-/// bound, or the table recorded no carve-out at all. The words say the
-/// box's lookups would fail, name both addresses, and give the remedy as it
-/// stands: `min finalize-install --undo`, then `min finalize-install`,
-/// rewrites the rules for the answerer's default port — the step reads no
-/// live bind, so it helps only when the answerer listens there, and the
-/// words say so rather than name flags the verb does not take. `None` when
-/// the carve-out names the live answerer.
+/// The refusal words for a native deny-all launch over a table that decides per box when the
+/// table's carve-out is stale: the recorded target is not the live answerer bind, no answerer is
+/// bound, or no carve-out is recorded. `None` when the carve-out names the live answerer.
 pub(crate) fn stale_carve_out_refusal(
     recorded: Option<SocketAddrV4>,
     live: Option<SocketAddr>,
@@ -3930,29 +3078,18 @@ pub(crate) fn stale_carve_out_refusal(
     ))
 }
 
-/// The prefix of the ct-mark mask record the privileged step writes beside
-/// the presence marker: a cgroup named `ct-mark-mask-0x…`, its name
-/// carrying the two bits the loaded table classifies with. The step's own
-/// spelling of the same prefix is `MASK_RECORD_PREFIX` in
-/// scripts/install-host-classifier.sh.
+/// Must match `MASK_RECORD_PREFIX` in scripts/install-host-classifier.sh.
 const MASK_RECORD_PREFIX: &str = "ct-mark-mask-";
 
-/// The two source identities the ruleset tests render the installer's
-/// table with: any two distinct addresses would do, and these are the
-/// installer's own harness pair, so a rule named here is spelled the way
-/// the step's own tests spell it.
+/// The source identities the ruleset tests render the installer's table with, the installer's
+/// own harness pair.
 #[cfg(test)]
 pub(crate) const TEST_COHORT_ADDRESS: &str = "100.72.0.9";
 #[cfg(test)]
 pub(crate) const TEST_NODE_PLANE_ADDRESS: &str = "100.72.0.1";
 
-/// The stand-in mount the step's own tests render and load over, the one
-/// [`rendered_ruleset`] and the install-lane test below share: a plain
-/// directory standing in for the cgroup2 mount, the slice below it named as
-/// the production one is, and a mount table spelling the two facts
-/// `verify_mount` demands — the hierarchy itself, mounted `nsdelegate`, this
-/// namespace's view of it — so the cgroup paths both lanes render are the
-/// ones they name on a real host.
+/// A directory standing in for the cgroup2 mount, with a mount table that names it `nsdelegate`,
+/// so rendered cgroup paths match a real host's.
 #[cfg(test)]
 struct StandinMount {
     /// Held, so the directories it names outlive the step's run.
@@ -3964,9 +3101,6 @@ struct StandinMount {
 #[cfg(test)]
 fn standin_mount() -> StandinMount {
     let scratch = tempfile::tempdir().expect("a temp dir standing in for the cgroup2 mount");
-    // The tree root named as the production one is: the slice under its own
-    // mount, so the cgroup paths the rendered rules name are the ones they
-    // name on a real host.
     let mountpoint = scratch.path().join("cgroup");
     let root = mountpoint.join(
         std::path::Path::new(sandbox::classifier::TREE_ROOT)
@@ -3990,13 +3124,9 @@ fn standin_mount() -> StandinMount {
     }
 }
 
-/// Builds the privileged step's command over a stand-in mount: `mode`
-/// names the flags after `--root` (`--print-ruleset`, or nothing for the
-/// install itself), plus the two source identities the step refuses to
-/// render half of. `nft` is looked up on a PATH with `nft_dir` prepended,
-/// so the install lane can hand its transaction to a recording stub rather
-/// than a real `nft` — the one difference between the two lanes, and the
-/// reason both read the same mount facts.
+/// Builds the privileged step's command over a stand-in mount. `mode` is the flags after
+/// `--root`: `--print-ruleset`, or none for the install. `nft` resolves on a PATH with `nft_dir`
+/// prepended, so the install lane can substitute a recording stub.
 #[cfg(test)]
 fn step_command(
     mount: &StandinMount,
@@ -4012,10 +3142,6 @@ fn step_command(
     )
 }
 
-/// [`step_command`] with the two source identities named by the caller: the
-/// step renders its table from the pair it is handed, so a test can render
-/// the guest's own pair through the step's own print mode and compare the
-/// bytes with the render the daemon asks for over the same pair.
 #[cfg(test)]
 fn step_command_over(
     mount: &StandinMount,
@@ -4032,9 +3158,7 @@ fn step_command_over(
     step
 }
 
-/// [`step_command`] with no source identity at all: the un-enrolled
-/// host's install, which classifies the two identities and
-/// translates nothing.
+/// [`step_command`] with no source identities: the un-enrolled host's install.
 #[cfg(test)]
 fn step_command_unenrolled(
     mount: &StandinMount,
@@ -4059,8 +3183,6 @@ fn step_command_unenrolled(
     step
 }
 
-/// Runs the privileged step over a stand-in mount, in the mode the test is
-/// driving.
 #[cfg(test)]
 fn run_step(mount: &StandinMount, mode: &[&str], nft_dir: Option<&Path>) -> std::process::Output {
     step_command(mount, mode, nft_dir)
@@ -4068,24 +3190,16 @@ fn run_step(mount: &StandinMount, mode: &[&str], nft_dir: Option<&Path>) -> std:
         .expect("running the privileged step over the stand-in mount")
 }
 
-/// The account the install's tree is delegated to on the lane that runs
-/// it, named through the step's own sudo seam — the account that ran
-/// sudo, as an install a person runs names: this process's own account on
-/// a lane that is not root. A lane that runs as root has no such account,
-/// and root's own id is the one the step refuses to delegate to, so it
-/// names a non-root id the kernel has a mapping for instead: the
-/// delegation is the install's own fact either way, and what the lanes
-/// below pin is the bytes the step pipes, not the account that ends up
-/// owning the tree.
+/// The account the install delegates its tree to, named through the step's sudo seam. The step
+/// refuses root's own id, so a root lane uses a non-root id the kernel maps.
 #[cfg(test)]
 fn delegated_owner() -> (u32, u32) {
     let uid = unsafe { libc::geteuid() };
     if uid != 0 {
         return (uid, unsafe { libc::getegid() });
     }
-    // A numeric chown to an id no user namespace maps fails with EINVAL,
-    // so the namespace's own map decides the id, and nobody's is the
-    // stand-in when the map carries no non-root one at all.
+    // A numeric chown to an id no user namespace maps fails with EINVAL, so the namespace's own
+    // map decides the id, with 65534 when it carries no non-root one.
     let mapped = |file: &str| {
         std::fs::read_to_string(file)
             .ok()
@@ -4095,10 +3209,8 @@ fn delegated_owner() -> (u32, u32) {
     (mapped("/proc/self/uid_map"), mapped("/proc/self/gid_map"))
 }
 
-/// The smallest non-root id one of a user namespace's maps carries: the
-/// map's columns are the inside id, the outside id it maps to, and how
-/// many ids the line covers, and a lane that runs this suite as root can
-/// still not chown to an id its kernel has no mapping for.
+/// The smallest non-root id a user namespace map covers. Its columns are the inside id, the
+/// outside id and the count.
 #[cfg(test)]
 fn mapped_non_root_id(map: &str) -> Option<u32> {
     for line in map.lines() {
@@ -4120,15 +3232,9 @@ fn mapped_non_root_id(map: &str) -> Option<u32> {
     None
 }
 
-/// The install lane over a stand-in mount: the step lays out its tree,
-/// delegates it, and hands its one transaction to whatever `nft` a PATH
-/// with `nft_dir` prepended resolves to — a recording stub, so the bytes
-/// it pipes to the packet filter are captured whole. The account the tree
-/// is delegated to is named through the step's sudo seam whatever uid the
-/// lane runs as — see [`delegated_owner`] — so the lane asserts on root
-/// lanes too, not only where a person's account happens to be the one
-/// that ran sudo. `flags` follow `--root`, so a lane can install with the
-/// same parameters another lane rendered with.
+/// Runs the install over a stand-in mount with `nft` resolved from `nft_dir`, a recording stub.
+/// The delegated account is named through the sudo seam ([`delegated_owner`]), so the lane also
+/// runs as root. `flags` follow `--root`.
 #[cfg(test)]
 fn run_install_with(mount: &StandinMount, flags: &[&str], nft_dir: &Path) -> std::process::Output {
     let mut step = step_command(mount, flags, Some(nft_dir));
@@ -4139,13 +3245,8 @@ fn run_install_with(mount: &StandinMount, flags: &[&str], nft_dir: &Path) -> std
         .expect("running the privileged step's install over the stand-in mount")
 }
 
-/// The installer's rendered table, exactly as a host loads it, over a
-/// stand-in tree the caller never sees: the privileged step's
-/// `--print-ruleset` mode prints the transaction its install would hand
-/// `nft -f`, with the cgroup paths and match levels derived from the same
-/// mount facts an install reads. Reading the step's own output — rather
-/// than restating its rules here — is what makes the tests below pin what
-/// a host actually loads.
+/// The installer's rendered table over a stand-in tree, from the step's `--print-ruleset` mode.
+/// Tests read the step's output instead of restating its rules, so they pin what a host loads.
 #[cfg(test)]
 pub(crate) fn rendered_ruleset() -> String {
     let mount = standin_mount();
@@ -4158,12 +3259,8 @@ pub(crate) fn rendered_ruleset() -> String {
     String::from_utf8(printed.stdout).expect("the rendered ruleset is text")
 }
 
-/// The rules of one chain in a rendered ruleset, in the order the table
-/// loads them, indentation-trimmed: the chains are the whole story of a
-/// verdict — what the output chain routes, what `deny_out` admits, what
-/// postrouting translates — and reading them by name is how the tests
-/// below pin each one. The chain's own `type … hook …` declaration is
-/// plumbing, not a rule, and is not included.
+/// The rules of one chain in a rendered ruleset, in load order and indentation-trimmed, without
+/// the chain's `type … hook …` declaration.
 #[cfg(test)]
 pub(crate) fn chain_rules<'a>(ruleset: &'a str, chain: &str) -> Vec<&'a str> {
     let mut rules = Vec::new();
@@ -4187,11 +3284,8 @@ pub(crate) fn chain_rules<'a>(ruleset: &'a str, chain: &str) -> Vec<&'a str> {
     rules
 }
 
-/// The `bash` the guest-lane tests render through, as the guest's own load
-/// hands it: the daemon's production path is absolute (`GUEST_BASH`), so the
-/// tests resolve the same program on the host that runs the suite — the
-/// installer is fed to it on stdin either way, which is what the render's own
-/// tests pin.
+/// The `bash` the guest-lane tests render through. The daemon's path is absolute (`GUEST_BASH`),
+/// so the tests resolve bash on the host's PATH and fall back to `GUEST_BASH`.
 #[cfg(test)]
 fn guest_bash() -> PathBuf {
     let on_path = std::env::var_os("PATH").and_then(|paths| {
@@ -4203,20 +3297,14 @@ fn guest_bash() -> PathBuf {
     on_path.unwrap_or_else(|| PathBuf::from(GUEST_BASH))
 }
 
-/// The flags the guest's render passes for its resolver carve-out, spelled
-/// as the installer reads them: the guest's own DNS listener, on
-/// the answerer's port at the guest's loopback, so the print and install
-/// lanes render the guest's own parameters.
+/// The guest's resolver carve-out flags: its DNS listener on the answerer's port at the guest's
+/// loopback.
 #[cfg(test)]
 const GUEST_RESOLVER_FLAGS: [&str; 4] =
     ["--answerer-address", "127.0.0.1", "--answerer-port", "7656"];
 
-/// The parameters a guest's own boot renders its table with, over a
-/// stand-in mount: the guest's own DNS listener — the loopback answerer the
-/// deny subtree's lookups are steered onto — the ct-mark bits the
-/// boot classifies with, and the two source identities named by the caller
-/// — which a guest hands as two inputs even where they are the one address
-/// an un-enrolled guest has.
+/// The parameters a guest's boot renders its table with over a stand-in mount. A guest hands the
+/// two source identities as separate inputs even when they are the same address.
 #[cfg(test)]
 fn guest_params<'a>(
     mount: &'a StandinMount,
@@ -4236,8 +3324,6 @@ fn guest_params<'a>(
     }
 }
 
-/// The proxy's listener a guest's own boot renders its table with: the
-/// proxy's address on the default subnet, at the listener port.
 #[cfg(test)]
 fn guest_proxy_listener() -> std::net::SocketAddrV4 {
     std::net::SocketAddrV4::new(
@@ -4246,17 +3332,11 @@ fn guest_proxy_listener() -> std::net::SocketAddrV4 {
     )
 }
 
-/// The guest's rendered table for one pair of source identities, as its own
-/// load renders it: the installer is fed to `bash` on stdin with everything
-/// it needs as argv (see `render_guest_ruleset`), over the stand-in mount the
-/// step's own tests render and load over.
+/// The guest's rendered table for one pair of source identities, as `render_guest_ruleset`
+/// renders it over the stand-in mount.
 #[cfg(test)]
 pub(crate) fn guest_ruleset(cohort: IpAddr, node_plane: IpAddr) -> Vec<u8> {
     let mount = standin_mount();
-    // The stand-in mount table, as the guest's own render would read none: the
-    // environment is cleared, so this is the one fact the render is told
-    // rather than one it inherits, and the cgroup paths it renders are the
-    // ones the same stand-in mount spells for the step's own lanes.
     render_guest_ruleset(
         &guest_bash(),
         &guest_params(&mount, Some(&mount.mountinfo), cohort, node_plane),
@@ -4264,14 +3344,10 @@ pub(crate) fn guest_ruleset(cohort: IpAddr, node_plane: IpAddr) -> Vec<u8> {
     .expect("the installer renders the guest's table over the stand-in mount")
 }
 
-/// Writes a stand-in for the guest's `nft` into `dir` and returns its path:
-/// it records every invocation it was handed — one file per call, its argv
-/// as one argument per line and exactly the bytes it was piped on stdin —
-/// and answers the way the caller named. `refuse_on` lists the argv tokens a
-/// call must refuse (`-c` for the check, `-f` for the load); a refused call
-/// answers with nft's own shape of error on stderr and a non-zero exit, and
-/// every other call exits 0, so the marker's discipline is read against a
-/// packet filter that says no when the test wants it to.
+/// Writes a stand-in `nft` into `dir` and returns its path. Each call is recorded as
+/// `call<n>.argv` (one argument per line) and `call<n>.stdin` (the exact bytes piped in). A call
+/// whose first argument is in `refuse_on` (`-c` for the check, `-f` for the load) prints an
+/// nft-style error and exits 1.
 #[cfg(test)]
 pub(crate) fn recording_nft(dir: &Path, refuse_on: &[&str]) -> PathBuf {
     let nft = dir.join("nft");
@@ -4312,9 +3388,7 @@ pub(crate) fn recording_nft(dir: &Path, refuse_on: &[&str]) -> PathBuf {
     nft
 }
 
-/// The calls a recording `nft` was handed, in the order it was handed them:
-/// each one's argv and exactly the bytes it was piped on stdin — the bytes
-/// the digest of a load covers, read back off the stub that received them.
+/// The calls a recording `nft` received, in order: each argv and the exact bytes piped to stdin.
 #[cfg(test)]
 pub(crate) fn nft_calls(dir: &Path) -> Vec<(Vec<String>, Vec<u8>)> {
     let mut calls = Vec::new();
@@ -4336,23 +3410,14 @@ pub(crate) fn nft_calls(dir: &Path) -> Vec<(Vec<String>, Vec<u8>)> {
     calls
 }
 
-/// Writes a stand-in for the guest's `bash` into `dir` and returns its path:
-/// it records what the daemon handed it — its argv, one argument per line;
-/// the environment it runs in, as the shell it is hands that on; and exactly
-/// the script it was fed on stdin — then answers with a ruleset, so the
-/// render it was asked for succeeds and the recording is what the test reads.
+/// Writes a stand-in for the guest's `bash` into `dir` and returns its path. It records its argv,
+/// the script fed on stdin, and the `PATH` and stand-in mount table variables when set, then
+/// prints a ruleset.
 ///
-/// The environment is recorded the only way a script can record it, which is
-/// why the two variables it names are the two the assertions can say
-/// something about: `PATH` — a shell handed no `PATH` synthesizes its own
-/// default, so "the daemon's own did not arrive" is the honest pin, not
-/// "none did" — and the one variable the render is allowed to set, the
-/// stand-in mount table. A shell cannot vouch for what it was handed beyond
-/// that: it rewrites its environment before a script's first line runs.
-///
-/// The stub is `/bin/sh`, not bash: the point is what the *daemon* handed
-/// its child, and a shell that read `BASH_ENV` would have already broken
-/// that before the recording could see it.
+/// A shell rewrites its environment before a script's first line runs, so only those two
+/// variables can be asserted. A shell handed no `PATH` synthesizes a default, so a test can only
+/// assert that the daemon's own `PATH` did not arrive. The stub is `/bin/sh` because a shell that
+/// read `BASH_ENV` would alter the environment before it was recorded.
 #[cfg(test)]
 fn recording_bash(dir: &Path) -> PathBuf {
     let bash = dir.join("bash");
@@ -4387,8 +3452,7 @@ fn recording_bash(dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A mount table whose cgroup2 covers `tree` with `nsdelegate`, the one
-    /// a host that can confine a box has; `bare` covers it without one.
+    /// A mount table whose cgroup2 covers `tree`, with `nsdelegate` or without it.
     fn mountinfo(tree: &Path, nsdelegate: bool) -> String {
         let mountpoint = tree
             .parent()
@@ -4404,8 +3468,6 @@ mod tests {
         )
     }
 
-    /// The tree root's own name — the component the installer renders a
-    /// ruleset's cgroup paths below their covering mount from.
     fn tree_root_name() -> &'static str {
         std::path::Path::new(sandbox::classifier::TREE_ROOT)
             .file_name()
@@ -4413,17 +3475,13 @@ mod tests {
             .expect("the tree root is a slice below the cgroup2 mount root")
     }
 
-    /// The ct-mark mask the step's default install classifies with, and the
-    /// record name it writes beside the marker: `--print-ruleset` renders
-    /// these two bits, and the daemon's probe reads the record without
-    /// assuming them — a host may have installed with an override.
+    /// The ct-mark mask and record name of the step's default install. The probe reads the record
+    /// without assuming the mask, because a host may install with an override.
     const TEST_CT_MARK_MASK: u32 = 0x3000_0000;
     const TEST_CT_MARK_RECORD: &str = "ct-mark-mask-0x30000000";
 
-    /// The cohort the step installs: both subtrees with their
-    /// delegation-contract files, the table's marker, and the ct-mark mask
-    /// recorded beside it — the probe reads both, and a marker without its
-    /// record is a step that did not finish.
+    /// The cohort as the step installs it. A marker without the mask record is an unfinished
+    /// install.
     fn installed_cohort(root: &Path) {
         for verdict in [Verdict::Deny, Verdict::Allow] {
             let subtree = root
@@ -4445,13 +3503,6 @@ mod tests {
         }
     }
 
-    /// NET-078: an un-enrolled native host's install knows no source
-    /// address and needs none: the two identities are still two distinct
-    /// classifier matches — the boxes subtree for the host-address cohort,
-    /// the slice outside it for the node plane — and nothing is
-    /// translated: the postrouting chain is present and empty, so an
-    /// association can add the reserved addresses to it later without
-    /// touching the matches.
     #[test]
     fn unenrolled_native_identities_are_cgroup_matches_without_snat() {
         let mount = standin_mount();
@@ -4497,18 +3548,6 @@ mod tests {
         assert!(!ruleset.contains("snat"), "no SNAT anywhere: {ruleset}");
     }
 
-    /// NET-078: an association adds the reserved SNAT addresses to the
-    /// un-enrolled install without a reinstall of the classifier: the
-    /// render with the pair differs from the render without it only in the
-    /// postrouting chain's rules — the tree, the classify matches, the
-    /// deny chain and every other byte are the same — so what the
-    /// association loads is the translation and nothing else.
-    ///
-    /// This pins the *shape* of the two rulesets, not the act of loading
-    /// the second over the first: no association code exists yet, so the
-    /// test proves that the step's render with a pair is the un-enrolled
-    /// render plus two postrouting rules, which is what lets a later
-    /// association load the translation without touching the matches.
     #[test]
     fn association_applies_reserved_snat_without_classifier_reinstall() {
         let mount = standin_mount();
@@ -4533,7 +3572,6 @@ mod tests {
                 && postrouting[1].contains(&format!("snat ip to {TEST_NODE_PLANE_ADDRESS}")),
             "the association's two reserved addresses are the translation: {postrouting:?}"
         );
-        // Every line but the postrouting rules is byte-identical.
         let strip = |ruleset: &str| -> Vec<String> {
             ruleset
                 .lines()
@@ -4548,18 +3586,8 @@ mod tests {
         );
     }
 
-    /// The launch-before-placement window: a native daemon starts in its
-    /// starter's cgroup, outside the slice, and the placement unit moves it
-    /// in only once its socket is up. A host-address launch made in that
-    /// window must not record `per_box`: the probe's child cannot be placed
-    /// in the tree from outside it (the migration's common ancestor is the
-    /// hierarchy root this account cannot write), so the leg reads as
-    /// unplaced, the reading is inconclusive, and the decision the record
-    /// is written from is undecidable with the probe as its cause — never
-    /// `decided`. Modeled over a stand-in tree whose deny subtree refuses
-    /// the probe its leaf, the same refusal the kernel makes at the
-    /// ancestor; and NET-080's record reads the daemon's leaf live, so a
-    /// fetch in the window names no node-plane leaf either.
+    /// The stand-in tree's deny subtree refuses the probe its leaf, as the kernel does at the
+    /// migration's common ancestor.
     #[test]
     fn launch_before_placement_reads_not_per_box() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4596,13 +3624,6 @@ mod tests {
         );
     }
 
-    /// NET-078: the node plane and the host-address cohort are classified
-    /// separately, with distinct source identities — the layout the packet
-    /// filter's two identities are keyed on, which is the daemon's to keep:
-    /// the daemon's own leaf (node-plane traffic) outside the
-    /// cohort, and every box leaf inside it under one of the two subtrees
-    /// at one depth, so the cohort's match covers both subtrees and nothing
-    /// of the node plane.
     #[test]
     fn node_plane_and_cohort_distinct_sources() {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
@@ -4610,9 +3631,7 @@ mod tests {
         let cohort = root.join(sandbox::classifier::BOXES_DIR);
         let daemon = sandbox::classifier::daemon_leaf(root);
 
-        // The node plane's identity is keyed on the daemon's leaf, a sibling
-        // of the cohort and never inside it: a daemon leaf under `boxes/`
-        // would be matched by the cohort's source translation, and the
+        // A daemon leaf under `boxes/` would match the cohort's source translation, and the
         // daemon's own fetches would leave as the cohort.
         assert_eq!(
             daemon.parent(),
@@ -4625,10 +3644,6 @@ mod tests {
             daemon.display()
         );
 
-        // The cohort's identity is keyed on `boxes/`: both subtrees are its
-        // direct children — one match level, no per-subtree rules — and
-        // every box leaf is one deeper, in one subtree or the other, never
-        // the cohort itself.
         for (verdict, id) in [(Verdict::Deny, "a deny-all box"), (Verdict::Allow, "a box")] {
             let leaf = sandbox::classifier::box_leaf(root, id, verdict);
             assert_eq!(
@@ -4644,10 +3659,8 @@ mod tests {
             );
         }
 
-        // The subtrees are the only direct children the step makes, so the
-        // cohort's match is over exactly them: an entry directly under the
-        // cohort would be node-plane traffic wearing the cohort's identity,
-        // which is why the layout admits none.
+        // An entry directly under the cohort would be node-plane traffic wearing the cohort's
+        // identity.
         installed_cohort(root);
         let mut children: Vec<String> = std::fs::read_dir(&cohort)
             .expect("the cohort exists")
@@ -4666,27 +3679,8 @@ mod tests {
             "the cohort holds the two subtrees and nothing else"
         );
 
-        // The rendered table's classify chain is that layout made real, at
-        // output's mangle priority — the last place the kernel admits a
-        // socket-cgroup match, which is why the classification lives
-        // there while the postrouting chain translates by its result: the
-        // kernel refuses a socket match at postrouting, so the two
-        // identities were never loadable as one chain. The cohort's rule
-        // keys on `boxes/` — one match level over both subtrees, covering
-        // every box leaf and no node-plane leaf — and marks a new
-        // connection's ct mark with the cohort bit; the node plane's keys
-        // on the slice with the node bit, guarded by the mask so a flow
-        // the boxes rule already classed is never re-decided, because
-        // every box leaf is inside the slice too. Both rules write the
-        // mask's two bits and nothing else (`and ~mask or bit`), so bits
-        // another component of the host classes with survive; the
-        // postrouting chain translates by the mark, never a socket, and
-        // its `lo` guard keeps a packet to the answerer, which never
-        // leaves the host, from being rewritten on its own way there.
-        // The identities and the bits are the ones the step was told and
-        // the ones its default mask chose, not ones it guessed: it
-        // refuses to render half a pair, and refuses a mask that is not
-        // two contiguous bits.
+        // The kernel refuses a socket-cgroup match at postrouting, so classification runs at
+        // output's mangle priority and postrouting translates by ct mark.
         let rel = tree_root_name();
         let cohort_path = format!("{}/{}", rel, sandbox::classifier::BOXES_DIR);
         let ruleset = rendered_ruleset();
@@ -4760,26 +3754,11 @@ mod tests {
         );
     }
 
-    /// NET-079: a box declared deny-all is placed under the subtree whose
-    /// rule refuses every connection it opens — the deny subtree, and
-    /// nothing else in its declaration can move it out or let another box
-    /// in. The refusal is total: the box's leaf is a child of the subtree
-    /// the refusing rule matches, and every process the box forks inherits
-    /// the leaf, so nothing it spawns is under the match's level and
-    /// outside its reach.
     #[test]
     fn host_ip_deny_all_no_outbound() {
-        // The deny subtree is the declaration that admits no destination,
-        // spelled the one shape that does: every `allow_*` dimension present
-        // and empty.
         let deny_all = boxes::EgressPolicy::deny_all();
         assert_eq!(verdict_of(Some(&deny_all)), Verdict::Deny);
 
-        // Nothing else gets the deny subtree. A declaration that admits
-        // anything — an allowed subnet, an allowed protocol, an allowed
-        // name — is placed under `allow`, so the refusing rule is never the
-        // one a box that said what it wanted is held to; an absent section
-        // is the default's to decide, never a deny-all.
         let reachable = boxes::EgressPolicy {
             allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
             ..deny_all.clone()
@@ -4802,10 +3781,6 @@ mod tests {
             );
         }
 
-        // The leaf the deny-all verdict picks is inside the subtree the
-        // refusing rule matches — a child of it, so the rule's match on the
-        // subtree covers the box and every process it forks, which inherit
-        // the cgroup and cannot fork their way out.
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
         let root = tree.path();
         let deny_subtree = root
@@ -4818,9 +3793,6 @@ mod tests {
             "the deny-all box's leaf is a child of the refusing subtree: {}",
             leaf.dir().display()
         );
-        // The two cohorts are distinct: a deny-all box is never in the allow
-        // subtree, and no other box is in its leaf — the leaf is named by
-        // its session and sits in the subtree its declaration picked.
         assert_ne!(
             leaf.dir().parent(),
             Some(
@@ -4831,13 +3803,6 @@ mod tests {
             "the deny-all box's leaf is in the deny subtree alone"
         );
 
-        // The rendered table is what makes the subtree mean refusal, and
-        // the whole placement above is what makes it mean it for *this*
-        // box: the filter output chain routes every socket the deny
-        // subtree holds — the box's leaf's own parent, so the box and
-        // every process it forks, which inherit the cgroup and cannot
-        // fork their way out — to `deny_out`, at the subtree's own depth
-        // in the hierarchy.
         let rel = tree_root_name();
         let deny_subtree = format!(
             "{}/{}/{}",
@@ -4857,11 +3822,8 @@ mod tests {
             "the output chain matches the deny subtree at its own level and \
              routes it to deny_out: {output:?}"
         );
-        // The refusal is total on new connections and active on every
-        // one: the chain ends in a rejection, and nothing in it drops —
-        // a silent drop would hide the refused connections from a
-        // diagnostics bundle's daemon log, the one place a person reads
-        // them.
+        // The chain rejects rather than drops: a silent drop would hide the refused connections
+        // from a diagnostics bundle's daemon log.
         let deny_out = chain_rules(&ruleset, "deny_out");
         assert_eq!(
             deny_out.last(),
@@ -4874,18 +3836,8 @@ mod tests {
         );
     }
 
-    /// NET-079: on a host that decides per box, the classifier's per-box
-    /// vocabulary is the two subtrees, so every rule of a declaration that
-    /// asks for anything between deny-all and refuse nothing is a rule this
-    /// host has no verdict for — and each is named by the field that
-    /// carries it, `deny_subnets` down to its entry, because the refusal's
-    /// words have to tell a person which parts of what they typed are the
-    /// parts that could not be honoured. The gate that folds the host in
-    /// refuses exactly over these rules.
     #[test]
     fn unenforceable_rules_names_deny_subnets_and_partial_allow_lists() {
-        // The CLI's own spelling of a narrowing: `--deny-subnets` subtracts
-        // a range from an allow-all — one entry, one rule.
         let deny_a_range = boxes::EgressPolicy {
             deny_subnets: Some(vec!["0.0.0.0/0".to_string()]),
             ..Default::default()
@@ -4896,10 +3848,6 @@ mod tests {
             "a denied range is one unenforceable rule, named with its entry"
         );
 
-        // Every entry is a rule, and every present `allow_*` list is one
-        // (an empty destination list beside a non-empty one is not),
-        // denied ranges first and the lists in the declaration's own field
-        // order — the same order a person typed them in.
         let narrowing = boxes::EgressPolicy {
             deny_subnets: Some(vec!["10.1.0.0/16".to_string(), "10.2.0.0/16".to_string()]),
             allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
@@ -4919,10 +3867,6 @@ mod tests {
             "each rule the classifier cannot enforce is named, by field, \
              entry by entry: {rules:?}"
         );
-        // A present-but-empty allow list still names its rule when the
-        // declaration is not the deny-all shape: an empty `allow_subnets`
-        // over a denied range admits one range and refuses the rest, and
-        // "refuse the rest" is the rule the table cannot make.
         let one_range = boxes::EgressPolicy {
             deny_subnets: Some(vec!["0.0.0.0/1".to_string()]),
             allow_subnets: Some(vec![]),
@@ -4936,11 +3880,6 @@ mod tests {
             ],
             "the narrowing is named whatever it narrows from"
         );
-        // A present-but-empty allow list names its rule *alone*: with the
-        // other two allow lists absent the declaration is not the deny-all
-        // shape, so the empty list is a narrowing by itself — "refuse
-        // every subnet, allow everything else" — and the classifier has no
-        // verdict for that half of it.
         let lone_empty_allow_list = boxes::EgressPolicy {
             allow_subnets: Some(vec![]),
             ..Default::default()
@@ -4953,10 +3892,6 @@ mod tests {
              while the other two allow lists are absent"
         );
 
-        // The words the two refusal paths say name each rule by the field
-        // the person typed, and say the mode that enforces them — the
-        // own-address box's verdict is decided on the address it holds, so
-        // the message has to point the person at it.
         let words = unenforceable_declaration_words(&rules);
         assert!(
             words.contains("deny_subnets 10.1.0.0/16")
@@ -4970,14 +3905,6 @@ mod tests {
             words.contains("--network own_ip") && words.contains("to apply them"),
             "the refusal says own-address boxes enforce these rules: {words}"
         );
-        // The words end with what to do: a refusal that names the rules it
-        // refused and stops leaves a person with nothing to type, so the
-        // tail is the remedy — remove these rules, declare the one shape
-        // this host's classifier enforces, by the flag that writes it
-        // (T88's `--deny-all-egress`, pinned by its own test below) or by
-        // the `egress` section, or take the mode that enforces them — and
-        // the why ahead of it is the classifier's own limit, the thing a
-        // person cannot fix from the declaration.
         assert!(
             words.contains("Remove them")
                 && words.contains("--deny-all-egress")
@@ -4993,9 +3920,6 @@ mod tests {
              what they can do: {words}"
         );
 
-        // The gate folds the host in: a host that decides per box refuses
-        // the same declaration's box over exactly these rules, and the
-        // paths that read the host answer over its two facts alone.
         assert_eq!(
             refuses_unenforceable_declaration(boxes::NetworkMode::HostNet, true, Some(&narrowing),),
             Some(rules),
@@ -5023,15 +3947,6 @@ mod tests {
         }
     }
 
-    /// NET-079: the create and the launch make the one refusal — the same
-    /// typed error over the same rules, not two spellings of one finding —
-    /// so the same declaration's refusal maps to the same machine-mode
-    /// code wherever a client meets it: at a create, whose RPC answer keys
-    /// on the kind, and at a launch, whose `io::Error` carries the kind to
-    /// whatever reads it downstream. An `other` would be an unspecified
-    /// failure — the words identical, the code beneath them not — and a
-    /// declaration refused at a create and refused again at a launch would
-    /// read as two different failures of the same box.
     #[test]
     fn unenforceable_declaration_refusal_is_one_typed_error_for_create_and_launch() {
         let deny_a_range = boxes::EgressPolicy {
@@ -5055,16 +3970,6 @@ mod tests {
         );
     }
 
-    /// The refusal names the flag that declares the deny-all shape
-    /// (the remedy half of the words): `--deny-all-egress` is the one-
-    /// keystroke form of the section the words have always spelled, so a
-    /// person refused over a rule the classifier cannot enforce is told
-    /// both spellings — the flag to type at the next activate, and the
-    /// section it writes — rather than a remedy the CLI could not reach.
-    /// The flag and the section write the same record, so the words name
-    /// them as the one declaration they are, and the flag sits in the
-    /// remedy — the tail a person still reading is looking at — beside
-    /// the section form, never in place of it.
     #[test]
     fn unenforceable_refusal_names_the_deny_all_flag() {
         let declaration = boxes::EgressPolicy {
@@ -5095,13 +4000,8 @@ mod tests {
         );
     }
 
-    /// NET-079: the launch reads the section the in-force default resolved,
-    /// which fills in the destination list a box left absent as present and
-    /// empty, while the create reads the section as declared. Both name the
-    /// same rules, and only the flags the box was started with: a box
-    /// started with `--allow-subnets` alone is never refused naming
-    /// `allow_dns_hosts`, and one started with `--allow-dns-hosts` alone is
-    /// never refused naming `allow_subnets`.
+    /// The launch reads the section after the in-force default fills absent destination lists in
+    /// as empty, but it names only the rules the box declared.
     #[test]
     fn launch_refusal_names_only_declared_rules() {
         let resolve = |declared: &boxes::EgressPolicy| match boxes::effective_egress(
@@ -5156,8 +4056,6 @@ mod tests {
             "the launch and the create name the same rules"
         );
 
-        // A denied range beside an allow list is still named in full, and
-        // the filled-in empty list still names nothing.
         let subnets_and_denies = boxes::EgressPolicy {
             allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
             deny_subnets: Some(vec!["10.0.0.0/8".to_string()]),
@@ -5173,13 +4071,6 @@ mod tests {
         );
     }
 
-    /// NET-079: the declaration that admits no destination — spelled the
-    /// one shape that does, every `allow_*` list present and empty — is the
-    /// one the deny subtree enforces, and an absent section is the
-    /// allow-all it is, so neither names a rule the classifier cannot
-    /// enforce: a host that decides per box refuses neither, and a
-    /// `deny_subnets` entry over the deny-all shape subtracts from an
-    /// admitted set that is already empty.
     #[test]
     fn unenforceable_rules_empty_for_absent_section_and_deny_all() {
         let deny_all = boxes::EgressPolicy::deny_all();
@@ -5204,9 +4095,6 @@ mod tests {
              admitted set that is already empty"
         );
 
-        // So a host that decides per box refuses none of these boxes — the
-        // create and the launch answer over the one predicate, and it names
-        // nothing to refuse them over.
         for (declaration, why) in [
             (None, "a box with no egress section"),
             (Some(&deny_all), "a box declared deny-all"),
@@ -5223,24 +4111,13 @@ mod tests {
         }
     }
 
-    /// NET-079: the one carve-out from a deny-all verdict is the address
-    /// and port of the resolver Minimal owns for the box — one destination,
-    /// not the loopback, and not the host's own resolver at DNS's port.
-    /// Read off the table a host actually loads, because that table is the
-    /// carve-out: a wider rule here is a wider rule in the box, and the
-    /// daemon's own constants — the address the answerer serves at, the
-    /// port it serves on — are what the rendered default must equal, not
-    /// numbers restated beside them.
+    /// The deny-all carve-out is the answerer's address and port, not the loopback or the host's
+    /// resolver. It is read from the rendered table against the daemon's own constants.
     #[test]
     fn host_ip_deny_all_reaches_only_the_answerer() {
         let ruleset = rendered_ruleset();
         let deny_out = chain_rules(&ruleset, "deny_out");
 
-        // The answerer is admitted at its own address *and* port — the
-        // destination the daemon serves the box zone from, so the rule a
-        // host loads without asking names the same one the daemon answers
-        // on. An address alone is the loopback baseline exception design
-        // §4.1 rejects; a port alone matches anything on it.
         let answerer = format!(
             "ip daddr {ANSWERER_ADDRESS} udp dport {} accept",
             crate::net::answerer::ANSWERER_PORT
@@ -5250,13 +4127,6 @@ mod tests {
             "the deny chain admits the answerer at its own address and port: {deny_out:?}"
         );
 
-        // And nothing else is: the chain's accepts are the conntrack one —
-        // the reply direction only, the one admission a box's answer to a
-        // connection someone else opened needs, never a direction the box
-        // originates — and the answerer's. Every other destination a
-        // deny-all box's connections can name meets the rejection at the
-        // chain's end, which is what makes the carve-out the *only* thing
-        // the box reaches.
         let accepts: Vec<&str> = deny_out
             .iter()
             .filter(|rule| rule.ends_with("accept"))
@@ -5279,22 +4149,9 @@ mod tests {
         );
     }
 
-    /// The reply admission (as the architecture review ruled it):
-    /// a box's answer to a connection someone else opened is not egress the
-    /// box originates, so the deny subtree's chain admits that one
-    /// direction — and *only* it, before the deny verdict, in the deny
-    /// subtree alone. A direction-less `ct state established` accept would
-    /// admit a flow the box itself originated the moment conntrack holds it
-    /// (loose tracking is the host's, never this table's to tighten), and
-    /// the same admission in any other chain would admit replies a subtree
-    /// never asked for.
-    /// The install replaces the table rather than adding to it: its batch
-    /// opens by declaring the table and deleting it, inside the one `nft -f`
-    /// transaction that re-declares it. That prelude is why re-running the
-    /// install reloads a table that is installed but not refusing, the
-    /// remedy [`Cause::TableNotEffective`] names; were the load ever made
-    /// add-only, that remedy would silently become a false one, so it is
-    /// pinned on the batch a host actually loads.
+    /// The install replaces the table: its batch declares and deletes it inside one `nft -f`
+    /// transaction. [`Cause::TableNotEffective`] names re-running the install as the remedy,
+    /// which holds only while the load is not add-only.
     #[test]
     fn rendered_ruleset_replaces_the_table_it_loads() {
         let ruleset = rendered_ruleset();
@@ -5314,6 +4171,8 @@ mod tests {
         );
     }
 
+    /// Replies are admitted only in the deny subtree's chain, before the deny verdict. A
+    /// direction-less `ct state established` accept would admit flows the box itself originated.
     #[test]
     fn rendered_ruleset_admits_only_reply_direction_in_deny_subtree() {
         let ruleset = rendered_ruleset();
@@ -5332,10 +4191,6 @@ mod tests {
             "the reply is admitted before the deny verdict: {deny_out:?}"
         );
 
-        // Only the reply direction: the chain's one conntrack admission
-        // names the direction it admits, so no direction-less accept — and
-        // no explicit original one — can be built from the text a host
-        // loads. What the box itself originates still meets the verdict.
         for rule in &deny_out {
             if rule.contains("ct state") {
                 assert_eq!(
@@ -5350,10 +4205,6 @@ mod tests {
             );
         }
 
-        // And in the deny subtree only: no other chain carries a
-        // conntrack-direction admission, and the one route into the deny
-        // chain is the jump the deny subtree's own match makes — an allow
-        // box's replies never pass through a chain that could refuse them.
         for chain in ["output", "dstnat", "classify", "postrouting"] {
             let rules = chain_rules(&ruleset, chain);
             assert!(
@@ -5368,8 +4219,6 @@ mod tests {
             1,
             "the output chain routes one cgroup to its chain: {output:?}"
         );
-        // Its one other rule is the cohort's UDP 443 reject,
-        // which decides nothing else.
         assert!(
             output
                 .iter()
@@ -5387,29 +4236,11 @@ mod tests {
         );
     }
 
-    /// NET-079, as the architecture review ruled it: a deny-all
-    /// host-address box with a listener answers a request through the
-    /// hostname proxy, while its own outbound connect is still refused. The
-    /// request's leg is driven live, end to end, through the proxy the
-    /// daemon serves — a host-address box serves on the host's loopback, the
-    /// name routes there, and the proxy's dial is the daemon's own, outside
-    /// the cohort — and the box's half of that connection, its answer leg,
-    /// is the reply direction the table has to admit for the request to
-    /// ever be answered: without that admission the client hangs on a box
-    /// whose SYN-ACK never left it, and with an admission any wider the box
-    /// originates flows the deny was written to refuse.
     #[tokio::test]
     async fn deny_all_host_ip_box_answers_the_proxy() {
-        // The box's declaration is the deny-all one, so its leaf is in the
-        // subtree whose chain every rule below is read from — the verdict
-        // the launch's own placement would pick for this box.
         let deny_all = boxes::EgressPolicy::deny_all();
         assert_eq!(verdict_of(Some(&deny_all)), Verdict::Deny);
 
-        // The box's listener, on the loopback a host-address box shares with
-        // its host, and the daemon's proxy serving the zone the box's name
-        // lives in — the pieces the request runs over, as they run in the
-        // daemon.
         let backend_port = crate::net::proxy::spawn_backend().await;
         let registry = std::sync::Arc::new(std::sync::RwLock::new(
             crate::net::dns::HostnameRegistry::new("dev", false),
@@ -5438,11 +4269,6 @@ mod tests {
              listener and is answered, got: {answered}"
         );
 
-        // The table's half of the same connection: the proxy opened it, so
-        // the box's answer leg is the reply direction, and the chain admits
-        // exactly that — before its verdict, so the answer leaves the box
-        // — while nothing the box itself originates is admitted, so the
-        // connect it opens meets the refusal the declaration asked for.
         let ruleset = rendered_ruleset();
         let deny_out = chain_rules(&ruleset, "deny_out");
         let reply = "ct state established,related ct direction reply accept";
@@ -5475,12 +4301,8 @@ mod tests {
         );
     }
 
-    /// Whether a rendered `socket cgroupv2 level <N> "<path>"` match covers
-    /// `cgroup`: the kernel's own prefix semantics, which is what decides
-    /// whether a rule in the loaded table reaches a leaf — the first N
-    /// components of the socket's cgroup equal the N components the match's
-    /// path names, so a rule reaches a leaf at that depth and every leaf
-    /// under it, and no leaf whose own path diverges inside those components.
+    /// Whether a rendered `socket cgroupv2 level <N> "<path>"` match covers `cgroup`, by the
+    /// kernel's prefix semantics: the first N components of the socket's cgroup equal the path's.
     fn cgroup_match_covers(rule: &str, cgroup: &str) -> bool {
         let level = rule
             .split("level ")
@@ -5503,8 +4325,6 @@ mod tests {
         of.len() >= level && of[..level] == named[..]
     }
 
-    /// Captures what this process writes to its log, so a test can read the
-    /// record the way a diagnostics bundle's daemon-log tail does.
     #[derive(Clone, Default)]
     struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -5531,30 +4351,8 @@ mod tests {
         }
     }
 
-    /// NET-080: the daemon's own package fetch survives a deny-all
-    /// host-address box on the same host, and is recorded as node-plane
-    /// traffic. Both halves are driven over the one tree: the box is
-    /// *resident* — its declaration is the one that admits no destination,
-    /// its leaf in the deny subtree — and the daemon is in its own leaf,
-    /// entered the way it enters it at start, from which the connection a
-    /// fetch makes completes. The rendered table is why it completes: the
-    /// one rule that refuses matches the deny subtree by cgroup path, and
-    /// the daemon's leaf is not under that path, while the classify chain's
-    /// two rules divide the leaves between them — the cohort's rule, the
-    /// chain's first, which sets the final mark, covers the box's leaf and
-    /// never the daemon's, and the node plane's own rule, guarded by the
-    /// mask, matches the daemon's leaf, so the fetch is classed as the node
-    /// plane's and leaves as its identity (the root lane's
-    /// `snat_identity_is_seen_by_the_peer` reads that identity at a real
-    /// peer, under a loaded table). The record is the half a person reads:
-    /// one info line per fetch, with the box it was made for, the host
-    /// fetched, the leaf it left from, and the object, because a fetch that
-    /// completes says nothing about which identity carried it.
     #[test]
     fn daemon_fetch_survives_cohort_deny() {
-        // The tree as a host has it: the step's subtrees, the loaded table's
-        // marker with its recorded mask, and one deny-all host-address box
-        // resident in the deny subtree.
         let mount = standin_mount();
         let root = mount.root.clone();
         installed_cohort(&root);
@@ -5568,27 +4366,16 @@ mod tests {
         let resident = sandbox::classifier::create_box_leaf(&root, "a session", Verdict::Deny)
             .expect("the launch makes the deny-all box's leaf");
 
-        // The daemon's own leaf, entered the way the daemon enters it at
-        // start. Over the stand-in tree the entry is the placement the daemon
-        // performs — its own pid into its leaf's `cgroup.procs` — and the
-        // leaf needs the delegation-contract files modelled into it, because
-        // nothing behind the stand-in makes them at mkdir.
+        // The delegation files are modelled into the leaf because nothing behind the stand-in
+        // makes them at mkdir.
         let daemon = sandbox::classifier::daemon_leaf(&root);
         std::fs::create_dir_all(&daemon).expect("the step makes the daemon's own leaf");
         model_delegation_files(&daemon);
         sandbox::classifier::enter_daemon_leaf(&root)
             .expect("the daemon enters its own leaf, in the tree the box is resident in");
 
-        // The fetch's leg: a connection the daemon opens from its own leaf,
-        // to the listener this test holds standing in for the registry host
-        // its packages come from. Over the stand-in tree the leg shows the
-        // daemon's placement and nothing more — its leaf sits beside the
-        // cohort, so the tree's own layout confines nothing the daemon does
-        // — and claims nothing about enforcement, because no table is
-        // loaded here. What a loaded table does with the same leaves is the
-        // rendered ruleset below, and the live leg under one is the root
-        // lane's `snat_identity_is_seen_by_the_peer`, which reads the
-        // identity the fetch leaves as at a real peer.
+        // Over the stand-in tree this leg shows only the daemon's placement: no table is loaded,
+        // so it claims nothing about enforcement.
         let registry = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .expect("a loopback listener standing in for the registry host");
         let fetched = registry.local_addr().expect("the registry host's address");
@@ -5598,9 +4385,6 @@ mod tests {
         );
         drop(fetch);
 
-        // The rendered spelling of a cgroup on this tree, relative to the
-        // cgroup2 mount the table renders its matches from, so the paths
-        // below and the paths in the table are the same paths.
         let mount_root = mount
             .root
             .parent()
@@ -5616,17 +4400,10 @@ mod tests {
         let box_path = rendered(&resident);
         let daemon_path = rendered(&daemon);
 
-        // The refusing rule reaches the box and not the daemon: it matches
-        // the deny subtree the resident box's leaf is in, at the level the
-        // kernel prefixes by, and the daemon's leaf diverges from that path a
-        // component above it — the sibling-of-the-cohort placement
-        // `enter_daemon_leaf` performs is what makes that so.
         let ruleset = rendered_ruleset();
         let output = chain_rules(&ruleset, "output");
-        // Three rules: the deny subtree's refusal first, the cohort's UDP
-        // 443 rule on its blocked leaf, which the daemon's leaf is
-        // outside of too, and the same rule on the blocked-leaves set,
-        // which the helper fills with allow-subtree box leaves alone.
+        // Three rules: the deny subtree's refusal, the UDP 443 rule on the blocked leaf, and the
+        // same rule on the blocked-leaves set.
         assert_eq!(
             output.len(),
             3,
@@ -5665,14 +4442,8 @@ mod tests {
              refuses: {refusing}"
         );
 
-        // The classify chain's two rules divide the leaves between them, and
-        // the cohort's is the one that decides for boxes: it is the chain's
-        // first rule — the one the node plane's is guarded not to re-decide,
-        // so the mark it sets is final — and it matches the cohort at the
-        // level the daemon's leaf diverges above, so it covers the box's
-        // leaf and never the daemon's. A cohort rule rendered at the slice
-        // instead would take the daemon's leaf in with it, and these are the
-        // assertions that fail when it does.
+        // A cohort rule rendered at the slice instead would take the daemon's leaf in, and these
+        // assertions fail when it does.
         let classify = chain_rules(&ruleset, "classify");
         let cohort = classify.first().copied().unwrap_or_else(|| {
             panic!("the cohort is classed by the chain's first rule: {classify:?}")
@@ -5689,10 +4460,6 @@ mod tests {
              cohort's: {cohort}"
         );
 
-        // The node plane's own rule does match the daemon's leaf, so the
-        // fetch is classed as the node plane's — the half the cohort's rule
-        // decides for boxes, decided here for the daemon, and the identity
-        // the fetch leaves as.
         let node_plane = classify
             .iter()
             .find(|rule| rule.contains(&format!("\"{}\"", tree_root_name())))
@@ -5704,19 +4471,6 @@ mod tests {
              plane's: {node_plane}"
         );
 
-        // The record, one line per fetch: the leg above is the fetch, made
-        // for the resident box, and the daemon records it with the box, the
-        // host it fetched, the object, and the leaf the fetch left from —
-        // read here the way the daemon reads it at install time, off the
-        // placement the entry above made of this very process, so the
-        // record's leaf claim is a fact the tree states and not a constant
-        // it asserts wherever it runs. Here the address the leg went to and
-        // the package it brought back, then a second fetch, of the
-        // registry's index, to a named host, so the per-fetch half is pinned
-        // and not only the spelling. The box is named the way the tree names
-        // it, by its leaf. Read the way a bundle's daemon-log tail reads it:
-        // two fetches, two lines, each at info, each naming its own host, the
-        // leaf the fetch left from, the box it was made for, and the object.
         let box_id = resident
             .file_name()
             .and_then(|n| n.to_str())
@@ -5781,20 +4535,8 @@ mod tests {
         );
     }
 
-    /// NET-080: the record's leaf field is the one claim in it about the
-    /// host rather than about the fetch, so it is made only where it holds.
-    /// A daemon standing in its own leaf is recorded as fetching from it;
-    /// one that is not — a host without the step's tree, or a daemon its
-    /// `--pid` step has not placed in one — is recorded as fetching in its
-    /// own process and naming no leaf, because that is what happened: a
-    /// person reading a bundle on such a host must not be told the fetch
-    /// left a leaf no tree there holds, and `daemon_fetch_leaf` is what
-    /// keeps the record from saying it.
     #[test]
     fn a_record_names_a_leaf_only_where_the_daemon_stands_in_one() {
-        // The tree as a host has it, and this process is placed in its own
-        // leaf the way the daemon is at start: the leaf the record then
-        // names, read off the placement rather than assumed of any host.
         let mount = standin_mount();
         let root = mount.root.clone();
         installed_cohort(&root);
@@ -5802,12 +4544,6 @@ mod tests {
         std::fs::create_dir_all(&daemon).expect("the step makes the daemon's own leaf");
         model_delegation_files(&daemon);
 
-        // The half every unclassified host runs on: the leaf is there and
-        // this daemon is not in it, so no leaf of the daemon's own exists
-        // and the record says so instead of naming one. The line still
-        // carries the fetch's own three — the box, the host, the object —
-        // and the claim that holds on every host: the fetch was the
-        // daemon's own process's, never the box's.
         assert_eq!(
             daemon_fetch_leaf(&root),
             None,
@@ -5847,9 +4583,6 @@ mod tests {
         }
         drop(guard);
 
-        // The entry the daemon performs at start, over the same tree: the
-        // leaf read turns, and the line with it — the fetch is now recorded
-        // as leaving from the leaf the tree holds for it, beside the cohort.
         sandbox::classifier::enter_daemon_leaf(&root)
             .expect("the daemon enters its own leaf over the stand-in tree");
         assert_eq!(
@@ -5877,9 +4610,6 @@ mod tests {
         );
         drop(guard);
 
-        // The host without the step at all: no tree, so no leaf to read and
-        // none to name — the same line as the unplaced daemon's, read the
-        // same way by a bundle's tail on a host that never ran the install.
         let bare = tempfile::tempdir().expect("a bare stand-in tree, nothing installed in it");
         let slice = std::path::Path::new(sandbox::classifier::TREE_ROOT)
             .file_name()
@@ -5891,8 +4621,6 @@ mod tests {
         );
     }
 
-    /// Captures this thread's log, the way the record's tests read the line
-    /// a bundle's daemon-log tail reads it.
     fn capture_node_plane_log() -> (LogCapture, tracing::subscriber::DefaultGuard) {
         let log = LogCapture::default();
         let subscriber = tracing_subscriber::fmt()
@@ -5903,8 +4631,6 @@ mod tests {
         (log, guard)
     }
 
-    /// The one node-plane record a captured log holds, or a panic naming
-    /// everything it holds instead.
     fn the_one_record(log: &LogCapture) -> String {
         let recorded = log.contents();
         let lines: Vec<&str> = recorded
@@ -5915,22 +4641,8 @@ mod tests {
         lines[0].to_owned()
     }
 
-    /// NET-080: the host each fetch's record names, read from the location
-    /// the configured remote cache takes. The mirror's is the URL's own
-    /// host — the parsed host, with neither the path nor the scheme spelled
-    /// beside it, and the port carried only when it is not https's own
-    /// default, the one rule every fetch kind's host field keeps — and the
-    /// GCS location's is the bucket it names, the spelling `mctx` resolves
-    /// `gs://…` and a bare bucket name into. Both spellings are what a
-    /// person reading a bundle's daemon-log tail matches the fetch
-    /// against, so a host read out of a rendering of the URL rather than
-    /// out of the URL itself is a host the record can silently stop
-    /// naming.
     #[test]
     fn cache_host_reads_https_host_and_gcs_bucket() {
-        // The mirror's own non-default port, kept: a fetch to port 8443
-        // and one to the default are two different fetches, and the
-        // record's one port rule names them apart.
         let mirror = AnyUrl::Https(
             common::fetchers::ReqwestUrl::try_from(
                 "https://cache.example.com:8443/prefix/index.shisha",
@@ -5943,9 +4655,6 @@ mod tests {
             "the mirror's host keeps its own non-default port: the path is \
              never part of the host a fetch leaves for, but a port is"
         );
-        // The scheme's own default, dropped by the same one rule the
-        // source-URL spelling below is read by: a default port is a fact
-        // the scheme already says, so the field never carries it.
         let default = AnyUrl::Https(
             common::fetchers::ReqwestUrl::try_from(
                 "https://cache.example.com:443/prefix/index.shisha",
@@ -5987,19 +4696,8 @@ mod tests {
         );
     }
 
-    /// The one rendered text, in both lanes that load it: the install's own
-    /// `nft -f` transaction — the bytes a native host's privileged step
-    /// pipes to the packet filter — and the guest's boot load, which hands
-    /// the same render to the guest's own `nft`, twice, as a check and then
-    /// The non-root account a root-run lane delegates its install to is
-    /// derived from the namespace's own map, never assumed: a numeric
-    /// chown to an id the kernel has no mapping for fails with EINVAL, so
-    /// a root lane inside a user namespace can only delegate to an id its
-    /// map carries, and the map is the one that says which. The shapes read
-    /// here are the ones this suite runs under — the full map of an initial
-    /// namespace or a plain container, the one-id map of a restricted user
-    /// namespace, a map that carries only root, and the unparseable — and
-    /// none of them ever reads as root.
+    /// A root lane delegates to an id its user namespace map carries, because a numeric chown to
+    /// an unmapped id fails with EINVAL.
     #[test]
     fn a_root_lane_delegates_to_an_id_its_map_carries() {
         assert_eq!(
@@ -6032,22 +4730,10 @@ mod tests {
         );
     }
 
-    /// as the load. Both come from `render_ruleset` and neither spells a
-    /// rule the other does not, so a digest over each must be the same
-    /// digest, and both digests must cover exactly the bytes the lane piped
-    /// — never a re-render: a rule added to one lane and not the other is a
-    /// host whose two spellings of the same table disagree, and a digest
-    /// over anything but the piped bytes is a digest a person cannot
-    /// compare against the table their host loaded. Read by driving both
-    /// loads, each over a recording stand-in for `nft`, so what is compared
-    /// is what each lane really hands the packet filter — and the reply
-    /// admission this round added is part of that one text.
+    /// Both lanes' text comes from `render_ruleset`, so a digest over each is the same and covers
+    /// exactly the bytes the lane piped to `nft`.
     #[test]
     fn ruleset_digest_covers_bytes_piped_to_nft_in_both_lanes() {
-        // A recording stand-in for `nft`: the packet filter is the step's
-        // own dependency, and what a test can pin of it without the
-        // capability to load one is the bytes it was handed, captured whole
-        // — the same capture the step's own installer case reads.
         let stub = tempfile::tempdir().expect("a temp dir holding the recording nft");
         std::fs::write(
             stub.path().join("nft"),
@@ -6064,10 +4750,6 @@ mod tests {
             )
             .expect("the recording stub is executable");
         }
-        // The guest lane: one render, handed to the guest's nft twice — as
-        // `-c -f -` and then as `-f -` — and digested once, over the bytes
-        // the load piped, which is the digest the boot logs and a person
-        // reads in a bundle.
         let guest_mount = standin_mount();
         let guest_nft = tempfile::tempdir().expect("a temp dir holding the guest's recording nft");
         let nft = recording_nft(guest_nft.path(), &[]);
@@ -6100,9 +4782,6 @@ mod tests {
             "the digest the boot logs covers exactly the bytes piped to the load"
         );
 
-        // The print lane: the same transaction as text, over the guest's
-        // own parameters — a VM-backed guest's carve-out is the gateway's
-        // resolver.
         let print_mount = standin_mount();
         let dscp = boxes::core::egress::BOX_COHORT_DSCP.to_string();
         let lane = guest_proxy_listener().to_string();
@@ -6137,17 +4816,9 @@ mod tests {
             "the reply admission is part of the one rendered text: {printed}"
         );
         let mount = standin_mount();
-        // The install lane: the step lays out its stand-in tree, renders its
-        // one transaction, and hands it to `nft` — the recording one, so
-        // the bytes it was handed are this proof's own artifact. The tree
-        // is delegated to a non-root account even where the lane runs as
-        // root, named through the step's own sudo seam, because the step
-        // refuses to delegate to root — the root check the rehearsal
-        // posture lifts is the only privilege it does — so this lane
-        // asserts the one text on root lanes too, not only where a
-        // person's account happens to be the one that ran sudo.
-        // The guest's render names the box mark, so the install is handed
-        // the same flag and renders the same one text.
+        // The install delegates to a non-root account even on a root lane, because the step
+        // refuses to delegate to root. The guest's render names the box mark, so the install gets
+        // the same flags.
         let installed = run_install_with(
             &mount,
             &[
@@ -6180,9 +4851,6 @@ mod tests {
             piped.contains("ct state established,related ct direction reply accept"),
             "the reply admission is part of the one rendered text: {piped}"
         );
-        // And the digests agree: the digest the install printed over the
-        // bytes it piped is the one the guest's load logged over the bytes
-        // it piped — one render, one digest, both lanes.
         let reported = String::from_utf8_lossy(&installed.stdout);
         let reported = reported
             .split_once("sha256 ")
@@ -6196,12 +4864,8 @@ mod tests {
         );
     }
 
-    /// The reading a loaded table gives: every family the probe read,
-    /// refused with an errno in the reject set — the pair the design says
-    /// the two loopbacks read (`icmpx admin-prohibited` as EHOSTUNREACH
-    /// over IPv4, EACCES over IPv6, design §4.1). Handed to [`decide`] as
-    /// the probe's answer, so the facts that gate it are pinned against a
-    /// reading that would decide anything it was handed.
+    /// The reading of a loaded table: every probed family refused with an errno in the reject set
+    /// (`icmpx admin-prohibited` is EHOSTUNREACH over IPv4 and EACCES over IPv6).
     fn refused_reading() -> Reading {
         Reading::Refused(vec![
             (Family::V4, Observed::Refused(libc::EHOSTUNREACH)),
@@ -6209,25 +4873,11 @@ mod tests {
         ])
     }
 
-    /// The check names the cause, and the cause names the remedy — or says,
-    /// by naming none, that there is not one to run: the step's own
-    /// install ends the step-not-installed cause on a native host (NET-079
-    /// names that one), while a host that cannot confine a box, a probe
-    /// that could not read the table, and a guest whose image never loaded
-    /// the table have no command, because running one would leave each
-    /// cause standing. The facts gate the probe, so every undecidable cause
-    /// below is pinned against a reading that would have decided per box —
-    /// a refusal the probe never observed cannot rescue a tree that fails
-    /// its facts. The cause and the command are spelled once in [`Cause`],
-    /// so they are pinned here as data.
     #[test]
     fn decide_names_the_cause_and_the_command_that_ends_it() {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
         let root = tree.path();
 
-        // A host whose cgroup2 covers the tree without `nsdelegate` cannot
-        // confine a box, whatever kind of host it is — the cause is the
-        // confinement, on native and guest alike, and no command ends it.
         let undelegated = decide(root, Some(&mountinfo(root, false)), false, refused_reading);
         assert!(
             !undelegated.can_decide_per_box(),
@@ -6245,8 +4895,6 @@ mod tests {
             "the guest answers the confinement question the same way"
         );
 
-        // A confining host with no step installed names the step, with the
-        // exact command that installs it.
         let step_missing = decide(root, Some(&mountinfo(root, true)), false, refused_reading);
         let cause = step_missing
             .cause()
@@ -6264,12 +4912,8 @@ mod tests {
             "the command is the one a person runs, spelled exactly: {command}"
         );
 
-        // The same shape in a guest names its own image's half instead:
-        // the tree and the table were its boot's work, and guest-side
-        // classifier enforcement is not available yet, so a missing table
-        // is the interim rather than a broken image — and no installer
-        // exists inside a microVM, so no command is named for a person who
-        // cannot run one.
+        // A guest's missing table is its image's half, and no installer exists inside a microVM,
+        // so no command is named.
         let guest_unloaded = decide(root, Some(&mountinfo(root, true)), true, refused_reading);
         assert_eq!(
             guest_unloaded.cause(),
@@ -6299,11 +4943,6 @@ mod tests {
             "no install command is named inside a guest"
         );
 
-        // The marker alone is not what says the table is in force: a host
-        // with the subtrees but no marker has no refusal installed, and a
-        // deny-all box there would run as though refused when nothing is
-        // — for a guest, that is the state a launch refuses rather than
-        // places (design §7.1).
         installed_cohort(root);
         std::fs::remove_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("removing the marker");
@@ -6319,12 +4958,7 @@ mod tests {
              in it either"
         );
 
-        // The marker's record is the other half of its own fact: the step
-        // writes the ct-mark mask it classifies with beside the marker, so
-        // a marker without its record is a step that did not finish — and
-        // a probe that cannot read the classification reads the step as
-        // not installed, never as installed on the strength of a marker
-        // whose table's bits it cannot name.
+        // A marker without the recorded mask is an unfinished install.
         std::fs::remove_dir_all(root.join(TEST_CT_MARK_RECORD))
             .expect("removing the recorded mask");
         std::fs::create_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
@@ -6337,9 +4971,6 @@ mod tests {
         );
         std::fs::create_dir_all(root.join(TEST_CT_MARK_RECORD))
             .expect("the step records the mask beside the marker");
-        // A record the probe cannot parse is no record: the classification
-        // it would name is unreadable, and an unreadable classification is
-        // not one a verdict can rest on.
         std::fs::rename(
             root.join(TEST_CT_MARK_RECORD),
             root.join("ct-mark-mask-not-a-mask"),
@@ -6355,9 +4986,6 @@ mod tests {
             root.join(TEST_CT_MARK_RECORD),
         )
         .expect("restoring the recorded mask");
-        // Two records naming different bits are the state a half-finished
-        // re-install leaves, and the one value the table classifies by
-        // cannot be told from either: the step reads as not installed.
         std::fs::create_dir_all(root.join("ct-mark-mask-0x0000c000"))
             .expect("a second recorded mask");
         assert_eq!(
@@ -6368,15 +4996,8 @@ mod tests {
         std::fs::remove_dir_all(root.join("ct-mark-mask-0x0000c000"))
             .expect("removing the second recorded mask");
 
-        // A host with both halves and a table that is refusing decides per
-        // box, guest or native: the probe read the effect the marker
-        // vouches for, and the guest's own boot is the one step that can
-        // write it there. The guest's half has one more fact than the
-        // native host's — its recheck reads the table back out of its own
-        // kernel with `nft list`, which no test host can answer for it, so
-        // the listing is handed to the decision here as the fact a guest
-        // whose boot loaded its table reads (the recheck itself is pinned
-        // in `guest_decide_rechecks_table_not_only_marker`).
+        // The guest's recheck lists the table with `nft list`, which no test host can answer, so
+        // the listing is handed in (see `guest_decide_rechecks_table_not_only_marker`).
         std::fs::create_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("the step writes the table's marker");
         let decided = decide(root, Some(&mountinfo(root, true)), false, refused_reading);
@@ -6408,10 +5029,6 @@ mod tests {
             "a decided guest names no cause"
         );
 
-        // The same host, the same marker, a table whose refusal is not in
-        // force: the probe's connection was not refused the chain's way, so
-        // the marker's claim does not become a verdict — this is the false
-        // `per_box` the probe exists to refuse to claim (design §7.4).
         let marker_only = decide(root, Some(&mountinfo(root, true)), false, || {
             Reading::NotRefused {
                 because: "127.0.0.1 connected".to_string(),
@@ -6439,9 +5056,6 @@ mod tests {
              no-op here, not a reload: no command is named"
         );
 
-        // And a probe that could not read the table at all claims nothing:
-        // unknown is not a verdict, and no command is named for it because
-        // none is known to make a probe run.
         let unreadable = decide(root, Some(&mountinfo(root, true)), false, || {
             Reading::Inconclusive {
                 because: "the leg on 127.0.0.1 was not placed, errno 13".to_string(),
@@ -6468,21 +5082,6 @@ mod tests {
         );
     }
 
-    /// The cause names what happens to a host-address box on the host it was
-    /// decided on — the half of the start-up line that must match what the
-    /// next launch actually does, because the two hosts answer a host that
-    /// cannot decide per box differently. The step's and the mount's causes
-    /// keep NET-079's exception on either kind of host's *other* grounds —
-    /// natively they run the boxes unenforced, never refusing them on this
-    /// ground — while the two probe causes are the one state where the
-    /// box's own declaration is the thing the host cannot honour, on either
-    /// kind of host: a refusal that is not in force, or one the host could
-    /// not see, is not a verdict to run a deny-all box on, so the deny-all
-    /// box is refused and every other — which needs no verdict enforced —
-    /// runs. The guest refuses more: a tree that cannot confine a box leaves
-    /// nothing to place one in, so every host-address box is refused, and
-    /// the interim's table refuses the deny-all box with the guest's own
-    /// words. Pinned as data, the same spelling the start-up line renders.
     #[test]
     fn the_cause_names_what_happens_to_the_box_on_each_host() {
         for (cause, why) in [
@@ -6538,20 +5137,12 @@ mod tests {
         }
     }
 
-    /// The reading's own rule (design §4.1, §7.4): a `per_box` fact is
-    /// built only from refusals the loaded chain itself reads as —
-    /// EHOSTUNREACH over IPv4 loopback, EACCES over IPv6, EPERM a security
-    /// module's — and only when every family the probe read was refused
-    /// that way, because a connection that completed on any family is a
-    /// full bypass and no other leg can un-meet it. The errnos the probe
-    /// read are carried per family into the record, so the evidence a
-    /// `per_box` rests on is what a person reads. Pinned as data here, and
-    /// not in the probe: the probe reports, the reading decides.
+    /// A `per_box` reading is built only from refusals the loaded chain reads as (EHOSTUNREACH
+    /// over IPv4 loopback, EACCES over IPv6, EPERM from a security module), and only when every
+    /// probed family was refused that way, because a connection that completed on any family is a
+    /// full bypass.
     #[test]
     fn a_per_box_reading_rests_only_on_the_set_the_chain_reads_as() {
-        // The pair the design says the probe reads on the two loopbacks
-        // (design §4.1): one `reject with icmpx admin-prohibited`, two
-        // errnos.
         let legs = [
             (Family::V4, Observed::Refused(libc::EHOSTUNREACH)),
             (Family::V6, Observed::Refused(libc::EACCES)),
@@ -6565,8 +5156,6 @@ mod tests {
             carried, legs,
             "the reading carries the evidence it rests on, per family"
         );
-        // The record names each family's errno: the evidence a `per_box`
-        // rests on is what a person reads in the daemon's log.
         let record = reading.record();
         for (family, errno) in [("127.0.0.1", libc::EHOSTUNREACH), ("::1", libc::EACCES)] {
             assert!(
@@ -6575,8 +5164,6 @@ mod tests {
             );
         }
 
-        // EPERM is the set's third face — a security module refusing the
-        // same connection — and reads as the table too.
         let permed = [
             (Family::V4, Observed::Refused(libc::EPERM)),
             (Family::V6, Observed::Refused(libc::EHOSTUNREACH)),
@@ -6586,10 +5173,6 @@ mod tests {
             "EPERM is in the set the loaded chain reads as"
         );
 
-        // A host whose IPv6 loopback is not enabled reads only v4, and one
-        // in-set refusal over the only family it could read is the table
-        // refusing: the family the host does not have is not a family
-        // anything can bypass through.
         let v4_only = [(Family::V4, Observed::Refused(libc::EHOSTUNREACH))];
         assert!(
             matches!(Reading::of(&v4_only), Reading::Refused(_)),
@@ -6597,12 +5180,9 @@ mod tests {
              decides"
         );
 
-        // Anything else — a connection that completed, a leg that never
-        // reported, or a refusal with an errno the chain never reads as
-        // (ECONNREFUSED is the probe's own listener gone, ENETUNREACH a
-        // routing answer) — is evidence the table is not what refused, on
-        // any family, and settles the whole reading that way: a bypass on
-        // any family is a full bypass.
+        // A completed connection, a leg that never reported, or an errno outside the set
+        // (ECONNREFUSED is the probe's own listener gone, ENETUNREACH a routing answer) settles
+        // the reading as not refused, on any family.
         for (observed, why) in [
             (Observed::Connected, "a connection the filter admitted"),
             (Observed::TimedOut, "a leg that never reported"),
@@ -6634,10 +5214,6 @@ mod tests {
             }
         }
 
-        // A leg that could not be read is not a refusal it never observed:
-        // with no positive evidence anywhere, the effect is unknown, and
-        // unknown is not a verdict — which is what keeps a `per_box` from
-        // resting on a reading that could not see one family.
         let unplaced = [
             (Family::V4, Observed::Unplaced(libc::EACCES)),
             (Family::V6, Observed::Unplaced(libc::EACCES)),
@@ -6664,17 +5240,11 @@ mod tests {
         );
     }
 
-    /// The control leg is what makes the probe's reading mean anything: a
-    /// listener the daemon itself cannot reach from its own cgroup says
-    /// nothing about the filter, so the reading is inconclusive and no
-    /// probe child is forked — the daemon's own connect runs first, and its
-    /// failure is the reading's cause, named in the daemon's words.
+    /// The control leg runs first: a listener the daemon cannot reach says nothing about the
+    /// filter, so the reading is inconclusive and no probe child is forked.
     #[test]
     fn a_listener_the_daemon_cannot_reach_reads_as_inconclusive() {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
-        // A listener bound and then dropped: a port that was once live and
-        // is on nobody's socket now — the daemon's own connect to it fails,
-        // with nothing of the filter involved.
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .expect("a loopback listener to point the probe at");
         let addr = listener.local_addr().expect("the dead listener's address");
@@ -6686,38 +5256,21 @@ mod tests {
             ),
             other => panic!("a dead listener is inconclusive, not {other:?}"),
         }
-        // The control leg never forked a child, so the probe's leaf was
-        // never made either: a probe that read nothing leaves nothing.
         assert!(
             !probe_leaf(tree.path()).exists(),
             "the control leg runs before any child is placed"
         );
     }
 
-    /// The marker is not the verdict, over a tree a table is not refusing
-    /// behind: the step's half present — subtrees delegated, marker written
-    /// — and no table loaded, which is exactly what a stand-in tree is
-    /// (and what a real tree whose table lost its reboot's reload is, the
-    /// state the marker survives and the refusal does not). The probe reads
-    /// the effect itself: its child places into a deny leaf, connects to
-    /// the daemon's held listener, is admitted, and the decision is the
-    /// cause that says so — the box recorded `none`, never a `per_box`
-    /// claimed over a filter that admits the probe (design §7.4).
+    /// A marker with no refusing table behind it decides nothing. A stand-in tree has the step's
+    /// half but no loaded table, as a real tree does when a reboot lost the table.
     #[test]
     fn a_marker_survives_its_table_but_decides_nothing() {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
         let root = tree.path();
         installed_cohort(root);
-        // The probe's own reading, taken before any decision is built over
-        // it: behind no table every leg the probe ran must have connected —
-        // 127.0.0.1's leg included — and must have connected with the leg's
-        // own answer, not the deadline's. A leg that cannot reach its
-        // listener reads as `TimedOut`, settles the same `TableNotEffective`,
-        // and stays invisible in the decision; the leg itself is the fact
-        // that shows the probe placed its child where it meant to and the
-        // child reached the address it was handed — a v4 leg that built its
-        // address in the wrong byte order read exactly that way, and no
-        // decision over its reading could see it.
+        // Behind no table every leg must connect with its own answer, not the deadline's. A leg
+        // that cannot reach its listener reads as `TimedOut` and is invisible in the decision.
         let began = std::time::Instant::now();
         let reading = read_filter(root);
         let elapsed = began.elapsed();
@@ -6753,18 +5306,14 @@ mod tests {
             Some(Cause::TableNotEffective),
             "a marker that survived its table is its own cause"
         );
-        // The probe cleaned up its own leaf: the reading a launch takes
-        // leaves the tree as it found it, bar the tree's own facts.
         assert!(
             !probe_leaf(root).exists(),
             "the probe removes the throwaway leaf it placed its child in"
         );
     }
 
-    /// Two launches read concurrently in one daemon, and their probes share
-    /// the daemon's one pid-named leaf: each must still read the table's
-    /// effect, never the other's leaf as `EEXIST` — the race that refused a
-    /// guest's deny-all box while a second box launched beside it.
+    /// Concurrent probes share the daemon's one pid-named leaf. Each must read the table's
+    /// effect, not `EEXIST` from another probe's leaf.
     #[test]
     fn concurrent_probes_in_one_daemon_each_read_the_effect() {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
@@ -6790,24 +5339,14 @@ mod tests {
         );
     }
 
-    /// The decision a launch answers with is read fresh, over the tree it
-    /// is about to place a box in — never a start fact kept between
-    /// launches, because a table can go away between them and a kept
-    /// decision would outlive its probe the way a marker outlives its
-    /// table. Pinned over a stand-in tree the host's own mount table does
-    /// not cover: the reading is undecidable for the confinement cause
-    /// whatever the step's half under it looks like, and reading it again
-    /// answers the same — nothing was kept, so there is nothing for the
-    /// second reading to inherit.
+    /// A launch reads the decision fresh over its tree, because a table can go away between
+    /// launches and a kept decision would outlive its probe. The stand-in tree is outside the
+    /// host's mount table, so both readings give `CannotConfine`.
     #[test]
     fn the_decision_is_read_fresh_over_the_tree_it_answers_for() {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
         let root = tree.path();
         installed_cohort(root);
-        // The reading a launch takes, over the daemon's own facts — its tree,
-        // its mount table, its host kind — nothing kept anywhere between two
-        // readings, because the fact a marker vouched for outlived the table
-        // it vouched against.
         let read = || {
             decide_now(
                 root,
@@ -6835,15 +5374,11 @@ mod tests {
         );
     }
 
-    /// Whether an nft older than 1.0.9 loads a base chain of the inet family
-    /// at `priority` on `hook`. A number loads on every hook. A standard
-    /// name loads only where nft's family and hook matrix pairs it with the
-    /// hook: up to 1.0.8, `dstnat` (-100) on prerouting alone and `srcnat`
-    /// (100) on postrouting alone, so either name on another hook is
-    /// refused with "invalid priority expression value in this context".
-    /// 1.0.9 (nftables commit 8beafab7) added output to `dstnat` and input
-    /// to `srcnat`; Debian 12 ships 1.0.6 and Ubuntu 22.04 ships 1.0.2,
-    /// and one refused chain fails the classifier's whole transaction.
+    /// Whether an nft before 1.0.9 loads an inet base chain at `priority` on `hook`. A number
+    /// loads on every hook. Up to 1.0.8, `dstnat` loads only on prerouting and `srcnat` only on
+    /// postrouting, and any other hook is refused with "invalid priority expression value in this
+    /// context". Debian 12 ships 1.0.6 and Ubuntu 22.04 ships 1.0.2, and one refused chain fails
+    /// the classifier's whole transaction.
     fn pre_1_0_9_nft_takes_priority(hook: &str, priority: &str) -> bool {
         if priority.parse::<i32>().is_ok() {
             return true;
@@ -6857,8 +5392,7 @@ mod tests {
         }
     }
 
-    /// Every base chain a rendered table declares, as (chain, type, hook,
-    /// priority), read off its `type … hook … priority …;` line.
+    /// Every base chain a rendered table declares, as (chain, type, hook, priority).
     fn base_chains(ruleset: &str) -> Vec<(String, String, String, String)> {
         let mut chains = Vec::new();
         let mut chain = String::new();
@@ -6887,8 +5421,6 @@ mod tests {
         chains
     }
 
-    /// The matrix the check below holds the table to, pinned on its own:
-    /// the refused spelling of inbox#1196 and its accepted equivalent.
     #[test]
     fn pre_1_0_9_nft_priority_matrix() {
         assert!(!pre_1_0_9_nft_takes_priority("output", "dstnat"));
@@ -6903,12 +5435,9 @@ mod tests {
         assert!(!pre_1_0_9_nft_takes_priority("output", "nonsense"));
     }
 
-    /// The table loads on the oldest nft a supported host ships, not only
-    /// on 1.0.9 and later: every base chain of the native render and of
-    /// the guest's names its priority in a form nft 1.0.2 through 1.0.8
-    /// accept on its hook. The dstnat chain, the one that once spelled
-    /// `priority dstnat` on output and so loaded nowhere before 1.0.9,
-    /// is a nat chain on output at -100, dstnat's value.
+    /// The table loads on the oldest supported nft (1.0.2 through 1.0.8): every base chain of the
+    /// native and guest renders names its priority in a form nft accepts on its hook. The dstnat
+    /// chain is a nat chain on output at -100.
     #[test]
     fn every_base_chain_loads_on_nft_before_1_0_9() {
         let guest_ip = IpAddr::V4(crate::net::SwitchSubnet::default().daemon_ip());
@@ -6946,12 +5475,9 @@ mod tests {
         }
     }
 
-    /// The guest's table writes the sender's cgroup into every packet it
-    /// sends: the boxes cohort's connections leave with the box mark, and
-    /// every other packet with the field cleared, so the VM host's gate
-    /// can tell a box's frame from the daemon's own at the one address
-    /// both leave from. A native install, which takes no `--cohort-dscp`,
-    /// renders no such chain and leaves the field alone.
+    /// The guest's table marks the boxes cohort's packets with the box DSCP and clears the field
+    /// on every other packet, so the VM host's gate can tell a box's frame from the daemon's at
+    /// the one address both leave from. A native install renders no such chain.
     #[test]
     fn guest_table_marks_the_box_cohort_in_dscp() {
         let guest_ip = IpAddr::V4(crate::net::SwitchSubnet::default().daemon_ip());
@@ -6983,13 +5509,6 @@ mod tests {
         );
     }
 
-    /// BEP-083: the guest's table refuses a new TCP connection from the
-    /// boxes subtree to the proxy's address, at the listener port or at
-    /// 443, unless the socket was created in a box leaf of the lane set.
-    /// The refusal is the deny chain's: the same named counter, log prefix
-    /// and reject. A native install, which takes no `--proxy-lane`, renders
-    /// none of it. The helper's `lane-add` and `lane-remove` change one
-    /// element of the lane set, under the same check as `add`.
     #[test]
     fn guest_render_refuses_the_proxy_address_outside_the_lane_set() {
         let guest_ip = IpAddr::V4(crate::net::SwitchSubnet::default().daemon_ip());
@@ -7061,7 +5580,6 @@ mod tests {
             "a native install renders no proxy lane: {native}"
         );
 
-        // The helper's lane verbs change one element of the lane set.
         let stub = tempfile::tempdir().expect("a dir for the recording nft");
         recording_nft(stub.path(), &[]);
         let scratch = tempfile::tempdir().expect("a dir for the helper");
@@ -7141,15 +5659,6 @@ mod tests {
         );
     }
 
-    /// D2996, NET-068: a hostname-allowlist box's own loopback connect, such
-    /// as git's to 127.0.0.1, meets no refusing rule of the guest's table.
-    /// The declaration is not deny-all, so its verdict is allow. An own-IP
-    /// box runs in a network namespace of its own and is placed in no leaf.
-    /// Every refusing rule of the guest's table is reached only from a socket
-    /// of the boxes subtree, and the IPv4 rules that do not need the deny
-    /// subtree name a destination off the loopback. So the one refusal a
-    /// guest flow on `lo` can meet is `deny_out`, and in the guest the socket
-    /// that meets it there is the effect probe's, in its deny leaf.
     #[test]
     fn hostname_allowlist_box_loopback_connect_is_admitted() {
         let hostname_allowlist = boxes::EgressPolicy {
@@ -7179,7 +5688,6 @@ mod tests {
         let boxes_rel = format!("{slice}/{}", sandbox::classifier::BOXES_DIR);
         let deny_rel = format!("{boxes_rel}/{}", sandbox::config::DENY_DIR);
 
-        // The chains that refuse, by the rules that reject in them.
         let mut refusing = Vec::new();
         let mut chain = None;
         for line in ruleset.lines().map(str::trim) {
@@ -7198,7 +5706,6 @@ mod tests {
             "the guest's table refuses in these chains and no other: {ruleset}"
         );
 
-        // An own-IP box is placed in no leaf. Only a host-address launch is.
         assert!(
             !crate::box_runtime::placed_in_classifier_leaf(boxes::NetworkMode::OwnIp),
             "an own-IP box is placed in no classifier leaf"
@@ -7208,9 +5715,6 @@ mod tests {
             "a host-address box is placed in a classifier leaf"
         );
 
-        // The base chains' rules that reject or jump to a refusing chain all
-        // match a socket of the boxes subtree. A socket in no leaf of it, as
-        // an own-IP box's is, never reaches a refusal.
         for base in ["output", "ipv6_out"] {
             let rules = chain_rules(&ruleset, base);
             assert!(
@@ -7230,9 +5734,6 @@ mod tests {
             }
         }
 
-        // Of those, only the deny subtree's jump has no destination off the
-        // loopback: the proxy lane names the proxy's address, the IPv6
-        // refusal leaves `lo` out, and the QUIC rules are UDP to 443.
         for rule in chain_rules(&ruleset, "output") {
             if rule.ends_with("jump deny_out") {
                 assert!(
@@ -7265,10 +5766,6 @@ mod tests {
             "the IPv6 refusal leaves the loopback out"
         );
 
-        // The probe that a guest's boot runs connects to its own loopback
-        // listener from a leaf of the deny subtree. Its refusal is the
-        // `minimal-classifier: refused` line on `lo` a guest's boot log
-        // carries, and it is no box's.
         let root = Path::new("/sys/fs/cgroup").join(slice);
         assert_eq!(
             probe_leaf(&root).parent(),
@@ -7281,18 +5778,6 @@ mod tests {
         );
     }
 
-    /// NET-079: the guest loads the installer's own render, not a second
-    /// spelling of it kept in step. The daemon compiles the installer in
-    /// from the one file — `include_str!`, never a copy staged anywhere a
-    /// box could reach — and asks it for `--print-ruleset`; the step's own
-    /// print mode renders the same table over the same mount facts, so the
-    /// two renders must agree byte for byte, or the guest's table and the
-    /// native host's would be two tables wearing one name. Pinned over both
-    /// spellings of the identities the render takes: the harness pair the
-    /// step's own tests render, and the guest's own collapsed pair, where
-    /// both identities are the one address an un-enrolled guest has
-    /// — an enrolled guest is handed the design §4.2 pair and
-    /// renders it the same way.
     #[test]
     fn guest_table_is_the_installers_rendered_ruleset() {
         let mount = standin_mount();
@@ -7313,8 +5798,7 @@ mod tests {
                 "the harness pair the step's own tests render",
             ),
         ] {
-            // The guest's render also names the box mark, which a native
-            // install never takes, so the step is handed the same flag.
+            // The guest's render names the box mark, so the step is handed the same flag.
             let dscp = boxes::core::egress::BOX_COHORT_DSCP.to_string();
             let lane = guest_proxy_listener().to_string();
             let step = step_command_over(
@@ -7358,16 +5842,6 @@ mod tests {
         }
     }
 
-    /// The render's own discipline: the installer is compiled into
-    /// the daemon and fed to bash on stdin — invoked by absolute path, with
-    /// the environment cleared, so no `BASH_ENV` and no `ENV` can tell the
-    /// shell what else to read and no inherited `PATH` can pick a different
-    /// toolchain for it — and every parameter arrives as argv after
-    /// `--print-ruleset`, never interpolated into script text, so nothing a
-    /// parameter spells can become a line the installer runs. Pinned over a
-    /// recording stand-in for the guest's bash, because what is pinned is
-    /// what the *daemon* handed its child, not what a shell chose to do with
-    /// it.
     #[test]
     fn guest_installer_runs_with_cleared_env_and_argv_params() {
         let mount = standin_mount();
@@ -7377,9 +5851,7 @@ mod tests {
         render_guest_ruleset(&bash, &guest_params(&mount, None, guest_ip, guest_ip))
             .expect("the render runs over the recording bash");
 
-        // The argv, one argument per line: bash's own `-s`, the `--` that
-        // ends its option parsing so the first script flag is never one bash
-        // re-reads, then the mode and every parameter the render takes.
+        // `--` ends bash's option parsing, so no script flag is read as a bash option.
         let argv: Vec<String> = std::fs::read_to_string(stubs.path().join("argv"))
             .expect("the recording bash captured its argv")
             .lines()
@@ -7412,14 +5884,8 @@ mod tests {
              interpolated into the script the daemon pipes"
         );
 
-        // The environment, when the render reads the mount table its own
-        // kernel wrote: the render names no stand-in mount table — the one
-        // variable it is allowed to set is absent — and the PATH the child
-        // runs with is not this daemon's own. A shell handed no PATH
-        // synthesizes its own default, so "none was handed" is not
-        // observable from inside one; what *is* observable, and what the
-        // cleared handoff is for, is that the environment this daemon
-        // inherited does not arrive.
+        // A shell handed no PATH synthesizes its own default, so only the absence of this
+        // daemon's inherited PATH is observable.
         let bare = std::fs::read_to_string(stubs.path().join("env"))
             .expect("the recording bash captured the environment it runs in");
         let inherited = format!("PATH={}", std::env::var("PATH").unwrap_or_default());
@@ -7435,10 +5901,6 @@ mod tests {
              stand-in: {bare:?}"
         );
 
-        // The rehearsal seam named: the one variable the render may set is
-        // the stand-in mount table, and it is there with the value the
-        // render was told — the whole of what the cleared environment
-        // carries, and still not this daemon's PATH.
         render_guest_ruleset(
             &bash,
             &guest_params(&mount, Some(&mount.mountinfo), guest_ip, guest_ip),
@@ -7460,10 +5922,6 @@ mod tests {
             "naming the stand-in does not un-clear the environment: {told:?}"
         );
 
-        // And the script on stdin: the one file, compiled in — the bytes the
-        // daemon pipes are the bytes `include_str!` read at build time, so
-        // the guest's table is rendered by the installer a native host's
-        // step runs, never a copy that could drift.
         let stdin = std::fs::read(stubs.path().join("stdin"))
             .expect("the recording bash captured the script it was fed");
         assert_eq!(
@@ -7473,15 +5931,6 @@ mod tests {
         );
     }
 
-    /// NET-078's two identities as the guest's render takes them: two
-    /// separate inputs, keyed separately — the boxes cohort's SNAT names the
-    /// cohort identity and the node plane's names the node's, in that order,
-    /// and nothing else in the table names an address. Swapping the two
-    /// inputs swaps the two rules and moves nothing else, which is what
-    /// makes them two inputs rather than one; and where the guest has only
-    /// the one address an un-enrolled host gives it, both rules still
-    /// render — the daemon hands the render the pair, never leaves it to
-    /// assume one identity from the other.
     #[test]
     fn guest_render_takes_node_plane_and_cohort_separately() {
         let cohort = IpAddr::V4(Ipv4Addr::new(100, 72, 0, 9));
@@ -7489,9 +5938,6 @@ mod tests {
         let rendered = String::from_utf8(guest_ruleset(cohort, node_plane))
             .expect("the guest's render is text");
 
-        // What each postrouting rule translates to: the identity it was
-        // handed, in the order the table loads them — the cohort first, the
-        // node plane behind it.
         let identities = |ruleset: &str| {
             chain_rules(ruleset, "postrouting")
                 .iter()
@@ -7516,9 +5962,6 @@ mod tests {
              names the node's, in that order: {postrouting:?}"
         );
 
-        // Swapping the inputs swaps the two rules and moves nothing else in
-        // the table: an identity is a value the two rules read, not a fact
-        // the table's shape depends on.
         let swapped = String::from_utf8(guest_ruleset(node_plane, cohort))
             .expect("the guest's render is text");
         assert_eq!(
@@ -7527,8 +5970,6 @@ mod tests {
             "the identities are two inputs: swapping them swaps the rules that \
              name them"
         );
-        // Every line the identities do not touch, compared whole: the two
-        // renders agree everywhere but the two SNAT rules.
         fn without_identities(ruleset: &str) -> Vec<&str> {
             ruleset
                 .lines()
@@ -7541,9 +5982,6 @@ mod tests {
             "the identities move the two SNAT rules and nothing else"
         );
 
-        // The collapsed pair an un-enrolled guest hands: both identities are
-        // its one address, and both rules still render — the daemon tells
-        // the render so, so the table it loads spells both identities.
         let guest_ip = IpAddr::V4(crate::net::SwitchSubnet::default().daemon_ip());
         let collapsed = String::from_utf8(guest_ruleset(guest_ip, guest_ip))
             .expect("the guest's render is text");
@@ -7554,18 +5992,6 @@ mod tests {
         );
     }
 
-    /// NET-079's carve-out on a VM-backed host, as the guest's own render
-    /// spells it: the deny subtree's DNS-port lookups are dstnat'd onto the
-    /// guest's own DNS listener at the guest's loopback, on the answerer's
-    /// port, and `deny_out` admits the reply direction and the listener —
-    /// the one destination a deny-all box's lookups reach — and nothing
-    /// else. The match carries no destination address: the box asks the
-    /// switch gateway like every other host-address box there, and the
-    /// retarget is what steers the lookup onto the listener, which refuses
-    /// every name outside the box zone instead of letting the box resolve
-    /// it off the machine. DNS over TCP is not steered and not admitted: a
-    /// truncated answer cannot retry past the verdict. Read off the guest's
-    /// own render, over the collapsed pair an un-enrolled guest has.
     #[test]
     fn guest_deny_all_renders_listener_carve_out() {
         let subnet = crate::net::SwitchSubnet::default();
@@ -7584,9 +6010,6 @@ mod tests {
         );
         let ruleset = String::from_utf8(guest_ruleset(guest_ip, guest_ip))
             .expect("the guest's render is text");
-        // The dstnat chain steers the deny subtree's UDP-53 lookups onto
-        // the listener, with no destination address in the match: a box on
-        // this guest asks the gateway, and the steer is the carve-out.
         let dstnat = chain_rules(&ruleset, "dstnat");
         let steer = format!(
             "socket cgroupv2 level 3 \"minimald.slice/boxes/deny\" udp dport 53 dnat ip to \
@@ -7618,16 +6041,11 @@ mod tests {
             Some("reject with icmpx admin-prohibited"),
             "everything else a deny-all box opens is rejected: {deny_out:?}"
         );
-        // No gateway carve-out remains, and no TCP leg: the interim
-        // NET-079 admission of the gateway's port 53 whole is gone, and a
-        // truncated answer cannot retry past the verdict.
         let gateway = crate::net::SwitchSubnet::default().dns_server();
         assert!(
             !ruleset.contains(&format!("ip daddr {gateway}")),
             "the gateway's resolver is no longer admitted:\n{ruleset}"
         );
-        // The proxy lane's rule names TCP ports too, but it only refuses,
-        // so the deny and dstnat chains are the ones to read.
         for chain in ["deny_out", "dstnat"] {
             let rules = chain_rules(&ruleset, chain);
             assert!(
@@ -7649,15 +6067,6 @@ mod tests {
         );
     }
 
-    /// NET-079's interim on a VM-backed host: a guest whose table loaded
-    /// decides per box, and a host that decides per box refuses an allow-list
-    /// host-address declaration (`egress.allow_dns_hosts` with its address
-    /// rules) at create and at launch, naming each rule, because the guest's
-    /// table enforces deny-all or nothing. While this refusal stands, NET-066
-    /// (admitting an allowed name's answers for such a box) is moot on a VM
-    /// host: no such box runs. The same declaration is not refused on a guest
-    /// that decides nothing, where it runs unenforced, nor for an own-address
-    /// box, whose relay enforces it.
     #[test]
     fn allow_list_host_address_declaration_refused_on_vm_host() {
         let allow_list = boxes::EgressPolicy {
@@ -7704,11 +6113,6 @@ mod tests {
         );
     }
 
-    /// The native install records the carve-out it loaded beside the marker,
-    /// the decision reads that record with the verdict, and a deny-all
-    /// launch over it runs only while the record names the answerer's live
-    /// bind. Every install records one: the carve-out is the
-    /// answerer's address and port on every render, native and guest alike.
     #[test]
     fn carve_out_targets_live_answerer_bind() {
         let mount = standin_mount();
@@ -7747,9 +6151,6 @@ mod tests {
             "a carve-out naming the live bind runs the box"
         );
 
-        // A re-install records the carve-out it loaded, replacing the
-        // earlier record: the answerer's address and port are the carve-out
-        // every render names, so the record follows the table.
         let bare = run_install_with(&mount, &GUEST_RESOLVER_FLAGS, nft_dir.path());
         assert!(
             bare.status.success(),
@@ -7767,13 +6168,6 @@ mod tests {
         );
     }
 
-    /// A native deny-all launch is refused when the table's carve-out is not
-    /// the live answerer bind, or when the table recorded none: the words say
-    /// the box's lookups would fail, name both addresses, and give the
-    /// remedy as it stands — the undo-then-install that rewrites the rules
-    /// for the default port, and that it helps only when the service
-    /// listens there — never the verb with flags it does not take, and
-    /// never a claim the step reads the live bind.
     #[test]
     fn native_deny_all_refused_when_carve_out_target_is_stale() {
         let recorded = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7656);
@@ -7802,12 +6196,6 @@ mod tests {
         );
     }
 
-    /// Every remedy the daemon renders for a person names a command that
-    /// exists: `min finalize-install` bare — the CLI reads the answerer bind
-    /// and the source identities itself — never with flags of the installer
-    /// script appended, and never the script or a fetch of it. Over every
-    /// cause and verdict the advisory takes, both arms of the stale
-    /// carve-out refusal, and the cause's own command.
     #[test]
     fn rendered_remedies_never_append_flags_to_the_install_verb() {
         let live = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7700);
@@ -7857,9 +6245,6 @@ mod tests {
         }
     }
 
-    /// No live answerer — never bound, or stopped — refuses a native
-    /// deny-all launch whatever the table recorded: its carve-out names
-    /// nothing that serves.
     #[test]
     fn native_deny_all_refused_with_no_live_answerer() {
         let recorded = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7656);
@@ -7877,8 +6262,6 @@ mod tests {
         }
     }
 
-    /// The live bind is set where the answerer binds and cleared when it
-    /// stops, and a cleared cell makes the same carve-out stale.
     #[test]
     #[serial_test::serial]
     fn release_clears_live_answerer_cell() {
@@ -7906,14 +6289,6 @@ mod tests {
         }
     }
 
-    /// The marker's discipline, as the guest's own boot keeps it:
-    /// the marker is the commit point of a load, written only after the
-    /// check and the load both ran, and it is cleared before either — so a
-    /// boot whose kernel refuses the render never leaves a marker standing
-    /// over a table it did not load, not even one a previous boot wrote.
-    /// Read over a recording stand-in for the guest's `nft`, so the calls
-    /// the proof counts are the ones the daemon really made, and nft's own
-    /// error is the failure the daemon logs.
     #[test]
     fn guest_marker_written_only_after_the_table_loads() {
         let mount = standin_mount();
@@ -7921,10 +6296,6 @@ mod tests {
         let guest_ip = IpAddr::V4(crate::net::SwitchSubnet::default().daemon_ip());
         let params = guest_params(&mount, Some(&mount.mountinfo), guest_ip, guest_ip);
 
-        // A load that succeeds: the check parses the render first, the load
-        // applies it, both over one render's bytes, and only then the marker
-        // — with the ct-mark mask recorded beside it, the one fact the
-        // probe reads of the table's classification.
         let accepted = tempfile::tempdir().expect("a temp dir holding the recording nft");
         let nft = recording_nft(accepted.path(), &[]);
         let loaded = load_guest_table(&guest_bash(), &nft, &params)
@@ -7965,10 +6336,6 @@ mod tests {
             "the ct-mark mask is recorded beside it"
         );
 
-        // A check that refuses: nft's own error is the failure the daemon
-        // logs, no load ran behind it, and no marker stands — the marker the
-        // load above wrote is taken away first, so it cannot vouch for a
-        // table this boot never had.
         let refused = tempfile::tempdir().expect("a temp dir holding the recording nft");
         let nft = recording_nft(refused.path(), &["-c"]);
         match load_guest_table(&guest_bash(), &nft, &params) {
@@ -7989,8 +6356,6 @@ mod tests {
              wrote does not survive a load that did not run"
         );
 
-        // A load that refuses after its check accepted: the previous table,
-        // if any, is untouched and still no marker stands.
         let failed = tempfile::tempdir().expect("a temp dir holding the recording nft");
         let nft = recording_nft(failed.path(), &["-f"]);
         match load_guest_table(&guest_bash(), &nft, &params) {
@@ -8011,17 +6376,6 @@ mod tests {
         );
     }
 
-    /// The boot's own runs are bounded, because they run in pid 1 before
-    /// READY, where a `bash` or an `nft` that never returns would stop the
-    /// daemon from ever serving and nobody is watching to interrupt it:
-    /// each run is killed past the bound it is held to and the half it was
-    /// part of fails as its own `GuestLoadFailure`, logged like any other
-    /// with the bound it overran, and no marker is written for a table
-    /// nobody loaded. The marker a successful load wrote is taken away
-    /// before each run that does not, so its absence after is the failed
-    /// load's own doing and not a boot that never reached its tree. The
-    /// boot's own bound is the generous one; this test drives the same
-    /// load over a bound small enough to outrun.
     #[test]
     #[serial_test::serial]
     fn guest_bash_and_nft_runs_that_outlive_their_bound_fail_and_leave_no_marker() {
@@ -8033,8 +6387,6 @@ mod tests {
         let nft = recording_nft(accepted.path(), &[]);
         let bound = Duration::from_millis(750);
 
-        // A load that succeeds, so a marker is standing for each failed run
-        // to take away.
         let marker_stands = || {
             load_guest_table(&guest_bash(), &nft, &params)
                 .expect("the load runs over an nft stub that accepts it");
@@ -8045,9 +6397,7 @@ mod tests {
         };
         marker_stands();
 
-        // A stand-in that never returns: pure shell — a busy loop, not a
-        // `sleep`, because the render hands its children an environment
-        // with no PATH to resolve anything on.
+        // A busy loop, not `sleep`, because the render hands its children no PATH.
         let hung = tempfile::tempdir().expect("a temp dir holding the hung children");
         let never_returns = |dir: &Path, name: &str, script: &str| {
             let path = dir.join(name);
@@ -8058,8 +6408,6 @@ mod tests {
             path
         };
 
-        // A `bash` that never returns: the render's own run, the first
-        // child the load spawns, and no check or load ran behind it.
         let hung_bash = never_returns(hung.path(), "bash", "#!/bin/sh\nwhile :; do :; done\n");
         match load_guest_table_over(&hung_bash, &nft, &params, bound) {
             Err(GuestLoadFailure::Render(cause)) => assert!(
@@ -8077,8 +6425,6 @@ mod tests {
              standing one away first"
         );
 
-        // An `nft` that never returns: the check is the first call it
-        // takes, so no load ran behind it.
         marker_stands();
         let hung_nft = never_returns(hung.path(), "nft", "#!/bin/sh\nwhile :; do :; done\n");
         match load_guest_table_over(&guest_bash(), &hung_nft, &params, bound) {
@@ -8094,10 +6440,6 @@ mod tests {
             "no load ran behind a check that never answered, so no marker stands"
         );
 
-        // And the load's own run is bounded the same way: an `nft` that
-        // accepts the check and never returns from the load. The `Load`
-        // failure is only reachable through a render that ran and a check
-        // that accepted, so the variant itself says which half overran.
         marker_stands();
         let late = tempfile::tempdir().expect("a temp dir holding the late nft");
         let late_nft = never_returns(
@@ -8119,17 +6461,6 @@ mod tests {
         );
     }
 
-    /// The guest's boot order, as the order the boot itself keeps:
-    /// the loopback the probe's listeners bind on is up before
-    /// they are held — a guest's kernel leaves `lo` down until something
-    /// brings it up, and a bind on 127.0.0.1 over a loopback that is not up
-    /// is the `EADDRNOTAVAIL` the macOS guest logged — and the V4 listener
-    /// is there whenever the boot reaches its load, so the table a boot
-    /// loads is one whose effect a launch can read. Each half is still the
-    /// boot's to attempt whatever the one before it did: a loopback that
-    /// will not come up, and listeners that will not bind, are logged and
-    /// the load runs behind them, because the marker's table is still the
-    /// decision's own fact and the launch names what it reads.
     #[test]
     #[serial_test::serial]
     fn the_guests_boot_holds_its_v4_listener_before_it_loads() {
@@ -8140,9 +6471,6 @@ mod tests {
         let accepted = tempfile::tempdir().expect("a temp dir holding the recording nft");
         let nft = recording_nft(accepted.path(), &[]);
 
-        // The order the boot ran its halves in, and the listeners it held
-        // when its load began: recorded by the steps themselves, so what the
-        // test asserts is what the boot ran and not what it assumes.
         let ran = std::cell::RefCell::new(Vec::new());
         let held_at_load = std::cell::Cell::new(None::<Vec<(Family, SocketAddr)>>);
         clear_probe_listeners();
@@ -8185,10 +6513,6 @@ mod tests {
             "the load the ordered boot ran wrote its marker"
         );
 
-        // A loopback that will not come up is logged, not fatal: the boot
-        // still holds its listeners — the bind is the kernel's to refuse,
-        // and a host that allows it keeps the verdict the order is for — and
-        // still loads, because the marker's table is not the listeners'.
         let cause = std::io::Error::other("the loopback would not come up");
         let _ = std::fs::remove_dir_all(root.join(sandbox::classifier::TABLE_MARKER));
         let (ran, held_at_load) = (
@@ -8236,8 +6560,6 @@ mod tests {
              marker's table is still the decision's own fact"
         );
 
-        // And a hold that cannot bind is the same: logged, and the load
-        // still runs, so the tree it leaves is the fact a launch reads.
         let _ = std::fs::remove_dir_all(root.join(sandbox::classifier::TABLE_MARKER));
         let ran = std::cell::RefCell::new(Vec::new());
         boot_guest_classifier(
@@ -8264,17 +6586,6 @@ mod tests {
         clear_probe_listeners();
     }
 
-    /// Every half of the guest's load that fails is a half the boot must
-    /// name at error level (NET-079's observability): the boot's own caller
-    /// drops the load's Result — nothing branches on it, the decision the
-    /// launch reads is the fact's own reader — so the daemon's log is the
-    /// only place a boot that never loaded a table says why. A render whose
-    /// bash does not exist is the proof: the failure is the render's own,
-    /// no check ran behind it, the tree is left without its marker — even
-    /// the one a previous load wrote, because the marker comes away before
-    /// anything renders — and the error line is on the log, naming the
-    /// render and its cause, so the silent variant this round removed is
-    /// gone.
     #[test]
     fn guest_render_failure_logs_its_own_error_and_leaves_no_marker() {
         let mount = standin_mount();
@@ -8282,9 +6593,6 @@ mod tests {
         let guest_ip = IpAddr::V4(crate::net::SwitchSubnet::default().daemon_ip());
         let params = guest_params(&mount, Some(&mount.mountinfo), guest_ip, guest_ip);
 
-        // A marker a previous load wrote, over an nft stub that accepted the
-        // render's check and load: the render's failure below must leave the
-        // tree as markerless as a boot that never loaded a table at all.
         let accepted = tempfile::tempdir().expect("a temp dir holding the recording nft");
         let nft = recording_nft(accepted.path(), &[]);
         load_guest_table(&guest_bash(), &nft, &params)
@@ -8294,9 +6602,6 @@ mod tests {
             "the previous load wrote its marker"
         );
 
-        // The render through a bash path that does not exist. Its failure is
-        // the render's own — the bash it could not spawn, in the spawn's own
-        // words — and the fresh stub below proves no check ran behind it.
         let capture = crate::test_harness::captured_log();
         let untouched = tempfile::tempdir().expect("a temp dir holding the recording nft");
         let nft = recording_nft(untouched.path(), &[]);
@@ -8325,10 +6630,8 @@ mod tests {
             "the ct-mark record goes with the marker: a load that never \
              rendered writes neither again"
         );
-        // Presence only, never absence: under libtest every test in this
-        // binary shares the one capture subscriber (`just test-cross`), so
-        // the buffer can hold earlier tests' lines — and this test's own
-        // first load — beside this assertion's.
+        // Presence only: under libtest every test in this binary shares one capture subscriber,
+        // so the buffer can hold earlier tests' lines.
         let log = capture.contents();
         assert!(
             log.contains("the guest's classifier table could not be rendered"),
@@ -8341,13 +6644,6 @@ mod tests {
         );
     }
 
-    /// A load that failed is the state the launch answers for:
-    /// the guest reports the interim — its own cause, never a broken
-    /// image's — and the interim refuses a deny-all host-address box again
-    /// rather than running it on a refusal nothing is making, with no
-    /// installer named for a person who cannot run one inside a microVM.
-    /// And the decision the launch reads is the one its own reader carries,
-    /// so a guest's network plan follows a fact, not a hope.
     #[test]
     #[serial_test::serial]
     fn guest_load_failure_keeps_deny_all_refused() {
@@ -8355,8 +6651,6 @@ mod tests {
         let root = &mount.root;
         let table = mountinfo(root, true);
         let guest_ip = IpAddr::V4(crate::net::SwitchSubnet::default().daemon_ip());
-        // The cohort the boot would install is still there: the subtrees are
-        // this daemon's own half, and only the table's marker is the load's.
         installed_cohort(root);
 
         let failed = tempfile::tempdir().expect("a temp dir holding the recording nft");
@@ -8377,9 +6671,6 @@ mod tests {
             "the subtrees stay: only the table's marker is the boot's half"
         );
 
-        // The decision over that tree, over a reading that would have
-        // decided per box: the facts gate the probe, so the failure is what
-        // the launch reads, whatever its effect would have said.
         let decision = decide(root, Some(&table), true, refused_reading);
         assert!(
             !decision.can_decide_per_box(),
@@ -8406,18 +6697,8 @@ mod tests {
              host-address boxes run unenforced",
             "the interim refuses the deny-all box rather than run it on nothing"
         );
-
-        // The plan that follows this launch reads this same value by
-        // parameter — `network_for` carries the decision in, never through
-        // a memo another launch could overwrite — so the undecidable
-        // reading above is exactly what keeps the plan on the node's DNS
-        // layer. Proven in provider.rs's
-        // `guest_deny_all_box_resolves_through_answerer_once_decided`.
     }
 
-    /// The per-launch recheck is bounded like every other guest child: an
-    /// `nft` wedged on its read reads the table as gone within the deadline,
-    /// never holds the launch that asked.
     #[test]
     fn guest_table_listing_is_bounded_when_nft_wedges() {
         use std::os::unix::fs::PermissionsExt;
@@ -8441,13 +6722,6 @@ mod tests {
         );
     }
 
-    /// The guest's recheck: a marker is the boot's claim, and the
-    /// kernel is the fact — `nft list` must name the table *and* the deny
-    /// chain the verdict rides on before anything rests on the marker, and
-    /// a table gone behind it is its own cause, read before the probe runs,
-    /// because a connect that nothing refused would dress the absence up as
-    /// the table not refusing. The native host has no recheck to make: its
-    /// step's marker and the probe are the whole decision there.
     #[test]
     fn guest_decide_rechecks_table_not_only_marker() {
         let mount = standin_mount();
@@ -8456,9 +6730,6 @@ mod tests {
         let probes = std::cell::Cell::new(0);
         let rechecks = std::cell::Cell::new(0);
 
-        // No marker: nothing is read back from any kernel, and the guest
-        // does not decide — the boot's half is missing before any fact of
-        // the table's could matter.
         let unmarked = decide_over(
             root,
             Some(&table),
@@ -8476,9 +6747,6 @@ mod tests {
         );
         assert_eq!(probes.get(), 0, "no probe runs over a tree with no marker");
 
-        // The recheck runs after the marker, not instead of it: a tree with
-        // its subtrees but no marker is still the interim, and no listing is
-        // consulted for it either.
         installed_cohort(root);
         std::fs::remove_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("removing the marker");
@@ -8496,9 +6764,6 @@ mod tests {
         std::fs::create_dir_all(root.join(sandbox::classifier::TABLE_MARKER))
             .expect("restoring the marker");
 
-        // A table the kernel no longer holds behind its marker — a flush, a
-        // failed reload — is its own cause, with the recheck's own words in
-        // the daemon's log, and the probe does not run over it.
         let gone = decide_over(
             root,
             Some(&table),
@@ -8536,9 +6801,6 @@ mod tests {
             "the recheck is the guest's own read of its kernel"
         );
 
-        // A listing that names the table without its deny chain is the same
-        // state: the chain is where the verdict rides, and a table that
-        // carries no chain decides nothing.
         let bare = decide_over(root, Some(&table), true, refused_reading, || {
             Listing::Gone(
                 "nft lists the table inet minimal_class without its chain \
@@ -8552,17 +6814,12 @@ mod tests {
             "a table without its deny chain is not a table that refuses"
         );
 
-        // With the table listed behind it, the marker's claim is the
-        // probe's to check — and only a refusal the chain itself read as
-        // decides per box.
         let decided = decide_over(root, Some(&table), true, refused_reading, || {
             Listing::Listed
         });
         assert!(decided.can_decide_per_box());
         assert_eq!(decided.cause(), None, "a decided guest names no cause");
 
-        // The native host has no recheck to make: no listing is consulted
-        // there, and its marker and the probe decide.
         let native = decide_over(root, Some(&table), false, refused_reading, || {
             panic!("the native decision does not read its kernel back")
         });
@@ -8572,13 +6829,6 @@ mod tests {
         );
     }
 
-    /// The guest's verdict rests on the effect, read through the listener its
-    /// boot holds (NET-079, design §7.4): with no marker nothing is spawned
-    /// and the guest does not decide; with the cohort installed, the reading
-    /// the daemon takes live — over a held listener, from a probe child
-    /// placed in a deny leaf — is the only thing that can decide per box,
-    /// and behind no table it says so: connected, not refused, never a
-    /// `per_box` claimed over a filter that admits the probe.
     #[test]
     #[serial_test::serial]
     fn guest_effect_probe_decides_per_box() {
@@ -8586,8 +6836,6 @@ mod tests {
         let root = &mount.root;
         let table = mountinfo(root, true);
 
-        // No marker: nothing is spawned and the guest does not decide, so a
-        // boot whose table never loaded costs no fork and claims no verdict.
         let probes = std::cell::Cell::new(0);
         let unmarked = decide_over(
             root,
@@ -8607,10 +6855,6 @@ mod tests {
         );
         assert_eq!(probes.get(), 0, "no probe runs over a tree with no marker");
 
-        // The cohort the boot installs, and the listeners the daemon holds:
-        // the guest's reading connects to a listener its boot held, never
-        // one bound for the probe's duration — a port refused only while
-        // the probe was looking would be a reading about the probe.
         installed_cohort(root);
         clear_probe_listeners();
         let held = hold_probe_listeners().expect("the daemon holds its probe listeners");
@@ -8619,11 +6863,6 @@ mod tests {
             "127.0.0.1 is always among the families the daemon probes"
         );
 
-        // The reading itself, live: behind no table the probe's child
-        // connects and the reading says so in its own words — the decision
-        // built over it decides nothing, because a marker is not a verdict
-        // and on this host nothing is refusing (the table itself is pinned
-        // in `guest_decide_rechecks_table_not_only_marker`).
         let reading = read_held_filter(root);
         let legs = reading.legs();
         assert!(
@@ -8647,8 +6886,6 @@ mod tests {
             "the effect is the verdict's whole second half"
         );
 
-        // And only a reading every family of which the chain refused decides
-        // per box: the guest's verdict is the effect, never the marker.
         let decided = decide_over(root, Some(&table), true, refused_reading, || {
             Listing::Listed
         });
@@ -8657,16 +6894,6 @@ mod tests {
         clear_probe_listeners();
     }
 
-    /// A boot that holds no listener cannot read its table's effect, and
-    /// unknown is not a verdict (design §7.4): the reading says so in its
-    /// own words, carries no evidence it cannot vouch for, and the decision
-    /// over it is the probe's own cause — which refuses the deny-all box
-    /// again rather than running it on an unreadable refusal. Held, the
-    /// listeners are live and none of them is the answerer's port, so what
-    /// the probe's child meets is the table's verdict and never the
-    /// carve-out; and a listener the daemon does not hold is caught by the
-    /// control leg first, read as unknown with the daemon's own connect
-    /// named.
     #[test]
     #[serial_test::serial]
     fn guest_effect_probe_inconclusive_without_live_listener() {
@@ -8675,8 +6902,6 @@ mod tests {
         let table = mountinfo(root, true);
         installed_cohort(root);
 
-        // A boot that holds no listener reads its table's effect as unknown:
-        // there is no destination the probe's child could be refused at.
         clear_probe_listeners();
         let unreadable = read_held_filter(root);
         match &unreadable {
@@ -8710,9 +6935,6 @@ mod tests {
             "unknown refuses the deny-all box rather than guess either way"
         );
 
-        // Held, the listeners are live and none is the answerer's port: the
-        // probe's destination is a port the carve-out does not admit, so
-        // what its child meets is the table's own verdict.
         let held = hold_probe_listeners().expect("the daemon holds its probe listeners");
         for (family, addr) in &held {
             assert_ne!(
@@ -8726,9 +6948,6 @@ mod tests {
                 "each held listener is this family's loopback"
             );
         }
-        // And the control leg reads the same listeners the child will: the
-        // daemon's own connect, from outside the deny subtree, ran first
-        // and succeeded — the reading is about the table, not its listener.
         let live = read_held_filter(root);
         assert!(
             matches!(live, Reading::NotRefused { .. }),
@@ -8736,10 +6955,6 @@ mod tests {
             live.record()
         );
 
-        // A listener the daemon does not hold — a port that was live and is
-        // no longer — is caught by the control leg before any child is
-        // forked, and read as unknown naming the daemon's own connect:
-        // never as the table not refusing, never as it refusing.
         let stale = {
             let listener = TcpListener::bind(SocketAddr::new(Family::V4.loopback(), 0))
                 .expect("a loopback listener to point the probe at");
@@ -8757,9 +6972,6 @@ mod tests {
         clear_probe_listeners();
     }
 
-    /// BEP-018: on the shared `host_ip` address the most restrictive
-    /// resident member wins. One blocked member blocks UDP to port 443 for
-    /// the cohort, and the block lifts when the last blocked member leaves.
     #[test]
     fn host_ip_cohort_quic_stance_most_restrictive_wins() {
         use boxes::core::bep::{Quic443, Steering};
@@ -8767,37 +6979,27 @@ mod tests {
         let mut cohort = CohortQuic443::default();
         assert!(!cohort.blocked(), "an empty cohort blocks nothing");
 
-        // A box with no grant resolves `auto` to allowed.
         cohort.join("plain", Quic443::Auto.blocks(false, Steering::Dns));
         assert!(!cohort.blocked());
 
-        // A `dns`-steered grant box resolves `auto` to blocked, and costs
-        // the whole cohort UDP 443, whatever the other members say.
         cohort.join("grant", Quic443::Auto.blocks(true, Steering::Dns));
         cohort.join("open", Quic443::Allow.blocks(true, Steering::Dns));
         assert!(cohort.blocked());
         assert_eq!(cohort.blocking_members().collect::<Vec<_>>(), ["grant"]);
 
-        // A second blocked member keeps the block after the first leaves.
         cohort.join("strict", Quic443::Block.blocks(false, Steering::Off));
         cohort.leave("grant");
         assert!(cohort.blocked());
 
-        // The block lifts when no resident member blocks.
         cohort.leave("strict");
         assert!(!cohort.blocked());
 
-        // A member that joins again replaces its stance.
         cohort.join("plain", true);
         assert!(cohort.blocked());
         cohort.join("plain", false);
         assert!(!cohort.blocked());
     }
 
-    /// BEP-018: the table the privileged step loads rejects UDP to port 443
-    /// from the `host_ip` cohort's blocked leaf with ICMP port unreachable,
-    /// the install makes and delegates that leaf, and a cohort with one
-    /// blocked member moves its allow-subtree processes into it.
     #[test]
     fn host_ip_cohort_blocked_stance_rejects_udp_443() {
         let ruleset = rendered_ruleset();
@@ -8817,21 +7019,16 @@ mod tests {
             output.contains(&rule.as_str()),
             "the output chain rejects UDP 443 from the blocked leaf: {output:?}"
         );
-        // The one rule keyed on the blocked leaf rejects UDP 443 and
-        // nothing else: the cohort keeps TCP 443 and every other port.
         let keyed: Vec<_> = output.iter().filter(|r| r.contains(&leaf)).collect();
         assert_eq!(
             keyed,
             [&rule.as_str()],
             "one rule on the blocked leaf: {output:?}"
         );
-        // The deny subtree's refusal is still the chain's first word.
         assert!(
             output.first().is_some_and(|r| r.ends_with("jump deny_out")),
             "the deny subtree's jump comes first: {output:?}"
         );
-        // The cohort's identity still covers the blocked leaf: it is under
-        // the boxes directory the classify chain matches.
         let classify = chain_rules(&ruleset, "classify");
         assert!(
             classify
@@ -8840,8 +7037,6 @@ mod tests {
             "the cohort match covers the boxes directory: {classify:?}"
         );
 
-        // The install lays the leaf out with the rest of the tree, delegated
-        // per the v2 contract, so the daemon's moves need no privilege.
         let mount = standin_mount();
         let stub = tempfile::tempdir().expect("a dir for the recording nft");
         recording_nft(stub.path(), &[]);
@@ -8865,7 +7060,6 @@ mod tests {
             .any(|(_, piped)| String::from_utf8_lossy(&piped).contains(&rule));
         assert!(loaded, "the table the install hands nft carries the rule");
 
-        // A blocked member's processes are in the leaf the rule matches.
         let cohort = std::sync::Mutex::new(CohortQuic443::default());
         let moves = StandinMoves::default();
         let home = sandbox::classifier::create_box_leaf(&mount.root, "grant", Verdict::Allow)
@@ -8881,8 +7075,6 @@ mod tests {
         assert_eq!(moves.where_is(10), blocked);
         assert_eq!(moves.where_is(11), blocked);
 
-        // A deny-subtree member stays in its own leaf: it is refused
-        // everything but its resolver already.
         let deny = sandbox::classifier::create_box_leaf(&mount.root, "sealed", Verdict::Deny)
             .expect("the deny box's own leaf");
         moves.spawn_in(20, &deny);
@@ -8891,11 +7083,6 @@ mod tests {
         assert_eq!(moves.where_is(20), deny);
     }
 
-    /// BEP-018: the table also rejects UDP to port 443 from a socket whose
-    /// own box leaf is in the blocked-leaves set, so a socket opened before
-    /// the flip is matched on the leaf it was created in. The install adds
-    /// the root-owned helper that changes that set one allow-subtree leaf at
-    /// a time, and the helper refuses every other path.
     #[test]
     fn the_ruleset_rejects_udp_443_from_leaves_in_the_blocked_set() {
         let ruleset = rendered_ruleset();
@@ -8944,7 +7131,6 @@ mod tests {
             .collect();
         assert_eq!(keyed, [&rule.as_str()], "one rule on the set: {output:?}");
 
-        // The install writes the helper and the sudoers rule for it.
         let mount = standin_mount();
         let stub = tempfile::tempdir().expect("a dir for the recording nft");
         let nft = recording_nft(stub.path(), &[]);
@@ -8975,7 +7161,6 @@ mod tests {
         );
         let calls_before = nft_calls(stub.path()).len();
 
-        // An allow-subtree leaf goes into the set and comes out of it.
         let home = sandbox::classifier::create_box_leaf(&mount.root, "grant", Verdict::Allow)
             .expect("the box's own leaf");
         let run = |verb: &str, leaf: &Path| {
@@ -9024,7 +7209,6 @@ mod tests {
             nft.display()
         );
 
-        // Every other path is refused, and nft is not run for it.
         let boxes = mount.root.join(sandbox::classifier::BOXES_DIR);
         let deny = sandbox::classifier::create_box_leaf(&mount.root, "sealed", Verdict::Deny)
             .expect("a deny box's leaf");
@@ -9061,10 +7245,6 @@ mod tests {
         );
     }
 
-    /// BEP-018: while the cohort blocks, the own leaf of every resident
-    /// allow-subtree member is in the blocked-leaves set: all of them at
-    /// the flip, a joining member's at its admit, and none once the last
-    /// blocking member leaves. The process moves stay.
     #[test]
     fn cohort_flip_puts_member_leaves_in_the_blocked_set() {
         let (tree, mut cohort, homes) = standin_cohort(&["plain", "open", "grant", "late"]);
@@ -9081,13 +7261,11 @@ mod tests {
         cohort
             .admit("open", Some(homes[1].clone()), false, &moves)
             .expect("nothing moves");
-        // A deny-subtree member has no own leaf to move or list.
         cohort
             .admit("sealed", None, false, &moves)
             .expect("nothing moves");
         assert!(listed(&moves).is_empty(), "an open cohort lists no leaf");
 
-        // The flip lists every allow member's leaf, the flipper's too.
         cohort
             .admit("grant", Some(homes[2].clone()), true, &moves)
             .expect("the cohort moves");
@@ -9108,7 +7286,6 @@ mod tests {
             assert_eq!(moves.where_is(pid), blocked, "the moves stay");
         }
 
-        // A member that joins while the cohort blocks is listed at admit.
         moves.spawn_in(40, &homes[3]);
         cohort
             .admit("late", Some(homes[3].clone()), false, &moves)
@@ -9116,7 +7293,6 @@ mod tests {
         assert!(listed(&moves).contains(&homes[3]));
         assert_eq!(moves.where_is(40), blocked);
 
-        // A member that leaves while the cohort still blocks is unlisted.
         cohort.depart("open", &moves);
         assert!(cohort.blocked());
         assert!(
@@ -9125,7 +7301,6 @@ mod tests {
         );
         assert!(listed(&moves).contains(&homes[0]));
 
-        // The last blocker leaves: no leaf is listed, and processes go home.
         cohort.depart("grant", &moves);
         assert!(!cohort.blocked());
         assert!(listed(&moves).is_empty(), "the lifted cohort lists nothing");
@@ -9133,8 +7308,6 @@ mod tests {
         assert_eq!(moves.where_is(10), homes[0]);
         assert_eq!(moves.where_is(40), homes[3]);
 
-        // A refused add fails the admit that needs it, and is not
-        // recorded. The caller departs the box, and the block lifts.
         moves.unlistable.lock().unwrap().insert(homes[0].clone());
         let refused = cohort.admit("grant", Some(homes[2].clone()), true, &moves);
         assert!(
@@ -9155,8 +7328,6 @@ mod tests {
             .expect("the retry moves");
         assert!(listed(&moves).contains(&homes[0]), "the retry listed it");
 
-        // A failed remove of a leaf that still exists stays recorded, and
-        // the next change retries it.
         std::fs::create_dir_all(&homes[0]).expect("the home leaf");
         moves.unremovable.lock().unwrap().insert(homes[0].clone());
         cohort.depart("grant", &moves);
@@ -9171,8 +7342,6 @@ mod tests {
         assert!(!listed(&moves).contains(&homes[0]), "the retry removed it");
         assert!(cohort.listed_leaves().all(|leaf| leaf != homes[0]));
 
-        // A failed remove of a leaf that is gone is dropped: its cgroup id
-        // is never reused, so the element matches no socket.
         moves.unremovable.lock().unwrap().insert(homes[3].clone());
         cohort
             .admit("grant", Some(homes[2].clone()), true, &moves)
@@ -9188,8 +7357,6 @@ mod tests {
         );
     }
 
-    /// A cohort over a stand-in tree: its blocked leaf, learned, and a home
-    /// leaf for each named box.
     fn standin_cohort(boxes: &[&str]) -> (tempfile::TempDir, CohortQuic443, Vec<PathBuf>) {
         let tree = tempfile::tempdir().expect("a stand-in tree");
         let blocked = quic443_blocked_leaf(tree.path());
@@ -9203,9 +7370,6 @@ mod tests {
         (tree, cohort, homes)
     }
 
-    /// BEP-018, review finding 4370595766: the only blocker joins again with
-    /// a weaker stance, the block lifts, and every process in the blocked
-    /// leaf goes home, the re-joined box's own with the rest.
     #[test]
     fn host_ip_cohort_blocked_stance_rejects_udp_443_until_a_weaker_rejoin() {
         let (tree, mut cohort, homes) = standin_cohort(&["plain", "grant"]);
@@ -9265,12 +7429,8 @@ mod tests {
         }
     }
 
-    /// BEP-018, review finding 4370595768: a blocked stance never fails
-    /// open. A missing blocked leaf, a refused move and a leaf that never
-    /// empties each come back to the caller as an error.
     #[test]
     fn host_ip_cohort_blocked_stance_rejects_udp_443_or_refuses_the_placement() {
-        // No blocked leaf on this host.
         let tree = tempfile::tempdir().expect("a stand-in tree");
         let home = tree.path().join("grant");
         let moves = StandinMoves::default();
@@ -9290,7 +7450,6 @@ mod tests {
             "the error names the missing directory"
         );
 
-        // A move the kernel refuses.
         let (tree, mut cohort, homes) = standin_cohort(&["grant"]);
         let moves = StandinMoves::default();
         moves.spawn_in(10, &homes[0]);
@@ -9302,7 +7461,6 @@ mod tests {
         );
         drop(tree);
 
-        // A box that forks faster than it is moved.
         let (_tree, mut cohort, homes) = standin_cohort(&["grant"]);
         let moves = ForkingMoves {
             inner: StandinMoves::default(),
@@ -9316,9 +7474,6 @@ mod tests {
         );
     }
 
-    /// BEP-018, arch C1: a process injected into a member while the cohort
-    /// blocks joins the blocked leaf, and its shim is recorded under the
-    /// box, so the shim and what it forks go home when the block lifts.
     #[test]
     fn host_ip_cohort_blocked_stance_rejects_udp_443_for_injected_processes() {
         let (tree, mut cohort, homes) = standin_cohort(&["plain", "grant"]);
@@ -9335,8 +7490,6 @@ mod tests {
         assert_eq!(cohort.injection_leaf("plain"), Some(blocked.as_path()));
         assert_eq!(cohort.injection_leaf("stranger"), None, "not a member");
 
-        // The shim (pid 50, a child of the daemon) joins the blocked leaf
-        // and forks the injected program (pid 51).
         moves.spawn_in(50, &blocked);
         moves.parents.lock().unwrap().insert(50, 1);
         moves.fork(50, 51);
@@ -9348,7 +7501,6 @@ mod tests {
         assert_eq!(moves.where_is(51), homes[0], "its program goes home");
         assert_eq!(moves.where_is(10), homes[0]);
 
-        // A shim recorded after the block lifted is sent home at once.
         moves.spawn_in(60, &blocked);
         cohort.adopt_injected("plain", 60, &moves);
         assert_eq!(moves.where_is(60), homes[0]);
@@ -9356,7 +7508,6 @@ mod tests {
 
     /// What the stand-in host tools print for the install's conflict scan.
     struct HostTools<'a> {
-        /// `nft list ruleset`.
         ruleset: &'a str,
         /// `nft -a --debug=netlink list ruleset`; `ruleset` when `None`.
         annotated: Option<&'a str>,
@@ -9371,13 +7522,7 @@ mod tests {
         netlink_fails: bool,
     }
 
-    /// The stand-in host tools in `dir`, for the install's conflict scan:
-    /// `nft list ruleset` and its annotated form print what `tools` says, a
-    /// JSON listing fails as it does over no table, and a load reads its
-    /// transaction and succeeds. `iptables-save` and `ip6tables-save` print
-    /// their listings and name their backend for `--version`, and the
-    /// `-nft-save` pair answers for the nf_tables backend alone, so no real
-    /// tool on the test host's PATH is read.
+    /// Writes stand-in host tools into `dir`, so no real tool on the test host's PATH is read.
     fn host_tools(dir: &Path, tools: &HostTools<'_>) {
         use std::os::unix::fs::PermissionsExt;
         let file = |name: &str, body: &str| {
@@ -9453,7 +7598,6 @@ mod tests {
         );
     }
 
-    /// The install's whole output, stdout and stderr, for the assertions.
     fn said(output: &std::process::Output) -> String {
         format!(
             "{}{}",
@@ -9462,11 +7606,6 @@ mod tests {
         )
     }
 
-    /// NET-079: a rule that writes the connection mark with no mask writes
-    /// every bit of it, the bits this install classifies with among them,
-    /// whatever value it writes. The scan refuses it under every mask, and
-    /// names the rule with the table and chain it belongs to. A masked
-    /// writer of other bits is not refused.
     #[test]
     fn install_refuses_a_whole_mark_ct_writer() {
         let whole_nft = "table inet wg_quick {\n\
@@ -9513,7 +7652,6 @@ mod tests {
             );
         }
 
-        // iptables spells the same writer as a CONNMARK with no mask.
         let mount = standin_mount();
         let tools = tempfile::tempdir().expect("a temp dir holding the stand-in tools");
         host_ruleset_tools(
@@ -9550,7 +7688,6 @@ mod tests {
             said(&installed)
         );
 
-        // A writer that keeps every bit but its own is no conflict.
         let mount = standin_mount();
         let tools = tempfile::tempdir().expect("a temp dir holding the stand-in tools");
         host_ruleset_tools(
@@ -9583,10 +7720,6 @@ mod tests {
          \t}\n\
          }\n";
 
-    /// A refusal over another ct-mark user names the program each rule
-    /// belongs to, when its table or chain name says, and the highest two
-    /// contiguous bits that no rule uses as the --ct-mark-mask to run
-    /// with. An install with that mask goes ahead over the same rules.
     #[test]
     fn install_refusal_names_rule_owner_and_free_mask() {
         let mount = standin_mount();
@@ -9622,8 +7755,6 @@ mod tests {
             "the refusal still ends with its reason: {text}"
         );
 
-        // Under another mask, the rule over those bits is named, and one
-        // in a table no program is known by is said to be so.
         let mount_both = standin_mount();
         let refused_both =
             run_install_with(&mount_both, &["--ct-mark-mask", "0x18000000"], tools.path());
@@ -9653,7 +7784,6 @@ mod tests {
             "the free mask is the same whichever mask was refused: {unknown}"
         );
 
-        // The named mask installs over the same rules.
         let mount = standin_mount();
         let installed = run_install_with(&mount, &["--ct-mark-mask", "0x60000000"], tools.path());
         assert!(
@@ -9662,7 +7792,6 @@ mod tests {
             said(&installed)
         );
 
-        // A rule that writes every bit leaves no mask free, so none is named.
         let mount = standin_mount();
         let whole = tempfile::tempdir().expect("a temp dir holding the stand-in tools");
         host_ruleset_tools(
@@ -9683,10 +7812,6 @@ mod tests {
         );
     }
 
-    /// The helper-only mode installs the QUIC block helper and its sudoers
-    /// rule over a ruleset the full install refuses: it reads no ct mark,
-    /// so the scan does not run, and it lays out no tree and loads no
-    /// table.
     #[test]
     fn quic443_helper_only_installs_over_ct_mark_conflict() {
         let tools = tempfile::tempdir().expect("a temp dir holding the stand-in tools");
@@ -9751,12 +7876,9 @@ mod tests {
         );
     }
 
-    /// Tailscale's connmark rules for its rp_filter workaround, as
-    /// tailscaled 1.104.2 installs them through iptables-nft in the ip and
-    /// ip6 mangle tables (gominimal/inbox#1201): `iptables-save` spells
-    /// them with both masks, and `nft list ruleset` prints the CONNMARK
-    /// targets through libxtables, which drops the --ctmask. The OUTPUT
-    /// lines are the ones a host printed in that issue.
+    /// Tailscale's connmark rules for its rp_filter workaround as iptables-nft installs them:
+    /// `iptables-save` spells them with both masks, and `nft list ruleset` prints the CONNMARK
+    /// targets through libxtables, which drops the --ctmask.
     const TAILSCALE_CONNMARK_NFT: &str = "table ip mangle {\n\
          \tchain PREROUTING {\n\
          \t\ttype filter hook prerouting priority mangle; policy accept;\n\
@@ -9786,11 +7908,6 @@ mod tests {
          -A OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000\n\
          COMMIT\n";
 
-    /// NET-079: a connection-mark write is decoded with its masks, so only
-    /// the bits it can change conflict. Tailscale's masked save and restore
-    /// change the bits 0x00ff0000 alone, and the install goes ahead over
-    /// them under the default mask, and the same spelling over the default
-    /// bits is a conflict the scan names.
     #[test]
     fn install_decodes_masked_ct_mark_writes() {
         let mount = standin_mount();
@@ -9807,8 +7924,6 @@ mod tests {
             said(&installed)
         );
 
-        // Each nft value against the default bits 0x30000000: whether the
-        // install is refused, and whether it says no mask avoids the rule.
         for (value, refused, whole) in [
             // CONNMARK --save-mark with equal masks, through libxtables:
             // it changes the bits of its mask alone, so a mask over the
@@ -9872,11 +7987,9 @@ mod tests {
         }
     }
 
-    /// Tailscale's connmark save in its nftables mode, in the ip and ip6
-    /// mangle tables: a native `ct mark set meta mark & 0x00ff0000`, which
-    /// replaces the whole connection mark, under the packet-mark match
-    /// `meta mark & 0x00ff0000 != 0x00000000`. Neither the table nor the
-    /// chain carries a name that ties it to Tailscale.
+    /// Tailscale's nftables-mode connmark save: a native `ct mark set meta mark & 0x00ff0000`,
+    /// which replaces the whole connection mark, under the packet-mark match
+    /// `meta mark & 0x00ff0000 != 0x00000000`. No table or chain name ties it to Tailscale.
     const TAILSCALE_NFT_MODE_CONNMARK: &str = "table ip mangle {\n\
          \tchain OUTPUT {\n\
          \t\ttype route hook output priority mangle; policy accept;\n\
@@ -9890,11 +8003,6 @@ mod tests {
          \t}\n\
          }\n";
 
-    /// NET-079: Tailscale's nftables-mode connmark save writes every bit of
-    /// the connection mark, so the install refuses it under every mask. The
-    /// refusal names the packet-mark match, says that its bits are the range
-    /// Tailscale marks connections with, so Tailscale can load the rule. It
-    /// does not tell the user to change the rule.
     #[test]
     fn install_refuses_tailscale_nft_mode_connmark_with_its_match() {
         for mask in [None, Some("0x0c000000")] {
@@ -9946,8 +8054,6 @@ mod tests {
             );
         }
 
-        // The same write with no packet-mark match, in a table no program
-        // is known by, is still the user's rule to change.
         let mount = standin_mount();
         let tools = tempfile::tempdir().expect("a temp dir holding the stand-in tools");
         host_ruleset_tools(
@@ -9964,8 +8070,6 @@ mod tests {
             "a whole-mark rule no program or range accounts for is the user's to change: {text}"
         );
 
-        // A packet-mark match whose mask has bits outside every well-known
-        // range names no range, and the rule is still the user's to change.
         let mount = standin_mount();
         let tools = tempfile::tempdir().expect("a temp dir holding the stand-in tools");
         host_ruleset_tools(
@@ -9984,8 +8088,6 @@ mod tests {
             "a match mask wider than a well-known range names no range: {text}"
         );
 
-        // A one-bit packet-mark match outside every well-known range names
-        // no range either, and the rule is still the user's to change.
         let mount = standin_mount();
         let tools = tempfile::tempdir().expect("a temp dir holding the stand-in tools");
         host_ruleset_tools(
@@ -10005,9 +8107,6 @@ mod tests {
             "a one-bit match mask outside every well-known range names no range: {text}"
         );
 
-        // One chain with a rule in a well-known range and then a rule in
-        // none: each rule gets its own line, so the rule the user is told
-        // to change is one the lines above name.
         let mount = standin_mount();
         let tools = tempfile::tempdir().expect("a temp dir holding the stand-in tools");
         host_ruleset_tools(
@@ -10034,11 +8133,9 @@ mod tests {
         );
     }
 
-    /// One family's mangle table as `nft -a --debug=netlink list ruleset`
-    /// prints Tailscale's connmark rules through iptables-nft: the netlink
-    /// form first, where the CONNMARK is an xt compat target, then the text
-    /// with each rule's handle. The OUTPUT block is the dump a host printed
-    /// on gominimal/inbox#1201.
+    /// One family's mangle table as `nft -a --debug=netlink list ruleset` prints Tailscale's
+    /// connmark rules through iptables-nft: the netlink form first, where the CONNMARK is an xt
+    /// compat target, then the text with each rule's handle.
     fn tailscale_annotated(family: &str) -> String {
         format!(
             "# Warning: table {family} mangle is managed by iptables-nft, do not touch!\n\
@@ -10086,17 +8183,10 @@ mod tests {
         )
     }
 
-    /// A mangle OUTPUT as iptables-save prints it, holding `rule`.
     fn mangle_output_save(rule: &str) -> String {
         format!("*mangle\n:OUTPUT ACCEPT [0:0]\n-A OUTPUT {rule}\nCOMMIT\n")
     }
 
-    /// NET-079: a rule iptables-nft wrote is an xt compat target in the
-    /// kernel, and its nft text is libxtables' display of it, so the scan
-    /// reads its masks from the nf_tables iptables-save and ip6tables-save
-    /// listings. Tailscale's rules, v4 and v6, install; a CONNMARK that
-    /// libxtables cannot translate is decoded from its saved masks, in
-    /// either family; and a CONNMARK no listing shows is refused.
     #[test]
     fn install_reads_xt_connmark_masks_from_iptables_save() {
         let tailscale = format!(
@@ -10127,8 +8217,6 @@ mod tests {
             "Tailscale's xt CONNMARK rules, read from iptables-save and ip6tables-save, do not block the install: {text}"
         );
 
-        // With no iptables-save listing, the scan cannot see which bits a
-        // CONNMARK keeps, and refuses it in both families.
         let (installed, text) = run(&HostTools {
             ruleset: tailscale_text,
             annotated: Some(&tailscale),
@@ -10153,9 +8241,7 @@ mod tests {
             "the refusal names the listing as the remedy: {text}"
         );
 
-        // A CONNMARK libxtables cannot translate (nfmask != ctmask), read
-        // from its saved masks: refused when its --ctmask covers the
-        // default bits 0x30000000, installed when it does not.
+        // A CONNMARK libxtables cannot translate (nfmask != ctmask) is read from its saved masks.
         for (family, ctmask, refused) in [
             ("ip", "0x30ff0000", true),
             ("ip", "0x00ffff00", false),
@@ -10198,9 +8284,6 @@ mod tests {
             }
         }
 
-        // An nft that cannot print the netlink form leaves the plain
-        // listing: Tailscale's libxtables text is decoded from its mask, and
-        // a CONNMARK libxtables could not translate is found by its text.
         let (installed, text) = run(&HostTools {
             ruleset: tailscale_text,
             annotated: None,
@@ -10234,7 +8317,6 @@ mod tests {
             "without the netlink form, an untranslated CONNMARK with no listing is refused: {text}"
         );
 
-        // An IPv6-only CONNMARK with only an IPv4 listing is not covered.
         let annotated = untranslated_connmark_annotated("ip6");
         let saved =
             mangle_output_save("-j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0x00ffff00");
@@ -10252,9 +8334,6 @@ mod tests {
         );
     }
 
-    /// NET-079: `--ct-mark-mask` refuses a mask in a range a well-known
-    /// component classes with, naming the range and the component, and
-    /// names `min finalize-install --ct-mark-mask <mask>` for two other bits.
     #[test]
     fn install_refuses_a_well_known_mark_range() {
         for (mask, component, range) in [
@@ -10295,11 +8374,6 @@ mod tests {
         );
     }
 
-    /// NET-079: the table refuses every IPv6 connection a box of the
-    /// boxes subtree opens to anything but loopback, allow boxes included,
-    /// with the deny chain's own refusal: replies admitted, then the one
-    /// named counter both chains count in, the log line, and an active
-    /// reject.
     #[test]
     fn host_ip_box_ipv6_egress_refused() {
         let ruleset = rendered_ruleset();
@@ -10342,12 +8416,8 @@ mod tests {
         );
     }
 
-    /// The per-launch reading does not wait a SYN retransmit: its leg is a
-    /// datagram, so an error comes back at once, where a refused TCP
-    /// connect only fails at the first retransmit, a second later. A
-    /// datagram to an endpoint nobody holds reads its ICMP error well
-    /// inside that second, and the per-launch reading over a stand-in tree
-    /// ends inside it too.
+    /// A UDP leg gets its ICMP error at once, where a refused TCP connect fails only at the
+    /// first retransmit, a second later.
     #[test]
     fn per_launch_probe_returns_without_tcp_retransmit_wait() {
         let retransmit = Duration::from_secs(1);
@@ -10386,9 +8456,6 @@ mod tests {
         );
     }
 
-    /// A placement request is answered when the placer
-    /// closes the connection, and reports no placer where nothing listens
-    /// and no answer where the placer holds the connection past the wait.
     #[test]
     fn a_placement_request_reads_the_placer_closing_the_connection() {
         let dir = tempfile::tempdir().expect("a scratch directory for the request socket");
@@ -10432,14 +8499,6 @@ mod tests {
         holder.join().expect("the holder thread");
     }
 
-    /// BEP-086: a steered `host_ip` box's answerer is fenced to the box's
-    /// own leaf. The fence reads the leaf from the process's unified cgroup
-    /// line, and takes only a leaf under the classifier tree's `boxes`
-    /// directory. Its chain returns for a socket of that leaf alone, and
-    /// rejects every other socket's packet to the answerer's address and
-    /// port, so a lookup outside the box never gets its steered answers.
-    /// The script goes to `nft -f -` whole, and the unfence removes the
-    /// one chain.
     #[tokio::test]
     async fn host_ip_lookup_outside_a_steered_box_resolves_real_fence_admits_only_the_box_leaf() {
         use std::os::unix::fs::PermissionsExt;
@@ -10497,8 +8556,6 @@ mod tests {
             fence.contains(&format!("flush chain inet {TABLE_NAME} {chain}\n")),
             "a second fence replaces the first: {fence}"
         );
-        // Before attach knows the leaf, the answerer is closed to every
-        // leaf, in the same chain the fence later replaces.
         let closed = render_steering_closed_fence(address, 53);
         let closed_rules: Vec<&str> = closed
             .lines()
@@ -10521,7 +8578,6 @@ mod tests {
             )
         );
 
-        // The script reaches `nft -f -` on stdin, whole.
         let dir = tempfile::tempdir().expect("a scratch dir");
         let nft = dir.path().join("nft");
         let seen = dir.path().join("seen");
@@ -10539,7 +8595,6 @@ mod tests {
             .expect("the stand-in nft takes the fence");
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), fence);
 
-        // A refusing nft is an error that carries what it said.
         let refusing = dir.path().join("refusing");
         std::fs::write(&refusing, "#!/bin/sh\necho 'no such table' >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&refusing, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -10548,14 +8603,14 @@ mod tests {
             .expect_err("refused");
         assert!(error.to_string().contains("no such table"), "{error}");
 
-        // An nft that refuses before reading its whole script still reports what it said: a script past
-        // the pipe's buffer makes nft exit before it reads it, and the write then ends in EPIPE.
+        // A script past the pipe's buffer makes nft exit before it reads it, and the write then ends
+        // in EPIPE. The nft error must still be reported.
         let big = "# padding\n".repeat(20_000);
         let error = run_nft_script(&refusing, &big)
             .await
             .expect_err("refused before reading");
         assert!(error.to_string().contains("no such table"), "{error}");
-        // and one that exits 0 without reading it is its own error, not a success
+        // An nft that exits 0 without reading the script is an error, not a success.
         let silent = dir.path().join("silent");
         std::fs::write(&silent, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -10570,9 +8625,6 @@ mod tests {
         );
     }
 
-    /// gominimal/minimal#3067: a native daemon outside its leaf places no
-    /// box, so its deny-all box runs unenforced. The advisory, the start-up
-    /// outcome and the remedy say that, in the words the issue binds.
     #[test]
     fn an_unplaced_daemon_says_its_deny_all_box_runs_unenforced() {
         let deny_all = boxes::EgressPolicy::deny_all();
@@ -10591,7 +8643,6 @@ mod tests {
             Cause::DaemonNotPlaced.install_command(),
             Some(sandbox::classifier::install_hint())
         );
-        // A placed daemon's probe causes still refuse a deny-all box.
         for cause in [Cause::TableNotEffective, Cause::ProbeUnreadable] {
             assert!(
                 advisory_text(cause, &deny_all).contains("so it refuses to start the box"),
@@ -10600,8 +8651,6 @@ mod tests {
         }
     }
 
-    /// Only an unreadable probe read by an unplaced native daemon is
-    /// re-spelled; every other decision keeps what it read.
     #[test]
     fn a_probe_cause_over_an_unplaced_native_daemon_is_its_placement() {
         let read = Decision::undecidable(Cause::ProbeUnreadable);
@@ -10618,8 +8667,6 @@ mod tests {
             read.over_daemon_placement(true, true).cause(),
             Some(Cause::ProbeUnreadable)
         );
-        // A table that read as not in force placed its probe child, so this
-        // daemon can place a box: the cause and its remedy stay the table's.
         for kept in [
             Cause::TableNotEffective,
             Cause::StepNotInstalled,
@@ -10636,9 +8683,6 @@ mod tests {
         assert!(decided.can_decide_per_box(), "{decided:?}");
     }
 
-    /// A daemon is unplaced unless a read of its leaf finds it there; the
-    /// step not installed keeps its own cause, because only an unreadable
-    /// probe is re-spelled and the step checks come first.
     #[test]
     fn a_daemon_is_unplaced_unless_its_leaf_lists_it() {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
@@ -10673,9 +8717,8 @@ mod tests {
         )
         .expect("this process as a member");
         assert!(!daemon_unplaced(tree.path()), "a leaf this process is in");
-        // A leaf whose members cannot be read proves no placement, and it
-        // counts as unplaced, so the advisory never claims a refusal for a
-        // box that may run unenforced.
+        // A leaf whose members cannot be read counts as unplaced, so the advisory never claims a
+        // refusal for a box that may run unenforced.
         std::fs::remove_file(leaf.join(PROCS_FILE)).expect("drop the members file");
         std::fs::create_dir(leaf.join(PROCS_FILE)).expect("an unreadable members file");
         let read = daemon_in_leaf(tree.path());

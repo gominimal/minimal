@@ -1,24 +1,9 @@
-//! Static ingress port-mapping via gvproxy's forwarder API (R2.3, R2.4-static)
-//! and rate-limited policy-violation warning plumbing (R2.7).
+//! Ingress port forwards, runtime publish decisions, the publish-surface range probe and
+//! DNS name registration, driven through gvproxy's control socket, and the rate-limited
+//! policy-violation warnings.
 //!
-//! The gvproxy v0.8.9 spike (`docs/spikes/2026-06-21-gvproxy-attachment.md` §5)
-//! pinned two load-bearing facts this module is built on:
-//!
-//! * The forwarder / management API is reachable **only** on the host-side
-//!   control socket (the same unix socket [`switch`](super::switch) connects to
-//!   for `POST /connect`), **not** the in-PTask gateway IP. So minimald drives
-//!   ingress from the daemon side, where it already holds the control socket.
-//! * gvproxy exposes `POST /services/forwarder/expose` and
-//!   `POST /services/forwarder/unexpose` there to add and remove static port
-//!   forwards.
-//!
-//! The same spike established that gvproxy v0.8.9 has **no per-client egress
-//! ACL API**, so egress *enforcement* (R2.2) lives in the relay
-//! layer ([`switch`](super::switch)) — it inspects each frame against the
-//! pure verdict in `boxes::core::egress` and drops what the box did not
-//! declare. What this module carries for that enforcement is the warning
-//! plumbing: [`PolicyWarnLimiter`], whose rate limit is keyed by box and
-//! rule, and [`Proto`], the transport a dropped frame is logged under.
+//! The forwarder API is reachable only on gvproxy's host-side control socket, not on
+//! the in-PTask gateway IP, so the daemon drives ingress from its side.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -36,9 +21,7 @@ use tokio_vsock::VsockAddr;
 use boxes::core::egress::{DynamicPortVerdict, IngressRules};
 use boxes::{IngressPolicy, IpProto, PortMapping};
 
-/// The forwarder-expose request body gvproxy's `POST /services/forwarder/expose`
-/// expects: a host-side `local` listen address and the PTask-side `remote` it
-/// forwards to, plus the transport `protocol`.
+/// The request body of gvproxy's `POST /services/forwarder/expose`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ExposeRequest {
     /// Host-side listen address, `host:port` (e.g. `127.0.0.1:8080`).
@@ -49,8 +32,7 @@ pub struct ExposeRequest {
     pub protocol: String,
 }
 
-/// The `POST /services/forwarder/unexpose` body: the `local` address (and its
-/// `protocol`) a prior [`ExposeRequest`] bound, identifying the forward to drop.
+/// The body of `POST /services/forwarder/unexpose`, naming the forward to drop.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct UnexposeRequest {
     /// The host-side listen address the forward was exposed on.
@@ -59,31 +41,23 @@ pub struct UnexposeRequest {
     pub protocol: String,
 }
 
-/// How minimald reaches gvproxy's control socket to drive the forwarder API.
-///
-/// On DM2 the gvproxy `minimald` spawned is local, so the control socket is a
-/// unix path. On DM1/3/4 gvproxy runs on the host (`minvmd` owns it); the guest
-/// reaches the same `-listen` control socket over the per-host vsock shuttle
-/// (`minvmd` maps the shuttle port to it via `krun_add_vsock_port2`), so the
-/// forwarder verbs ride the same channel as the L2 `POST /connect` relay.
+/// How minimald reaches gvproxy's control socket: a local unix socket, or the host's
+/// socket over the per-host vsock shuttle.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ControlChannel {
-    /// Local unix control socket (DM2).
+    /// Local unix control socket.
     Unix(std::path::PathBuf),
-    /// Host gvproxy reached over vsock (DM1/3/4): `cid` = host (2), `port` = the
-    /// shuttle port `minvmd` bridged to the gvproxy control socket.
+    /// Host gvproxy over vsock: `cid` is the host (2), `port` the shuttle port bridged to the
+    /// control socket.
     Vsock { cid: u32, port: u32 },
 }
 
 impl ControlChannel {
-    /// Whether the host, not this daemon, unbinds a declared port's forward.
-    /// On a VM-backed host (the vsock channel) every control request passes
-    /// the host's egress gate first. The gate refuses any withdrawal of a
-    /// declared port (NET-081's withdrawal rule) and unbinds the declared
-    /// forwards itself when the box's row is withdrawn (design §7.1:
-    /// host-side ingress revocation). On a native host the daemon drives the
-    /// switch directly, and the unbind is its own job.
+    /// Whether the host, not this daemon, unbinds a declared port's forward. True on a
+    /// VM-backed host (the vsock channel), where the host's egress gate refuses any
+    /// withdrawal of a declared port and unbinds the forwards itself when the box's row
+    /// is withdrawn.
     #[must_use]
     pub fn host_unbinds_declared_forwards(&self) -> bool {
         #[cfg(test)]
@@ -99,16 +73,11 @@ impl ControlChannel {
     }
 }
 
-/// The switch control sockets a test serves as a VM host's gated forwarder:
-/// the harness reaches its switch over a unix socket, and a channel there
-/// reads as native unless its socket is seeded here
-/// ([`seed_vm_host_gate_for_tests`]).
+/// Unix control sockets a test serves as a VM host's gated forwarder.
 #[cfg(test)]
 static VM_HOST_GATE_SEAM: std::sync::LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Makes the unix control channel at `control_socket` read as a VM host's
-/// (tests only), so a box on that switch takes the VM-backed paths.
 #[cfg(test)]
 pub(crate) fn seed_vm_host_gate_for_tests(control_socket: &std::path::Path) {
     VM_HOST_GATE_SEAM
@@ -117,7 +86,6 @@ pub(crate) fn seed_vm_host_gate_for_tests(control_socket: &std::path::Path) {
         .insert(control_socket.to_path_buf());
 }
 
-/// Clears what [`seed_vm_host_gate_for_tests`] seeded (tests only).
 #[cfg(test)]
 pub(crate) fn clear_vm_host_gate_for_tests(control_socket: &std::path::Path) {
     VM_HOST_GATE_SEAM
@@ -126,17 +94,13 @@ pub(crate) fn clear_vm_host_gate_for_tests(control_socket: &std::path::Path) {
         .remove(control_socket);
 }
 
-/// gvproxy's wire spelling of an [`IpProto`] in a forwarder request.
 fn protocol_str(proto: IpProto) -> &'static str {
     match proto {
         IpProto::Tcp => "tcp",
         IpProto::Udp => "udp",
-        // gvproxy's forwarder only exposes TCP/UDP, and `Record::validate_policy`
-        // rejects any other protocol before it reaches here. `IpProto` is also
-        // `#[non_exhaustive]`, so the `_` arm cannot be eliminated; a
-        // `debug_assert!` surfaces any future caller that bypasses validation in
-        // test runs, while TCP — the forwarder's default transport — stays the
-        // production fallback rather than a silently misrouted request.
+        // The forwarder exposes only TCP and UDP, and `Record::validate_policy` rejects any
+        // other protocol first. `IpProto` is `#[non_exhaustive]`, so the fallback arm stays:
+        // it asserts in debug builds and falls back to TCP otherwise.
         _ => {
             debug_assert!(
                 false,
@@ -148,22 +112,12 @@ fn protocol_str(proto: IpProto) -> &'static str {
     }
 }
 
-/// Builds the [`ExposeRequest`] that forwards `mapping`'s host-side
-/// `external_port` — published at `published`, the host loopback address the
-/// box's declaration is published on — to `ptask_ip:internal_port`
-/// on the switch.
+/// Builds the [`ExposeRequest`] forwarding `mapping`'s external port at `published`
+/// to `ptask_ip:internal_port`.
 ///
-/// The `local` host is a loopback address so the forward binds host loopback
-/// only: a process *on the host* reaches the port (R2.3), while the spec's "no
-/// external exposure by default" keeps it off the LAN. It is the box's **own**
-/// address, not `127.0.0.1`, wherever the reserved local range gave it one, so
-/// two boxes naming the same port both publish — on their own addresses, at
-/// their own port numbers. A box that shares an address with another
-/// and names a port it names too collides there; the collision is intrinsic to
-/// the mode, so it is *reported* by the registry's publish — never translated
-/// away here: neither port number is remapped.
-///
-/// The `remote` targets the PTask's allocated switch address.
+/// The forward binds host loopback only, at the box's own address, so two boxes can
+/// name the same port. Boxes that share an address collide on a shared port, and the
+/// registry's publish reports that. The port number is never remapped.
 #[must_use]
 pub fn expose_request(
     mapping: &PortMapping,
@@ -177,8 +131,7 @@ pub fn expose_request(
     }
 }
 
-/// A forward currently exposed on the switch, retained so it can be torn down
-/// on PTask exit ([`remove_ingress`]).
+/// A forward exposed on the switch, kept so [`remove_ingress`] can tear it down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExposedMapping {
     local: String,
@@ -186,20 +139,14 @@ pub struct ExposedMapping {
 }
 
 impl ExposedMapping {
-    /// The `host:port` the forward is bound on — the address the switch is
-    /// actually holding, spelled exactly as its expose request named it. A
-    /// caller reporting a publish (the per-mapping info line in
-    /// `finish_own_ip_attach`) reads this instead of re-deriving the address
-    /// from the request, so the report cannot claim a host a forward is not
-    /// published on.
+    /// The `host:port` the forward is bound on, spelled as its expose request named it.
     #[must_use]
     pub fn local(&self) -> &str {
         &self.local
     }
 
-    /// [`Self::local`] split into the host address and port to report. `None`
-    /// when `local` is not a `host:port` pair with a numeric port — a shape
-    /// [`expose_request`], its only builder, never produces.
+    /// [`Self::local`] split into host and port. `None` when `local` is not a `host:port`
+    /// pair with a numeric port.
     #[must_use]
     pub fn host_port(&self) -> Option<(&str, u16)> {
         let (host, port) = self.local.rsplit_once(':')?;
@@ -207,39 +154,26 @@ impl ExposedMapping {
     }
 }
 
-/// A declared port's forwarder, owned by the daemon: the mapping the
-/// switch bound for it, the internal port it forwards to, and — when the box
-/// carries a session gate — that gate, which the forwarder's own
-/// [`revoke`](Self::revoke) drives. `revoke` refuses the port at the relay's
-/// ingress legs, terminates the connections the gate holds, and only then
-/// unexposes. The patched switch's unexpose closes the forward's listener and
-/// then the connections that forward accepted, so the host-side ends of a
-/// revoked port's connections close with it, while a sibling forward to the
-/// same internal port keeps its own.
+/// A declared port's forwarder, owned by the daemon, with the session gate that
+/// [`revoke`](Self::revoke) drives when the box has one. `revoke` refuses the port at
+/// the relay's ingress legs, terminates the gate's connections, then unexposes. The
+/// switch's unexpose closes the forward's listener and the connections it accepted,
+/// and leaves a sibling forward to the same internal port alone.
 #[derive(Clone)]
 pub struct PortForwarder {
     mapping: ExposedMapping,
     internal_port: u16,
     gate: Option<Arc<super::switch::BoxGate>>,
-    /// Whether this forwarder's ingress was revoked already — set by
-    /// [`Self::revoke`] once its unbind has *succeeded*, so a revocation that
-    /// failed at the switch stays unrevoked and both a retry and the
-    /// teardown's unexpose still have work to do. `Arc`-shared because the
-    /// forwarder is cloned onto the guard's list and every clone must agree
-    /// on whether the forward stands.
+    /// Set once an unbind has succeeded, so a failed revoke stays retryable. Shared by
+    /// every clone.
     revoked: Arc<AtomicBool>,
-    /// The forward's port held as one of Minimal's own listeners, when the
-    /// forward binds at `127.0.0.1`, where the native host alias lands.
-    /// So no `[host-exposures]` entry opens a published box port
-    /// to another box. Released when an unbind succeeds, or when the last
-    /// clone drops. Shared by every clone, as `revoked` is.
+    /// The forward's port held as one of Minimal's own listeners while it binds at
+    /// `127.0.0.1`, so no `[host-exposures]` entry can open a published box port to
+    /// another box. Shared by every clone.
     listener_hold: Arc<Mutex<Option<super::switch::MinimalListenerHold>>>,
 }
 
 impl PortForwarder {
-    /// The forwarder of a forward the switch bound at `mapping`. A forward
-    /// at `127.0.0.1` holds its port in the daemon's registry of Minimal's
-    /// own listeners from here until its unbind succeeds.
     fn bound(
         mapping: ExposedMapping,
         internal_port: u16,
@@ -255,24 +189,19 @@ impl PortForwarder {
         }
     }
 
-    /// The same forward, carrying `gate`. A native box's first attach adopts
-    /// the forwards its finalize bound with no gate, and gives them the gate
-    /// of its relay, so a revocation ends their connections as it ends the
-    /// ones of a forward the attach bound itself.
+    /// Carries `gate`, so a revocation ends the connections of a forward bound before the box had
+    /// one.
     #[must_use]
     pub(crate) fn with_gate(mut self, gate: Option<Arc<super::switch::BoxGate>>) -> Self {
         self.gate = gate;
         self
     }
 
-    /// Marks the forward unbound: the switch dropped it, so its port is no
-    /// longer one of Minimal's listeners.
     fn mark_unbound(&self) {
         self.revoked.store(true, Ordering::Release);
         self.release_listener_hold();
     }
 
-    /// Lets the forward's port go from the registry of Minimal's listeners.
     fn release_listener_hold(&self) {
         let released = self
             .listener_hold
@@ -282,66 +211,50 @@ impl PortForwarder {
         drop(released);
     }
 
-    /// The `host:port` the forward is bound on, as [`ExposedMapping`] reads
-    /// it.
+    /// The `host:port` the forward is bound on.
     #[must_use]
     pub fn local(&self) -> &str {
         self.mapping.local()
     }
 
-    /// [`Self::local`] split into the host address and port.
+    /// [`Self::local`] split into host and port.
     #[must_use]
     pub fn host_port(&self) -> Option<(&str, u16)> {
         self.mapping.host_port()
     }
 
-    /// Whether this is the forward `mapping` declares at `published`: the
-    /// same listener and the same protocol. TCP and UDP on one port are two
-    /// forwards.
+    /// Whether this is the forward `mapping` declares at `published`: the same listener
+    /// and protocol. TCP and UDP on one port are two forwards.
     #[must_use]
     pub fn is_forward_of(&self, published: Ipv4Addr, mapping: &PortMapping) -> bool {
         self.mapping.protocol == protocol_str(mapping.proto)
             && self.mapping.local == format!("{published}:{}", mapping.external_port)
     }
 
-    /// The internal port the forward delivers to — the port a revocation
-    /// refuses at the box's ingress gate.
+    /// The internal port the forward delivers to.
     #[must_use]
     pub fn internal_port(&self) -> u16 {
         self.internal_port
     }
 
-    /// Whether this forwarder's ingress was revoked already: its unbind ran
-    /// and succeeded, so no forward stands at its `local` any more, and
-    /// neither a second revocation nor the teardown's unexpose has anything
-    /// left to ask of the switch.
+    /// Whether an unbind already succeeded, so no forward stands at `local`.
     #[must_use]
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
     }
 
-    /// Unbinds the forwarder: the gate refuses its port from here
-    /// on — terminating the connections it holds — and the switch unexposes
-    /// the forward. The gate first, so no new connection can cross the gap
-    /// between a port the gate still admits and a listener already gone: a
-    /// refused port is answered by the box, not left hanging at a listener
-    /// that no longer exists.
+    /// Unbinds the forwarder: the gate refuses its port and terminates its connections,
+    /// then the switch unexposes the forward. The gate goes first, so no new connection
+    /// arrives for a listener that is already gone.
     ///
-    /// `keep_admitted` names the internal ports that must stay admitted
-    /// because another *live* forwarder still forwards to them — the shape
-    /// two mappings make when both publish the same in-box port. The gate
-    /// refuses by internal port alone (a box's inbound frames carry no trace
-    /// of which external forward they arrived through), so a revocation whose
-    /// internal port is in the set *withholds* the gate's termination rather
-    /// than end a sibling forwarder's connections with it. The unbind still
-    /// ends this forward's own connections: the switch tracks what each
-    /// forward accepted, so its unexpose closes this forward's connections
-    /// and leaves the sibling's open.
+    /// `keep_admitted` names the internal ports another live forwarder still forwards to.
+    /// The gate refuses by internal port alone, so a revocation of such a port skips the
+    /// gate's termination rather than end the sibling's connections. The unexpose still
+    /// ends this forward's own connections.
     ///
     /// # Errors
     ///
-    /// The unexpose error, after the termination has run: the caller decides
-    /// whether a failed unbind stops its path.
+    /// The unexpose error, after the termination has run.
     pub async fn revoke(
         &self,
         control: &ControlChannel,
@@ -350,11 +263,9 @@ impl PortForwarder {
         let (host, external_port) = self.host_port().unwrap_or(("", 0));
         if let Some(gate) = &self.gate {
             if keep_admitted.contains(&self.internal_port) {
-                // A live sibling forwarder still maps another external port
-                // to this internal port: terminating here would end its
-                // connections with this port's, and the gate cannot tell the
-                // two apart. Withheld, and said so — the log tail names each
-                // revocation with its port and its reason.
+                // A live sibling forwarder maps another external port to this internal port, and
+                // the gate cannot tell the two apart, so terminating here would end its
+                // connections.
                 tracing::info!(
                     host,
                     port = external_port,
@@ -387,9 +298,8 @@ impl PortForwarder {
                     reason = "ingress revoked",
                     "unbound ingress forwarder"
                 );
-                // Marked only now, when the switch has really dropped the
-                // forward: an unbind that failed leaves the forward standing,
-                // so a retry — and the teardown's unexpose — still have work.
+                // Marked only once the switch dropped the forward, so a failed unbind stays
+                // retryable.
                 self.mark_unbound();
                 Ok(())
             }
@@ -406,11 +316,8 @@ impl PortForwarder {
         }
     }
 
-    /// Unbinds the forward a move of the box's publish left at the old
-    /// address. The gate keeps admitting the port, since the forward
-    /// bound at the new address serves it now. The forwarder is marked
-    /// revoked once the unbind stands, so the attach's teardown, which holds
-    /// a clone, asks nothing more of it.
+    /// Unbinds the forward a move of the box's publish left at the old address. The gate
+    /// keeps admitting the port, because the forward at the new address serves it.
     ///
     /// # Errors
     ///
@@ -433,10 +340,8 @@ impl PortForwarder {
     }
 }
 
-/// The hold a forward at `mapping` takes in the daemon's registry of
-/// Minimal's own listeners: one for the forward's protocol at its
-/// port, when it binds at `127.0.0.1`. A forward at another address is not
-/// reachable through the native host alias, so it holds nothing.
+/// The registry hold for a forward bound at `127.0.0.1`, where the native host alias
+/// lands. A forward at another address holds nothing.
 fn loopback_listener_hold(mapping: &ExposedMapping) -> Option<super::switch::MinimalListenerHold> {
     use super::switch::{MinimalListener, MinimalListeners, PUBLISHED_BOX_PORT_LISTENER};
     let (host, port) = mapping.host_port()?;
@@ -455,35 +360,22 @@ fn loopback_listener_hold(mapping: &ExposedMapping) -> Option<super::switch::Min
     }))
 }
 
-/// Exposes every static port mapping in `ingress` on the switch's `control_sock`
-/// at `published` — the box's own host loopback address — forwarding
-/// to `ptask_ip`, returning one daemon-owned [`PortForwarder`] per bound
-/// forward (R2.3, R2.4-static). The dynamic range, if any, is not
-/// applied here — dynamic port-mapping is split to #553.
+/// Exposes every static port mapping in `ingress` at `published`, forwarding to
+/// `ptask_ip`, and returns one [`PortForwarder`] per bound forward. The dynamic range
+/// is not applied here.
 ///
-/// `gate` is the box's session gate, carried into every forwarder so a later
-/// revocation can end its connections; `None` for a caller whose
-/// box has no relay — the netns proofs — where a forwarder simply has no
-/// gate to revoke through.
+/// `gate` is carried into every forwarder so a revocation can end its connections.
+/// It is `None` when the box has no relay.
 ///
-/// `yielded` is the ports the box yields at a shared address
-/// (first-come): another box holds each one, so its forward is known state,
-/// not a failure. It is skipped, with one warn line naming the port and the
-/// box that holds it, and the box's other forwards bind as usual.
+/// `yielded` lists the ports another box holds at a shared address. Each is skipped
+/// with one warn line and the box's other forwards bind.
 ///
-/// A host port another process already holds is a failure like any other
-/// refused bind: the rollback below runs and the caller withdraws
-/// the name. Only the returned error differs. It carries a
-/// [`minimald_rpc::PortInUseRefusal`] in place of the forwarder's raw
-/// refusal, and its kind is [`io::ErrorKind::AddrInUse`]. The refusal names
-/// the port and its holder. Here the holder is always the host.
-/// [`apply_ingress_naming_holders`] reads it from the hostname registry.
+/// A host port another process holds fails like any refused bind. The error has kind
+/// [`io::ErrorKind::AddrInUse`] and carries a [`minimald_rpc::PortInUseRefusal`] naming
+/// the port and its holder, which is always the host here.
 ///
-/// On the first failure the already-bound forwards are rolled back so a
-/// partial apply does not leak forwards onto the switch, and the original
-/// error is returned. The failure says its own line first (NET-121's sub 2):
-/// one warn per failed bind, naming the declared port and the reason, so the
-/// daemon log's tail shows which port of which address could not bind.
+/// On the first failure the forwards already bound are rolled back, one warn line
+/// names the failed port and the reason, and the error is returned.
 ///
 /// # Errors
 ///
@@ -508,10 +400,7 @@ pub async fn apply_ingress(
     .await
 }
 
-/// [`apply_ingress`], with `holder_of` to name what holds a taken port.
-/// The attach path passes [`port_holder`] over the hostname
-/// registry, so the refusal names the box whose publish stands at that
-/// address and port, or the host when none does.
+/// [`apply_ingress`], with `holder_of` naming what holds a taken port.
 ///
 /// # Errors
 ///
@@ -538,26 +427,18 @@ pub async fn apply_ingress_naming_holders(
     .await
 }
 
-/// Binds the declared forwards of a box when finalize publishes it, before
-/// the record goes `Active` (NET-121, NET-144, design §7.1: the bind
-/// succeeds before the name is published), so a program on the host reaches
-/// the box's declared ports before any attach. It binds them toward
-/// `switch_address`, and a held port fails with the typed refusal. A failure
+/// Binds the declared forwards of a box at finalize, before its record goes `Active`,
+/// toward `switch_address`. A held port fails with the typed refusal and a failure
 /// rolls back as [`apply_ingress`] does.
 ///
-/// On a VM-backed host `switch_address` is the address the VM host handed
-/// the box, and the bound forwards stay on the host. The box's first attach
-/// posts the same exposes again, and the host's switch answers each one that
-/// the listener is already bound, which the attach takes as bound. The host
-/// unbinds the forwards when it withdraws the box's row, as it does for
-/// every declared forward ([`release_declared_ingress`]).
+/// On a VM-backed host `switch_address` is the address the VM host handed the box and
+/// the forwards stay on the host. The first attach posts the same exposes, the host's
+/// switch answers that the listener is already bound, and the attach takes that as
+/// bound. The host unbinds the forwards when it withdraws the box's row.
 ///
-/// On a native host `control` reaches the switch this daemon spawned, and
-/// `switch_address` is the lease the daemon drew for the box at its
-/// activation ([`super::SwitchClient::draw_for_activation`]). The caller
-/// keeps the returned forwarders on the switch. The box's first attach takes
-/// the same lease and adopts them, and binds nothing again. The box's stop
-/// unbinds them when no attach adopted them.
+/// On a native host `switch_address` is the lease drawn at activation. The caller
+/// keeps the returned forwarders. The first attach takes the same lease, adopts them
+/// and binds nothing again, and the box's stop unbinds any that no attach adopted.
 ///
 /// # Errors
 ///
@@ -582,8 +463,7 @@ pub async fn bind_declared_at_publish(
     .await
 }
 
-/// [`bind_declared_at_publish`], with `host_holds_listeners` given by the
-/// caller, so a test can drive the activation bind over a unix socket.
+/// [`bind_declared_at_publish`], with `host_holds_listeners` given by the caller.
 async fn bind_declared_on(
     control: &ControlChannel,
     host_holds_listeners: bool,
@@ -606,13 +486,10 @@ async fn bind_declared_on(
     .await
 }
 
-/// [`apply_ingress_naming_holders`], with `host_holds_listeners` read off the
-/// control channel ([`ControlChannel::host_unbinds_declared_forwards`]) by
-/// the caller, so a test can drive the VM-backed answers over a unix socket.
-/// Behind a VM host's gate a listener the switch already holds is the
-/// box's own forward, bound at publish ([`bind_declared_at_publish`]), or
-/// a publish the host keeps for the box until the holder's row is withdrawn
-/// ([`HandedBind::HeldByHost`]). Either way the forward is tracked as bound.
+/// [`apply_ingress_naming_holders`], with `host_holds_listeners` given by the caller.
+/// Behind a VM host's gate, a listener the switch already holds is the box's own
+/// forward or a publish the host keeps for it ([`HandedBind::HeldByHost`]), so the
+/// forward is tracked as bound.
 #[expect(
     clippy::too_many_arguments,
     reason = "the public wrappers above fix the flag; a struct would be single-use ceremony"
@@ -665,26 +542,16 @@ async fn apply_declared(
                 gate.cloned(),
             )),
             Err(e) => {
-                // The failed bind is the failure's own fact, said where it
-                // happened: the declared port, the address it tried to bind
-                // on, and the reason the switch gave. What follows — the
-                // rollback and the caller's refusal to publish — reads it in
-                // the log beside the name that was never registered.
                 tracing::warn!(
                     port = mapping.external_port,
                     local = %req.local,
                     error = %e,
                     "binding declared ingress port failed"
                 );
-                // Roll back what we managed to expose so a half-applied policy
-                // does not leave dangling forwards on the shared switch.
+                // Roll back so a half-applied policy leaves no forwards on the shared switch.
                 release_declared(control, host_holds_listeners, &bound).await;
-                // A taken host port fails the apply like any other refusal:
-                // NET-121 (docs/specs/18-spec-box-networking, design §7.1)
-                // makes a failed bind a surfaced error, never a silent
-                // fallback, so the box never publishes a name while one of
-                // its declared ports is missing. Only the error's words
-                // differ: they name the port and the way out.
+                // A taken host port is a surfaced error, so a box never publishes a name while one
+                // of its declared ports is missing.
                 if is_address_in_use(&e) {
                     return Err(address_in_use_error(minimald_rpc::PortInUseRefusal {
                         port: mapping.external_port,
@@ -699,36 +566,24 @@ async fn apply_declared(
     Ok(bound)
 }
 
-/// The OS's own text for a bind onto a port another process already holds,
-/// as it reaches [`apply_ingress`] inside the forwarder's refusal.
+/// The OS's text for a bind onto a held port, as it arrives inside the forwarder's refusal.
 const ADDRESS_IN_USE_BODY: &str = "address already in use";
 
-/// Whether `error` is the forwarder refusing an `expose` because the host
-/// port it binds is already in use — the OS's `EADDRINUSE` text, matched on
-/// the message's own words rather than the forwarder's surrounding wording,
-/// so a differently-phrased listener on the same bind is still read as the
-/// same fact.
+/// Whether `error` is the forwarder refusing an `expose` because the host port is in
+/// use. It matches the OS's message, not the forwarder's wording around it.
 fn is_address_in_use(error: &io::Error) -> bool {
     let said = error.to_string();
     said.contains("returned HTTP 500") && said.contains(ADDRESS_IN_USE_BODY)
 }
 
-/// The declared TCP host ports of `ingress` that another process already
-/// holds at `published`, found by a short-lived bind of each one in this
-/// daemon's network namespace — the same bind the forwarder makes at the
-/// box's first spawn when `control` reaches a switch this daemon spawned.
-/// When the host unbinds the declared forwards
-/// ([`ControlChannel::host_unbinds_declared_forwards`]), the forwarder
-/// binds on the host OS, not where this daemon runs, so a bind here would
-/// test the wrong ports: the probe reports nothing and the spawn's own
-/// apply says a taken port. A port in `yielded` is skipped, because another
-/// box at the shared address holds it and the collision report already
-/// names it. A bind that fails for any reason other than `EADDRINUSE`
-/// reports nothing: the spawn's own apply says that failure. Call this only
-/// when the box's forwards are not bound, or it finds the box's own
-/// forwards. A native finalize binds the forwards at publish
-/// ([`bind_declared_at_publish`]), and probes with this only when its switch
-/// cannot start, so the first attach binds them.
+/// The declared TCP host ports of `ingress` that another process holds at `published`,
+/// found by a short-lived bind of each in this daemon's network namespace.
+///
+/// When the host unbinds the declared forwards the forwarder binds on the host OS, so
+/// a bind here would test the wrong ports and the probe reports nothing. A port in
+/// `yielded` is skipped. A bind that fails for a reason other than `EADDRINUSE`
+/// reports nothing. Call this only when the box's forwards are not bound, or it finds
+/// the box's own forwards.
 #[must_use]
 pub fn host_ports_in_use(
     control: &ControlChannel,
@@ -749,26 +604,20 @@ pub fn host_ports_in_use(
         .collect()
 }
 
-/// How many times [`port_held_at`] binds a port before it reports the port
-/// held.
+/// How many binds [`port_held_at`] makes before it reports the port held.
 const PORT_HELD_BINDS: u32 = 3;
 const _: () = assert!(PORT_HELD_BINDS > 1, "one failed bind is not enough");
 
-/// The pause between two binds of [`port_held_at`].
 const PORT_HELD_RETRY: Duration = Duration::from_millis(20);
 
-/// Whether another process holds `port` at `address`: every one of
-/// [`PORT_HELD_BINDS`] binds, [`PORT_HELD_RETRY`] apart, fails with
-/// `EADDRINUSE`. A single failed bind is not enough, because a parallel
-/// probe of the same port holds it for the moment of its own bind. A real
-/// holder fails every bind. The first bind that succeeds, or fails for any
-/// other reason, ends the probe at once, so a free port costs no pause.
+/// Whether another process holds `port` at `address`: every one of [`PORT_HELD_BINDS`]
+/// binds fails with `EADDRINUSE`. One failed bind is not enough, because a parallel
+/// probe of the same port holds it for the moment of its own bind. Any other outcome
+/// ends the probe at once.
 fn port_held_at(address: Ipv4Addr, port: u16) -> bool {
     port_held_by(|| std::net::TcpListener::bind((address, port)).map(drop))
 }
 
-/// [`port_held_at`]'s rule over any `bind`, so a test can fail chosen
-/// binds in turn without racing a listener's release.
 fn port_held_by(mut bind: impl FnMut() -> io::Result<()>) -> bool {
     for attempt in 1..=PORT_HELD_BINDS {
         match bind() {
@@ -783,21 +632,14 @@ fn port_held_by(mut bind: impl FnMut() -> io::Result<()>) -> bool {
     true
 }
 
-/// The error [`apply_ingress`] returns for a declared port that something
-/// else already holds on the host, and the error a finalize returns when it
-/// finds one before the box is active. A person reads it at the failed
-/// activation or command, so it names the port, its holder and the next step.
-/// The forwarder's own refusal is in the warn line
-/// [`apply_ingress`] logs, not here. The kind is
-/// [`io::ErrorKind::AddrInUse`], and the payload is the typed refusal, which
-/// [`port_in_use_refusal`] reads back.
+/// Builds the `AddrInUse` error carrying `refusal`, which [`port_in_use_refusal`]
+/// reads back.
 pub fn address_in_use_error(refusal: minimald_rpc::PortInUseRefusal) -> io::Error {
     io::Error::new(io::ErrorKind::AddrInUse, refusal)
 }
 
-/// The typed refusal inside `error`, when it is one [`address_in_use_error`]
-/// built or when its text carries one, as an error wrapped on its way up
-/// does.
+/// The typed refusal inside `error`, whether [`address_in_use_error`] built it or the
+/// text of a wrapping error carries it.
 #[must_use]
 pub fn port_in_use_refusal(error: &io::Error) -> Option<minimald_rpc::PortInUseRefusal> {
     error
@@ -807,10 +649,9 @@ pub fn port_in_use_refusal(error: &io::Error) -> Option<minimald_rpc::PortInUseR
         .or_else(|| minimald_rpc::PortInUseRefusal::find_in(&error.to_string()))
 }
 
-/// What holds `port` at `address`: the box whose publish stands
-/// there in the hostname registry, or the host when no box does. A holder
-/// named `own_name` is the box that asks, so it does not count: then the
-/// host holds the port.
+/// What holds `port` at `address`: the box whose publish stands there in the hostname
+/// registry, else the host. A holder named `own_name` is the asking box and does not
+/// count.
 #[must_use]
 pub fn port_holder(
     registry: &std::sync::RwLock<super::dns::HostnameRegistry>,
@@ -830,40 +671,30 @@ pub fn port_holder(
         )
 }
 
-/// The body the forwarder answers an expose with when a forward is already
-/// bound at the listener, as an HTTP 500. On a VM-backed host the egress
-/// gate gives the same answer to a publish whose listener another box's row
-/// still holds, and keeps the publish to bind when that row is withdrawn.
+/// The body of the forwarder's HTTP 500 for an expose of a listener that is already
+/// bound. A VM host's egress gate gives the same answer for a publish whose listener
+/// another box's row still holds.
 const ALREADY_RUNNING_BODY: &str = "proxy already running";
 
-/// Whether `error` is the forwarder's answer to an expose of a listener
-/// that is already bound, as [`post_json`] reports a refused request.
 fn is_already_running(error: &io::Error) -> bool {
     let said = error.to_string();
     said.contains("returned HTTP 500") && said.contains(ALREADY_RUNNING_BODY)
 }
 
-/// What binding a shared-address port's forward at its hand-over came to
-/// ([`bind_handed_port`]). Both carry the forwarder to track for the box.
+/// What binding a shared-address port's forward at its hand-over came to.
 pub enum HandedBind {
-    /// The switch bound the forward.
     Bound(PortForwarder),
-    /// On a VM-backed host, the listener is still held by the row of the
-    /// box that gave the port up. The host keeps this publish and binds it
-    /// when that row is withdrawn.
+    /// On a VM-backed host the listener is still held by the row of the box that gave the
+    /// port up. The host binds this publish when that row is withdrawn.
     HeldByHost(PortForwarder),
 }
 
-/// Binds one declared mapping's forward for a box that took its port over
-/// while running: the expose the box's own attach posts for the
-/// mapping ([`apply_ingress`]), at `published` toward `ptask_ip`. Nothing
-/// else of the box's ingress is touched, so a failure rolls nothing back.
+/// Binds one declared mapping's forward for a box that took its port over while
+/// running. Nothing else of its ingress is touched, so a failure rolls nothing back.
 ///
-/// On a VM-backed host an answer that the listener is already bound is the
-/// host's egress gate holding the publish behind the old holder's row,
-/// which it binds itself when that row is withdrawn: [`HandedBind::HeldByHost`].
-/// On a native host the same answer is a forward still bound at the
-/// listener, and is the error it reads as.
+/// On a VM-backed host an answer that the listener is already bound is the egress gate
+/// holding the publish behind the old holder's row: [`HandedBind::HeldByHost`]. On a
+/// native host the same answer is an error.
 ///
 /// # Errors
 ///
@@ -888,10 +719,6 @@ pub async fn bind_handed_port(
     handed_bind(control.host_unbinds_declared_forwards(), answer, forwarder)
 }
 
-/// Reads the forwarder's answer to a hand-over's expose
-/// ([`bind_handed_port`]). `host_holds_listeners` is whether a host-side
-/// gate sits in front of the switch
-/// ([`ControlChannel::host_unbinds_declared_forwards`]).
 fn handed_bind(
     host_holds_listeners: bool,
     answer: io::Result<()>,
@@ -906,15 +733,9 @@ fn handed_bind(
     }
 }
 
-/// Removes every forward in `bound` from the switch's `control_sock` (R2.3
-/// teardown on PTask exit). Best-effort: a failed unexpose is logged and the
-/// rest still attempted, since teardown runs on the session-end path where there
-/// is no caller left to propagate to. A bound forward that comes down says one
-/// info line, naming the port it unbound — the unbind half of the
-/// per-forwarder bind/unbind pair the daemon log carries. A forward a
-/// revocation already unbound is skipped: the switch holds no forward at its
-/// `local` any more, and asking again would read as a teardown failure that
-/// is none.
+/// Unexposes every forward in `bound`. Best-effort: a failed unexpose is logged and
+/// the rest still run, since teardown has no caller left to propagate to. A forward a
+/// revocation already unbound is skipped.
 pub async fn remove_ingress(control: &ControlChannel, bound: &[PortForwarder]) {
     for forwarder in bound {
         if forwarder.is_revoked() {
@@ -927,7 +748,6 @@ pub async fn remove_ingress(control: &ControlChannel, bound: &[PortForwarder]) {
         };
         match unexpose_closing(control, &req).await {
             Ok(closed) => {
-                // The forward is down, so its port is no longer Minimal's.
                 forwarder.release_listener_hold();
                 tracing::info!(
                     host,
@@ -948,10 +768,8 @@ pub async fn remove_ingress(control: &ControlChannel, bound: &[PortForwarder]) {
     }
 }
 
-/// Unbinds one forward and says whether the switch let it go: the fallible
-/// twin of [`remove_ingress`], for a caller that keeps tracking a forward the
-/// switch still holds so a later teardown can retry it. A forward already
-/// revoked is already down.
+/// Unbinds one forward and returns the switch's error, so a caller can keep tracking a
+/// forward the switch still holds and retry later. A revoked forward is already down.
 pub async fn unexpose_forwarder(
     control: &ControlChannel,
     forwarder: &PortForwarder,
@@ -961,9 +779,7 @@ pub async fn unexpose_forwarder(
     }
     let closed = unexpose_mapping(control, &forwarder.mapping).await?;
     forwarder.release_listener_hold();
-    // The callers withdraw an unaudited publish or unbind the forward a move
-    // left behind, and each says why in its own line. This line carries the
-    // switch's count, and claims no withdrawal.
+    // Callers say why they unbind in their own line, so this one claims no withdrawal.
     let (host, port) = forwarder.mapping.host_port().unwrap_or(("", 0));
     tracing::info!(
         host,
@@ -975,24 +791,15 @@ pub async fn unexpose_forwarder(
     Ok(())
 }
 
-/// Ends the declared ports' forwards in `bound` when their box stops
-/// or when a partial apply rolls back. Who unbinds them depends on the host
-/// ([`ControlChannel::host_unbinds_declared_forwards`]):
-///
-/// - On a native host the daemon asks the switch itself, through
-///   [`remove_ingress`].
-/// - On a VM-backed host the daemon asks nothing. The host's egress gate
-///   refuses any withdrawal of a declared port, by dropping the request
-///   unanswered. Asking anyway only produced a misleading "malformed status
-///   line" warning per port. The host unbinds the forwards and terminates
-///   their connections when it withdraws the box's row. Each forward still
-///   gets one info line, so the log keeps NET-121's bind/unbind pair.
+/// Ends the declared forwards in `bound` when their box stops or a partial apply rolls
+/// back. On a native host the daemon asks the switch through [`remove_ingress`]. On a
+/// VM-backed host it asks nothing, because the egress gate drops any withdrawal of a
+/// declared port unanswered. The host unbinds the forwards when it withdraws the box's
+/// row, and each forward still gets one info line.
 pub async fn release_declared_ingress(control: &ControlChannel, bound: &[PortForwarder]) {
     release_declared(control, control.host_unbinds_declared_forwards(), bound).await;
 }
 
-/// [`release_declared_ingress`], with `host_unbinds` read off the control
-/// channel by the caller.
 async fn release_declared(control: &ControlChannel, host_unbinds: bool, bound: &[PortForwarder]) {
     if !host_unbinds {
         remove_ingress(control, bound).await;
@@ -1009,26 +816,19 @@ async fn release_declared(control: &ControlChannel, host_unbinds: bool, bound: &
     }
 }
 
-/// NET-016's publish: exposes **one** mapping on the switch's forwarder —
-/// a port a process in the box is listening on, published at `published`
-/// (the box's own address) at the port the process listens on,
-/// both sides the same number, exactly as a declaration's mapping publishes
-/// its external port. Returns the [`ExposedMapping`] that identifies the
-/// forward, for [`unexpose_mapping`] when the listener closes.
+/// Exposes one port a process in the box listens on, published at `published` at the
+/// same port number on both sides. Returns the [`ExposedMapping`] for
+/// [`unexpose_mapping`] when the listener closes.
 ///
-/// The single mapping of the listener watcher, not [`apply_ingress`]: a
-/// declaration's forwards are bound once at publish and held until the box
-/// stops, while these come and go with the processes inside the
-/// box, one at a time, and only after the shared verdict
-/// permitted the port. The forward is bound *before* the caller admits the
-/// port at the box's gate — the same order the declaration's apply holds —
-/// so there is no window in which the gate admits a port nothing answers.
+/// Unlike [`apply_ingress`], these forwards come and go with processes in the box, one
+/// at a time, and bind only after the shared verdict permitted the port. The forward
+/// binds before the caller admits the port at the box's gate, so the gate never admits
+/// a port nothing answers.
 ///
 /// # Errors
 ///
-/// The expose error, for the caller to say and decide about: the caller
-/// keeps the port unadmitted, says the failure once per streak, and retries
-/// on the per-port backoff its refusals have earned.
+/// The expose error. The caller keeps the port unadmitted, says the failure once per
+/// streak, and retries on the port's backoff.
 pub async fn expose_mapping(
     control: &ControlChannel,
     published: Ipv4Addr,
@@ -1049,16 +849,13 @@ pub async fn expose_mapping(
         })
 }
 
-/// How many accepted connections the switch closed when it unexposed a
-/// forward: the `closed` field of the patched switch's `/unexpose` reply
-/// (`vendor/gvproxy/patches/`). `None` when the reply carries no count — an
-/// unpatched switch, or a channel that relays no body — so the log says
-/// unknown rather than zero.
+/// How many accepted connections the switch closed when it unexposed a forward, from
+/// the `closed` field of its reply. `None` when the reply carries no count, as with an
+/// unpatched switch, so the log says unknown rather than zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClosedConnections(pub Option<u64>);
 
 impl ClosedConnections {
-    /// The count in an `/unexpose` reply body, `{"closed":<n>}`.
     fn from_reply(body: &[u8]) -> Self {
         #[derive(serde::Deserialize)]
         struct Reply {
@@ -1086,10 +883,9 @@ impl fmt::Display for ClosedConnections {
     }
 }
 
-/// Asks the switch to unexpose the forward at `req.local`. The switch closes
-/// the forward's listener and then every connection that forward accepted
-/// and still holds. A forward at another `local` to the same in-box port is
-/// a separate forward on the switch, so it keeps its own connections.
+/// Unexposes the forward at `req.local`. The switch closes its listener and then every
+/// connection it accepted. A forward at another `local` to the same in-box port keeps
+/// its own connections.
 async fn unexpose_closing(
     control: &ControlChannel,
     req: &UnexposeRequest,
@@ -1104,29 +900,20 @@ async fn unexpose_closing(
     .map(|body| ClosedConnections::from_reply(&body))
 }
 
-/// Unexposes one mapping [`expose_mapping`] bound, and returns the count of
-/// accepted connections the switch reports it closed. NET-017's withdraw of
-/// a listener that has since closed comes here, so the box's address stops
-/// answering at the port. A move, a revoke and a teardown come here too, so
-/// this logs nothing: each caller logs its own line, with the count, and
-/// only the withdrawal's line ([`log_withdrawal`]) says a port was withdrawn.
+/// Unexposes one mapping [`expose_mapping`] bound and returns the count of connections
+/// the switch closed. It logs nothing, because each caller logs its own line with the
+/// count, and only [`log_withdrawal`] says a port was withdrawn.
 ///
-/// The caller refuses the port at the box's gate *first* — the
-/// order [`PortForwarder::revoke`] holds for a declared forward — so no new
-/// connection crosses the gap between a listener already gone and a gate
-/// that still admits the port. A declared port's forward never comes down
-/// this path: it is not the watcher's (NET-081's sub-requirement — a
-/// withdrawal applies only to the runtime-published set), and nothing a
-/// process closing a listener does can withdraw what the declaration holds.
+/// The caller refuses the port at the box's gate first, as [`PortForwarder::revoke`]
+/// does, so no new connection arrives for a listener that is already gone. A declared
+/// port's forward never comes down here, because a withdrawal applies only to the
+/// runtime-published set.
 ///
 /// # Errors
 ///
-/// The unexpose error, for the caller to say and decide about: a forward
-/// that fails to come down still stands at its `local`, so the caller keeps
-/// it in its published set — retrying the unexpose on every poll the box
-/// still runs and through the passes the stop that ends the watcher makes,
-/// and re-admitting the port if its listener returns before they run —
-/// never leaving it standing unowned for the switch's lifetime.
+/// The unexpose error. A forward that fails to come down still stands at its `local`,
+/// so the caller keeps it in its published set and retries rather than leave it
+/// standing unowned.
 pub async fn unexpose_mapping(
     control: &ControlChannel,
     mapping: &ExposedMapping,
@@ -1138,11 +925,8 @@ pub async fn unexpose_mapping(
     unexpose_closing(control, &req).await
 }
 
-/// NET-017's one line per withdrawal: a published port's listener closed and
-/// its forward came down. The box is the caller's span: the listen watcher
-/// runs inside one that names it. The line claims closed connections only
-/// when the switch reported a count. An unpatched switch reports none, so
-/// the line then says the count is not known.
+/// Logs one line for a withdrawn port whose listener closed. It claims closed
+/// connections only when the switch reported a count.
 pub fn log_withdrawal(mapping: &ExposedMapping, closed: ClosedConnections) {
     let (host, port) = mapping.host_port().unwrap_or(("", 0));
     if closed.0.is_some() {
@@ -1165,82 +949,56 @@ pub fn log_withdrawal(mapping: &ExposedMapping, closed: ClosedConnections) {
     }
 }
 
-/// Why a runtime port-publish request was refused **before** the switch was
-/// asked anything: the typed error NET-044's deny arm answers with, rather
-/// than a bare message, so a caller can tell "this box denies dynamic
-/// ingress" from "that port is out of range" without parsing prose.
+/// Why a runtime port-publish request was refused before the switch was asked anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExposeRefusal {
-    /// The box's `dynamic_ingress` is unset or `deny` — the deny-all default
-    /// an absent declaration means.
+    /// `dynamic_ingress` is unset or `deny`.
     DeniedByPolicy,
-    /// `dynamic_ingress` is `ask`: the attached human decides, and
-    /// with nobody attached — or until that prompt path exists — the request
-    /// fails closed rather than publishing unasked.
+    /// `dynamic_ingress` is `ask` with nobody attached to answer, so the request fails closed.
     AskNeedsAnswer,
-    /// `dynamic_ingress` is `ask` and the attached human answered no — or
-    /// keyed a cancel, which means the same: the box's own deny
-    /// answer, now in the human's hand. The log and the audit record say it
-    /// with the deny's words; the caller's line says who declined.
+    /// `dynamic_ingress` is `ask` and the attached human answered no or cancelled.
     DeniedByHuman,
-    /// `dynamic_ingress` is `ask` and the VM host's attached client could
-    /// not show the dialog — no terminal to draw it on — so the ask ended
-    /// in the deny an unanswerable dialog defaults to.
+    /// `dynamic_ingress` is `ask` and the VM host's attached client had no terminal to show the
+    /// dialog.
     AskNoTerminal,
-    /// `dynamic_ingress` allows, but the box declares no
-    /// `dynamic_allowed_range`: no port was opted in.
+    /// `dynamic_ingress` allows, but the box declares no `dynamic_allowed_range`.
     NoDynamicRange,
     /// The requested port lies outside the declared `dynamic_allowed_range`.
     OutOfRange { requested: u16, range: (u16, u16) },
-    /// The box holds no address the hostname registry published for it, so
-    /// there is nowhere to bind. A capability gap: waiting does not fix it.
+    /// The box has no address the hostname registry published for it, so there is nowhere to bind.
     NoPublishedAddress,
-    /// The box has a published address but no running PTask attached to the
-    /// switch — no lease reported yet, or the spawn that held one has ended —
-    /// so there is nothing to forward to until the box is started.
+    /// The box has a published address but no running PTask attached to the switch, so
+    /// there is nothing to forward to.
     NotAttached,
-    /// No box is running behind the session: it was stopped, and its record
-    /// still reads `active` — but the publish has nothing to deliver to, and a
-    /// forward bound for the lease it would name would answer for nothing.
-    /// Starting the box again is what fixes it.
+    /// No box is running behind the session, whose record still reads `active`. Starting the box
+    /// fixes it.
     NotRunning,
-    /// The port is held already by this box's other runtime surface — the
-    /// reservation or publication that holds it, whichever surface that
-    /// is, named by the owner the loser is refused with. While `pending`
-    /// is true the hold is a reservation whose publish has not landed
-    /// yet: the port is on its way to being published, not there yet.
+    /// The port is already held by this box's reservation or publication, named by
+    /// `owner`. While `pending` is true the hold is a reservation whose publish has not
+    /// landed yet.
     AlreadyPublished {
         port: u16,
         owner: super::listeners::PublicationOwner,
         pending: bool,
     },
-    /// The port is published already for this box by its own listening
-    /// process: the publication stands, its gate admits the port,
-    /// and it is listed at `local`. The request's goal is met, not refused,
-    /// so the in-box caller hears this as a plain message and exits 0. The
-    /// request publishes nothing of its own: the publication stays the
-    /// listener's, and it is withdrawn when the listener closes.
+    /// The port is already published for this box by its own listening process, and is
+    /// listed at `local`. The goal is met, so the in-box caller hears a plain message and
+    /// exits 0. The publication stays the listener's and is withdrawn when the listener
+    /// closes.
     ListenPublished { port: u16, local: SocketAddr },
-    /// The box shares the host's network (`host_ip`), so the port already
-    /// answers on the host and there is nothing to publish. The request's
-    /// goal is met, not refused, so the in-box caller hears this as a plain
-    /// message and exits 0. `host_loopback` says whether the host's own
-    /// loopback is one of the places it answers: true on a native host, and
-    /// false on a VM-backed one, where the loopback the box shares is the
-    /// guest's and the name is the only host-reachable answer.
+    /// The box shares the host's network (`host_ip`), so the port already answers on the
+    /// host. The goal is met, so the in-box caller hears a plain message and exits 0.
+    /// `host_loopback` is true on a native host and false on a VM-backed one, where the
+    /// loopback the box shares is the guest's.
     NeedsNoExposing { port: u16, host_loopback: bool },
 }
 
 impl ExposeRefusal {
-    /// The line the in-box `min net expose` prints for this refusal: the
-    /// verdict and, where a way forward exists, the way forward, named with
-    /// the box's current host-side name and the port the request asked for,
-    /// so a detached agent reading it has its next command. `network` is the
-    /// box's mode: a `--network none` box carries no dynamic ingress at all,
-    /// so re-activating with it is no way forward there, and the host-side
-    /// forward — which dials inside the box's own namespace — is the one
-    /// offered. The verdict alone (`Display`) is what the log line and the
-    /// audit record carry.
+    /// The line the in-box `min net expose` prints for this refusal: the verdict and,
+    /// where one exists, a way forward naming the box and port. `network` matters because
+    /// a `--network none` box has no dynamic ingress, so the host-side forward is offered
+    /// instead of re-activating. `Display` is the verdict alone, which the log and audit
+    /// record carry.
     #[must_use]
     pub fn for_caller(&self, box_name: &str, network: boxes::NetworkMode, port: u16) -> String {
         let forward = format!("min net forward {box_name} <local>:{port}");
@@ -1250,8 +1008,6 @@ impl ExposeRefusal {
                     "{self}: a --network none box has no address to publish at. Forward it \
                      from the host instead: {forward}"
                 ),
-                // `NetworkMode` is non-exhaustive; every other mode gets the
-                // own-address advice.
                 _ => format!(
                     "{self}. Re-activate with --network own_ip and --dynamic-ingress allow \
                      --dynamic-range <lo>-<hi> (or --dynamic-ingress ask) to allow it, or \
@@ -1281,11 +1037,8 @@ impl ExposeRefusal {
                 host_loopback: false,
                 ..
             } => format!("{self}, so it already answers at {box_name}.min.internal:{port}"),
-            // The same words for an allow-stance and an ask-stance box: the
-            // range refused the port before any prompt.
+            // The same words for allow and ask boxes: the range refused the port before any prompt.
             Self::OutOfRange { .. } => format!("{self}. Nothing was published."),
-            // The listener's publication is the one standing, so the
-            // caller hears how long it lasts: it is not the request's own.
             Self::ListenPublished { .. } => {
                 format!("{self}. It is unpublished when that process stops listening on it.")
             }
@@ -1297,10 +1050,8 @@ impl ExposeRefusal {
 impl fmt::Display for ExposeRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // One verdict for the three denies: the policy's, the human's
-            // and the one an unshowable dialog defaults to. The log and the
-            // audit record pin these words; the caller's line tells them
-            // apart.
+            // One verdict for all three denies. The log and audit record pin these words, and
+            // the caller's line tells them apart.
             Self::DeniedByPolicy | Self::DeniedByHuman | Self::AskNoTerminal => {
                 write!(f, "dynamic ingress is denied for this box")
             }
@@ -1358,32 +1109,21 @@ impl fmt::Display for ExposeRefusal {
     }
 }
 
-/// Why one runtime port-publish request ended without a publish — the answer
-/// the session actor hands its caller, which is what the box's own
-/// `min net expose` prints.
+/// Why one runtime port-publish request ended without a publish, as the box's own `min net expose`
+/// prints it.
 #[derive(Debug)]
 pub enum ExposeFailure {
-    /// The box's `dynamic_ingress` decision refused the port: the switch was
-    /// asked nothing, so nothing partial is left behind.
+    /// The `dynamic_ingress` decision refused the port, so the switch was asked nothing.
     Refused(ExposeRefusal),
-    /// The publish could not be made — the switch refused the bind or never
-    /// answered. One mapping is one request, so a bind that failed bound
-    /// nothing and asked nothing further.
+    /// The switch refused the bind or never answered. Nothing was bound.
     Publish { port: u16, source: io::Error },
-    /// The box's own record could not be read to decide the request, so its
-    /// name, its policy and its addresses are all unknown. Refused rather
-    /// than guessed at: the switch was asked nothing, and nothing was bound.
-    /// Its own arm — not `Publish` — because a caller that knows
-    /// the box's name without the record (the env channel, from the
-    /// environment's own name) is the one that can still say whose request
-    /// this was in the one line the request owes the log.
+    /// The box's record could not be read, so its name, policy and addresses are unknown.
+    /// Nothing was asked or bound. It is not `Publish`, so a caller that knows the box's
+    /// name without the record can still say whose request this was in the log.
     RecordUnreadable { port: u16, source: io::Error },
-    /// The session actor dropped the request's reply channel before
-    /// answering — the box is stopping or stopped, so nobody is home to
-    /// decide it. The switch was asked nothing and nothing was bound. Its
-    /// own arm — not `Publish` — because the actor never reached the bind:
-    /// a real `ENOTCONN` out of a bind the actor *did* attempt stays a
-    /// `Publish`, and conflating the two would log one request twice.
+    /// The session actor dropped the reply channel because the box is stopping or stopped.
+    /// It is not `Publish`: the actor never reached the bind, and an `ENOTCONN` from a bind
+    /// it did attempt stays `Publish`. Conflating them would log one request twice.
     ActorGone { port: u16 },
 }
 
@@ -1411,18 +1151,13 @@ impl fmt::Display for ExposeFailure {
     }
 }
 
-/// Decides one runtime port-publish request against the box's
-/// `dynamic_ingress` setting: `ingress` is the box's declared
-/// ingress half, `None` the deny-all default an absent declaration means.
-/// `Ok(DynamicIngress::Allow)` when the box allows the port; the typed
-/// refusal saying why not otherwise.
+/// Decides one runtime port-publish request against the box's `dynamic_ingress`
+/// setting. `ingress` is the declared ingress half, `None` the deny-all default.
+/// Returns `Allow`, or the typed refusal saying why not.
 ///
-/// The stance and the range are [`IngressRules::dynamic_verdict`]'s to
-/// derive — the one derivation this decision and the listen watcher's
-/// verdict share, so the two runtime ingress surfaces cannot part ways on a
-/// port — and this is the half that renders each fact as the refusal the
-/// box's `min net expose` prints. An `ask` box's range is checked here too,
-/// so a port outside it is refused without a prompt.
+/// [`IngressRules::dynamic_verdict`] derives the stance and range, shared with the
+/// listen watcher so the two runtime ingress surfaces agree on a port. An `ask` box's
+/// range is checked here too, so a port outside it is refused without a prompt.
 pub fn dynamic_ingress_decision(
     ingress: Option<&IngressPolicy>,
     port: u16,
@@ -1430,8 +1165,8 @@ pub fn dynamic_ingress_decision(
     match IngressRules::from_policy(ingress).dynamic_verdict(port) {
         DynamicPortVerdict::Allow => Ok(boxes::DynamicIngress::Allow),
         DynamicPortVerdict::Deny => Err(ExposeRefusal::DeniedByPolicy),
-        // An `ask` box with a range refuses a port outside it here, before
-        // any prompt is routed: no answer could publish it.
+        // An `ask` box refuses a port outside its range before any prompt, because no answer could
+        // publish it.
         DynamicPortVerdict::Ask => match ingress.and_then(|i| i.dynamic_allowed_range) {
             Some(range) if port < range.0 || port > range.1 => Err(ExposeRefusal::OutOfRange {
                 requested: port,
@@ -1447,19 +1182,13 @@ pub fn dynamic_ingress_decision(
     }
 }
 
-/// Publishes one port a process inside the box asked for at runtime:
-/// the box's own port number, at the address its
-/// registration handed it, forwarded to its own switch address — the same
-/// request shape a declared mapping takes ([`expose_request`]). The caller
-/// decides the request with [`dynamic_ingress_decision`] first; this is the
-/// publish half only.
+/// Publishes one port a process in the box asked for at runtime, at the same port
+/// number on both sides, with the request shape of a declared mapping
+/// ([`expose_request`]). The caller runs [`dynamic_ingress_decision`] first, so this is
+/// the publish half only.
 ///
-/// One mapping is one expose request, so the guarantee [`apply_ingress`]
-/// buys with a rollback is structural here: a request that fails binds
-/// nothing, and there is no earlier forward to roll back — the rejected
-/// request leaves no partial mapping. The bind's failure says its
-/// own line, naming the port and the `local` it tried, the way the declared
-/// binds' failures do.
+/// A failed request binds nothing, so unlike [`apply_ingress`] there is nothing to
+/// roll back.
 ///
 /// # Errors
 ///
@@ -1498,61 +1227,41 @@ pub async fn expose_dynamic(
     }
 }
 
-/// NET-123's bind probe, conducted through the forwarder that will publish:
-/// the same whole-range walk as the local bind probe in `switch::loopback`,
-/// one [`ExposeRequest`] per address of the reserved local range, each
-/// released by its unexpose the moment it answers, classified exactly as the
-/// local probe classifies its binds — every address bound reads the range
-/// present; the first refusal names the first missing alias; anything that
-/// is not a bind — a refused request, a stall, an unreachable control
-/// channel — reads absent, never present. The first failure's kind tells
-/// the two apart: `AddrNotAvailable` is a refusal the forwarder answered,
-/// and any other kind is a fault of the channel. The session-start walk
-/// keeps a present verdict over a fault (`RangeWalk` in `box_manager`).
+/// Probes the reserved local range through the forwarder: one [`ExposeRequest`] per
+/// address, each released by its unexpose, classified as the local probe in
+/// `switch::loopback` classifies its binds. Every address bound reads present, the
+/// first refusal names the first missing alias, and anything that is not a bind (a
+/// refused request, a stall, an unreachable channel) reads absent. The first failure's
+/// kind tells them apart: `AddrNotAvailable` is a refusal the forwarder answered, any
+/// other kind is a fault of the channel.
 ///
-/// Why a second probe beside the local one: an own-address box's declared
-/// ports are bound by the **forwarder**, not by the daemon. On a native host
-/// the daemon spawns that forwarder itself, so its own loopback is the
-/// publish surface and the local probe is the honest one. On a microVM host
-/// the forwarder is the host gvproxy `minvmd` owns, so the publish surface is
-/// the *host's* loopback — a machine the daemon inside the guest cannot see,
-/// and whose verdict its own `lo` would lie about, since a Linux guest
-/// carries the whole `127/8` regardless of what the host carries. The only
-/// thing that can measure a bind there is the bind itself, so the probe rides
-/// the same control channel the publishes ride and asks the forwarder to do
-/// the binding.
+/// The forwarder binds an own-address box's declared ports. On a VM-backed host that is
+/// the host's gvproxy, so the publish surface is the host's loopback, which the guest
+/// cannot see. A Linux guest carries all of `127/8` whatever the host carries, so only
+/// a bind through the forwarder measures it.
 ///
-/// Side-effect-free in the same sense the local probe is: every round ends
-/// with the unexpose that releases it, and the probe accepts no connection,
-/// so its `remote` — never dialed — is a placeholder. Only the host's
-/// loopback is asked anything, and only whether an address binds.
+/// The probe accepts no connection, so its `remote` is a placeholder.
 pub(crate) async fn probe_publish_surface(
     control: &ControlChannel,
 ) -> ::switch::loopback::RangeProbe {
     probe_publish_surface_within(control, RANGE_PROBE_BUDGET, RANGE_PROBE_REQUEST_BUDGET).await
 }
 
-/// [`probe_publish_surface`] with the walk's two budgets injected, so the
-/// overrun arm and the stalled-round arm are testable at numbers a test can
-/// afford: `budget` bounds the whole walk, `request` one request/response
-/// round of it.
+/// [`probe_publish_surface`] with the budgets given: `budget` bounds the whole walk and `request`
+/// one round.
 async fn probe_publish_surface_within(
     control: &ControlChannel,
     budget: Duration,
     request: Duration,
 ) -> ::switch::loopback::RangeProbe {
-    // One walk at a time in this process. The daemon-start walk and each
-    // session-start walk ask the same forwarder to bind the same probe port,
-    // so a second walk that overlapped the first would read the first's
-    // bind as a refusal. The wait is outside the budget: a session-start
-    // walk queued behind the daemon-start one still gets its whole walk.
+    // One walk at a time in this process: two walks ask the same forwarder to bind the
+    // same probe port, and an overlap would read the other's bind as a refusal. The wait
+    // is outside the budget.
     let mut turn = RANGE_WALK_TURN.lock().await;
-    // The addresses at which an earlier walk on this channel may have left
-    // its own probe forward bound: an unexpose that failed, or a budget that
-    // expired between a round's expose and its unexpose. The forwarder
-    // answers `already running` from its own forward table, so a leftover
-    // probe forward would read as a held address, and so as bound, on every
-    // later walk, even after the host lost the address.
+    // The addresses where an earlier walk on this channel may have left its probe forward
+    // bound, through a failed unexpose or a budget cut between a round's expose and
+    // unexpose. The forwarder answers `already running` for such a forward, so it would
+    // read as a held address, and so as bound, on every later walk.
     let held = turn.entry(format!("{control:?}")).or_default();
     let mut probe = ::switch::loopback::RangeProbe::failed_to_run();
     let hosts: Vec<Ipv4Addr> = ::switch::loopback::range_hosts().collect();
@@ -1564,17 +1273,14 @@ async fn probe_publish_surface_within(
                 remote: ::switch::loopback::RANGE_PROBE_REMOTE.to_string(),
                 protocol: "tcp".to_string(),
             };
-            // Marked before the expose, so a budget cut inside this round
-            // leaves the address marked for the next walk to release.
+            // Marked before the expose, so a budget cut in this round leaves the address marked for
+            // the next walk.
             let leftover = !held.insert(*address);
             let mut answer =
                 post_json_within(control, "/services/forwarder/expose", &expose, request).await;
-            // The VM host's egress gate admits one probe round at a time, and
-            // another one is still bound there: a contention, not an
-            // answer about this address. The round waits it out and asks
-            // again. Contention that outlasts the walk's budget ends the walk
-            // inconclusive, never absent, so it cannot replace a present
-            // verdict.
+            // The VM host's egress gate admits one probe round at a time and another is still
+            // bound there: contention, not an answer about this address. Wait and ask again.
+            // Contention that outlasts the budget ends the walk inconclusive, never absent.
             while answer
                 .as_ref()
                 .is_err_and(|error| error.kind() == io::ErrorKind::ResourceBusy)
@@ -1589,9 +1295,8 @@ async fn probe_publish_surface_within(
                     .as_ref()
                     .is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse)
             {
-                // The holder can be this walk's own earlier probe forward.
-                // Release it and ask again, so the round reads the host and
-                // not the leftover. Only a probe round binds this port at a
+                // The holder can be this walk's own earlier probe forward. Release it and ask
+                // again, so the round reads the host. Only a probe round binds this port at a
                 // marked address, so the release takes no box's forward.
                 match release_range_probe(control, &expose.local, request).await {
                     Ok(()) => {
@@ -1608,8 +1313,7 @@ async fn probe_publish_surface_within(
                         .await;
                     }
                     Err(error) => {
-                        // The leftover stays, so this round cannot vouch for
-                        // the address. Read it as the release's own failure.
+                        // The leftover stays, so this round cannot vouch for the address.
                         probe.first_failure.get_or_insert((*address, error.kind()));
                         tracing::warn!(
                             local = %expose.local,
@@ -1628,11 +1332,9 @@ async fn probe_publish_surface_within(
                             held.remove(address);
                         }
                         Err(error) => {
-                            // Best-effort, like teardown's: a probe round left
-                            // bound holds one obscure port at one address, while
-                            // a walk that stopped here would leave the range
-                            // unread — the worse leak by far. The address stays
-                            // marked, so the next walk releases it first.
+                            // Best-effort: a probe round left bound holds one obscure port at one
+                            // address, while stopping the walk would leave the range unread. The
+                            // address stays marked, so the next walk releases it first.
                             tracing::warn!(
                                 local = %expose.local,
                                 error = %error,
@@ -1642,12 +1344,9 @@ async fn probe_publish_surface_within(
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-                    // Something else already holds the probe port at this
-                    // address: a box's forward or a host_ip mirror on the same
-                    // port. The bind reached the address, so the address
-                    // exists and counts as bound. Nothing of the
-                    // probe's is bound, so no unexpose runs: one would tear
-                    // down the holder's forward.
+                    // Something else holds the probe port here, a box's forward or a host_ip
+                    // mirror. The bind reached the address, so it counts as bound. No unexpose
+                    // runs, because it would tear down the holder's forward.
                     held.remove(address);
                     probe.bound += 1;
                     tracing::debug!(
@@ -1657,15 +1356,12 @@ async fn probe_publish_surface_within(
                     );
                 }
                 Err(error) => {
-                    // A refusal the forwarder answered is recorded as the
-                    // bind refusal the local probe records, `AddrNotAvailable`:
-                    // the host said this address does not bind. Every other
-                    // error keeps its own kind (a timeout, a missing socket,
-                    // a malformed reply), so a session-start walk can tell a
-                    // fault of the channel from an answer about the range.
+                    // A refusal the forwarder answered is recorded as `AddrNotAvailable`, as the
+                    // local probe records a refused bind. Other errors keep their kind (timeout,
+                    // missing socket, malformed reply), so a session-start walk can tell a channel
+                    // fault from an answer about the range.
                     let refused = is_forwarder_refusal(&error);
                     if refused {
-                        // A refused bind holds nothing at the address.
                         held.remove(address);
                     }
                     let kind = if refused {
@@ -1675,12 +1371,9 @@ async fn probe_publish_surface_within(
                     };
                     probe.first_failure.get_or_insert((*address, kind));
                     if error.kind() == io::ErrorKind::TimedOut {
-                        // A control channel that does not answer is not a
-                        // fact about the host's loopback at all, so the walk
-                        // stops rather than spend the rest of its budget
-                        // re-asking a dead one. The verdict is fixed either
-                        // way: this round never bound, and one missing
-                        // address is the whole range's answer.
+                        // A control channel that does not answer says nothing about the host's
+                        // loopback, so the walk stops rather than spend its budget re-asking. This
+                        // round never bound, and one missing address is the whole range's answer.
                         break;
                     }
                 }
@@ -1689,12 +1382,10 @@ async fn probe_publish_surface_within(
     })
     .await;
     if walk.is_err() && probe.probed < hosts.len() {
-        // The walk outran its budget mid-range: read it as the local probe
-        // reads a partial alias set, never as present. Widening the probed
-        // count to the whole range makes `present` demand every address it
-        // never reached, and the address whose round the budget expired
-        // inside is named as the record's first failure — where the vouching
-        // stopped.
+        // The walk outran its budget mid-range, so it reads as a partial alias set, never
+        // present. Widening `probed` to the whole range makes `present` demand every address
+        // it never reached, and the address whose round expired is named as the first
+        // failure.
         let stuck = hosts
             .get(probe.probed.saturating_sub(1))
             .copied()
@@ -1715,8 +1406,6 @@ async fn probe_publish_surface_within(
     probe
 }
 
-/// Releases the range probe's forward at `local` (`POST
-/// /services/forwarder/unexpose`), within the walk's round bound.
 async fn release_range_probe(
     control: &ControlChannel,
     local: &str,
@@ -1729,36 +1418,32 @@ async fn release_range_probe(
     post_json_within(control, "/services/forwarder/unexpose", &unexpose, request).await
 }
 
-/// A gvproxy DNS zone-add request body for `POST /services/dns/add`
-/// (gvproxy's `types.Zone`): registers `records` under the DNS zone `name`.
+/// A gvproxy DNS zone-add body for `POST /services/dns/add`.
 ///
-/// gvproxy merges on re-add with newest-first precedence and resolves to the
-/// first matching record, so re-registering a name with a new IP makes the
-/// newest win — how a rotated lease is picked up with no remove verb.
+/// gvproxy merges on re-add with the newest first and resolves to the first match, so
+/// re-registering a name with a new IP makes the newest win. That is how a rotated
+/// lease is picked up with no remove verb.
 #[derive(Debug, Serialize)]
 struct DnsZone {
     name: String,
     records: Vec<DnsRecord>,
 }
 
-/// A single `name → ip` answer within a [`DnsZone`].
 #[derive(Debug, Serialize)]
 struct DnsRecord {
     name: String,
     ip: String,
 }
 
-/// Registers the PTask's box name `<session_name>` — with the deprecated
-/// three-label form `<session_name>.<host_id>` beside it — in
-/// gvproxy's `min.internal.` DNS zone, pointing at its current switch lease
-/// (finding #3 / UC6).
+/// Registers the box name `<session_name>`, and the deprecated three-label
+/// `<session_name>.<host_id>`, in gvproxy's `min.internal.` DNS zone at the box's
+/// current switch lease.
 ///
-/// gvproxy's resolver is the switch gateway (`100.64.0.1`) that every own-IP
-/// sandbox's `resolv.conf` already targets, so this makes a PTask's
-/// `*.min.internal` hostname resolvable *from a peer session* — with no new
-/// resolver process and no `resolv.conf` change. The zone `Name` carries the
-/// trailing dot gvproxy matches DNS queries against; the record labels are
-/// lowercased (gvproxy matches labels case-sensitively).
+/// gvproxy's resolver is the switch gateway (`100.64.0.1`), which every own-IP
+/// sandbox's `resolv.conf` already targets, so peers resolve the name with no new
+/// resolver. The zone name carries the trailing dot gvproxy matches queries against,
+/// and the record labels are lowercased because gvproxy matches labels
+/// case-sensitively.
 ///
 /// # Errors
 ///
@@ -1777,12 +1462,8 @@ pub async fn register_dns_name(
     .await
 }
 
-/// Builds the `/services/dns/add` zone body for a PTask. Split out so the exact
-/// wire shape (trailing-dot zone, lowercased label, dotted-quad IP) is unit-testable
-/// without a live gvproxy. It carries both names the zone answers for: the
-/// two-label box name `<session>`, and the deprecated three-label
-/// form `<session>.<host-id>` beside it (answered for one release) —
-/// both pointing at the same lease.
+/// Builds the `/services/dns/add` body: the box name and the deprecated three-label form, both at
+/// the same lease.
 fn dns_add_body(host_id: &str, session_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
     DnsZone {
         name: format!("{}.", crate::net::dns::HOSTNAME_SUFFIX),
@@ -1799,15 +1480,10 @@ fn dns_add_body(host_id: &str, session_name: &str, lease_ip: Ipv4Addr) -> DnsZon
     }
 }
 
-/// `POST`s `body` as JSON to `path` on gvproxy's control socket over a fresh
-/// HTTP/1.1 keep-alive connection, succeeding on a 2xx status.
-///
-/// gvproxy's control socket speaks HTTP; the relay's `POST /connect` upgrade in
-/// [`switch`](super::switch) is the data-plane verb, while the forwarder verbs
-/// here are ordinary request/response. The exchange is framed by `Content-Length`
-/// (not read-to-EOF) with **no** `Connection: close`, so the server never closes
-/// the socket first — required for the response to survive the KVM vsock shuttle
-/// (see [`exchange`] and the request-builder comment below for the G-N8 detail).
+/// `POST`s `body` as JSON to `path` on gvproxy's control socket over a fresh HTTP/1.1
+/// keep-alive connection, succeeding on a 2xx status. The request has no
+/// `Connection: close`, so the server never closes first, which the response needs to
+/// survive the KVM vsock shuttle (see [`exchange`]).
 pub(crate) async fn post_json<T: Serialize>(
     control: &ControlChannel,
     path: &str,
@@ -1816,11 +1492,8 @@ pub(crate) async fn post_json<T: Serialize>(
     post_json_within(control, path, body, GVPROXY_CONTROL_TIMEOUT).await
 }
 
-/// [`post_json`] with the exchange's bound injected: the publish verbs run at
-/// [`GVPROXY_CONTROL_TIMEOUT`], while the range probe's walk runs at its own
-/// tighter [`RANGE_PROBE_REQUEST_BUDGET`] — one round per address of the range
-/// is not a launch-path request to a live box, and a channel that cannot answer
-/// one round in that bound is not a fact about the host's loopback either way.
+/// [`post_json`] with the bound given: publish verbs run at [`GVPROXY_CONTROL_TIMEOUT`]
+/// and the range probe at the tighter [`RANGE_PROBE_REQUEST_BUDGET`].
 pub(crate) async fn post_json_within<T: Serialize>(
     control: &ControlChannel,
     path: &str,
@@ -1832,9 +1505,7 @@ pub(crate) async fn post_json_within<T: Serialize>(
         .map(drop)
 }
 
-/// [`post_json_within`] that hands back the body of a 2xx reply, for a verb
-/// whose answer carries data: the patched switch's `/unexpose` says how many
-/// accepted connections it closed.
+/// [`post_json_within`] that returns the body of a 2xx reply, for a verb whose answer carries data.
 async fn post_json_reply_within<T: Serialize>(
     control: &ControlChannel,
     path: &str,
@@ -1843,14 +1514,11 @@ async fn post_json_reply_within<T: Serialize>(
 ) -> io::Result<Vec<u8>> {
     let body = serde_json_lenient::to_vec(body).map_err(io::Error::other)?;
     let mut request = Vec::with_capacity(128 + body.len());
-    // HTTP/1.1 keep-alive (no `Connection: close`): gvproxy must respond *without*
-    // closing the connection. On the KVM libkrun `add_vsock_port2(listen=false)`
-    // shuttle, a server-initiated close drops the still-buffered response bytes as
-    // it propagates to the guest (the guest reads an immediate EOF → 0 bytes →
-    // "the control connection closed before any answer came back", even though
-    // the forward *was* applied — G-N8). Keeping the connection open lets the
-    // response drain to the guest, which then reads exactly `Content-Length`
-    // bytes and closes from its side.
+    // No `Connection: close`. On the KVM libkrun `add_vsock_port2(listen=false)` shuttle a
+    // server-initiated close drops the response bytes still buffered, so the guest reads
+    // EOF with 0 bytes and fails with "the control connection closed before any answer
+    // came back" even though the forward was applied. With the connection held open the
+    // response drains, and the guest reads `Content-Length` bytes and closes itself.
     request.extend_from_slice(format!("POST {path} HTTP/1.1\r\n").as_bytes());
     request.extend_from_slice(b"Host: localhost\r\n");
     request.extend_from_slice(b"Content-Type: application/json\r\n");
@@ -1858,10 +1526,8 @@ async fn post_json_reply_within<T: Serialize>(
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(&body);
 
-    // Bound the whole exchange: a gvproxy that accepts the socket and then
-    // stalls must not hang the launch or teardown path indefinitely. The control
-    // socket is local (DM2) or the host gvproxy over vsock (DM1/3/4); both speak
-    // the same HTTP/1.0 request/response on a fresh connection.
+    // Bound the whole exchange: a gvproxy that accepts the socket and then stalls must not
+    // hang the launch or teardown path.
     let response = tokio::time::timeout(timeout, async {
         match control {
             ControlChannel::Unix(sock) => {
@@ -1886,18 +1552,16 @@ async fn post_json_reply_within<T: Serialize>(
         Ok(body_after_headers(&response).to_vec())
     } else {
         let said = String::from_utf8_lossy(body_after_headers(&response));
-        // A refusal that says the listener is already held, by another host
-        // process (the OS's bind text) or by a forward this forwarder already
-        // runs, carries `AddrInUse`: the address exists, and a caller that
-        // reads the kind (the range walk) can tell it from a missing one.
+        // A refusal that says the listener is already held, by another host process or by a
+        // forward this forwarder runs, is `AddrInUse`: the address exists, which a caller
+        // reading the kind (the range walk) tells apart from a missing one.
         let kind = if status == 500
             && (said.contains(ADDRESS_IN_USE_BODY) || said.contains(ALREADY_RUNNING_BODY))
         {
             io::ErrorKind::AddrInUse
         } else if status == RANGE_PROBE_CONTENTION_STATUS {
-            // The VM host's egress gate holds another range probe round and
-            // admits one at a time. gvproxy itself never answers 409,
-            // so this says nothing about the host's loopback: the walk waits
+            // The VM host's egress gate answers 409 while it holds another range probe round.
+            // gvproxy never does, so it says nothing about the host's loopback and the walk waits
             // it out.
             io::ErrorKind::ResourceBusy
         } else {
@@ -1910,10 +1574,8 @@ async fn post_json_reply_within<T: Serialize>(
     }
 }
 
-/// The error a control request carries when the forwarder answered with a
-/// non-2xx status: the forwarder was reached and said no. The range walk
-/// reads it apart from a fault of the channel itself (a timeout, a missing
-/// socket, a malformed reply), because only an answer is a fact about the
+/// The error for a non-2xx answer: the forwarder was reached and said no. The range
+/// walk tells it from a channel fault, because only an answer is a fact about the
 /// host's loopback.
 #[derive(Debug)]
 struct ForwarderRefusal(String);
@@ -1926,35 +1588,28 @@ impl std::fmt::Display for ForwarderRefusal {
 
 impl std::error::Error for ForwarderRefusal {}
 
-/// Whether `error` is a [`ForwarderRefusal`]: the forwarder answered the
-/// request and refused it.
 fn is_forwarder_refusal(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<ForwarderRefusal>())
 }
 
-/// Writes `request` to a freshly-connected control stream and reads the response
-/// framed by its `Content-Length`. Transport-agnostic so the unix (DM2) and vsock
-/// (DM1/3/4) control channels share one exchange.
+/// Writes `request` to a fresh control stream and reads the response framed by its
+/// `Content-Length`, for both the unix and the vsock channel.
 ///
-/// We must **not** read to EOF: the request is HTTP/1.1 keep-alive (see
-/// [`post_json`]), so gvproxy holds the connection open after responding and an
-/// EOF-terminated read would block until the [`GVPROXY_CONTROL_TIMEOUT`]. Instead
-/// we read the status line + headers, take `Content-Length` body bytes, and let
-/// the caller drop the stream (closing from the *guest* side). This avoids the
-/// server-initiated close that the KVM libkrun vsock splice mishandles by dropping
-/// the buffered response (G-N8). We deliberately do not `shutdown()` the write
-/// side for the same reason.
+/// It must not read to EOF, because gvproxy keeps the connection open after responding
+/// (see [`post_json`]) and the read would block until [`GVPROXY_CONTROL_TIMEOUT`]. The
+/// caller drops the stream, closing from the guest side. The write side is not
+/// `shutdown()` either, because that prompts a server close, and a server-initiated
+/// close loses the buffered response on the KVM libkrun vsock splice.
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     request: &[u8],
 ) -> io::Result<Vec<u8>> {
     stream.write_all(request).await?;
 
-    // Read incrementally until the header terminator is in hand, capping total
-    // buffered bytes: gvproxy's forwarder replies are tiny, so a stream that never
-    // completes its headers within the bound is misbehaving.
+    // Cap the buffered bytes: forwarder replies are tiny, so a stream that never completes
+    // its headers within the bound is misbehaving.
     let mut response = Vec::with_capacity(256);
     let mut buf = [0u8; 512];
     let header_end = loop {
@@ -1968,23 +1623,20 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let n = stream.read(&mut buf).await?;
         if n == 0 {
-            // EOF before any byte of an answer: the far end closed without
-            // answering. On a VM host that is also how the host's egress
-            // gate refuses a request it does not admit.
+            // EOF before any byte: the far end closed without answering, which is also how a VM
+            // host's egress gate refuses a request it does not admit.
             if response.is_empty() {
                 return Err(io::Error::other(
                     "the control connection closed before any answer came back",
                 ));
             }
-            // EOF after part of the head: the caller reads what came and
-            // names the malformed status line or headers.
+            // EOF after part of the head: the caller names the malformed status line or headers.
             return Ok(response);
         }
         response.extend_from_slice(&buf[..n]);
     };
 
-    // Body length from `Content-Length` (0 if absent). Read until the body is
-    // fully buffered, so we never depend on a server close to signal completion.
+    // Read until the body is fully buffered, so completion never depends on a server close.
     let want = content_length(&response[..header_end]).unwrap_or(0);
     let body_have = response.len() - header_end;
     let mut remaining = want.saturating_sub(body_have);
@@ -2002,8 +1654,6 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(response)
 }
 
-/// Parses the numeric status code from an HTTP response's status line
-/// (`HTTP/1.x <code> <reason>`).
 fn parse_status_code(response: &[u8]) -> io::Result<u16> {
     let line_end = response
         .iter()
@@ -2017,8 +1667,6 @@ fn parse_status_code(response: &[u8]) -> io::Result<u16> {
         .ok_or_else(|| io::Error::other(format!("malformed gvproxy status line: {line:?}")))
 }
 
-/// Index just past the `\r\n\r\n` header terminator, or `None` if the headers are
-/// not yet fully buffered.
 fn find_header_end(response: &[u8]) -> Option<usize> {
     response
         .windows(4)
@@ -2026,8 +1674,6 @@ fn find_header_end(response: &[u8]) -> Option<usize> {
         .map(|i| i + 4)
 }
 
-/// The `Content-Length` header value parsed from a response's header block, or
-/// `None` if the header is absent or unparseable (treated as a zero-length body).
 fn content_length(headers: &[u8]) -> Option<usize> {
     std::str::from_utf8(headers).ok()?.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -2038,8 +1684,7 @@ fn content_length(headers: &[u8]) -> Option<usize> {
     })
 }
 
-/// Returns the body bytes following the blank line that ends the headers, or the
-/// whole buffer if no header terminator is found (best-effort, for diagnostics).
+/// Returns the whole buffer when there is no header terminator.
 fn body_after_headers(response: &[u8]) -> &[u8] {
     response
         .windows(4)
@@ -2047,84 +1692,57 @@ fn body_after_headers(response: &[u8]) -> &[u8] {
         .map_or(response, |i| &response[i + 4..])
 }
 
-/// Upper bound on a single gvproxy control request (expose/unexpose). The
-/// control socket can accept the connection and then stall or never close;
-/// without a bound, teardown's `remove_ingress` would block forever before the
-/// switch `detach`, leaving the PTask attached and its forwards present.
+/// Upper bound on a single gvproxy control request. A socket that accepts and then
+/// stalls would otherwise block teardown's `remove_ingress` before the switch
+/// `detach`, leaving the PTask attached with its forwards present.
 const GVPROXY_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Upper bound on bytes buffered from a single gvproxy control response. The
-/// forwarder's replies are a status line plus a tiny body, so 64 KiB is far
-/// above any legitimate response while capping memory if a misbehaving socket
-/// streams without closing inside the [`GVPROXY_CONTROL_TIMEOUT`] window.
+/// Upper bound on bytes buffered from one control response. Replies are a status line
+/// and a tiny body, so 64 KiB is far above any legitimate one.
 const MAX_CONTROL_RESPONSE: u64 = 64 * 1024;
 
-/// The port the forwarder-conducted range probe binds each address of the
-/// reserved local range at while asking the host whether the range is
-/// publishable: fixed and deliberately obscure, so no box's
-/// declaration is likely to name it, and released by the unexpose that ends
-/// each probe round before the next address takes it. Exactly one daemon
-/// probes a given forwarder — the one that publishes through it, and a host
-/// gvproxy has one of those (the second-daemon-on-a-host shape is native,
-/// where the local bind probe runs instead) — so no concurrent walk can
-/// collide on it. That daemon walks at its start and again at each session
-/// start, and [`RANGE_WALK_TURN`] runs those walks one at a time. A round
-/// that finds the port already held at an address (a box's forward or a
-/// host_ip mirror) counts that address as bound. The host-side egress gate
-/// of a VM-backed host admits each round by this port and
+/// The port the range probe binds at each address of the reserved local range. It is
+/// obscure so no box declares it, and each round's unexpose releases it before the
+/// next address takes it. One daemon probes a given forwarder, and [`RANGE_WALK_TURN`]
+/// runs its walks one at a time. A round that finds the port held at an address (a
+/// box's forward or a host_ip mirror) counts that address as bound. A VM-backed host's
+/// egress gate admits each round by this port and
 /// [`::switch::loopback::RANGE_PROBE_REMOTE`].
 const RANGE_PROBE_PORT: u16 = ::switch::loopback::RANGE_PROBE_PORT;
 
-/// The turn every forwarder-conducted range walk in this process takes
-/// before its first round, so the daemon-start walk and the session-start
-/// walks never bind [`RANGE_PROBE_PORT`] at the same time. It also keeps,
-/// per control channel, the addresses at which a walk may have left its own
-/// probe forward bound, so the next walk releases that forward before it
-/// reads the address.
+/// The turn each range walk in this process takes before its first round, so two walks
+/// never bind [`RANGE_PROBE_PORT`] at once. It also keeps, per control channel, the
+/// addresses where a walk may have left its probe forward bound.
 static RANGE_WALK_TURN: tokio::sync::Mutex<BTreeMap<String, BTreeSet<Ipv4Addr>>> =
     tokio::sync::Mutex::const_new(BTreeMap::new());
 
-/// Upper bound on the whole forwarder-conducted range walk — the backstop for
-/// the one pathology the per-request [`GVPROXY_CONTROL_TIMEOUT`] cannot
-/// price: a forwarder that keeps answering, but slowly, once per address
-/// across the range. A walk that outruns it is read exactly as it stopped:
-/// the addresses it never reached are the ones it cannot vouch for, so the
-/// range reads absent, the interim.
+/// Upper bound on the whole range walk, the backstop for a forwarder that answers each
+/// address slowly but within [`GVPROXY_CONTROL_TIMEOUT`]. The addresses a walk that
+/// outruns it never reached are ones it cannot vouch for, so the range reads absent.
 const RANGE_PROBE_BUDGET: Duration = Duration::from_secs(20);
 
-/// The status the VM host's egress gate answers a range probe round with
-/// while another round is still bound there. gvproxy itself never
-/// answers it.
+/// The status the VM host's egress gate answers a range probe round with while another
+/// round is still bound there. gvproxy never answers it.
 const RANGE_PROBE_CONTENTION_STATUS: u16 = 409;
 
-/// How long a contended range probe round waits before it asks again. The
-/// gate releases a round left bound within seconds, and the walk's whole
-/// budget bounds the waiting.
+/// How long a contended range probe round waits before it asks again. The gate
+/// releases a round left bound within seconds.
 const RANGE_PROBE_CONTENTION_WAIT: Duration = Duration::from_millis(250);
 
-/// Upper bound on **one** request/response round of the forwarder-conducted
-/// range walk — tighter than the [`GVPROXY_CONTROL_TIMEOUT`] the publish verbs
-/// run under, because the probe is a walk, two rounds per address of the range
-/// on one channel, and a round that does not answer inside this bound is a
-/// channel with no fact to give about the host's loopback: the walk stops there
-/// and the range reads absent, the interim. A forwarder that answers at all
-/// answers in milliseconds — a bind and its release — so the bound costs a live
-/// host nothing, while a stalled one is read for what it is a second rather
-/// than after the publish verbs' five.
+/// Upper bound on one round of the range walk, tighter than
+/// [`GVPROXY_CONTROL_TIMEOUT`] because the walk makes two rounds per address on one
+/// channel. A round that does not answer in time says nothing about the host's
+/// loopback, so the walk stops and the range reads absent. A live forwarder answers in
+/// milliseconds.
 const RANGE_PROBE_REQUEST_BUDGET: Duration = Duration::from_secs(1);
 
-/// Minimum gap between emitted policy-violation warnings: one minute, matching
-/// R2.2's "first drop per PTask per rule per minute" rate-limit window, so a
-/// flood of dropped frames cannot spam the log.
+/// Minimum gap between policy-violation warnings for one box and rule.
 const WARN_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Which direction a policy violation occurred in, for R2.7's `direction`
-/// structured field.
+/// Which direction a policy violation occurred in, logged as `direction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
-    /// Outbound traffic from the PTask (an egress-policy violation).
     Egress,
-    /// Inbound traffic to the PTask (an ingress-policy violation).
     Ingress,
 }
 
@@ -2137,38 +1755,28 @@ impl fmt::Display for Direction {
     }
 }
 
-/// The transport a policy-violating frame is logged under, for R2.7's `proto`
-/// structured field.
+/// The transport a policy-violating frame is logged under, as `proto`.
 ///
-/// Wider than [`IpProto`] because a dropped frame is not always an IP packet
-/// whose protocol number is one of the three a policy can name: IPv6 is
-/// dropped as a whole family with no single L4 protocol to name, a
-/// truncated or non-IP frame has no header to read one from, and a policy can
-/// be violated by a protocol Minimal does not model (any other IPv4 number).
+/// Wider than [`IpProto`] because a dropped frame need not be an IP packet naming one
+/// of the three protocols a policy can name: IPv6 is dropped as a family, a truncated
+/// or non-IP frame has no header to read, and a policy can be violated by a protocol
+/// Minimal does not model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Proto {
-    /// `IpProto::Tcp` — IPv4 protocol 6.
     Tcp,
-    /// `IpProto::Udp` — IPv4 protocol 17.
     Udp,
-    /// `IpProto::Icmp` — IPv4 protocol 1.
     Icmp,
     /// Any other IPv4 protocol number, logged as `ip-<number>`.
     Other(u8),
-    /// An IPv6 frame, dropped as a family before any L4 protocol is
-    /// read.
+    /// An IPv6 frame, dropped as a family before any L4 protocol is read.
     Ipv6,
-    /// Nothing to name: a frame with no IPv4 header to read a protocol from
-    /// (a truncated or non-IP frame), or a protocol Minimal does not model
-    /// under a name.
+    /// No protocol to name: a truncated or non-IP frame, or a protocol Minimal does not model.
     None,
 }
 
 impl Proto {
-    /// The transport Minimal's policies name, for a frame whose protocol is
-    /// one of the three declared ones. `IpProto` is `#[non_exhaustive]`, so a
-    /// variant a later sessions adds has no rendering here yet and logs as
-    /// `none` — the drop still names its rule.
+    /// The transport of one of the three declared protocols. `IpProto` is
+    /// `#[non_exhaustive]`, so a variant added later logs as `none` until it is rendered here.
     #[must_use]
     pub fn from_ipproto(proto: IpProto) -> Self {
         match proto {
@@ -2179,8 +1787,7 @@ impl Proto {
         }
     }
 
-    /// The transport of an IPv4 frame carrying protocol number `number`: the
-    /// three declared protocols by name, any other number by number.
+    /// The transport of an IPv4 frame carrying protocol `number`.
     #[must_use]
     pub fn from_ipv4_number(number: u8) -> Self {
         match number {
@@ -2205,27 +1812,18 @@ impl fmt::Display for Proto {
     }
 }
 
-/// Rate-limited emitter plumbing for policy-violation warnings (R2.7).
-///
-/// The rate limit is keyed by **box and rule** (NET-062: "first drop per
-/// PTask per rule per minute"): one box's flood never silences another box's
-/// single drop, and a box hitting several rules in the same minute is still
-/// heard once per rule. The relay's egress enforcement
-/// ([`switch`](super::switch)) and its ingress counterpart share one limiter
-/// per session gate, each under its own rule key — with the one exception
-/// that a DNS refusal adds the refused name to its key
-/// ([`warn_dns_refusal`](Self::warn_dns_refusal)), because its requirement
-/// is the name and the answer per refusal.
+/// Rate-limited emitter for policy-violation warnings, keyed by box and rule: one box's
+/// flood never silences another box's drop, and a box hitting several rules in a minute
+/// is heard once per rule. The relay's egress enforcement and its ingress counterpart
+/// share one limiter per session gate. A DNS refusal adds the refused name to its key
+/// ([`warn_dns_refusal`](Self::warn_dns_refusal)).
 #[derive(Debug, Default)]
 pub struct PolicyWarnLimiter {
     last: Mutex<HashMap<String, HashMap<String, Instant>>>,
 }
 
-/// Who a violation line is about: the box's switch address, the
-/// `session_id` the line and the rate limit are keyed on, and the box's own
-/// name when the gate has one (`None` for a gate built with none). The
-/// address means nothing once the box is gone, so a reader gets the name
-/// beside it.
+/// Who a violation line is about: the `session_id` the line and the rate limit are
+/// keyed on, and the box's name when the gate has one.
 #[derive(Debug, Clone, Copy)]
 pub struct Offender<'a> {
     pub session_id: &'a str,
@@ -2233,18 +1831,14 @@ pub struct Offender<'a> {
 }
 
 impl PolicyWarnLimiter {
-    /// A fresh limiter that has never emitted for any box or rule.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Whether enough time has elapsed since the last emission for `session_id`
-    /// under `rule` to warn again at `now`, recording `now` as that pair's last
-    /// emission when it returns `true`.
-    ///
-    /// Split from [`warn`](Self::warn) so the rate-limit decision is testable
-    /// without a real clock or a `tracing` subscriber.
+    /// Whether enough time has passed since the last emission for `session_id` under
+    /// `rule` to warn at `now`, recording `now` when it returns `true`. Split from
+    /// [`warn`](Self::warn) so the decision is testable without a clock or subscriber.
     #[must_use]
     pub fn should_warn_at(&self, session_id: &str, rule: &str, now: Instant) -> bool {
         let mut last = self.last.lock().expect("PolicyWarnLimiter mutex poisoned");
@@ -2263,16 +1857,11 @@ impl PolicyWarnLimiter {
         }
     }
 
-    /// Emits a rate-limited `tracing::warn!` for a policy violation, carrying
-    /// R2.7's required structured fields: the `session_id` and `box` the
-    /// [`Offender`] carries, the `direction` of
-    /// the offending traffic, the `remote_addr` it was to/from (rendered as
-    /// `none` when the frame had no IP destination to read, as for an IPv6 or
-    /// truncated drop), its `proto`, the `dst_port` the traffic targeted
-    /// (`None` when the drop is not about a port), and the `rule_matched`.
-    /// The port is a structured field only, never part of `rule_matched`: it
-    /// must not fragment the per-rule rate-limit key. Returns whether a warning
-    /// was emitted (vs. suppressed by the rate limit).
+    /// Emits a rate-limited `tracing::warn!` for a policy violation and returns whether it
+    /// was emitted rather than suppressed. `remote_addr` renders as `none` when the frame
+    /// had no IP destination, and `dst_port` is `None` when the drop is not about a port.
+    /// The port is a field only, never part of `rule_matched`, so it does not fragment the
+    /// rate-limit key.
     pub fn warn(
         &self,
         offender: Offender<'_>,
@@ -2304,18 +1893,13 @@ impl PolicyWarnLimiter {
         }
     }
 
-    /// Emits a rate-limited `tracing::warn!` for a DNS answer the rebinding
-    /// intersection refused (NET-067): an address a name the box's policy
-    /// allowed resolved into the box's `deny_subnets` or the infrastructure
-    /// deny set, and so is never admitted — the name and the answer, the two
-    /// things the spec requires the refusal to carry.
+    /// Emits a rate-limited `tracing::warn!` for a DNS answer the rebinding intersection
+    /// refused: an address an allowed name resolved to inside `deny_subnets` or the
+    /// infrastructure deny set.
     ///
-    /// Rate-limited per **box, name and rule**, not per box and rule like
-    /// [`warn`](Self::warn): the requirement is the name and the answer per
-    /// refusal, so a second refused name inside the interval is its own line
-    /// rather than silenced by the first's, while a burst of the *same*
-    /// name's refusals stays one line per rule. The limiter's key is built
-    /// from both, and the `rule_matched` field it logs is the rule alone.
+    /// Rate-limited per box, name and rule, unlike [`warn`](Self::warn), so a second
+    /// refused name inside the interval is its own line. The `rule_matched` field it logs
+    /// is the rule alone.
     pub fn warn_dns_refusal(
         &self,
         session_id: &str,
@@ -2345,11 +1929,6 @@ mod tests {
 
     #[test]
     fn dns_add_body_matches_gvproxy_zone_shape() {
-        // The zone Name carries a trailing dot (gvproxy matches DNS queries, which
-        // are trailing-dotted, against it); the record labels are lowercased
-        // (gvproxy matches labels case-sensitively); the IP is dotted-quad. Both
-        // the two-label box name and the deprecated three-label form are
-        // registered, pointing at the same lease.
         let body = dns_add_body("Local", "Web", Ipv4Addr::new(100, 64, 0, 5));
         let json = serde_json_lenient::to_string(&body).unwrap();
         assert_eq!(
@@ -2360,9 +1939,6 @@ mod tests {
 
     #[test]
     fn expose_request_maps_host_port_to_ptask_ip() {
-        // R2.3/R2.4-static: external_port forwards to the PTask's switch IP on
-        // internal_port; the local host is the box's own loopback address
-        // so only the host can connect.
         let mapping = PortMapping {
             external_port: 18080,
             internal_port: 80,
@@ -2382,8 +1958,6 @@ mod tests {
             internal_port: 53,
             proto: IpProto::Udp,
         };
-        // A box with no address of its own publishes on the node's shared
-        // one, still at its own port numbers (NET-123's interim, NET-129).
         let req = expose_request(&mapping, Ipv4Addr::LOCALHOST, Ipv4Addr::new(100, 64, 0, 7));
         let json = serde_json_lenient::to_string(&req).unwrap();
         assert!(json.contains("\"local\":\"127.0.0.1:5353\""), "got: {json}");
@@ -2395,24 +1969,18 @@ mod tests {
     fn refusals_name_the_way_forward_for_the_caller() {
         use boxes::NetworkMode;
 
-        // The in-box line carries the verdict and the next command, named
-        // with the host-side box name and the port asked for; the verdict
-        // alone is what the log and the audit record keep.
         assert_eq!(
             ExposeRefusal::DeniedByPolicy.for_caller("web", NetworkMode::OwnIp, 3001),
             "dynamic ingress is denied for this box. Re-activate with --network own_ip and \
              --dynamic-ingress allow --dynamic-range <lo>-<hi> (or --dynamic-ingress ask) \
              to allow it, or forward it from the host now: min net forward web <local>:3001"
         );
-        // A `--network none` box cannot carry dynamic ingress, so the only
-        // way forward is the host's forward, which dials inside the box.
         assert_eq!(
             ExposeRefusal::DeniedByPolicy.for_caller("web", NetworkMode::NoNet, 3001),
             "dynamic ingress is denied for this box: a --network none box has no address \
              to publish at. Forward it from the host instead: min net forward web \
              <local>:3001"
         );
-        // The three denies share the verdict and differ in the way forward.
         assert_eq!(
             ExposeRefusal::DeniedByHuman.to_string(),
             ExposeRefusal::DeniedByPolicy.to_string()
@@ -2439,8 +2007,6 @@ mod tests {
              terminal (min session attach web) and retry, or have the host forward it \
              (min net forward web <local>:3001)"
         );
-        // Natively the host's loopback answers too; on a VM-backed host the
-        // loopback the box shares is the guest's, so only the name is named.
         assert_eq!(
             ExposeRefusal::NeedsNoExposing {
                 port: 3001,
@@ -2459,10 +2025,6 @@ mod tests {
             "port 3001 needs no exposing: this box shares the host's network, so it \
              already answers at web.min.internal:3001"
         );
-        // The hold a port loses to is one watch in either of its two
-        // states: the publication it stands on, or the reservation still
-        // on its way there. Each state is its own verdict, and the in-box
-        // line names it the same way the log does.
         assert_eq!(
             ExposeRefusal::AlreadyPublished {
                 port: 3001,
@@ -2481,9 +2043,6 @@ mod tests {
             .for_caller("web", NetworkMode::OwnIp, 3001),
             "port 3001 is being published by this box (listen)"
         );
-        // A port the box's own listener published is the goal met: the
-        // line says where it answers, and that the publication is the
-        // listener's, which goes when the listener does.
         assert_eq!(
             ExposeRefusal::ListenPublished {
                 port: 3001,
@@ -2493,7 +2052,6 @@ mod tests {
             "port 3001 is published already at 127.0.64.9:3001, because a process in this \
              box is listening on it. It is unpublished when that process stops listening on it."
         );
-        // A refusal with no way forward beyond its own words is its verdict.
         assert_eq!(
             ExposeRefusal::NoDynamicRange.for_caller("web", NetworkMode::OwnIp, 3001),
             ExposeRefusal::NoDynamicRange.to_string()
@@ -2502,9 +2060,6 @@ mod tests {
 
     #[test]
     fn dynamic_ingress_decision_denies_the_absent_and_explicit_deny() {
-        // NET-043: the setting decides, and an absent declaration is the
-        // deny-all default — the two shapes a request from inside a bare box
-        // meets.
         let allow = IngressPolicy {
             dynamic_ingress: Some(boxes::DynamicIngress::Allow),
             dynamic_allowed_range: Some((3000, 3999)),
@@ -2532,11 +2087,7 @@ mod tests {
 
     #[test]
     fn absent_dynamic_ingress_is_deny() {
-        // NET-043: an absent stance is not a permission waiting to be read.
-        // A declaration can carry a range — or even a mode-allow's range
-        // with the mode itself never spelled — and still deny every runtime
-        // publish, exactly as an explicit deny does: the stance is the fact
-        // the decision turns on, and only a spelled `allow` is an allow.
+        // Only a spelled `allow` allows, even when a range is declared.
         let absent = IngressPolicy {
             dynamic_ingress: None,
             dynamic_allowed_range: Some((3000, 3999)),
@@ -2559,9 +2110,6 @@ mod tests {
                 "an absent stance denies the runtime publish at port {port}"
             );
         }
-        // The whole-declaration absence — the bare box's shape — denies the
-        // same way, so the deny is a property of the stance, not of the
-        // declaration around it.
         assert_eq!(
             dynamic_ingress_decision(None, 3000),
             Err(ExposeRefusal::DeniedByPolicy),
@@ -2571,9 +2119,6 @@ mod tests {
 
     #[test]
     fn dynamic_ingress_decision_gates_on_the_declared_range() {
-        // NET-047: an allowed request still has to be in the range the box
-        // opted in — the bounds are inclusive, unset means nothing was opted
-        // in, and `ask` fails closed with nobody to answer it.
         let allow = IngressPolicy {
             dynamic_ingress: Some(boxes::DynamicIngress::Allow),
             dynamic_allowed_range: Some((3000, 3999)),
@@ -2618,17 +2163,6 @@ mod tests {
 
     #[test]
     fn expose_and_listen_share_one_verdict() {
-        // `min net expose` and the listen watcher are two runtime ingress
-        // surfaces over one box, so the stance and the range they read are
-        // one derivation ([`IngressRules::dynamic_verdict`]), and this pins
-        // the two surfaces to it over every shape the box's declaration can
-        // take: absent stance, deny, ask, allow; absent range and one opted
-        // in; in-range at both bounds and out-of-range at either edge.
-        //
-        // The declaration is the listen verdict's own half, so
-        // every policy below declares nothing: on these rows the verdict is
-        // `Publish` or `Deny`, and `Publish` holds exactly where the expose
-        // decision allows.
         use boxes::DynamicIngress;
         use boxes::core::egress::ListenVerdict;
 
@@ -2652,8 +2186,6 @@ mod tests {
                     let decision = dynamic_ingress_decision(Some(&ingress), port);
                     let listen = IngressRules::from_policy(Some(&ingress))
                         .listen_verdict(IpProto::Tcp, port);
-                    // The agreement the shared derivation buys: the watcher
-                    // publishes exactly the ports the expose decision allows.
                     let allowed = decision == Ok(DynamicIngress::Allow);
                     let expected_listen = if allowed {
                         ListenVerdict::Publish
@@ -2664,8 +2196,6 @@ mod tests {
                         listen, expected_listen,
                         "stance {stance_name}, range {range_name}, port {port}"
                     );
-                    // And the refusal names its own fact, stance before
-                    // range, in the words `min net expose` prints.
                     let expected_decision = match stance {
                         None | Some(DynamicIngress::Deny) => Err(ExposeRefusal::DeniedByPolicy),
                         Some(DynamicIngress::Ask) => match range {
@@ -2699,9 +2229,6 @@ mod tests {
 
     #[test]
     fn expose_refusals_render_their_own_reasons() {
-        // The typed refusal is what the box's `min net expose` prints, so
-        // each message must name the fact that decided it — not a generic
-        // "refused".
         let refusal = ExposeRefusal::OutOfRange {
             requested: 80,
             range: (3000, 3999),
@@ -2714,9 +2241,6 @@ mod tests {
                 .to_string()
                 .contains("denied for this box")
         );
-        // The two missing-address halves say which half is missing: no
-        // published address is a capability gap, no switch address is a box
-        // that is not attached yet — and neither reads as a policy deny.
         let unpublished = ExposeRefusal::NoPublishedAddress.to_string();
         let unattached = ExposeRefusal::NotAttached.to_string();
         assert!(
@@ -2763,39 +2287,28 @@ mod tests {
     fn warn_limiter_suppresses_within_the_interval() {
         let limiter = PolicyWarnLimiter::new();
         let t0 = Instant::now();
-        // First emission at t0 is allowed; a second within the interval is not.
         assert!(limiter.should_warn_at("box", "egress-undeclared-subnet", t0));
         assert!(!limiter.should_warn_at(
             "box",
             "egress-undeclared-subnet",
             t0 + Duration::from_millis(10)
         ));
-        // Once the interval has elapsed it warns again.
         assert!(limiter.should_warn_at("box", "egress-undeclared-subnet", t0 + WARN_MIN_INTERVAL));
     }
 
     #[test]
     fn warn_limiter_keys_by_box_and_rule() {
-        // NET-062 rate-limits "per PTask per rule": one box's flood never
-        // silences another box's single drop, and a box hitting several rules in
-        // the same minute is still heard once per rule.
         let limiter = PolicyWarnLimiter::new();
         let t0 = Instant::now();
         assert!(limiter.should_warn_at("box-a", "rule-1", t0));
-        // A different box under the same rule is not silenced by box-a's drop…
         assert!(limiter.should_warn_at("box-b", "rule-1", t0));
-        // …and neither is the same box under a different rule.
         assert!(limiter.should_warn_at("box-a", "rule-2", t0));
-        // But the same pair within the interval still is.
         assert!(!limiter.should_warn_at("box-a", "rule-1", t0 + Duration::from_secs(1)));
         assert!(!limiter.should_warn_at("box-b", "rule-1", t0 + Duration::from_secs(1)));
     }
 
     #[test]
     fn warn_limiter_keys_ingress_drops_by_rule_not_port() {
-        // The destination port is a structured field, not part of the rule
-        // key: a port scan against one box is one rule hit per minute, not one
-        // emission per probed port.
         let limiter = PolicyWarnLimiter::new();
         let src = Some(SocketAddr::from(([100, 64, 0, 9], 40000)));
         let emitted = [80u16, 8080]
@@ -2819,16 +2332,12 @@ mod tests {
 
     #[test]
     fn direction_renders_the_r2_7_field_values() {
-        // R2.7 spells the `direction` structured field `egress`/`ingress`.
         assert_eq!(Direction::Egress.to_string(), "egress");
         assert_eq!(Direction::Ingress.to_string(), "ingress");
     }
 
     #[test]
     fn proto_renders_the_r2_7_field_values() {
-        // R2.7 names the three declared protocols `tcp`/`udp`/`icmp`; anything
-        // else a box can send is rendered as its IPv4 protocol number, and the
-        // family/truncation drops (which carry no L4 protocol) as `ipv6`/`none`.
         assert_eq!(Proto::from_ipproto(IpProto::Tcp).to_string(), "tcp");
         assert_eq!(Proto::from_ipproto(IpProto::Udp).to_string(), "udp");
         assert_eq!(Proto::from_ipproto(IpProto::Icmp).to_string(), "icmp");
@@ -2852,21 +2361,18 @@ mod tests {
 
     #[tokio::test]
     async fn exchange_frames_by_content_length_without_a_server_close() {
-        // Regression for G-N8: the response must be framed by `Content-Length`,
-        // never by the server closing the socket. On the KVM libkrun vsock shuttle
-        // a server-initiated close drops the still-buffered response, so `exchange`
-        // must return the full reply from a peer that stays open. If it ever
-        // reverts to read-to-EOF, this test hangs (the peer never closes).
+        // Frame by `Content-Length`, never by the server closing: on the KVM libkrun vsock
+        // shuttle a server-initiated close drops the buffered response. A revert to read-to-EOF
+        // hangs this test, because the peer never closes.
         let (client, mut server) = tokio::io::duplex(1024);
         let server = crate::traced::spawn(async move {
             let mut buf = [0u8; 256];
-            // Drain the request (headers + empty body arrive together here).
             let _ = server.read(&mut buf).await.unwrap();
             server
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nWEB_OK")
                 .await
                 .unwrap();
-            // Hold the connection open — do NOT close — until the caller is done.
+            // The peer holds the connection open until the caller is done.
             server
         });
 
@@ -2882,9 +2388,6 @@ mod tests {
         drop(server.await.unwrap());
     }
 
-    /// A peer that takes the request and closes without a byte of answer, as
-    /// the VM host's egress gate does for a request it refuses, is said as
-    /// that: not as a malformed empty status line.
     #[tokio::test]
     async fn exchange_says_the_connection_closed_before_an_answer() {
         let (client, mut server) = tokio::io::duplex(1024);
@@ -2908,10 +2411,6 @@ mod tests {
         );
     }
 
-    // ---- NET-123's forwarder-conducted range probe -----------------------
-    /// NET-017: a withdrawn publish's unexpose reads how many accepted
-    /// connections the switch closed and logs it, and the sibling publish
-    /// of the same in-box port is never asked to come down.
     mod closed_on_retract {
         use super::forwarder_probe::read_request;
         use super::*;
@@ -2945,8 +2444,8 @@ mod tests {
             }
         }
 
-        /// A switch whose `/unexpose` answers each `local` with the body
-        /// `reply` picks, and reports every request's body.
+        /// A switch whose `/unexpose` answers each `local` with the body `reply` picks, and reports
+        /// every request's body.
         fn spawn_switch(
             path: std::path::PathBuf,
             reply: impl Fn(&str) -> String + Send + Sync + 'static,
@@ -2989,8 +2488,7 @@ mod tests {
                 local: "127.0.0.6:9090".to_string(),
                 protocol: "tcp".to_string(),
             };
-            // The retracted publish held two connections. A switch that
-            // reports no count stands in for an unpatched one.
+            // A switch that reports no count stands in for an unpatched one.
             let (server, mut asked) = spawn_switch(sock.clone(), |body| {
                 if body.contains("127.0.0.5:8080") {
                     r#"{"closed":2}"#.to_string()
@@ -3047,7 +2545,6 @@ mod tests {
                 "the line carries the switch's count: {line}"
             );
 
-            // A reply with no count is logged as unknown, never as zero.
             let closed = unexpose_mapping(&control, &sibling)
                 .await
                 .expect("the sibling publish comes down when it is retracted");
@@ -3114,10 +2611,8 @@ mod tests {
             probe_publish_surface_within,
         };
 
-        /// Reads one control request off `sock`: its head up to the
-        /// end-of-head marker, then exactly its `Content-Length` body — the
-        /// mirror of `post_json`'s keep-alive framing, so the fake forwarder
-        /// never blocks reading past what the probe sent.
+        /// Reads one control request off `sock`: its head, then exactly its `Content-Length` body,
+        /// so the fake never blocks reading past what the probe sent.
         pub(super) async fn read_request(sock: &mut UnixStream) -> Vec<u8> {
             let mut buf = Vec::with_capacity(256);
             let mut scratch = [0u8; 512];
@@ -3152,7 +2647,6 @@ mod tests {
             buf[head_end..head_end + len].to_vec()
         }
 
-        /// The `local` address a request body names, for the decide closure.
         fn local_of(body: &[u8]) -> String {
             let text = String::from_utf8_lossy(body);
             text.split("\"local\":\"")
@@ -3162,15 +2656,11 @@ mod tests {
                 .to_string()
         }
 
-        /// Serves a gvproxy-shaped control channel at `path`: every request
-        /// is read in full, then answered with the status `decide` picks for
-        /// the `local` address its body names — the stand-in for the host
-        /// gvproxy whose loopback carries only the aliases `decide` accepts,
-        /// where a bind on a missing alias is answered `500` the way the real
-        /// forwarder answers an `EADDRNOTAVAIL`. `delay` parks each answer,
-        /// for the one test that needs a forwarder slower than its budget.
-        /// Every round's `local` is handed to the returned receiver; the
-        /// returned handle aborts the server when the test is done with it.
+        /// Serves a gvproxy-shaped control channel at `path`, answering each request with the
+        /// status `decide` picks for its `local`. A bind on a missing alias is answered `500`,
+        /// as the real forwarder answers `EADDRNOTAVAIL`. `delay` parks each answer. Every
+        /// round's `local` goes to the returned receiver, and the returned handle aborts the
+        /// server.
         pub(super) fn spawn_forwarder_answering(
             path: PathBuf,
             delay: Duration,
@@ -3180,8 +2670,6 @@ mod tests {
             let (tx, rx) = mpsc::channel(512);
             let decide = std::sync::Arc::new(decide);
             let handle = crate::traced::spawn(async move {
-                // Sequential on purpose: the probe is a walk, one request per
-                // address, so one connection served at a time is its shape.
                 loop {
                     let Ok((mut sock, _)) = listener.accept().await else {
                         return;
@@ -3211,11 +2699,6 @@ mod tests {
             (handle, rx)
         }
 
-        /// A host gvproxy that binds every address of the reserved range —
-        /// the Linux host of the KVM lane, whose `lo` owns all of `127/8` —
-        /// so the daemon behind it reads the range present and grants
-        /// per-box addresses: the whole range walked, every round released
-        /// behind the walk, every address asked at the probe's fixed port.
         #[tokio::test]
         async fn reads_the_range_present_when_every_expose_binds() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3239,8 +2722,6 @@ mod tests {
             assert_eq!(probe.first_failure, None);
             assert_eq!(probe.surface(), "reserved-range");
 
-            // One expose and one unexpose per address: the bind is released
-            // the moment it answers, so the probe leaves nothing bound.
             let mut rounds: HashMap<String, usize> = HashMap::new();
             let mut requests = 0usize;
             while let Some(local) = asked.recv().await {
@@ -3267,11 +2748,6 @@ mod tests {
             );
         }
 
-        /// The VM host's egress gate admits one probe round at a time
-        /// and answers 409 while another is still bound there. That is
-        /// contention, not an answer about the address: the walk waits it
-        /// out and asks again, and reads the range present once the round
-        /// binds.
         #[tokio::test]
         async fn waits_out_the_gates_outstanding_round_and_reads_the_answer_after_it() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3300,10 +2776,6 @@ mod tests {
             assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 4);
         }
 
-        /// Contention that outlasts the walk's budget ends the walk
-        /// inconclusive, a fault of the channel, never a refusal. The landing
-        /// keeps a present verdict over such a walk, so a guest that holds a
-        /// probe round cannot flip the range to absent.
         #[tokio::test]
         async fn contention_past_the_budget_reads_inconclusive_never_refused() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3329,13 +2801,6 @@ mod tests {
             );
         }
 
-        /// A range address whose probe port something already holds: a box's
-        /// forward through this forwarder (`proxy already running`) at one
-        /// address, a host_ip mirror held by another host process (the OS's
-        /// bind text) at another. Both refusals say the address exists, so
-        /// the walk counts each one bound and reads the range present. The
-        /// walk sends no unexpose for a held address, so the holder's forward
-        /// stays up.
         #[tokio::test]
         async fn counts_an_address_whose_probe_port_is_held_as_bound() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3350,8 +2815,7 @@ mod tests {
                     let Ok((mut conn, _)) = listener.accept().await else {
                         return;
                     };
-                    // An expose body carries `remote`, an unexpose body
-                    // does not: that tells the two verbs apart.
+                    // An expose body carries `remote` and an unexpose body does not.
                     let body = read_request(&mut conn).await;
                     let local = local_of(&body);
                     let verb = if String::from_utf8_lossy(&body).contains("\"remote\"") {
@@ -3409,12 +2873,6 @@ mod tests {
             );
         }
 
-        /// A probe forward that an earlier walk left bound is released, not
-        /// counted. The first walk's unexpose fails at one address, so its
-        /// probe forward stays in the forwarder's table. The host then loses
-        /// that address. The forwarder still answers `already running` there
-        /// from its table, but the next walk releases its own leftover, asks
-        /// again, and reads the refusal: the range is absent.
         #[tokio::test]
         async fn a_probe_forward_left_by_an_earlier_walk_is_released_not_counted() {
             use std::collections::BTreeSet;
@@ -3424,8 +2882,6 @@ mod tests {
             let sock = dir.path().join("gvproxy.sock");
             let listener = UnixListener::bind(&sock).unwrap();
             let stuck = format!("{}:{RANGE_PROBE_PORT}", Ipv4Addr::new(127, 0, 64, 5));
-            // The forwarder's forward table, the addresses the host binds,
-            // and how many unexposes at the stuck address still fail.
             let table: Arc<Mutex<BTreeSet<String>>> = Arc::default();
             let host_has_stuck = Arc::new(Mutex::new(true));
             let failing_unexposes = Arc::new(Mutex::new(1u32));
@@ -3510,12 +2966,6 @@ mod tests {
             );
         }
 
-        /// The stock macOS host's shape (`docs/spikes/2026-09-22-macos-loopback-alias.md`):
-        /// every bind on the range refused, so every expose is answered `500`
-        /// — the range reads absent and the daemon behind that forwarder
-        /// publishes on the `127.0.0.1` interim, the state that keeps an
-        /// own-address box's activate from failing on a host whose `lo0`
-        /// carries no alias yet.
         #[tokio::test]
         async fn reads_the_range_absent_when_the_host_refuses_every_bind() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3530,10 +2980,6 @@ mod tests {
             assert!(!probe.present());
             assert!(probe.interim());
             assert_eq!(probe.surface(), "127.0.0.1-interim");
-            // The forwarder answered and refused, so the walk records the
-            // bind refusal's kind, `AddrNotAvailable` — the answer a
-            // session-start walk lands absent on. The address is the
-            // record's, never guessed.
             assert_eq!(
                 probe.first_failure,
                 Some((
@@ -3543,10 +2989,8 @@ mod tests {
             );
         }
 
-        /// A *partial* alias set must read absent, exactly as the local
-        /// probe's does: the addresses the allocator could still hand out are
-        /// the missing ones, and a fetch aimed at one hangs rather than
-        /// refusing.
+        /// A partial alias set reads absent: the addresses the allocator could still hand out are
+        /// the missing ones, and a fetch aimed at one hangs rather than refusing.
         #[tokio::test]
         async fn reads_a_partial_range_absent() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3575,10 +3019,6 @@ mod tests {
             );
         }
 
-        /// A control channel with nothing listening — a shuttle bridged to
-        /// a gvproxy that is not up — is not a fact about the host's loopback
-        /// at all, and reads absent: an unreadable publish surface never
-        /// vouches for an address.
         #[tokio::test]
         async fn reads_an_unreachable_forwarder_absent() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3596,16 +3036,10 @@ mod tests {
             );
         }
 
-        /// A walk that outruns its budget is read as it stopped: the addresses
-        /// it never reached are the ones it cannot vouch for, so the probed
-        /// count is widened to the whole range — `present` then demands every
-        /// address — and the record names where the vouching stopped.
         #[tokio::test]
         async fn reads_a_walk_that_outran_its_budget_absent() {
             let dir = tempfile::TempDir::new().unwrap();
             let sock = dir.path().join("gvproxy.sock");
-            // A forwarder slower than the budget: every answer parks long
-            // past it, so the walk cannot get past its first round.
             let (forwarder, _asked) =
                 spawn_forwarder_answering(sock.clone(), Duration::from_millis(50), |_| 200);
             let probe = probe_publish_surface_within(
@@ -3634,19 +3068,12 @@ mod tests {
             );
         }
 
-        /// A forwarder that parks its answer stalls one *round* of the walk,
-        /// and the walk reads that round at its own bound — not at the publish
-        /// verbs' [`GVPROXY_CONTROL_TIMEOUT`] — stopping at the first address
-        /// with the channel's own `TimedOut`, which is not a fact about the
-        /// host's loopback and so never a bind refusal the range is read from.
-        /// The budget stays the walk's whole one, so what is exercised here is
-        /// the round bound alone.
         #[tokio::test]
         async fn a_stalled_round_costs_the_walk_only_its_own_bound() {
             let dir = tempfile::TempDir::new().unwrap();
             let sock = dir.path().join("gvproxy.sock");
-            // Parks far past the round's bound and far inside the publish
-            // verbs' one, so only the round bound can cut the walk short.
+            // Parks far past the round bound and far inside the publish verbs' one, so only the
+            // round bound can cut the walk short.
             let (forwarder, _asked) =
                 spawn_forwarder_answering(sock.clone(), Duration::from_millis(60), |_| 200);
             let probe = probe_publish_surface_within(
@@ -3668,12 +3095,6 @@ mod tests {
             );
         }
 
-        /// The round bound the stalled round above is read at: at most a
-        /// second, and always tighter than the publish verbs'
-        /// [`GVPROXY_CONTROL_TIMEOUT`]. The walk is two rounds per address of
-        /// the range on one channel, so a channel that cannot answer one round
-        /// in a second is one the walk stops asking — while the launch and
-        /// teardown verbs keep their own, roomier bound.
         #[test]
         fn the_walks_round_bound_is_tighter_than_the_publish_verbs() {
             assert!(
@@ -3686,17 +3107,12 @@ mod tests {
             );
         }
 
-        /// The probe's request shape is the forwarder's own: an expose whose
-        /// `local` is the address under test at the probe port, and an
-        /// unexpose naming exactly the bind it released — the same verbs the
-        /// publishes ride, with a `remote` the probe never dials.
         #[tokio::test]
         async fn exposes_and_releases_the_probe_binds_over_the_control_channel() {
             let dir = tempfile::TempDir::new().unwrap();
             let sock = dir.path().join("gvproxy.sock");
             let (forwarder, mut asked) =
                 spawn_forwarder_answering(sock.clone(), Duration::ZERO, |_| 200);
-            // One round only: bind the range's first address, release it.
             let expose = super::super::ExposeRequest {
                 local: format!("127.0.64.1:{RANGE_PROBE_PORT}"),
                 remote: "127.0.0.1:1".to_string(),
@@ -3732,7 +3148,6 @@ mod tests {
         }
     }
 
-    // ---- a shared-address port's forward bound at its hand-over --
     mod handed_port {
         use std::net::Ipv4Addr;
 
@@ -3756,9 +3171,8 @@ mod tests {
             }
         }
 
-        /// A forwarder that answers one expose with `status` and `body`,
-        /// framed as the real one frames its answers, and hands back the
-        /// request body it read.
+        /// A forwarder that answers one expose with `status` and `body` and hands back the request
+        /// body it read.
         fn forwarder_answering_once(
             path: std::path::PathBuf,
             status: u16,
@@ -3781,9 +3195,6 @@ mod tests {
             })
         }
 
-        /// The switch binds the forward: the bind posts the expose the
-        /// box's own attach posts for the mapping, and hands back the
-        /// forwarder to track, naming the listener and the inside port.
         #[tokio::test]
         async fn a_bound_hand_over_hands_back_the_forwarder_to_track() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3814,8 +3225,6 @@ mod tests {
             };
             assert_eq!(tracked.local(), "127.0.64.9:18080");
             assert_eq!(tracked.internal_port(), 80);
-            // TCP and UDP on one port are two forwards: the tracked TCP
-            // one is not the UDP mapping's.
             assert!(tracked.is_forward_of(PUBLISHED, &mapping()));
             let udp = PortMapping {
                 proto: boxes::IpProto::Udp,
@@ -3824,12 +3233,6 @@ mod tests {
             assert!(!tracked.is_forward_of(PUBLISHED, &udp));
         }
 
-        /// The forwarder's own answer for a listener that is already bound.
-        /// On a native host it is a failed bind: a forward still stands at
-        /// the listener. Behind a VM host's gate the same answer is the
-        /// gate keeping the publish for the old holder's row to end, so the
-        /// forwarder is handed back to track. Any other refusal fails on
-        /// both.
         #[tokio::test]
         async fn an_already_running_answer_is_held_only_behind_a_vm_hosts_gate() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -3861,7 +3264,6 @@ mod tests {
         }
     }
 
-    // ---- who unbinds a declared forward when its box stops ------
     mod declared_release {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
@@ -3872,8 +3274,7 @@ mod tests {
         };
         use super::forwarder_probe::spawn_forwarder_answering;
 
-        /// A declared forwarder bound at `local`, as `apply_ingress` builds
-        /// one, with no session gate behind it.
+        /// A declared forwarder bound at `local` with no session gate behind it.
         pub(super) fn declared_at(local: &str) -> PortForwarder {
             PortForwarder {
                 mapping: ExposedMapping {
@@ -3887,13 +3288,7 @@ mod tests {
             }
         }
 
-        /// NET-162 on a native host: a forward that `min net expose` binds
-        /// at `127.0.0.1`, where the host alias lands, holds its port as one
-        /// of Minimal's own listeners from the bind until its unbind
-        /// succeeds, on each path that unbinds it. So no `[host-exposures]`
-        /// entry opens a published box port to another box. A forward at
-        /// another loopback address holds nothing. The ports are ones no
-        /// other test binds, since the registry is the daemon's.
+        /// The ports are ones no other test binds, since the registry is the daemon's.
         #[tokio::test]
         async fn native_own_ip_runtime_published_box_port_held_until_it_unbinds() {
             use super::super::{expose_dynamic, remove_ingress, unexpose_forwarder};
@@ -3997,10 +3392,6 @@ mod tests {
             fake.abort();
         }
 
-        /// On a VM-backed host the host's egress gate refuses any withdrawal
-        /// of a declared port and unbinds the forward itself at box end, so
-        /// the daemon asks the switch for nothing. It says one info line per
-        /// forward, and no "removing ingress port mapping" warning.
         #[tokio::test]
         async fn declared_forwards_left_to_the_host_on_a_vm_host() {
             let log = crate::test_harness::captured_log();
@@ -4031,8 +3422,6 @@ mod tests {
             );
         }
 
-        /// On a native host the daemon drives the switch directly, so it
-        /// still unbinds a declared forward itself when the box stops.
         #[tokio::test]
         async fn declared_forwards_unbound_by_the_daemon_on_a_native_host() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -4053,7 +3442,6 @@ mod tests {
         }
     }
 
-    // ---- a host port another process already holds (reported as EADDRINUSE) --
     mod host_port_in_use {
         use std::io;
         use std::net::Ipv4Addr;
@@ -4087,11 +3475,8 @@ mod tests {
             }
         }
 
-        /// Serves a gvproxy-shaped control channel at `path`: one request per
-        /// entry of `answers`, each answered with its status and body — the
-        /// stand-in for the host forwarder whose `expose` of a taken port
-        /// answers `500` with the OS's bind text in its body. The OS's own
-        /// words arrive as an HTTP body, so the answers here carry them.
+        /// Serves a gvproxy-shaped control channel at `path`: one request per entry of `answers`,
+        /// each answered with its status and body.
         fn forwarder_answering_in_turn(
             path: std::path::PathBuf,
             answers: Vec<(u16, &'static str)>,
@@ -4120,25 +3505,17 @@ mod tests {
             })
         }
 
-        /// The OS's bind text as the forwarder returns it to the caller of
-        /// `expose`: the status line in the wrapper's own words, the OS's
-        /// message in the body.
+        /// The OS's bind text as the forwarder returns it: the status line in the wrapper's words,
+        /// the OS's message in the body.
         const IN_USE: (u16, &str) = (
             500,
             "listen tcp 127.0.0.1:18999: bind: address already in use",
         );
 
-        /// One declared port taken by another process fails the apply:
-        /// the forward already bound is rolled back with an
-        /// unexpose, and the error names the taken port in place of the
-        /// forwarder's raw refusal. The caller then withdraws the name, as
-        /// it does for every failed apply.
         #[tokio::test]
         async fn a_taken_host_port_fails_the_apply_and_rolls_back() {
             let dir = tempfile::TempDir::new().unwrap();
             let sock = dir.path().join("gvproxy.sock");
-            // Two declared ports: the first binds, the second is taken, and
-            // the third request is the rollback of the first.
             let forwarder =
                 forwarder_answering_in_turn(sock.clone(), vec![(200, ""), IN_USE, (200, "")]);
             let err = match apply_ingress(
@@ -4184,12 +3561,6 @@ mod tests {
             );
         }
 
-        /// NET-144 on a VM-backed host, where the daemon cannot probe the
-        /// host's ports: finalize binds the declared forwards at publish, and
-        /// a port a program on the host holds fails that bind with the same
-        /// refusal text as the native probe. On a VM-backed host the host
-        /// unbinds the declared forwards, so the rollback asks the switch
-        /// for nothing: the forwarder sees exactly the one expose.
         #[tokio::test]
         async fn activation_refused_when_declared_port_is_held_on_a_vm_host_at_publish() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -4228,16 +3599,6 @@ mod tests {
             );
         }
 
-        /// NET-121 on a VM-backed host: the activation's bind entry
-        /// ([`bind_declared_at_publish`], driven through its seam) binds the
-        /// declared forward toward the handed switch address. The box's
-        /// later attach posts the same expose. The switch answers that the
-        /// listener is already bound, because the forward the activation
-        /// bound still holds the port, and the attach takes it as the box's
-        /// own. So a later attach does not fail on the port. The
-        /// finalize's choice of this entry on a VM-backed host is proved by
-        /// `a_vm_backed_activation_binds_declared_forwards_before_active` in
-        /// `box_actor/tests.rs`.
         #[tokio::test]
         async fn declared_ingress_bound_at_activation() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -4292,11 +3653,6 @@ mod tests {
             );
         }
 
-        /// After the bind at publish, the box's first attach posts the same
-        /// expose, and the VM host's switch answers that the listener is
-        /// already bound. Behind a VM host's gate that answer is the box's
-        /// own forward, so the attach tracks it as bound. On a native host
-        /// the same answer still fails the apply.
         #[tokio::test]
         async fn activation_refused_when_declared_port_is_held_not_by_the_forward_bound_at_publish()
         {
@@ -4332,10 +3688,6 @@ mod tests {
             }
         }
 
-        /// The activation probe names exactly the TCP ports another process
-        /// holds at the published address. A free port, a yielded port and
-        /// a UDP mapping on the held port all stay out of the list, and a
-        /// host that binds the forwards itself is not probed at all.
         #[test]
         fn the_probe_names_only_a_port_another_process_holds() {
             let native = ControlChannel::Unix("/nonexistent/gvproxy.sock".into());
@@ -4367,9 +3719,6 @@ mod tests {
             );
         }
 
-        /// A port held only for a moment, as a parallel probe of the same
-        /// port holds it, is not reported: the probe binds again before it
-        /// names the port. A port held across every bind still is.
         #[test]
         fn a_port_held_only_for_a_moment_is_not_reported() {
             let native = ControlChannel::Unix("/nonexistent/gvproxy.sock".into());
@@ -4417,10 +3766,6 @@ mod tests {
             drop(held);
         }
 
-        /// Only the OS's own words get the taken-port error: any other
-        /// refusal of the bind — a permission denied, a missing address, a
-        /// crashed forwarder — rolls back and fails with the forwarder's
-        /// refusal as it came.
         #[tokio::test]
         async fn any_other_refusal_still_rolls_back_and_fails() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -4452,10 +3797,6 @@ mod tests {
                 .expect("the fake forwarder served both rounds");
         }
 
-        /// The classifier's own words: the status line the wrapper writes,
-        /// the OS's phrase the body carries. A refusal that says either half
-        /// alone — a 200 that carries the phrase, a 500 that does not — is
-        /// not the bind text.
         #[test]
         fn the_classifier_reads_the_wrappers_own_words() {
             let said = |body: &str| {

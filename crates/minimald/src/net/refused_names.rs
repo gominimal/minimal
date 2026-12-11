@@ -1,27 +1,8 @@
-//! The names a box looked up that its egress refused, kept for the user
-//! to read from the host.
+//! The names a box looked up that its egress refused, kept in memory for `min box show <box> --network`.
 //!
-//! The DNS gate answers a name off a box's `egress.allow_dns_hosts`
-//! NXDOMAIN inside the box. Without a record of it, a user whose
-//! tool fails behind an allow list cannot see from the host which name to
-//! add. The gate records each refusal here, against the box, and
-//! `min box show <box> --network` reads the box's names back over the
-//! runtime facts reply.
-//!
-//! A box chooses the names it asks for, and a chatty client asks for the
-//! same name again and again, so the record is bounded in two ways:
-//!
-//! * A repeat of a name is counted on the name's one row, and its last time
-//!   moves. It never adds a row.
-//! * One box keeps at most [`NAMES_PER_BOX`] names. A new name past the
-//!   bound replaces the name refused longest ago, and the count of names
-//!   no longer kept goes up.
-//!
-//! The record is the daemon's, in memory: it outlives the box's relay, so a
-//! stopped box still shows the names refused while it ran, and a daemon
-//! restart forgets it. The daemon keeps the records of at most
-//! [`BOXES_TRACKED`] boxes, and past that forgets the box whose last
-//! refusal is oldest.
+//! Each name has one row with a count, and a box keeps at most [`NAMES_PER_BOX`] names. The
+//! daemon keeps records for at most [`BOXES_TRACKED`] boxes. A record outlives the box's relay
+//! and is lost on daemon restart.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -48,8 +29,7 @@ struct Row {
 struct Inner {
     rows: HashMap<String, Row>,
     not_kept: u64,
-    /// The time of the box's last refusal: Unix seconds. Read by the
-    /// daemon-wide bound, which forgets the box with the oldest.
+    /// Unix seconds of the box's last refusal.
     last_refused: i64,
 }
 
@@ -60,10 +40,8 @@ pub(crate) struct RefusedNameLog {
 }
 
 impl RefusedNameLog {
-    /// Records one refusal of `name` for a `query_type` question at `now`
-    /// (Unix seconds). A name the box already has a row for is counted on
-    /// that row. A new name past [`NAMES_PER_BOX`] replaces the row whose
-    /// last refusal is oldest.
+    /// Records one refusal of `name` at `now` (Unix seconds). A new name past [`NAMES_PER_BOX`]
+    /// replaces the row whose last refusal is oldest.
     pub(crate) fn record(&self, name: &str, query_type: &str, now: i64) {
         let mut inner = self
             .inner
@@ -102,8 +80,7 @@ impl RefusedNameLog {
         );
     }
 
-    /// The box's rows, the most recent refusal first (a tie by name), and
-    /// how many names are no longer kept.
+    /// The rows, most recent refusal first (ties by name), and how many names were dropped.
     pub(crate) fn snapshot(&self) -> (Vec<minimald_rpc::RefusedName>, u64) {
         let inner = self
             .inner
@@ -140,14 +117,8 @@ impl RefusedNameLog {
 static LOGS: LazyLock<Mutex<HashMap<SessionId, Arc<RefusedNameLog>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The record of box `id`, made when the box has none. A box's relay that
-/// attaches again (a restart) gets the record it had.
-///
-/// Past [`BOXES_TRACKED`] records, the one whose last refusal is oldest is
-/// forgotten, but only among the records no live gate holds: a running box's
-/// gate keeps its record, so a refusal it records stays where
-/// [`refused_names_of`] finds it. Only the records of boxes whose relay has
-/// ended count against the bound.
+/// The record of box `id`, created if absent. Past [`BOXES_TRACKED`] records, the oldest
+/// record no live gate holds is forgotten.
 pub(crate) fn log_for(id: SessionId) -> Arc<RefusedNameLog> {
     let mut logs = LOGS
         .lock()
@@ -159,10 +130,9 @@ pub(crate) fn log_for(id: SessionId) -> Arc<RefusedNameLog> {
     Arc::clone(logs.entry(id).or_default())
 }
 
-/// Forgets the records no live gate holds, the oldest last refusal first,
-/// until fewer than `bound` of them are left. A record a gate still holds (a
-/// strong count above the map's own) is never forgotten, and does not count
-/// against `bound`.
+/// Forgets records no live gate holds, oldest last refusal first, until fewer than `bound`
+/// are left. A held record (strong count above the map's own) is never forgotten and does
+/// not count against `bound`.
 fn evict_past_bound(logs: &mut HashMap<SessionId, Arc<RefusedNameLog>>, bound: usize) {
     let ended = |logs: &HashMap<SessionId, Arc<RefusedNameLog>>| {
         logs.values()
@@ -185,8 +155,7 @@ fn evict_past_bound(logs: &mut HashMap<SessionId, Arc<RefusedNameLog>>, bound: u
     }
 }
 
-/// The refused names of box `id`, the most recent first, and how many names
-/// are no longer kept. Empty for a box the daemon holds no record for.
+/// The refused names of box `id`, most recent first, and how many were dropped.
 pub(crate) fn refused_names_of(id: SessionId) -> (Vec<minimald_rpc::RefusedName>, u64) {
     let log = LOGS
         .lock()
@@ -205,9 +174,6 @@ pub(crate) fn unix_now() -> i64 {
 mod tests {
     use super::*;
 
-    /// NET-172: past the bound, only a record no live gate holds is
-    /// forgotten. A running box's record stays, so its later refusals are
-    /// still found.
     #[test]
     fn a_live_boxs_record_is_never_forgotten() {
         let mut logs: HashMap<SessionId, Arc<RefusedNameLog>> = HashMap::new();
@@ -218,8 +184,6 @@ mod tests {
             .or_default()
             .record("old.example.com", "A", 50);
 
-        // A live record does not count against the bound: one ended record
-        // is under a bound of 2, so it stays beside the live one.
         evict_past_bound(&mut logs, 2);
         assert!(logs.contains_key(&live), "a live gate's record stays");
         assert!(
@@ -227,21 +191,16 @@ mod tests {
             "one ended record is under the bound"
         );
 
-        // At a bound of 1 the ended record goes. The live record has the
-        // oldest last refusal (0), but a gate holds it.
         evict_past_bound(&mut logs, 1);
         assert!(logs.contains_key(&live), "a live gate's record stays");
         assert!(!logs.contains_key(&ended), "an ended box's record goes");
 
-        // Only live records left: none is forgotten.
         evict_past_bound(&mut logs, 1);
         assert!(logs.contains_key(&live));
         gate.record("new.example.com", "A", 60);
         assert_eq!(logs[&live].snapshot().0.len(), 1, "the refusal is found");
     }
 
-    /// NET-172: a repeat of a refused name is counted on the name's one row
-    /// and moves its last time; it never adds a row.
     #[test]
     fn refused_name_repeats_are_counted_not_recorded_again() {
         let log = RefusedNameLog::default();
@@ -274,16 +233,12 @@ mod tests {
         );
     }
 
-    /// NET-172: one box keeps a bounded set of names. A new name past the
-    /// bound replaces the one refused longest ago, and is counted as not
-    /// kept.
     #[test]
     fn refused_names_past_the_bound_replace_the_oldest() {
         let log = RefusedNameLog::default();
         for i in 0..NAMES_PER_BOX {
             log.record(&format!("n{i}.example.com"), "A", 1000 + i as i64);
         }
-        // A repeat of the oldest moves it to the front: it is kept.
         log.record("n0.example.com", "A", 5000);
         log.record("new.example.com", "A", 5001);
         log.record("newer.example.com", "A", 5002);
@@ -299,8 +254,6 @@ mod tests {
         assert!(!names.contains(&"n2.example.com"));
     }
 
-    /// NET-172: the record is the box's, by its id, and outlives the gate
-    /// that wrote it: a second attach of the box reads the same record.
     #[test]
     fn refused_names_are_kept_by_box_id() {
         let id = SessionId::mint();
