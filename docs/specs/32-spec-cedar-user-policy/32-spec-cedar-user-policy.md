@@ -803,11 +803,11 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_headless_no_trust_prompt
 
-- **UPOL-107** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` and no `ask` of the organization's table holds it THEN THE SYSTEM SHALL fail with exit 2 and print an error that says `min` cannot ask because it has no prompt, and says the user can run it again with a terminal or add a rule to `<config>/minimal/user_policy.cedar`.
+- **UPOL-107** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask`, no `ask` of the organization's table holds it and BEP-108 does not leave the grant of the credential out THEN THE SYSTEM SHALL fail with exit 2 and print an error that says `min` cannot ask because it has no prompt, and says the user can run it again with a terminal or add a rule to `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_headless_undecided_fails
 
-- **UPOL-108** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` and no `ask` of the organization's table holds it THEN THE SYSTEM SHALL print one ready-to-paste Cedar rule for each such Undecided request and name `<config>/minimal/user_policy.cedar`.
+- **UPOL-108** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask`, no `ask` of the organization's table holds it and BEP-108 does not leave the grant of the credential out THEN THE SYSTEM SHALL print one ready-to-paste Cedar rule for each such Undecided request and name `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_headless_prints_rules
 
@@ -1066,7 +1066,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_ask_rule_prompt_names_rule
 
-- **UPOL-186** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THEN THE SYSTEM SHALL fail with exit 2 and print an error. The error says `min` cannot ask because it has no prompt. It names the `@id` of each such rule, or its position in the file when the rule has no `@id`. It also says the user can run the command again with a terminal, or change or remove the rule in `<config>/minimal/user_policy.cedar`.
+- **UPOL-186** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` and BEP-108 does not leave the grant of the credential out THEN THE SYSTEM SHALL fail with exit 2 and print an error. The error says `min` cannot ask because it has no prompt. It names the `@id` of each such rule, or its position in the file when the rule has no `@id`. It also says the user can run the command again with a terminal, or change or remove the rule in `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_ask_rule_headless_fails_naming_rule
 
@@ -1092,7 +1092,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_missing_credential_refused_before_decision
   <!-- without the order, `min` can ask the user to approve a credential and then refuse because none exists (BEP-104, BEP-108) -->
 
-- **UPOL-192** WHEN the user passes `--yes` and the decision of UPOL-234 for an `accessBoxCredential` request requires a question THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-107 states for a run with no prompt.
+- **UPOL-192** WHEN the user passes `--yes`, the decision of UPOL-234 for an `accessBoxCredential` request is `ask`, no other request for the same item has the outcome Ignored or Denied, and BEP-108 does not leave the grant of the credential out THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-107 states for a run with no prompt.
   tier:     T0
   verify:   just test-one upol_yes_flag_does_not_answer_credential_prompt
 
@@ -1100,7 +1100,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_yes_flag_answers_network_prompts_once
 
-- **UPOL-231** WHEN the user passes `--yes` and a matching `@effect("ask")` rule holds a request THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-186 states.
+- **UPOL-231** WHEN the user passes `--yes`, a matching `@effect("ask")` rule holds a request, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask`, THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-186 states.
   tier:     T0
   verify:   just test-one upol_yes_flag_does_not_answer_ask_rule
   <!-- ubiquitous; the user wrote the ask rule to keep the question. A credential keeps its own rule in UPOL-192 -->
@@ -1115,7 +1115,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_no_prompt_overrides_yes_flag
   <!-- optional-feature; `--no-prompt` is the stricter flag -->
 
-- **UPOL-234** WHEN an `accessBoxCredential` request has an outcome from the user policy THE SYSTEM SHALL decide the credential with the organization's table as BEP-107 states, and give the request the effective outcome of that decision. A `deny` of the organization's table gives Denied, whatever the user outcome. An `ask` of the organization's table gives Undecided and a question, unless the user outcome is Denied or Ignored. An `allow` of the organization's table, or no rule of it, leaves the user outcome as it is, except that an Undecided user outcome with an organization `allow` gives Allowed. THE SYSTEM SHALL ask the user only when the effective outcome is Undecided because the decision is `ask`.
+- **UPOL-234** WHEN an `accessBoxCredential` request has an outcome from the user policy THE SYSTEM SHALL decide the credential with the organization's table as BEP-107 states, and give the request the effective outcome of that decision. A `deny` of the organization's table gives Denied, whatever the user outcome. An `ask` of the organization's table gives Undecided and a question, unless the user outcome is Denied or Ignored. An `allow` of the organization's table, or no rule of it, leaves the user outcome as it is, except that an Undecided user outcome that no rule holds (no rule matched the request) gives Allowed under an organization `allow`. An Undecided outcome that a matching `@effect("ask")` rule holds stays Undecided, so the question stays, as BEP-107 states. THE SYSTEM SHALL ask the user only when the effective outcome is Undecided because the decision is `ask`.
   tier:     T0
   verify:   just test-one upol_credential_effective_outcome_consults_organization_table
   <!-- event-driven; the organization's table is out of scope here, and BEP-107 states how the two decide together: a deny of either holds against everything, then an ask of either, then an allow of either. An organization `allow` with no user rule allows with no question. A user Ignored outcome is final unless the organization's table denies. UPOL-107, 108, 184 to 186, 192, 195, 196, 198, 199, 226, 227 and 229 read this effective outcome for a credential and the user outcome for every other item -->
@@ -1155,7 +1155,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
 - **UPOL-229** WHILE `min` runs interactively, WHEN a request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided or Allowed, at least two requests among it and its coexist requests have the outcome Undecided, and no coexist request has the outcome Ignored or Denied when `min` decides it as if the request were Allowed THE SYSTEM SHALL ask one question for the item and each request that has the outcome Undecided, and apply the answer to all of them, unless the user passed `--yes` (UPOL-230). An `accessBoxCredential` request joins the question only when the decision of UPOL-234 is `ask`; a coexist request keeps its own outcome in the count and in the guard. WHERE a matching `@effect("ask")` rule or the `ask` of the organization's table holds any request that the question covers, THE SYSTEM SHALL offer only the choices of UPOL-184 and UPOL-235.
   tier:     T0
   verify:   just test-one upol_network_credential_one_prompt_per_item
-  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. `min` decides the coexist requests first, as if the request were Allowed, so that a Denied or Ignored coexist request settles the item before the user answers. An allow once is for the request and for each coexist request. An allow permanently writes one `permit` for each of them. A deny permanently writes one `forbid` on the request only, and none on a coexist request. The choices of UPOL-184 and UPOL-235 apply to the whole question when an ask rule or the organization's `ask` holds any request in it, so no answer writes a permanent `permit` for that request. UPOL-085 does not apply to such a question, and UPOL-085 names the exception -->
+  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. `min` decides the coexist requests first, as if the request were Allowed, so that a Denied or Ignored coexist request settles the item before the user answers. An allow once is for the request and for each coexist request. An allow permanently writes one `permit` for each of them. A deny permanently writes one `forbid` on the request when the request itself is Undecided and is in the question, and none on a coexist request; when the request is Allowed and only coexist requests are Undecided, it writes one `forbid` on each covered coexist request, scoped to the principal of that request, and none on the initial request. The choices of UPOL-184 and UPOL-235 apply to the whole question when an ask rule or the organization's `ask` holds any request in it, so no answer writes a permanent `permit` for that request. UPOL-085 does not apply to such a question, and UPOL-085 names the exception -->
 
 - **UPOL-200** WHEN `min` asks the user about an `accessBoxCredential` request THE SYSTEM SHALL say in the prompt which project and which credential it asks about, and what an approval lets the code in the box do with the credential, at the breadth of the grant.
   tier:     T0
@@ -1263,8 +1263,9 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_reference_describes_network_credential_actions
 
 - **UPOL-225** THE SYSTEM SHALL state in the release notes of the release that adds these requests that a project with a credential, egress, ingress, the `host_ip` mode or a trusted certificate asks once for each item. It SHALL also say that a project or a loadout that the user trusted before the release now has these approvals, because its trust rule covers every action.
-  tier:     none
-  verify:   none, the release notes exist only when the release is cut, and no file in the tree holds them before then (gominimal/inbox#1231)
+  tier:     T0
+  verify:   just test-one upol_release_notes_state_network_approvals
+  <!-- ubiquitous; the test reads the release notes when the release is cut, and fails the release if they lack the statement (gominimal/inbox#1231) -->
 
 - **UPOL-226** WHEN a credential has the outcome Ignored and the decision of UPOL-234 is not `deny` THE SYSTEM SHALL leave the credential out and keep it in the box record as UPOL-115 states for other Ignored items.
   tier:     T0
