@@ -7907,20 +7907,29 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
 # once `min box show` reads the box as `pending` or `materializing`. The stop
 # exits non-zero, says the box is still being created, and prints no
 # `Stopped` line. The start then finishes, the box runs with no ending in its
-# events, and a stop after the start stops it. A stop that saw the box
-# `running` would be the stop the window was meant to miss, so the proof
-# fails rather than passes when the start won the race.
+# events, and a stop after the start stops it. If the start's finish beats
+# the stop, the stop is a correct stop: the box must then end stopped, with
+# its stop in its events, and the proof runs again with a 60 s hold. A box
+# that runs after a `Stopped` line is the bug, and a second lost race fails
+# the proof rather than passing it unexercised. The hold cannot be a release
+# file: the hook runs inside the box, which nothing on the host can write to
+# before it runs.
 proof_box_stop_while_creating_is_refused() {
   echo "::group::box stop: a box still being created is refused, and the start finishes (#4279)"
-  local sc_seed sc_name sc_pid sc_rc sc_state sc_seen rc i
+  local sc_seed sc_name sc_pid sc_rc sc_state sc_seen rc i sc_hold sc_try
   sc_name="e2e-stop-creating"
+  for sc_try in 1 2; do
+  # The hold is the window in which the stop must land. A stop that the
+  # start's own finish beat is answered as a stop, which is correct; the
+  # second try holds the box longer, and a repeat of the race fails.
+  if [ "$sc_try" -eq 1 ]; then sc_hold=20; else sc_hold=60; fi
   sc_seed="$(hook_mktemp /tmp/mnlsc.XXXXXX)"
   {
     hook_seed_preamble
     printf '\n[defaults.session]\npackages = ["base", "coreutils"]\n'
     printf '\n[[defaults.session.lifecycle_hooks]]\n'
     printf 'description = "e2e slow activation"\n'
-    printf 'on_activate = { type = "inline", value = "sleep 20" }\n'
+    printf 'on_activate = { type = "inline", value = "sleep %s" }\n' "$sc_hold"
   } > "$sc_seed/minimal.toml"
   mkdir "$sc_seed/.git"
   hook_allow "$sc_seed"
@@ -7952,6 +7961,31 @@ proof_box_stop_while_creating_is_refused() {
 
   mnl box stop "$sc_name" </dev/null >"$WORK/stop-creating.stop.out" 2>"$WORK/stop-creating.stop.err"
   rc=$?
+  if [ "$rc" -eq 0 ] && grep -q "Stopped $sc_name." "$WORK/stop-creating.stop.out"; then
+    # The stop was accepted. That is correct only if the create had already
+    # finished: then the box ends stopped, its stop is in its events, and the
+    # start does not bring it back. A box that runs after a Stopped line is
+    # the #4279 bug.
+    wait "$sc_pid" || true
+    sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null | jq -r '.state // empty' 2>/dev/null || true)"
+    if [ "$sc_state" != stopped ] \
+      || ! mnl box events "$sc_name" -o jsonl </dev/null >"$WORK/stop-creating.events" 2>"$WORK/stop-creating.events.err" \
+      || ! grep -q '"exited"' "$WORK/stop-creating.events"; then
+      echo "::error::'min box stop $sc_name' printed Stopped, but the box is '${sc_state:-<none>}' with no recorded stop (the #4279 bug)"
+      cat "$WORK/stop-creating.stop.out" "$WORK/stop-creating.events" "$WORK/stop-creating.events.err" 2>/dev/null || true
+      mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$sc_seed"
+      fail
+    fi
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    if [ "$sc_try" -eq 2 ]; then
+      echo "::error::the start of $sc_name finished before the stop reached it twice, even with a ${sc_hold}s hold, so the refusal was never exercised"
+      fail
+    fi
+    echo "the start of $sc_name finished before the stop reached it; the stop was a correct stop. Trying again with a 60s hold"
+    continue
+  fi
   if [ "$rc" -ne 2 ] \
     || grep -q "Stopped" "$WORK/stop-creating.stop.out" "$WORK/stop-creating.stop.err" \
     || ! grep -q "is still being created, so it was not stopped" "$WORK/stop-creating.stop.err"; then
@@ -7980,7 +8014,14 @@ proof_box_stop_while_creating_is_refused() {
     rm -rf "$sc_seed"
     fail
   fi
-  if mnl box events "$sc_name" -o jsonl </dev/null 2>/dev/null | grep -q '"exited"'; then
+  if ! mnl box events "$sc_name" -o jsonl </dev/null >"$WORK/stop-creating.events" 2>"$WORK/stop-creating.events.err"; then
+    echo "::error::'min box events $sc_name' failed, so the proof cannot check that the refused stop wrote no ending"
+    cat "$WORK/stop-creating.events.err" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  if grep -q '"exited"' "$WORK/stop-creating.events"; then
     echo "::error::box $sc_name has an exited event, though the only stop was refused"
     mnl box events "$sc_name" </dev/null 2>&1 || true
     mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
@@ -8007,6 +8048,8 @@ proof_box_stop_while_creating_is_refused() {
     || { echo "::error::'min box rm --force $sc_name' failed"; rm -rf "$sc_seed"; fail; }
   rm -rf "$sc_seed"
   echo "box stop of a box still being created refused, and the start finished ($min_daemon) OK"
+  break
+  done
   echo "::endgroup::"
 }
 
