@@ -2,7 +2,7 @@
 //! tables, which decide: the library's reading of a question's name and id
 //! ([`question_of`]), which the kernel does not read itself, the normal form
 //! names are matched in ([`normalized`]), the deny-all drop line's reading
-//! of a refused datagram ([`deny_all_line`], NET-141), the L4 addressing the
+//! of a refused datagram ([`deny_all_line`]), the L4 addressing the
 //! forwarded-flow table and the lines take ([`L4Packet`]), and the test
 //! builders other modules' tests share.
 //!
@@ -12,7 +12,7 @@
 //! the answers the switch returns toward the box, and the lines about both
 //! are said from what the tables did.
 //!
-//! ## A deny-all box's queries (NET-141)
+//! ## A deny-all box's queries
 //!
 //! A row that declares no subnet and no DNS host pins nothing, but the
 //! resolver's port still takes its UDP queries, and a forwarded query
@@ -26,7 +26,7 @@
 //! queries REFUSED first, as the precision copy honest clients meet; this
 //! is the deciding copy, outside the VM.
 //!
-//! ## An allow-list box's queries (NET-141)
+//! ## An allow-list box's queries
 //!
 //! The kernel passes every UDP query to the resolver from a row that
 //! declared `egress.allow_dns_hosts`, whatever it names. The gate narrows
@@ -178,7 +178,7 @@ pub(crate) fn deny_all_question(payload: Option<&[u8]>) -> (String, Option<Recor
 const DNS_HEADER: usize = 12;
 
 /// The host-side narrowing of a UDP datagram to the resolver from a row that
-/// declared `egress.allow_dns_hosts` (NET-141): the first question that does
+/// declared `egress.allow_dns_hosts`: the first question that does
 /// not pass, normalized as names are matched here, with its type; or a
 /// placeholder in angle brackets, with no type, for a `payload` that is not
 /// a readable standard query with a question. `None` when the datagram
@@ -239,7 +239,7 @@ pub(crate) fn unmatched_question(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    //! The deny-all line's proofs (NET-141), plus the DNS wire builders the
+    //! The deny-all line's proofs, plus the DNS wire builders the
     //! gate's relay-level proofs share: the datagrams a test answers a box's
     //! lookup with are built with the same resolver-stack encoder
     //! (`hickory_proto`) the gate reads them with, honest IPv4 and UDP
@@ -514,7 +514,7 @@ pub(crate) mod tests {
         // (`from_utf8`) folds it to lowercase.
         let cased = |name: &str| Name::from_ascii(name).expect("query name parses");
 
-        // Zone A lookups pass: a sibling and the host row (NET-003), the
+        // Zone A lookups pass: a sibling and the host row, the
         // root dot and the case of the labels below the apex notwithstanding.
         for name in [
             "web.min.internal.",

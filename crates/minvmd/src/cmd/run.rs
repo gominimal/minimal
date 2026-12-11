@@ -70,8 +70,8 @@ pub fn run(
     }
     let timeout_secs = timeout_secs.unwrap_or(DEFAULT_DETACH_TIMEOUT_SECS);
 
-    // One line per VM start, naming the VM, its state directory (NET-052), and
-    // the boot images + switch it resolved (NET-049/NET-051). Only the process
+    // One line per VM start, naming the VM, its state directory, and
+    // the boot images + switch it resolved. Only the process
     // that will actually supervise the VM logs it: a `--detach` caller re-execs
     // `minvmd run` (without `--detach`) for the real start, so the line is
     // written once, by the process that owns the boot.
@@ -163,7 +163,7 @@ fn run_supervisor(detach: bool, timeout_secs: u64, root: tracing::span::EnteredS
     crate::cmd::ensure_hypervisor_accessible()?;
     // Likewise the sun_path limit: libkrun aborts on an over-long UDS path
     // deep in the VMM child; catch it here with a clear error instead. The
-    // egress gate's socket (NET-081) is bridged by the same mechanism the
+    // egress gate's socket is bridged by the same mechanism the
     // switch socket is, so it carries the same limit.
     crate::sock::check_uds_path_len(&crate::sock::resolve_uds_path()?)?;
     crate::sock::check_uds_path_len(&crate::net::resolve_switch_sock()?)?;
@@ -517,7 +517,7 @@ fn run_detach(timeout_secs: u64) -> Result<()> {
 /// The supervisor's box registry: it feeds the proxy attachments, compiles
 /// under the operator's deny-all opt-out, persists to `registry_file`, and
 /// sends a live box's revocation to the Box Egress Proxy control socket under
-/// the home directory (BEP-043). Only this start path sets that socket.
+/// the home directory. Only this start path sets that socket.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn supervisor_registry(
     proxy_attachments: crate::bep_attach::Attachments,
@@ -550,7 +550,7 @@ const SWITCH_ALREADY_BOUND: &str = "proxy already running";
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 const SWITCH_NOT_BOUND: &str = "proxy not found";
 
-/// The production binder of the node's mirrored binds (NET-138): it asks the
+/// The production binder of the node's mirrored binds: it asks the
 /// host switch (gvproxy's forwarder, on the switch socket) to listen at the
 /// node's reserved-range address on the host and forward to the same port at
 /// the guest node's own address, and to undo it.
@@ -969,31 +969,31 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         .set_nonblocking(false)
         .context("setting listener to blocking")?;
 
-    // The host-side table of published namespaces (NET-138): the rows the
-    // egress gate (NET-081) decides every frame leaving the VM by, filled in
+    // The host-side table of published namespaces: the rows the
+    // egress gate decides every frame leaving the VM by, filled in
     // this process on the host — never from anything the guest says. Held for
     // the supervisor's lifetime as the registration surface (the client-driven
     // path is a later task); published here with the one row the host itself
     // can name: the guest node's own namespace, the daemon's root-netns tap,
     // whose reach is the allow-all interim until the node-plane baseline set is
-    // enumerated (NET-130). Its address is this host's derivation from the
+    // enumerated. Its address is this host's derivation from the
     // registry's subnet, and the switch is configured with that same subnet
     // below — one value handed to both, so the row's lease and the switch's
     // address plan cannot drift apart. The daemon therefore keeps the egress
     // it had before the gate existed, its own package fetches above all.
     //
     // An own-address box's row is not one this process names on its own:
-    // the activating client registers the box over the control socket below
-    // (T66, #1711), and the registry hands out its switch address, so the
+    // the activating client registers the box over the control socket below,
+    // and the registry hands out its switch address, so the
     // row stands before the box's first frame. A frame from an address no
-    // row holds is dropped, unconditionally (NET-085), and the egress
+    // row holds is dropped, unconditionally, and the egress
     // default is in force (`UNREGISTERED_SOURCE_PHASE`, egress_gate): a row
     // with no egress section reaches nothing outside itself, unless the
     // operator set `MINVMD_EGRESS_DENY_ALL_OPT_OUT` when this process
-    // started (NET-077), and a publish at an address no row holds is
+    // started, and a publish at an address no row holds is
     // refused.
     //
-    // The proxy's attachment table (NET-133): one attachment per box, held
+    // The proxy's attachment table: one attachment per box, held
     // by this process for the VM's life. The registry is its one writer —
     // every box row it publishes is an attachment issued ahead of the row,
     // so the proxy holds the box before its first connection could arrive,
@@ -1004,7 +1004,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // table and its one line per attachment are the host's own state, ready
     // for the acceptor that reads them.
     let proxy_attachments = crate::bep_attach::Attachments::new();
-    // The operator's deny-all opt-out (NET-077), read once here as the VMM
+    // The operator's deny-all opt-out, read once here as the VMM
     // child reads it for the boot line: the registry compiles a client box
     // with no `egress` section by it, so the host gate keeps the default the
     // guest daemon was handed.
@@ -1013,8 +1013,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         egress_deny_all_opt_out,
         "host-side egress default opt-out for undeclared boxes"
     );
-    // The client boxes' registrations persist in this VM's state dir
-    // (NET-138): a supervisor restarted under a session's live box reloads
+    // The client boxes' registrations persist in this VM's state dir:
+    // a supervisor restarted under a session's live box reloads
     // its row detached, for the box to attach again or its creator to
     // resume inside the grace — never from anything the guest reports.
     let boxes = supervisor_registry(
@@ -1028,10 +1028,10 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // still lands on the default proxy port when it is free — and the one
     // resolved port is written twice: handed to the guest through the VMM
     // child's env onto the kernel command line, and declared as the node
-    // row's own publish. The daemon's setup publishes it at its address
-    // (NET-025); the port it publishes is the port the guest binds. The
-    // assignment owns the port's host-wide reservation for this VM's life
-    // (T93): two supervisors booting at the same moment contend for it in
+    // row's own publish. The daemon's setup publishes it at its address;
+    // the port it publishes is the port the guest binds. The
+    // assignment owns the port's host-wide reservation for this VM's life:
+    // two supervisors booting at the same moment contend for it in
     // the kernel, and the kernel releases it when this supervisor stops,
     // exits or crashes — never a pid file, never a stale entry to clean.
     let ports_dir = node_ports_dir().context("opening the node-port reservation directory")?;
@@ -1047,7 +1047,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         .try_register_node_namespace(node_port.port)
         .context("publishing the node namespace's row")?;
     // SIGTERM or SIGINT sent to the supervisor (a service manager's stop,
-    // or kill(1)) cancels and audits every pending ask (NET-045), then
+    // or kill(1)) cancels and audits every pending ask, then
     // stops the VM the same way `minvmd stop` does: the guest gets the
     // Shutdown RPC so the data volume's ext4 journal stays clean (informed
     // by #705), the VMM child is signalled and reaped, and the main
@@ -1110,8 +1110,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // A box's row goes with its shuttle connection: the gate reports which
     // addresses each relay carried at the relay's end, and this drainer thread
     // detaches those rows and withdraws them once their grace passes with no
-    // relay carrying them again, for the life of the process (NET-133,
-    // NET-138). Each
+    // relay carrying them again, for the life of the process.
+    // Each
     // withdrawal hands the box's published address back to the machine's
     // answerer, as the creator's withdrawal does, unless a live row or a
     // registration in flight under the name owns it — so a session ended
@@ -1119,27 +1119,27 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // process exits.
     let drainer_answerer = answerer_status.clone();
     boxes.spawn_withdrawal_drainer(move |name| drainer_answerer.release_address(name));
-    // The hostname proxy's publish state (T93): the cell the supervisor
+    // The hostname proxy's publish state: the cell the supervisor
     // writes a failed start's cause into and the control socket below
     // serves, so the CLI's surfaces read *why* the proxy is not serving
     // from the host side — the same host-side argument the answerer's read
     // already makes.
     let proxy_publish = crate::control::ProxyPublishStatus::new();
-    // Whether the Box Egress Proxy listens (BEP-062): the cell the guest
+    // Whether the Box Egress Proxy listens: the cell the guest
     // report door answers the in-VM daemon's proxy-listening read from.
     // Empty until the proxy below starts, so a boot without one answers
     // `false` and the guest's DNS gate fails steered names closed.
     let bep_listening = crate::control::BepListening::new();
 
-    // The host-side door to the box table (T66): the control socket the
+    // The host-side door to the box table: the control socket the
     // activating client registers an own-address box on, reads its
     // allocated switch and loopback addresses from, and asks for the
     // answerer's state — the read that never goes through the in-VM
     // daemon, because a guest relaying a host fact is forgeable from
     // inside the escape boundary — and the guest report door's bridge pair
-    // beside it (T94, NET-138). Both are bound before the guest boots, so a
+    // beside it. Both are bound before the guest boots, so a
     // session activated against this VM can only ever be handed an address
-    // this table holds. A bind failure of either is fatal (#1790): with no
+    // this table holds. A bind failure of either is fatal: with no
     // control socket no own-address box can register, and the gate admits
     // no unregistered source, so a VM booted without it would run boxes
     // that reach nothing — the supervisor exits naming the socket instead.
@@ -1152,12 +1152,12 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         &bep_listening,
     )?;
 
-    // The guest telemetry door (TEL-034): bound only with telemetry on,
+    // The guest telemetry door: bound only with telemetry on,
     // and handed to the VMM child the same way, so the guest daemon's
     // records reach this process's exporter and spool over the vsock
     // bridge and the guest needs no endpoint. Best-effort like the doors
     // above: a bind failure is warned and the VM boots without it, and the
-    // guest then spools alone (TEL-046).
+    // guest then spools alone.
     let guest_telemetry_door = if mlog::otel::telemetry_enabled() {
         crate::control::resolve_control_sock()
             .and_then(|sock_path| crate::guest_telemetry::spawn_guest_telemetry_door(&sock_path))
@@ -1173,7 +1173,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         None
     };
 
-    // The host answerer (NET-138): the box zone's answerer on the host
+    // The host answerer: the box zone's answerer on the host
     // loopback, answering from this host-authored table — the same
     // semantics the native daemon's answerer gives, over the same shared
     // decision — so the in-VM daemon starts no answerer of its own and the
@@ -1202,7 +1202,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         );
     }
 
-    // The node's mirrored binds (NET-138): a host-address box shares the
+    // The node's mirrored binds: a host-address box shares the
     // guest node's namespace, so its listeners open on the host at the
     // node's own reserved-range address, allocated by the machine's
     // answerer like a box's. The upkeep thread feeds the host-side
@@ -1253,7 +1253,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // before the switch so the switch drops first: no delivery is in
     // flight when the proxy is stopped.
     let mut _bep_proxy: Option<BepProxy> = None;
-    // The reclaim watcher's copy (NET-150): it asks this switch to publish
+    // The reclaim watcher's copy: it asks this switch to publish
     // the preferred proxy port once that port is free.
     let reclaim_switch_sock = switch_sock.clone();
     let _gvproxy = match (gvproxy_binary, switch_sock) {
@@ -1273,7 +1273,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
                 crate::net::resolve_gate_sock().context("resolving egress gate socket")?;
             crate::sock::remove_stale_socket(&gate_sock)
                 .context("removing stale egress gate socket")?;
-            // ── The Box Egress Proxy's delivery wiring (NET-132) ─────────────
+            // ── The Box Egress Proxy's delivery wiring ─────────────
             // One token per boot, minted like the marker nonce above: the
             // proof a delivered connection belongs to this boot, written
             // ahead of every delivery's header. The peer receives it
@@ -1336,13 +1336,13 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             } else {
                 None
             };
-            // ── The Box Egress Proxy itself (BEP-015) ───────────────────────
+            // ── The Box Egress Proxy itself ───────────────────────
             // A production boot starts `bep serve` on the socket the wire
             // names, with this boot's token on its standard input: the
             // proxy is the acceptor, and the token reaches no file and no
             // argv. The stand-in replaces it under its flag, so the two
             // never contend for the path. `bep` keeps its keys in the macOS
-            // Keychain, or on Linux in the TPM or Secret Service (BEP-088),
+            // Keychain, or on Linux in the TPM or Secret Service,
             // so both hosts start it. Best-effort, like a missing gvproxy: a
             // boot without the proxy, or with one that refuses to start,
             // still runs boxes, without a credentialed lane.
@@ -1372,7 +1372,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
                 _bep_proxy.as_ref().map(BepProxy::listening)
             };
             // The guest door answers the in-VM daemon's proxy-listening
-            // read from the same flag the delivery wiring reads (BEP-062).
+            // read from the same flag the delivery wiring reads.
             if let Some(listening) = &proxy_listening {
                 bep_listening.attach(std::sync::Arc::clone(listening));
             }
@@ -1387,8 +1387,8 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             ) {
                 Ok(gvproxy) => {
                     let subnet = boxes.subnet();
-                    // The node's mirrored binds go through this switch
-                    // (NET-138). Every registry clone shares one mirror, so
+                    // The node's mirrored binds go through this switch.
+                    // Every registry clone shares one mirror, so
                     // the clone the binder is set on is dropped at once.
                     drop(boxes.clone().with_mirror_binder(std::sync::Arc::new(
                         SwitchMirrorBinder {
@@ -1458,7 +1458,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     let volume_path = crate::volume::resolve_data_volume_path();
     let volume_preexisted = crate::cmd::volume_preexists(&volume_path);
 
-    // The gate over the marker socket, for the supervisor's life (T93): the
+    // The gate over the marker socket, for the supervisor's life: the
     // guest's boot beacon and its proxy publish reports — success or the
     // terminal address-in-use refusal — travel the one existing control path
     // from inside a microVM to this daemon, the boot-marker channel, and the
@@ -1478,18 +1478,18 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     let mut child;
     let mut child_pid;
     // How many times this start has asked the guest to publish the hostname
-    // proxy (T93): the first boot plus every redraw an address-in-use
+    // proxy: the first boot plus every redraw an address-in-use
     // publish forced. The bound is [`crate::control::PUBLISH_TRIES`], and it
     // is the loop below that counts.
     let mut publish_tries: usize = 0;
-    // The port whose publish the start left unconfirmed (T93), when it did:
+    // The port whose publish the start left unconfirmed, when it did:
     // the guest's late report, if it ever comes, confirms it after the loop.
     let mut unconfirmed_port = None;
     // Whether the start brought the VM up with its proxy down on a held
-    // port (NET-021): the held-port watcher then owns the publish.
+    // port: the held-port watcher then owns the publish.
     let mut proxy_down_at_start = false;
     loop {
-        // This boot's publish generation (T93): drawn fresh for every boot,
+        // This boot's publish generation: drawn fresh for every boot,
         // handed beside the port, and echoed by the guest in every publish
         // report, so a report is told apart from a killed boot's even when
         // both boots were handed the same port.
@@ -1512,7 +1512,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         // Every return from here to READY (the spawn's `?`, the lifecycle
         // lock, read and write `?`s, the `bail!` on a lifecycle changed
         // during spawn, a failed wait) exports `vm.boot` with an error
-        // status (TEL-035), as `minvmd boot` does; reaching READY clears it.
+        // status, as `minvmd boot` does; reaching READY clears it.
         let boot_failed = crate::telemetry::ErrorUnlessOk::new(&boot_span);
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("__krun-vmm");
@@ -1539,11 +1539,11 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
             // kernel hands unrecognized `KEY=VALUE` tokens to init as env vars.
             // The explicit `.env` also shadows any inherited operator override
             // under the same name, so the child carries exactly this resolution —
-            // the same port the node row registered. On a redraw (T93) this is
+            // the same port the node row registered. On a redraw this is
             // the one line that moves: the fresh boot publishes on the port the
             // fresh draw reserved, handed the same way. No answerer port rides:
-            // the in-VM daemon starts no answerer on a VM-backed host
-            // (NET-138), and the host answerer serves the zone.
+            // the in-VM daemon starts no answerer on a VM-backed host,
+            // and the host answerer serves the zone.
             .env(crate::vm::NODE_PROXY_PORT_ENV, node_port.port.to_string())
             .env(
                 crate::vm::PUBLISH_GENERATION_ENV,
@@ -1616,7 +1616,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         boot_failed.ok();
         drop(boot_span);
 
-        // T93: watch what became of the port this start reserved. The guest
+        // Watch what became of the port this start reserved. The guest
         // reports the publish's outcome over the marker channel — served, or
         // refused for address-in-use (a terminal report: the guest has
         // stopped retrying, so nothing else will say it) — and the watch is
@@ -1770,7 +1770,7 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
         _ => None,
     };
 
-    // T93: an unconfirmed publish stays unconfirmed until the guest's report
+    // An unconfirmed publish stays unconfirmed until the guest's report
     // says otherwise. The marker channel is the supervisor's to drain from
     // here on — nothing past the start reads it — so a late serving report
     // for the port clears the state, and a late refusal says the port is
@@ -1934,15 +1934,15 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     let status = child.wait().context("waiting for VMM child")?;
     // The VM is gone, so the guest telemetry door's connection ends: let
     // the door hand the guest's last records (its shutdown) to the host's
-    // endpoint before this process exits, bounded (TEL-034). The spool
+    // endpoint before this process exits, bounded. The spool
     // already holds them either way.
     if guest_telemetry_door.is_some() {
         crate::guest_telemetry::drain_at_exit(crate::guest_telemetry::DRAIN_AT_EXIT);
     }
     // The VM is gone, so no answer to a pending ask can still matter: each
-    // is cancelled and audited before the supervisor exits (NET-045).
+    // is cancelled and audited before the supervisor exits.
     crate::control::stop_pending_asks(&boxes);
-    // The one-per-stop line (NET-055): the supervisor observes every stop of
+    // The one-per-stop line: the supervisor observes every stop of
     // its VM — `min stop`, `minvmd stop`, a guest poweroff, a crash — as the
     // VMM child exiting, and it is the line's only witness: the `minvmd stop`
     // CLI logs none of its own, because whenever it stops something this
@@ -2123,7 +2123,7 @@ impl BepProxy {
         // The proxy reads one line, then waits for the end of its input.
         // Our end goes back into the child, so it closes when the watcher
         // drops the child or this process exits for any reason: a crash or
-        // SIGKILL closes it too, and the proxy stops (#2501).
+        // SIGKILL closes it too, and the proxy stops.
         let written = match child.stdin.as_mut() {
             Some(stdin) => stdin
                 .write_all(line.as_bytes())
@@ -2243,9 +2243,9 @@ struct BepWatch {
 type OnListening = Box<dyn Fn(std::sync::Arc<std::sync::atomic::AtomicBool>) + Send + 'static>;
 
 /// The hook that names the boxes of `boxes` to the proxy each time it starts
-/// to listen (BEP-063, #2617), on a thread of its own so the watcher does
+/// to listen, on a thread of its own so the watcher does
 /// not wait for it. The list names `listener`, the proxy's listener, as its
-/// owner, so it decides only the boxes this host registered (#4077). The
+/// owner, so it decides only the boxes this host registered. The
 /// thread sends the list again until the proxy takes it or stops listening.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn send_live_boxes_on_listening(
@@ -2626,8 +2626,8 @@ fn start_bep_proxy(
 /// none was.
 ///
 /// A socket in the pool is a lane onto the host for the box whose share
-/// holds it. The gate decides who may reach the proxy's address
-/// (NET-134, T45, #1885): `egress::proxy_lane_admits` refuses a frame to
+/// holds it. The gate decides who may reach the proxy's address:
+/// `egress::proxy_lane_admits` refuses a frame to
 /// it from a row that declared no credentialed upstream. The shares follow
 /// the same declaration (§7.1), so a row with no lane holds no socket. A
 /// production boot that started `bep serve` registers rows, and the proxy
@@ -2686,7 +2686,7 @@ impl switch::bep_host::BepBoxSource for CredentialedBoxes {
 
     fn box_id_for_source(&self, source: std::net::Ipv4Addr) -> Option<crate::bep_attach::BoxId> {
         // The cohort's address answers the reserved cohort id only while
-        // the acceptor listens and a lane member is resident (BEP-084).
+        // the acceptor listens and a lane member is resident.
         if self.cohort_source() == Some(source) {
             return Some(switch::bep_host::COHORT_BOX_ID);
         }
@@ -2733,12 +2733,12 @@ const SKIP_BIND_REFUSED: &str = "bind refused";
 const SKIP_LOOPBACK_ANSWERING: &str = "a listener is already answering on loopback";
 
 /// Why a candidate the reservation could not take is skipped: another VM's
-/// supervisor holds the per-port lock (T93).
+/// supervisor holds the per-port lock.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 const SKIP_RESERVED_BY_ANOTHER_VM: &str = "another VM's reservation holds it";
 
 /// Why a candidate the node itself binds is skipped, whatever any probe
-/// says about it (T93): the node's own daemons hold these ports on every
+/// says about it: the node's own daemons hold these ports on every
 /// VM-backed boot, so handing one to a VM publishes nothing and moves the
 /// port's real holder off a port it never left.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
@@ -2761,7 +2761,7 @@ const NODE_RESERVED_PORTS: &[u16] = &[crate::net::answerer::DEFAULT_ANSWERER_POR
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 const PORTS_DIR_MODE: u32 = 0o700;
 
-/// The directory this user's node-port reservations live in (T93): one
+/// The directory this user's node-port reservations live in: one
 /// directory per user, so a host's users never arbitrate with each other —
 /// the single-operator premise leaves that residual to the bind probe —
 /// while a user's own two VMs do, by the per-port lock
@@ -2854,7 +2854,7 @@ fn create_private_dir(dir: &std::path::Path) -> Result<()> {
 }
 
 /// A ports directory that already exists is only usable when this user owns
-/// it and it is not wider than [`PORTS_DIR_MODE`] (T93): a directory some
+/// it and it is not wider than [`PORTS_DIR_MODE`]: a directory some
 /// other user owns, or a world-writable one, would let a claim on this
 /// user's VMs' ports be taken or watched by anyone, and a created-here
 /// directory is never that. The lock files themselves are never unlinked —
@@ -2897,7 +2897,7 @@ fn verify_ports_dir(ports: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// The host-wide reservation on one node port (T93): an exclusive advisory
+/// The host-wide reservation on one node port: an exclusive advisory
 /// lock on the port's own file in this user's ports directory
 /// ([`node_ports_dir`]), held by the supervisor as an open file description
 /// for the VM's life. The kernel releases it when the supervisor stops the
@@ -2960,7 +2960,7 @@ enum CandidateCheck {
 }
 
 /// Checks one node-port candidate and, when it passes, takes its
-/// reservation before returning it (T93): the node-reserved set first
+/// reservation before returning it: the node-reserved set first
 /// ([`NODE_RESERVED_PORTS`], whether or not anything is bound), then the
 /// probes — the bind on the published address with the wildcard as the
 /// extra holder check, then, for TCP, the connect probe — and the
@@ -3019,7 +3019,7 @@ fn candidate_verdict(
     }
 }
 
-/// One line per skipped candidate (T93): the port and the reason it was
+/// One line per skipped candidate: the port and the reason it was
 /// passed over — another VM's reservation, a port the node reserves for
 /// itself, or a bind or connect probe that refused it — so the log says
 /// every port a start considered and why it moved on, not just the one it
@@ -3033,7 +3033,7 @@ fn log_skipped_candidate(port: u16, reason: &'static str) {
     );
 }
 
-/// One line per reserved node port (T93): the port the supervisor holds the
+/// One line per reserved node port: the port the supervisor holds the
 /// reservation on for the VM's life, released by the kernel when the VM's
 /// supervisor stops, exits or crashes.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
@@ -3044,7 +3044,7 @@ fn log_reserved_candidate(port: u16) {
 /// One node port's assignment: the port handed to the guest, the port the
 /// assignment preferred, and — when the two differ — which check refused the
 /// preferred one. The last two fields are the assignment's log line. The
-/// assignment owns the port's reservation (T93): the supervisor holds it for
+/// assignment owns the port's reservation: the supervisor holds it for
 /// the VM's life, and the kernel releases it when the VM's supervisor stops,
 /// exits or crashes — the reservation moves with the assignment, never into
 /// a registry the exit path has to remember to clean.
@@ -3058,10 +3058,10 @@ struct NodePortAssignment {
     preferred: u16,
     /// Why `preferred` was not handed, when it was not.
     skipped: Option<&'static str>,
-    /// Whether the port came from the operator's pin rather than the draw
-    /// (T93): a configured port never redraws, so a publish that finds the
+    /// Whether the port came from the operator's pin rather than the draw:
+    /// a configured port never redraws, so a publish that finds the
     /// port taken starts the VM with its proxy down, and the held-port
-    /// watcher publishes the port once it frees (NET-021).
+    /// watcher publishes the port once it frees.
     configured: bool,
     /// The host-wide reservation this supervisor holds on `port` for the
     /// VM's life ([`NodePortReservation`]). Holding it is the whole job, and
@@ -3077,7 +3077,7 @@ struct NodePortAssignment {
 /// ([`crate::vm::NODE_PROXY_PORT_ENV`] set in this supervisor's own env) wins
 /// over the draw — probed and reserved like any other candidate, but a pin
 /// some check refuses fails the start naming the port, because it never
-/// redraws (T93) — and the one resolved port is what both the guest handoff
+/// redraws — and the one resolved port is what both the guest handoff
 /// (the VMM child's env) and the node row's own publish are written from:
 /// handed == registered, never two resolutions. The assignment logs one
 /// line ([`log_node_port_assignment`]), which is where a host running two
@@ -3085,7 +3085,7 @@ struct NodePortAssignment {
 /// or had to give it up, and one line per candidate it skipped along the
 /// way ([`log_skipped_candidate`]). The zone answerer's port is deliberately
 /// not the node's to hand: on a VM-backed host the in-VM daemon starts no
-/// answerer (NET-138) and the host answerer serves the zone, so a handed
+/// answerer and the host answerer serves the zone, so a handed
 /// answerer port would be an admitted port with nothing behind it.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn assign_node_proxy_port(dir: &std::path::Path) -> Result<NodePortAssignment> {
@@ -3109,10 +3109,10 @@ fn assign_node_proxy_port_from(
     Ok(proxy)
 }
 
-/// The operator's pin (T93): probed and reserved like a drawn port. The
+/// The operator's pin: probed and reserved like a drawn port. The
 /// configured port never redraws, because a start that moved the surface
 /// would publish a port the operator did not pin. A pin that another
-/// program or another VM holds does not fail the start (NET-021): the
+/// program or another VM holds does not fail the start: the
 /// guest is handed the pin, its publish is refused, and the VM starts with
 /// its proxy down until the held-port watcher publishes the pin. A pin on
 /// a port the node keeps for its own daemons can never serve, so it fails
@@ -3157,7 +3157,7 @@ fn configured_node_port(dir: &std::path::Path, port: u16) -> Result<NodePortAssi
 }
 
 /// Who listens on `port` on this host — its pid, and the holder as
-/// `pid <pid> (<exe>)` — when the host lets this user see it (T93): the
+/// `pid <pid> (<exe>)` — when the host lets this user see it: the
 /// start failure names the holder so the operator knows what to free, and
 /// the publish watch matches the pid against the processes this supervisor
 /// spawned. `None` when no visible process holds it — a listener of another
@@ -3291,7 +3291,7 @@ fn port_holder(_port: u16) -> Option<(u32, String)> {
 
 /// The assignment's one line, written by the hostname proxy's own log
 /// ([`crate::net::proxy_reclaim::log_proxy_port_assignment`]): info when the
-/// start took the preferred port, warn when it skipped it (NET-151). A
+/// start took the preferred port, warn when it skipped it. A
 /// preferred port refused because something holds it names that holder's
 /// pid and executable, so the log says which process owns the port the boot
 /// moved off.
@@ -3316,7 +3316,7 @@ fn log_node_port_assignment(assigned: &NodePortAssignment) {
     );
 }
 
-/// The reclaim watcher's check (NET-150): the same checks the assignment
+/// The reclaim watcher's check: the same checks the assignment
 /// holds the preferred port to ([`candidate_verdict`]), and the port's
 /// reservation taken when they pass. It logs nothing, because the watcher
 /// runs it on every probe while the port stays held.
@@ -3333,7 +3333,7 @@ pub(crate) fn proxy_reclaim_check(
     }
 }
 
-/// The reclaim watcher's publish (NET-150): asks the switch at `switch_sock`
+/// The reclaim watcher's publish: asks the switch at `switch_sock`
 /// to listen on `127.0.0.1:<preferred>` and forward to the guest proxy at
 /// `node`'s `<substitute>` port.
 ///
@@ -3437,7 +3437,7 @@ fn loopback_answers(port: u16) -> bool {
 /// preferred port is already held. The probe releases its socket, so between
 /// the assignment and the guest's bind inside the VM the port could still be
 /// taken by another process — a lost race the guest's own log tail shows
-/// (a handed port never silently moves, NET-024).
+/// (a handed port never silently moves).
 ///
 /// For a TCP port, free means the bind probe succeeds on the loopback address
 /// the hostname surface is published on and on the wildcard
@@ -3447,7 +3447,7 @@ fn loopback_answers(port: u16) -> bool {
 /// ([`fallback_port`]). The answerer's UDP probe is unchanged: a UDP socket
 /// never accepts a connection, so the wildcard bind is the whole question
 /// there. Every check a candidate passes ends in the reservation being taken
-/// ([`check_candidate`], T93): the draw never hands a port it does not hold
+/// ([`check_candidate`]): the draw never hands a port it does not hold
 /// host-wide, so two VMs booting at the same moment cannot draw the same
 /// port — the `flock` is the arbiter, and the loser skips, logs the reason,
 /// and draws again.
@@ -3588,7 +3588,7 @@ fn fallback_port(
 // the supervisor's life, classifying each connection by the first line it
 // peeks, handing each event to the supervisor over one channel.
 
-/// The first line of the guest's terminal publish refusal (T93): the port
+/// The first line of the guest's terminal publish refusal: the port
 /// named on the line after it could not be published because something held
 /// it. Pinned beside its guest-side twin (minimald's
 /// `PROXY_PORT_HELD_BEACON`); the guest's report is a terminal fact, so the
@@ -3596,13 +3596,13 @@ fn fallback_port(
 #[cfg(any(minvmd_libkrun, test))]
 const PROXY_PORT_HELD_LINE: &str = "PROXY_PORT_HELD";
 
-/// The first line of the guest's publish report (T93): the port named on the
+/// The first line of the guest's publish report: the port named on the
 /// line after it is serving. Pinned beside its guest-side twin (minimald's
 /// `PROXY_SERVING_BEACON`).
 #[cfg(any(minvmd_libkrun, test))]
 const PROXY_SERVING_LINE: &str = "PROXY_SERVING";
 
-/// One classified connection off the marker socket (T93): the boot beacon —
+/// One classified connection off the marker socket: the boot beacon —
 /// `READY` or `MOUNT_FAILED` — or one of the guest's publish reports. A
 /// report carries the publish generation the guest echoed from its boot
 /// line, or `None` from a guest too old to echo one.
@@ -3634,7 +3634,7 @@ impl MarkerEvent {
     }
 }
 
-/// What becomes of one publish report the running boot's watch reads (T93).
+/// What becomes of one publish report the running boot's watch reads.
 #[cfg(any(minvmd_libkrun, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReportFate {
@@ -3645,8 +3645,8 @@ enum ReportFate {
     Straggler,
 }
 
-/// Whose report this is, by the publish generation the guest echoed
-/// (T93). The port cannot tell: a killed boot and the next one are often
+/// Whose report this is, by the publish generation the guest echoed.
+/// The port cannot tell: a killed boot and the next one are often
 /// handed the same port — the preferred one, across starts — while the
 /// generation is drawn fresh for every boot. A report carrying this boot's
 /// generation is this boot's, before or after READY, since nothing in the
@@ -3665,7 +3665,7 @@ fn report_fate(reported: Option<u64>, boot_generation: u64, after_ready: bool) -
     }
 }
 
-/// A fresh publish generation for one boot (T93): a discriminator, not a
+/// A fresh publish generation for one boot: a discriminator, not a
 /// secret, so it need only be distinct per boot, within a start and across
 /// starts. `RandomState` seeds from the OS's
 /// randomness once per thread and steps per instance; the pid and the clock
@@ -3684,13 +3684,13 @@ fn draw_publish_generation() -> u64 {
     hasher.finish()
 }
 
-/// Bind the host's two box doors beside each other before the guest boots
-/// (T66, T94, NET-138): the box-registration control socket at
+/// Bind the host's two box doors beside each other before the guest boots:
+/// the box-registration control socket at
 /// `control_sock_path`, whose accept loop's handle the caller holds for the
 /// daemon's life, and the guest report door beside it, answered as the env
 /// pair the VMM child registers the door's vsock port from. Either bind
 /// failing is the supervisor's startup error, naming the socket and the
-/// cause (#1790): under the in-force gate a box with no host row reaches
+/// cause: under the in-force gate a box with no host row reaches
 /// nothing, so there is no interim a boot without its doors could degrade
 /// to.
 #[cfg_attr(
@@ -3743,7 +3743,7 @@ fn bind_box_doors(
     Ok((control, guest_report_door))
 }
 
-/// Bind the guest report door (T94) beside `control_sock_path` and answer
+/// Bind the guest report door beside `control_sock_path` and answer
 /// the env pair the VMM child registers the door's vsock port at
 /// [`minimald_rpc::VM_HOST_BOX_REPORT_PORT`] from — the bridge's two halves
 /// as one step, so the door is bound only once the bridge is up. A bind
@@ -3775,7 +3775,7 @@ fn guest_report_door_env(
     Ok((crate::control::GUEST_REPORT_SOCK_ENV, door))
 }
 
-/// Parses one publish report's lines (T93): the verb, the port, and the
+/// Parses one publish report's lines: the verb, the port, and the
 /// publish generation the guest echoed — an empty third line, which is what
 /// a guest too old to echo one leaves, is `None`. `None` overall when the
 /// report is malformed: an unknown verb, a port that is not one, or a
@@ -3794,7 +3794,7 @@ fn parse_publish_report(verb: &str, port: &str, generation: &str) -> Option<Mark
     }
 }
 
-/// The marker socket's file, removed at the supervisor's exit (T93): the
+/// The marker socket's file, removed at the supervisor's exit: the
 /// gate keeps the listener accepting past the first beacon, so the path is
 /// held for the supervisor's life and taken away once at whatever exit it
 /// takes — a failed start, a stop, or a crash that ends the process anyway.
@@ -3809,8 +3809,8 @@ impl Drop for MarkerSocketFile {
 }
 
 /// Accepts on the marker socket for the supervisor's life, classifying each
-/// connection into one [`MarkerEvent`] for the supervisor's one channel
-/// (T93). A report whose port does not parse is warned and dropped: the
+/// connection into one [`MarkerEvent`] for the supervisor's one channel.
+/// A report whose port does not parse is warned and dropped: the
 /// reports are a courtesy the decisions never hang on, and a malformed one
 /// fails nothing on its own.
 #[cfg(minvmd_libkrun)]
@@ -3840,7 +3840,7 @@ fn spawn_marker_gate(
 }
 
 /// Classifies one marker connection by peeking its first line without
-/// consuming it (T93): [`crate::cmd::read_ready_beacon`] reads the beacon's
+/// consuming it: [`crate::cmd::read_ready_beacon`] reads the beacon's
 /// own first line, so the gate may only peek. A publish report consumes its
 /// two lines here — verb, then port — and anything else is handed to the
 /// beacon reader whole. A report's third line is the publish generation,
@@ -3968,7 +3968,7 @@ fn await_boot_beacon(
     }
 }
 
-/// One line per dropped straggler report (T93): the port it names, the
+/// One line per dropped straggler report: the port it names, the
 /// generation it carried, and this boot's generation, so the log says whose
 /// report was skipped and why.
 #[cfg(any(minvmd_libkrun, test))]
@@ -3986,7 +3986,7 @@ fn log_straggler(event: &MarkerEvent, boot_generation: u64, when: &str) {
     }
 }
 
-/// How a publish report's generation reads in the log (T93): the
+/// How a publish report's generation reads in the log: the
 /// generation the guest echoed, or `absent` for a report that carried none —
 /// a word, never a number, so a token-less report cannot pass for one.
 #[cfg(any(minvmd_libkrun, test))]
@@ -3995,7 +3995,7 @@ fn report_generation_field(reported: Option<u64>) -> String {
 }
 
 /// A kept publish report as the decision reads it, re-probed host-side and
-/// logged (T93), so the daemon's log names the outcome the supervisor
+/// logged, so the daemon's log names the outcome the supervisor
 /// *checked* for the port, not only the one the guest claimed — and the
 /// generation the report carried beside this boot's, so a report that lost
 /// its generation on the way is visible, not silently kept. `None` for a
@@ -4031,7 +4031,7 @@ fn publish_report_of(
 }
 
 /// How long the supervisor waits for the guest's publish reports after the
-/// READY beacon (T93). The reports settle within the guest's own first
+/// READY beacon. The reports settle within the guest's own first
 /// publish attempt — the proxy task starts with the daemon's serve loop,
 /// and its expose rides the shuttle — so this is only the bound that keeps
 /// a guest that never reports (a degraded boot whose publish keeps its
@@ -4041,13 +4041,13 @@ fn publish_report_of(
 const PUBLISH_WATCH_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How much longer the watch waits for the guest's report when the bound
-/// expired with the port answering but its holder unnameable (T93): a short
+/// expired with the port answering but its holder unnameable: a short
 /// grace, because ambiguity alone must never redraw, and the report is the
 /// one voice that can settle it.
 #[cfg(minvmd_libkrun)]
 const NO_REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Watches what became of the port this start reserved (T93): the guest's
+/// Watches what became of the port this start reserved: the guest's
 /// report — serving, or refused for address-in-use — or, at the bound, the
 /// supervisor's own identification of the port's holder. Whichever report
 /// arrives is re-probed host-side and the check logged, so the daemon's log
@@ -4126,7 +4126,7 @@ fn watch_proxy_publish(
     GuestPublish::NoReport { port, holder }
 }
 
-/// The guest's publish report, if one arrives inside `bound` (T93): served,
+/// The guest's publish report, if one arrives inside `bound`: served,
 /// or refused for address-in-use, each re-probed and logged
 /// ([`publish_report_of`]). A report another boot sent ([`report_fate`],
 /// after READY) is skipped with a line, and so is a beacon inside the wait —
@@ -4289,7 +4289,7 @@ mod tests {
 
     #[test]
     fn a_publish_refusal_before_ready_is_not_dropped() {
-        // T93: the guest's publish drive runs beside its boot path, so this
+        // The guest's publish drive runs beside its boot path, so this
         // boot's refusal can reach the marker channel before READY. It
         // carries this boot's generation, so the READY wait keeps it, the
         // watch reads it, and the decision redraws the drawn port instead
@@ -4708,7 +4708,7 @@ mod tests {
         // still lands on the default proxy port — the case the session e2e's
         // hardcoded 7654 depends on.
         // The port is released before the draw probes it, so another
-        // process on the host can take it in between (#2653): a skip is
+        // process on the host can take it in between: a skip is
         // that lost race only while the port is held again, so the draw
         // asks for a fresh port then, and a skip of a port nothing holds
         // fails at once.
@@ -4865,7 +4865,7 @@ mod tests {
     }
 
     /// How many times a step that releases a port asks for it again when
-    /// another test in the process took it first (#2653).
+    /// another test in the process took it first.
     const NODE_PORT_RACE_ATTEMPTS: usize = 16;
 
     #[test]
@@ -4891,7 +4891,7 @@ mod tests {
         // default proxy port depends on. Released on the wildcard the probe
         // addresses, like the hold above.
         // Another test in the process can take the released port before the
-        // probe runs (#2653): that is a lost race, not a wrong answer, so a
+        // probe runs: that is a lost race, not a wrong answer, so a
         // skipped preferred port releases a fresh one and asks again. A probe
         // that refuses every free port still fails after the last attempt.
         let mut handed_as_asked = None;
@@ -4936,11 +4936,11 @@ mod tests {
         // The operator's override resolves the port, and the one resolved
         // port is written twice from the same value: handed to the guest
         // through the VMM child's env, and declared as the node row's own
-        // publish. The pin is held to the same checks a drawn port is
-        // (T93), so pin a port this test knows is free — and the one
+        // publish. The pin is held to the same checks a drawn port is,
+        // so pin a port this test knows is free — and the one
         // resolved port is what both the handoff and the row carry.
         let previous = std::env::var(crate::vm::NODE_PROXY_PORT_ENV).ok();
-        // The released pin has the same race as the free port above (#2653):
+        // The released pin has the same race as the free port above:
         // a pin another test took fails the start, so release a fresh one and
         // pin again.
         let mut last_refusal = None;
@@ -5114,7 +5114,7 @@ mod tests {
     fn node_port_draw_skips_a_held_preferred_port_and_hands_it_back_once_released() {
         let ports = tempfile::tempdir().expect("a test reservation dir");
         // Released, the port is anyone's on the host until the second draw
-        // probes it (#2653): a second draw that skips a port something holds
+        // probes it: a second draw that skips a port something holds
         // again lost that race, so the whole round runs again on a fresh
         // port. A skip of a port nothing holds fails at once.
         let mut handed_back = None;
@@ -5147,7 +5147,7 @@ mod tests {
 
     /// The holder lookup names the pid of a listener in another process —
     /// procfs on Linux, `lsof` on macOS — which is what the publish watch
-    /// matches against the pids this supervisor spawned (T93).
+    /// matches against the pids this supervisor spawned.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn port_holder_identifies_a_child_listener_pid() {
@@ -5303,7 +5303,7 @@ mod tests {
         // Its own reservation dir: no test takes a flock in the real one.
         let ports = tempfile::tempdir().expect("a test reservation dir");
         // Two supervisors drawing at the same moment contend for the port in
-        // the kernel (T93): the flock is held by the open file description,
+        // the kernel: the flock is held by the open file description,
         // so the second draw — another thread here, another process in
         // production — finds the first's reservation held, skips the port
         // with its reason, and draws again. Exactly one walk lands on the
@@ -5363,7 +5363,7 @@ mod tests {
         // Its own reservation dir: no test takes a flock in the real one.
         let ports = tempfile::tempdir().expect("a test reservation dir");
         // The reservation is the supervisor's open file, no pid file and no
-        // stale entry to clean (T93): held, a second supervisor's take is
+        // stale entry to clean: held, a second supervisor's take is
         // refused; dropped — the VM stopped, the supervisor exited, or it
         // crashed and the kernel closed the fd — the same port is free to
         // the next boot's take. The lock file itself stays: minimal never
@@ -5402,10 +5402,10 @@ mod tests {
         // Its own reservation dir: no test takes a flock in the real one.
         let ports = tempfile::tempdir().expect("a test reservation dir");
         // The answerer's hook port is the node's own, whatever any probe
-        // says about it (T93): nothing binds it while this test runs, and
+        // says about it: nothing binds it while this test runs, and
         // the draw still never hands it — a VM handed the hook port would
-        // publish on the port the host's zone answerer serves from
-        // (NET-138), so the skip is a fact about the port, not a fact
+        // publish on the port the host's zone answerer serves from,
+        // so the skip is a fact about the port, not a fact
         // about what happens to be bound at it now.
         let hook = crate::net::answerer::DEFAULT_ANSWERER_PORT;
         assert!(
@@ -5433,7 +5433,7 @@ mod tests {
     /// not, the node namespace's row included — and the pool a peer would
     /// build holds nothing. A listening acceptor (`bep serve`, or the
     /// stand-in under its flag) is what registers rows, and only the rows
-    /// that declared a credentialed upstream (NET-134).
+    /// that declared a credentialed upstream.
     #[tokio::test]
     async fn production_wiring_leaves_pool_len_zero_with_rows_registered() {
         let subnet = switch::SwitchSubnet::default();
@@ -5616,7 +5616,7 @@ mod tests {
         );
     }
 
-    /// T94: the guest report door's bridge is one step. Binding the door
+    /// The guest report door's bridge is one step. Binding the door
     /// and answering the env the VMM child registers the door's vsock port
     /// from happen together, so the door is bound only once the bridge is
     /// up: the pair names a live socket at the door's own file name beside
@@ -5681,7 +5681,7 @@ mod tests {
         );
     }
 
-    /// #1790: a door that cannot bind is the supervisor's startup error,
+    /// A door that cannot bind is the supervisor's startup error,
     /// never a warning the VM boots past. A non-socket file at the control
     /// socket's path refuses the control bind, and one at the guest door's
     /// path refuses the door's; each error names the path it could not
@@ -5894,7 +5894,7 @@ mod tests {
         drop(proxy);
     }
 
-    /// #2501: the proxy's standard input stays open after the token for as
+    /// The proxy's standard input stays open after the token for as
     /// long as the supervisor owns the child, and closes when it lets go.
     /// The kernel closes the same end when the supervisor dies without
     /// unwinding (`bep::supervisor` proves that half with a SIGKILL'd
@@ -6299,7 +6299,7 @@ mod tests {
         assert_eq!(super::bep_error_from_log(&dir.path().join("none"), 0), None);
     }
 
-    /// BEP-063 (#2617): when `bep serve` starts to listen, the watcher sends
+    /// BEP-063: when `bep serve` starts to listen, the watcher sends
     /// the proxy's control socket one `live_boxes` line with every box id
     /// the registry holds, so the proxy frees the keys of the boxes that
     /// ended with no forget.
