@@ -1162,10 +1162,49 @@ else
   E2E_HOST="local0"
 fi
 
+# The port of the DNS service that answers box names for a host, from the
+# `Box names` line of `min host show <host>` (`answered on 127.0.0.1:<port>`).
+# $1 = the host, $E2E_HOST when empty. Prints nothing when the host names no
+# answerer that serves.
+host_dns_port() {
+  mnl host show "${1:-$E2E_HOST}" 2>/dev/null \
+    | sed -En 's/^ *Box names +.*answered on 127\.0\.0\.1:([0-9]+).*/\1/p' | head -n1
+}
+
+# host_dns_port through the wrapper $1 (`mnl`, or a proof's own), after a
+# `min ls` through it that starts the daemon when none runs: `min host show`
+# does not start one. The rest of the arguments are the host, as
+# host_dns_port takes it.
+warm_dns_port() {
+  local run="$1"
+  "$run" ls >/dev/null 2>&1 || true
+  "$run" host show "${2:-$E2E_HOST}" 2>/dev/null \
+    | sed -En 's/^ *Box names +.*answered on 127\.0\.0\.1:([0-9]+).*/\1/p' | head -n1
+}
+
+# The `Box names:` line at the end of a `min ls -o wide` listing: how a box
+# name opens on this machine. $1 = the listing, $2 = the VM whose line to
+# take when several VMs each have one (`Box names on VM <vm>:`); empty takes
+# the first line.
+ls_box_names_line() {
+  printf '%s\n' "$1" | grep -E '^Box names( on VM [^:]+)?: ' \
+    | { if [ -n "${2:-}" ]; then grep -F -- "Box names on VM $2: " || true; else cat; fi; } \
+    | head -n1 || true
+}
+
+# Every hostname proxy port the `Box names:` line of a `min ls -o wide`
+# listing names, space-separated: the ports after `the HTTP proxy on`.
+# $1 = the listing, $2 = the VM, as `ls_box_names_line` takes it.
+ls_proxy_ports() {
+  ls_box_names_line "$1" "${2:-}" | sed -n 's/.*the HTTP proxy on //p' \
+    | grep -oE '127\.0\.0\.1:[0-9]+' | cut -d: -f2 | tr '\n' ' ' | sed 's/ $//' || true
+}
+
 # The port this run's daemon serves its hostname proxy on: `hostname_proxy_port`
 # in `min host show $E2E_HOST -o json`, the port the daemon itself reports
-# (#3937 moved it there from `min ls --json`), with the HOSTNAME PROXY row's
-# text (NET-026) as the fallback only where the host gave none.
+# (#3937 moved it there from `min ls --json`), with the ports the `Box names:`
+# line of `min ls -o wide` names (NET-026) as the fallback only where the host
+# gave none.
 # The default is 7654 (DEFAULT_EGRESS_PROXY_PORT, crates/minimald/src/net/proxy.rs),
 # but an unpinned daemon whose default is busy — a dev box already running its
 # own minimald — selects a free port instead (NET-025), so every proof that
@@ -1176,10 +1215,10 @@ fi
 # PROXY_LS_OUT (the `min ls` output it read).
 # Retries for a few seconds first: the whole-lane run restarts the daemon
 # between proofs, and a stop-race must not read as a conflict. Returns 0 with
-# PROXY_PORT set; 1 when the row still says the proxy is not serving (a pinned
+# PROXY_PORT set; 1 when the listing still says the proxy is not serving (a pinned
 # port another process owns — the daemon retries that by design, so the caller
-# degrades or fails by lane); 2 when no row named an address at all; 3 when
-# the row names several ports and `min host show -o json` gave none to say
+# degrades or fails by lane); 2 when no line named an address at all; 3 when
+# the line names several ports and `min host show -o json` gave none to say
 # which one the daemon reports — said once and returned at once, since
 # waiting changes nothing about that.
 PROXY_PORT=""
@@ -1191,31 +1230,31 @@ proxy_port_from_ls() {
   for try in 1 2 3 4 5; do
     PROXY_LS_OUT="$(mnl ls -o wide 2>&1)"
     case "$PROXY_LS_OUT" in
-      *"the hostname proxy is not serving"*) ;;
+      *"hostname proxy is not serving"*|*"hostname proxy: it isn't serving"*) ;;
       *)
         # The port the daemon itself reports (`hostname_proxy_port` in
-        # `min host show -o json`): on a VM lane the row also names every
-        # host port the VM host's proxy serves on (NET-154), and the first of
-        # those is not the one a box dials. The row's text is the fallback.
+        # `min host show -o json`): on a VM lane the `Box names:` line also
+        # names every host port the VM host's proxy serves on (NET-154), and
+        # the first of those is not the one a box dials. The line's text is
+        # the fallback.
         PROXY_PORT="$(mnl host show "$E2E_HOST" -o json 2>/dev/null | python3 -c '
 import json, sys
 port = json.load(sys.stdin).get("hostname_proxy_port")
 print(port if isinstance(port, int) else "")' 2>/dev/null || true)"
         case "$PROXY_PORT" in *[!0-9]*|"") PROXY_PORT="" ;; esac
-        # The text fallback takes the row's port only when the row names one:
-        # a row naming several (a VM host's served ports) is read through
+        # The text fallback takes the line's port only when the line names
+        # one: a line naming several (a VM host's served ports) is read through
         # `min host show -o json` alone, since the first listed is not the one
         # a box dials, and the run fails here rather than probe a port no box
         # dials.
         if [ -z "$PROXY_PORT" ]; then
           local row_ports
-          row_ports="$(printf '%s\n' "$PROXY_LS_OUT" | grep -F -- 'HOSTNAME PROXY' \
-            | grep -oE '127\.0\.0\.1:[0-9]+' | cut -d: -f2 | sort -u || true)"
+          row_ports="$(ls_proxy_ports "$PROXY_LS_OUT" | tr ' ' '\n' | sort -u || true)"
           case "$(printf '%s\n' "$row_ports" | grep -c .)" in
             1) PROXY_PORT="$row_ports" ;;
             0) ;;
             *)
-              echo "hostname proxy: the row names several ports ($(printf '%s' "$row_ports" | tr '\n' ' ')) and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one boxes dial; not guessing"
+              echo "hostname proxy: the Box names line names several ports ($(printf '%s' "$row_ports" | tr '\n' ' ')) and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one boxes dial; not guessing"
               ambiguous=1
               ;;
           esac
@@ -1229,7 +1268,7 @@ print(port if isinstance(port, int) else "")' 2>/dev/null || true)"
   if [ -z "$PROXY_PORT" ]; then
     [ -n "$ambiguous" ] && return 3
     case "$PROXY_LS_OUT" in
-      *"the hostname proxy is not serving"*) return 1 ;;
+      *"hostname proxy is not serving"*|*"hostname proxy: it isn't serving"*) return 1 ;;
     esac
     return 2
   fi
@@ -1241,12 +1280,12 @@ print(port if isinstance(port, int) else "")' 2>/dev/null || true)"
   return 0
 }
 
-# proxy_port_from_ls returned 3: the row names several ports and
+# proxy_port_from_ls returned 3: the line names several ports and
 # `min host show -o json` gave no reported one. Says so and fails; every caller of the
 # helper routes code 3 here so the transcript names the real cause, not "no
 # address".
 proxy_port_fail_unreported() {
-  echo "::error::'min ls' names several HOSTNAME PROXY ports for this run's daemon (a VM host's served ports), and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one its boxes dial"
+  echo "::error::'min ls -o wide' names several hostname proxy ports for this run's daemon (a VM host's served ports), and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one its boxes dial"
   echo "--- min ls ---"; printf '%s\n' "${1:-}"
   fail
 }
@@ -3997,13 +4036,12 @@ proof_host_ip_deny_all() {
     # two host-loopback listeners this box's connections are about to meet —
     # printed because they are what the verdicts below are read against.
     hida_ls="$(mnl ls -o wide 2>"$WORK/hida-ls.err" || true)"
-    hida_answerer_line="$(printf '%s\n' "$hida_ls" | grep -F -- 'DNS SERVICE' | head -n1 || true)"
+    hida_answerer_line="$(mnl host show "$E2E_HOST" 2>/dev/null | grep -E -- '^ *Box names +.*answered on ' | head -n1 || true)"
     if [ -z "$hida_answerer_line" ]; then
-      echo "::error::min ls reports no DNS SERVICE line: the daemon's answerer never came up, so the resolver this box is given is an address with nothing behind it"
+      echo "::error::min host show $E2E_HOST names no address that answers box names: the daemon's answerer never came up, so the resolver this box is given is an address with nothing behind it"
       fail
     fi
-    hida_proxy_port="$(printf '%s\n' "$hida_ls" \
-      | sed -n 's/^HOSTNAME PROXY: *listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+    hida_proxy_port="$(ls_proxy_ports "$hida_ls" | awk '{ print $1 }')"
     if [ -z "$hida_proxy_port" ]; then
       echo "::error::min ls did not name the port the hostname proxy listens on"
       fail
@@ -6424,15 +6462,13 @@ fresh_install_range_lands_on_macos() {
 
   # The box's own address: the zone answerer's A record for its name.
   for _ in $(seq 1 40); do
-    frm_ans_port="$(mnl ls -o wide 2>/dev/null \
-      | sed -En 's/^DNS SERVICE:.* on 127\.0\.0\.1:([0-9]+) \(UDP\).*/\1/p' \
-      | head -n1)"
+    frm_ans_port="$(warm_dns_port mnl)"
     [ -n "$frm_ans_port" ] && break
     sleep 0.25
   done
   if [ -z "$frm_ans_port" ]; then
-    echo "::error::'min ls' carries no DNS SERVICE line after min finalize-install, so the box's address cannot be asked for"
-    mnl ls -o wide 2>&1 | head -40 || true
+    echo "::error::'min host show $E2E_HOST' names no address that answers box names after min finalize-install, so the box's address cannot be asked for"
+    mnl host show "$E2E_HOST" 2>&1 | head -40 || true
     fail
   fi
   frm_addr="$(zone_answerer_a "$frm_ans_port" "$frm_name.min.internal" 2>"$WORK/fi-range-ans.err")" || true
@@ -10023,14 +10059,12 @@ proof_local_range_reserved_by_privileged_step() {
   # command runs (the same warm the native-resolution proof uses).
   range_port=""
   for _ in $(seq 1 40); do
-    range_port="$(mnl ls -o wide 2>/dev/null \
-      | sed -n 's/^DNS SERVICE: *listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    range_port="$(warm_dns_port mnl)"
     [ -n "$range_port" ] && break
     sleep 0.25
   done
   if [ -z "$range_port" ]; then
-    echo "::error::the daemon's zone answerer never came up (no DNS SERVICE line in min ls)"
+    echo "::error::the daemon's zone answerer never came up (min host show names no address that answers box names)"
     fail
   fi
 
@@ -10616,9 +10650,7 @@ proof_native_resolution_without_proxy_env() {
   # degradation is this same race, read from the other end).
   native_port=""
   for _ in $(seq 1 40); do
-    native_port="$(mnl ls -o wide 2>/dev/null \
-      | sed -n 's/^DNS SERVICE: *listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    native_port="$(warm_dns_port mnl)"
     [ -n "$native_port" ] && break
     sleep 0.25
   done
@@ -10631,7 +10663,7 @@ proof_native_resolution_without_proxy_env() {
       echo "::endgroup::"
       return 0
     fi
-    echo "::error::the daemon's zone answerer never came up (no DNS SERVICE line in min ls)"
+    echo "::error::the daemon's zone answerer never came up (min host show names no address that answers box names)"
     fail
   fi
 
@@ -10939,9 +10971,8 @@ proof_native_resolution_without_proxy_env() {
 #   * `min ls` names the VM host daemon as the zone's answerer (NET-138): on
 #     a VM-backed host the zone is the host's to answer, the guest daemon
 #     starts no answerer, and the CLI reads the host answerer's state from
-#     minvmd's control socket — never through the guest — and prints the
-#     DNS SERVICE line from it: the VM host daemon answering this VM's
-#     box names, or another VM host daemon answering them.
+#     minvmd's control socket — never through the guest — and `min host
+#     show` prints the address that answers this VM's box names from it.
 #   * The VM host daemon's answerer answers real zone names on the host, and
 #     dig reads the wire a host resolver would, at the port the answerer's
 #     own start record names — the listener it holds, or the machine's
@@ -11000,19 +11031,20 @@ proof_native_resolution_from_host_answerer_on_vm_host() {
     fail
   fi
 
-  # NET-138, the host half as the CLI surfaces it: `min ls` reads the
+  # NET-138, the host half as the CLI surfaces it: `min host show` reads the
   # answerer's state from the VM host daemon's control socket and names the
-  # zone's answerer — the in-VM daemon owns none. Capture-then-grep, never
-  # `mnl ls -o wide | grep`: grep's early exit SIGPIPEs the CLI.
-  host_answerer_ls="$(mnl ls -o wide 2>/dev/null || true)"
+  # address that answers the zone — the in-VM daemon owns none.
+  # Capture-then-grep, never `mnl host show | grep`: grep's early exit
+  # SIGPIPEs the CLI.
+  host_answerer_ls="$(mnl host show "$E2E_HOST" 2>/dev/null || true)"
   if ! printf '%s\n' "$host_answerer_ls" \
-      | grep -qE -- "DNS SERVICE: +(this VM's host daemon answers its|another VM host daemon answers this VM's) box names on 127\.0\.0\.1:"; then
-    echo "::error::min ls does not name the VM host daemon as the zone's answerer — the line the CLI reads from minvmd's control socket is missing"
-    echo "--- min ls ---"; printf '%s\n' "$host_answerer_ls"
+      | grep -qE -- "^ *Box names +<box>\.min\.internal, answered on 127\.0\.0\.1:[0-9]+"; then
+    echo "::error::min host show $E2E_HOST does not name the address that answers box names — the line the CLI reads from minvmd's control socket is missing"
+    echo "--- min host show ---"; printf '%s\n' "$host_answerer_ls"
     fail
   fi
-  echo "min ls names the VM host daemon as the zone's answerer (NET-138):"
-  printf '%s\n' "$host_answerer_ls" | grep -- 'DNS SERVICE' | sed 's/^/  /'
+  echo "min host show names the VM host daemon's answerer (NET-138):"
+  printf '%s\n' "$host_answerer_ls" | grep -- 'Box names' | sed 's/^/  /'
 
   # The VM host daemon's own log candidates, newest first: the answerer is a
   # host process, so its start record sits beside the daemon's in minvmd's
@@ -11419,18 +11451,17 @@ proof_host_address_names_and_host_alias() {
     fi
     han_dns_port=""
     for _ in $(seq 1 40); do
-      han_ls="$(mnl ls -o wide 2>/dev/null || true)"
-      han_dns_port="$(printf '%s\n' "$han_ls" | grep -- 'DNS SERVICE' \
-        | sed -n 's/.*box names on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+      han_ls="$(mnl host show "$E2E_HOST" 2>/dev/null || true)"
+      han_dns_port="$(warm_dns_port mnl)"
       [ -n "$han_dns_port" ] && break
       sleep 0.5
     done
     if [ -z "$han_dns_port" ]; then
-      echo "::error::min ls names no answerer port on 127.0.0.1 for this VM's box names"
-      echo "--- min ls ---"; printf '%s\n' "${han_ls:-}"
+      echo "::error::min host show names no answerer port on 127.0.0.1 for this VM's box names"
+      echo "--- min host show ---"; printf '%s\n' "${han_ls:-}"
       fail
     fi
-    echo "answerer: 127.0.0.1:$han_dns_port (from min ls)"
+    echo "answerer: 127.0.0.1:$han_dns_port (from min host show)"
     # The node's binds are mirrored only while the host carries the reserved
     # range: all of 127/8 on Linux, and on macOS only after
     # `min finalize-install` aliased it onto lo0.
@@ -11790,9 +11821,7 @@ proof_box_name_resolves_natively_without_proxy() {
   # it cannot race the listener the daemon spawns beside it.
   bn_port=""
   for _ in $(seq 1 40); do
-    bn_port="$(bn_warm ls -o wide 2>/dev/null \
-      | sed -n 's/^DNS SERVICE: *listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    bn_port="$(warm_dns_port bn_warm)"
     [ -n "$bn_port" ] && break
     sleep 0.25
   done
@@ -11806,7 +11835,7 @@ proof_box_name_resolves_natively_without_proxy() {
       echo "::endgroup::"
       return 0
     fi
-    echo "::error::the daemon's zone answerer never came up (no DNS SERVICE line in min ls)"
+    echo "::error::the daemon's zone answerer never came up (min host show names no address that answers box names)"
     fail
   fi
 
@@ -12128,7 +12157,7 @@ proof_box_name_resolves_natively_without_proxy() {
   bn_api_opens="$(start_names_line "$bn_api_err" "$BN_API_NAME")"
   echo "activate reported the surface (NET-018): $bn_api_surface${bn_api_opens:+ / $bn_api_opens}"
   # That the hostname proxy still serves beside native DNS (NET-019) is
-  # `min ls`'s to say, on its BOX NAMES row, asserted below.
+  # `min ls`'s to say, on its `Box names:` line, asserted below.
   case "$bn_api_opens" in
     *"HTTP proxy"*|*"resolves on this machine"*|*"not serving"*)
       echo "::error::the second box's activate does not say its box opens at its name on this machine (NET-018) — the command ran, so the verdict must have moved"
@@ -12211,27 +12240,26 @@ proof_box_name_resolves_natively_without_proxy() {
   # ---- NET-018/NET-019: what `min ls` reports beside the live boxes -------
   bn_ls="$(mnl ls -o wide 2>&1 || true)"
   echo "--- min ls ---"; printf '%s\n' "$bn_ls"
-  bn_surface_line="$(printf '%s\n' "$bn_ls" | grep -F -- 'BOX NAMES:' | head -n1 || true)"
-  # Both boxes stand at their own addresses, so no box is on the fallback
-  # and the row reads the own-address form, as the activate line did.
+  bn_surface_line="$(ls_box_names_line "$bn_ls")"
+  # The host resolves box names natively, so the line names the DNS service
+  # that answers them, as the activate line did.
   case "$bn_surface_line" in
-    *"<box>.min.internal opens at its name on this machine"*) ;;
+    *"<box>.min.internal through the DNS service on 127.0.0.1:"*) ;;
     *)
-      echo "::error::min ls's BOX NAMES line does not say box names open at their names on this machine (NET-018)"
-      echo "--- BOX NAMES line ---"; printf '%s\n' "$bn_surface_line"
+      echo "::error::min ls's Box names line does not say box names resolve through the DNS service on this machine (NET-018)"
+      echo "--- Box names line ---"; printf '%s\n' "$bn_surface_line"
       fail
       ;;
   esac
   case "$bn_surface_line" in
-    *"the HTTP proxy at 127.0.0.1:"*) ;;
+    *"the HTTP proxy on 127.0.0.1:"*) ;;
     *)
-      echo "::error::min ls's BOX NAMES line does not name the HTTP proxy that still serves (NET-019)"
-      echo "--- BOX NAMES line ---"; printf '%s\n' "$bn_surface_line"
+      echo "::error::min ls's Box names line does not name the HTTP proxy that still serves (NET-019)"
+      echo "--- Box names line ---"; printf '%s\n' "$bn_surface_line"
       fail
       ;;
   esac
-  bn_proxy_port="$(printf '%s\n' "$bn_ls" \
-    | sed -n 's/^HOSTNAME PROXY: *listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+  bn_proxy_port="$(ls_proxy_ports "$bn_ls" | awk '{ print $1 }')"
   if [ -z "$bn_proxy_port" ]; then
     echo "::error::min ls did not name the port the hostname proxy listens on"
     fail
@@ -12892,24 +12920,24 @@ for row in json.load(open(sys.argv[1])):
   fi
   echo "  node A released the port and publishes to the manager-held service over $asr_channel"
   asr_expect_a e2e-asr-a.min.internal "$asr_a_ip"
-  # The hook probe's own answer, as `min ls` prints it: Minimal's DNS
-  # service answers this VM's box names. Capture-then-grep (grep's early
-  # exit would SIGPIPE the CLI).
+  # The hook probe's own answer, as `min host show` prints it: the service
+  # answers this VM's box names on the hook port. Capture-then-grep (grep's
+  # early exit would SIGPIPE the CLI).
   local asr_ls=""
   for _ in $(seq 1 20); do
-    asr_ls="$(mnl ls -o wide 2>/dev/null || true)"
+    asr_ls="$(mnl host show "$E2E_HOST" 2>/dev/null || true)"
     case "$asr_ls" in
-      *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*) break ;;
+      *"answered on 127.0.0.1:$asr_port"*) break ;;
     esac
     sleep 0.5
   done
   case "$asr_ls" in
-    *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*)
-      printf '%s\n' "$asr_ls" | grep -F -- 'DNS SERVICE' | sed 's/^/  /'
+    *"answered on 127.0.0.1:$asr_port"*)
+      printf '%s\n' "$asr_ls" | grep -F -- 'Box names' | sed 's/^/  /'
       ;;
     *)
-      echo "::error::min ls does not say Minimal's DNS service answers this VM's box names after the handover"
-      echo "--- min ls ---"; printf '%s\n' "$asr_ls"
+      echo "::error::min host show does not say 127.0.0.1:$asr_port answers this VM's box names after the handover"
+      echo "--- min host show ---"; printf '%s\n' "$asr_ls"
       fail
       ;;
   esac
@@ -12917,24 +12945,24 @@ for row in json.load(open(sys.argv[1])):
   # ---- 3. node B follows the handover onto the service ----------------------
   # B's connection to A's interim closed with the release; with the marker
   # now present it reconnects to the machine-global channel only. Its own
-  # `min ls` says so: the start info line names the first answerer only, so
-  # the re-publish is read from B's status, not its log.
+  # `min host show` says so: the start info line names the first answerer
+  # only, so the re-publish is read from B's status, not its log.
   local asr_b_ls=""
   for _ in $(seq 1 60); do
-    asr_b_ls="$(mnl2 ls -o wide 2>/dev/null || true)"
+    asr_b_ls="$(mnl2 host show "$E2E_HOST" 2>/dev/null || true)"
     case "$asr_b_ls" in
-      *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*) break ;;
+      *"answered on 127.0.0.1:$asr_port"*) break ;;
     esac
     sleep 0.5
   done
   case "$asr_b_ls" in
-    *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*)
+    *"answered on 127.0.0.1:$asr_port"*)
       echo "  node B re-published to the manager-held service after the handover"
-      printf '%s\n' "$asr_b_ls" | grep -F -- 'DNS SERVICE' | sed 's/^/  /'
+      printf '%s\n' "$asr_b_ls" | grep -F -- 'Box names' | sed 's/^/  /'
       ;;
     *)
       echo "::error::node B never re-published to the manager-held answerer service after the handover"
-      echo "--- min ls (node B) ---"; printf '%s\n' "$asr_b_ls"
+      echo "--- min host show (node B) ---"; printf '%s\n' "$asr_b_ls"
       asr_dump_log "$ASR_STATE2_DIR"
       fail
       ;;
@@ -13792,7 +13820,7 @@ proof_native_names_answer_on_time() {
 #      and `min ls` must say what failed, whose fault it is, and what
 #      clears it — the daemon's bind report, remedy included — once each:
 #      activate on the line under its result line, `min ls` on its
-#      HOSTNAME PROXY row.
+#      warning line on stderr.
 #   B. Recovery without a restart (NET-021, NET-022). Free the port; the
 #      daemon's own retry loop binds it, `min ls` stops naming the cause and
 #      prints the listening line on the SAME daemon process — asserted
@@ -14151,23 +14179,32 @@ while True:
   fi
   echo "activate named the cause once:"; printf '%s\n' "$recover_names_line" | sed 's/^/  /'
 
-  # NET-020: `min ls` prints the cause on its HOSTNAME PROXY row, on stdout,
-  # and nothing about it on stderr.
+  # NET-020: `min ls` prints the cause once, as the warning line on stderr
+  # above the list, and its `Box names:` line names no proxy that does not
+  # serve.
   recover_ls_out="$(mnl ls -o wide 2>"$WORK/recover-ls.err")"
-  recover_proxy_row="$(printf '%s\n' "$recover_ls_out" | grep -F -- 'HOSTNAME PROXY:' \
-    | grep -F -- 'not serving' | head -n1 || true)"
+  recover_proxy_row="$(grep -E -- "hostname proxy( is not serving|: it isn't serving)" \
+    "$WORK/recover-ls.err" 2>/dev/null | head -n1 || true)"
   case "$recover_proxy_row" in
-    "HOSTNAME PROXY:  the hostname proxy is not serving: "*"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*"Minimal retries on its own. Run \`min ls -o wide\` again to check.") ;;
+    *"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*) ;;
     *)
-      echo "::error::min ls against the held port did not name the reason and the remedy on its HOSTNAME PROXY row (NET-020)"
+      echo "::error::min ls against the held port did not name the reason and the remedy on its warning line (NET-020)"
       echo "--- min ls stdout ---"; printf '%s\n' "$recover_ls_out"
       echo "--- min ls stderr ---"; cat "$WORK/recover-ls.err" 2>/dev/null || true
       fail
       ;;
   esac
-  if grep -F -q -- 'the hostname proxy is not serving' "$WORK/recover-ls.err" 2>/dev/null; then
-    echo "::error::min ls printed the hostname proxy's cause on stderr as well as on its HOSTNAME PROXY row (NET-020)"
+  recover_cause_count="$(grep -c -F -- "could not bind 127.0.0.1:$RECOVER_PIN" "$WORK/recover-ls.err" 2>/dev/null || true)"
+  if [ "${recover_cause_count:-0}" != 1 ] \
+      || printf '%s\n' "$recover_ls_out" | grep -qF -- "could not bind 127.0.0.1:$RECOVER_PIN"; then
+    echo "::error::min ls did not print the hostname proxy's cause exactly once, on its warning line (NET-020)"
+    echo "--- min ls stdout ---"; printf '%s\n' "$recover_ls_out"
     echo "--- min ls stderr ---"; cat "$WORK/recover-ls.err" 2>/dev/null || true
+    fail
+  fi
+  if [ -n "$(ls_proxy_ports "$recover_ls_out")" ]; then
+    echo "::error::min ls's Box names line names a hostname proxy port while the proxy is not serving (NET-020)"
+    echo "--- min ls stdout ---"; printf '%s\n' "$recover_ls_out"
     fail
   fi
   printf '%s\n' "$recover_proxy_row" | sed 's/^/  /'
@@ -14224,11 +14261,10 @@ while True:
   recover_cleared=""
   for recover_try in $(seq 1 90); do
     recover_ls_after="$(mnl ls -o wide 2>&1)"
-    recover_port_now="$(printf '%s\n' "$recover_ls_after" | grep -F -- 'HOSTNAME PROXY' \
-      | grep -oE '127\.0\.0\.1:[0-9]+' | head -n1 | cut -d: -f2 || true)"
+    recover_port_now="$(ls_proxy_ports "$recover_ls_after" | awk '{ print $1 }')"
     if [ "$recover_port_now" = "$RECOVER_PIN" ]; then
       case "$recover_ls_after" in
-        *"the hostname proxy is not serving"*) ;; # the row still names the cause: keep polling
+        *"hostname proxy is not serving"*|*"hostname proxy: it isn't serving"*) ;; # the warning still names the cause: keep polling
         *) recover_cleared=1; break ;;
       esac
     fi
@@ -14240,7 +14276,7 @@ while True:
     fail
   fi
   echo "min ls cleared the warning after ${recover_try} one-second poll(s); it now reads:"
-  printf '%s\n' "$recover_ls_after" | grep -E -- 'HOSTNAME PROXY|DNS SERVICE' | sed 's/^/  /'
+  ls_box_names_line "$recover_ls_after" | sed 's/^/  /'
 
   recover_pid_after="$(recover_pids_for "hostname-proxy-port $RECOVER_PIN" | head -n1)"
   if [ "$recover_pid_after" != "$recover_pid_before" ]; then
@@ -14354,18 +14390,16 @@ while True:
   done
   recover_port2=""
   if [ -n "$recover_ls2" ]; then
-    recover_port2="$(printf '%s\n' "$recover_ls2" | grep -F -- 'HOSTNAME PROXY' \
-      | grep -oE '127\.0\.0\.1:[0-9]+' | head -n1 | cut -d: -f2 || true)"
+    recover_port2="$(ls_proxy_ports "$recover_ls2" | awk '{ print $1 }')"
   fi
   for _ in $(seq 1 60); do
     [ -n "$recover_port2" ] && break
     recover_ls2="$(mnl2 ls -o wide 2>&1)"
-    recover_port2="$(printf '%s\n' "$recover_ls2" | grep -F -- 'HOSTNAME PROXY' \
-      | grep -oE '127\.0\.0\.1:[0-9]+' | head -n1 | cut -d: -f2 || true)"
+    recover_port2="$(ls_proxy_ports "$recover_ls2" | awk '{ print $1 }')"
     sleep 0.5
   done
   if [ -z "$recover_port2" ]; then
-    echo "::error::the second daemon never reported a HOSTNAME PROXY port (NET-026)"
+    echo "::error::the second daemon never reported a hostname proxy port on the Box names line of min ls -o wide (NET-026)"
     echo "--- min ls output ---"; printf '%s\n' "${recover_ls2:-<none>}"
     fail
   fi
@@ -14477,10 +14511,10 @@ while True:
 # through the proxy on the same port. A second activate after the recovery
 # names that port on the line under its result line, as `min ls` does.
 #
-# The `min ls` row that names the cause is the HOSTNAME PROXY row on every
-# lane, as NET-020 says. On a VM lane the BOX NAMES row does not repeat the
-# cause. After the recovery the cause is gone from every row, and the
-# HOSTNAME PROXY row names the port on both lanes.
+# The `min ls` line that names the cause is its warning line on stderr on
+# every lane, as NET-020 says. The `Box names:` line does not name a proxy
+# that does not serve. After the recovery the cause is gone, and the
+# `Box names:` line names the port on both lanes.
 #
 # Lanes: on a VM lane (E2E_VM) the case pins the VM's proxy port with
 # MINVMD_NODE_PROXY_PORT, so the VM starts with its proxy down and the VM
@@ -14667,43 +14701,39 @@ while True:
   fi
   echo "activate (port held), matched once: $prf_line"
 
-  # The row that names the cause: HOSTNAME PROXY on every lane (NET-020).
-  local prf_cause_row="HOSTNAME PROXY:"
+  # The line that names the cause: the warning on stderr above the list, on
+  # every lane (NET-020).
   prf_row=""
   for _ in $(seq 1 30); do
     prf_ls="$(mnl ls -o wide 2>"$WORK/prf-ls.err" || true)"
-    prf_row="$(printf '%s\n' "$prf_ls" | grep -F -- "$prf_cause_row" \
-      | grep -F -- 'the hostname proxy is not serving' | grep -F -- "127.0.0.1:$prf_pin" | head -n1 || true)"
+    prf_row="$(grep -E -- "hostname proxy( is not serving|: it isn't serving)" "$WORK/prf-ls.err" 2>/dev/null \
+      | grep -F -- "127.0.0.1:$prf_pin" | head -n1 || true)"
     [ -n "$prf_row" ] && break
     sleep 1
   done
   if [ -z "$prf_row" ]; then
-    echo "::error::min ls does not name the held port $prf_pin on its ${prf_cause_row%:} row (NET-020)"
+    echo "::error::min ls does not name the held port $prf_pin on its warning line (NET-020)"
     echo "--- min ls ---"; printf '%s\n' "$prf_ls"
+    echo "--- min ls stderr ---"; cat "$WORK/prf-ls.err" 2>/dev/null || true
     prf_restore_env; fail
   fi
   if [ "$min_daemon" = minvmd ]; then
     case "$prf_row" in
       *"holds 127.0.0.1:$prf_pin."*) ;;
       *)
-        echo "::error::min ls's ${prf_cause_row%:} row does not name who holds 127.0.0.1:$prf_pin (NET-021)"
+        echo "::error::min ls's warning line does not name who holds 127.0.0.1:$prf_pin (NET-021)"
         printf '%s\n' "$prf_row"
         prf_restore_env; fail ;;
     esac
-    prf_count="$(printf '%s\n' "$prf_ls" | grep -c -F -- "holds 127.0.0.1:$prf_pin." || true)"
+    prf_count="$( { printf '%s\n' "$prf_ls"; cat "$WORK/prf-ls.err" 2>/dev/null; } | grep -c -F -- "holds 127.0.0.1:$prf_pin." || true)"
     if [ "${prf_count:-0}" != 1 ]; then
       echo "::error::min ls printed the proxy's cause ${prf_count:-0} times, not once (NET-020)"
       echo "--- min ls ---"; printf '%s\n' "$prf_ls"
       prf_restore_env; fail
     fi
-    if printf '%s\n' "$prf_ls" | grep -F -- 'BOX NAMES:' | grep -qF -- "127.0.0.1:$prf_pin"; then
-      echo "::error::min ls's BOX NAMES row repeats the cause on 127.0.0.1:$prf_pin (NET-020)"
-      echo "--- min ls ---"; printf '%s\n' "$prf_ls"
-      prf_restore_env; fail
-    fi
   fi
-  if printf '%s\n' "$prf_ls" | grep -F -- 'HOSTNAME PROXY:' | grep -qF -- "listening on 127.0.0.1:$prf_pin"; then
-    echo "::error::min ls names 127.0.0.1:$prf_pin as listening while another program holds it"
+  if ls_proxy_ports "$prf_ls" | tr ' ' '\n' | grep -qx -- "$prf_pin"; then
+    echo "::error::min ls's Box names line names 127.0.0.1:$prf_pin as the proxy while another program holds it"
     printf '%s\n' "$prf_ls"
     prf_restore_env; fail
   fi
@@ -14787,29 +14817,30 @@ while True:
   fi
   echo "proxy: GET http://$prf_name.min.internal:$prf_box_port/ via 127.0.0.1:$prf_pin -> HTTP $prf_code $(head -c 40 "$WORK/prf-body.out" 2>/dev/null || true), ${prf_served} ms after the port freed"
 
-  # After the recovery the cause is gone from every row, the one that held
-  # it included, and the HOSTNAME PROXY row names the port. On a VM lane
-  # the listing reads the VM host daemon's state, so give it a few seconds
-  # to catch up with the proxy that already served.
+  # After the recovery the cause is gone from the listing, its warning line
+  # included, and the Box names line names the port. On a VM lane the
+  # listing reads the VM host daemon's state, so give it a few seconds to
+  # catch up with the proxy that already served.
   prf_row=""
   for _ in $(seq 1 10); do
     prf_ls="$(mnl ls -o wide 2>&1 || true)"
-    prf_row="$(printf '%s\n' "$prf_ls" | grep -F -- 'HOSTNAME PROXY:' \
-      | grep -F -- "listening on 127.0.0.1:$prf_pin" | head -n1 || true)"
+    prf_row=""
+    if ls_proxy_ports "$prf_ls" | tr ' ' '\n' | grep -qx -- "$prf_pin"; then
+      prf_row="$(ls_box_names_line "$prf_ls")"
+    fi
     if [ -n "$prf_row" ] \
-      && ! printf '%s\n' "$prf_ls" | grep -qF -- 'the hostname proxy is not serving'; then
+      && ! printf '%s\n' "$prf_ls" | grep -qE -- "hostname proxy( is not serving|: it isn't serving)"; then
       break
     fi
     sleep 1
   done
-  if printf '%s\n' "$prf_ls" | grep -qF -- 'the hostname proxy is not serving'; then
-    echo "::error::min ls still names the cause on its $(printf '%s\n' "$prf_ls" \
-      | grep -F -- 'the hostname proxy is not serving' | head -n1 | cut -d: -f1) row after the proxy serves (NET-022)"
+  if printf '%s\n' "$prf_ls" | grep -qE -- "hostname proxy( is not serving|: it isn't serving)"; then
+    echo "::error::min ls still names the cause after the proxy serves (NET-022)"
     printf '%s\n' "$prf_ls"
     prf_restore_env; fail
   fi
   if [ -z "$prf_row" ]; then
-    echo "::error::min ls does not name 127.0.0.1:$prf_pin as listening on its HOSTNAME PROXY row after the proxy serves (NET-022)"
+    echo "::error::min ls does not name 127.0.0.1:$prf_pin as the proxy on its Box names line after the proxy serves (NET-022)"
     printf '%s\n' "$prf_ls"
     prf_restore_env; fail
   fi
@@ -15328,27 +15359,25 @@ proof_published_proxy_routes_from_host() {
   fi
 
   # The port the VM's node proxy is published on, on the HOST's loopback —
-  # the one line `min ls` prints for exactly this purpose. With one VM the
-  # line names none; with several, each line carries its VM's name padded
-  # into a column. The parse keys on `listening on` so it takes either
-  # spelling, `-E` for one syntax across GNU sed and the macOS lane's BSD sed.
+  # the `Box names:` line `min ls -o wide` ends with names it after
+  # `the HTTP proxy on`. With one VM the line names none; with several, each
+  # VM has a line of its own, and the last is taken.
   pubp_line=""
   for _ in $(seq 1 40); do
     pubp_ls="$(mnl ls -o wide 2>&1)"
-    pubp_line="$(printf '%s\n' "$pubp_ls" | grep -F 'HOSTNAME PROXY:' | tail -n1)"
+    pubp_line="$(printf '%s\n' "$pubp_ls" | grep -E '^Box names( on VM [^:]+)?: .*the HTTP proxy on ' | tail -n1 || true)"
     [ -n "$pubp_line" ] && break
     sleep 0.25
   done
   if [ -z "$pubp_line" ]; then
-    echo "::error::'min ls' printed no HOSTNAME PROXY line, so no published proxy port exists to route this host's requests through"
+    echo "::error::'min ls -o wide' names no hostname proxy on its Box names line, so no published proxy port exists to route this host's requests through"
     echo "--- min ls ---"; printf '%s\n' "$pubp_ls"
     fail
   fi
   echo "published proxy: $pubp_line"
-  pubp_port="$(printf '%s\n' "$pubp_line" \
-    | sed -En 's/^HOSTNAME PROXY: .*listening on 127\.0\.0\.1:([0-9]+) .*/\1/p')"
+  pubp_port="$(ls_proxy_ports "$pubp_line" | awk '{ print $1 }')"
   if [ -z "$pubp_port" ]; then
-    echo "::error::the HOSTNAME PROXY line names no loopback port: '$pubp_line'"
+    echo "::error::the Box names line names no loopback port for the proxy: '$pubp_line'"
     fail
   fi
 
@@ -21951,8 +21980,8 @@ PY
 #     The address itself is the host's own word for where the box is
 #     published: the zone answerer's A record for the box's name
 #     (NET-010/NET-127), the address the host-side forwarders bind, asked
-#     for straight at the answerer's own port — the one `min ls` reports as
-#     `DNS SERVICE`, which the guest daemon binds and the VM host's
+#     for straight at the answerer's own port — the one `min host show`
+#     names on its `Box names` line, which the guest daemon binds and the VM host's
 #     forwarders publish on the host loopback — with no OS resolver hook in
 #     the way. The box-registry record's `loopback_address` is a different
 #     allocation the forwarders do not bind at (#1908), so the leg does not
@@ -22294,16 +22323,14 @@ proof_unpublished_port_refused_on_vm_host() {
   # that did not run.
   upr_ans_port=""
   for _ in $(seq 1 40); do
-    upr_ans_port="$(mnl ls -o wide 2>/dev/null \
-      | sed -n 's/^DNS SERVICE:.*listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    upr_ans_port="$(warm_dns_port mnl)"
     [ -n "$upr_ans_port" ] && break
     sleep 0.25
   done
   upr_addr_leg=""
   upr_ans_addr=""
   if [ -z "$upr_ans_port" ]; then
-    upr_addr_leg="skipped (no zone answerer on record for this VM host: 'min ls' carries no DNS SERVICE line, so the host's own word for where the box is published cannot be asked for)"
+    upr_addr_leg="skipped (no zone answerer on record for this VM host: 'min host show' names no address that answers box names, so the host's own word for where the box is published cannot be asked for)"
     echo "host address leg: SKIPPED ($upr_addr_leg)"
   elif ! upr_ans_addr="$(zone_answerer_a "$upr_ans_port" \
        "$upr_t_name.min.internal" 2>"$WORK/upr-ans.err")"; then
@@ -26337,7 +26364,7 @@ proof_min_internal_names_through_proxy() {
   #    — has it taken. This run's daemon does not fight for it: an unpinned
   #    daemon whose default is busy selects a free port (NET-025) and reports
   #    the one it serves as `hostname_proxy_port` in `min host show -o json`
-  #    (the HOSTNAME PROXY row's text, NET-026, is the fallback). Every
+  #    (the `Box names:` line of `min ls -o wide`, NET-026, is the fallback). Every
   #    probe below goes through THAT port, read here, never through the
   #    literal default: a request sent to :7654 on such a host reaches the
   #    other daemon, which knows nothing about this run's boxes and answers
@@ -26352,7 +26379,7 @@ proof_min_internal_names_through_proxy() {
   proxy_ls_out="$PROXY_LS_OUT"
   [ "$proxy_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$proxy_ls_out"
   if [ "$proxy_bind_taken" -eq 2 ]; then
-    echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
+    echo "::error::'min ls -o wide' names no hostname proxy address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
     echo "--- min ls ---"; printf '%s\n' "${proxy_ls_out:-}"
     fail
   fi
@@ -27099,7 +27126,7 @@ proof_own_ip_deny_all_box_answers_published_port() {
     echo "--- min ls ---"; printf '%s\n' "$da_ls_out"
     fail
   elif [ "$da_bind_taken" -ne 0 ]; then
-    echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the proxy leg through (NET-026)"
+    echo "::error::'min ls -o wide' names no hostname proxy address for this run's daemon, so there is no proxy port to send the proxy leg through (NET-026)"
     echo "--- min ls ---"; printf '%s\n' "$da_ls_out"
     fail
   fi
@@ -27632,7 +27659,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
       echo "--- min ls ---"; printf '%s\n' "$po_ls"
       fail
     elif [ "$po_bind_taken" -ne 0 ]; then
-      echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the by-name leg through (NET-026)"
+      echo "::error::'min ls -o wide' names no hostname proxy address for this run's daemon, so there is no proxy port to send the by-name leg through (NET-026)"
       echo "--- min ls ---"; printf '%s\n' "$po_ls"
       fail
     fi
@@ -27751,12 +27778,10 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     # by-name request, no retry behind it — through the shipped hostname
     # proxy must already carry the box's own answer. The proxy is the name
     # surface every lane has, so this leg runs wherever the half runs.
-    po_proxy_port="$(printf '%s\n' "$po_ls" \
-      | sed -n 's/^HOSTNAME PROXY: *listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+    po_proxy_port="$(ls_proxy_ports "$po_ls" | awk '{ print $1 }')"
     if [ -z "$po_proxy_port" ]; then
       po_ls="$(mnl ls -o wide 2>&1 || true)"
-      po_proxy_port="$(printf '%s\n' "$po_ls" \
-        | sed -n 's/^HOSTNAME PROXY: *listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+      po_proxy_port="$(ls_proxy_ports "$po_ls" | awk '{ print $1 }')"
     fi
     if [ -z "$po_proxy_port" ]; then
       echo "::error::min ls did not name the port the hostname proxy listens on"
@@ -29032,31 +29057,25 @@ proof_listen_published_port_reaches_peer_and_host() {
   echo "listen: socat also serves the OUT-OF-RANGE port $lp_out_port inside the box — the stance does not allow it, so nothing may publish it"
 
   # The host answerer's own port, read the way the proofs around this one
-  # read it: the DNS SERVICE line of `min ls`, whose spelling is the
-  # target's own — a host-native daemon prints "listening on
-  # 127.0.0.1:PORT (UDP)", while the VM-backed target this case's own-address
-  # box needs names the port in the line the CLI renders from the VM host
-  # daemon's answerer state ("this VM's host daemon answers its box names
-  # on 127.0.0.1:PORT (UDP)", or the registered form) — so both spellings
-  # read here. A target
+  # read it: the `Box names` line of `min host show`, which names it as
+  # "answered on 127.0.0.1:PORT" on a host-native daemon and on the
+  # VM-backed target this case's own-address box needs. A target
   # that names no port has no word for where its boxes are published, and the
   # host legs below are WHERE-skipped on it, never failed: the peer legs
   # carry the case's enforcement assertions without it.
   lp_ans_why=""
   lp_ans_port=""
   for _ in $(seq 1 40); do
-    lp_ans_port="$(mnl ls -o wide 2>/dev/null \
-      | sed -n 's/^DNS SERVICE:.*on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    lp_ans_port="$(warm_dns_port mnl)"
     [ -n "$lp_ans_port" ] && break
     sleep 0.25
   done
   if [ -z "$lp_ans_port" ]; then
-    lp_ans_why="no zone answerer on record for this host: 'min ls' carries no DNS SERVICE line naming a port, so the host's own word for where the box is published cannot be asked for"
+    lp_ans_why="no zone answerer on record for this host: 'min host show' names no address that answers box names, so the host's own word for where the box is published cannot be asked for"
     echo "host legs: SKIPPED ($lp_ans_why)"
-    echo "--- min ls (DNS SERVICE lines) ---"
-    lp_ans_ls="$(mnl ls -o wide 2>/dev/null || true)"
-    printf '%s\n' "$lp_ans_ls" | grep -F 'DNS SERVICE' | sed 's/^/  /' || true
+    echo "--- min host show ---"
+    lp_ans_ls="$(mnl host show "$E2E_HOST" 2>/dev/null || true)"
+    printf '%s\n' "$lp_ans_ls" | sed 's/^/  /' || true
   fi
 
   # WHERE-gated like the answerer's port above it: without the box's
@@ -31249,7 +31268,7 @@ proof_proxy_refuses_like_direct() {
     echo "--- min ls ---"; printf '%s\n' "${par_ls_out:-}"
     fail
   elif [ "$par_bind_taken" -ne 0 ]; then
-    echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
+    echo "::error::'min ls -o wide' names no hostname proxy address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
     echo "--- min ls ---"; printf '%s\n' "${par_ls_out:-}"
     fail
   fi
@@ -32740,23 +32759,22 @@ proof_two_named_vms_on_one_machine() {
     min ${E2E_MINIMAL_ARGS:-} --vm "$tw_name" "$@"
   }
 
-  # The host port one VM's hostname proxy published, read from a `min ls`
-  # listing's discovery line: `HOSTNAME PROXY:  <vm> listening on
-  # 127.0.0.1:<port>`. awk's field compare, not a substring: the VM column
-  # is padded, and one VM's name can be a prefix of another's. A listing
-  # with only one VM up has no VM column (`HOSTNAME PROXY:  listening on
-  # 127.0.0.1:<port>`); that row is read only when $3 is `scoped` — the
-  # caller listed with `--vm $1`, so the lone row is that VM's own. An
-  # unscoped listing's lone row belongs to whichever VM is up.
+  # The host port one VM's hostname proxy published, read from the
+  # `Box names on VM <vm>:` line a `min ls -o wide` listing with several VMs
+  # ends with: the first port after `the HTTP proxy on`. A listing with only
+  # one VM up has one `Box names:` line that names no VM; that line is read
+  # only when $3 is `scoped` — the caller listed with `--vm $1`, so the lone
+  # line is that VM's own. An unscoped listing's lone line belongs to
+  # whichever VM is up.
   two_vm_ls_proxy_port() {
-    printf '%s\n' "${2:-}" | awk -v vm="$1" -v scoped="${3:-}" \
-      '$1 == "HOSTNAME" && $2 == "PROXY:" && $3 == vm && $4 == "listening" {
-         sub(/^127\.0\.0\.1:/, "", $6); print $6; exit
-       }
-       scoped == "scoped" && $1 == "HOSTNAME" && $2 == "PROXY:" && $3 == "listening" {
-         sub(/^127\.0\.0\.1:/, "", $5); single = $5
-       }
-       END { if (single != "") print single }' | head -n1
+    local port
+    port="$(ls_proxy_ports "${2:-}" "$1" | awk '{ print $1 }')"
+    if [ -z "$port" ] && [ "${3:-}" = scoped ]; then
+      port="$(printf '%s\n' "${2:-}" | grep -E '^Box names: ' | head -n1 \
+        | sed -n 's/.*the HTTP proxy on //p' | grep -oE '127\.0\.0\.1:[0-9]+' \
+        | head -n1 | cut -d: -f2 || true)"
+    fi
+    printf '%s\n' "$port" | grep . || true
   }
 
   # One request from the HOST through one VM's published proxy port — the
@@ -33137,7 +33155,7 @@ if hosts.get(b) != vm + ".local-minvmd0":
   tw_port_a="$(two_vm_ls_proxy_port default "$tw_ls")"
   tw_port_b="$(two_vm_ls_proxy_port "$tw_name" "$tw_ls")"
   if [ -z "$tw_port_a" ] || [ -z "$tw_port_b" ]; then
-    echo "::error::min ls did not report a HOSTNAME PROXY port for each VM — each VM's proxy must publish on a host port of its own, and the listing says which is whose (NET-059)"
+    echo "::error::min ls -o wide did not report a hostname proxy port for each VM on its Box names lines — each VM's proxy must publish on a host port of its own, and the listing says which is whose (NET-059)"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls"
     fail
   fi
@@ -33697,7 +33715,7 @@ while True:
 #   * the named VM boots while the default VM holds the hostname proxy's
 #     preferred port, so its proxy serves on a substitute port. Once the
 #     default VM stops and frees the preferred port, the named VM takes it
-#     back, and its `HOSTNAME PROXY` row lists both ports. A request through
+#     back, and its `Box names:` line lists both ports. A request through
 #     each port reaches the box.
 #   * a stopped VM's boxes stay in `min ls`, each `stopped` (NET-152).
 #   * inside a box, `min net expose --public` and an expose outside the
@@ -33854,13 +33872,12 @@ for row in lines:
 ' "$1"
   }
 
-  # Every port one VM's `HOSTNAME PROXY` row names, space-separated. An
-  # unscoped listing with two VMs names the VM as the row's third field. A
-  # listing scoped with `--vm` has one row and no VM field.
+  # Every proxy port one VM's `Box names:` line names, space-separated. An
+  # unscoped listing with two VMs has a `Box names on VM <vm>:` line for
+  # each. A listing scoped with `--vm` has one `Box names:` line, read with
+  # an empty VM.
   lt_proxy_ports() {
-    printf '%s\n' "$2" | awk -v vm="$1" '
-      $1 == "HOSTNAME" && $2 == "PROXY:" && ($3 == vm || vm == "") && /listening on/ { print; exit }
-    ' | grep -oE '127\.0\.0\.1:[0-9]+' | sed 's/^127\.0\.0\.1://' | tr '\n' ' ' | sed 's/ $//'
+    ls_proxy_ports "$2" "$1"
   }
 
   # One request from the host through a published proxy port to the box's
@@ -34120,7 +34137,7 @@ $LT_ERR"
   local lt_port_default lt_ports_named
   lt_port_default="$(lt_proxy_ports default "$lt_ls" | awk '{ print $1 }')"
   lt_ports_named="$(lt_proxy_ports "$lt_vm" "$lt_ls")"
-  echo "check: HOSTNAME PROXY ports with both VMs up: default '${lt_port_default:-<none>}', $lt_vm '${lt_ports_named:-<none>}'"
+  echo "check: hostname proxy ports with both VMs up: default '${lt_port_default:-<none>}', $lt_vm '${lt_ports_named:-<none>}'"
   if [ -z "$lt_port_default" ] || [ -z "$lt_ports_named" ]; then
     echo "::error::min ls does not name a hostname proxy port for each VM"
     printf '%s\n' "$lt_ls"
@@ -34157,13 +34174,13 @@ $LT_ERR"
     fi
     sleep 2.5
   done
-  echo "run: min --vm $lt_vm ls -> HOSTNAME PROXY ports '${lt_ports_named:-<none>}'"
+  echo "run: min --vm $lt_vm ls -> hostname proxy ports '${lt_ports_named:-<none>}'"
   if [ -z "$lt_both" ]; then
     echo "::error::VM $lt_vm did not list both its substitute port $lt_substitute and the freed preferred port $lt_port_default"
     printf '%s\n' "$lt_scoped"
     lt_fail
   fi
-  lt_want_line "the HOSTNAME PROXY row names both ports" "127.0.0.1:$lt_port_default" "$lt_scoped"
+  lt_want_line "the Box names line names both ports" "127.0.0.1:$lt_port_default" "$lt_scoped"
   lt_route "$lt_port_default" "the preferred port, taken back"
   lt_route "$lt_substitute" "the substitute port, still serving"
   lt_save_logs
@@ -34749,15 +34766,13 @@ proof_macos_box_opens_by_name_and_proxy() {
   # The box's address (the zone's A record for its name) and the proxy port.
   for _ in $(seq 1 40); do
     mo_ls="$(mnl ls -o wide 2>/dev/null || true)"
-    mo_ans_port="$(printf '%s\n' "$mo_ls" \
-      | sed -En 's/^DNS SERVICE:.* on 127\.0\.0\.1:([0-9]+) \(UDP\).*/\1/p' | head -n1)"
-    mo_proxy_port="$(printf '%s\n' "$mo_ls" \
-      | sed -En 's/^HOSTNAME PROXY: .*listening on 127\.0\.0\.1:([0-9]+).*/\1/p' | head -n1)"
+    mo_ans_port="$(host_dns_port)"
+    mo_proxy_port="$(ls_proxy_ports "$mo_ls" | awk '{ print $1 }')"
     [ -n "$mo_ans_port" ] && [ -n "$mo_proxy_port" ] && break
     sleep 0.25
   done
   if [ -z "$mo_ans_port" ] || [ -z "$mo_proxy_port" ]; then
-    echo "::error::'min ls' names no DNS SERVICE port or no HOSTNAME PROXY port (got '${mo_ans_port:-<none>}' and '${mo_proxy_port:-<none>}')"
+    echo "::error::'min host show' names no DNS service port or 'min ls -o wide' names no hostname proxy port (got '${mo_ans_port:-<none>}' and '${mo_proxy_port:-<none>}')"
     printf '%s\n' "$mo_ls" | head -40
     fail
   fi

@@ -67,11 +67,12 @@ When the daemon runs the interim answerer, it logs a line with
 `component=zone-answerer` and `status=serving`. The line names the `port`,
 the `listener` address and the `channel` path.
 
-`min ls -o wide` prints a `HOSTNAME PROXY` line with the proxy's port. It also
-prints a `DNS SERVICE` line, marked `(UDP)`, for the answerer that serves
-the box names of this daemon. That is the port of the `minzoned` service,
-or the interim's port. It is the port for the host's resolver, not a value
-for `HTTP(S)_PROXY`.
+The `Box names:` line at the end of `min ls -o wide` names the proxy's
+port. Where the host's resolver answers box names, it also names the port of
+the DNS service that answers them for this daemon. That is the port of the
+`minzoned` service, or the interim's port. It is the port for the host's
+resolver, not a value for `HTTP(S)_PROXY`. `min host show <host>` names the
+answerer's port on its `Box names` line.
 
 ### `completions`
 
@@ -87,5 +88,5 @@ Prints a shell tab-completion script for `minimald`. The shells are `bash`,
 
 - `minimald` accepts the hidden `--stdlib-dir` flag but does not use it.
 - With `--zone-answerer-port 0`, the interim answerer listens on a port that
-  the OS chooses, but the `DNS SERVICE` line of `min ls -o wide` shows port `0`.
+  the OS chooses, but `min ls -o wide` names port `0` for the DNS service.
   Set a port other than `0` for the host's resolver to use.
