@@ -14537,6 +14537,34 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
     );
 }
 
+/// CodeRabbit on #4312: the line after bare `min`'s attach names a command
+/// that runs without `--vm`, so the box's name is checked against every
+/// VM, not only the one `--vm` names.
+#[test]
+fn bare_min_checks_the_exit_line_s_name_against_every_vm() {
+    let state = tempfile::tempdir().expect("a temp state dir");
+    for vm in ["work", "play"] {
+        std::fs::create_dir_all(state.path().join("providers/local-minvmd0").join(vm))
+            .expect("a VM's dir");
+    }
+    let hosts = |hosts: Vec<LocalHost>| hosts.into_iter().map(|host| host.host).collect::<Vec<_>>();
+    let pinned = vm_globals(state.path(), Some("work".to_owned()));
+    assert_eq!(hosts(local_hosts(&pinned).unwrap()), ["work.local-minvmd0"]);
+    let every = hosts(crate::cmd::every_local_host(&pinned).unwrap());
+    assert!(
+        every.len() == 3
+            && ["work.local-minvmd0", "play.local-minvmd0"]
+                .iter()
+                .all(|vm| every.iter().any(|host| host == vm)),
+        "{every:?}"
+    );
+    let bare = include_str!("cmd/list.rs");
+    assert!(
+        bare.contains("let every_host = || every_local_host(global)"),
+        "bare min checks the name against every VM"
+    );
+}
+
 /// #4278: a 252 over a live host ends `min box attach` with 0 and a line
 /// that says the box exited, never the detach line, even when the record
 /// still reads `running`. Bare `min` ends the same way, and hands on every
@@ -14545,19 +14573,25 @@ async fn attach_detach_or_entrypoint_exit_returns_0() {
 async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
     let id = alpha.create("web", Some(true)).await;
-    let ending = box_attach_on_hosts(
-        vec![alpha.host.clone()],
-        Some("web"),
-        None,
-        true,
-        async |_: &BoxAttachTarget| Ok(ENTRYPOINT_ENDED_ATTACH),
-    )
-    .await
-    .expect("the attach ends");
-    assert_eq!(ending.code, 0);
-    let notice = ending.notice.expect("a line");
-    assert!(notice.starts_with("web exited.\n"), "{notice}");
-    assert!(!notice.contains("still running"), "{notice}");
+    // A short bound in place of ENTRYPOINT_RECORD_SETTLE, so a box that
+    // stays `running` costs the test a moment, not the production wait
+    // (CodeRabbit on #4312). `min box attach`'s path waits the production
+    // bound, and `attach_ended_from_other_side_notice_exit254` covers it
+    // with a box that a stop moves out of `running`.
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+    // The read asks again until the bound: a box that still reads
+    // `running` is read again until the deadline, and then is still
+    // listed as running.
+    let started = tokio::time::Instant::now();
+    let after = box_after_attach_settled(&alpha.host, id, SETTLE).await;
+    assert!(
+        started.elapsed() >= SETTLE,
+        "the read gave up before its bound"
+    );
+    assert!(
+        matches!(&after, BoxAfterAttach::Listed(entry) if entry.state == "running"),
+        "{after:?}"
+    );
 
     let exit_of = |result: Result<(), anyhow::Error>| match result {
         Ok(()) => None,
@@ -14572,7 +14606,7 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
             Some(code) => Err(Handoff::Exit(code).into()),
         };
         let every_host = || vec![alpha.host.clone()];
-        bare_attach_ended(&alpha.host, every_host, id, Some("web"), attached)
+        bare_attach_ended(&alpha.host, every_host, id, Some("web"), attached, SETTLE)
     };
     assert_eq!(exit_of(bare(Some(ENTRYPOINT_ENDED_ATTACH)).await), Some(0));
     for passed in [None, Some(3), Some(DAEMON_ENDED_ATTACH)] {
@@ -14585,7 +14619,9 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
         };
         let no_hosts = || -> Vec<LocalHost> { panic!("a {passed:?} read the hosts") };
         assert_eq!(
-            exit_of(bare_attach_ended(&alpha.host, no_hosts, id, Some("web"), attached).await),
+            exit_of(
+                bare_attach_ended(&alpha.host, no_hosts, id, Some("web"), attached, SETTLE).await
+            ),
             passed
         );
     }
@@ -14593,10 +14629,16 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
     // command keeps the id when a box on another host has the name.
     let beta = AttachHost::start("beta.local-minvmd0").await;
     beta.create("web", Some(true)).await;
-    let one = bare_entrypoint_ending(&alpha.host, vec![alpha.host.clone()], id, Some("web"))
-        .await
-        .notice
-        .expect("a line");
+    let one = bare_entrypoint_ending(
+        &alpha.host,
+        vec![alpha.host.clone()],
+        id,
+        Some("web"),
+        SETTLE,
+    )
+    .await
+    .notice
+    .expect("a line");
     assert!(
         one.starts_with("web exited.\n") && one.contains("→ min box show web    "),
         "{one}"
@@ -14606,6 +14648,7 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
         vec![alpha.host.clone(), beta.host.clone()],
         id,
         Some("web"),
+        SETTLE,
     )
     .await
     .notice

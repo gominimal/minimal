@@ -2615,13 +2615,15 @@ pub(crate) const DAEMON_END_SETTLE: std::time::Duration =
 /// as `min box attach` does (#4278).
 /// `every_host` gives each local host, against which the line names the box
 /// by its name only when the name finds this box alone. It is called only
-/// for a 252, so a detach reads no host.
+/// for a 252, so a detach reads no host. `settle` bounds the read of the
+/// box: [`ENTRYPOINT_RECORD_SETTLE`] outside the tests.
 pub(crate) async fn bare_attach_ended(
     host: &crate::cmd::list::LocalHost,
     every_host: impl FnOnce() -> Vec<crate::cmd::list::LocalHost>,
     id: boxes::SessionId,
     name: Option<&str>,
     attached: Result<(), anyhow::Error>,
+    settle: std::time::Duration,
 ) -> Result<(), anyhow::Error> {
     let entrypoint_ended = matches!(
         &attached,
@@ -2630,7 +2632,7 @@ pub(crate) async fn bare_attach_ended(
     if !entrypoint_ended {
         return attached;
     }
-    let ending = bare_entrypoint_ending(host, every_host(), id, name).await;
+    let ending = bare_entrypoint_ending(host, every_host(), id, name, settle).await;
     if let Some(notice) = &ending.notice {
         eprintln!("{notice}");
     }
@@ -2644,8 +2646,9 @@ pub(crate) async fn bare_entrypoint_ending(
     every_host: Vec<crate::cmd::list::LocalHost>,
     id: boxes::SessionId,
     name: Option<&str>,
+    settle: std::time::Duration,
 ) -> AttachEnding {
-    let after = box_after_attach_settled(host, id, ENTRYPOINT_RECORD_SETTLE).await;
+    let after = box_after_attach_settled(host, id, settle).await;
     // The attach went by the id. Its line names the box by its name, and
     // keeps the id in the command when boxes on two hosts have the name,
     // as `min box attach`'s ending does (#4006).
