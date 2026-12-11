@@ -147,7 +147,7 @@ fn refuse_file_ingress_off_own_ip(
 /// # Errors
 ///
 /// The refusal, when the box has ingress and is not `own_ip`.
-pub(crate) fn session_box_network(
+pub(crate) fn created_box_network(
     args: &ActivateArgs,
     project: &mut ProjectEgress,
     flag_mappings: Vec<boxes::PortMapping>,
@@ -2421,7 +2421,7 @@ fn check_service_rule(
 /// [`boxes::core::bep::SESSION_SECRETS_TABLE`] when the entry does not
 /// expand: the start refuses that file before any store check runs.
 fn project_secrets_table(project: &camino::Utf8Path, entry: Option<&str>) -> String {
-    session_box_expansion(project, entry, true, &SelectedLoadouts::default())
+    box_entry_expansion(project, entry, true, &SelectedLoadouts::default())
         .ok()
         .flatten()
         .map_or_else(
@@ -2433,7 +2433,7 @@ fn project_secrets_table(project: &camino::Utf8Path, entry: Option<&str>) -> Str
 /// Where the entry `entry` of the project sets `network.bep`, as a refusal
 /// names it. The `min box start` default when the entry does not expand.
 fn project_network_bep_table(project: &camino::Utf8Path, entry: Option<&str>) -> Option<String> {
-    session_box_expansion(project, entry, true, &SelectedLoadouts::default())
+    box_entry_expansion(project, entry, true, &SelectedLoadouts::default())
         .ok()
         .flatten()
         .map_or_else(
@@ -2522,7 +2522,7 @@ const LEGACY_SESSION_SECRETS_TABLE: &str = "[session.secrets]";
 /// The session entry's Box Egress Proxy settings (`network.bep`), its
 /// secret grants (`secrets`), the names of the variables its own spec sets
 /// and its `network.quic443` stance. Each comes from the expansion of the
-/// entry `entry` ([`session_box_expansion`]), or of the picked session
+/// entry `entry` ([`box_entry_expansion`]), or of the picked session
 /// entry when `entry` is `None`. So a typed entry such as `[sessions.dev]`
 /// grants its own secrets, and a project with only a `[session]` table
 /// grants that table's through the implicit `default` entry.
@@ -2540,7 +2540,7 @@ pub(crate) fn project_bep_and_grants(
     Vec<String>,
     Option<boxes::core::bep::Quic443>,
 )> {
-    let expanded = match session_box_expansion(project, entry, true, selected) {
+    let expanded = match box_entry_expansion(project, entry, true, selected) {
         Ok(expanded) => expanded,
         Err(error) => {
             tracing::debug!(
@@ -2882,7 +2882,7 @@ pub(crate) struct ProjectEgress {
 
 /// The loadout mode of the session box a start creates, from the project
 /// at `project`: the entry the start names, else the entry
-/// [`pick_session_entry`] picks, as [`session_box_entry`] picks it. With
+/// [`pick_session_entry`] picks, as [`box_wire_entry`] picks it. With
 /// no project file, the bare session entry applies. `named` is the start's
 /// `--loadout` list.
 ///
@@ -2891,25 +2891,25 @@ pub(crate) struct ProjectEgress {
 /// Exit 2 ([`SessionEntryUndecided`]) when the pick is undecided, and exit
 /// 3 ([`ProjectFileInvalid`]) for the refusals of
 /// [`loadouts::entry_loadout_gate`], each before any loadout file is read.
-pub(crate) fn session_loadout_mode(
+pub(crate) fn box_loadout_mode(
     project: &camino::Utf8Path,
     entry: Option<&str>,
     named: &[String],
 ) -> anyhow::Result<mfile::expand::LoadoutMode> {
     let (mode, diagnostics) =
-        session_loadout_mode_and_diagnostics(project, entry, named).map_err(print_file_refusal)?;
+        box_loadout_mode_and_diagnostics(project, entry, named).map_err(print_file_refusal)?;
     diagnostics.print();
     Ok(mode)
 }
 
-/// [`session_loadout_mode`], with the lines the load of the project's
+/// [`box_loadout_mode`], with the lines the load of the project's
 /// `minimal.toml` has for the person, for a caller that shows them on its
 /// own surface (the `min dash` status line). It prints nothing.
 ///
 /// # Errors
 ///
-/// As [`session_loadout_mode`].
-pub(crate) fn session_loadout_mode_and_diagnostics(
+/// As [`box_loadout_mode`].
+pub(crate) fn box_loadout_mode_and_diagnostics(
     project: &camino::Utf8Path,
     entry: Option<&str>,
     named: &[String],
@@ -2923,7 +2923,7 @@ pub(crate) fn session_loadout_mode_and_diagnostics(
             match typed {
                 Some(entry) => entry.clone(),
                 // An undecided pick refuses the start here, as
-                // `session_box_entry` does, before any loadout is read.
+                // `box_wire_entry` does, before any loadout is read.
                 None => pick_session_entry(bytes, &entries)?,
             }
         }
@@ -3582,15 +3582,15 @@ fn file_port_mappings(ingress: &toml::Value) -> anyhow::Result<Vec<boxes::PortMa
 /// Fails with [`SessionEntryUndecided`] (exit 2) when no single session
 /// entry can be picked.
 ///
-/// The start path calls [`session_box_expansion`] with its selected
+/// The start path calls [`box_entry_expansion`] with its selected
 /// loadouts. This form selects none.
 #[cfg(test)]
-pub(crate) fn session_box_entry(
+pub(crate) fn box_wire_entry(
     project: &camino::Utf8Path,
     entry: Option<&str>,
     hooks_enabled: bool,
 ) -> anyhow::Result<Option<boxes::wire::request::WireBoxEntry>> {
-    session_box_expansion(project, entry, hooks_enabled, &SelectedLoadouts::default())
+    box_entry_expansion(project, entry, hooks_enabled, &SelectedLoadouts::default())
         .map(|expanded| expanded.map(|expanded| expanded.wire))
 }
 
@@ -3757,25 +3757,25 @@ pub(crate) fn put_spec_hooks(
 /// Fails with exit 3 on a `minimal.toml` whose entry does not expand, and
 /// on a loadout var conflict. Fails with [`SessionEntryUndecided`] (exit 2)
 /// when no single session entry can be picked.
-pub(crate) fn session_box_expansion(
+pub(crate) fn box_entry_expansion(
     project: &camino::Utf8Path,
     entry: Option<&str>,
     hooks_enabled: bool,
     selected: &SelectedLoadouts,
 ) -> anyhow::Result<Option<BoxEntryExpansion>> {
-    session_box_expansion_with_rules(project, entry, hooks_enabled, selected, None)
+    box_entry_expansion_with_rules(project, entry, hooks_enabled, selected, None)
 }
 
-/// [`session_box_expansion`], with the client's `[secret-store-rules]`
+/// [`box_entry_expansion`], with the client's `[secret-store-rules]`
 /// read through `global` for an entry with a store reference, so the
 /// expanded spec's `[secrets]` carry each rule's `authorities` and `inject`
 /// (BOX-071). With no `global`, no rule is read.
 ///
 /// # Errors
 ///
-/// As [`session_box_expansion`], and fails on a client configuration whose
+/// As [`box_entry_expansion`], and fails on a client configuration whose
 /// store rules do not read.
-pub(crate) fn session_box_expansion_with_rules(
+pub(crate) fn box_entry_expansion_with_rules(
     project: &camino::Utf8Path,
     entry: Option<&str>,
     hooks_enabled: bool,
@@ -4197,7 +4197,7 @@ fn and_list(items: &[impl AsRef<str>]) -> String {
 /// # Errors
 ///
 /// The refusal, when `network` is `none` and the box has egress.
-pub(crate) fn session_effective_egress(
+pub(crate) fn box_effective_egress(
     project: ProjectEgress,
     flags: Option<boxes::EgressPolicy>,
     network: boxes::NetworkMode,
@@ -6096,18 +6096,18 @@ pub(crate) fn registration_held_name_refusal(
 ///
 /// Fails on a `minimal.toml` in `dir` or a parent of it that does not load.
 #[cfg(test)]
-pub(crate) fn stamp_session_spec(
+pub(crate) fn stamp_box_spec(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
 ) -> Result<(), anyhow::Error> {
-    stamp_session_spec_as(request, dir, None, None, None)
+    stamp_box_spec_as(request, dir, None, None, None)
 }
 
-/// [`stamp_session_spec`] for the session entry `entry`, with `name` as the
+/// [`stamp_box_spec`] for the session entry `entry`, with `name` as the
 /// spec's `[box] name` (BCLI-069).
 ///
-/// The spec comes from the entry's expansion ([`session_box_expansion`])
-/// over its layers, without loadouts: [`stamp_session_spec_with`] with
+/// The spec comes from the entry's expansion ([`box_entry_expansion`])
+/// over its layers, without loadouts: [`stamp_box_spec_with`] with
 /// none selected. So a typed entry such as
 /// `[sessions.dev]` stores its own packages, lifetime, timeout and
 /// `hooks_on_resume`, and a project with only a `[session]` table stores
@@ -6126,14 +6126,14 @@ pub(crate) fn stamp_session_spec(
 /// or does not expand, and when no single session entry can be picked.
 /// Fails too on a client configuration whose store rules do not read.
 #[cfg(test)]
-pub(crate) fn stamp_session_spec_as(
+pub(crate) fn stamp_box_spec_as(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
     entry: Option<&str>,
     name: Option<&str>,
     global: Option<&GlobalArgs>,
 ) -> Result<(), anyhow::Error> {
-    stamp_session_spec_with(
+    stamp_box_spec_with(
         request,
         dir,
         entry,
@@ -6155,7 +6155,7 @@ pub(crate) fn run_box_spec(
     command: &mctx::RunCommand,
 ) -> Result<mfile::spec::BoxSpec, anyhow::Error> {
     let mut request = request.clone();
-    stamp_session_spec_with(
+    stamp_box_spec_with(
         &mut request,
         dir,
         Some(entry),
@@ -6315,7 +6315,7 @@ fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Op
     Ok(Some(command.argv))
 }
 
-/// [`stamp_session_spec_as`] over the loadouts the create selected, so the
+/// [`stamp_box_spec_as`] over the loadouts the create selected, so the
 /// stored spec is the whole expansion, the loadout layer included
 /// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
 /// `env_vars` the box gets from its loadouts, as `min box spec <entry>`
@@ -6326,9 +6326,9 @@ fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Op
 ///
 /// # Errors
 ///
-/// As [`stamp_session_spec_as`]. With `run`, refuses a spec whose lifetime
+/// As [`stamp_box_spec_as`]. With `run`, refuses a spec whose lifetime
 /// is not `until_complete`.
-pub(crate) fn stamp_session_spec_with(
+pub(crate) fn stamp_box_spec_with(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
     entry: Option<&str>,
@@ -6339,7 +6339,7 @@ pub(crate) fn stamp_session_spec_with(
 ) -> Result<(), anyhow::Error> {
     let flags = spec_flags(request);
     let expanded =
-        session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
+        box_entry_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
     let (command, terminal) = match (run, &expanded) {
         (Some(run), _) => (Some(run.command.argv.clone()), false),
         (None, Some(expanded)) => {
@@ -6506,10 +6506,10 @@ pub(crate) fn expanded_box_name(expanded: &toml::Table) -> Option<String> {
 
 /// The session entry a create starts a box from, and what its expansion
 /// reads. `min session activate`, `min box start` and the dashboard's
-/// create fill it in. [`put_session_entry`] takes the request's network and
+/// create fill it in. [`put_box_entry`] takes the request's network and
 /// policy from the caller. `activate_box` and the dashboard's create set
 /// them from the project, through [`check_project`].
-pub(crate) struct SessionEntryCreate<'a> {
+pub(crate) struct BoxEntryCreate<'a> {
     /// The directory the create runs from. The spec is read from here.
     pub(crate) dir: &'a camino::Utf8Path,
     /// The project root, which the expansion reads and the request records.
@@ -6531,21 +6531,21 @@ pub(crate) struct SessionEntryCreate<'a> {
 /// - the entry's expansion goes on `contribution.entry`, for the daemon's
 ///   compose,
 /// - the project root goes on the request (BOX-001),
-/// - the spec goes on the request, through [`stamp_session_spec_as`],
+/// - the spec goes on the request, through [`stamp_box_spec_as`],
 /// - the expanded hooks, each with its declarer, go on that spec.
 ///
 /// # Errors
 ///
 /// Fails on a `minimal.toml` that does not load or expand, when no single
 /// session entry can be picked, and on a client configuration whose store
-/// rules do not read. With `run`, as [`stamp_session_spec_with`].
-pub(crate) fn put_session_entry(
+/// rules do not read. With `run`, as [`stamp_box_spec_with`].
+pub(crate) fn put_box_entry(
     request: &mut minimald_rpc::CreateSessionRequest,
     contribution: &mut boxes::wire::request::WireContribution,
-    create: &SessionEntryCreate<'_>,
+    create: &BoxEntryCreate<'_>,
     run: Option<&EntrypointRun>,
 ) -> Result<(), anyhow::Error> {
-    let expanded = session_box_expansion(
+    let expanded = box_entry_expansion(
         create.project_root,
         create.entry,
         request.config.hooks_enabled,
@@ -6569,7 +6569,7 @@ pub(crate) fn put_session_entry(
         Box::new(expanded.wire)
     });
     set_project_root(request, create.project_root.to_path_buf())?;
-    stamp_session_spec_with(
+    stamp_box_spec_with(
         request,
         create.dir,
         create.entry,
@@ -6991,7 +6991,7 @@ pub(crate) fn loadout_github_grant(
     let Some((variable, grant)) = mfile::expand::service_grant(service) else {
         return unchanged(facts);
     };
-    let declared = session_box_expansion(project, entry, true, &SelectedLoadouts::default())
+    let declared = box_entry_expansion(project, entry, true, &SelectedLoadouts::default())
         .ok()
         .flatten()
         .is_some_and(|expanded| {
@@ -7009,7 +7009,7 @@ pub(crate) fn loadout_github_grant(
         service_facts: facts,
         ..selected.clone()
     };
-    let fits = session_box_expansion(project, entry, true, &with_loadouts)
+    let fits = box_entry_expansion(project, entry, true, &with_loadouts)
         .ok()
         .flatten()
         .is_some_and(|expanded| {
@@ -7233,7 +7233,7 @@ fn selected_loadouts_for(
     entry: Option<&str>,
     args: &ActivateArgs,
 ) -> anyhow::Result<SelectedLoadouts> {
-    let mode = session_loadout_mode(project, entry, &args.loadout)?;
+    let mode = box_loadout_mode(project, entry, &args.loadout)?;
     let selection = loadouts::gate_selection(start_loadout_selection(args), mode);
     let cfg = config::read_client_config(global)?;
     Ok(SelectedLoadouts {
@@ -7404,7 +7404,7 @@ pub(crate) fn check_project_with(
         .mode_layer
         .clone()
         .filter(|_| args.network.is_none() && project_egress.mode.is_some());
-    let (network, port_mappings) = session_box_network(args, &mut project_egress, port_mappings)?;
+    let (network, port_mappings) = created_box_network(args, &mut project_egress, port_mappings)?;
     // Every later read of `args.network` sees the box's mode.
     args.network = Some(network);
     // BOX-241, BOX-244: what decides whether a loadout's service fits the
@@ -7519,12 +7519,11 @@ pub(crate) fn check_project_with(
         }
     }
     let uses_layer = project_egress.uses_layer.clone();
-    let mut egress =
-        session_effective_egress(project_egress, egress, network.into(), &args.egress)?;
+    let mut egress = box_effective_egress(project_egress, egress, network.into(), &args.egress)?;
     // BOX-240, BOX-241: what the selected loadouts bring joins after the
     // box's own `uses`. A service a loadout names that the box left out adds
     // nothing, and says why in the log.
-    let loadout_expansion = session_box_expansion(project, entry, true, &selected)?;
+    let loadout_expansion = box_entry_expansion(project, entry, true, &selected)?;
     if let Some(expanded) = &loadout_expansion {
         for service in expanded
             .loadout_services
@@ -7586,7 +7585,7 @@ pub(crate) fn check_project_with(
         .any(|name| boxes::core::bep::TRUST_ENV_VARIABLES.contains(&name.as_str()));
     let trusted_cas = sets_trust_variable
         && (!crate::config::client_trusted_cas(global)?.is_empty()
-            || session_box_expansion(project, entry, true, &SelectedLoadouts::default())?
+            || box_entry_expansion(project, entry, true, &SelectedLoadouts::default())?
                 .is_some_and(|expanded| !crate::trusted_cas::spec_pems(&expanded.spec).is_empty()));
     // The tables the entry's grants and proxy settings are declared in,
     // which every refusal below names.
@@ -7701,7 +7700,7 @@ pub(crate) fn run_box_connection_vars(
     let selected = selected_loadouts_for(global, project, entry, args)?;
     let (port_mappings, _) = flag_network_overrides(args)?;
     let mut project_egress = project_egress(project, entry)?;
-    let (network, _) = session_box_network(args, &mut project_egress, port_mappings)?;
+    let (network, _) = created_box_network(args, &mut project_egress, port_mappings)?;
     let facts = service_facts_for(
         global,
         args.egress.deny_all_egress,
@@ -7887,7 +7886,7 @@ fn undecided_grants_left_out(
 ) -> anyhow::Result<LeftOutGrants> {
     use crate::credential_approval as approval;
     let mut left_out = LeftOutGrants::default();
-    let Some(expanded) = session_box_expansion(project, entry, true, selected)? else {
+    let Some(expanded) = box_entry_expansion(project, entry, true, selected)? else {
         return Ok(left_out);
     };
     let secrets = match expanded.spec.get("secrets") {
@@ -8354,8 +8353,7 @@ pub(crate) async fn activate_box(
             // BOX-173, BOX-175, BOX-181: the box's loadout mode, read before
             // any loadout file. A sealed box selects none and prints nothing
             // about its skipped defaults (BOX-171).
-            let mode =
-                session_loadout_mode(&project_root, options.entry.as_deref(), &args.loadout)?;
+            let mode = box_loadout_mode(&project_root, options.entry.as_deref(), &args.loadout)?;
             let selection = loadouts::gate_selection(start_loadout_selection(&args), mode);
             // The project root the upload will carry, so the project's own
             // hooks are checked and its `[session]` timeouts size the finalize
@@ -8447,10 +8445,10 @@ pub(crate) async fn activate_box(
             // the project's policy are on the request. The dashboard's
             // create calls the same helper.
             entry_span.in_scope(|| {
-                put_session_entry(
+                put_box_entry(
                     &mut request,
                     &mut contribution,
-                    &SessionEntryCreate {
+                    &BoxEntryCreate {
                         dir: &utf8_path,
                         project_root: &project_root,
                         entry: options.entry.as_deref(),
@@ -9747,7 +9745,7 @@ mod tests {
         request.config.hooks_enabled = false;
         assert_eq!(request.spec, None);
 
-        stamp_session_spec(&mut request, root).unwrap();
+        stamp_box_spec(&mut request, root).unwrap();
 
         let wire = request.spec.clone().expect("the spec is on the request");
         // The request carries the `box.toml` tables and the mode's spec word.
@@ -9778,10 +9776,10 @@ mod tests {
         let mut shared = request.clone();
         shared.spec = None;
         let mut contribution = boxes::wire::request::WireContribution::default();
-        put_session_entry(
+        put_box_entry(
             &mut shared,
             &mut contribution,
-            &SessionEntryCreate {
+            &BoxEntryCreate {
                 dir: root,
                 project_root: root,
                 entry: None,
@@ -9828,7 +9826,7 @@ mod tests {
         assert_eq!(sent, task);
 
         std::fs::write(dir.path().join(mfile::MFILE_NAME), "not valid toml = =").unwrap();
-        assert!(stamp_session_spec(&mut request, root).is_err());
+        assert!(stamp_box_spec(&mut request, root).is_err());
     }
 
     /// BOX-071, BOX-072: `--vpn-network-names` edits the sent spec after
@@ -9845,7 +9843,7 @@ mod tests {
             boxes::NetworkMode::OwnIp,
             boxes::BoxPolicy::default(),
         );
-        stamp_session_spec(&mut request, root).unwrap();
+        stamp_box_spec(&mut request, root).unwrap();
         let client = request
             .config
             .client_projection_digest()
@@ -9904,7 +9902,7 @@ mod tests {
         };
 
         let mut request = new_request();
-        stamp_session_spec_as(&mut request, root, Some("dev"), None, Some(&global)).unwrap();
+        stamp_box_spec_as(&mut request, root, Some("dev"), None, Some(&global)).unwrap();
         let wire = request.spec.clone().expect("the spec is on the request");
         let grant = &wire["secrets"]["NPM_TOKEN"];
         assert_eq!(grant["source"], "store", "{wire}");
@@ -9926,7 +9924,7 @@ mod tests {
         // The digest binds the rule: with no rule read, the sent spec has
         // no authorities, and its digest differs.
         let mut unruled = new_request();
-        stamp_session_spec_as(&mut unruled, root, Some("dev"), None, None).unwrap();
+        stamp_box_spec_as(&mut unruled, root, Some("dev"), None, None).unwrap();
         let unruled_wire = unruled.spec.clone().expect("the spec is on the request");
         assert!(
             unruled_wire["secrets"]["NPM_TOKEN"]
@@ -12911,7 +12909,7 @@ mod tests {
         let checked = f
             .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap();
-        let expanded = session_box_expansion(
+        let expanded = box_entry_expansion(
             &f.root,
             Some("dev"),
             true,
@@ -13725,10 +13723,10 @@ mod tests {
         let (port_mappings, flag_egress) = flag_network_overrides(&args).expect("flags parse");
         let mut project_egress = project_egress(path, entry).expect("egress loads");
         let (network, port_mappings) =
-            session_box_network(&args, &mut project_egress, port_mappings).expect("network");
+            created_box_network(&args, &mut project_egress, port_mappings).expect("network");
         args.network = Some(network);
         let egress =
-            session_effective_egress(project_egress, flag_egress, network.into(), &args.egress)
+            box_effective_egress(project_egress, flag_egress, network.into(), &args.egress)
                 .expect("egress");
         let policy = network_override_policy(&args, port_mappings, egress.policy);
         let (network, resolver) = creation_host(daemon_host_kind(global), &args);
@@ -14113,10 +14111,9 @@ mod tests {
             ),
         ] {
             let project = project_egress_from(body.as_bytes(), None).expect("the file loads");
-            let refusal =
-                session_effective_egress(project, None, none, &crate::EgressArgs::default())
-                    .expect_err("--network none refuses the project's egress")
-                    .to_string();
+            let refusal = box_effective_egress(project, None, none, &crate::EgressArgs::default())
+                .expect_err("--network none refuses the project's egress")
+                .to_string();
             assert_eq!(
                 refusal,
                 format!(
@@ -14130,7 +14127,7 @@ mod tests {
             deny_all_egress: true,
             ..crate::EgressArgs::default()
         };
-        let refusal = session_effective_egress(
+        let refusal = box_effective_egress(
             ProjectEgress::default(),
             flag_egress(&flags).expect("the flags parse"),
             none,
@@ -14146,7 +14143,7 @@ mod tests {
             )
         );
         // With no egress, or on another mode, the start goes on.
-        session_effective_egress(
+        box_effective_egress(
             ProjectEgress::default(),
             None,
             none,
@@ -14158,7 +14155,7 @@ mod tests {
             None,
         )
         .expect("the file loads");
-        session_effective_egress(
+        box_effective_egress(
             project,
             None,
             boxes::NetworkMode::HostNet,
@@ -14305,7 +14302,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(mfile::MFILE_NAME), typed).unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
-        let expanded = session_box_expansion(root, Some("dev"), true, &SelectedLoadouts::default())
+        let expanded = box_entry_expansion(root, Some("dev"), true, &SelectedLoadouts::default())
             .expect("the entry expands")
             .expect("the project has a file");
         let sent: boxes::EgressPolicy = expanded.spec["network"]["egress"]

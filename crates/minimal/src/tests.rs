@@ -2520,7 +2520,7 @@ fn create_request_carries_project_name_and_entry() {
             boxes::BoxPolicy::default(),
         );
         request.config.name = minimal_client::box_name::request_name(name);
-        stamp_session_spec_as(&mut request, &root, entry, name, None).unwrap();
+        stamp_box_spec_as(&mut request, &root, entry, name, None).unwrap();
         let spec = request.spec.clone().expect("the start stores a spec");
         assert_eq!(
             boxes::box_name::spec_box_name(Some(&spec)),
@@ -2578,7 +2578,7 @@ fn create_request_carries_project_name_and_entry() {
         boxes::NetworkMode::HostNet,
         boxes::BoxPolicy::default(),
     );
-    let error = stamp_session_spec_as(&mut refused, &root, None, None, None)
+    let error = stamp_box_spec_as(&mut refused, &root, None, None, None)
         .expect_err("an invalid [project] name refuses the start");
     assert!(format!("{error:#}").contains("[project] name"), "{error:#}");
 }
@@ -4184,7 +4184,7 @@ fn create_verbs_name_flag_overrides_box_name() {
             boxes::BoxPolicy::default(),
         );
         request.config.name = minimal_client::box_name::request_name(args.name.as_deref());
-        stamp_session_spec_as(
+        stamp_box_spec_as(
             &mut request,
             root,
             options.entry.as_deref(),
@@ -4230,7 +4230,7 @@ fn create_verbs_name_flag_overrides_box_name() {
         boxes::BoxPolicy::default(),
     );
     request.config.name = minimal_client::box_name::request_name(None);
-    stamp_session_spec_as(&mut request, root, options.entry.as_deref(), None, None).unwrap();
+    stamp_box_spec_as(&mut request, root, options.entry.as_deref(), None, None).unwrap();
     let derived = boxes::box_name::derived_box_name(
         boxes::box_name::project_name_of_root(root.as_str()),
         Some("dev"),
@@ -4264,7 +4264,7 @@ type TaskCreate = minimald_rpc::CreateSessionRequest;
 
 /// The create request of `run` in the project at `project`, built as
 /// `activate_box` builds it from `task::RunEntry::activation`: the run's
-/// box name on the request, then `put_session_entry` with the run, and the
+/// box name on the request, then `put_box_entry` with the run, and the
 /// run's `--vpn-network-names` values.
 fn task_create_request(project: &std::path::Path, run: &task::RunEntry) -> TaskCreate {
     task_create(project, run).0
@@ -4306,10 +4306,10 @@ fn task_create(
     request.config.name = args.name.clone();
     request.config.hooks_enabled = !args.no_hooks;
     let mut contribution = boxes::wire::request::WireContribution::default();
-    crate::put_session_entry(
+    crate::put_box_entry(
         &mut request,
         &mut contribution,
-        &crate::SessionEntryCreate {
+        &crate::BoxEntryCreate {
             dir: root,
             project_root: root,
             entry: options.entry.as_deref(),
@@ -4529,7 +4529,7 @@ fn planned_entry_spec(
             .unwrap_or_else(|e| panic!("{verb:?}: {entry} starts: {e:#}"));
     assert_eq!(options.entry.as_deref(), Some(entry));
     let mut request = planned_session_request(&args, &options, root);
-    let expanded = crate::session_box_expansion(
+    let expanded = crate::box_entry_expansion(
         root,
         options.entry.as_deref(),
         !args.no_hooks,
@@ -5654,7 +5654,7 @@ fn start_without_entry_picks_the_only_startable_entry() {
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
         crate::refuse_bare_start(root).expect("a bare min starts");
-        crate::session_box_entry(root, None, true)
+        crate::box_wire_entry(root, None, true)
             .expect("the entry expands")
             .expect("the project has a minimal.toml")
             .name
@@ -18258,7 +18258,7 @@ fn init_scaffolds_entry_shape_loads_and_starts_with_its_packages() {
         boxes::NetworkMode::OwnIp,
         boxes::BoxPolicy::default(),
     );
-    cmd::stamp_session_spec(&mut request, root).expect("the session spec is built");
+    cmd::stamp_box_spec(&mut request, root).expect("the session spec is built");
     let wire = request.spec.expect("the spec is on the request");
     assert_eq!(
         wire["install"]["packages"],
@@ -20732,7 +20732,7 @@ fn no_project_start_expands_its_loadouts_services() {
         loadouts: vec![named_loadout("default", "[network]\nuses = [\"github\"]\n")],
         ..Default::default()
     };
-    let expanded = crate::session_box_expansion(root, None, true, &selected)
+    let expanded = crate::box_entry_expansion(root, None, true, &selected)
         .expect("the loadouts expand")
         .expect("an expansion with no minimal.toml");
     assert_eq!(expanded.wire.name, mfile::entry::DEFAULT_ENTRY_NAME);
@@ -20745,7 +20745,7 @@ fn no_project_start_expands_its_loadouts_services() {
         expanded.loadout_services
     );
     assert!(
-        crate::session_box_expansion(root, None, true, &crate::SelectedLoadouts::default())
+        crate::box_entry_expansion(root, None, true, &crate::SelectedLoadouts::default())
             .expect("nothing to expand")
             .is_none()
     );
@@ -20776,7 +20776,7 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
         ignore: None,
         ..Default::default()
     };
-    let expanded = crate::session_box_expansion(root, None, true, &selected)
+    let expanded = crate::box_entry_expansion(root, None, true, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
 
@@ -20806,7 +20806,7 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
 
     // With hooks off (`--no-hooks`), the expanded spec keeps no hook, and
     // the daemon gets none.
-    let unhooked = crate::session_box_expansion(root, None, false, &selected)
+    let unhooked = crate::box_entry_expansion(root, None, false, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
     assert!(
@@ -20852,7 +20852,7 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
         ignore: None,
         ..Default::default()
     };
-    let expanded = crate::session_box_expansion(root, None, true, &selected)
+    let expanded = crate::box_entry_expansion(root, None, true, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
 
@@ -20900,7 +20900,7 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
     );
 
     // Under `--no-hooks` the spec stores an empty hook list.
-    let unhooked = crate::session_box_expansion(root, None, false, &selected)
+    let unhooked = crate::box_entry_expansion(root, None, false, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
     assert!(unhooked.spec_hooks().unwrap().is_empty());
@@ -20960,13 +20960,13 @@ env_vars = { PROJECT = "yes" }
         plan_start(&start, &start_entries(toml), true).expect("the start is planned");
     let stored = |selected: &crate::SelectedLoadouts| {
         let mut request = planned_session_request(&args, &options, root);
-        crate::stamp_session_spec_with(&mut request, root, None, None, None, selected, None)
+        crate::stamp_box_spec_with(&mut request, root, None, None, None, selected, None)
             .expect("the spec goes on the request");
         request.spec.expect("the request carries a spec")
     };
 
     let with = stored(&selected);
-    let expanded = crate::session_box_expansion(root, None, true, &selected)
+    let expanded = crate::box_entry_expansion(root, None, true, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
     let packages: Vec<&str> = with["install"]["packages"]
@@ -21011,7 +21011,7 @@ fn conflicting_loadout_var_refused_before_create() {
         ignore: None,
         ..Default::default()
     };
-    let error = crate::session_box_expansion(root, None, true, &selected)
+    let error = crate::box_entry_expansion(root, None, true, &selected)
         .expect_err("the loadout conflicts with the entry");
     let refusal = start_project_error(&error);
     assert_eq!(refusal.exit_code(), Some(3));
@@ -21037,7 +21037,7 @@ fn conflicting_loadout_var_refused_before_create() {
 
     // The same value, or an ignored name, is no conflict.
     selected.ignore = Some(boxes::core::policy::VarNameGlobs::try_new(["EDITOR"]).expect("a glob"));
-    crate::session_box_expansion(root, None, true, &selected)
+    crate::box_entry_expansion(root, None, true, &selected)
         .expect("an ignored name does not conflict");
 }
 
@@ -21125,7 +21125,7 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
             ignore: None,
             ..Default::default()
         };
-        let expanded = crate::session_box_expansion(&root, None, true, &selected)
+        let expanded = crate::box_entry_expansion(&root, None, true, &selected)
             .unwrap_or_else(|e| panic!("{selection:?}: the entry expands: {e:#}"))
             .expect("the project declares a session entry");
         assert_eq!(
@@ -21236,7 +21236,7 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
     )
     .unwrap();
     let (_, diagnostics) =
-        crate::session_loadout_mode_and_diagnostics(&root, None, &[]).expect("the project reads");
+        crate::box_loadout_mode_and_diagnostics(&root, None, &[]).expect("the project reads");
     assert_eq!(
         diagnostics.lines(),
         [
@@ -21246,7 +21246,7 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
         ]
     );
     let expanded =
-        crate::session_box_expansion(&root, None, true, &crate::SelectedLoadouts::default())
+        crate::box_entry_expansion(&root, None, true, &crate::SelectedLoadouts::default())
             .expect("the entry expands")
             .expect("the project declares a session entry");
     assert_eq!(expanded.spec["env_vars"]["A"].as_str(), Some("1"));
@@ -21425,14 +21425,14 @@ echo = "ok"
     .unwrap();
     let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
 
-    let session = crate::session_box_entry(root, None, true)
+    let session = crate::box_wire_entry(root, None, true)
         .expect("the session entry expands")
         .expect("the project declares a session entry");
     assert_eq!(
         (session.name.as_str(), session.box_type.as_str()),
         ("default", "session")
     );
-    let task = crate::session_box_expansion_with_rules(
+    let task = crate::box_entry_expansion_with_rules(
         root,
         Some("check"),
         true,
@@ -21449,9 +21449,7 @@ echo = "ok"
     // A task's own vars have the task shape, so a task entry sends none.
     assert_eq!(task.env_vars, None);
     // `--no-hooks` sends no hook list, so the daemon's own stays cleared.
-    let no_hooks = crate::session_box_entry(root, None, false)
-        .unwrap()
-        .unwrap();
+    let no_hooks = crate::box_wire_entry(root, None, false).unwrap().unwrap();
     assert_eq!(no_hooks.lifecycle_hooks, None);
 
     let server = minimald::test_harness::TestServer::new().await;
@@ -21497,15 +21495,15 @@ echo = "ok"
     // Past the grace window the legacy table is refused, and nothing
     // expands from it.
     if mfile::legacy::past_grace(mfile::legacy::this_release()) {
-        assert!(crate::session_box_entry(legacy_root, None, true).is_err());
+        assert!(crate::box_wire_entry(legacy_root, None, true).is_err());
     } else {
-        let entry = crate::session_box_entry(legacy_root, None, true)
+        let entry = crate::box_wire_entry(legacy_root, None, true)
             .expect("the legacy table expands")
             .expect("the implicit default entry");
         assert_eq!(entry.name, "default");
         let (legacy_vars, _) = start_from_entry(&mut daemon, "legacy", legacy.path(), entry).await;
         assert_eq!(legacy_vars, ["EDITOR=vi"]);
-        let legacy_task = crate::session_box_expansion_with_rules(
+        let legacy_task = crate::box_entry_expansion_with_rules(
             legacy_root,
             Some("check"),
             true,
@@ -21533,7 +21531,7 @@ echo = "ok"
     )
     .unwrap();
     let undecided_root = camino::Utf8Path::from_path(undecided.path()).expect("a UTF-8 path");
-    let error = crate::session_box_entry(undecided_root, None, true)
+    let error = crate::box_wire_entry(undecided_root, None, true)
         .expect_err("an undecided pick refuses the start");
     assert_eq!(
         error.downcast_ref::<crate::SessionEntryUndecided>(),
@@ -21606,9 +21604,9 @@ fn planned_session_request_checked(
 ) -> anyhow::Result<PlannedRequest> {
     let (port_mappings, flags) = flag_network_overrides(args).expect("the flags parse");
     let mut project = project_egress(root, options.entry.as_deref()).expect("the project loads");
-    let (network, port_mappings) = session_box_network(args, &mut project, port_mappings)?;
+    let (network, port_mappings) = created_box_network(args, &mut project, port_mappings)?;
     let mut egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
-    // gominimal/arch#209: as `session_effective_egress` resolves them.
+    // gominimal/arch#209: as `box_effective_egress` resolves them.
     resolve_services(
         &project.uses,
         network.into(),
@@ -21631,7 +21629,7 @@ fn planned_session_request_checked(
     );
     request.config.name = minimal_client::box_name::request_name(None);
     request.config.hooks_enabled = !args.no_hooks;
-    stamp_session_spec_as(&mut request, root, options.entry.as_deref(), None, None).unwrap();
+    stamp_box_spec_as(&mut request, root, options.entry.as_deref(), None, None).unwrap();
     add_vpn_network_names(&mut request, &options.vpn_network_names).unwrap();
     // Each create in a test is a fresh instance, so no name is held.
     request.config.name = None;
@@ -22124,7 +22122,7 @@ async fn start_no_hooks_stores_no_hooks() {
     std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     // Without the flag, the entry's hook is sent.
-    let entry = session_box_entry(root, Some("default"), true)
+    let entry = box_wire_entry(root, Some("default"), true)
         .expect("the entry expands")
         .expect("the project declares the entry");
     assert!(
@@ -22143,7 +22141,7 @@ async fn start_no_hooks_stores_no_hooks() {
         let StartPlan::Session { args, options, .. } =
             plan_start(&start, &start_entries(toml), true).expect("the start is planned");
         assert!(args.no_hooks, "{verb}");
-        let entry = session_box_entry(root, options.entry.as_deref(), !args.no_hooks)
+        let entry = box_wire_entry(root, options.entry.as_deref(), !args.no_hooks)
             .expect("the entry expands")
             .expect("the project declares the entry");
         assert_eq!(entry.lifecycle_hooks, None, "{verb}: no hook is sent");
@@ -24863,7 +24861,7 @@ async fn box_spec_entry_folds_selected_loadouts_as_start() {
         ignore: None,
         ..Default::default()
     };
-    let start = crate::session_box_expansion(root, Some("default"), true, &selected)
+    let start = crate::box_entry_expansion(root, Some("default"), true, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
     for key in ["packages", "env_vars", "lifecycle_hooks"] {
@@ -25418,7 +25416,7 @@ on_detach = { type = "external", value = "./cleanup.sh" }
         ignore: None,
         ..Default::default()
     };
-    let expanded = crate::session_box_expansion(root, None, true, &selected)
+    let expanded = crate::box_entry_expansion(root, None, true, &selected)
         .expect("the entry expands")
         .expect("the project declares the entry");
     let start = parsed_start(&["min", "box", "start"]);
@@ -25591,7 +25589,7 @@ async fn flat_name_names_the_box_in_start_and_box_spec() {
     let (project, global) = spec_project("[sessions.dev]\nname = \"docs-preview\"\n");
     let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
     let expanded =
-        crate::session_box_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
+        crate::box_entry_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
             .expect("the entry expands")
             .expect("the project has a minimal.toml");
     assert_eq!(
@@ -25644,7 +25642,7 @@ async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
                 let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
                 // The start's expansion.
                 let started = if root == "task" {
-                    crate::session_box_expansion_with_rules(
+                    crate::box_entry_expansion_with_rules(
                         dir,
                         Some(entry),
                         true,
@@ -25653,7 +25651,7 @@ async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
                     )
                     .map(|_| ())
                 } else {
-                    crate::session_box_expansion(
+                    crate::box_entry_expansion(
                         dir,
                         Some(entry),
                         true,
@@ -26177,7 +26175,7 @@ fn run_activation_inputs(
         boxes::core::policy::UserPolicy::default(),
         ProxyHost::at(None, None),
     );
-    let mode = session_loadout_mode(root, options.entry.as_deref(), &args.loadout)?;
+    let mode = box_loadout_mode(root, options.entry.as_deref(), &args.loadout)?;
     let selection = loadouts::gate_selection(start_loadout_selection(&args), mode);
     let cfg = config::read_client_config(global)?;
     loadouts::prepare_activation_inputs_with_config(
@@ -26283,7 +26281,7 @@ fn task_type_entry_takes_its_loadout_mode() {
             "{task}: an open entry takes its default loadouts"
         );
         assert_eq!(
-            session_loadout_mode(&root, Some(task), &[]).expect("the mode reads"),
+            box_loadout_mode(&root, Some(task), &[]).expect("the mode reads"),
             mfile::expand::LoadoutMode::Open,
             "{task}"
         );
@@ -26315,7 +26313,7 @@ fn sealed_box_ignores_broken_default_loadout() {
             .unwrap_or_else(|e| panic!("{config_toml:?}: a sealed task fails: {e:#}"));
 
         let session = |entry: &str| -> anyhow::Result<loadouts::ActivationInputs> {
-            let mode = session_loadout_mode(&root, Some(entry), &[])?;
+            let mode = box_loadout_mode(&root, Some(entry), &[])?;
             let cfg = crate::config::read_client_config(&global)?;
             loadouts::prepare_activation_inputs_with_config(
                 &cfg,
@@ -26347,7 +26345,7 @@ fn builtin_build_entry_setting_open_refused_exit3() {
         "",
         &[("default.toml", "= not = toml =")],
     );
-    let error = session_loadout_mode(&utf8(&project), Some("b"), &[])
+    let error = box_loadout_mode(&utf8(&project), Some("b"), &[])
         .expect_err("a build entry that sets open refuses");
     let invalid = start_project_error(&error);
     assert!(
@@ -26371,7 +26369,7 @@ fn undecided_session_pick_refuses_before_loadouts() {
         "",
         &[("default.toml", "= not = toml =")],
     );
-    let error = session_loadout_mode(&utf8(&project), None, &[])
+    let error = box_loadout_mode(&utf8(&project), None, &[])
         .expect_err("an undecided pick refuses the start");
     assert!(
         error
@@ -26388,7 +26386,7 @@ fn undecided_session_pick_refuses_before_loadouts() {
 fn unresolved_project_type_refuses_loadout_gate_exit3() {
     let (project, _config, _global) =
         loadout_project("[boxes.odd]\ntype = 'nosuchtype'\n", "", &[]);
-    let error = session_loadout_mode(&utf8(&project), Some("odd"), &[])
+    let error = box_loadout_mode(&utf8(&project), Some("odd"), &[])
         .expect_err("an unresolved type refuses the gate");
     let invalid = error
         .downcast_ref::<crate::ProjectFileInvalid>()
@@ -27321,7 +27319,7 @@ async fn start_attach_resume_end_to_end() {
         );
         request.must_match_version = minimal_client::version_assertion();
         request.config.name = minimal_client::box_name::request_name(args.name.as_deref());
-        stamp_session_spec_as(
+        stamp_box_spec_as(
             &mut request,
             root,
             options.entry.as_deref(),
@@ -27374,7 +27372,7 @@ async fn start_attach_resume_end_to_end() {
             "the contribution names the rust loadout: {:?}\n{ran}",
             contribution.orientation.loadouts_display
         );
-        contribution.entry = session_box_entry(root, options.entry.as_deref(), true)
+        contribution.entry = box_wire_entry(root, options.entry.as_deref(), true)
             .expect("the entry expands")
             .map(Box::new);
         assert!(
@@ -31399,7 +31397,7 @@ fn a_start_refuses_an_entry_whose_run_command_does_not_resolve() {
             boxes::NetworkMode::HostNet,
             boxes::BoxPolicy::default(),
         );
-        let error = crate::stamp_session_spec_as(&mut request, root, Some("dev"), None, None)
+        let error = crate::stamp_box_spec_as(&mut request, root, Some("dev"), None, None)
             .expect_err("the start refuses the entry");
         let refused = error
             .downcast_ref::<task::TaskCommandRefused>()
@@ -31794,7 +31792,7 @@ async fn box_start_detach_then_wait_copies_declared_file_exports() {
         boxes::NetworkMode::HostNet,
         boxes::BoxPolicy::default(),
     );
-    crate::stamp_session_spec_as(&mut request, root, Some("dev"), None, None)
+    crate::stamp_box_spec_as(&mut request, root, Some("dev"), None, None)
         .expect("the start stores a spec");
     let spec = request.spec.expect("the start stores a spec");
     assert_eq!(
@@ -33619,15 +33617,15 @@ fn network_uses_merges_as_a_network_key() {
 }
 
 /// gominimal/arch#209: the session start resolves the services its entry
-/// `uses` in `session_effective_egress`, after the flags, and
+/// `uses` in `box_effective_egress`, after the flags, and
 /// `--deny-all-egress` leaves none of their hosts.
 #[test]
-fn session_effective_egress_resolves_the_entry_services() {
+fn effective_egress_resolves_the_entry_services() {
     let project = ProjectEgress {
         uses: vec!["claude-ai-connectors".to_owned()],
         ..Default::default()
     };
-    let egress = session_effective_egress(
+    let egress = box_effective_egress(
         project,
         None,
         boxes::NetworkMode::OwnIp,
@@ -33647,7 +33645,7 @@ fn session_effective_egress_resolves_the_entry_services() {
         deny_all_egress: true,
         ..Default::default()
     };
-    let egress = session_effective_egress(project, None, boxes::NetworkMode::OwnIp, &deny_all)
+    let egress = box_effective_egress(project, None, boxes::NetworkMode::OwnIp, &deny_all)
         .expect("deny-all is accepted");
     assert!(egress.service_hosts.is_empty());
     assert_eq!(
@@ -34750,7 +34748,7 @@ fn task_entry_takes_its_loadouts_trusted_cas() {
         ..Default::default()
     };
     let expanded =
-        crate::session_box_expansion_with_rules(root_path, Some("check"), true, &selected, None)
+        crate::box_entry_expansion_with_rules(root_path, Some("check"), true, &selected, None)
             .expect("the task entry expands")
             .expect("the project declares the task");
     let pems: Vec<&str> = expanded.spec["trusted_cas"]
@@ -34762,7 +34760,7 @@ fn task_entry_takes_its_loadouts_trusted_cas() {
     assert_eq!(pems, [mfile::trusted_ca::canonical_pem(&ca.der)]);
 
     // With no loadouts selected, the spec names no CA.
-    let bare = crate::session_box_expansion_with_rules(
+    let bare = crate::box_entry_expansion_with_rules(
         root_path,
         Some("check"),
         true,
@@ -34872,7 +34870,7 @@ async fn a_session_stores_exec_enabled_for_the_exec_gate() {
         .unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
         let (mut request, spec) = planned_entry_spec(StartVerb::Session, "dev", root);
-        let expanded = crate::session_box_expansion(
+        let expanded = crate::box_entry_expansion(
             root,
             Some("dev"),
             true,
@@ -35512,7 +35510,7 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
     let StartPlan::Session { args, options, .. } =
         plan_start_with(&shell, &entries, true, Some(toml.as_bytes())).expect("planned");
     let mut request = planned_session_request(&args, &options, &root);
-    crate::stamp_session_spec_with(
+    crate::stamp_box_spec_with(
         &mut request,
         &root,
         Some("shell"),
@@ -35539,7 +35537,7 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
     assert_eq!(stored["box"]["lifetime"], "until_stopped", "{stored}");
     assert_eq!(stored["network"]["mode"], "none", "{stored}");
     // The stored spec keeps no `loadout_mode`: the expansion applies it.
-    let expanded = crate::session_box_expansion(
+    let expanded = crate::box_entry_expansion(
         &root,
         Some("shell"),
         true,
@@ -35649,7 +35647,7 @@ fn a_session_entrys_state_key_is_stamped_on_its_spec() {
         let StartPlan::Session { args, options, .. } =
             plan_start(&start, &start_entries(toml), true).expect("the start is planned");
         let mut request = planned_session_request(&args, &options, root);
-        crate::stamp_session_spec_with(
+        crate::stamp_box_spec_with(
             &mut request,
             root,
             None,
@@ -35681,14 +35679,10 @@ fn a_task_entrys_expansion_carries_its_declared_state_key() {
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
         let declared = task::declared_task(root, "x", true).expect("the task is declared");
-        let expanded = crate::session_box_expansion(
-            root,
-            Some("x"),
-            true,
-            &crate::SelectedLoadouts::default(),
-        )
-        .expect("the entry expands")
-        .expect("the project declares the entry");
+        let expanded =
+            crate::box_entry_expansion(root, Some("x"), true, &crate::SelectedLoadouts::default())
+                .expect("the entry expands")
+                .expect("the project declares the entry");
         assert_eq!(declared.state_key.as_deref(), Some("k"), "{toml}");
         assert_eq!(
             expanded.spec.get("state_key").and_then(toml::Value::as_str),
@@ -35957,10 +35951,10 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
             boxes::BoxPolicy::default(),
         );
         let mut contribution = boxes::wire::request::WireContribution::default();
-        crate::put_session_entry(
+        crate::put_box_entry(
             &mut request,
             &mut contribution,
-            &crate::SessionEntryCreate {
+            &crate::BoxEntryCreate {
                 dir: root,
                 project_root: root,
                 entry: options.entry.as_deref(),
@@ -36013,10 +36007,10 @@ fn a_run_takes_the_variables_and_hooks_of_its_layers() {
         boxes::BoxPolicy::default(),
     );
     let mut contribution = boxes::wire::request::WireContribution::default();
-    crate::put_session_entry(
+    crate::put_box_entry(
         &mut request,
         &mut contribution,
-        &crate::SessionEntryCreate {
+        &crate::BoxEntryCreate {
             dir: root,
             project_root: root,
             entry: options.entry.as_deref(),

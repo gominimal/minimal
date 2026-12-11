@@ -1294,10 +1294,10 @@ fn put_picked_entry_with(
         service_facts: checks.service_facts,
         ..picked.selected.clone()
     };
-    crate::put_session_entry(
+    crate::put_box_entry(
         request,
         contribution,
-        &crate::SessionEntryCreate {
+        &crate::BoxEntryCreate {
             dir: &dir,
             project_root: upload_root,
             entry: Some(&entry),
@@ -2279,10 +2279,10 @@ mod tests {
             let crate::StartPlan::Session { options, .. } =
                 crate::plan_start(&start, &entries, false).unwrap();
             let mut started = blank();
-            crate::put_session_entry(
+            crate::put_box_entry(
                 &mut started,
                 &mut boxes::wire::request::WireContribution::default(),
-                &crate::SessionEntryCreate {
+                &crate::BoxEntryCreate {
                     dir: &root,
                     project_root: &root,
                     entry: options.entry.as_deref(),
@@ -2558,10 +2558,10 @@ mod tests {
         .expect("min box start dev passes its project checks");
         let mut started = fresh(args.network_mode().into(), checks.policy);
         let mut started_contribution = boxes::wire::request::WireContribution::default();
-        crate::put_session_entry(
+        crate::put_box_entry(
             &mut started,
             &mut started_contribution,
-            &crate::SessionEntryCreate {
+            &crate::BoxEntryCreate {
                 dir: &root,
                 project_root: &root,
                 entry: options.entry.as_deref(),

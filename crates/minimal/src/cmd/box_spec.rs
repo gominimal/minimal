@@ -673,8 +673,8 @@ fn project_network(
         Err(error) => return Err(error),
     };
     let (network, port_mappings) =
-        super::box_verbs::session_box_network(&activate, &mut project_egress, port_mappings)?;
-    let egress = super::box_verbs::session_effective_egress(
+        super::box_verbs::created_box_network(&activate, &mut project_egress, port_mappings)?;
+    let egress = super::box_verbs::box_effective_egress(
         project_egress,
         flags,
         network.into(),

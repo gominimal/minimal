@@ -1412,7 +1412,7 @@ fn create_loadout_selection(
     entry: &str,
     loadouts: crate::loadouts::LoadoutSelection,
 ) -> anyhow::Result<(crate::loadouts::LoadoutSelection, Vec<String>)> {
-    let (mode, diagnostics) = crate::session_loadout_mode_and_diagnostics(root, Some(entry), &[])?;
+    let (mode, diagnostics) = crate::box_loadout_mode_and_diagnostics(root, Some(entry), &[])?;
     Ok((
         crate::loadouts::gate_selection(loadouts, mode),
         diagnostics.lines().to_vec(),

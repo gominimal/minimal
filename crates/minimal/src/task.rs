@@ -3355,7 +3355,7 @@ mod tests {
                 net.policy,
             );
             let declared = declared_task(&project, "check", true).expect("the entry is a task");
-            let expanded = crate::session_box_expansion(
+            let expanded = crate::box_entry_expansion(
                 &project,
                 Some("check"),
                 true,
@@ -3369,7 +3369,7 @@ mod tests {
                 Some(&["make".to_owned()][..]),
                 "{verb:?}: the type's packages are the box's"
             );
-            crate::stamp_session_spec_with(
+            crate::stamp_box_spec_with(
                 &mut request,
                 &project,
                 Some("check"),
@@ -3419,7 +3419,7 @@ mod tests {
         let (_dir, project) = project_with("[boxes.build]\ntype = \"task\"\nexec = \"make\"\n");
         declared_task(&project, "build", true).expect("a [boxes] task entry is a task");
         assert!(
-            crate::session_box_expansion(
+            crate::box_entry_expansion(
                 &project,
                 Some("build"),
                 true,
@@ -3449,7 +3449,7 @@ mod tests {
             net.mode,
             net.policy,
         );
-        crate::stamp_session_spec_with(
+        crate::stamp_box_spec_with(
             &mut request,
             &project,
             Some("p"),
@@ -3489,7 +3489,7 @@ mod tests {
                 net.mode,
                 net.policy,
             );
-            let stamped = crate::stamp_session_spec_with(
+            let stamped = crate::stamp_box_spec_with(
                 &mut request,
                 &project,
                 Some("p"),
