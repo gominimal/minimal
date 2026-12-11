@@ -325,7 +325,9 @@ pub(crate) fn starts_again(pty_enabled: bool, lifetime: Option<&str>) -> bool {
 /// The line `min box logs -f` prints when the box `label` has ended, as
 /// `stopped` or `exited`. A box that `starts_again` writes its output to
 /// the same log when it does, so its line says more can come then. The
-/// other boxes cannot start again, so nothing more comes. A watch that
+/// other boxes cannot start again, so the line says the log is complete,
+/// and claims nothing about the command, which keeps following until it
+/// is stopped (gominimal/minimal#4258). A watch that
 /// could not read the box says the line for a box that can start again,
 /// which claims no more than the code knows.
 pub(crate) fn follow_ended_line(label: &str, state: &str, starts_again: bool) -> String {
@@ -338,7 +340,7 @@ pub(crate) fn follow_ended_line(label: &str, state: &str, starts_again: bool) ->
     if starts_again {
         format!("{label} {ended}; more comes only if it starts again.")
     } else {
-        format!("{label} {ended}; nothing more will come.")
+        format!("{label} {ended}; its log is complete.")
     }
 }
 

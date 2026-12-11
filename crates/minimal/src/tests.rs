@@ -12161,7 +12161,7 @@ fn unknown_box_address_exit4_names_address() {
             message,
             format!(
                 "No box named {address}. \
-                 Run `min box list --all` to see the boxes of every project."
+                 Run `min ls` to see the boxes of every project."
             )
         );
     }
@@ -12840,8 +12840,9 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
     // provider and host.
     let show = async |out: &mut Vec<u8>| {
         let hosts = local_hosts(&global)?;
-        let ResolvedBox { host, box_id: id } =
-            resolve_box_on_hosts(hosts, "web", "box show").await?;
+        let ResolvedBox {
+            host, box_id: id, ..
+        } = resolve_box_on_hosts(hosts, "web", "box show").await?;
         let mut client = box_host_client(&host).await?;
         let shown = match client.oneshot_rpc::<ShowBox>(ShowBoxRequest { id }).await? {
             Errorable::Ok(shown) => shown,
@@ -13172,9 +13173,12 @@ async fn box_restart_until_stopped_restarts_same_id_and_name() {
         assert_eq!(resolved.host.sock, alpha.host.sock, "{address}");
         assert_eq!(asked, vec![id], "{address}: one restart, of this box");
         assert_ne!(asked, vec![other], "{address}");
+        // The line names the box by its name, however it was addressed
+        // (gominimal/minimal#4258).
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            format!("Restarted {address}.\n")
+            "Restarted api.\n",
+            "{address}"
         );
         assert_eq!(
             listed_ids_and_names(&alpha.host).await,
@@ -15099,7 +15103,8 @@ async fn box_address_and_json_output_end_to_end() {
     // `min box show <address>`: the record of the box the address names.
     let show = async |address: &str, out: &mut Vec<u8>| {
         let hosts = local_hosts(&global)?;
-        let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, address, "box show").await?;
+        let ResolvedBox { host, box_id, .. } =
+            resolve_box_on_hosts(hosts, address, "box show").await?;
         let mut client = box_host_client(&host).await?;
         let shown = match client
             .oneshot_rpc::<ShowBox>(ShowBoxRequest { id: box_id })
@@ -16520,6 +16525,22 @@ async fn box_cp_reads_stopped_box_as_box_017() {
             .contains("Run `min box cp <box>:<path> "),
         "{refused}"
     );
+
+    // N30 (gominimal/minimal#4258): a copy into a box gets a hint whose
+    // command is valid, never one with a box on both sides.
+    let refused = box_cp_on_hosts(
+        local_hosts(&global).unwrap(),
+        "notes.txt",
+        std::path::Path::new("web:/workbench/in.txt"),
+    )
+    .await
+    .expect_err("a copy into a box");
+    assert_eq!(
+        refused.to_string(),
+        "min box cp copies a file out of a box, not into one, so the first argument must be \
+         <box>:<path> and the second a path on this machine. Run `min box cp <box>:<path> \
+         <local-path>`."
+    );
 }
 
 // BCLI-016: `min box events <box> -o jsonl` replays every event the box
@@ -17721,6 +17742,15 @@ async fn task_run_own_exit_124_prints_no_timeout_line() {
         crate::task::kept_box_lines(plain, "check", Some(0), None, "check-1", ran),
         vec!["check exited with code 0  0.1 s · box check-1".to_string()]
     );
+    // A code above 128 names the signal it stands for (gominimal/minimal#4258).
+    assert_eq!(
+        crate::task::kept_box_lines(plain, "slow", Some(143), None, "slow-1", ran),
+        vec!["slow exited with code 143 (terminated)  0.1 s · box slow-1".to_string()]
+    );
+    assert_eq!(
+        crate::task::kept_box_lines(plain, "check", Some(200), None, "check-1", ran),
+        vec!["check exited with code 200  0.1 s · box check-1".to_string()]
+    );
     let no_colour = crate::human_output::Style::detect(true, |name| {
         (name == "NO_COLOR").then(|| std::ffi::OsString::from("1"))
     });
@@ -18326,13 +18356,14 @@ fn logs_follow_says_every_end_between_two_reads() {
 
 // #4006: `min box logs -f` says when the followed box has ended. A box
 // that can start again says more can come then, whether it stopped or
-// exited. CodeRabbit on #4203: an exited session box resumes (BOX-030),
-// so its line no longer says nothing more will come.
+// exited. CodeRabbit on #4203: an exited session box resumes (BOX-030).
+// #4258: a box that cannot start again says its log is complete, and
+// claims nothing about the command, which keeps following.
 #[test]
 fn logs_follow_says_when_the_box_ended() {
     assert_eq!(
         crate::cmd::follow_ended_line("il1", "exited", false),
-        "il1 has ended; nothing more will come."
+        "il1 has ended; its log is complete."
     );
     assert_eq!(
         crate::cmd::follow_ended_line("web", "exited", true),
@@ -18344,12 +18375,12 @@ fn logs_follow_says_when_the_box_ended() {
     );
     assert_eq!(
         crate::cmd::follow_ended_line("il1", "stopped", false),
-        "il1 was stopped; nothing more will come."
+        "il1 was stopped; its log is complete."
     );
     assert_eq!(
         crate::human_output::Style::detect(true, |_| None)
             .dim(&crate::cmd::follow_ended_line("il1", "exited", false)),
-        "\x1b[2mil1 has ended; nothing more will come.\x1b[0m"
+        "\x1b[2mil1 has ended; its log is complete.\x1b[0m"
     );
     // A box with a terminal resumes, and an `until_stopped` box restarts.
     // Any other box stays ended.
@@ -19837,6 +19868,53 @@ async fn resume_detached_finds_stopped_pty_and_running_boxes() {
     assert_eq!(address_state(&alpha.host, "web").await, "stopped");
     assert_eq!(address_state(&alpha.host, "live").await, "running");
     assert_eq!(address_state(&alpha.host, "job").await, "stopped");
+}
+
+/// gominimal/minimal#4258: `min session attach` given the name of a box of
+/// another type says what type the box is and names `min box attach`, as
+/// the other typed verbs do, with the same exit code and error code as a
+/// name no box holds.
+#[tokio::test]
+async fn session_attach_names_the_box_verb_for_a_box_of_another_type() {
+    use minimald_rpc::CreatingVerb;
+    let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
+    alpha
+        .create_with(
+            "job",
+            resume_spec_for(false, None, "job"),
+            CreatingVerb::Task,
+        )
+        .await;
+    let err = attach_target(
+        AttachVerb::SessionAttach,
+        vec![alpha.host.clone()],
+        Some("job"),
+        None,
+        None,
+    )
+    .await
+    .expect_err("a task is not a session");
+    let refusal = err
+        .downcast_ref::<BoxAddressRefusal>()
+        .unwrap_or_else(|| panic!("an address refusal: {err:#}"));
+    assert!(
+        matches!(
+            refusal,
+            BoxAddressRefusal::OfOtherType { wanted, found, .. }
+                if wanted == boxes::SESSION_BOX_TYPE && found == boxes::TASK_BOX_TYPE
+        ),
+        "{err:#}"
+    );
+    assert_eq!(refusal.exit_code(), 4);
+    assert_eq!(refusal.code(), "not_found");
+    assert_eq!(
+        refusal
+            .problem()
+            .expect("the text names the type")
+            .render(crate::human_output::Style::plain()),
+        "error: job is a task box, and min session attach works only on session boxes.\n\
+         \x20 → min box attach job    works on a box of every type\n"
+    );
 }
 
 /// BCLI-007: `min box resume --detach` prints one line on stdout when the
@@ -22316,10 +22394,11 @@ async fn box_show_rendered(
 ) -> String {
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
-    let ResolvedBox { host, box_id: id } =
-        resolve_box_on_hosts(vec![host.clone()], target, "box show")
-            .await
-            .expect("the box resolves");
+    let ResolvedBox {
+        host, box_id: id, ..
+    } = resolve_box_on_hosts(vec![host.clone()], target, "box show")
+        .await
+        .expect("the box resolves");
     let mut client = box_host_client(&host).await.expect("a client on the host");
     let shown = match client
         .oneshot_rpc::<ShowBox>(ShowBoxRequest { id })
@@ -26251,15 +26330,15 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         .lines()
         .map(|line| line.split_whitespace().collect())
         .collect();
-    assert_eq!(rows[0], ["NAME", "FROM"], "{text}");
-    // gominimal/minimal#4006: a built-in type reads `built in`, and a
-    // project type names the type it extends.
+    assert_eq!(rows[0], ["NAME", "FROM", "ROOT"], "{text}");
+    // gominimal/minimal#4006, #4258: a built-in type reads `built in`, a
+    // project type names the type it extends, and each type names its root.
     let mut expected: Vec<Vec<&str>> = mfile::expand::EXPANDABLE_ROOTS
         .iter()
-        .map(|t| vec![*t, "built", "in"])
+        .map(|t| vec![*t, "built", "in", *t])
         .collect();
-    expected.push(vec!["base", "project,", "extends", "session"]);
-    expected.push(vec!["rust-dev", "project,", "extends", "base"]);
+    expected.push(vec!["base", "project,", "extends", "session", "session"]);
+    expected.push(vec!["rust-dev", "project,", "extends", "base", "session"]);
     assert_eq!(rows[1..], expected[..], "{text}");
     // Inside a project the list prints no tip on stderr; how to define a
     // type is in `min type list --help` (#4022, Karl's proposal).
@@ -26762,7 +26841,7 @@ fn type_list_refuses_unknown_box_type_key_with_exit_3() {
     assert!(
         text.lines()
             .any(|line| line.split_whitespace().collect::<Vec<_>>()
-                == ["ci", "project,", "extends", "task"]),
+                == ["ci", "project,", "extends", "task", "task"]),
         "{text}"
     );
 
@@ -35826,8 +35905,8 @@ fn prune_dry_run_groups_by_project() {
             "  api            7   api, api-0, api-1, api-2, api-3, +2",
             "  web            1   web",
             "  (no project)   1   loose",
-            "  → min box prune --yes    remove them",
-            "-v lists every box",
+            "  → min box prune --yes           remove them",
+            "  → min box prune --dry-run -v    list every box",
         ]
     );
     assert_eq!(
@@ -35855,8 +35934,11 @@ fn prune_dry_run_groups_by_project() {
     };
     let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, selectors, false, Style::plain());
     assert_eq!(
-        lines[2],
-        "  → min box prune --yes --older-than 7d    remove them"
+        lines[2..],
+        [
+            "  → min box prune --yes --older-than 7d           remove them",
+            "  → min box prune --dry-run -v --older-than 7d    list every box",
+        ]
     );
     // CodeRabbit on #4203: the step repeats the global flags that chose
     // the hosts, so it removes only from the hosts the dry run read.
@@ -35878,8 +35960,11 @@ fn prune_dry_run_groups_by_project() {
     };
     let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, selectors, false, Style::plain());
     assert_eq!(
-        lines[2],
-        "  → min --vm work box prune --yes --older-than 7d    remove them"
+        lines[2..],
+        [
+            "  → min --vm work box prune --yes --older-than 7d           remove them",
+            "  → min --vm work box prune --dry-run -v --older-than 7d    list every box",
+        ]
     );
     // gominimal/minimal#4276: a forced dry run's step keeps --force, so it
     // removes the boxes the dry run listed, those that hold work included.
@@ -35889,10 +35974,13 @@ fn prune_dry_run_groups_by_project() {
     };
     let lines = crate::cmd::dry_run_lines(&matched[..1], &tally, forced, false, Style::plain());
     assert_eq!(
-        lines[2],
-        "  → min --vm work box prune --yes --force --older-than 7d    remove them"
+        lines[2..],
+        [
+            "  → min --vm work box prune --yes --force --older-than 7d           remove them",
+            "  → min --vm work box prune --dry-run -v --force --older-than 7d    list every box",
+        ]
     );
-    // On a colour terminal the step's words and the -v line are dim.
+    // On a colour terminal the steps' words are dim.
     let lines = crate::cmd::dry_run_lines(
         &matched[..1],
         &tally,
@@ -35903,8 +35991,8 @@ fn prune_dry_run_groups_by_project() {
     assert_eq!(
         lines[2..],
         [
-            "  → min box prune --yes    \x1b[2mremove them\x1b[0m",
-            "\x1b[2m-v lists every box\x1b[0m",
+            "  → min box prune --yes           \x1b[2mremove them\x1b[0m",
+            "  → min box prune --dry-run -v    \x1b[2mlist every box\x1b[0m",
         ]
     );
 }
@@ -35934,8 +36022,11 @@ fn prune_dry_run_step_names_the_resolved_parent() {
     };
     let lines = crate::cmd::dry_run_lines(&matched, &tally, selectors, false, Style::plain());
     assert_eq!(
-        lines[2],
-        "  → min box prune --yes --parent 0199f0aa-0000-7000-8000-0000000000aa    remove them"
+        lines[2..],
+        [
+            "  → min box prune --yes --parent 0199f0aa-0000-7000-8000-0000000000aa           remove them",
+            "  → min box prune --dry-run -v --parent 0199f0aa-0000-7000-8000-0000000000aa    list every box",
+        ]
     );
 }
 
@@ -35976,8 +36067,8 @@ fn prune_dry_run_with_a_failed_host_suggests_no_removal() {
         [
             "Would remove 1 stopped box in 1 project (1.0 KiB):",
             "  web   1   web",
-            "  → min box prune --dry-run    check every host again",
-            "-v lists every box",
+            "  → min box prune --dry-run       check every host again",
+            "  → min box prune --dry-run -v    list every box",
         ]
     );
     assert_eq!(
@@ -36044,8 +36135,8 @@ fn prune_dry_run_keeps_projects_with_one_folder_name_apart() {
             "Would remove 3 stopped boxes in 2 projects (0 B):",
             "  ~/a/app   2   two, three",
             "  ~/b/app   1   one",
-            "  → min box prune --yes    remove them",
-            "-v lists every box",
+            "  → min box prune --yes           remove them",
+            "  → min box prune --dry-run -v    list every box",
         ]
     );
 }

@@ -433,6 +433,9 @@ fn wait_for_vm_stopped_at(dir: &std::path::Path, timeout: std::time::Duration) -
 pub struct BoxRunningRefusal {
     pub(crate) target: String,
     cause: RmRefusalCause,
+    /// The removal the person typed, `box rm` unless a typed verb such as
+    /// `session rm` set it, which the text names (gominimal/minimal#4258).
+    verb: &'static str,
 }
 
 /// Why `min box rm` without `--force` refused the box.
@@ -461,7 +464,15 @@ impl BoxRunningRefusal {
         Self {
             target: target.into(),
             cause: RmRefusalCause::Running,
+            verb: "box rm",
         }
+    }
+
+    /// The refusal as the typed removal `verb`, such as `session rm`,
+    /// names its command.
+    #[must_use]
+    pub(crate) fn typed(self, verb: &'static str) -> Self {
+        Self { verb, ..self }
     }
 
     /// The headless refusal for the box `target`, which has the work at
@@ -478,6 +489,7 @@ impl BoxRunningRefusal {
                 lines,
                 files_at_risk,
             },
+            verb: "box rm",
         }
     }
 
@@ -487,6 +499,7 @@ impl BoxRunningRefusal {
         Self {
             target: target.into(),
             cause: RmRefusalCause::Unchecked(failure),
+            verb: "box rm",
         }
     }
 }
@@ -494,11 +507,12 @@ impl BoxRunningRefusal {
 impl std::fmt::Display for BoxRunningRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let target = &self.target;
+        let verb = self.verb;
         match &self.cause {
             RmRefusalCause::Running => write!(
                 f,
                 "{target} is running. Stop it with min box stop {target}, \
-                 or remove it now with min box rm {target} --force."
+                 or remove it now with min {verb} {target} --force."
             ),
             RmRefusalCause::WorkAtRisk {
                 lines,
@@ -518,7 +532,7 @@ impl std::fmt::Display for BoxRunningRefusal {
                 for line in lines {
                     writeln!(f, "{line}")?;
                 }
-                write!(f, "Run min box rm {target} --force to remove it anyway.")
+                write!(f, "Run min {verb} {target} --force to remove it anyway.")
             }
             RmRefusalCause::Unchecked(failure) => {
                 write!(
@@ -529,7 +543,7 @@ impl std::fmt::Display for BoxRunningRefusal {
                 if let Some(failure) = failure {
                     write!(f, "{} ", failure.sentence())?;
                 }
-                write!(f, "Run min box rm {target} --force to remove it anyway.")
+                write!(f, "Run min {verb} {target} --force to remove it anyway.")
             }
         }
     }
@@ -839,7 +853,7 @@ pub(crate) async fn rm_box_on_hosts(
     force: bool,
     prompt: &mut RmPrompt<'_>,
 ) -> Result<(crate::cmd::list::LocalHost, RemovedBox), anyhow::Error> {
-    let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, target, "box rm").await?;
+    let ResolvedBox { host, box_id, .. } = resolve_box_on_hosts(hosts, target, "box rm").await?;
     let mut client = gated_box_host_client(&host).await?;
     rm_preflight(&mut client, box_id, target, force, prompt).await?;
     let removed = rm_listed_box(&mut client, box_id, target, force).await?;
@@ -966,6 +980,12 @@ impl BoxRenameRefusal {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         self.exit_code
+    }
+
+    /// The daemon's text of the refusal.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
     }
 
     /// The refusal a `RenameSession` error carries, or `None` when the
@@ -1131,7 +1151,14 @@ pub(crate) async fn restart_box_on_hosts_with(
         origin: listed.as_ref().map(|l| l.name_origin).unwrap_or_default(),
         elsewhere: root_elsewhere(listed.as_ref().and_then(|l| l.project_root.as_ref()), here),
     };
-    finish_restart(out, resolved.box_id, target, &hint, answer)?;
+    finish_restart(
+        out,
+        resolved.box_id,
+        target,
+        resolved.name.as_deref(),
+        &hint,
+        answer,
+    )?;
     Ok(resolved)
 }
 
@@ -1253,13 +1280,15 @@ async fn box_entry(
 
 /// Ends a restart of the box `id`, which the address `target` resolved
 /// to, on the daemon's `answer` (BOX-176). Writes one line to `out` when
-/// the box runs again. A refusal returns as a
+/// the box runs again, naming the box by its `name` when it has one, else
+/// by `target` (gominimal/minimal#4258). A refusal returns as a
 /// [`minimald_rpc::RestartRefusal`]: the lifetime refusal with the
 /// client's hint, any other refusal as the daemon wrote it.
 fn finish_restart(
     out: &mut impl std::io::Write,
     id: boxes::SessionId,
     target: &str,
+    name: Option<&str>,
     hint: &RunAgain<'_>,
     answer: RestartBoxAnswer,
 ) -> Result<(), anyhow::Error> {
@@ -1268,7 +1297,11 @@ fn finish_restart(
     match answer {
         Errorable::Ok(RestartBoxResponse::Restarted { was_running }) => {
             tracing::info!(verb = "box restart", box_id = %id, was_running, outcome = "restarted");
-            writeln!(out, "Restarted {target}.")?;
+            writeln!(
+                out,
+                "Restarted {}.",
+                crate::human_errors::printable(name.unwrap_or(target))
+            )?;
             Ok(())
         }
         Errorable::Ok(RestartBoxResponse::Refused(refusal)) => {
@@ -2097,10 +2130,14 @@ pub(crate) fn dry_run_lines_from(
     } else {
         ("--dry-run", "check every host again")
     };
-    lines.push(style.next_step(&selectors.command(flag), does));
+    let mut steps = vec![(selectors.command(flag), does.to_owned())];
     if !verbose {
-        lines.push(style.dim("-v lists every box"));
+        steps.push((
+            selectors.command("--dry-run -v"),
+            "list every box".to_owned(),
+        ));
     }
+    lines.extend(style.next_steps(&steps).lines().map(str::to_owned));
     lines
 }
 
@@ -2204,6 +2241,39 @@ fn write_prune_lines(out: &mut Vec<String>, pruned: &minimald_rpc::PruneBoxesRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N138 (gominimal/minimal#4258): a refusal of `min session rm` or
+    /// `min task rm` names the removal the person typed.
+    #[test]
+    fn rm_refusal_names_the_typed_verb() {
+        assert_eq!(
+            BoxRunningRefusal::new("web")
+                .typed("session rm")
+                .to_string(),
+            "web is running. Stop it with min box stop web, \
+             or remove it now with min session rm web --force."
+        );
+        let at_risk = BoxRunningRefusal::work_at_risk("job", vec!["  a.txt".to_owned()], true)
+            .typed("task rm")
+            .to_string();
+        assert!(
+            at_risk.ends_with("Run min task rm job --force to remove it anyway."),
+            "{at_risk}"
+        );
+        let unchecked = BoxRunningRefusal::unchecked("job", None)
+            .typed("task rm")
+            .to_string();
+        assert!(
+            unchecked.ends_with("Run min task rm job --force to remove it anyway."),
+            "{unchecked}"
+        );
+        assert!(
+            BoxRunningRefusal::new("web")
+                .to_string()
+                .ends_with("min box rm web --force."),
+            "box rm keeps its own verb"
+        );
+    }
 
     /// The id of the box the host lists under `name`.
     async fn listed_id(client: &mut client::Client, name: &str) -> boxes::SessionId {

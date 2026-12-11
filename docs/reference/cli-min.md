@@ -528,7 +528,9 @@ and `min box rm <NAME>` removes it.
 On stderr, the command first names the task, as `▸ <TASK>` on a terminal
 and `Running <TASK> in box <NAME>` piped. When the task ends, it prints one
 result line: on a terminal `✓ <TASK>` for 0 and `✗ <TASK> exited with code
-<n>` otherwise, and piped `<TASK> exited with code <n>`. After it come how
+<n>` otherwise, and piped `<TASK> exited with code <n>`. A code above 128 that
+stands for a signal names the signal, such as `exited with code 143
+(terminated)`. After it come how
 long the task ran and the box it kept, as `0.1 s · box <NAME>`. The first
 `Ctrl-C` stops the box, and once the box has stopped the command prints
 `Interrupted. Stopped <NAME>.` and exits with 130.
@@ -557,7 +559,7 @@ lines, with the same steps as a [`box start`](#box-start) result.
 | Flag | Description |
 |------|-------------|
 | `--name <NAME>` | Name the box. This replaces the `[box] name` in minimal.toml |
-| `--detach` | Start the box, print its id and return. The task gets no input |
+| `--detach` | Start the box, print its id on stdout and its result line on stderr, as `session start --detach` does, and return. The task gets no input |
 | `--network <none\|host_ip\|own_ip>` | The box's network mode. Without the flag, the task's `network.mode`, else `host_ip`. The hyphenated spellings `no-net`, `host-net` and `own-ip` work too, and each prints a one-line hint that names the current spelling |
 
 The command also takes the egress flags, `--dynamic-ingress`,
@@ -689,7 +691,7 @@ lines, with the same steps as a [`box start`](#box-start) result.
 | Flag | Description |
 |------|-------------|
 | `--name <NAME>` | Name the box. This replaces the `[box] name` in minimal.toml |
-| `--detach` | Start the box, print its id and return. The box gets no input |
+| `--detach` | Start the box, print its id on stdout and its result line on stderr, as `session start --detach` does, and return. The box gets no input |
 | `--network <none\|host_ip\|own_ip>` | The box's network mode, as on [`task run`](#task-run) |
 
 The command also takes the egress flags, `--dynamic-ingress`,
@@ -1319,9 +1321,10 @@ min type show <NAME> [-o json|yaml|toml]
 built-in types `session`, `task` and `box`, and each type of the project's
 `[box_types]` in `minimal.toml`. `box` is the type of a `[boxes.<name>]` entry
 that sets no `type`. `min type show box` lists one default,
-`loadout_mode = "open"`, and no constraint. The table has two columns,
-`NAME` and `FROM`. `FROM` reads `built in` for a built-in type, and
-`project, extends <type>` for a type of the project. `-o json` writes the
+`loadout_mode = "open"`, and no constraint. The table has three columns,
+`NAME`, `FROM` and `ROOT`. `FROM` reads `built in` for a built-in type, and
+`project, extends <type>` for a type of the project. `ROOT` names the
+built-in type at the end of the type's chain. `-o json` writes the
 source as `builtin` or `project`, the type it extends, and the built-in type
 at the end of its chain. Outside a project, the list holds the built-in
 types only, and a line on standard error says so.

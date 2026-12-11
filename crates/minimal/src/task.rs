@@ -1711,6 +1711,7 @@ pub(crate) async fn run_entry_with(
         numbered_line,
         project_root: upload_root,
         timeout: timeout_secs,
+        box_type,
         ..
     } = active;
     // A box that took a number is announced on stderr, on an attached run
@@ -1722,6 +1723,7 @@ pub(crate) async fn run_entry_with(
         ));
     }
     // A box whose name cannot be read back goes by its id.
+    let read_name = name.clone();
     let session_name = name.unwrap_or_else(|| id.to_string());
     let run_guard = arm_task_run_interrupt(global, id, session_name.clone());
     // CFW-007, CFW-008: print what was not saved, and fail for a write that
@@ -1770,6 +1772,20 @@ pub(crate) async fn run_entry_with(
         span.in_scope(|| {
             tracing::info!(outcome = ?detached.as_ref().map(|()| "detached"), "run detached");
         });
+        // A start that does not attach ends with its result line on stderr,
+        // as `min session start --detach` does (gominimal/minimal#4258). The
+        // numbered name's note printed above, so the line does not repeat
+        // it.
+        if detached.is_ok() {
+            crate::human_output::to_stderr(&crate::cmd::start_result_lines(
+                crate::human_output::Style::for_stderr(),
+                &id,
+                read_name.as_deref(),
+                box_type.as_deref(),
+                None,
+                None,
+            ));
+        }
         drop(run_guard);
         return detached.map(|()| id);
     }
@@ -2070,8 +2086,9 @@ pub(crate) fn run_time_words(elapsed: std::time::Duration) -> String {
 /// line (rule 1 of the output guide), the whole line green or red, then dim
 /// how long it ran and the box it kept. The result is `why` when the task's
 /// timeout ended it, else `✓ <task>` for 0 on a terminal and `<task> exited
-/// with code <n>` otherwise. A run that got no exit status has no result
-/// line, only the box it kept: its error says what happened.
+/// with code <n>` otherwise, with the signal a code above 128 stands for. A
+/// run that got no exit status has no result line, only the box it kept:
+/// its error says what happened.
 pub(crate) fn kept_box_lines(
     style: crate::human_output::Style,
     task: &str,
@@ -2086,9 +2103,10 @@ pub(crate) fn kept_box_lines(
         // On a terminal the green mark says it succeeded; piped, the words.
         (None, Some(0)) if style.symbols() => Some(style.status_line(Status::Success, task)),
         (None, Some(0)) => Some(format!("{task} exited with code 0")),
-        (None, Some(code)) => {
-            Some(style.status_line(Status::Failure, &format!("{task} exited with code {code}")))
-        }
+        (None, Some(code)) => Some(style.status_line(
+            Status::Failure,
+            &format!("{task} exited with code {}", code_words(code)),
+        )),
         (None, None) => None,
     };
     match result {
@@ -2097,6 +2115,21 @@ pub(crate) fn kept_box_lines(
             style.dim(&format!("{} · box {box_name}", run_time_words(elapsed)))
         )],
         None => vec![crate::kept_box_line(box_name)],
+    }
+}
+
+/// A run's exit code as its result line says it: the code, then the signal
+/// it stands for when it is above 128, as `min box show` says it, such as
+/// `143 (terminated)` (gominimal/minimal#4258).
+fn code_words(code: u32) -> String {
+    let signal = u8::try_from(code)
+        .ok()
+        .and_then(|code| code.checked_sub(128))
+        .filter(|signal| *signal > 0)
+        .and_then(crate::cmd::signal_word);
+    match signal {
+        Some(word) => format!("{code} ({word})"),
+        None => code.to_string(),
     }
 }
 
