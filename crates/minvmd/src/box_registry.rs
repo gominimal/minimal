@@ -723,7 +723,7 @@ impl BoxRecord {
     /// [`DETACH_GRACE`]; or `now`, once its creator reinstated it
     /// [`RESUME_ATTACH_BOUND`] ago and no relay has carried its box since —
     /// neither the box's own address nor any of its task rows in `rows`,
-    /// the one liveness unit a box and its task runs are (NET-138).
+    /// the one liveness unit a box and its task rows are (NET-138).
     /// A task row has no bound of its own: it goes with its box's row.
     fn past_its_bound(&self, rows: &Rows, now: Instant) -> Option<Instant> {
         if self.is_task_row() {
@@ -1858,8 +1858,8 @@ fn read_host_ip_rules_file(path: &std::path::Path) -> Vec<HostIpRulesEntry> {
 /// literally.
 ///
 /// An in-VM daemon draws nothing (NET-138): every own-address box arrives
-/// handed, and so does every task run, at a task address filed with its box
-/// here. The reserve stays unused under a host that registers boxes.
+/// handed, and so does every build a box asks for, at a task address filed
+/// with its box here. The reserve stays unused under a host that registers boxes.
 #[must_use]
 fn hand_out_run(subnet: SwitchSubnet) -> (u32, u32) {
     let first = subnet.first_ptask();
@@ -5474,8 +5474,8 @@ impl BoxRegistry {
         // The box's task rows (NET-138), compiled from the same declaration
         // the box's row is: its id, its egress — the lease each checks is
         // the task's own address — and nothing else. No ingress, no names,
-        // no dynamic grant, no credentialed lane: a task run reaches out
-        // under its box's egress and is reached by nothing.
+        // no dynamic grant, no credentialed lane: a build the box asks for
+        // reaches out under its box's egress and is reached by nothing.
         let task_rows: Vec<Arc<BoxRecord>> = registration
             .task_addrs
             .iter()

@@ -1223,6 +1223,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
         extra_env: std::collections::BTreeMap<String, String>,
+        cwd: Option<String>,
     ) -> Result<std::process::Command, crate::nsenter::NsenterError>
     where
         I: IntoIterator<Item = S>,
@@ -1239,7 +1240,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         vars.extend(self.connection_env.clone());
         vars.extend(extra_env);
         let injection = crate::nsenter::Injection::new(self.session_leader_pid()?, program, args)
-            .with_cwd(environment.cwd)
+            .with_cwd(cwd.unwrap_or(environment.cwd))
             .with_env(vars);
         self.injected_command(injection)
     }
@@ -1293,6 +1294,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
         extra_env: std::collections::BTreeMap<String, String>,
+        cwd: Option<String>,
     ) -> Result<std::process::Command, crate::nsenter::NsenterError>
     where
         I: IntoIterator<Item = S>,
@@ -1309,8 +1311,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // The mock guard reports no cwd, and an empty one would make every
         // spawn fail; a real sandbox path wouldn't resolve host-side anyway,
         // so only set what exists here.
-        if !environment.cwd.is_empty() && std::path::Path::new(&environment.cwd).is_dir() {
-            cmd.current_dir(&environment.cwd);
+        let cwd = cwd.unwrap_or(environment.cwd);
+        if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
+            cmd.current_dir(&cwd);
         }
         Ok(cmd)
     }
@@ -2380,9 +2383,10 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         program,
                         args,
                         extra_env,
+                        cwd,
                         reply,
                     } => {
-                        let _ = reply.send(self.command_in_session(program, args, extra_env));
+                        let _ = reply.send(self.command_in_session(program, args, extra_env, cwd));
                     }
                     Message::GetAtRisk(s) => {
                         // Computed on a spawned task: the git commands and

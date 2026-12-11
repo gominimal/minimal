@@ -21224,27 +21224,3 @@ fn a_scaffold_over_a_link_out_of_the_workspace_is_refused() {
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# outside\n");
     assert_eq!(std::fs::read_link(&link).unwrap(), outside);
 }
-
-/// NET-079: a daemon-side task of a host-address box runs in the leaf its
-/// launch placed the box in, the deny leaf of a deny-all box and the allow
-/// leaf of an allowed one. A box with no leaf has none.
-#[test]
-fn a_daemon_side_task_runs_in_the_box_leaf() {
-    use sandbox::config::Verdict;
-
-    let tree = tempfile::tempdir().unwrap();
-    let root = tree.path();
-    assert_eq!(super::setup::box_task_leaf(root, "sealed"), None);
-
-    let deny_dir = sandbox::classifier::box_leaf(root, "sealed", Verdict::Deny);
-    std::fs::create_dir_all(&deny_dir).unwrap();
-    let allow_dir = sandbox::classifier::box_leaf(root, "open", Verdict::Allow);
-    std::fs::create_dir_all(&allow_dir).unwrap();
-
-    let sealed = super::setup::box_task_leaf(root, "sealed").expect("the deny-all box's leaf");
-    assert_eq!(sealed.dir(), deny_dir);
-    assert!(sealed.is_deny());
-    let open = super::setup::box_task_leaf(root, "open").expect("the allowed box's leaf");
-    assert_eq!(open.dir(), allow_dir);
-    assert!(!open.is_deny());
-}

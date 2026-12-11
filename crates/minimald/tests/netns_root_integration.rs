@@ -536,10 +536,8 @@ fn proc_session_and_tty(pid: u32) -> (u32, i32) {
 ///
 /// The plan comes from the production provider, not the `NetPlan::none()`
 /// constructor: `network_for(NetworkMode::NoNet)` maps every no-net consumer
-/// to `sandbox::NoNet` — a `--network none` session's box and a no-net
-/// task's sandbox alike, since `task_network` goes through the same mapping —
-/// so this proof runs the exact plan a no-net task's sandbox is built with
-/// and pins that the task path is sealed like the session path.
+/// to `sandbox::NoNet`, so this proof runs the exact plan a `--network none`
+/// box is built with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn network_none_blocks_all_outside_sockets() {
     if !gated() {

@@ -297,8 +297,8 @@ fn build_record(
         // included — reuses the address the host table still holds instead
         // of drawing a new one the row would not match.
         box_addresses: config.box_addresses,
-        // Task runs attach at these, one run per address, so the in-VM
-        // daemon draws nothing for a task either (NET-138).
+        // The package builds the box asks for attach at these, one process
+        // per address, so the in-VM daemon draws nothing for one (NET-138).
         task_addresses: config.task_addresses,
         status,
         reason: None,

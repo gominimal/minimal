@@ -42,6 +42,9 @@ pub(super) enum Message {
         /// shared key. Empty for callers that want the session
         /// environment verbatim.
         extra_env: std::collections::BTreeMap<String, String>,
+        /// The directory in the box the command starts in. `None` is the
+        /// session's own.
+        cwd: Option<String>,
         reply: oneshot::Sender<Result<std::process::Command, crate::nsenter::NsenterError>>,
     },
 
@@ -460,6 +463,23 @@ impl HostHandle {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        self.command_in_session_at(program, args, extra_env, None)
+            .await
+    }
+
+    /// [`Self::command_in_session_env`], started in the directory `cwd` of
+    /// the box when it is `Some`.
+    pub async fn command_in_session_at<I, S>(
+        &self,
+        program: impl AsRef<std::ffi::OsStr>,
+        args: I,
+        extra_env: std::collections::BTreeMap<String, String>,
+        cwd: Option<String>,
+    ) -> io::Result<std::process::Command>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
         let (reply, recv) = oneshot::channel();
         let message = Message::CommandInSession {
             program: program.as_ref().to_os_string(),
@@ -468,6 +488,7 @@ impl HostHandle {
                 .map(|a| a.as_ref().to_os_string())
                 .collect(),
             extra_env,
+            cwd,
             reply,
         };
         let dead = || io::Error::other("session host stopped before the command could be built");

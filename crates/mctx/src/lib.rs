@@ -41,7 +41,7 @@ pub use project_setup::ProjectSetup;
 
 pub use env::{
     Env, PatchHome, RunCommand, RunCommandError, WdLayout, interpolate_task_strings,
-    session_patch_error, session_patch_mappings, task_arg_env, task_run_command,
+    session_patch_error, session_patch_mappings, task_arg_env, task_command, task_run_command,
 };
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};

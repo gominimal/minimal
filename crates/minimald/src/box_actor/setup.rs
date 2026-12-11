@@ -41,15 +41,14 @@ fn warn_port_refusal(
 /// allow-all default, the deny-all section for an absent declaration under the
 /// in-force default (NET-074), and a declaration with the destination lists
 /// it left absent resolved as that function documents. `phase` is the
-/// rollout phase to resolve under — the launcher and the task path pass
+/// rollout phase to resolve under — the launcher passes
 /// [`boxes::EGRESS_DEFAULT_PHASE`], the phase this build ships, and the
 /// tests name [`boxes::EgressDefaultPhase::InForce`] so the posture they
 /// prove does not hang on that constant. `opt_out` is the daemon's deny-all
 /// opt-out (NET-077), threaded from the server config.
 ///
-/// Shared by the session launcher (the box's own gate) and the task path
-/// ([`crate::exec::task_network`]), so a task runs under the same egress
-/// its session does.
+/// Shared by the box's launcher (the box's own gate) and the builds the box
+/// asks for, so a build runs under the same egress its box does.
 pub(crate) fn effective_egress_section(
     policy: &boxes::BoxPolicy,
     network: boxes::NetworkMode,
@@ -1172,21 +1171,7 @@ impl BoxActor {
             ));
         }
 
-        let ctx = self.build_context(scaffold_if_missing).await?;
-        // NET-079: a task env this context makes runs in the box's leaf
-        // while the box has one, so it follows the box's egress verdict. The
-        // leaf places task envs only: package builds take their build box
-        // from `build_boxes`. The lookup does not refuse: a relaunch asks
-        // for this context before its launch creates the leaf again.
-        Ok(
-            match box_task_leaf(
-                std::path::Path::new(sandbox::classifier::TREE_ROOT),
-                &record.id.to_string(),
-            ) {
-                Some(leaf) => ctx.with_classifier_leaf(leaf),
-                None => ctx,
-            },
-        )
+        self.build_context(scaffold_if_missing).await
     }
 
     /// The mctx [`Config`] rooted at this session's workspace, shared by the
@@ -1194,7 +1179,7 @@ impl BoxActor {
     ///
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
-        // A nested `run <task>` from a task's sandbox is gated (inbox#602).
+        // A `run <task>` from a sandbox this context makes is gated (inbox#602).
         crate::task_patches::config_builder()
             .with_repo_dir(wsp.as_utf8_path())
             .with_cache_dir(self.minimal_cache_dir.as_utf8_path())
@@ -1509,21 +1494,4 @@ impl BoxActor {
             }
         }
     }
-}
-
-/// The classifier leaf a task of the box `box_id` runs in (NET-079): the
-/// leaf the box's launch placed it in, under `root`, or `None` when it has
-/// none. The launch places a box in exactly one subtree, so the leaf is the
-/// one of the two that exists.
-pub(crate) fn box_task_leaf(
-    root: &std::path::Path,
-    box_id: &str,
-) -> Option<sandbox::config::ClassifierLeaf> {
-    [
-        sandbox::config::Verdict::Deny,
-        sandbox::config::Verdict::Allow,
-    ]
-    .into_iter()
-    .map(|verdict| sandbox::config::ClassifierLeaf::under(root, box_id, verdict))
-    .find(|leaf| leaf.dir().is_dir())
 }

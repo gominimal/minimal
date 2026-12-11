@@ -1456,8 +1456,8 @@ pub struct Record {
     pub box_addresses: Option<BoxAddresses>,
 
     /// The task addresses the same registration handed (NET-138): the
-    /// switch addresses this box's task runs attach at, one run per
-    /// address at a time. Each is a row on the host carrying the box's id
+    /// switch addresses the package builds this box asks for attach at,
+    /// one process per address at a time. Each is a row on the host carrying the box's id
     /// and egress, withdrawn with the box. Kept off [`BoxAddresses`] so
     /// that pair stays `Copy`. Empty for every record that handed no box
     /// addresses, and for one that predates the field — a VM-backed task
