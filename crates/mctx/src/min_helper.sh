@@ -1,5 +1,15 @@
 #!/usr/bin/bash
 
+# Ends an interrupted `run` (#4284): stops socat, so the connection to the
+# daemon closes and the daemon stops the task, then exits with `$1`, 128 +
+# the signal. Reads the locals of the `__min_rpc` that set the trap.
+__min_run_interrupted() {
+    if [[ -n "${sock_pid:-}" ]]; then
+        kill -TERM "$sock_pid" 2>/dev/null
+    fi
+    exit "$1"
+}
+
 __min_rpc() {
     local method="$1"
     shift
@@ -7,6 +17,24 @@ __min_rpc() {
 
     local error="false"
     local env_pairs=()
+
+    # #4284: a SIGINT or SIGTERM sent to this command alone, as `kill` or
+    # a supervisor sends it, leaves socat running and the connection open,
+    # so the daemon would let the task run on. End socat, which closes the
+    # connection, and the daemon then stops the task. The command exits
+    # with 128 + signal, as the shell does.
+    local sock_out sock_pid=""
+    if [[ "$method" == "run" ]]; then
+        trap '__min_run_interrupted 130' INT
+        trap '__min_run_interrupted 143' TERM
+        # socat is the process substitution itself, so `$!` is socat and
+        # the trap can end it. A signal that ends socat is not a failure
+        # of min, so socat's warning about it is noise.
+        exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>/dev/null <<<"${method}%${data}")
+        sock_pid=$!
+    else
+        exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock <<<"${method}%${data}")
+    fi
 
     # Local, so a `set_env:line:...` writes the shell's `line` and the next
     # read does not overwrite it.
@@ -47,7 +75,11 @@ __min_rpc() {
                 break
                 ;;
         esac
-    done < <(echo "${method}%${data}" | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock)
+    done <&"$sock_out"
+    exec {sock_out}<&-
+    if [[ "$method" == "run" ]]; then
+        trap - INT TERM
+    fi
 
     if [[ ${#env_pairs[@]} -gt 0 ]]; then
         echo ""

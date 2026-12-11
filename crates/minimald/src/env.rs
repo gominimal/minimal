@@ -3178,6 +3178,17 @@ async fn run_invocations_relayed<R: InvocationRunner>(
         stdin_forwarded = forward_stdin,
         "in-box task run uses the sandbox run path",
     );
+    // A helper that hung up before the run starts, as one interrupted
+    // while the task's packages were prepared, gets no task: nobody would
+    // read the task's output or its exit. A helper that only ended its
+    // forwarded stdin is still there.
+    if helper_hung_up(stream, std::time::Duration::ZERO) {
+        tracing::info!(
+            task = %task_name,
+            "the in-box min task run hung up before its task started; the task does not start",
+        );
+        return Ok(false);
+    }
     let started: StartedStdin = Arc::new(Mutex::new(None));
     let cancel = tokio_util::sync::CancellationToken::new();
     let hangup_stop = HangupStop::default();
@@ -3200,7 +3211,9 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     // closes its output, the sandbox waits for it with a blocking
     // `waitpid` inside the run's poll, and no future on that thread, or on
     // a runtime with one worker, would run again until the task ends.
-    let _watch = HangupWatch::start(
+    // Dropped before the exit line is sent, so its copy of the connection
+    // is closed by then and the helper reads EOF right after that line.
+    let watch = HangupWatch::start(
         watched,
         hangup_stop,
         cancel,
@@ -3211,6 +3224,7 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     let ran = runner
         .run_invocations(invocations, &mut stdout_writer, &mut stderr_writer, options)
         .await;
+    drop(watch);
     // A last line without a newline still reaches the helper. No
     // await here: `mctx::Error` is not `Send`, and `ran` holds one.
     stdout_writer.finish_line();
@@ -3233,10 +3247,6 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     Ok(true)
 }
 
-/// How long one wait of the hang-up watch for the helper's hang-up lasts,
-/// and so how soon the watch ends after its run (#4284).
-const HELPER_HANGUP_POLL: std::time::Duration = std::time::Duration::from_millis(200);
-
 /// How long a task whose helper hung up has to end after its SIGTERM,
 /// before it gets SIGKILL (#4284): the grace a stop of the box gives.
 const HELPER_HANGUP_GRACE: std::time::Duration = minimald_rpc::STOP_GRACE;
@@ -3248,26 +3258,73 @@ const HELPER_HANGUP_GRACE: std::time::Duration = minimald_rpc::STOP_GRACE;
 /// nothing while a run is under way, so `POLLHUP` here means the helper's
 /// socat closed the connection. Blocks for up to `wait`.
 fn helper_hung_up(stream: &UnixStream, wait: std::time::Duration) -> bool {
-    use std::os::fd::AsRawFd as _;
-    let mut poll = libc::pollfd {
-        fd: stream.as_raw_fd(),
+    matches!(
+        wait_for_hangup(Some(stream), None, Some(wait)),
+        WatchWake::HungUp
+    )
+}
+
+/// What ended a wait of the hang-up watch ([`wait_for_hangup`]).
+#[derive(Debug, PartialEq, Eq)]
+enum WatchWake {
+    /// The helper closed its end of the connection.
+    HungUp,
+    /// The run ended, and the watch with it.
+    Stopped,
+    /// The wait ran out.
+    TimedOut,
+}
+
+/// Waits, up to `wait` or without end for `None`, until the helper on
+/// `helper` hangs up ([`helper_hung_up`]) or the other end of `stop` is
+/// dropped. Either may be left out. `POLLHUP` is reported without being
+/// asked for, so no event is requested.
+fn wait_for_hangup(
+    helper: Option<&UnixStream>,
+    stop: Option<&UnixStream>,
+    wait: Option<std::time::Duration>,
+) -> WatchWake {
+    use std::os::fd::AsRawFd;
+    let fd = |stream: Option<&UnixStream>| libc::pollfd {
+        fd: stream.map_or(-1, AsRawFd::as_raw_fd),
         events: 0,
         revents: 0,
     };
-    let timeout = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
-    // SAFETY: one valid `pollfd` on a descriptor `stream` keeps open. The
-    // call reads and writes only that struct.
-    let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
-    ready > 0 && poll.revents & libc::POLLHUP != 0
+    let mut fds = [fd(helper), fd(stop)];
+    let timeout = wait.map_or(-1, |wait| {
+        libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX)
+    });
+    loop {
+        // SAFETY: two valid `pollfd`s on descriptors the caller keeps open,
+        // or -1, which poll(2) skips. The call writes only their `revents`.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        // An error on a descriptor reads as its end: a wait on it would
+        // only return at once again.
+        let ended = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+        if fds[1].revents & ended != 0 {
+            return WatchWake::Stopped;
+        }
+        if fds[0].revents & ended != 0 {
+            return WatchWake::HungUp;
+        }
+        if ready <= 0 || wait.is_some() {
+            return WatchWake::TimedOut;
+        }
+    }
 }
 
 /// The watch of an in-box task run's helper (#4284), on a thread of its
 /// own: once the helper hangs up, it sends the run's containers SIGTERM,
 /// then SIGKILL after the grace period, and cancels the run. Dropping it
-/// ends the watch within [`HELPER_HANGUP_POLL`]. It does not wait for the
-/// thread, so a drop never blocks the runtime.
+/// wakes the thread and waits for it, which takes no longer than a signal,
+/// so its copy of the connection is closed once the drop returns.
 struct HangupWatch {
-    done: Arc<std::sync::atomic::AtomicBool>,
+    /// Dropping it wakes the thread.
+    stop: Option<UnixStream>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HangupWatch {
@@ -3278,52 +3335,41 @@ impl HangupWatch {
         task_name: String,
         grace: std::time::Duration,
     ) -> std::io::Result<Self> {
-        use std::sync::atomic::Ordering;
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ended = done.clone();
+        let (stop_tx, stop_rx) = UnixStream::pair()?;
         let span = tracing::Span::current();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("task-hangup".to_string())
             .spawn(move || {
                 let _entered = span.enter();
-                loop {
-                    if ended.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    if helper_hung_up(&watched, HELPER_HANGUP_POLL) {
-                        break;
-                    }
-                }
-                if ended.load(Ordering::SeqCst) {
+                if wait_for_hangup(Some(&watched), Some(&stop_rx), None) != WatchWake::HungUp {
                     return;
                 }
+                drop(watched);
                 tracing::info!(
                     task = %task_name,
                     grace_secs = grace.as_secs_f64(),
                     "the in-box min task run hung up before its task ended; stopping the task",
                 );
                 stop.signal(&task_name, libc::SIGTERM);
-                let deadline = std::time::Instant::now() + grace;
-                loop {
-                    if ended.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    std::thread::sleep(left.min(HELPER_HANGUP_POLL));
+                if wait_for_hangup(None, Some(&stop_rx), Some(grace)) == WatchWake::Stopped {
+                    return;
                 }
                 stop.signal(&task_name, libc::SIGKILL);
                 cancel.cancel();
             })?;
-        Ok(Self { done })
+        Ok(Self {
+            stop: Some(stop_tx),
+            thread: Some(thread),
+        })
     }
 }
 
 impl Drop for HangupWatch {
     fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -3349,8 +3395,9 @@ impl HangupStop {
     }
 
     /// The run's spawn hook: `inner`'s record, when it has one, and the
-    /// container pinned here. Refused once the helper hung up, so the
-    /// sandbox kills that container and starts no later invocation.
+    /// container pinned here. Refused once the helper hung up, or when the
+    /// container cannot be pinned, so the sandbox kills that container and
+    /// starts no later invocation.
     fn hook(&self, mut inner: Option<sandbox::SpawnHook>) -> sandbox::SpawnHook {
         let stop = self.clone();
         Box::new(move |supervisor| {
@@ -3364,15 +3411,13 @@ impl HangupStop {
                     "the in-box min task run ended before its task",
                 ));
             }
-            match crate::box_runtime::pin_task_container(supervisor) {
-                Ok(container) => state.containers.push(container),
-                // The run's cancellation still kills the container.
-                Err(error) => tracing::debug!(
-                    container_pid = supervisor,
-                    %error,
-                    "could not pin an in-box task's container",
-                ),
-            }
+            // A container that cannot be pinned could not be signalled
+            // safely once its helper hangs up, so it is refused, as a stop
+            // of the box refuses it (BOX-013), with the same words.
+            let container = crate::box_runtime::pin_task_container(supervisor).map_err(|e| {
+                std::io::Error::other(crate::box_runtime::TaskContainerRefused::Unpinned(e))
+            })?;
+            state.containers.push(container);
             Ok(Box::new(record) as Box<dyn std::any::Any + Send>)
         })
     }
@@ -7090,18 +7135,27 @@ exit $rc
         let run_ended = finished.clone();
         let helper = std::thread::spawn(move || {
             let pause = std::time::Duration::from_millis(20);
+            let ended = || run_ended.load(std::sync::atomic::Ordering::SeqCst);
+            // A run that ends before it starts a process, as one whose
+            // watch did not start, is the caller's to judge from its
+            // result. One that starts nothing within `within` fails.
+            let deadline = std::time::Instant::now() + within;
             while started.lock().unwrap().is_empty() {
+                if ended() {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
                 std::thread::sleep(pause);
             }
             // The helper is interrupted: its socat closes the connection.
             drop(theirs);
             let deadline = std::time::Instant::now() + within;
-            while !run_ended.load(std::sync::atomic::Ordering::SeqCst)
-                && std::time::Instant::now() < deadline
-            {
+            while !ended() && std::time::Instant::now() < deadline {
                 std::thread::sleep(pause);
             }
-            if run_ended.load(std::sync::atomic::Ordering::SeqCst) {
+            if ended() {
                 return true;
             }
             for pid in started.lock().unwrap().iter() {
@@ -7237,6 +7291,131 @@ exit $rc
             "the task ends on SIGTERM"
         );
         assert!(!process_runs(started[0]));
+    }
+
+    /// Runs one invocation of `runner` through the relay with a helper
+    /// that stays, and sends the exit line as `BoxChannel::run_task` does.
+    /// Returns the run's result and the helper's end of the connection.
+    async fn relay_once(
+        runner: &mut ProcessRunner,
+        helper_stdin: Option<&[u8]>,
+    ) -> (Result<bool, Error>, UnixStream) {
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        if let Some(bytes) = helper_stdin {
+            theirs.write_all(bytes).unwrap();
+            theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let mut forwarded = None;
+        let result = run_invocations_relayed(
+            runner,
+            &mut ours,
+            "err",
+            "greet",
+            vec![sandbox::config::Invocation {
+                executable: "/bin/true".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+            }],
+            None,
+            helper_stdin.is_some(),
+            &mut forwarded,
+            None,
+            HELPER_HANGUP_GRACE,
+        )
+        .await;
+        let ok = match &result {
+            Ok(ran) => Ok(*ran),
+            Err(e) => Err(Error::Other(anyhow::anyhow!("{e}"))),
+        };
+        BoxChannel::end_task_run(&mut ours, true, "err", "greet", result, forwarded.as_mut());
+        if let Some(forwarded) = forwarded {
+            forwarded.finish(FORWARDED_STDIN_CLOSE_WAIT);
+        }
+        drop(ours);
+        (ok, theirs)
+    }
+
+    /// #4284: a helper that hung up before the run starts gets no task. A
+    /// helper that only ended its forwarded stdin, a half-close, is still
+    /// there, and its task runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_task_starts_no_task_for_a_helper_that_already_hung_up() {
+        let mut runner = ProcessRunner::new(&["true"]);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut forwarded = None;
+        let result = run_invocations_relayed(
+            &mut runner,
+            &mut ours,
+            "err",
+            "slow",
+            vec![sandbox::config::Invocation {
+                executable: "/bin/true".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+            }],
+            None,
+            false,
+            &mut forwarded,
+            None,
+            HELPER_HANGUP_GRACE,
+        )
+        .await;
+        assert!(matches!(result, Ok(false)), "{result:?}");
+        assert!(runner.started.lock().unwrap().is_empty(), "no task started");
+        assert!(forwarded.is_none());
+
+        let mut runner = ProcessRunner::new(&["true"]);
+        let (result, mut theirs) = relay_once(&mut runner, Some(b"input\n")).await;
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        assert_eq!(runner.started.lock().unwrap().len(), 1, "the task ran");
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut theirs, &mut raw).unwrap();
+        assert_eq!(raw, "stdin:\nexit:0\n");
+    }
+
+    /// #4284: the hang-up watch holds a copy of the connection. It is
+    /// closed by the time the exit line goes out, so the helper reads EOF
+    /// right after `exit:0`, not once the watch next wakes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_task_helper_reads_eof_right_after_the_exit_line() {
+        let mut runner = ProcessRunner::new(&["true"]);
+        let (result, theirs) = relay_once(&mut runner, None).await;
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        let ends = std::time::Instant::now();
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut &theirs, &mut raw).unwrap();
+        let took = ends.elapsed();
+        assert_eq!(raw, "exit:0\n");
+        assert!(
+            took < std::time::Duration::from_millis(50),
+            "the helper read EOF {took:?} after the run ended"
+        );
+    }
+
+    /// #4284: a container the run cannot pin is refused, with the words a
+    /// stop of the box refuses it with (BOX-013), so a hang-up never leaves
+    /// a container that it cannot signal.
+    #[test]
+    fn hangup_hook_refuses_a_container_it_cannot_pin() {
+        let pid_max: u32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+            .ok()
+            .and_then(|max| max.trim().parse().ok())
+            .unwrap_or(4_194_304);
+        let stop = HangupStop::default();
+        let mut hook = stop.hook(None);
+        // No process has a pid above the kernel's maximum.
+        let Err(refused) = hook(pid_max + 1) else {
+            panic!("a container that cannot be pinned was accepted");
+        };
+        assert!(
+            refused.to_string().starts_with(
+                "the task cannot run in this box: this kernel cannot open a pidfd on its \
+                 process, which `min box stop` needs to stop it ("
+            ),
+            "{refused}"
+        );
+        assert!(stop.state().containers.is_empty());
     }
 
     /// #4284: a task that ignores SIGTERM gets SIGKILL once the grace
