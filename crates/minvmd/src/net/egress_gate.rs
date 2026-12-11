@@ -1,4 +1,4 @@
-//! The host-side egress gate (NET-081): per-box, source-addressed egress
+//! The host-side egress gate: per-box, source-addressed egress
 //! rules applied **outside the VM**, by the host, before the switch sees a
 //! frame.
 //!
@@ -13,7 +13,7 @@
 //! — the shuttle's vsock port is pointed at the gate's socket instead
 //! ([`crate::net::shuttle::resolve_gate_sock`]), and the gate sits between the
 //! guest and the switch, deciding every frame against the host-side table of
-//! published namespaces ([`crate::box_registry`], NET-138) before anything is
+//! published namespaces ([`crate::box_registry`]) before anything is
 //! written on to the switch.
 //!
 //! ```text
@@ -71,7 +71,7 @@
 //! connection's life it arrives, so there being no second request to read is
 //! what keeps the gate the only way a frame ever reaches the switch.
 //!
-//! Fail-closed is the posture, at the frame level unconditionally (NET-085):
+//! Fail-closed is the posture, at the frame level unconditionally:
 //! a frame whose source address no published namespace holds is NET-081's
 //! failure case, and it never leaves the VM, toward every destination alike —
 //! the baseline set included — whatever the plan could have done with the
@@ -80,7 +80,7 @@
 //! wear and drops under [`UNKNOWN_SOURCE_RULE`], while an address inside the
 //! run the plan hands leases from — the set an own-address box's lease is
 //! minted into by the in-VM daemon's own allocator, which no host-side
-//! process can name until the creator-side registration (T66, #1711)
+//! process can name until the creator-side registration
 //! supplies the rows — drops under [`UNREGISTERED_SOURCE_RULE`], with the
 //! one remedy the host can offer spelled beside it: a source the gate's
 //! ledger holds an applied publish for is a live lease a namespace inside
@@ -98,7 +98,7 @@
 //! decided by the compiled row, so the two halves stay coupled through
 //! [`UnregisteredSourcePhase::into_sessions_phase`] and move together. A
 //! frame a published box did not declare is dropped
-//! where it stands, silently — a drop is not a reset (NET-062) — with one
+//! where it stands, silently — a drop is not a reset — with one
 //! rate-limited warn line per source address per rule, so a diagnostic
 //! bundle's daemon log tail carries what the host is dropping and why without
 //! a flood's noise. The table those lines are keyed in is bounded, because
@@ -121,7 +121,7 @@
 //! own, whatever the row.
 //!
 //! The Box Egress Proxy's listener is the third destination no row's rules
-//! decide (NET-134): the proxy is a **credentialed lane's** infrastructure —
+//! decide: the proxy is a **credentialed lane's** infrastructure —
 //! the one host-side listener a box reaches by declaring the upstream, not by
 //! allowing an address — so the listener, and the listener alone — TCP to
 //! [`switch::bep_host::PROXY_PORT`] at the proxy's address, one of §5.3's
@@ -430,8 +430,8 @@ impl QueueDirection {
 const UNKNOWN_SOURCE_RULE: &str = "egress-unknown-source";
 
 /// The rule name for a frame from the in-VM daemon's own address, under the
-/// in-force node-plane baseline, toward an address no baseline entry pinned
-/// (NET-085, NET-130), or toward a pinned address at another protocol or
+/// in-force node-plane baseline, toward an address no baseline entry pinned,
+/// or toward a pinned address at another protocol or
 /// port: the node plane reaches the addresses its own lookups resolved a
 /// registry or cache name to at TCP 443, the entries' subnets, the host
 /// alias at the configured host exposures, the resolver and the boxes'
@@ -476,7 +476,7 @@ const INBOUND_FLOW_CAP_RULE: &str = "egress-inbound-flow-cap";
 const DENY_ALL_DNS_RULE: &str = "egress-deny-all-dns-query";
 
 /// The rule name for a DNS query to the resolver the host drops rather than
-/// write on to the switch (NET-141, decided host-side for own-address rows)
+/// write on to the switch (decided host-side for own-address rows)
 /// from a row that declared `egress.allow_dns_hosts`: a UDP query with a
 /// question outside class IN, or naming anything the list does not match
 /// other than a box-zone name, or anything that is not a readable standard
@@ -486,7 +486,7 @@ const DENY_ALL_DNS_RULE: &str = "egress-deny-all-dns-query";
 /// after its answer ([`resolver_narrowing`]).
 const UNMATCHED_NAME_DNS_RULE: &str = "egress-unmatched-dns-name";
 
-/// The port the resolver carve-out is keyed to at the gateway (NET-079):
+/// The port the resolver carve-out is keyed to at the gateway:
 /// DNS, over UDP or TCP (a query falls back to TCP on truncation, so the
 /// carve-out is by address and port, not protocol). The switch's
 /// control-surface refusal excepts the resolver's port and nothing else: a
@@ -539,12 +539,12 @@ impl AliasRow {
 
 /// The rule name for a frame to another box's lease that the source's
 /// `allow_subnets` leaves undeclared, from a box whose
-/// `egress.allow_dns_hosts` names boxes but not that one (NET-163). The
+/// `egress.allow_dns_hosts` names boxes but not that one. The
 /// drop line names the source box and the target box beside it.
 const BOX_NAME_RULE: &str = "box-name";
 
 /// The rule name for a frame headed to the Box Egress Proxy's address that
-/// the lane does not admit (NET-134): the proxy's listener is a credentialed
+/// the lane does not admit: the proxy's listener is a credentialed
 /// lane's infrastructure — the one host-side destination a box reaches by
 /// *declaring* the upstream, never by allowing its address — and it is the
 /// listener the declaration opens, TCP to [`switch::bep_host::PROXY_PORT`],
@@ -572,14 +572,14 @@ const PROXY_LANE_RULE: &str = "egress-uncredentialed-proxy-destination";
 const PROXY_OPENING_RULE: &str = "egress-proxy-opening-toward-box";
 
 /// The rule name for the drop of an in-plan source no published namespace
-/// holds (NET-085): a frame whose source is an address the plan could hand
+/// holds: a frame whose source is an address the plan could hand
 /// to a box but no row does. It carries its own rule — beside rule 0's
 /// [`UNKNOWN_SOURCE_RULE`], the out-of-plan class it was folded into while
 /// the announced interim admitted these frames — because the two classes ask
 /// a host reading its log different questions: an out-of-plan source is
 /// nobody's to wear, while an in-plan one is a lease the guest daemon's own
 /// allocator could have minted — an own-address box's, or a task sandbox's —
-/// whose row the creator-side registration (T66, #1711) is the only thing
+/// whose row the creator-side registration is the only thing
 /// that ever publishes. A warn, not an info, because the drop is the gate's
 /// containment working and a host must be able to see it in the log.
 const UNREGISTERED_SOURCE_RULE: &str = "egress-unregistered-source";
@@ -613,7 +613,7 @@ const UNDECLARED_VERB_RULE: &str = "egress-undeclared-verb";
 /// [`UNREGISTERED_SOURCE_RULE`] line says, read off a control request
 /// instead of a frame. It is a warn, not an info, for the same reason: this
 /// is the one publish the gate applies whose reach no row bounds, and a host
-/// running the interim must see it in the log. The line names T66 (#1711),
+/// running the interim must see it in the log. The line names T66,
 /// the creator-side registration whose rows end the interim. Written only
 /// under the announced arm: the in-force default this build ships refuses
 /// the same publish under [`UNKNOWN_PUBLISH_ADDRESS_RULE`].
@@ -986,7 +986,7 @@ impl EgressGate {
         // The two postures the gate starts under, named as the two fields they
         // are and never one combined string, so a bundle's reader reads each
         // off the one line every boot writes: the frame-level drop of a source
-        // no row holds — unconditional (NET-085), no phase gates it, and the
+        // no row holds — unconditional, no phase gates it, and the
         // warns below say it again once per source per interval — and the
         // egress default's phase, which decides the publish half and a row
         // with no egress section, never a frame's source.
@@ -1001,8 +1001,7 @@ impl EgressGate {
         // The node-plane baseline set the gate decides the in-VM daemon's own
         // frames by, named at VM start with each entry's category: the line a
         // bundle's daemon log tail holds to see which categories the node
-        // plane may reach and under which posture the gate decides them
-        // (NET-130).
+        // plane may reach and under which posture the gate decides them.
         // The network kernel's configuration, which decides the frames, takes
         // this baseline once, before the gate accepts a connection, with no
         // registry lock held. A gate is decided by the baseline it was
@@ -1023,7 +1022,7 @@ impl EgressGate {
         // not of the connection that carried it — the publish and the
         // teardown that retracts it arrive on different connections.
         let forwards = Arc::new(PublishedForwards::new());
-        // The node's mirrored binds go through this ledger too (NET-138), so
+        // The node's mirrored binds go through this ledger too, so
         // the gate tracks their connections and admits the node's replies.
         table.attach_mirror_ledger(MirrorLedger {
             forwards: Arc::downgrade(&forwards),
@@ -1590,7 +1589,7 @@ async fn relay_frames(
     // closing its side while the guest was still on it. What it relayed is
     // what it attributes: the rows whose traffic this connection carried are
     // detached now that nothing is left carrying it, and withdrawn once their
-    // grace passes unless a relay carries them again (NET-138). The guest
+    // grace passes unless a relay carries them again. The guest
     // relay never reconnects a closed shuttle connection
     // (`attach_to_switch_vsock` in the guest's relay) — a box's host
     // relaunched inside the grace opens a new one — so egress at those
@@ -1748,7 +1747,7 @@ impl Drop for AbortOnDrop {
 /// The decision is [`decide_control_request`]'s, the application is this
 /// loop's, and the interim's admission is said so here — the one publish the
 /// gate applies whose reach no row bounds, warned at the frame drops'
-/// cadence, naming T66 (#1711).
+/// cadence, naming T66.
 ///
 /// The legs race, because neither can see the other's end. The request leg
 /// blocks on the guest, which has no reason to speak while it is idle
@@ -1843,8 +1842,8 @@ async fn relay_control(
                 return;
             }
         };
-    // The body is read strictly before anything reads it for a decision
-    // (inbox#1180): the verb's own fields, once each, spelled exactly, in
+    // The body is read strictly before anything reads it for a decision:
+    // the verb's own fields, once each, spelled exactly, in
     // strict JSON ([`canonical_control_body`]). gvproxy's Go decoder matches
     // keys without regard to case and lets a repeated key's last value win,
     // so a body carrying anything else could have gvproxy act on a value the
@@ -2492,7 +2491,7 @@ struct ControlDecision {
 /// gate. A row's declared ports alone file nothing: the row carries the
 /// external ports and neither the inside port nor the protocol a forward
 /// needs. A guest that never sends the publish of a port it yields to
-/// another box (NET-129) therefore has nothing waiting, and the holder's
+/// another box therefore has nothing waiting, and the holder's
 /// withdrawal leaves that listener free.
 ///
 /// A forward the gate's own expose bound is marked as handed over
@@ -2533,8 +2532,8 @@ struct PublishedForwards {
     /// the state a reset for it is built from: what the box's end terminates
     /// once its forwards are unbound ([`revoke_box_forwards`], design §7.1).
     flows: ForwardedFlows,
-    /// The guest daemon's outstanding loopback range probe round, if any
-    /// (#2748): at most one at a time per gate, from its admitted expose
+    /// The guest daemon's outstanding loopback range probe round, if any:
+    /// at most one at a time per gate, from its admitted expose
     /// until its unexpose stands ([`Self::begin_probe`]).
     probe: Mutex<ProbeSlot>,
     /// The turn every control request naming a listener a probe round can
@@ -3104,7 +3103,7 @@ impl PublishedForwards {
     /// it informs is the unregistered source's
     /// ([`DropLimiter::warn_live_lease`]): a frame from such an address is
     /// a live lease no published namespace holds — its box predates host
-    /// registration (T66, #1711) — and the line says so instead of the
+    /// registration — and the line says so instead of the
     /// generic one. It informs the line only, never the verdict: the frame
     /// drops either way, and the gate registers no box from what the guest
     /// says it holds.
@@ -3538,7 +3537,7 @@ async fn terminate_flows(
     }
 }
 
-/// The gate's publish ledger as the node's mirror reaches it (NET-138). A
+/// The gate's publish ledger as the node's mirror reaches it. A
 /// mirrored bind is a forward like a box's publish: its listener is the
 /// node's reserved-range address on the host, and it dials the node's own
 /// switch address at the same port. Noted in the ledger, the gate tracks
@@ -3830,7 +3829,7 @@ fn decide_control_request(
 /// the honest registry cannot reach, refused closed.
 ///
 /// The runtime half of each row is the runtime ports recorded under
-/// `request_proto` (NET-138): the row records (port, protocol) pairs, and
+/// `request_proto`: the row records (port, protocol) pairs, and
 /// the decision's records carry port numbers only, so the protocol is
 /// applied here — a port admitted for udp never admits a tcp publish at the
 /// same number. `None` (a zone-add, or a protocol the client does not spell)
@@ -3859,7 +3858,7 @@ fn switch_rows_of(
             };
             names.push(index);
         }
-        // The row's admitted set for the publish decision (NET-138): the
+        // The row's admitted set for the publish decision: the
         // ports its declaration named plus the runtime ports the grant
         // recorded — the set a publish at its address is admitted by, so a
         // port the in-VM daemon reported inside the grant reaches the box
@@ -4055,8 +4054,8 @@ struct UnexposeBody {
 /// The body shape for a zone-add (`dns_add_body`,
 /// `crates/minimald/src/net/policy.rs`): the zone's name and the records
 /// that name it. gvproxy files the records under the zone's name and
-/// answers every query that ends in it, so the name is decided too
-/// (inbox#1180): the daemon only ever adds the box zone
+/// answers every query that ends in it, so the name is decided too:
+/// the daemon only ever adds the box zone
 /// ([`box_zone_name`]), and a zone-add naming any other zone — `com.`, or
 /// `""`, which every name ends in — would have the gateway answer names
 /// outside the box zone with a box's lease.
@@ -4089,7 +4088,7 @@ fn box_zone_name() -> String {
 const MAX_ZONE_RECORDS: usize = MAX_REQUEST_RECORDS;
 
 /// The listener a control request names when it has the exact shape of one
-/// round of the guest daemon's loopback range probe (NET-123): the expose
+/// round of the guest daemon's loopback range probe: the expose
 /// that binds [`switch::loopback::RANGE_PROBE_PORT`] at one address of the
 /// reserved local range, tcp, toward [`switch::loopback::RANGE_PROBE_REMOTE`],
 /// which is never dialed, or the unexpose that releases it. `None` for any
@@ -4099,7 +4098,7 @@ const MAX_ZONE_RECORDS: usize = MAX_REQUEST_RECORDS;
 /// there, and the answer is the range verdict its publishes follow. No row
 /// holds the probe's placeholder remote, so the row decision would refuse
 /// every round, and the guest would read the range as absent while this host
-/// answers its boxes' names inside it (#2748). The shape alone admits
+/// answers its boxes' names inside it. The shape alone admits
 /// nothing: the guest is untrusted here, so [`relay_control`] bounds what a
 /// probe may bind ([`PublishedForwards::begin_probe`],
 /// [`range_address_held`], [`RANGE_PROBE_HOLD`]).
@@ -4123,7 +4122,7 @@ fn range_probe_listener(verb: ControlVerb, body: &[u8]) -> Option<Listener> {
     .then_some(listener)
 }
 
-/// An expose body read strictly (inbox#1180): exactly the three fields the
+/// An expose body read strictly: exactly the three fields the
 /// daemon's own client sends, once each, spelled exactly. gvproxy's Go
 /// decoder matches keys without regard to case and lets a repeated key's
 /// last value win, so a body carrying anything else — `LOCAL` beside
@@ -4167,8 +4166,8 @@ struct StrictRecordBody {
     ip: String,
 }
 
-/// The body a control request is relayed with, rebuilt from its strict read
-/// (inbox#1180): the verb's own fields, parsed as strict JSON — no comment,
+/// The body a control request is relayed with, rebuilt from its strict read:
+/// the verb's own fields, parsed as strict JSON — no comment,
 /// no trailing comma, nothing past the one value — with no unknown, repeated
 /// or case-variant key, then written back in the daemon's own spelling. Every
 /// step after this reads these bytes, and the switch is written exactly
@@ -4271,7 +4270,7 @@ fn names_probe_listener(verb: ControlVerb, body: &[u8]) -> bool {
 /// probe never binds at such an address, so it can never squat a port a box
 /// declares there or skew what the box's own forwards hold. The host bound
 /// or granted the address for that box, so the probe's round is answered as
-/// held, which the walk counts as present (NET-123).
+/// held, which the walk counts as present.
 fn range_address_held(table: &BoxTable, forwards: &PublishedForwards, addr: [u8; 4]) -> bool {
     forwards.holds_loopback_address(addr)
         || table
@@ -4511,7 +4510,7 @@ fn summarize_dns_add(
         }
         // A record a row already holds a name for is that row's own: the
         // bare form exact-matches, and the host-qualified form the daemon
-        // publishes beside it (`<name>.<host-id>`, NET-002) dot-extends it —
+        // publishes beside it (`<name>.<host-id>`) dot-extends it —
         // the host ids a shared switch answers for are every co-resident
         // daemon's, unbounded, so no declaration can carry the qualified form
         // and the publish maps it onto the held name's index instead. The
@@ -4548,12 +4547,12 @@ fn summarize_dns_add(
 /// daemon's own client builds it — in either of its two spellings.
 /// `127.0.0.1:<port>`: the daemon's own proxy and answerer listeners
 /// (`publish_listener_on_control`), and a box publishing on the
-/// shared-address interim (NET-123). `<lease>:<port>` on an address of the
-/// reserved local range: the box's own granted publish address (NET-010) —
+/// shared-address interim. `<lease>:<port>` on an address of the
+/// reserved local range: the box's own granted publish address —
 /// the spelling every own-address box's ingress exposes and teardowns
-/// carry — the address a VM node's shared one is granted from (NET-129),
-/// and the address each round of the forwarder range probe walks
-/// (NET-123). The `local` is shape, never decision: the request it
+/// carry — the address a VM node's shared one is granted from,
+/// and the address each round of the forwarder range probe walks.
+/// The `local` is shape, never decision: the request it
 /// summarizes is keyed at the *remote* switch address and decided by the
 /// port record, and the local only names where the host-side forwarder
 /// binds — loopback, both spellings, never the LAN. Anything else — a
@@ -4868,7 +4867,7 @@ async fn relay_switch_frames_to_guest(
         // A bare SYN at a port no publish dials is delivered as before — the
         // box's ingress there is the in-VM relay's to decide — and noted as
         // refusable, so the reset that decision answers it with reaches the
-        // client whatever the box's egress rules say (NET-014).
+        // client whatever the box's egress rules say.
         //
         // The kernel's tables record the frame, now that it has its slot in
         // the queue, and decide from what they made of it whether it is
@@ -4947,7 +4946,7 @@ async fn relay_switch_frames_to_guest(
 /// host-side table ([`guest_frame`]), and hand the frame to the relay's
 /// switch-bound writer only when it is admitted. A dropped frame is simply
 /// not written on — nothing is sent back
-/// toward the guest either; a drop is not a reset (NET-062) — and its class
+/// toward the guest either; a drop is not a reset — and its class
 /// says so once per source address per rule per interval, so a flood inside
 /// the VM produces a steady, readable account of what the host is dropping
 /// rather than a log flood.
@@ -5045,7 +5044,7 @@ async fn relay_frames_to_switch(
             }
             Err(GateDrop::ProxyLane { src, dst, .. }) => {
                 // The plan's diagnostics line wants the refusal to name the
-                // box, not only its address (#1116). The node plane and the
+                // box, not only its address. The node plane and the
                 // `host_ip` cohort raise this drop from the node address,
                 // which names no one box, so that line names none.
                 limiter.warn_proxy_lane(src, Who::decided(table, &decided), dst, decided.port);
@@ -5186,7 +5185,7 @@ async fn relay_frames_to_switch(
         // plane's own address is the one exception: the row that decides its
         // frames is the host's own registration for the VM's lifetime
         // ([`BoxRegistry::register_node_namespace`], filed once at boot),
-        // not a box's row that goes with its shuttle connection (NET-133),
+        // not a box's row that goes with its shuttle connection,
         // and nothing would ever give the address its reach back — the plan
         // keeps the node's address outside the lease run the gate drops
         // unregistered sources in. So the drainer must never see it: one
@@ -5204,7 +5203,7 @@ async fn relay_frames_to_switch(
             // The row's switch address is quarantined at its withdrawal
             // from here on: this connection may now key state by it. The
             // mark is once per row, not per source: a row reinstated while
-            // this relay carries its box is marked again (NET-138).
+            // this relay carries its box is marked again.
             // Only the row the frame was decided for is marked.
             if let Some(row) = &decided.decided_for.row {
                 table.carry(src, row.generation(), carried);
@@ -5292,7 +5291,7 @@ async fn relay_frames_to_switch(
 ///
 /// Two postures this module carries, one unconditional and one phased, and
 /// the phase governs only the second: the frame-level drop of a source no row
-/// holds is unconditional (NET-085, T89 #1925) — no phase reaches
+/// holds is unconditional — no phase reaches
 /// [`guest_frame`], so a source the table does not publish never leaves the
 /// VM whatever this constant says — while a box's *declared* egress is the
 /// phased thing: an undeclared own-address box's default, the gate's handling
@@ -5301,7 +5300,7 @@ async fn relay_frames_to_switch(
 /// through [`Self::into_sessions_phase`], are both the egress default's, and
 /// the two halves read this one constant so neither can drift ahead of the
 /// other. The creator-side registration that supplies each box's row before
-/// its first frame (T66, #1711) is what let it bind.
+/// its first frame is what let it bind.
 ///
 /// The named half it governs: [`UnregisteredSourcePhase::InForce`], the arm
 /// this build ships, binds the deny-all default — only a published
@@ -5362,13 +5361,13 @@ impl UnregisteredSourcePhase {
 }
 
 /// The phase this build ships: in force. The creator-side registration
-/// (T66, #1711) supplies each box's row before its first frame, so the
+/// supplies each box's row before its first frame, so the
 /// default has rows to bind to. This constant is the whole cutover: the
 /// publish decision reads it
 /// ([`UnregisteredSourcePhase::into_sessions_phase`]), the start-up line logs
 /// it, and the tests pin both of its arms. Three things it does not touch:
 /// the frame-level drop of an unregistered source, which reads no phase at
-/// all (NET-085, T89 #1925); what production can build — a production caller
+/// all; what production can build — a production caller
 /// reaches [`EgressGate::spawn`] and no other constructor, so the phase a
 /// shipped gate runs is the phase this build ships — and the relay-level
 /// tests that pin the announced arm through [`EgressGate::spawn_with_phase`].
@@ -5398,14 +5397,14 @@ const _: () = assert!(
 /// What the gate decided one frame's admission by: which of the three ways in
 /// — the node-plane baseline set, a published namespace's own rules, or a
 /// row's declared credentialed lane. A source the plan could have leased but
-/// no row holds is none of these: it is dropped, unconditionally (NET-085),
+/// no row holds is none of these: it is dropped, unconditionally,
 /// and the relay says so on its own line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateAdmit {
     /// The node-plane baseline's compiled set admitted the frame: its source
     /// is the in-VM daemon's own address and the destination is inside the
     /// helper's enumeration of the categories the node plane may reach
-    /// (NET-130) — the decision the boxes' rows cannot make for it, and the
+    /// — the decision the boxes' rows cannot make for it, and the
     /// one a deny-all box's row must not override.
     Baseline,
     /// A published namespace's row admitted the frame under its own rules —
@@ -5422,7 +5421,7 @@ enum GateAdmit {
     Row,
     /// The frame named the Box Egress Proxy's listener — TCP to
     /// `bep_host::PROXY_PORT` at the proxy's address — and the source's row
-    /// declared a credentialed upstream (NET-134): the one admission the
+    /// declared a credentialed upstream: the one admission the
     /// row's compiled rules never made, because the proxy's listener is the
     /// lane's own infrastructure — reached by declaring the upstream, not by
     /// allowing an address — so a deny-all row's frame to the listener passes
@@ -5857,7 +5856,7 @@ fn guest_frame(
 }
 
 /// The gate's own narrowing of what a row that restricts names may send its
-/// resolver (NET-141, decided host-side for own-address rows), applied to a
+/// resolver (decided host-side for own-address rows), applied to a
 /// frame the kernel passed: `Some` is the drop. It only ever drops, so it
 /// never passes a frame the kernel refused, and it runs after
 /// [`outcome_verdict`]'s guard, which compares the gate's reading of the
@@ -5987,7 +5986,7 @@ fn poisoned_drop(bytes: &[u8]) -> GateDrop {
 }
 
 /// The host exposures the exposure table opens at the alias while
-/// Minimal's own listeners hold their ports (NET-162), read where the frame
+/// Minimal's own listeners hold their ports, read where the frame
 /// path reads them: the hostname proxy at the node row's ports, the
 /// box-name answerer, the Box Egress Proxy and the baseline's endpoints at
 /// the alias. The table stats its file at most once a second, and says once
@@ -6540,7 +6539,7 @@ fn say_answer(
 /// addressing, and the box it is for when the registry holds a row at its
 /// destination and that row is the one whose tables the frame was recorded
 /// in: the lines name them, and name no box otherwise. Dropped: the box egress
-/// proxy's opening packet toward a published port (NET-134), a new flow at
+/// proxy's opening packet toward a published port, a new flow at
 /// the box's reply-table cap, and a frame the tables chosen for it do not
 /// take, which the kernel's choice of tables by the frame's destination
 /// never gives and which is said as an error. Delivered: everything else; a
@@ -6715,7 +6714,7 @@ fn toward_guest(bytes: &[u8], table: &BoxTable) -> TowardGuest {
 /// turn on that one debug line without the gate's other debug output.
 pub(crate) const MARKED_DECISION_TARGET: &str = "minvmd::egress_gate::marked";
 
-/// Logs at debug why the gate decided one box-marked frame (NET-085): the
+/// Logs at debug why the gate decided one box-marked frame: the
 /// verdict, the rule, which arm decided it, and the resident `host_ip` set
 /// and cohort record the decision read. Only a flow's opening frame (a TCP
 /// SYN, or any frame that is not TCP) writes a line, so a long connection
@@ -6778,10 +6777,10 @@ fn log_marked_decision(decided: &GuestFrame, table: &BoxTable, baseline: &NodePl
 /// five classes the host table adds — a source address outside the plan's
 /// lease block that no published namespace could ever hold (NET-081's
 /// failure case), a source address inside the block no published namespace
-/// holds (NET-085), a frame the switch's own address would have received on
+/// holds, a frame the switch's own address would have received on
 /// a port nothing published answers, a frame headed into the infrastructure
 /// deny set, and a frame headed to the Box Egress Proxy's address the lane
-/// does not admit (NET-134).
+/// does not admit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateDrop {
     /// The shared frame verdict dropped it: the namespace's own rules, its
@@ -6796,10 +6795,10 @@ enum GateDrop {
         src: [u8; 4],
     },
     /// The frame's source address belongs to no published namespace but sits
-    /// inside the run the plan allocates PTask leases from (NET-085): a lease
+    /// inside the run the plan allocates PTask leases from: a lease
     /// the guest daemon's own allocator could have minted — an own-address
     /// box's, a task sandbox's, an escapee's made-up one — whose row the
-    /// creator-side registration (T66, #1711) is the only thing that ever
+    /// creator-side registration is the only thing that ever
     /// publishes. Dropped unconditionally, toward every destination, the
     /// baseline set included, whatever the egress default's phase
     /// ([`UNREGISTERED_SOURCE_RULE`]; a live lease at the address drops under
@@ -6829,7 +6828,7 @@ enum GateDrop {
         dst_port: u16,
     },
     /// The frame named the host alias at a port no opening of its row
-    /// covers (NET-156, [`HOST_ALIAS_RULE`]).
+    /// covers ([`HOST_ALIAS_RULE`]).
     HostAlias {
         /// The source address the frame wore.
         src: [u8; 4],
@@ -6840,8 +6839,8 @@ enum GateDrop {
     },
     /// The frame named another box's lease, and the source's
     /// `allow_dns_hosts` names boxes but not that one, and its
-    /// `allow_subnets` does not cover the lease (NET-163,
-    /// [`BOX_NAME_RULE`]).
+    /// `allow_subnets` does not cover the lease
+    /// ([`BOX_NAME_RULE`]).
     BoxName {
         /// The source address the frame wore.
         src: [u8; 4],
@@ -6851,7 +6850,7 @@ enum GateDrop {
         dst_port: u16,
     },
     /// The frame named the Box Egress Proxy's address and the lane does not
-    /// admit it (NET-134): its source carries no credentialed lane, or the
+    /// admit it: its source carries no credentialed lane, or the
     /// frame is headed somewhere at the address the declaration never
     /// opened — another port, another protocol. The listener alone is the
     /// lane's own, and it is not a destination any rules — rows' or the
@@ -6878,7 +6877,7 @@ enum GateDrop {
     },
     /// The frame wore the node's own address and the box mark, and no
     /// resident `host_ip` box's rules admit it: the box mark is no proof of
-    /// a box, so nothing else may (NET-085, [`HOST_IP_BOXES_RULE`]).
+    /// a box, so nothing else may ([`HOST_IP_BOXES_RULE`]).
     HostIpUnbounded {
         /// The node's own address, the source the frame wore.
         src: [u8; 4],
@@ -7378,7 +7377,7 @@ impl DropLimiter {
     }
 
     /// Emits the warning for one frame to the host alias outside its row's
-    /// openings (NET-156): the same rate limit a drop's line answers to,
+    /// openings: the same rate limit a drop's line answers to,
     /// keyed by the source and the rule, and naming the row and the port.
     /// Returns whether a line was written.
     fn warn_host_alias(
@@ -7417,7 +7416,7 @@ impl DropLimiter {
     }
 
     /// Emits the warning for one frame to another box's lease that the
-    /// source's name rules refuse (NET-163): the same rate limit a drop's
+    /// source's name rules refuse: the same rate limit a drop's
     /// line answers to, keyed by the source and the rule. The line names
     /// the source box and its id, the target box, the target's address and
     /// port, and the rule; both rows are read only for a line the limiter
@@ -7461,7 +7460,7 @@ impl DropLimiter {
     }
 
     /// Emits the warning for one frame headed to the Box Egress Proxy's
-    /// address that the lane does not admit (NET-134) — a source that
+    /// address that the lane does not admit — a source that
     /// carries no credentialed lane, or a frame at the address that is not
     /// the listener a lane opens: the same rate limit a drop's line answers
     /// to, keyed by the source and the rule, and naming the destination and
@@ -7507,7 +7506,7 @@ impl DropLimiter {
     }
 
     /// Emits the drop's line for one frame whose source is an in-plan address
-    /// no published namespace holds (NET-085): the same rate limit every
+    /// no published namespace holds: the same rate limit every
     /// drop's line answers to — one per source per interval — because a
     /// source no row holds drops on every frame it sends, and the point of
     /// the line is that a host can see the drop, not that it can be flooded
@@ -7543,7 +7542,7 @@ impl DropLimiter {
     /// holds: a source an applied switch request named as a box's own
     /// ([`PublishedForwards::lease_live_at`]), so a namespace the guest
     /// daemon vouched for holds it, alive, while no row the registry holds
-    /// is keyed by it — its box predates host registration (T66, #1711). The
+    /// is keyed by it — its box predates host registration. The
     /// one unregistered source a host can do something about, and the line
     /// says so, naming the lease and the remedy, where the generic line
     /// ([`Self::warn_unregistered`]) names only the address. The same rate
@@ -8334,7 +8333,7 @@ pub(crate) mod test_support {
 
     /// Brings up one gate over a stand-in switch, deciding by `registry`'s
     /// table, at the shipped posture — the frame half no longer varies by
-    /// phase (NET-085), and the publish half the shipped constant governs —
+    /// phase, and the publish half the shipped constant governs —
     /// with the guest sending the plain upgrade head first.
     pub(crate) async fn gate_over(registry: BoxRegistry) -> GateHarness {
         forward_upgrade_head(
@@ -8468,7 +8467,7 @@ pub(crate) mod test_support {
     /// A control request for `path` carrying `body`, spelled byte for byte
     /// as the guest daemon's own client writes it (`post_json_within`,
     /// `crates/minimald/src/net/policy.rs`): the one spelling the gate
-    /// relays (inbox#1180), so a test whose guest speaks it reads the same
+    /// relays, so a test whose guest speaks it reads the same
     /// bytes back off the switch end. Written out here rather than borrowed
     /// from the gate, so the tests pin the spelling instead of echoing it.
     pub(crate) fn daemon_request(path: &str, body: &[u8]) -> Vec<u8> {
@@ -8890,7 +8889,7 @@ mod tests {
         );
     }
 
-    /// gominimal/inbox#1228: a drop line names the box its address resolves
+    /// A drop line names the box its address resolves
     /// to, and names none for the node address, which every `host_ip` box
     /// shares with the VM's own namespace, so the node row's name there
     /// would be the wrong box's.
@@ -9292,7 +9291,7 @@ mod tests {
     /// as a frame rule, before any row is consulted), a protocol its rules do
     /// not allow — aimed at the very destination the pin admits over TCP —
     /// and a source no row holds. The DNS rebinding intersection's wider
-    /// infrastructure deny set (NET-067) is the host's own frame rule too,
+    /// infrastructure deny set is the host's own frame rule too,
     /// decided for every row before this one's rules are read; it is pinned
     /// on its own, with the rows it is decided for, by
     /// [`infrastructure_destinations_drop_on_the_host_for_every_row`].
@@ -9478,7 +9477,7 @@ mod tests {
     /// own answers did not pin, whatever neighbourhood they live in, while
     /// the pinned destination passes; an answer that resolved into the row's
     /// deny set or the infrastructure set is refused before it can become one
-    /// (NET-067, in the shared refusal format, at the host), and the reply it
+    /// (in the shared refusal format, at the host), and the reply it
     /// came in still reaches the box — resolution is honest, the
     /// *connection* is not admitted. The row is registered, which is what
     /// scopes the proof: the box's frames carry a source a published row
@@ -9855,7 +9854,7 @@ mod tests {
     /// reverse and nothing else: a reply to a client port no recorded
     /// flow opened, a reply to a dial at the mapping's external end, and
     /// the box's own fresh connect to the same peer, all stay drops —
-    /// silent ones, named once under the row's own rule (NET-062).
+    /// silent ones, named once under the row's own rule.
     ///
     /// The bound is read here too: the box's cap, two from the start and
     /// filled by the two flows it holds, refuses the next client's connect
@@ -10502,7 +10501,7 @@ mod tests {
         syn
     }
 
-    /// The reset the in-VM relay's gate refuses `syn` with (NET-014): the
+    /// The reset the in-VM relay's gate refuses `syn` with: the
     /// shared builder's bytes, so the gate is tested against the refusal
     /// the guest actually writes.
     fn refusal_of(syn: &[u8]) -> Vec<u8> {
@@ -10706,7 +10705,7 @@ mod tests {
 
     /// A frame the ingress leg is about to deliver that is *sourced from* the
     /// Box Egress Proxy's address records nothing: a box on a credentialed
-    /// lane dials the proxy's listener (NET-134), but the proxy only answers
+    /// lane dials the proxy's listener, but the proxy only answers
     /// and never opens a connection toward a box, so a proxy-sourced opening
     /// packet at a published port has no legitimate origin and must never
     /// open a reply flow the box could reverse-answer. The decline is defense
@@ -11232,8 +11231,8 @@ mod tests {
     /// the purge's own evidence, read through the same table the frame
     /// stream decides by.
     ///
-    /// Both mappings are runtime publishes the row recorded (NET-016,
-    /// NET-138), so the retraction is applied at the live row: a withdrawal
+    /// Both mappings are runtime publishes the row recorded,
+    /// so the retraction is applied at the live row: a withdrawal
     /// applies to the runtime-published set, and a declared port's would be
     /// refused. With the row still standing, the purge is visible at the
     /// frame level too: the box's next answer on the retracted port is
@@ -12881,7 +12880,7 @@ mod tests {
     }
 
     /// At the gate, with the publishes a guest really sends for a shared
-    /// address (NET-129): the box that yields a port never publishes it, so
+    /// address: the box that yields a port never publishes it, so
     /// only the holder's publish reaches the gate. Two rows declare one
     /// port at one loopback address; the holder's withdrawal unbinds the
     /// listener, and the gate binds nothing for the other row. A row's
@@ -13289,7 +13288,7 @@ mod tests {
 
     /// NET-134's ingress arm: a bare-SYN TCP frame from the Box Egress
     /// Proxy's address toward a box's published inside port has no
-    /// legitimate origin — the proxy only answers (NET-134) and never opens
+    /// legitimate origin — the proxy only answers and never opens
     /// toward a box — so the ingress relay drops it before it can open a
     /// reply-flow record or reach the box. The proxy's answers to a
     /// credentialed box's dial (SYN-ACK, ACK) are not opening packets and
@@ -13437,8 +13436,8 @@ mod tests {
     /// the rebinding intersection's exemption holds it. Each drop names its
     /// destination and port under the rule, rate-limited per source, so the
     /// first refused frame of each source is the one whose line is read.
-    /// Only a row the registry holds reaches the infrastructure check now
-    /// (NET-085): a source no namespace holds is the unregistered-source
+    /// Only a row the registry holds reaches the infrastructure check now:
+    /// a source no namespace holds is the unregistered-source
     /// drop's before this arm can ever see it, so the rows here are every
     /// source that can take this rule.
     #[tokio::test]
@@ -13744,7 +13743,7 @@ mod tests {
     /// NET-134's refusal: a box without a credentialed lane has every frame
     /// to the proxy's address dropped at the gate, whatever its rules would
     /// say about the address — an allow-all box included, so the drop is the
-    /// lane's absence, never a rule's. The drop is not a reset (NET-062):
+    /// lane's absence, never a rule's. The drop is not a reset:
     /// nothing answers, and the warn line says so — one rate-limited line
     /// per source per rule per interval, naming the box, the proxy's
     /// address, the port and the reason. A sibling box that declared the
@@ -13838,7 +13837,7 @@ mod tests {
     /// whatever those rules are, under the same proxy rule the lane-less
     /// box's frames take: the lane added one listener and no address, so
     /// nothing else at the host-gateway side of the switch opened. The drop
-    /// is not a reset (NET-062), and the warn line names the box by its row's
+    /// is not a reset, and the warn line names the box by its row's
     /// name — the box is on a lane, and the lane is exactly what did not
     /// admit the frame.
     #[tokio::test]
@@ -13922,7 +13921,7 @@ mod tests {
     /// holds. The same frame wearing any other source is dropped: a sibling
     /// row that declared no lane is refused at the listener; an in-plan
     /// address no namespace holds dies at the source check under its own
-    /// rule (NET-085), never reaching the lane arm; and an address outside
+    /// rule, never reaching the lane arm; and an address outside
     /// the plan's run never reaches the lane arm either — the
     /// unknown-source refusal took it first, the same place a spoofed lease
     /// would die on the relay leg. Only the laned box's own address rides
@@ -14075,7 +14074,7 @@ mod tests {
     /// NET-081's failure case, held unconditionally: a frame whose source
     /// address the plan could never hand to a box never leaves the VM, and
     /// a frame whose source the plan *could* hand out but no namespace
-    /// holds never leaves it either (NET-085, T89 #1925) — two classes, two
+    /// holds never leaves it either — two classes, two
     /// rules, one posture, whatever the egress default's phase is. The
     /// out-of-plan class keeps rule 0's ([`UNKNOWN_SOURCE_RULE`]); the
     /// in-plan class drops under its own ([`UNREGISTERED_SOURCE_RULE`]),
@@ -14128,7 +14127,7 @@ mod tests {
         // a made-up lease, and the withdrawn namespace's — in-plan both, so
         // rule 0 is not theirs, and dropped toward a destination the one
         // published row would itself admit, because the class of the
-        // source, not the destination, refuses them (NET-085). The marker
+        // source, not the destination, refuses them. The marker
         // after them proves both were decided and neither passed.
         let stranger = [100, 64, 0, 99];
         let made_up = ipv4_frame(stranger, 6, [10, 1, 2, 3], 80);
@@ -14341,7 +14340,7 @@ mod tests {
     /// the one published row itself declares, and the drop's line is the
     /// unregistered rule's, naming the source. The entry takes no phase at
     /// all, so this is the proof that the gate a VM host runs drops such a
-    /// frame by construction (NET-085).
+    /// frame by construction.
     #[tokio::test]
     async fn shipped_gate_drops_unregistered_in_plan_source() {
         let registry = BoxRegistry::new(SUBNET);
@@ -14436,15 +14435,15 @@ mod tests {
         wait_for_log(&h.log, UNREGISTERED_SOURCE_RULE).await;
     }
 
-    /// The egress default in force (NET-074) at relay level, beside the
-    /// frame half's unconditional drop (NET-085): a client box the registry
+    /// The egress default in force at relay level, beside the
+    /// frame half's unconditional drop: a client box the registry
     /// holds that declared no egress section compiles to deny-all, so its frame
     /// toward an external address never reaches the switch — and the drop is
     /// the row's, not the unregistered source's, because the row stands. The
     /// publish half reads the same phase
     /// ([`UnregisteredSourcePhase::into_sessions_phase`]): a publish at an
     /// in-plan lease no row holds is refused, with no interim line. Behind
-    /// the operator's opt-out (NET-077) the same bare row keeps the shipped
+    /// the operator's opt-out the same bare row keeps the shipped
     /// allow-all.
     #[tokio::test]
     async fn undeclared_own_ip_box_denied_by_the_in_force_default() {
@@ -14530,7 +14529,7 @@ mod tests {
             "the in-force default applies no interim, got: {logged}"
         );
 
-        // Behind the opt-out (NET-077) a bare box keeps allow-all.
+        // Behind the opt-out a bare box keeps allow-all.
         let opted_out = BoxRegistry::new(SUBNET).with_egress_deny_all_opt_out(true);
         let bare = client_box(&opted_out, "bare", None);
         let mut h = gate_over(opted_out).await;
@@ -14549,7 +14548,7 @@ mod tests {
     /// lease — the guest daemon vouched for the address in the publish's
     /// own request — so a frame from it drops under the live-lease rule,
     /// whose line names the lease and the remedy (the box predates host
-    /// registration, T66, #1711; restarting it registers it), while a
+    /// registration; restarting it registers it), while a
     /// rowless source with no applied publish takes the generic
     /// unregistered line. Both drop the frame exactly the same way, and
     /// neither mints a row: the gate registers no box from what the guest
@@ -14571,7 +14570,7 @@ mod tests {
 
         // The box's own publish, at an in-plan lease the plan could hand out
         // and no row holds — the shape a box that predates host registration
-        // speaks (T66, #1711 is the registration that will publish its row).
+        // speaks (#1711 is the registration that will publish its row).
         // Applied, marked interim, so the gate's ledger holds an applied
         // publish at the address: the host-observable fact that a live
         // namespace holds the lease.
@@ -14857,8 +14856,8 @@ mod tests {
 
     /// A published row publishes its **own** name — the session name it was
     /// registered under — both forms the daemon's zone-add carries: the bare
-    /// two-label name (NET-001) and the deprecated host-qualified one beside
-    /// it (NET-002), whose host ids are every co-resident daemon's on the
+    /// two-label name and the deprecated host-qualified one beside
+    /// it, whose host ids are every co-resident daemon's on the
     /// shared switch, unbounded, so no declaration can carry the qualified
     /// form and the decision maps it onto the held name's index instead. The
     /// name a row does not hold — another session's, or a label that merely
@@ -14887,7 +14886,7 @@ mod tests {
             .await
             .expect("writing the zone-add");
         // The switch reads the zone-add as the gate rebuilt it from the
-        // fields it decided (inbox#1180): the same records, in the daemon's
+        // fields it decided: the same records, in the daemon's
         // own compact spelling.
         let canonical = daemon_request(
             "/services/dns/add",
@@ -14966,7 +14965,7 @@ mod tests {
         // The request the guest's own control client writes, with a session
         // named after a branch — the legitimate body a content watch would
         // have torn this exchange down over. The zone is the box zone, the
-        // one a zone-add may name (inbox#1180); the branch rides in the
+        // one a zone-add may name; the branch rides in the
         // host-qualified record, which dot-extends the row's own name.
         let body =
             br#"{"name":"min.internal.","records":[{"name":"web.fix/connection-leak","ip":"100.64.0.9"}]}"#;
@@ -16369,8 +16368,8 @@ mod tests {
     /// family drops decide them, whatever the rows hold — a held source is
     /// decided by its namespace's own rules, the shared verdict unchanged,
     /// and a source no row holds is nobody's to admit: outside the plan's
-    /// lease block it is rule 0's refusal, inside it the unregistered drop's
-    /// (NET-085), both pinned here as two rules because no phase reaches
+    /// lease block it is rule 0's refusal, inside it the unregistered drop's,
+    /// both pinned here as two rules because no phase reaches
     /// the frame half any more. The node plane's own address is the baseline
     /// set's to decide beside the rows: its shipped arm is pinned by
     /// [`node_plane_source_decided_by_the_node_row_while_announced`], its
@@ -16466,7 +16465,7 @@ mod tests {
             })
         );
 
-        // A source no row holds is nobody's to admit (NET-085): an address
+        // A source no row holds is nobody's to admit: an address
         // inside the run the plan allocates PTask leases from — the lease
         // the guest daemon's own allocator could have minted — drops under
         // the unregistered rule, toward every destination alike, whatever
@@ -16536,7 +16535,7 @@ mod tests {
     /// sources, one row's reach per spoofed source, plus the node plane's
     /// baseline set (design §5.1).
     ///
-    /// The table is the union's membership as T66 (#1711) will publish it:
+    /// The table is the union's membership as T66 will publish it:
     /// `web` and `db` with disjoint declared subnets, `locked` declaring
     /// nothing, and the run path's own node row. Every spoofed attempt is
     /// recorded — source, destination, protocol, port, the baseline's
@@ -16549,7 +16548,7 @@ mod tests {
     /// for a baseline entry, the resolver, and nothing else. The announced
     /// arm, the allow-all node row the flip closed, is pinned beside it so
     /// the gap it was stays visible. An in-plan source no row holds drops
-    /// under the unregistered rule in every list (NET-085), so the record's
+    /// under the unregistered rule in every list, so the record's
     /// two halves vary the baseline alone.
     #[test]
     fn spoofed_source_bounded_to_resident_union() {
@@ -16572,14 +16571,13 @@ mod tests {
             /// A resident box's row admitted the frame under its own rules.
             AdmittedByRow,
             /// The run path's allow-all interim node row admitted the frame:
-            /// the shipped arm, unbounded until the baseline phase's flip
-            /// (#1786).
+            /// the shipped arm, unbounded until the baseline phase's flip.
             AdmittedByNodeRow,
             /// The node-plane baseline set admitted the frame, decided
             /// beside the boxes' rows.
             AdmittedByBaseline,
             /// The row's declared credentialed lane admitted the frame at
-            /// the proxy's address (NET-134): the admission no rules made.
+            /// the proxy's address: the admission no rules made.
             AdmittedByProxyLane,
             /// A resident `host_ip` box's rules admitted a box-marked frame
             /// from the node address.
@@ -16667,7 +16665,7 @@ mod tests {
         let baseline = NodePlaneBaseline::built_in(SUBNET);
         let node = baseline.node_addr();
         // The node-baseline posture this build ships: in force. The frame
-        // half's own posture has no arms (NET-085) — an unregistered in-plan
+        // half's own posture has no arms — an unregistered in-plan
         // source drops in every list — so the record's second list varies
         // the baseline alone.
         let shipped = NodeBaselinePhase::InForce;
@@ -16758,7 +16756,7 @@ mod tests {
             (NodeBaselinePhase::Announced, node, 6, outside, 443),
             // The unrowed in-plan source under the announced baseline: the
             // same unregistered drop the shipped list pins — the baseline's
-            // phase does not reach the frame half either (NET-085).
+            // phase does not reach the frame half either.
             (NodeBaselinePhase::Announced, stray, 6, web_only, 80),
             (
                 NodeBaselinePhase::Announced,
@@ -16853,7 +16851,7 @@ mod tests {
             }
         }
 
-        // The box-marked spoof (NET-085): root in the VM writes the box mark
+        // The box-marked spoof: root in the VM writes the box mark
         // on a frame from the node address. The mark proves no box, so the
         // union of the resident `host_ip` boxes' rules decides the frame,
         // never the node row and never the baseline set. With no `host_ip`
@@ -19641,9 +19639,9 @@ mod tests {
     /// writes the sender's cgroup into the frame as the box mark. A marked
     /// frame at the node address is decided by the resident `host_ip`
     /// boxes' rules, which the host-side client registered, so a default
-    /// session keeps its outbound network (NET-107). Root in the guest can
+    /// session keeps its outbound network. Root in the guest can
     /// write the mark too, so with no `host_ip` box resident the same frame
-    /// drops (NET-085).
+    /// drops.
     #[test]
     fn box_marked_node_frame_decided_by_resident_host_ip_boxes() {
         let registry = BoxRegistry::new(SUBNET);
@@ -19856,7 +19854,7 @@ mod tests {
     }
 
     /// A box with its own address, an allow-all one included, reaches the
-    /// host alias at a configured host exposure and nowhere else (NET-156).
+    /// host alias at a configured host exposure and nowhere else.
     /// Its own rules decide the exposure: a deny-all box reaches nothing.
     /// The alias is not where the resolver or the Box Egress Proxy listen,
     /// so the alias at their ports is refused, while the resolver on the
@@ -19926,7 +19924,7 @@ mod tests {
             "a TCP entry does not open its port for UDP"
         );
         // Minimal's own listeners are refused ahead of the exposures, the
-        // hostname proxy at the port the node row holds (NET-162).
+        // hostname proxy at the port the node row holds.
         for (port, holder) in [
             (7654, "the hostname proxy"),
             (crate::net::answerer::DEFAULT_ANSWERER_PORT, "the answerer"),
@@ -19997,7 +19995,7 @@ mod tests {
     }
 
     /// The node-plane identity alone reaches the host alias at the ports
-    /// the baseline set's own endpoints open there (NET-156). A box row and
+    /// the baseline set's own endpoints open there. A box row and
     /// the host-address cohort, marked frames at the node address, never
     /// get that set, and each drop names its row. With no endpoint at the
     /// alias the node is closed there too.
@@ -20113,7 +20111,7 @@ mod tests {
 
     /// An entry added to the `[host-exposures]` table of the client
     /// `config.toml` opens its port at the alias for the next flow, with no
-    /// restart (NET-161).
+    /// restart.
     #[test]
     fn host_alias_admits_a_port_the_current_table_opens() {
         let dir = tempfile::tempdir().unwrap();
@@ -20155,7 +20153,7 @@ mod tests {
     }
 
     /// An entry removed from the `[host-exposures]` table ends each
-    /// established flow to its port (NET-161). The gate keeps no per-flow
+    /// established flow to its port. The gate keeps no per-flow
     /// state for the alias: it decides every frame of a flow, the frames of
     /// a flow already running included, by the table as it is at that
     /// frame. So the next frame of a flow that ran through the removed
@@ -20221,7 +20219,7 @@ mod tests {
 
     /// A box reaches a host exposure only when it names the host: by
     /// `host.min.internal` in `egress.allow_dns_hosts`, or by an
-    /// `allow_subnets` that covers the alias (NET-160). A box that does
+    /// `allow_subnets` that covers the alias. A box that does
     /// neither is the `host-alias` drop at the exposure. Naming the host
     /// opens the exposures alone, never another port at the alias.
     #[test]
@@ -20463,7 +20461,7 @@ mod tests {
 
     /// An entry of the `[host-exposures]` table at a port that one of
     /// Minimal's own listeners holds is refused when the table loads, and
-    /// the daemon log names the entry and the listener (NET-162). The
+    /// the daemon log names the entry and the listener. The
     /// listeners are the hostname proxy at the node row's port, here a
     /// drawn one, the box-name answerer, the Box Egress Proxy, and a
     /// node-plane baseline endpoint at the alias.
@@ -20564,7 +20562,7 @@ mod tests {
     /// A listener of Minimal's own that binds the port of a standing entry
     /// later shadows the entry: from the next flow on, a box is refused
     /// there, and the daemon log records once which listener shadows which
-    /// entry (NET-162). Here the hostname proxy binds the entry's port.
+    /// entry. Here the hostname proxy binds the entry's port.
     #[test]
     fn host_exposure_shadowed_by_a_later_minimal_listener() {
         let (log, _guard) = capture_log();
@@ -20623,7 +20621,7 @@ mod tests {
     /// NET-130, un-enrolled, at the gate: the node-plane baseline set comes
     /// from the helper's enumeration, and the gate decides the daemon's own
     /// frames by it **beside** the boxes' rows — a deny-all box's row does not
-    /// clip the daemon's own registry and cache fetches (NET-080) — through
+    /// clip the daemon's own registry and cache fetches — through
     /// the relay's two legs: the daemon's own lookup of the cache's name
     /// reaches the switch, the reply pins its answer on the way back, and the
     /// fetch to that address is admitted, while an address no lookup pinned
@@ -21062,9 +21060,9 @@ mod tests {
     }
 
     /// An own-address box's ingress exposes are named at the box's **own**
-    /// leased loopback address (NET-010), not `127.0.0.1`: the daemon's
+    /// leased loopback address, not `127.0.0.1`: the daemon's
     /// client builds `local` from the grant the answerer's record holds for
-    /// it, the address the box's name answers at (NET-011), and the host
+    /// it, the address the box's name answers at, and the host
     /// binds the forwarder there. The gate summarizes that spelling like
     /// the interim's own — the publish decided by its switch address and
     /// its port record — so the box's declared mapping publishes, and its
@@ -21135,7 +21133,7 @@ mod tests {
         expect_teardown(&mut guest).await;
     }
 
-    /// #2748: one round of the guest daemon's loopback range probe reaches
+    /// One round of the guest daemon's loopback range probe reaches
     /// the switch, its bind and its release both, though no row holds the
     /// probe's placeholder remote. Refused, every round would read as a fault
     /// of the channel, and the guest would land the range absent while this
@@ -21175,7 +21173,7 @@ mod tests {
         daemon_request(path, body.as_bytes())
     }
 
-    /// #2748: gvproxy's Go decoder matches a key without regard to case and
+    /// Gvproxy's Go decoder matches a key without regard to case and
     /// lets a repeated key win, so a probe-shaped body with any key beyond the
     /// round's own fields could bind there what the gate never checked. Each
     /// is refused with an HTTP refusal and never relayed.
@@ -21216,7 +21214,7 @@ mod tests {
         relayed_and_answered(&h, &probe_round("127.0.64.5", true)).await;
     }
 
-    /// #2748: an admitted round reaches the switch as the gate rebuilt it from
+    /// An admitted round reaches the switch as the gate rebuilt it from
     /// the fields it checked, never as the guest's own bytes.
     #[tokio::test]
     async fn an_admitted_probe_round_is_relayed_as_its_canonical_request() {
@@ -21253,7 +21251,7 @@ mod tests {
     /// The body shapes the daemon's own client sends (`ExposeRequest`,
     /// `UnexposeRequest`, `DnsZone`, `crates/minimald/src/net/policy.rs`), in
     /// its own spelling, each with the keys its strict read takes: the
-    /// fixtures the strict-read tests below mutate (inbox#1180).
+    /// fixtures the strict-read tests below mutate.
     const STRICT_SHAPES: [(ControlVerb, &str, &[&str]); 3] = [
         (
             ControlVerb::Expose,
@@ -21500,7 +21498,7 @@ mod tests {
         .await;
     }
 
-    /// inbox#1180: an admitted request reaches the switch as the gate rebuilt
+    /// An admitted request reaches the switch as the gate rebuilt
     /// it from the fields it decided — the daemon's own head and body — never
     /// the guest's own bytes: not its field order or spacing, and not a
     /// header of its head beyond the count that framed the body.
@@ -23067,7 +23065,7 @@ mod tests {
 
     /// The node's own row outlives every relay that carried its frames. A
     /// relay's end withdraws the rows of the boxes its connection carried —
-    /// a box's row goes with its shuttle connection (NET-133) — but the node
+    /// a box's row goes with its shuttle connection — but the node
     /// plane's row is the host's own registration for the VM's lifetime,
     /// filed once at boot and never by a connection, so its end files no
     /// report for it. Nothing would give the address its reach back if it
@@ -24483,7 +24481,7 @@ mod tests {
         // also keeps the property this test exists for: the peer reads
         // nothing until the sender has closed, so the frames are provably
         // still in the relay's queue at the close. CodeRabbit withdrew the
-        // finding after review (gominimal/minimal#2158); the switch-side
+        // finding after review; the switch-side
         // mirror below shares this reasoning.
         h.guest
             .shutdown()

@@ -2141,6 +2141,13 @@ pub struct BoxPruneArgs {
     /// The list shows each box and the disk space it holds.
     #[arg(long)]
     pub dry_run: bool,
+    /// Also remove boxes that hold work, such as changed files or commits
+    /// not pushed to any remote
+    ///
+    /// Without it, prune keeps such a box, as `min box rm` does, and names
+    /// it with its work.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Parses the `--older-than` age of `min box prune`: a whole number with a

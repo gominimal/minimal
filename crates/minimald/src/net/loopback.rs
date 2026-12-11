@@ -1,7 +1,7 @@
-//! The session-start loopback probe (NET-123): bind-probe the reserved local
+//! The session-start loopback probe: bind-probe the reserved local
 //! range before publishing, and report the `127.0.0.1` interim when it is
 //! absent — the verdict the `CreateSession` reply carries and the one the
-//! client re-surfaces the naming advisory on (NET-122).
+//! client re-surfaces the naming advisory on.
 //!
 //! The probe itself — the walk over the range, the verdict, its summary —
 //! is `switch::loopback`, next to the range constant it probes and shared
