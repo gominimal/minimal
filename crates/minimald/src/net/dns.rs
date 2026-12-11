@@ -3,10 +3,8 @@
 //!
 //! ## `*.min.internal` + host-side egress proxy
 //!
-//! Open Question 1 of the networking spec is settled in favour of the spec's B5
-//! model (re-scoped 2026-06-23, superseding spike #485's systemd-resolved
-//! finding): a PTask's box name is `<session>.min.internal`, and both
-//! resolution and routing stay **host-side**. The host resolver is never
+//! A PTask's box name is `<session>.min.internal`, and both resolution and
+//! routing stay **host-side**. The host resolver is never
 //! consulted and `minimald` writes nothing to it — `*.min.internal` (the TLD is
 //! an opaque label) is mapped internally by the host-side egress proxy
 //! ([`super::proxy`]), which routes each incoming request to the right PTask by

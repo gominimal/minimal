@@ -842,7 +842,7 @@ impl EgressRules {
     }
 
     /// Compiles a session's egress policy into rules. An absent policy is
-    /// allow-all on every dimension (the shipped default, 03-spec R2.1;
+    /// allow-all on every dimension (the shipped default;
     /// NET-074 changes it once the deny-all default is in force), and a
     /// declared dimension keeps only the entries the launch-time validation
     /// already checked parse. `resolver` is the switch gateway's address,
@@ -3221,7 +3221,7 @@ mod tests {
         );
     }
 
-    /// The absent-policy default (03-spec R2.1): no rules declared means
+    /// The absent-policy default: no rules declared means
     /// everything is admitted — the posture NET-074 replaces when the
     /// deny-all default comes into force.
     #[test]

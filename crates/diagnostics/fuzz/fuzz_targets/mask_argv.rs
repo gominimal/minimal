@@ -1,8 +1,7 @@
 #![no_main]
 
 //! Fuzz `diagnostics::redact::mask_argv` — the default-deny mask a bundle
-//! applies to an argv whose element boundaries are known (spec 10 R5.6,
-//! R5.7).
+//! applies to an argv whose element boundaries are known.
 //!
 //! The input is split at NUL bytes into elements, as `/proc/<pid>/cmdline`
 //! is. The target asserts what the function promises for every argv, beyond

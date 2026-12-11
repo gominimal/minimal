@@ -71,10 +71,7 @@ reaches a host is its **provider**: `local` or `local-minvmd`.
   `minimald` cannot run natively: it boots a Linux microVM via libkrun
   (Hypervisor.framework on macOS, KVM on Linux), supervises its lifecycle, and
   bridges a host UNIX socket to a vsock port inside the VM so `min` reaches
-  the in-VM `minimald` without knowing a VM exists. See
-  [spec 01 (host daemon)](https://github.com/gominimal/minimal/blob/main/docs/specs/01-spec-minvmd-host-daemon/01-spec-minvmd-host-daemon.md)
-  and
-  [spec 02 (Linux KVM backend)](https://github.com/gominimal/minimal/blob/main/docs/specs/02-spec-minvmd-linux-kvm/02-spec-minvmd-linux-kvm.md).
+  the in-VM `minimald` without knowing a VM exists.
 
 ### Session composition
 
@@ -98,8 +95,7 @@ beacon over vsock. `minvmd` registers the host UDS↔vsock bridge and `minimald`
 serves SSH directly on that vsock port, so the CLI's connection reaches the
 session with no in-guest relay. Details and local boot instructions:
 [minvmd internals](../crates/minvmd/README.md). The ready beacon also
-carries the guest's SSH host public key
-([spec 06](https://github.com/gominimal/minimal/blob/main/docs/specs/06-spec-ssh-host-key-in-beacon/06-spec-ssh-host-key-in-beacon.md)).
+carries the guest's SSH host public key.
 
 ### Networking
 
@@ -111,17 +107,14 @@ with DNS naming, egress policy, and ingress port-mapping layered on top. The
 **switch** crate holds the shared primitives (subnet arithmetic, MAC
 derivation, vsock wire constants, gvproxy config rendering) used by both
 `minimald` and `minvmd`. See
-[spec 03 (networking)](https://github.com/gominimal/minimal/blob/main/docs/specs/03-spec-networking/03-spec-networking.md)
-and
-[spec 05 (gvproxy supervision via pidfd)](https://github.com/gominimal/minimal/blob/main/docs/specs/05-spec-minvmd-gvproxy-pidfd/05-spec-minvmd-gvproxy-pidfd.md).
+[spec 18 (box networking)](https://github.com/gominimal/minimal/blob/main/docs/specs/18-spec-box-networking/18-spec-box-networking.md).
 
 ### Persistence
 
 Each VM owns a writable ext4 volume that backs the guest's package cache,
 sandbox staging trees, and session state. Cache and staging must share one
 filesystem (hardlink composition cannot cross devices), and the volume gives
-sessions and cached artifacts a life beyond a single VM boot. See
-[spec 08 (per-VM ext4 volume)](https://github.com/gominimal/minimal/blob/main/docs/specs/08-spec-vm-ext4-volume/08-spec-vm-ext4-volume.md).
+sessions and cached artifacts a life beyond a single VM boot.
 
 ### Remote cache
 

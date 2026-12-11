@@ -9,8 +9,7 @@
 //! assigns IPs from the switch subnet. The host switch starts with an empty
 //! `dhcpStaticLeases` table; the guest assigns PTask IPs statically.
 //!
-//! The gvproxy v0.8.9 spike (`docs/spikes/2026-06-21-gvproxy-attachment.md`)
-//! established that the attachment is **not** an SCM_RIGHTS fd-pass but a bare
+//! The attachment is **not** an SCM_RIGHTS fd-pass but a bare
 //! `POST /connect` HTTP upgrade on gvproxy's control socket followed by raw
 //! Ethernet frames framed with a 2-byte little-endian length prefix (the
 //! HyperKit protocol). `minvmd`'s role is to write the gvproxy `-config` YAML
@@ -711,8 +710,7 @@ fn signal_child(pid: libc::pid_t, signal: libc::c_int, signal_name: &str) {
 /// tears gvproxy down and joins the thread.
 ///
 /// The switch is started with an **empty** static-lease table: the guest's
-/// per-PTask shuttle configures each PTask's switch IP statically (the spike's
-/// static-lease recipe), so `minvmd` does not need to own the per-PTask address
+/// per-PTask shuttle configures each PTask's switch IP statically, so `minvmd` does not need to own the per-PTask address
 /// book — gvproxy still provides the subnet gateway and the host-loopback NAT
 /// alias from the config YAML.
 #[derive(Debug)]

@@ -1,7 +1,10 @@
 //! The proxy's Linux key store in the host's TPM 2.0 (BEP-088).
 //!
 //! The store reaches the TPM through the `tpm2-tools` commands, which it runs
-//! as child processes (see `docs/spikes/2026-11-13-bep-tpm-interface.md`).
+//! as child processes. It does not link `tss-esapi`, because that crate needs
+//! the `tpm2-tss` headers and libraries to build, and the agent sandbox, the
+//! musl cross image and the static release do not have them. Each command
+//! costs a process start, about 25 ms for each key use on a software TPM.
 //! It generates each proxy key under the TPM's storage key, as a P-256 key
 //! with `fixedTPM`, `fixedParent` and `noDA`. Each key has its own
 //! authorization value of 256 bits from the OS CSPRNG, so a member of the

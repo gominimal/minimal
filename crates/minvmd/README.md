@@ -2,9 +2,7 @@
 
 Host daemon (macOS/HVF or Linux/KVM) that boots a Linux microVM via libkrun and
 registers a host UNIX socket ↔ in-VM `minimald` vsock bridge, so the `minimal`
-CLI can reach a Linux session daemon without knowing a VM exists. Specs:
-`docs/specs/01-spec-minvmd-host-daemon/` (daemon) and
-`docs/specs/02-spec-minvmd-linux-kvm/` (Linux/KVM).
+CLI can reach a Linux session daemon without knowing a VM exists.
 
 minimald runs the guest as **pid-1, shipped as the initramfs `/init`** (a cpio of
 the cross-compiled static binary) rather than baked into the rootfs. The guest
@@ -99,7 +97,7 @@ export MINVMD_ROOTFS_PATH="$PWD/.scratch/rootfs.img"
 export MINVMD_INITRAMFS="$PWD/.scratch/initramfs.cpio"
 export MINVMD_BOOT_LOG="$PWD/.scratch/boot.log"   # guest hvc0 console
 sg kvm -c "LD_LIBRARY_PATH=$KRUN_PREFIX ./target/debug/minvmd boot --foreground"
-# vm-up on stdout = minimald READY from the initramfs (R2.4).
+# vm-up on stdout = minimald READY from the initramfs.
 ```
 
 **No Docker?** Replace step 3 with a native musl build of minimald, then pack the
@@ -219,7 +217,7 @@ CI runs it (informational) in the `boot-e2e` job.
 - minimald-as-`/init` mounts `/dev` (devtmpfs; the kernel does NOT auto-mount it
   for an initramfs root), mounts the rootfs (`krun_add_disk2` → `/dev/vda`) and
   `chroot`s into it so `/bin/sh` + libs resolve, then writes `READY\n` on vsock
-  port 7350 (boot marker, R2.4).
+  port 7350 (boot marker).
 - `minvmd` registers the host UDS bridge via
   `krun_add_vsock_port2(.., listen = true)`; minimald serves SSH directly on that
   vsock port (`run_on_vsock`), so the `minimal` CLI's connection reaches the
@@ -236,7 +234,7 @@ CI runs it (informational) in the `boot-e2e` job.
   (`/dev/vdb`) that minimald format-on-first-boot mounts at `/var/lib/minimal`
   (`STATE_VOLUME_MOUNTPOINT`) and relocates both state and cache onto. The
   `/run/minimal` tmpfs is no longer a fallback — guest session state is user
-  data with no host copy. Per spec `08-spec-vm-ext4-volume` (shipped).
+  data with no host copy.
 - In CI (`.github/workflows/ci-macos.yml`) the kernel + rootfs are materialized on
   a cheap Linux runner (`scripts/fetch-artifact.sh` — cache pulls of the upstream
   packages' prebuilt aarch64 artifacts) and the initramfs is cross-compiled

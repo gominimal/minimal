@@ -10,8 +10,7 @@
 //!
 //! The concrete attachment protocol (HTTP `POST /connect` on the control
 //! socket, then HyperKit-framed Ethernet frames — no SCM_RIGHTS fd passing)
-//! was pinned by the gvproxy v0.8.9 spike (`docs/spikes/2026-06-21-gvproxy-attachment.md`)
-//! and is implemented in [`switch`].
+//! is implemented in [`switch`].
 //!
 //! Covers R1.4 (gvproxy child lifecycle), R1.6 (per-host IP allocation, each
 //! address to one live attach at a time, reused only under an allocation epoch

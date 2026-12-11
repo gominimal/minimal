@@ -211,7 +211,7 @@ queue, which the sender counts before its write.
 
 Observation, not a telemetry fault: in that run the guest's Shutdown
 handler took 7.6 s, almost all of it the state volume's trim (475 MB,
-TEL-039's quiesce, spec 08) on a host at load 13. Healthy stops take
+TEL-039's quiesce) on a host at load 13. Healthy stops take
 under 1 s in total. Every `minvmd stop` pays the trim before the
 acknowledgement, so a large trim is user-visible stop latency.
 

@@ -701,7 +701,7 @@ async fn sessions<W: BundleSink>(
         // there. An event's `data` can carry user data, such as a box name,
         // an exit reason or an exec's argv, so each line is redacted like
         // the record, its argv is masked like a process's and its other
-        // strings are scrubbed like a log line (spec 10 R6.7), and the file
+        // strings are scrubbed like a log line, and the file
         // is tail-capped like a log. An absent file is a box created
         // before events were written.
         let events = format!("sessions/{short}/{}", boxes::events::EVENTS_FILE);
@@ -901,14 +901,14 @@ fn redact_event_lines(bytes: &[u8]) -> (Vec<u8>, bool) {
     (out, scrubbed)
 }
 
-/// Masks the strings of an event for a bundle (spec 10 R6.7), and says
+/// Masks the strings of an event for a bundle, and says
 /// whether any changed. Key names do not find a credential inside a value:
 /// an exec event's `argv` is a list of strings the client sent, and an
 /// argument can be a secret of any shape.
 ///
 /// A list whose items are all strings is an argv, and is masked by
-/// [`mask_argv`], the rule the process table of a bundle uses too (spec 10
-/// R5.6): the command, flag names, `--` and a few small values are kept,
+/// [`mask_argv`], the rule the process table of a bundle uses too: the
+/// command, flag names, `--` and a few small values are kept,
 /// and every other element becomes a placeholder of its length. Any other
 /// string is free text and is scrubbed as a log line is
 /// ([`scrub_secrets`], R5.8); a list that holds anything but strings is no
@@ -1957,7 +1957,7 @@ mod tests {
         assert_eq!(event, before);
     }
 
-    /// An argv is masked by default (spec 10 R5.6): an assignment keeps its
+    /// An argv is masked by default: an assignment keeps its
     /// flag name and loses its whole value, spaces included; a value of any
     /// other shape (a pair, a shell line, a dotted key) is masked whole; a
     /// one-dash element keeps only its `-X`. An already masked value is left
@@ -2044,7 +2044,7 @@ mod tests {
         assert_eq!(argv[8], "--token");
     }
 
-    /// A string outside an argv is free text (spec 10 R5.8): the list scrub
+    /// A string outside an argv is free text: the list scrub
     /// masks a known shape in it and leaves the rest. A list that holds
     /// anything but strings is no argv: its strings are free text too.
     #[test]
@@ -2317,8 +2317,8 @@ mod tests {
         );
     }
 
-    /// The daemon's exec record reaches a bundle masked by the argv rule
-    /// (spec 10 R5.9): a secret of no known shape given as a value, as
+    /// The daemon's exec record reaches a bundle masked by the argv rule:
+    /// a secret of no known shape given as a value, as
     /// `-pSECRET` and after `--`, in the `command` of an `exec request`
     /// record and of a record inside the `exec` span, does not travel in the
     /// log tail, and the rest of the record does.

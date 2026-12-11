@@ -17,10 +17,9 @@ When a `min` command is slow or fails, the work it caused runs in several
 processes. The CLI does part of it, the session daemon (`minimald`, natively
 or as the microVM guest's `/init`) does part, and the VM supervisor
 (`minvmd`) does the rest. Each writes its own log. Nothing joins those logs
-except a `trace_id` field that a person has to grep for by hand
-([spec 10](../10-spec-diagnostics/10-spec-diagnostics.md), Unit 4). Spec 10
-kept the OpenTelemetry runtime out of scope and left an exporter as later
-work. This spec is that work.
+except a `trace_id` field that a person has to grep for by hand. The
+`min bug` diagnostics bundle collects those log files and has no
+OpenTelemetry runtime. This spec adds the exporter.
 
 With this work in a release, a user who opts in gets every process's spans
 and log records at a collector they run. The records travel as OTLP over
@@ -918,8 +917,8 @@ id.
 - Metrics: not part of this work. The exporter sends traces and logs only.
 - OTLP over gRPC: the exporter speaks OTLP over HTTP with protobuf only.
 - `min bug --trace <id>` and a span waterfall in the bundle explorer (Story 2):
-  follow-ups. The bundle includes the spool (TEL-044), and [spec 10](../10-spec-diagnostics/10-spec-diagnostics.md)
-  keeps its file-based path otherwise. With telemetry off, `min bug` is
+  follow-ups. The bundle includes the spool (TEL-044), and `min bug`
+  otherwise collects the log files as it does without telemetry. With telemetry off, `min bug` is
   unchanged but for the TEL-051 record, which says telemetry is off. The
   bundle gains the spool by default only when the spool is on by default
   (the next increment). The bundle holds no telemetry from the software in
@@ -1001,8 +1000,8 @@ reading of an ambiguous opt-out is "out".
 
 **A synchronous local spool beside the network exporter.** The batch
 exporters of the SDK buffer in memory and lose their tail on a SIGKILL or a
-hang. That is exactly when someone needs the record. (Spec 10 rejected the
-SDK for its bundle path for this reason.) The spool writes each record as it
+hang. That is exactly when someone needs the record. (The `min bug` bundle
+does not use the SDK for this reason.) The spool writes each record as it
 ends, in the OTLP-JSON shape the collector's file exporter writes. A later
 shipper can POST each line unchanged. Segment size, total size and age
 bound the spool, so it can stay on by default once telemetry is on.

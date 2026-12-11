@@ -29,8 +29,7 @@
 //! [`DEFAULT_EGRESS_PROXY_PORT`] and issues no certificate — and a connection
 //! that opens with the HTTP/2 prior-knowledge preface is closed at once, while
 //! an `Upgrade: h2c` offer is stripped and the request routed as the HTTP/1.1
-//! request it is (NET-135). The host-side `*.min.internal` decision supersedes
-//! spike #485's systemd-resolved finding (spec Open Question 1).
+//! request it is (NET-135).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -522,9 +521,9 @@ impl<T: HostRoute> Router<T> {
     /// proxy gates nothing either (NET-071). The upstream port comes entirely
     /// from the client-supplied authority, so its hostname can be routed to
     /// `127.0.0.1:<any-port>`. That is an accepted limitation of the current
-    /// single-user threat model — the networking spec scopes `minimald` to a
-    /// single tenant per host and defers multi-tenant policy isolation
-    /// (including per-PTask loopback port restriction) to a follow-up. Where
+    /// single-user threat model: `minimald` serves a single tenant per host,
+    /// and multi-tenant policy isolation (including per-PTask loopback port
+    /// restriction) is left to a follow-up. Where
     /// mutually-untrusted PTasks share loopback, this is a loopback-SSRF
     /// surface that the follow-up must close.
     #[must_use]

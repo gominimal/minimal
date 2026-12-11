@@ -126,8 +126,8 @@ impl std::fmt::Display for SocketSeal {
 /// What a sandbox needs from its network, decided before the process starts.
 ///
 /// Data, not behaviour: it says *what* the sandbox needs and not how a provider
-/// obtains it, so the sandbox layer never depends on a switch client
-/// (03-spec-networking R1.4). Built through constructors so the one invariant
+/// obtains it, so the sandbox layer never depends on a switch client.
+/// Built through constructors so the one invariant
 /// cannot be broken: a plan carrying tap parameters always isolates the
 /// network namespace — hakoniwa skips the tap setup entirely, leaving no
 /// descriptor, if that namespace was never unshared.

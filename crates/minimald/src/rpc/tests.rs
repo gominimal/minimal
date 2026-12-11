@@ -3277,7 +3277,7 @@ async fn the_read_rpcs_report_the_daemon_build() {
 }
 
 /// The probe a host whose `lo0` carries no range alias reads: the stock
-/// macOS the spike measured — every bind refused, first at `.1`.
+/// macOS host, where every bind is refused, first at `.1`.
 fn absent_range_probe() -> crate::net::loopback::RangeProbe {
     crate::net::loopback::RangeProbe {
         bound: 0,

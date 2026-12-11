@@ -9,8 +9,7 @@
 //! The renderer takes **exclusive** use of the channel for the future's
 //! duration — the wrapped operation must not also write to it. This is the
 //! "compute under a progress bar, then print the result" model; live output
-//! interleaved with progress is out of scope (see
-//! `docs/specs/04-spec-ot-render-decoupling`).
+//! interleaved with progress is out of scope.
 
 use std::future::Future;
 

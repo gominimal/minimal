@@ -10064,7 +10064,7 @@ proof_local_range_reserved_by_privileged_step() {
   fi
   echo "custody holds: both files root-owned at 0755/0644, the plist runs the root-owned program"
 
-  # The range on this host's loopback — the spike's own check, 254 aliases,
+  # The range on this host's loopback: 254 aliases,
   # one per usable host address of the /24: the addresses the daemon's
   # session-start probe and the CLI's host-side one read. The wait comes
   # first: the command's `bootstrap` returns before launchd runs the job it
@@ -10114,8 +10114,8 @@ proof_local_range_reserved_by_privileged_step() {
   echo "session after the range step: no advisory, no interim, native DNS live — the probe reads present"
 
   # The unit, loaded in the system domain: launchd holds the job (RunAtLoad,
-  # no KeepAlive — a job that exits stays loaded, unlike the spike's
-  # LaunchOnlyOnce shape), it is enabled for boot, and the program it runs
+  # no KeepAlive — a job that exits stays loaded, unlike a LaunchOnlyOnce
+  # job), it is enabled for boot, and the program it runs
   # is the root-owned copy — the same fact the CLI's custody check reads.
   range_print="$(launchctl print "system/$RANGE_LABEL" 2>/dev/null || true)"
   if [ -z "$range_print" ] || printf '%s' "$range_print" | grep -q 'Could not find service'; then
@@ -32822,7 +32822,7 @@ proof_two_named_vms_on_one_machine() {
   # that VM's state (crates/minvmd/src/net.rs; the default VM's at the
   # provider root, a named VM's in its per-name subdirectory — the path
   # recover's beat C reads), and serves the forwarder and lease tables over
-  # HTTP (docs/spikes/2026-06-21-gvproxy-attachment.md §5). Dumping both at
+  # HTTP on its control socket. Dumping both at
   # each phase shows whether a port forward outlives the VM it pointed into:
   # the KVM lane's default-VM proxy path dials a dead guest after a stop.
   # $1 = the phase label the transcript lines carry.

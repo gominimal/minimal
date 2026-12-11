@@ -650,8 +650,7 @@ impl MacAddr {
 /// Renders the gvproxy `-config` YAML for the given subnet and static leases.
 ///
 /// The subnet, gateway, NAT alias, DNS zone, DHCP static leases and TCP
-/// forwarder bounds are all expressed through a `-config` YAML file (see the
-/// 2026-06-21 spike): gvproxy v0.9.0 also takes the subnet and gateway as CLI
+/// forwarder bounds are all expressed through a `-config` YAML file: gvproxy v0.9.0 also takes the subnet and gateway as CLI
 /// flags, but the rest is YAML-only. gvproxy reads this file only at spawn
 /// time; an `OwnIp` PTask configures its switch address statically rather than
 /// via DHCP, so `dhcpStaticLeases` is a startup-time seed, not a live source.

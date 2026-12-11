@@ -6,7 +6,8 @@
 # Why a source build: the upstream release's unexpose closes a forward's
 # listener and leaves the connections it accepted open, so a withdrawn port
 # keeps serving the connections already through it. The carried patch closes
-# them. See docs/specs/03-spec-networking/architecture.md (gvproxy-source-build).
+# them and reports the count, and no upstream release does. The build vendors
+# its Go modules, so it needs no module proxy.
 #
 # Reproducible on purpose: CGO_ENABLED=0, -mod=vendor, -trimpath,
 # -buildvcs=false and fixed ldflags, so every host builds the same bytes for an
