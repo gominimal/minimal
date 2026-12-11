@@ -2697,21 +2697,26 @@ mod tests {
         assert!(contribution.entry.is_some());
     }
 
-    /// BOX-160: a session entry that sets a run command is refused, as
-    /// `min session start` refuses it, before the request gets a spec.
+    /// BOX-160: a session entry that sets a run command has a terminal, so
+    /// the dashboard starts it as `min session start` does: the stored spec
+    /// runs the command on the terminal.
     #[test]
-    fn dashboard_create_refuses_an_entry_with_a_run_command() {
+    fn dashboard_create_starts_an_entry_with_a_run_command_on_its_terminal() {
         let (result, request, contribution) =
             dashboard_request_for_entry_with("bash = \"make\"\n", NetworkMode::HostNet);
-        let error = result.expect_err("an entry with a run command is refused");
+        result.expect("an entry with a run command on a terminal is created");
+        let spec = request.spec.as_ref().expect("the request carries a spec");
         assert_eq!(
-            format!("{error:#}"),
-            "Cannot start dev. `[sessions.dev]` in minimal.toml sets `bash`, a run command. \
-             The dashboard starts only an entry with no run command. Remove `bash` from \
-             `[sessions.dev]`."
+            spec.pointer("/io/pty_enabled"),
+            Some(&serde_json_lenient::Value::Bool(true)),
+            "{spec}"
         );
-        assert!(request.spec.is_none());
-        assert!(contribution.entry.is_none());
+        assert_eq!(
+            spec.pointer("/execution/exec"),
+            Some(&serde_json_lenient::json!(["/bin/bash", "-c", "make"])),
+            "{spec}"
+        );
+        assert!(contribution.entry.is_some());
     }
 
     /// An entry whose `network.mode` differs from the form's mode is

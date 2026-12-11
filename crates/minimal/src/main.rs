@@ -62,6 +62,14 @@ async fn run() -> ExitCode {
             .skip(1)
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
+        // A usage mistake gets one line of help in place of the parser's
+        // usage block, and the same exit code.
+        if let Some(problem) = minimal::usage_problem(&err, &args) {
+            minimal::human_output::to_stderr(
+                &problem.render(minimal::human_output::Style::for_stderr()),
+            );
+            std::process::exit(i32::from(USAGE_EXIT_CODE));
+        }
         minimal::with_retired_command_hint(err, &args).exit()
     });
     minimal::theme::install();
@@ -164,11 +172,15 @@ async fn run() -> ExitCode {
     // the bound cuts off is in the spool already.
     mlog::otel::shutdown(mlog::otel::CLI_EXIT_FLUSH);
     if let Err(e) = result {
-        return answer_failure(
+        // A reader of stdout that went away (`min type show session |
+        // head -1`) is not an error worth reporting, whatever the command.
+        let quiet_on_closed_pipe = quiet_on_closed_pipe || stdout_reader_gone();
+        return answer_failure_styled(
             &e,
             output_mode,
             quiet_on_closed_pipe,
             minimal::hosts::failed_run_alias_hint(),
+            minimal::human_output::Style::for_stderr(),
             &mut std::io::stderr(),
         );
     }
@@ -196,18 +208,54 @@ fn answer_vm_name(
 /// The exit code of a usage error in the architecture's exit-code table.
 const USAGE_EXIT_CODE: u8 = 2;
 
-/// How a failed run ends: the exit code, and what goes to `stderr`. The run's
-/// stdout is not a parameter, so a failure writes nothing there.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "a closed stderr has no reader left to tell; the exit status is \
-              the failure's answer either way"
-)]
+/// Whether stdout is a pipe whose reader has gone away, so a broken pipe
+/// the run met was most likely its own output's. A daemon socket that
+/// broke leaves stdout open, and that failure is still reported.
+fn stdout_reader_gone() -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd as _;
+    let stdout = std::io::stdout();
+    let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLOUT)];
+    matches!(poll(&mut fds, PollTimeout::ZERO), Ok(n) if n > 0)
+        && fds[0]
+            .revents()
+            .is_some_and(|r| r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP))
+}
+
+/// [`answer_failure_styled`] with plain text, as a pipe gets it.
+#[cfg(test)]
 fn answer_failure(
     e: &anyhow::Error,
     machine_mode: bool,
     quiet_on_closed_pipe: bool,
     alias_hint: Option<&str>,
+    stderr: &mut dyn std::io::Write,
+) -> ExitCode {
+    answer_failure_styled(
+        e,
+        machine_mode,
+        quiet_on_closed_pipe,
+        alias_hint,
+        minimal::human_output::Style::plain(),
+        stderr,
+    )
+}
+
+/// How a failed run ends: the exit code, and what goes to `stderr`. The run's
+/// stdout is not a parameter, so a failure writes nothing there. An error
+/// that [`minimal::human_errors::problem_for`] knows prints its text for a
+/// person, in `style`. Any other prints `error: {e:#}`.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed stderr has no reader left to tell; the exit status is \
+              the failure's answer either way"
+)]
+fn answer_failure_styled(
+    e: &anyhow::Error,
+    machine_mode: bool,
+    quiet_on_closed_pipe: bool,
+    alias_hint: Option<&str>,
+    style: minimal::human_output::Style,
     stderr: &mut dyn std::io::Write,
 ) -> ExitCode {
     // A task's non-zero exit (`min task run`) is a status to relay, not
@@ -255,13 +303,23 @@ fn answer_failure(
         }
         return ExitCode::from(minimal::BoxTimedOut::EXIT_CODE);
     }
-    let _ = writeln!(stderr, "error: {e:#}");
+    let problem = minimal::human_errors::problem_for(e);
+    match &problem {
+        Some(problem) => {
+            let _ = write!(stderr, "{}", problem.render(style));
+        }
+        None => {
+            let _ = writeln!(stderr, "error: {e:#}");
+        }
+    }
     // CFW-004, CFW-007: a client file that was not saved before the command
     // failed still gets its path, its cause and the lines to change.
     minimal::client_file::flush_deferred_into(stderr);
     // BCLI-013: a wait that its `--timeout` ended gives the next step on
-    // its own line, as the machine-mode object gives it in `hint`.
-    if let Some(timed_out) = e.downcast_ref::<minimal::BoxTimedOut>()
+    // its own line, as the machine-mode object gives it in `hint`. The
+    // person's text carries its next steps already.
+    if problem.is_none()
+        && let Some(timed_out) = e.downcast_ref::<minimal::BoxTimedOut>()
         && !timed_out.hint().is_empty()
     {
         let _ = writeln!(stderr, "{}", timed_out.hint());
@@ -645,6 +703,17 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             refused.hint.clone(),
         ));
     }
+    // N137 (Karl, #4006): `min host show -o json` of a name no local host
+    // has is `not_found`, the kind its exit code 4 stands for.
+    if e.downcast_ref::<minimal::hosts::LocalHostNotFound>()
+        .is_some()
+    {
+        return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
+            "not_found",
+            format!("{e:#}"),
+            "run `min host list` to see the local hosts".to_string(),
+        ));
+    }
     // BCLI-020: `min type show` of a name that is no type is `not_found`.
     if e.downcast_ref::<minimal::BoxTypeNotFound>().is_some() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
@@ -677,6 +746,18 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             refused.code(),
             format!("{e:#}"),
             refused.hint().to_string(),
+        ));
+    }
+    // N4 (Karl, #4006): `min box show --network -o yaml` names the formats
+    // `--network` takes. The schema has no code for a usage error, so the
+    // code stays `unspecified`.
+    if let Some(refused) = e.downcast_ref::<minimal::NetworkFlagRefusal>()
+        && refused.message == minimal::BOX_SHOW_NETWORK_YAML
+    {
+        return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
+            "unspecified",
+            format!("{e:#}"),
+            minimal::BOX_SHOW_NETWORK_YAML_HINT.to_string(),
         ));
     }
     if e.downcast_ref::<minimal::OutputWriteError>().is_some() {
@@ -841,6 +922,11 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         // `min/v1/error` object.
         Some(minimal::Command::Host(minimal::HostArgs {
             command: minimal::HostCommand::Show(args),
+        })) => args.output.is_some(),
+        // gominimal/minimal#4006: a `min host list -o json` failure is one
+        // `min/v1/error` object.
+        Some(minimal::Command::Host(minimal::HostArgs {
+            command: minimal::HostCommand::List(args),
         })) => args.output.is_some(),
         // `min ls --json` and `min ls -o json` write `min box list --all -o
         // json`'s array, so a failure is its error object too.
@@ -1637,6 +1723,7 @@ mod tests {
                     target: target.clone(),
                     state: "stopped".to_string(),
                     resumable: true,
+                    finished: None,
                 },
                 2,
             ),
@@ -1717,11 +1804,13 @@ mod tests {
                 ExitCode::from(124)
             );
             let text = String::from_utf8(stderr).unwrap();
-            let hint = match timed_out.hint() {
-                "" => String::new(),
-                hint => format!("{hint}\n"),
+            // A wait that ran out prints the person's text, which names the
+            // box by its name (#4006). A box its timeout ended keeps its line.
+            let want = match timed_out.problem() {
+                Some(problem) => problem.render(minimal::human_output::Style::plain()),
+                None => format!("error: {timed_out}\n"),
             };
-            assert_eq!(text, format!("error: {timed_out}\n{hint}"));
+            assert_eq!(text, want);
         }
 
         // `min task run` and `min box run`: a box that its timeout ended
@@ -2047,6 +2136,7 @@ mod tests {
     fn project_file_not_found_exits_4() {
         let e = anyhow::Error::new(minimal::task::ProjectFileNotFound {
             message: "refused".to_owned(),
+            dir: "/home/dev/notes".into(),
         })
         .context("running the task");
         assert_eq!(failure_exit_code(&e), 4);
@@ -2058,6 +2148,7 @@ mod tests {
     fn task_not_found_exits_4() {
         let e = anyhow::Error::new(minimal::task::TaskNotFound {
             message: "refused".to_owned(),
+            unknown: None,
         })
         .context("running the task");
         assert_eq!(failure_exit_code(&e), 4);
@@ -2085,6 +2176,44 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 4);
     }
 
+    /// N137 (Karl, #4006): `min host show -o json` of a name no local host
+    /// has answers the `not_found` object, and still exits 4. The bytes are
+    /// pinned in a fixture of their own: this one change to machine output
+    /// is deliberate.
+    #[test]
+    fn json_output_fixture_host_show_not_found() {
+        let hosts = Vec::new();
+        let e = minimal::hosts::named_host_for_tests(&hosts, "nope").expect_err("no host");
+        let mut object = Vec::new();
+        assert_eq!(
+            answer_failure(&e, true, false, None, &mut object),
+            ExitCode::from(4)
+        );
+        assert!(
+            String::from_utf8_lossy(&object).contains(r#""code":"not_found""#),
+            "{}",
+            String::from_utf8_lossy(&object)
+        );
+        minimal::output::json_fixtures::assert_fixture("host-show-not-found.jsonl", &object);
+    }
+
+    /// N4 (Karl, #4006): `min box show --network -o yaml` answers an error
+    /// object whose hint names the formats `--network` takes, and exits 2.
+    /// The bytes are pinned in a fixture written by hand: this change to
+    /// machine output is deliberate.
+    #[test]
+    fn json_output_fixture_box_show_network_yaml() {
+        let e = anyhow::Error::new(minimal::NetworkFlagRefusal {
+            message: minimal::BOX_SHOW_NETWORK_YAML.to_owned(),
+        });
+        let mut object = Vec::new();
+        assert_eq!(
+            answer_failure(&e, true, false, None, &mut object),
+            ExitCode::from(2)
+        );
+        minimal::output::json_fixtures::assert_fixture("box-show-network-yaml.jsonl", &object);
+    }
+
     /// BCLI-078: `min task run` with a `minimal.toml` that does not load
     /// ends with exit 3, through context, and prints the task text.
     #[test]
@@ -2098,9 +2227,15 @@ mod tests {
         let code = answer_failure(&e, false, false, None, &mut stderr);
         let printed = String::from_utf8(stderr).unwrap();
         assert_eq!(code, ExitCode::from(3), "{printed}");
+        // #4006: the person's text opens with the file. The `-o json`
+        // message keeps the task text.
         assert!(
-            printed.contains("found a broken minimal.toml while resolving tasks: "),
+            printed.starts_with("error: minimal.toml: the `harness` key"),
             "{printed}"
+        );
+        assert!(
+            format!("{e:#}").contains("found a broken minimal.toml while resolving tasks: "),
+            "{e:#}"
         );
         assert!(!printed.contains("Cannot start the box"), "{printed}");
     }
@@ -2118,13 +2253,12 @@ mod tests {
         let code = answer_failure(&e, false, false, None, &mut stderr);
         let printed = String::from_utf8(stderr).unwrap();
         assert_eq!(code, ExitCode::from(3), "{printed}");
+        // #4006: the file first, and no "does not load".
         assert!(
-            printed.contains(
-                "Cannot start the box: the project's minimal.toml does not load: \
-                 invalid TOML: TOML parse error"
-            ),
+            printed.starts_with("error: minimal.toml: invalid TOML: TOML parse error"),
             "{printed}"
         );
+        assert!(!printed.contains("does not load"), "{printed}");
         assert_eq!(printed.matches("TOML parse error").count(), 1, "{printed}");
         assert_eq!(printed.matches("invalid TOML").count(), 1, "{printed}");
         assert_eq!(printed.matches("[boxes.dev").count(), 1, "{printed}");
@@ -2179,6 +2313,7 @@ mod tests {
             name: "my.var".to_owned(),
             table: table.map(str::to_owned),
             file: file.to_owned(),
+            key: "env_vars",
             in_project_file: false,
         };
         type Make = Box<dyn Fn() -> mfile::Error>;
@@ -2284,10 +2419,12 @@ mod tests {
             let _ = answer_failure(&e, false, false, None, &mut stderr);
             String::from_utf8(stderr).unwrap()
         };
+        // #4006: a refusal in minimal.toml names the file once, first.
         let project = printed("minimal.toml", true);
-        assert!(
-            project.contains("Cannot start the box: the project's minimal.toml does not load: "),
-            "{project}"
+        assert_eq!(
+            project,
+            "error: minimal.toml sets `vars` at its top level. This key is no longer read. \
+             Move its variables to an `[env_vars]` table in that file.\n"
         );
         let loadout = printed("the loadout file /tmp/l.toml", false);
         assert!(
@@ -2311,12 +2448,19 @@ mod tests {
         let code = answer_failure(&e, false, false, None, &mut stderr);
         let printed = String::from_utf8(stderr).unwrap();
         assert_eq!(code, ExitCode::from(3), "{printed}");
+        // #4006: the person's text opens with the file, and does not say
+        // that it does not load. The `-o json` message keeps the `Display`.
         assert!(
-            printed.contains(
+            printed.starts_with("error: minimal.toml: invalid TOML: TOML parse error"),
+            "{printed}"
+        );
+        assert!(!printed.contains("does not load"), "{printed}");
+        assert!(
+            e.to_string().starts_with(
                 "Cannot show the spec: the project's minimal.toml does not load: \
                  invalid TOML: TOML parse error"
             ),
-            "{printed}"
+            "{e}"
         );
         assert!(!printed.contains("Cannot start the box"), "{printed}");
         assert_eq!(printed.matches("TOML parse error").count(), 1, "{printed}");
@@ -2476,5 +2620,245 @@ mod tests {
         assert!(text.starts_with("error: --vm: "), "{text}");
         let cli = minimal::Cli::try_parse_from(["min", "version"]).unwrap();
         assert_eq!(answer_vm_name(&cli.global_args, &mut Vec::new()), None);
+    }
+
+    /// The refusals whose text for a person #4006 rewrote, each with its
+    /// exit code. Their `Display`, and so the `-o json` object, is the one
+    /// they had before.
+    fn reworded_refusals() -> Vec<(anyhow::Error, u8)> {
+        let id = "0190a3c4-0000-7000-8000-000000000000";
+        vec![
+            (
+                anyhow::Error::new(minimal::task::TaskNotFound {
+                    message: "unknown task 'c'; declared tasks: a, job".into(),
+                    unknown: Some(minimal::task::UnknownTask {
+                        task: "c".into(),
+                        declared: vec!["a".into(), "job".into()],
+                        command: "min task run",
+                    }),
+                }),
+                4,
+            ),
+            (
+                anyhow::Error::new(minimal::StartEntryRefusal::Unknown {
+                    verb: minimal::StartVerb::Box,
+                    entry: "nope".into(),
+                    entries: vec!["web".into(), "default".into()],
+                }),
+                4,
+            ),
+            (
+                anyhow::Error::new(minimal::task::ProjectFileNotFound {
+                    message: "no minimal.toml found at /home/dev/notes (or any parent \
+                              directory); run `min init` to create one"
+                        .into(),
+                    dir: "/home/dev/notes".into(),
+                }),
+                4,
+            ),
+            (
+                anyhow::Error::new(minimal::human_errors::NoProjectFile {
+                    message: "No minimal.toml found in /home/dev/notes or its parent \
+                              directories."
+                        .into(),
+                    dir: "/home/dev/notes".into(),
+                }),
+                1,
+            ),
+            (
+                anyhow::Error::new(minimal::ProjectFileInvalid {
+                    error: mfile::Error::HarnessTable(None),
+                }),
+                3,
+            ),
+            (
+                anyhow::Error::new(minimal::BoxTimedOut::waited(Some("web"), id, "5s")),
+                124,
+            ),
+            (
+                anyhow::Error::new(minimal::BoxAddressRefusal::OfOtherType {
+                    address: "check".into(),
+                    wanted: "session".into(),
+                    found: "task".into(),
+                    verb: "session logs",
+                }),
+                4,
+            ),
+        ]
+    }
+
+    /// gominimal/minimal#4006: the `-o json` error object of each refusal
+    /// whose text for a person changed, byte for byte. A machine-mode run
+    /// keeps the object it had.
+    #[test]
+    fn json_output_fixture_reworded_errors() {
+        const FIXTURE: &str = "errors-reworded.jsonl";
+        let mut objects = Vec::new();
+        for (e, code) in reworded_refusals() {
+            assert_eq!(
+                answer_failure(&e, true, false, None, &mut objects),
+                ExitCode::from(code),
+                "{e:#}"
+            );
+        }
+        // The library's check: the variable writes a missing fixture only,
+        // and a fixture that exists is always compared.
+        minimal::output::json_fixtures::assert_fixture(FIXTURE, &objects);
+        // A typed verb that found a box of another type answers with the
+        // object of a box that is not there, as it did.
+        let not_found = |e: minimal::BoxAddressRefusal| {
+            let mut object = Vec::new();
+            let _ = answer_failure(&anyhow::Error::new(e), true, false, None, &mut object);
+            object
+        };
+        assert_eq!(
+            not_found(minimal::BoxAddressRefusal::OfOtherType {
+                address: "check".into(),
+                wanted: "session".into(),
+                found: "task".into(),
+                verb: "session logs",
+            }),
+            not_found(minimal::BoxAddressRefusal::NotFound {
+                address: "check".into()
+            }),
+        );
+    }
+
+    /// gominimal/minimal#4006: the same refusals, as a person reads them:
+    /// `error:` and one sentence, then at most two next steps, with the
+    /// box named by its name and the file named first.
+    #[test]
+    fn reworded_errors_print_one_shape_for_a_person() {
+        let notes = format!(
+            "error: No minimal.toml in {} or any folder above it.\n  → min init    create one here\n",
+            minimal::human_output::shown_path(std::path::Path::new("/home/dev/notes"))
+        );
+        let texts: Vec<String> = reworded_refusals()
+            .into_iter()
+            .map(|(e, code)| {
+                let mut stderr = Vec::new();
+                assert_eq!(
+                    answer_failure(&e, false, false, None, &mut stderr),
+                    ExitCode::from(code)
+                );
+                String::from_utf8(stderr).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "error: minimal.toml has no task named c.\n  Tasks: a, job\n",
+                "error: minimal.toml has no entry named nope.\n  Entries: web, default\n",
+                &notes,
+                &notes,
+                &format!(
+                    "error: minimal.toml: {}\n",
+                    mfile::Error::HarnessTable(None)
+                ),
+                "error: web is still running after 5s.\n\
+                 \x20 → min box wait web    keep waiting\n\
+                 \x20 → min box stop web    stop it\n",
+                "error: check is a task box, and min session logs works only on session boxes.\n\
+                 \x20 → min box logs check    works on a box of every type\n",
+            ]
+        );
+        for text in &texts {
+            assert!(!text.contains("does not load"), "{text}");
+            assert!(!text.contains("0190a3c4"), "names, not ids: {text}");
+        }
+    }
+
+    /// gominimal/minimal#4006: a usage mistake prints one `error:` line
+    /// and a next step, in place of the parser's usage block, and ends
+    /// with exit 2 as the parser's refusal does.
+    #[test]
+    fn usage_mistakes_get_a_line_of_help() {
+        let problem = |argv: &[&str]| {
+            let err = minimal::Cli::try_parse_from(argv)
+                .map(|_| ())
+                .expect_err("the parser refuses it");
+            assert_eq!(err.exit_code(), i32::from(USAGE_EXIT_CODE), "{argv:?}");
+            let args: Vec<String> = argv[1..].iter().map(|a| (*a).to_owned()).collect();
+            minimal::usage_problem(&err, &args)
+                .map(|p| p.render(minimal::human_output::Style::plain()))
+        };
+        assert_eq!(
+            problem(&["min", "qqqq"]).as_deref(),
+            Some("error: No command qqqq.\n  → min --help    list the commands\n")
+        );
+        assert_eq!(
+            problem(&["min", "bogus"]).as_deref(),
+            Some(
+                "error: No command bogus. Did you mean box?\n  → min --help    list the commands\n"
+            )
+        );
+        assert_eq!(
+            problem(&["min", "boxs"]).as_deref(),
+            Some(
+                "error: No command boxs. Did you mean box?\n  → min --help    list the commands\n"
+            )
+        );
+        assert_eq!(
+            problem(&["min", "box", "qqqq"]).as_deref(),
+            Some("error: min box has no command qqqq.\n  → min box --help    list the commands\n")
+        );
+        assert_eq!(
+            problem(&["min", "box", "rm", "a", "b"]).as_deref(),
+            Some(
+                "error: min box rm got one argument too many: b.\n\
+                 \x20 → min box rm --help    show what it takes\n"
+            )
+        );
+        assert_eq!(
+            problem(&["min", "session", "start", "--path", "../api", "web"]).as_deref(),
+            Some(
+                "error: min session start has no --path option. -C before the command names \
+                 the project folder.\n\
+                 \x20 → min -C ../api session start web    run it in the project in that folder\n"
+            )
+        );
+        assert_eq!(
+            problem(&["min", "box", "exec", "web", "ls", "-la"]).as_deref(),
+            Some("error: Put -- before the command:\n    min box exec web -- ls -la\n")
+        );
+        // #4006 review: a step is a command to paste. A folder with a space
+        // stays one argument, and the `--` goes before the refused command
+        // word, not before the box of the same name.
+        assert_eq!(
+            problem(&[
+                "min",
+                "session",
+                "start",
+                "--path",
+                "/tmp/my project",
+                "web"
+            ])
+            .as_deref(),
+            Some(
+                "error: min session start has no --path option. -C before the command names \
+                 the project folder.\n\
+                 \x20 → min -C '/tmp/my project' session start web    run it in the project in \
+                 that folder\n"
+            )
+        );
+        assert_eq!(
+            problem(&["min", "box", "exec", "web", "-t", "web"]).as_deref(),
+            Some("error: Put -- before the command:\n    min box exec web -t -- web\n")
+        );
+        assert_eq!(
+            problem(&["min", "-C", "box", "box", "exec", "web", "box"]).as_deref(),
+            Some("error: Put -- before the command:\n    min -C box box exec web -- box\n")
+        );
+        let conflict = problem(&["min", "box", "exec", "web", "-t", "--detach", "--", "ls"])
+            .expect("a conflict has a line of help");
+        assert!(
+            conflict.starts_with("error: --detach and --tty cannot be used together.\n")
+                || conflict.starts_with("error: --tty and --detach cannot be used together.\n"),
+            "{conflict}"
+        );
+        assert!(conflict.contains("→ min box exec --help"), "{conflict}");
+        // A retired spelling keeps the parser's text, with its tip.
+        assert_eq!(problem(&["min", "ssh-forward"]), None);
+        assert_eq!(problem(&["min", "task", "run", "--path", "x", "t"]), None);
     }
 }

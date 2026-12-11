@@ -331,22 +331,31 @@ pub fn record_box_id(id: &str) {
 /// to write the file. The variable writes a missing file only. A file that
 /// exists is never rewritten by a test run: changing one is a schema change,
 /// made by hand and reviewed on its own.
-#[cfg(test)]
-pub(crate) mod json_fixtures {
+///
+/// It is public, and hidden, so the `min` binary's own tests use the same
+/// check.
+#[doc(hidden)]
+pub mod json_fixtures {
     use std::path::PathBuf;
 
     /// The variable that writes a missing fixture instead of failing. It
     /// never rewrites a fixture that exists.
-    pub(crate) const BLESS_VAR: &str = "MIN_BLESS_JSON_FIXTURES";
+    pub const BLESS_VAR: &str = "MIN_BLESS_JSON_FIXTURES";
 
-    fn path(name: &str) -> PathBuf {
+    /// The path of the fixture `name`.
+    #[must_use]
+    pub fn path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/json")
             .join(name)
     }
 
     /// Assert that `actual` is byte-identical to the fixture `name`.
-    pub(crate) fn assert_fixture(name: &str, actual: &[u8]) {
+    ///
+    /// # Panics
+    ///
+    /// When it is not, or the fixture is missing and the variable is unset.
+    pub fn assert_fixture(name: &str, actual: &[u8]) {
         let bless = std::env::var_os(BLESS_VAR).is_some_and(|v| !v.is_empty());
         if let Err(e) = check_fixture(&path(name), actual, bless) {
             panic!("{e}");
@@ -355,11 +364,11 @@ pub(crate) mod json_fixtures {
 
     /// Compare `actual` with the file at `path`. With `bless`, a missing file
     /// is written; a file that exists is still compared, never rewritten.
-    pub(crate) fn check_fixture(
-        path: &std::path::Path,
-        actual: &[u8],
-        bless: bool,
-    ) -> Result<(), String> {
+    ///
+    /// # Errors
+    ///
+    /// The difference, or why the file could not be read or written.
+    pub fn check_fixture(path: &std::path::Path, actual: &[u8], bless: bool) -> Result<(), String> {
         if bless && !path.exists() {
             std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
             return std::fs::write(path, actual).map_err(|e| e.to_string());
@@ -383,6 +392,7 @@ pub(crate) mod json_fixtures {
         ))
     }
 
+    #[cfg(test)]
     #[test]
     fn json_fixture_bless_writes_only_a_missing_file() {
         let dir = tempfile::tempdir().unwrap();

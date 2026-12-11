@@ -1189,6 +1189,7 @@ mod tests {
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let out = resolve_active_loadouts(LoadoutSelection::None, &cfg, &global)
             .expect("None → Ok(empty), no I/O");
@@ -1212,6 +1213,7 @@ mod tests {
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let selection = LoadoutSelection::Cli(vec!["missing".to_string()]);
         let err = resolve_active_loadouts(selection, &cfg, &global)
@@ -1246,6 +1248,7 @@ mod tests {
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let selection = LoadoutSelection::Cli(vec!["broken".to_string()]);
         let err = resolve_active_loadouts(selection, &cfg, &global)
@@ -1287,6 +1290,7 @@ mod tests {
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         // The dot forms carry no separator, so they need their own
         // refusal: under the directory layout `..` would resolve
@@ -1557,6 +1561,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global)
             .expect("no default loadout resolves");
@@ -1584,6 +1589,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global)
             .expect("user default resolves");
@@ -1616,6 +1622,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let out = resolve_active_loadouts(
             LoadoutSelection::Cli(vec!["dev".to_string()]),
@@ -1653,6 +1660,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let err = resolve_active_loadouts(
             LoadoutSelection::Cli(vec!["dev".to_string()]),
@@ -1685,6 +1693,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let out = resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global)
             .expect("user default resolves");
@@ -1710,6 +1719,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         assert!(
             resolve_active_loadouts(LoadoutSelection::Defaults, &cfg, &global).is_err(),
@@ -1742,6 +1752,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
 
         let none = resolve_active_loadouts(LoadoutSelection::None, &cfg, &global).unwrap();
@@ -1780,6 +1791,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         let out = resolve_active_loadouts(LoadoutSelection::None, &cfg, &global)
             .expect("a relative --config-dir must still resolve");
@@ -1811,6 +1823,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         assert!(cmd_loadout_list(args, &global).is_err());
     }
@@ -1840,6 +1853,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         assert!(cmd_loadout_list(args, &global).is_err());
     }
@@ -1878,6 +1892,7 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         };
         assert!(cmd_loadout_list(args, &global).is_ok());
     }

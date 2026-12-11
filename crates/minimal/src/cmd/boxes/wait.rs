@@ -24,6 +24,22 @@ pub struct BoxTimedOut {
     /// The command already printed this fact on stderr, so a human-mode
     /// run prints no `error:` line for it.
     printed: bool,
+    /// The person's text of a wait that ran out
+    /// ([`crate::human_errors`]): the box by its name, never by its id,
+    /// when its record holds one.
+    problem: Option<Box<crate::human_output::Problem>>,
+    /// What the person's text of a wait that ran out is made of: the
+    /// box's name, its id, the exec and the time waited.
+    parts: Option<Box<WaitParts>>,
+}
+
+/// What [`wait_problem`] makes the person's text of a wait from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaitParts {
+    name: Option<String>,
+    id: String,
+    exec_id: Option<String>,
+    after: String,
 }
 
 impl BoxTimedOut {
@@ -39,6 +55,8 @@ impl BoxTimedOut {
             message: format!("{target} ran for longer than its timeout and was stopped."),
             hint: String::new(),
             printed: false,
+            problem: None,
+            parts: None,
         }
     }
 
@@ -55,6 +73,13 @@ impl BoxTimedOut {
                 "Run `min box wait {id}` to wait again, or `min box stop {id}` to stop it."
             ),
             printed: false,
+            problem: Some(Box::new(wait_problem(name, id, None, after, true))),
+            parts: Some(Box::new(WaitParts {
+                name: name.map(str::to_owned),
+                id: id.to_owned(),
+                exec_id: None,
+                after: after.to_owned(),
+            })),
         }
     }
 
@@ -75,7 +100,31 @@ impl BoxTimedOut {
                  or `min box stop {id} --exec {exec_id}` to stop it."
             ),
             printed: false,
+            problem: Some(Box::new(wait_problem(name, id, Some(exec_id), after, true))),
+            parts: Some(Box::new(WaitParts {
+                name: name.map(str::to_owned),
+                id: id.to_owned(),
+                exec_id: Some(exec_id.to_owned()),
+                after: after.to_owned(),
+            })),
         }
+    }
+
+    /// The same wait, whose next steps name the box by its id: its name is
+    /// ambiguous across the local hosts, so `min box wait <name>` would be
+    /// refused (Karl, #4006). The sentence still names the box.
+    #[must_use]
+    pub fn steps_by_id(mut self) -> Self {
+        if let Some(parts) = &self.parts {
+            self.problem = Some(Box::new(wait_problem(
+                parts.name.as_deref(),
+                &parts.id,
+                parts.exec_id.as_deref(),
+                &parts.after,
+                false,
+            )));
+        }
+        self
     }
 
     /// The `code` of the machine-mode error object: `timeout` for a box
@@ -101,6 +150,12 @@ impl BoxTimedOut {
         self.printed
     }
 
+    /// The person's text of a wait that ran out, `None` for a box that
+    /// its own timeout ended ([`crate::human_errors`]).
+    pub fn problem(&self) -> Option<crate::human_output::Problem> {
+        self.problem.as_deref().cloned()
+    }
+
     /// The hint of the machine-mode error object.
     #[must_use]
     pub fn hint(&self) -> &str {
@@ -123,6 +178,57 @@ fn box_label(name: Option<&str>, id: &str) -> String {
         Some(name) if !name.is_empty() => format!("{name} ({id})"),
         _ => id.to_owned(),
     }
+}
+
+/// The person's text of a wait that stopped after `after`: the box by its
+/// name when its record holds one, else by its id, and the commands that
+/// wait again and stop it. The commands name the box as the sentence does
+/// when `steps_by_name`, else by its id.
+fn wait_problem(
+    name: Option<&str>,
+    id: &str,
+    exec_id: Option<&str>,
+    after: &str,
+    steps_by_name: bool,
+) -> crate::human_output::Problem {
+    let address = match name {
+        Some(name) if !name.is_empty() => crate::human_errors::printable(name),
+        _ => id.to_owned(),
+    };
+    let step = if steps_by_name {
+        address.clone()
+    } else {
+        id.to_owned()
+    };
+    let (what, exec) = match exec_id {
+        Some(exec_id) => (
+            format!("exec {exec_id} in {address}"),
+            format!(" --exec {exec_id}"),
+        ),
+        None => (address.clone(), String::new()),
+    };
+    crate::human_output::Problem::new(format!("{what} is still running after {after}."))
+        .then(format!("min box wait {step}{exec}"), "keep waiting")
+        .then(format!("min box stop {step}{exec}"), "stop it")
+}
+
+/// Whether `name` addresses the box `id` and no other on the local
+/// `hosts`, by the lookup every `min box` verb makes: a name that boxes on
+/// two hosts have is ambiguous. A lookup that fails, or does not answer
+/// inside [`NAME_LOOKUP_LIMIT`], counts as ambiguous, so the steps fall
+/// back to the id.
+pub(crate) async fn name_addresses_only(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    name: Option<&str>,
+    id: boxes::SessionId,
+) -> bool {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return true;
+    };
+    matches!(
+        tokio::time::timeout(NAME_LOOKUP_LIMIT, resolve_box_on_hosts(hosts, name, "box wait")).await,
+        Ok(Ok(resolved)) if resolved.box_id == id
+    )
 }
 
 /// How long the lookup of a box's name can take after a wait ran out. The
@@ -281,7 +387,7 @@ pub(crate) async fn box_ends(client: &mut client::Client, id: boxes::SessionId) 
     let mut lines = match client.read_box_events(id, false).await {
         Ok(lines) => lines,
         Err(e) => {
-            tracing::warn!(box_id = %id, "box ends: open the events read: {e:#}");
+            tracing::info!(box_id = %id, "box ends: open the events read: {e:#}");
             return None;
         }
     };
@@ -290,11 +396,11 @@ pub(crate) async fn box_ends(client: &mut client::Client, id: boxes::SessionId) 
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => {
-                tracing::warn!(box_id = %id, "box ends: the events read ended early");
+                tracing::info!(box_id = %id, "box ends: the events read ended early");
                 return None;
             }
             Err(e) => {
-                tracing::warn!(box_id = %id, "box ends: read the events: {e:#}");
+                tracing::info!(box_id = %id, "box ends: read the events: {e:#}");
                 return None;
             }
         };
@@ -307,11 +413,11 @@ pub(crate) async fn box_ends(client: &mut client::Client, id: boxes::SessionId) 
             }
             Ok(ReadEventsUpdate::Done) => return Some(ends),
             Ok(other) => {
-                tracing::warn!(box_id = %id, "box ends: the events read stopped: {other:?}");
+                tracing::info!(box_id = %id, "box ends: the events read stopped: {other:?}");
                 return None;
             }
             Err(e) => {
-                tracing::warn!(box_id = %id, "box ends: an events line did not parse: {e}");
+                tracing::info!(box_id = %id, "box ends: an events line did not parse: {e}");
                 return None;
             }
         }
@@ -468,12 +574,16 @@ pub(crate) async fn box_wait_all_on_hosts(
             let now = tokio::time::Instant::now();
             if now >= at {
                 tracing::info!(verb = "box wait", box_id = %id, outcome = "wait timeout");
-                return Err(BoxTimedOut::waited(
-                    name.as_deref(),
-                    &id.to_string(),
-                    &wait_label(after),
-                )
-                .into());
+                let timed_out =
+                    BoxTimedOut::waited(name.as_deref(), &id.to_string(), &wait_label(after));
+                return Err(
+                    if name_addresses_only(hosts.clone(), name.as_deref(), id).await {
+                        timed_out
+                    } else {
+                        timed_out.steps_by_id()
+                    }
+                    .into(),
+                );
             }
             pause = pause.min(at - now);
         }
@@ -526,7 +636,7 @@ where
     let mut box_id = None;
     let result = async {
         let exec_id = exec_id_arg(target, exec_text)?;
-        let resolved = resolve_box_on_hosts(hosts, target, VERB).await?;
+        let resolved = resolve_box_on_hosts(hosts.clone(), target, VERB).await?;
         box_id = Some(resolved.box_id);
         crate::output::record_box_id(&resolved.box_id.to_string());
         let mut channels = exec_channels_of(&resolved, target).await?;
@@ -535,21 +645,55 @@ where
             None => waited.await,
             Some(after) => match tokio::time::timeout(after, waited).await {
                 Ok(waited) => waited,
-                Err(_) => Err(BoxTimedOut::waited_exec(
-                    box_name_on(&resolved.host, resolved.box_id)
-                        .await
-                        .as_deref(),
-                    &resolved.box_id.to_string(),
-                    exec_id.as_str(),
-                    &wait_label(after),
-                )
-                .into()),
+                Err(_) => {
+                    let name = box_name_on(&resolved.host, resolved.box_id).await;
+                    let timed_out = BoxTimedOut::waited_exec(
+                        name.as_deref(),
+                        &resolved.box_id.to_string(),
+                        exec_id.as_str(),
+                        &wait_label(after),
+                    );
+                    Err(
+                        if name_addresses_only(hosts, name.as_deref(), resolved.box_id).await {
+                            timed_out
+                        } else {
+                            timed_out.steps_by_id()
+                        }
+                        .into(),
+                    )
+                }
             },
         }
     }
     .await;
     record_exec_id_outcome(VERB, box_id, exec_text, &result);
     result
+}
+
+/// The result line of a text `min box wait` on a terminal for the box
+/// `one`, which the person named `target`: how the box ended, by its
+/// name, marked by the wait's exit code. `None` for a box that its own
+/// timeout ended: the error that ends the command says so.
+pub(crate) fn wait_result_line(
+    style: crate::human_output::Style,
+    one: &BoxWaited,
+    target: &str,
+) -> Option<String> {
+    let code = *one.ended.as_ref().ok()?;
+    let record = &one.record;
+    let name = crate::human_errors::printable(record.name.as_deref().unwrap_or(target));
+    let words = match (record.state.as_str(), record.exit_code, record.signal) {
+        ("stopped", _, _) => format!("{name} was stopped"),
+        (_, Some(exit), _) => format!("{name} exited (code {exit})"),
+        (_, None, Some(signal)) => format!("{name} ended (signal {signal})"),
+        _ => format!("{name} ended"),
+    };
+    let status = if code == 0 {
+        crate::human_output::Status::Success
+    } else {
+        crate::human_output::Status::Failure
+    };
+    Some(style.status_line(status, &words))
 }
 
 /// `min box wait <box> [--timeout <d>] [--exec <id>]`: waits until the box,
@@ -578,6 +722,19 @@ pub async fn cmd_box_wait(global: &GlobalArgs, args: BoxWaitArgs) -> Result<(), 
             // before the command exits with its code.
             write_wait_output(&mut std::io::stdout().lock(), args.output, &waited)
                 .context(OutputWriteError)?;
+            // A text run on a terminal says how the box ended (rule 1). Piped,
+            // the exit code says it, and nothing prints (#4006).
+            if args.output.is_none() && std::io::stderr().is_terminal() {
+                for one in &waited {
+                    if let Some(line) = wait_result_line(
+                        crate::human_output::Style::for_stderr(),
+                        one,
+                        &args.target,
+                    ) {
+                        crate::human_output::to_stderr(&format!("{line}\n"));
+                    }
+                }
+            }
             let one = waited.into_iter().next().expect("one box for one target");
             tracing::debug!(verb = "box wait", box_id = %one.box_id, "the wait ended");
             one.ended?

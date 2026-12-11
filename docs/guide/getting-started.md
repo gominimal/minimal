@@ -25,7 +25,7 @@ You need two things:
 ## Install Minimal
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable/docs | sh
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/preview/docs | sh
 ```
 
 The installer puts `min` on your PATH. Run `min --version` in a new shell to
@@ -77,7 +77,8 @@ directory on stderr and exits 0. Use `min session start --detach` to start a
 box without attaching.
 
 The first time a box holds your GitHub sign-in in this project, `min` asks
-you to approve it. Choose `Yes, and remember`. `min` writes the answer to
+you to approve it. Choose
+`Yes, for every box in <project>`. `min` writes the answer to
 your user policy file and does not ask again in this project.
 [Secrets and services](../how-to/secrets-and-services.md#approve-a-credential-for-a-project)
 explains the other choices.

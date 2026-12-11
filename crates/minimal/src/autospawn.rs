@@ -79,10 +79,20 @@ fn boot_failure_error(stderr: &str) -> io::Error {
             stderr.trim()
         ));
     }
+    // The VM host daemon's own `Error:` label: `min` prints one `error:`.
+    let detail = stderr.trim();
+    let detail = detail.strip_prefix("Error: ").unwrap_or(detail);
+    let stop = if detail.ends_with('.') { "" } else { "." };
+    // A host without usable KVM fails the same way on every retry, and the
+    // text names its own fix, so no retry advice follows it.
+    if detail.contains("/dev/kvm") {
+        return io::Error::other(format!(
+            "the Minimal VM (minvmd) failed to start: {detail}{stop}"
+        ));
+    }
     io::Error::other(format!(
-        "the Minimal VM (minvmd) failed to start: {}. Re-run your command to retry; \
-         if it keeps failing, run `min bug` to collect a diagnostic bundle.",
-        stderr.trim()
+        "the Minimal VM (minvmd) failed to start: {detail}{stop} Re-run your command to \
+         retry; if it keeps failing, run `min bug` to collect a diagnostic bundle."
     ))
 }
 
@@ -680,6 +690,28 @@ mod tests {
         );
         assert!(!msg.contains("Re-run your command to retry"), "{msg}");
         assert!(msg.contains("min bug"), "{msg}");
+    }
+
+    /// A host without KVM: one period after the VM's text, which ends in
+    /// one, and no retry advice, which cannot help.
+    #[test]
+    fn boot_failure_without_kvm_has_one_period_and_no_retry() {
+        let stderr = "Error: /dev/kvm not found: the KVM kernel module is not loaded or the \
+                      host has no hardware virtualization. Load it (`modprobe kvm` plus \
+                      `kvm_intel`/`kvm_amd`) or run on a KVM-capable host.\n";
+        let msg = boot_failure_error(stderr).to_string();
+        assert!(msg.ends_with("run on a KVM-capable host."), "{msg}");
+        assert!(!msg.contains(".."), "{msg}");
+        assert!(!msg.contains("Re-run your command"), "{msg}");
+        assert!(!msg.contains("Error:"), "one error label: {msg}");
+        // Another failure keeps the retry advice, after one period.
+        let msg = boot_failure_error("the VM did not answer.\n").to_string();
+        assert_eq!(
+            msg,
+            "the Minimal VM (minvmd) failed to start: the VM did not answer. Re-run your \
+             command to retry; if it keeps failing, run `min bug` to collect a diagnostic \
+             bundle."
+        );
     }
 
     /// The state dir a `--minimal-dir` override resolves to.

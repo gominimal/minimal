@@ -699,7 +699,15 @@ where
             let _ = writeln!(err, "{}", git_dir_left_out_line(path, entry));
         }
         match &reason {
-            None => outcome.copied = true,
+            None => {
+                outcome.copied = true;
+                // Rule 1: a copy says what it did (#4006).
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a line that stderr cannot take has nowhere else to go, as for the other lines here"
+                )]
+                let _ = writeln!(err, "{}", copied_line(path));
+            }
             Some(line) => {
                 let _ = writeln!(err, "{}", line.text(path));
             }
@@ -765,6 +773,11 @@ where
         outcomes.push(outcome);
     }
     outcomes
+}
+
+/// The line for an export the command copied into the project.
+pub(crate) fn copied_line(path: &str) -> String {
+    format!("  copied {path}")
 }
 
 /// The stderr line for an entry named `.git` that a folder export left

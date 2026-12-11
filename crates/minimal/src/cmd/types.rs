@@ -102,39 +102,44 @@ pub fn type_rows(types: &BoxTypes) -> Vec<TypeRow> {
     rows
 }
 
-/// Write the rows of `min type list` as a table.
+/// Write the rows of `min type list` as a table (gominimal/minimal#4006):
+/// `NAME` and `FROM`, each column as wide as its widest cell. A built-in
+/// type is `built in`. A type a project or an org defines says so, with
+/// the type it extends.
 ///
 /// # Errors
 /// The writer's error.
 pub fn write_type_list(out: &mut dyn Write, rows: &[TypeRow]) -> std::io::Result<()> {
-    let width = rows
+    let cells: Vec<(String, String)> = rows
         .iter()
-        .map(|r| printable(&r.name).len())
+        .map(|row| (printable(&row.name).into_owned(), from_words(row)))
+        .collect();
+    let width = cells
+        .iter()
+        .map(|(name, _)| name.chars().count())
         .chain(["NAME".len()])
         .max()
         .unwrap_or_default();
-    let parent_width = rows
-        .iter()
-        .map(|r| printable(r.extends.as_deref().unwrap_or("-")).len())
-        .chain(["EXTENDS".len()])
-        .max()
-        .unwrap_or_default();
-    writeln!(
-        out,
-        "{:<width$}  {:<7}  {:<parent_width$}  BUILT-IN TYPE",
-        "NAME", "SOURCE", "EXTENDS"
-    )?;
-    for row in rows {
-        writeln!(
-            out,
-            "{:<width$}  {:<7}  {:<parent_width$}  {}",
-            printable(&row.name),
-            row.source.as_str(),
-            printable(row.extends.as_deref().unwrap_or("-")),
-            row.root,
-        )?;
+    writeln!(out, "{:<width$}  FROM", "NAME")?;
+    for (name, from) in &cells {
+        let pad = width - name.chars().count();
+        writeln!(out, "{name}{}  {from}", " ".repeat(pad))?;
     }
     Ok(())
+}
+
+/// The FROM cell of a type: `built in`, or `project, extends <type>` for
+/// a type `minimal.toml` defines. `-o` keeps [`TypeSource::as_str`].
+fn from_words(row: &TypeRow) -> String {
+    let source = match row.source {
+        TypeSource::Builtin => return "built in".to_owned(),
+        TypeSource::Project => "project",
+        TypeSource::Org => "org",
+    };
+    match &row.extends {
+        Some(extends) => format!("{source}, extends {}", printable(extends)),
+        None => source.to_owned(),
+    }
 }
 
 impl Rendered for TypeRow {
@@ -734,27 +739,42 @@ pub fn cmd_type_list_in(
     }
     .context("failed to write to stdout")?;
     out.flush().context("failed to write to stdout")?;
-    // The table is stdout for scripts, so the hint goes to stderr,
-    // and only beside the table a person reads.
+    // The table is stdout for scripts, so the hint goes to stderr, and
+    // only beside the table a person reads.
     if args.output.is_none()
-        && let Some(hint) = no_project_types_hint(&rows)
+        && let Some(hint) = no_project_types_hint(project_file_found(&dir, search_ancestors))
     {
         writeln!(err, "{hint}").context("failed to write to stderr")?;
     }
     Ok(())
 }
 
+/// Whether a `minimal.toml` is found in `dir`, or above it when
+/// `search_ancestors`. A file that does not load counts as found:
+/// [`load_types`] refuses it before this is asked.
+fn project_file_found(dir: &Path, search_ancestors: bool) -> bool {
+    let loaded = if search_ancestors {
+        mfile::File::from_dir_recursive(dir)
+    } else {
+        mfile::File::from_dir(dir)
+    };
+    !matches!(loaded, Err(mfile::Error::NotFound))
+}
+
 /// The line `min type list` prints on stderr, after its table, when the
-/// list holds no type of the project's `[box_types]`: how to define
-/// one. `None` when the project has a type.
+/// list is outside a project (`in_project` false): only the built-in types
+/// are listed, and how to start a project. How to
+/// define a type is in `min type list --help`, not printed on every
+/// run (Karl's proposal). `None` inside a project.
 #[must_use]
-pub fn no_project_types_hint(rows: &[TypeRow]) -> Option<&'static str> {
-    rows.iter()
-        .all(|row| row.source != TypeSource::Project)
-        .then_some(
-            "No project box type is defined here. A [box_types.<name>] table in \
-             minimal.toml defines one, with extends naming the type it builds on.",
-        )
+pub fn no_project_types_hint(in_project: bool) -> Option<&'static str> {
+    if !in_project {
+        return Some(
+            "This folder is not in a project, so only the built-in types are listed. \
+             Run `min init` to create a minimal.toml here.",
+        );
+    }
+    None
 }
 
 /// `min type show <name>`.
@@ -807,4 +827,54 @@ pub fn cmd_type_show_in(
     }
     .context("failed to write to stdout")?;
     out.flush().context("failed to write to stdout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// gominimal/minimal#4006: `min type list -o json`, byte for byte, for
+    /// the built-in types and one project type.
+    #[test]
+    fn json_output_fixture_type_list() {
+        let mut rows = type_rows(&BoxTypes::default());
+        rows.push(TypeRow {
+            name: "rust-dev".to_owned(),
+            source: TypeSource::Project,
+            extends: Some("session".to_owned()),
+            root: "session".to_owned(),
+        });
+        let mut out = Vec::new();
+        write_type_rows_as(&mut out, TypeOutputFormat::Json, &rows).unwrap();
+        crate::cmd::output::json_fixtures::assert_fixture("type-list.json", &out);
+    }
+
+    /// gominimal/minimal#4006: the table names a built-in type `built in`,
+    /// a project type with the type it extends, and widens the NAME column
+    /// to its widest cell.
+    #[test]
+    fn type_list_table_is_aligned() {
+        let rows = vec![
+            TypeRow {
+                name: "session".to_owned(),
+                source: TypeSource::Builtin,
+                extends: None,
+                root: "session".to_owned(),
+            },
+            TypeRow {
+                name: "a-long-project-type".to_owned(),
+                source: TypeSource::Project,
+                extends: Some("session".to_owned()),
+                root: "session".to_owned(),
+            },
+        ];
+        let mut out = Vec::new();
+        write_type_list(&mut out, &rows).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "NAME                 FROM\n\
+             session              built in\n\
+             a-long-project-type  project, extends session\n"
+        );
+    }
 }

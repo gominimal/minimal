@@ -77,7 +77,7 @@ Name the loadout when you start a box:
 min session start --loadout dev
 ```
 
-Repeat `--loadout` to apply more than one. `min` prints
+Repeat `--loadout` to apply more than one. With `-v`, `min` prints
 `Applying loadouts: dev` on stderr.
 
 `min` reads each loadout file once, before it creates the box. A missing

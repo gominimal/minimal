@@ -48,6 +48,7 @@ pub(crate) use lifecycle::*;
 pub use lifecycle::{BoxRenameRefusal, BoxRunningRefusal, PruneNeedsYes};
 pub use list::*;
 pub use policy::*;
+pub(crate) use show::shell_word;
 pub use show::*;
 pub(crate) use vm_host::*;
 pub use wait::BoxTimedOut;
@@ -116,7 +117,26 @@ pub(crate) async fn box_logs_on_hosts(
                 tracing::warn!(verb, box_id = %box_id, "open the log read: {e:#}");
                 log_read_failed(address)
             })?;
-        copy_log(verb, address, &mut lines, strip.as_mut(), out).await
+        // `-f` says when the box has ended (#4006): it reads the box's
+        // record over a second connection while it follows.
+        let mut watch = if args.follow {
+            box_host_client(&resolved.host)
+                .await
+                .inspect_err(|e| tracing::info!(verb, box_id = %box_id, "no end watch: {e:#}"))
+                .ok()
+                .map(|client| EndWatch::new(client, box_id, address))
+        } else {
+            None
+        };
+        copy_log(
+            verb,
+            address,
+            &mut lines,
+            strip.as_mut(),
+            out,
+            watch.as_mut(),
+        )
+        .await
     }
     .await;
     let outcome = if written.is_ok() { "ok" } else { "error" };
@@ -146,6 +166,179 @@ async fn box_has_terminal(
             tracing::warn!(verb, box_id = %box_id, "read the box record, write the log raw: {e:#}");
             false
         }
+    }
+}
+
+/// How often `min box logs -f` reads the followed box's record.
+const END_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What `min box logs -f` keeps to say when the followed box has ended:
+/// a connection to its host, the box, how the person named it, how many
+/// ends of the box it has counted, `None` before its first read, and
+/// whether the box can start again after an end, read at the first read.
+pub(crate) struct EndWatch {
+    client: client::Client,
+    box_id: boxes::SessionId,
+    label: String,
+    ends: Option<usize>,
+    starts_again: bool,
+}
+
+impl EndWatch {
+    fn new(client: client::Client, box_id: boxes::SessionId, label: &str) -> Self {
+        Self {
+            client,
+            box_id,
+            label: label.to_owned(),
+            ends: None,
+            starts_again: true,
+        }
+    }
+}
+
+/// Waits one interval, then reads the ends of the box `watch` follows, and
+/// prints one line on stderr for each end it has not said yet. The ends are
+/// the box's `exited` events, which the host writes at each stop and each
+/// exit, so a box that starts again and ends between two reads still gets
+/// its line (#4006). The first read says only the box's current end, from
+/// its record, when it has ended. Without a watch it never returns.
+async fn watch_end(watch: Option<&mut EndWatch>) {
+    let Some(watch) = watch else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep(END_WATCH_INTERVAL).await;
+    let Some(reasons) = ended_reasons(&mut watch.client, watch.box_id).await else {
+        return;
+    };
+    let current = match watch.ends {
+        None => {
+            let shown = current_end(&mut watch.client, watch.box_id).await;
+            if let Some((_, starts_again)) = shown {
+                watch.starts_again = starts_again;
+            }
+            shown.map(|(state, _)| state)
+        }
+        Some(_) => None,
+    };
+    for state in ends_to_say(watch.ends, &reasons, current.as_deref()) {
+        crate::human_output::to_stderr(&format!(
+            "{}\n",
+            crate::human_output::Style::for_stderr().dim(&follow_ended_line(
+                &watch.label,
+                state,
+                watch.starts_again
+            ))
+        ));
+    }
+    watch.ends = Some(reasons.len());
+}
+
+/// The state words of the ends to say, given `seen` ends already counted
+/// and the `reasons` of every end the box's events keep, in order. Before
+/// the first count, only the box's `current` end is said, when its record
+/// is `stopped` or `exited`. After it, one word for each end past `seen`:
+/// `stopped` for a stop, which can start again, and `exited` for any other
+/// end.
+pub(crate) fn ends_to_say<'a>(
+    seen: Option<usize>,
+    reasons: &'a [String],
+    current: Option<&'a str>,
+) -> Vec<&'a str> {
+    match seen {
+        None => current
+            .filter(|state| matches!(*state, "stopped" | "exited"))
+            .into_iter()
+            .collect(),
+        Some(seen) => reasons
+            .get(seen..)
+            .unwrap_or_default()
+            .iter()
+            .map(|reason| {
+                if reason == "stopped" {
+                    "stopped"
+                } else {
+                    "exited"
+                }
+            })
+            .collect(),
+    }
+}
+
+/// The `reason` of each `exited` event box `box_id` keeps, in order, or
+/// `None` when the events do not read.
+async fn ended_reasons(
+    client: &mut client::Client,
+    box_id: boxes::SessionId,
+) -> Option<Vec<String>> {
+    use minimald_rpc::ReadEventsUpdate;
+    let mut lines = client.read_box_events(box_id, false).await.ok()?;
+    let mut reasons = Vec::new();
+    loop {
+        let line = lines.next_line().await.ok()??;
+        match serde_json_lenient::from_str::<ReadEventsUpdate>(&line).ok()? {
+            ReadEventsUpdate::Event { event }
+                if event.kind == boxes::events::BoxEventType::Exited =>
+            {
+                reasons.push(
+                    event
+                        .data
+                        .get("reason")
+                        .and_then(serde_json_lenient::Value::as_str)
+                        .unwrap_or("exit")
+                        .to_owned(),
+                );
+            }
+            ReadEventsUpdate::Event { .. } => {}
+            ReadEventsUpdate::Done | ReadEventsUpdate::Reaped => return Some(reasons),
+            ReadEventsUpdate::Failed { .. } => return None,
+        }
+    }
+}
+
+/// The state of box `box_id`'s record, and whether the box can start
+/// again after it ends ([`starts_again`]), or `None` when it does not read.
+async fn current_end(
+    client: &mut client::Client,
+    box_id: boxes::SessionId,
+) -> Option<(String, bool)> {
+    use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
+    match client
+        .oneshot_rpc::<ShowBox>(ShowBoxRequest { id: box_id })
+        .await
+    {
+        Ok(Errorable::Ok(shown)) => {
+            let again = starts_again(shown.record.pty_enabled, shown.record.lifetime.as_deref());
+            Some((shown.record.state, again))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a stopped or exited box can start again: `min box attach` or
+/// `min box resume` resumes a box whose spec sets `pty_enabled` (BOX-030),
+/// and `min box restart` restarts one whose spec sets
+/// `lifetime = "until_stopped"` (BOX-176). Any other box stays ended.
+pub(crate) fn starts_again(pty_enabled: bool, lifetime: Option<&str>) -> bool {
+    pty_enabled || lifetime == Some("until_stopped")
+}
+
+/// The line `min box logs -f` prints when the box `label` has ended, as
+/// `stopped` or `exited`. A box that `starts_again` writes its output to
+/// the same log when it does, so its line says more can come then. The
+/// other boxes cannot start again, so nothing more comes. A watch that
+/// could not read the box says the line for a box that can start again,
+/// which claims no more than the code knows.
+pub(crate) fn follow_ended_line(label: &str, state: &str, starts_again: bool) -> String {
+    let label = crate::human_errors::printable(label);
+    let ended = if state == "stopped" {
+        "was stopped"
+    } else {
+        "has ended"
+    };
+    if starts_again {
+        format!("{label} {ended}; more comes only if it starts again.")
+    } else {
+        format!("{label} {ended}; nothing more will come.")
     }
 }
 
@@ -296,11 +489,18 @@ async fn copy_log(
     lines: &mut client::SubsystemLines,
     mut strip: Option<&mut ControlStripper>,
     out: &mut dyn std::io::Write,
+    mut watch: Option<&mut EndWatch>,
 ) -> Result<(), anyhow::Error> {
     use minimald_rpc::ReadLogUpdate;
     let mut text = Vec::new();
     loop {
-        let line = match lines.next_line().await {
+        let next = loop {
+            tokio::select! {
+                next = lines.next_line() => break next,
+                () = watch_end(watch.as_deref_mut()) => {}
+            }
+        };
+        let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => {
                 tracing::warn!(verb, box_name = address, "the log read ended early");
