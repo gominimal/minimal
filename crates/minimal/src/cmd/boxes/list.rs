@@ -21,9 +21,16 @@ pub(crate) struct ListedBox {
     pub record: minimald_rpc::BoxListingEntry,
 }
 
-/// Lists the boxes of the current project with their state, one row for
-/// each box on each local host. With `--all`, lists every box.
-pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), anyhow::Error> {
+/// `min box list`, and the same under a type noun: lists the boxes of the
+/// current project that `filter` admits with their state, one row for each
+/// box on each local host. With `--all`, lists every project's. `verb` is
+/// the command as the person typed it, for the log.
+pub async fn cmd_box_list(
+    global: &GlobalArgs,
+    args: BoxListArgs,
+    filter: TypeFilter,
+    verb: &'static str,
+) -> Result<(), anyhow::Error> {
     let scope = if args.all {
         None
     } else {
@@ -31,48 +38,107 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
         Some(box_list_scope(cwd.as_ref())?)
     };
     ensure_daemon(global)?;
-    let scoped = scope.is_some();
     let hosts = crate::cmd::list::local_hosts(global)?;
     // BCLI-026: `--parent` names a box as every box verb does, so it
     // resolves over the same hosts before the listing reads them.
-    let parent = resolve_list_parent(hosts.clone(), args.parent.as_deref(), "box list").await?;
-    let listed = listed_boxes_on_hosts(hosts, scope.clone(), &mut std::io::stderr()).await?;
-    let filter = BoxListFilter {
+    let parent = resolve_list_parent(hosts.clone(), args.parent.as_deref(), verb)
+        .await?
+        .zip(args.parent.clone());
+    let listing = BoxListing {
+        filter,
+        verb,
+        current: scope.clone().or_else(|| current_project(global)),
+        scope,
         box_type: args.box_type.as_deref(),
         parent,
+        output: args.output(),
+    };
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    box_list_on_hosts(hosts, listing, &mut out, &mut err).await
+}
+
+/// What one listing asks for.
+pub(crate) struct BoxListing<'a> {
+    /// The noun the listing was typed under.
+    pub(crate) filter: TypeFilter,
+    /// The command as typed, for the log.
+    pub(crate) verb: &'static str,
+    /// The project whose boxes are listed, every project when `None`.
+    pub(crate) scope: Option<paths::HostAbsPath>,
+    /// The root of the project the command runs in, whose boxes the table
+    /// lists first.
+    pub(crate) current: Option<paths::HostAbsPath>,
+    /// `--type`.
+    pub(crate) box_type: Option<&'a str>,
+    /// The box id `--parent` resolved to, and the address as the person
+    /// typed it.
+    pub(crate) parent: Option<(boxes::SessionId, String)>,
+    pub(crate) output: Option<BoxListOutputFormat>,
+}
+
+/// The listing over the local `hosts`: the table, or its JSON array. A
+/// host other than the selected one that does not answer is named on
+/// `err`, and the list goes on without it.
+pub(crate) async fn box_list_on_hosts(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    listing: BoxListing<'_>,
+    out: &mut dyn std::io::Write,
+    mut err: &mut dyn std::io::Write,
+) -> Result<(), anyhow::Error> {
+    let BoxListing {
+        filter,
+        verb,
+        scope,
+        current,
+        box_type,
+        parent,
+        output,
+    } = listing;
+    let scoped = scope.is_some();
+    let listed = listed_boxes_on_hosts(hosts, scope.clone(), &mut err).await?;
+    let keep = BoxListFilter {
+        noun: filter,
+        box_type,
+        parent: parent.as_ref().map(|(box_id, _)| *box_id),
     };
     // The filter keeps rows, so a running build box matches as a row of
     // its own (BCLI-026, NET-171).
-    let rows = filter.rows(&listed);
-    let wide = box_list_wide_command(scoped, &filter);
-    tracing::info!(verb = "box list", outcome = "ok", boxes = rows.len());
-    let mut out = std::io::stdout().lock();
-    match args.output() {
+    let rows = keep.rows(&listed);
+    tracing::info!(verb, outcome = "ok", boxes = rows.len());
+    let mut out = out;
+    let noun = filter.noun();
+    match output {
         Some(BoxListOutputFormat::Json) => render_box_rows_json(&mut out, &rows)?,
-        _ if rows.is_empty() && filter.is_set() => {
-            writeln!(out, "{}", filtered_empty_line(&args, scoped))?;
+        _ if rows.is_empty() && keep.is_set() => {
+            let address = parent.as_ref().map(|(_, address)| address.as_str());
+            let line = no_match_line(&filter.named("box"), box_type, address, scoped);
+            writeln!(out, "{line}")?;
         }
         // gominimal/minimal#4006: outside a project the listing is of the
         // boxes started in this folder, so it does not say "this project".
         _ if rows.is_empty() && scope.as_ref().is_some_and(|root| !is_project_root(root)) => {
-            writeln!(out, "{}", empty_folder_list("box", "min box list --all"))?;
+            let all = format!("min {noun} list --all");
+            writeln!(out, "{}", empty_folder_list(&filter.named("box"), &all))?;
         }
+        _ if rows.is_empty() => writeln!(out, "{}", empty_list_line(filter, scoped))?,
         _ => render_box_rows_in(
             &mut out,
             &rows,
             scoped,
-            BoxListView::of(args.output()),
+            BoxListView::of(output),
             home().as_deref(),
-            &stdout_look(&wide, scope.clone().or_else(|| current_project(global))),
+            &stdout_look(&box_list_wide_command(scoped, &keep), current),
         )?,
     }
     Ok(())
 }
 
-/// The command the footer of a `min box list` table names for the wide
-/// view. It keeps `--type` and the resolved `--parent`, so it lists the
+/// The command the footer of a listing's table names for the wide view. It
+/// keeps the noun, `--type` and the resolved `--parent`, so it lists the
 /// same boxes as the table it follows.
 pub(crate) fn box_list_wide_command(scoped: bool, filter: &BoxListFilter<'_>) -> String {
+    let noun = filter.noun.noun();
     let all = if scoped { "" } else { " --all" };
     let box_type = filter
         .box_type
@@ -82,7 +148,24 @@ pub(crate) fn box_list_wide_command(scoped: bool, filter: &BoxListFilter<'_>) ->
         .parent
         .map(|box_id| format!(" --parent {box_id}"))
         .unwrap_or_default();
-    format!("min box list{all}{box_type}{parent} -o wide")
+    format!("min {noun} list{all}{box_type}{parent} -o wide")
+}
+
+/// The line a listing prints when the noun of `filter` has no box: for the
+/// current project when `scoped`, else for the local hosts. Under a type
+/// noun it names the type, so a project with boxes of another type does
+/// not read as empty.
+pub(crate) fn empty_list_line(filter: TypeFilter, scoped: bool) -> String {
+    let boxes = filter.named("boxes");
+    if scoped {
+        format!(
+            "This project has no {boxes}. \
+             Run `min {noun} list --all` to list the {boxes} of every project.",
+            noun = filter.noun()
+        )
+    } else {
+        format!("No {boxes} on this machine.")
+    }
 }
 
 /// The boxes `hosts` hold in `scope`, every project's when it is `None`,
@@ -142,6 +225,15 @@ impl BoxRow<'_> {
         }
     }
 
+    /// Whether the noun of `filter` covers the row. A build box is a box
+    /// of its own type, so no type noun covers it (BOX-210).
+    fn is_admitted_by(&self, filter: TypeFilter) -> bool {
+        match self {
+            Self::Record(listed) => filter.admits_box(&listed.record),
+            Self::Build(..) => filter.type_noun().is_none(),
+        }
+    }
+
     /// The parent the row prints: a build box's parent is its requesting box.
     pub(crate) fn parent(&self) -> Option<boxes::SessionId> {
         match self {
@@ -167,9 +259,12 @@ pub(crate) fn box_rows(listed: &[ListedBox]) -> Vec<BoxRow<'_>> {
         .collect()
 }
 
-/// What `--type` and `--parent` keep of a listing (BCLI-026).
+/// What the noun, `--type` and `--parent` keep of a listing (BCLI-026,
+/// BCLI-030).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BoxListFilter<'a> {
+    /// Keep only the boxes the command's noun covers.
+    pub noun: TypeFilter,
     /// Keep only the boxes of this type.
     pub box_type: Option<&'a str>,
     /// Keep only the children of this box.
@@ -182,10 +277,12 @@ impl BoxListFilter<'_> {
         self.box_type.is_some() || self.parent.is_some()
     }
 
-    /// Whether `row` matches every set flag.
+    /// Whether the noun covers `row`, and `row` matches every set flag.
     pub(crate) fn keeps(&self, row: &BoxRow<'_>) -> bool {
-        self.box_type
-            .is_none_or(|box_type| row.box_type() == Some(box_type))
+        row.is_admitted_by(self.noun)
+            && self
+                .box_type
+                .is_none_or(|box_type| row.box_type() == Some(box_type))
             && self
                 .parent
                 .is_none_or(|parent| row.parent() == Some(parent))
@@ -197,16 +294,6 @@ impl BoxListFilter<'_> {
         box_rows(listed)
             .into_iter()
             .filter(|row| self.keeps(row))
-            .collect()
-    }
-
-    /// The records of `listed` whose own row matches every set flag, in
-    /// order. A kept record keeps its build boxes, as `min task list`
-    /// prints them.
-    pub(crate) fn apply(&self, listed: Vec<ListedBox>) -> Vec<ListedBox> {
-        listed
-            .into_iter()
-            .filter(|listed| self.keeps(&BoxRow::Record(listed)))
             .collect()
     }
 }
@@ -225,16 +312,6 @@ pub(crate) async fn resolve_list_parent(
         )),
         None => Ok(None),
     }
-}
-
-/// The line the table form prints when `--type` or `--parent` keeps no box.
-fn filtered_empty_line(args: &BoxListArgs, scoped: bool) -> String {
-    no_match_line(
-        "box",
-        args.box_type.as_deref(),
-        args.parent.as_deref(),
-        scoped,
-    )
 }
 
 /// The line a table listing prints when its `--type` or `--parent` keeps
@@ -1147,6 +1224,7 @@ pub(crate) fn box_json(listed: &ListedBox) -> serde_json_lenient::Value {
     })
 }
 
+#[cfg(test)]
 /// Writes the listing under `-o json`: one JSON array of the box objects,
 /// and nothing else, also when the listing is empty.
 pub(crate) fn render_box_list_json(
@@ -1256,6 +1334,112 @@ mod tests {
         )
     }
 
+    /// The wide command a typed listing's footer names keeps the noun and
+    /// `--parent` with the resolved id, so it lists the same boxes.
+    #[test]
+    fn task_list_footer_keeps_the_parent() {
+        let id = boxes::SessionId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
+        let under = |noun, parent| BoxListFilter {
+            noun,
+            box_type: None,
+            parent,
+        };
+        assert_eq!(
+            super::box_list_wide_command(false, &under(TypeFilter::TASK, Some(id))),
+            format!("min task list --all --parent {id} -o wide")
+        );
+        assert_eq!(
+            super::box_list_wide_command(true, &under(TypeFilter::TASK, None)),
+            "min task list -o wide"
+        );
+        assert_eq!(
+            super::box_list_wide_command(false, &under(TypeFilter::SESSION, None)),
+            "min session list --all -o wide"
+        );
+    }
+
+    /// The types of the rows a listing under `noun` keeps of `records`.
+    fn kept_types(
+        noun: TypeFilter,
+        records: &[minimald_rpc::BoxListingEntry],
+    ) -> Vec<Option<String>> {
+        let listed: Vec<ListedBox> = records.iter().cloned().map(local).collect();
+        BoxListFilter {
+            noun,
+            ..BoxListFilter::default()
+        }
+        .rows(&listed)
+        .iter()
+        .map(|row| row.box_type().map(str::to_owned))
+        .collect()
+    }
+
+    /// BOX-210: `min session list` and `min task list` show boxes of their
+    /// type only, so a session's running build boxes are not rows there.
+    #[test]
+    fn a_typed_listing_leaves_out_build_boxes() {
+        let id = "0199e0a0-0000-7000-8000-000000000001";
+        let records = [
+            building(entry(id, None, "session", "running"), "claude-code"),
+            entry(id, None, "task", "running"),
+        ];
+        assert_eq!(
+            kept_types(TypeFilter::SESSION, &records),
+            [Some("session".to_owned())]
+        );
+        assert_eq!(kept_types(TypeFilter::ANY, &records).len(), 3);
+    }
+
+    /// BCLI-030 (owner ruling 2026-12-03, gominimal/minimal#3997): a type
+    /// noun lists the boxes of its own type and of the types built on it.
+    /// A record of the built-in type with no root, as an older daemon
+    /// sends it, is still listed. A box of another root, and a record with
+    /// no type, is not.
+    #[test]
+    fn typed_records_cover_types_built_on_the_noun() {
+        let id = "0199e0a0-0000-7000-8000-000000000001";
+        let typed = |box_type: Option<&str>, root: Option<&str>| {
+            let mut record = entry(id, None, box_type.unwrap_or_default(), "running");
+            record.box_type = box_type.map(str::to_owned);
+            record.type_root = root.map(str::to_owned);
+            record
+        };
+        let records = [
+            typed(Some("netsess"), Some("session")),
+            typed(Some("session"), None),
+            typed(Some("session"), Some("session")),
+            typed(Some("ci"), Some("task")),
+            typed(Some("task"), None),
+            typed(Some("helper"), Some("agent")),
+            typed(Some("orphan"), None),
+            typed(None, None),
+        ];
+        let named = |names: &[&str]| -> Vec<Option<String>> {
+            names.iter().map(|n| Some((*n).to_string())).collect()
+        };
+        assert_eq!(
+            kept_types(TypeFilter::SESSION, &records),
+            named(&["netsess", "session", "session"])
+        );
+        assert_eq!(
+            kept_types(TypeFilter::TASK, &records),
+            named(&["ci", "task"])
+        );
+        assert_eq!(kept_types(TypeFilter::ANY, &records).len(), records.len());
+    }
+
+    /// The records of `listed` whose own row `filter` keeps, in order.
+    fn kept(filter: &BoxListFilter<'_>, listed: &[ListedBox]) -> Vec<ListedBox> {
+        filter
+            .rows(listed)
+            .into_iter()
+            .filter_map(|row| match row {
+                BoxRow::Record(listed) => Some(listed.clone()),
+                BoxRow::Build(..) => None,
+            })
+            .collect()
+    }
+
     /// The `type` and `name` of each object of a `-o json` array.
     fn types_and_names(json: &serde_json_lenient::Value) -> Vec<(String, String)> {
         json.as_array()
@@ -1304,6 +1488,7 @@ mod tests {
     fn box_list_footer_keeps_the_type_and_the_parent() {
         let id = boxes::SessionId::parse_str("0199e0a0-0000-7000-8000-000000000001").unwrap();
         let filtered = BoxListFilter {
+            noun: TypeFilter::ANY,
             box_type: Some("task"),
             parent: Some(id),
         };
@@ -1312,6 +1497,7 @@ mod tests {
             format!("min box list --all --type task --parent {id} -o wide")
         );
         let typed = BoxListFilter {
+            noun: TypeFilter::ANY,
             box_type: Some("task"),
             parent: None,
         };
@@ -1353,28 +1539,31 @@ mod tests {
         let listed = vec![local(task.clone()), local(session.clone()), local(untyped)];
 
         let filter = BoxListFilter {
+            noun: TypeFilter::ANY,
             box_type: Some("task"),
             parent: None,
         };
         assert!(filter.is_set());
-        assert_eq!(filter.apply(listed.clone()), vec![local(task.clone())]);
+        assert_eq!(kept(&filter, &listed), vec![local(task.clone())]);
 
         let filter = BoxListFilter {
+            noun: TypeFilter::ANY,
             box_type: Some("session"),
             parent: None,
         };
-        assert_eq!(filter.apply(listed.clone()), vec![local(session.clone())]);
+        assert_eq!(kept(&filter, &listed), vec![local(session.clone())]);
 
         // No flag keeps every record.
         let filter = BoxListFilter::default();
         assert!(!filter.is_set());
-        assert_eq!(filter.apply(listed.clone()), listed);
+        assert_eq!(kept(&filter, &listed), listed);
 
         // A running build box is a row of its own: `--type task` drops it,
         // and `--type build` keeps only it, in the table and in JSON.
         let listed = vec![local(task), local(building(session.clone(), "claude-code"))];
         let (table, json) = filtered(
             BoxListFilter {
+                noun: TypeFilter::ANY,
                 box_type: Some("task"),
                 parent: None,
             },
@@ -1389,6 +1578,7 @@ mod tests {
 
         let (table, json) = filtered(
             BoxListFilter {
+                noun: TypeFilter::ANY,
                 box_type: Some("build"),
                 parent: None,
             },
@@ -1406,6 +1596,7 @@ mod tests {
         // `--type session` keeps the session box and not its build box.
         let (table, json) = filtered(
             BoxListFilter {
+                noun: TypeFilter::ANY,
                 box_type: Some("session"),
                 parent: None,
             },
@@ -1422,6 +1613,7 @@ mod tests {
         let idle = vec![local(session)];
         assert!(
             BoxListFilter {
+                noun: TypeFilter::ANY,
                 box_type: Some("build"),
                 parent: None,
             }
@@ -1459,19 +1651,21 @@ mod tests {
         .collect();
 
         let filter = BoxListFilter {
+            noun: TypeFilter::ANY,
             box_type: None,
             parent: Some(boxes::SessionId::parse_str(parent_id).unwrap()),
         };
         assert_eq!(
-            filter.apply(listed.clone()),
+            kept(&filter, &listed),
             vec![local(task_child.clone()), local(session_child)]
         );
 
         let filter = BoxListFilter {
+            noun: TypeFilter::ANY,
             box_type: Some("task"),
             parent: Some(boxes::SessionId::parse_str(parent_id).unwrap()),
         };
-        assert_eq!(filter.apply(listed), vec![local(task_child.clone())]);
+        assert_eq!(kept(&filter, &listed), vec![local(task_child.clone())]);
 
         // `--parent <box>` keeps the build boxes of that box, and not those
         // of its children or of another box, in the table and in JSON.
@@ -1491,6 +1685,7 @@ mod tests {
         .collect();
         let (table, json) = filtered(
             BoxListFilter {
+                noun: TypeFilter::ANY,
                 box_type: None,
                 parent: Some(boxes::SessionId::parse_str(parent_id).unwrap()),
             },
@@ -1517,6 +1712,7 @@ mod tests {
         // `--parent` with `--type build` keeps only that box's build boxes.
         let (_, json) = filtered(
             BoxListFilter {
+                noun: TypeFilter::ANY,
                 box_type: Some("build"),
                 parent: Some(boxes::SessionId::parse_str(parent_id).unwrap()),
             },
@@ -1528,26 +1724,12 @@ mod tests {
         );
 
         // The table form names the flags when they keep no box.
-        let args = BoxListArgs {
-            all: false,
-            box_type: Some("task".to_string()),
-            parent: Some("web".to_string()),
-            json: false,
-            output: None,
-        };
         assert_eq!(
-            filtered_empty_line(&args, true),
+            no_match_line("box", Some("task"), Some("web"), true),
             "No box of this project matches --type task --parent web."
         );
-        let args = BoxListArgs {
-            all: true,
-            box_type: None,
-            parent: Some("web".to_string()),
-            json: false,
-            output: None,
-        };
         assert_eq!(
-            filtered_empty_line(&args, false),
+            no_match_line("box", None, Some("web"), false),
             "No box on this machine matches --parent web."
         );
     }

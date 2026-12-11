@@ -1581,14 +1581,14 @@ pub struct TypedBoxListArgs {
     pub output: Option<BoxListOutputFormat>,
 }
 
-impl TypedBoxListArgs {
-    /// The rendering asked for: `--json` is `-o json`.
-    #[must_use]
-    pub fn output(&self) -> Option<BoxListOutputFormat> {
-        if self.json {
-            Some(BoxListOutputFormat::Json)
-        } else {
-            self.output
+impl From<TypedBoxListArgs> for BoxListArgs {
+    fn from(args: TypedBoxListArgs) -> Self {
+        Self {
+            all: args.all,
+            box_type: None,
+            parent: args.parent,
+            json: args.json,
+            output: args.output,
         }
     }
 }
@@ -3183,6 +3183,15 @@ pub struct AttachArgs {
     /// to this project's session box.
     #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub session: Option<String>,
+}
+
+impl From<AttachArgs> for BoxAttachArgs {
+    fn from(args: AttachArgs) -> Self {
+        Self {
+            target: args.session,
+            exec: None,
+        }
+    }
 }
 
 #[derive(Debug, Args)]

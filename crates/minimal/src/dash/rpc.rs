@@ -1222,7 +1222,12 @@ fn put_picked_entry_with(
         .and_then(|bytes| crate::sole_startable_entry(bytes, &entries));
     let picked_entry = match sole {
         Some(entry) if picked.name.as_deref().is_none_or(|name| name == entry.name) => entry,
-        _ => crate::pick_session_start_entry(&entries, picked.name.as_deref())?,
+        _ => crate::pick_start_entry(
+            crate::TypeFilter::SESSION,
+            None,
+            &entries,
+            picked.name.as_deref(),
+        )?,
     };
     // BOX-160: the entry's attributes must fit a start, as for `min session
     // start`. The refusal names the dashboard, where the person started it.
@@ -2270,7 +2275,8 @@ mod tests {
             // calls it.
             let entries = crate::project_entries(&root).unwrap();
             let start = crate::StartEntry {
-                verb: crate::StartVerb::Box,
+                filter: crate::TypeFilter::ANY,
+                command: "min box start",
                 entry: entry.map(str::to_owned),
                 name: None,
                 detach: true,
@@ -2534,7 +2540,8 @@ mod tests {
         // helpers with the plan's options, as `activate_box` calls them.
         let entries = crate::project_entries(&root).unwrap();
         let start = crate::StartEntry {
-            verb: crate::StartVerb::Box,
+            filter: crate::TypeFilter::ANY,
+            command: "min box start",
             entry: Some("dev".to_owned()),
             name: None,
             detach: true,

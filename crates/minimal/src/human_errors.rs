@@ -262,14 +262,14 @@ fn written_value(table: &str, key: &str) -> Option<String> {
 /// What a lookup in `minimal.toml` did not find: an entry, a session
 /// entry or a task.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Lookup {
+pub(crate) struct Lookup<'a> {
     /// The kind, singular: `entry`.
-    pub one: &'static str,
+    pub one: &'a str,
     /// The kind, plural: `entries`.
-    pub many: &'static str,
+    pub many: &'a str,
     /// The `min init` flag that adds one, such as `--task`, when the file
     /// declares none.
-    pub init_flag: Option<&'static str>,
+    pub init_flag: Option<&'a str>,
 }
 
 /// The most names a refusal lists before `…`.
@@ -278,7 +278,7 @@ const LISTED_NAMES: usize = 6;
 /// The one text for a name that `minimal.toml` does not declare (an
 /// entry, a session entry or a task): it names the file, and lists what
 /// the file does declare on the line under it.
-pub(crate) fn not_declared(lookup: Lookup, name: &str, declared: &[String]) -> Problem {
+pub(crate) fn not_declared(lookup: Lookup<'_>, name: &str, declared: &[String]) -> Problem {
     let name = printable(name);
     let file = project_file_shown();
     if declared.is_empty() {

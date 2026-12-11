@@ -128,7 +128,7 @@ fn resolve(cwd: &Path, repo_dir: Option<&Path>) -> Result<Project, String> {
     // documented as an absolute path on the producing host, and a relative
     // one means nothing to a reader on a different machine. The established
     // step for a `--repo-dir` about to be treated as a root: `attach.rs`,
-    // `cmd_activate`, and `cmd_task_run` all canonicalize the same way.
+    // `cmd_activate`, and `cmd_box_run` all canonicalize the same way.
     let (found, searched) = match repo_dir {
         Some(dir) => {
             let dir = absolute(dir);

@@ -154,7 +154,7 @@ pub(crate) fn ensure_interactive_attach_tty(stdin_is_tty: bool) -> Result<(), an
 
 /// Shell out to `ssh` to attach to `id` or run a command.
 ///
-/// Split from [`cmd_attach`] so the activate-then-attach chain and the
+/// Split from [`cmd_box_attach`] so the activate-then-attach chain and the
 /// smart-resolution picker can attach without re-resolving an entry they
 /// already hold.
 ///
@@ -695,14 +695,20 @@ pub enum BoxAttachRefusal {
         /// The box as the caller named it.
         address: String,
     },
-    /// With no box named, more than one of the project's boxes can be
-    /// attached. Exit 2.
+    /// With no box named, more than one of the project's boxes that the
+    /// noun covers can be attached. Exit 2.
     Ambiguous {
+        /// The filter of the noun the attach was typed under.
+        filter: TypeFilter,
         /// Each box that can be attached.
         candidates: Vec<AddressCandidate>,
     },
-    /// With no box named, no box of the project has a terminal. Exit 4.
-    NoCandidate,
+    /// With no box named, no box of the project that the noun covers has
+    /// a terminal. Exit 4.
+    NoCandidate {
+        /// The filter of the noun the attach was typed under.
+        filter: TypeFilter,
+    },
     /// The named box is stopped or exited and has no terminal, so it
     /// cannot resume. Exit 2.
     NoTerminalToResume {
@@ -745,15 +751,6 @@ pub enum BoxAttachRefusal {
         /// The resume was `min box resume --detach`, so the hint names it.
         detach: bool,
     },
-    /// With no session named, more than one of the project's session boxes
-    /// can be attached. Exit 2.
-    AmbiguousSessions {
-        /// Each session box that can be attached.
-        candidates: Vec<AddressCandidate>,
-    },
-    /// With no session named, no session box of the project has a
-    /// terminal. Exit 4.
-    NoSessionCandidate,
     /// With no box named, a host did not answer the lookup. Exit 7.
     Unreachable {
         /// Each host that did not answer.
@@ -801,12 +798,8 @@ impl BoxAttachRefusal {
             | Self::NoTerminalToResume { .. }
             | Self::NotResumable { .. }
             | Self::NameHeld { .. }
-            | Self::Ambiguous { .. }
-            | Self::AmbiguousSessions { .. } => 2,
-            Self::NoCandidate
-            | Self::NoSessionCandidate
-            | Self::NoSuchExec { .. }
-            | Self::ExecEnded { .. } => 4,
+            | Self::Ambiguous { .. } => 2,
+            Self::NoCandidate { .. } | Self::NoSuchExec { .. } | Self::ExecEnded { .. } => 4,
             Self::Unreachable { .. } | Self::ConnectionLost { .. } => 7,
         }
     }
@@ -816,15 +809,11 @@ impl BoxAttachRefusal {
     /// it, and the command that names one. `None` for every other refusal,
     /// which prints its `Display`.
     pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
-        let (candidates, kind, command) = match self {
-            Self::Ambiguous { candidates } => {
-                (candidates, "boxes with a terminal", "min box attach")
-            }
-            Self::AmbiguousSessions { candidates } => {
-                (candidates, "session boxes", "min session attach")
-            }
-            _ => return None,
+        let Self::Ambiguous { filter, candidates } = self else {
+            return None;
         };
+        let kind = filter.named("boxes with a terminal");
+        let command = format!("min {} attach", filter.noun());
         let names = candidates
             .iter()
             .map(|c| candidate_address(c, candidates))
@@ -848,8 +837,8 @@ impl BoxAttachRefusal {
             Self::NoTerminalToResume { .. } => "box has no terminal to resume",
             Self::NotResumable { .. } => "box not stopped",
             Self::NameHeld { .. } => "name held by a running box",
-            Self::Ambiguous { .. } | Self::AmbiguousSessions { .. } => "ambiguous",
-            Self::NoCandidate | Self::NoSessionCandidate => "no candidate",
+            Self::Ambiguous { .. } => "ambiguous",
+            Self::NoCandidate { .. } => "no candidate",
             Self::NoSuchExec { .. } => "exec not found",
             Self::ExecEnded { .. } => "exec ended",
             Self::NoTerminalInExec { .. } => "exec has no terminal",
@@ -897,27 +886,20 @@ impl std::fmt::Display for BoxAttachRefusal {
                 "Box {address} has no terminal to attach to. \
                  Run `min box logs {address}` to see its output."
             ),
-            Self::Ambiguous { candidates } => {
-                writeln!(f, "More than one box in this project has a terminal:")?;
-                write_candidates(f, candidates)?;
-                write!(f, "Name one with `min box attach <box>`.")
-            }
-            Self::AmbiguousSessions { candidates } => {
+            Self::Ambiguous { filter, candidates } => {
                 writeln!(
                     f,
-                    "More than one session box in this project has a terminal:"
+                    "More than one {} in this project has a terminal:",
+                    filter.named("box")
                 )?;
                 write_candidates(f, candidates)?;
-                write!(f, "Name one with `min session attach <box>`.")
+                write!(f, "Name one with `min {} attach <box>`.", filter.noun())
             }
-            Self::NoCandidate => write!(
+            Self::NoCandidate { filter } => write!(
                 f,
-                "No box with a terminal in this project. Start one with min box start."
-            ),
-            Self::NoSessionCandidate => write!(
-                f,
-                "No session box with a terminal in this project. \
-                 Start one with min session start."
+                "No {} with a terminal in this project. Start one with min {} start.",
+                filter.named("box"),
+                filter.noun()
             ),
             // BCLI-009: the exact wording the plan task fixes.
             Self::NoTerminalToResume {
@@ -1042,53 +1024,47 @@ fn write_candidates(
     Ok(())
 }
 
-/// The verb that attaches: `min box attach`, `min box resume`, or
-/// `min session attach`, which sees only boxes of type session (BCLI-032).
+/// The verb that attaches: an attach under a noun, which sees the boxes
+/// the noun's filter admits (BCLI-032), or `min box resume`.
 /// `min box resume --detach` finds its box as `min box resume` does, and
 /// does not attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttachVerb {
-    /// `min box attach`.
-    BoxAttach,
+    /// `min box attach`, or `min session attach` with its filter.
+    Attach(TypeFilter),
     /// `min box resume`.
     BoxResume,
     /// `min box resume --detach`.
     BoxResumeDetached,
-    /// `min session attach`.
-    SessionAttach,
 }
 
 impl AttachVerb {
     /// The verb as the tracing events record it.
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> String {
         match self {
-            Self::BoxAttach => "box attach",
-            Self::BoxResume => "box resume",
-            Self::BoxResumeDetached => "box resume --detach",
-            Self::SessionAttach => "session attach",
+            Self::Attach(filter) => format!("{} attach", filter.noun()),
+            Self::BoxResume => "box resume".to_owned(),
+            Self::BoxResumeDetached => "box resume --detach".to_owned(),
         }
     }
 
-    /// The type noun whose boxes the verb sees, or `None` for every type.
-    /// A noun covers its own type and the types built on it (BCLI-030).
-    fn box_type(self) -> Option<&'static str> {
+    /// The filter of the noun the verb was typed under.
+    fn filter(self) -> TypeFilter {
         match self {
-            Self::SessionAttach => Some(boxes::SESSION_BOX_TYPE),
-            Self::BoxAttach | Self::BoxResume | Self::BoxResumeDetached => None,
+            Self::Attach(filter) => filter,
+            Self::BoxResume | Self::BoxResumeDetached => TypeFilter::ANY,
         }
     }
 
     /// `listing` with the boxes this verb does not see dropped.
     fn visible(self, listing: &HostListing) -> HostListing {
-        let Some(box_type) = self.box_type() else {
-            return listing.clone();
-        };
+        let filter = self.filter();
         HostListing {
             host: listing.host.clone(),
             boxes: listing.boxes.clone().map(|boxes| {
                 boxes
                     .into_iter()
-                    .filter(|entry| entry.is_of_type_noun(box_type))
+                    .filter(|entry| filter.admits_box(entry))
                     .collect()
             }),
         }
@@ -1179,13 +1155,18 @@ pub(crate) fn ensure_box_attach_tty(stdin_is_tty: bool) -> Result<(), BoxAttachR
 }
 
 /// Attaches this terminal to a box: the box `args.target` names, else the
-/// current project's box with a terminal (BCLI-068). Ends with the code
+/// current project's box with a terminal (BCLI-068). Under a type noun,
+/// `filter` leaves only the noun's boxes (BCLI-032). Ends with the code
 /// the attach ended with: 0 for a detach or an entrypoint that exited, 254
 /// after one line that names why the daemon ended the attach.
-pub async fn cmd_box_attach(global: &GlobalArgs, args: BoxAttachArgs) -> Result<(), anyhow::Error> {
-    let stdin_is_tty = std::io::stdin().is_terminal();
-    ensure_box_attach_tty(stdin_is_tty)?;
+pub async fn cmd_box_attach(
+    global: &GlobalArgs,
+    args: BoxAttachArgs,
+    filter: TypeFilter,
+) -> Result<(), anyhow::Error> {
     if let Some(exec_id) = args.exec.as_deref() {
+        let stdin_is_tty = std::io::stdin().is_terminal();
+        ensure_box_attach_tty(stdin_is_tty)?;
         // clap refuses `--exec` without a box (BCLI-068), so this holds.
         let address = args
             .target
@@ -1216,7 +1197,7 @@ pub async fn cmd_box_attach(global: &GlobalArgs, args: BoxAttachArgs) -> Result<
         }
         return Err(Handoff::Exit(ending.code).into());
     }
-    attach_command(global, AttachVerb::BoxAttach, args.target.as_deref()).await
+    attach_command(global, AttachVerb::Attach(filter), args.target.as_deref()).await
 }
 
 /// `min box resume <box>`: attaches this terminal to the box, which
@@ -1289,6 +1270,7 @@ pub(crate) fn finish_resume_detached(
     use minimald_rpc::{Errorable, ResumeDetachedResponse};
 
     let verb = AttachVerb::BoxResumeDetached.name();
+    let verb = verb.as_str();
     match answer {
         Errorable::Ok(ResumeDetachedResponse::Resumed) => {
             tracing::info!(verb, box_id = %id, outcome = "resumed");
@@ -1311,15 +1293,6 @@ pub(crate) fn finish_resume_detached(
     }
 }
 
-/// `min session attach [<box>]`: `min box attach` that sees only boxes of
-/// type session (BCLI-032).
-pub async fn cmd_session_attach(
-    global: &GlobalArgs,
-    target: Option<&str>,
-) -> Result<(), anyhow::Error> {
-    attach_command(global, AttachVerb::SessionAttach, target).await
-}
-
 /// The refusal of an attach with no box named when the project has
 /// several boxes it could attach to, read without starting a daemon or
 /// resuming a box. `None` for anything else, the failed reads included:
@@ -1336,7 +1309,7 @@ async fn ambiguous_without_terminal(
         .err()?;
     matches!(
         error.downcast_ref::<BoxAttachRefusal>(),
-        Some(BoxAttachRefusal::Ambiguous { .. } | BoxAttachRefusal::AmbiguousSessions { .. })
+        Some(BoxAttachRefusal::Ambiguous { .. })
     )
     .then_some(error)
 }
@@ -1508,9 +1481,8 @@ pub(crate) async fn named_attach_hosts(
 /// not choose: the box `label`, on the VM `vm`.
 pub(crate) fn vm_announcement(verb: AttachVerb, label: &str, vm: &str) -> String {
     match verb {
-        AttachVerb::SessionAttach => format!("Attaching to session {label} on VM {vm}"),
-        AttachVerb::BoxAttach | AttachVerb::BoxResume => {
-            format!("Attaching to box {label} on VM {vm}")
+        AttachVerb::Attach(_) | AttachVerb::BoxResume => {
+            format!("Attaching to {} {label} on VM {vm}", verb.filter().noun())
         }
         AttachVerb::BoxResumeDetached => format!("Box {label} is on VM {vm}"),
     }
@@ -1890,6 +1862,7 @@ where
     A: AsyncFnOnce(&BoxAttachTarget) -> Result<i32, anyhow::Error>,
 {
     let name = verb.name();
+    let name = name.as_str();
     ensure_box_attach_tty(stdin_is_tty)?;
     let every_host = hosts.clone();
     let mut target = attach_target(verb, hosts, address, scope, here).await?;
@@ -2308,6 +2281,7 @@ pub(crate) async fn attach_target(
     use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
 
     let name = verb.name();
+    let name = name.as_str();
     let refuse = |refusal: BoxAttachRefusal, box_id: Option<boxes::SessionId>| {
         match box_id {
             Some(box_id) => {
@@ -2330,18 +2304,8 @@ pub(crate) async fn attach_target(
     let visible: Vec<HostListing> = listings.iter().map(|l| verb.visible(l)).collect();
 
     let Some(address) = address else {
-        let target = project_attach_target(&visible, scope).map_err(|refusal| {
-            let refusal = match (verb, refusal) {
-                (AttachVerb::SessionAttach, BoxAttachRefusal::NoCandidate) => {
-                    BoxAttachRefusal::NoSessionCandidate
-                }
-                (AttachVerb::SessionAttach, BoxAttachRefusal::Ambiguous { candidates }) => {
-                    BoxAttachRefusal::AmbiguousSessions { candidates }
-                }
-                (_, refusal) => refusal,
-            };
-            refuse(refusal, None)
-        })?;
+        let target = project_attach_target(&visible, scope, verb.filter())
+            .map_err(|refusal| refuse(refusal, None))?;
         let state = visible
             .iter()
             .filter(|l| l.host == target.host)
@@ -2479,6 +2443,7 @@ fn name_held(
 pub(crate) fn project_attach_target(
     listings: &[HostListing],
     scope: Option<&paths::HostAbsPath>,
+    filter: TypeFilter,
 ) -> Result<BoxAttachTarget, BoxAttachRefusal> {
     let silent: Vec<String> = listings
         .iter()
@@ -2508,7 +2473,7 @@ pub(crate) fn project_attach_target(
         running
     };
     match chosen.as_slice() {
-        [] => Err(BoxAttachRefusal::NoCandidate),
+        [] => Err(BoxAttachRefusal::NoCandidate { filter }),
         [(listing, entry)] => Ok(BoxAttachTarget {
             host: listing.host.clone(),
             box_id: entry.box_id,
@@ -2520,6 +2485,7 @@ pub(crate) fn project_attach_target(
             name_ambiguous: false,
         }),
         several => Err(BoxAttachRefusal::Ambiguous {
+            filter,
             candidates: several
                 .iter()
                 .map(|(l, e)| AddressCandidate {

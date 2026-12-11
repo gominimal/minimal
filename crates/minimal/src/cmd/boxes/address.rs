@@ -535,28 +535,30 @@ pub(crate) async fn resolve_box_on_hosts(
     address: &str,
     verb: &'static str,
 ) -> Result<ResolvedBox, anyhow::Error> {
-    resolve_box_over(hosts, address, None, verb).await
+    resolve_box_over(hosts, address, TypeFilter::ANY, verb).await
 }
 
-/// Resolves `address` over `hosts`. With `box_type`, a type noun, a running
-/// host's records that the noun does not cover are dropped first, so a type
-/// noun never reaches a box of another type. A noun covers its own type and
-/// the types built on it (BCLI-030). A host that is not running, and that a
-/// VM serves, lists the boxes its VM keeps on disk (NET-152). Those records
-/// carry no type, so every type noun sees them. A box resolved there is
-/// refused as on a stopped VM (NET-058).
+/// Resolves `address` over `hosts`, among the boxes `filter` admits: a
+/// running host's records that the command's noun does not cover are
+/// dropped first, so a type noun never reaches a box of another type
+/// (BCLI-030). An address that only such a box holds is refused as one
+/// that no box holds. A host that is not running, and that a VM serves,
+/// lists the boxes its VM keeps on disk (NET-152). Those records carry no
+/// type, so every type noun sees them. A box resolved there is refused as
+/// on a stopped VM (NET-058). The verb, the box id and the outcome go to
+/// the log.
 pub(crate) async fn resolve_box_over(
     mut hosts: Vec<crate::cmd::list::LocalHost>,
     address: &str,
-    box_type: Option<&str>,
+    filter: TypeFilter,
     verb: &'static str,
 ) -> Result<ResolvedBox, anyhow::Error> {
     if let BoxAddress::Qualified { provider, host, .. } = parse_box_address(address) {
         hosts.retain(|h| h.provider == provider && h.host == host);
     }
-    let (listings, every_type, stopped) = host_listings(hosts, box_type, verb).await?;
+    let (listings, every_type, stopped) = host_listings(hosts, filter, verb).await?;
     let resolution = resolve_box_address(address, &listings)
-        .map_err(|refusal| match (refusal, box_type) {
+        .map_err(|refusal| match (refusal, filter.type_noun()) {
             (BoxAddressRefusal::NotFound { address }, Some(wanted)) => {
                 match other_type_at(&address, &every_type) {
                     Some(found) => BoxAddressRefusal::OfOtherType {
@@ -604,7 +606,13 @@ pub(crate) async fn resolve_box_over(
                     tracing::info!(verb, host = %listing.host.host, "host did not answer: {why}");
                 }
             }
-            tracing::info!(verb, address, box_type = ?box_type, outcome = refusal.outcome(), "{refusal}");
+            tracing::info!(
+                verb,
+                address,
+                noun = filter.noun(),
+                outcome = refusal.outcome(),
+                "{refusal}"
+            );
             Err(refusal.into())
         }
     }
@@ -624,15 +632,15 @@ fn other_type_at(address: &str, listings: &[HostListing]) -> Option<String> {
 }
 
 /// What each of `hosts` answered, as the resolver reads it, with the
-/// stopped VMs' hosts, each with the VM's name. With `box_type`, a running
-/// host's records that the noun does not cover are dropped, and every
+/// stopped VMs' hosts, each with the VM's name. A running host's records
+/// that `filter` does not admit are dropped. Under a type noun, every
 /// type's records are returned apart, so a typed verb that finds no box of
 /// its type can name the box of another type that has the address. A host
 /// that is not running, and that a VM serves, lists the boxes its VM keeps
 /// on disk.
 async fn host_listings(
     hosts: Vec<crate::cmd::list::LocalHost>,
-    box_type: Option<&str>,
+    filter: TypeFilter,
     verb: &'static str,
 ) -> Result<(Vec<HostListing>, Vec<HostListing>, Vec<(String, String)>), anyhow::Error> {
     let mut listings = Vec::with_capacity(hosts.len());
@@ -645,19 +653,16 @@ async fn host_listings(
         let read = read_host(&host).await.inspect_err(|err| {
             tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
         })?;
-        if let (Some(_), HostRead::Answered(Ok(records))) = (box_type, &read) {
+        if let (Some(_), HostRead::Answered(Ok(records))) = (filter.type_noun(), &read) {
             every_type.push(HostListing {
                 host: host.clone(),
                 boxes: Ok(records.clone()),
             });
         }
         let boxes = match read {
-            HostRead::Answered(boxes) => boxes.map(|records| match box_type {
-                Some(box_type) => records
-                    .into_iter()
-                    .filter(|entry| entry.is_of_type_noun(box_type))
-                    .collect(),
-                None => records,
+            HostRead::Answered(boxes) => boxes.map(|mut records| {
+                records.retain(|record| filter.admits_box(record));
+                records
             }),
             HostRead::NotRunning => match stopped_vm_of(&host) {
                 Some(vm) => {
@@ -681,7 +686,7 @@ pub(crate) async fn name_reaches_another_box_on_local_hosts(
     name: &str,
 ) -> bool {
     let listings = match crate::cmd::list::local_hosts(global) {
-        Ok(hosts) => host_listings(hosts, None, "box show").await,
+        Ok(hosts) => host_listings(hosts, TypeFilter::ANY, "box show").await,
         Err(error) => Err(error),
     };
     match listings {
