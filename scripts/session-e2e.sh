@@ -109,6 +109,11 @@
 #   task_run_parity                  each task action form and setting gives
 #                                    the exit code and output written in the
 #                                    proof; refusals come before any box
+#   in_box_task_run_interrupt        an in-box `min task run` ended by
+#                                    Ctrl-C (SIGINT to its process group),
+#                                    SIGINT, SIGTERM or SIGHUP stops its
+#                                    task, and
+#                                    the next in-box run completes (#4284)
 #   task_network_inherits_session    a task box's network mode: native
 #                                    `min task run --network own_ip` cannot
 #                                    reach a host loopback listener, and a
@@ -7954,6 +7959,100 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
   done
   rm -rf "$cm_seed"
   echo "::endgroup::"
+}
+
+# gominimal/minimal#4284: an in-box `min task run` that a signal ends stops
+# its task, and the next in-box run starts. Before the fix the task ran on
+# in its own container, and the box's channel, which serves one request at
+# a time, held every later in-box run until it hung. Four legs: Ctrl-C
+# (SIGINT to the run's whole process group, its socat included), and
+# SIGINT, SIGTERM and SIGHUP to the `min` process alone, which leave its socat to
+# the helper's trap. The task writes a beat file in /workbench each second,
+# so its end shows on every lane, a VM lane's guest included: the beat
+# stops changing. `set -m` gives the background run its own process group,
+# and keeps the SIGINT a non-interactive shell would make it ignore.
+proof_in_box_task_run_interrupt() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::in-box task run interrupt: the task stops and the next run starts (#4284)"
+  local ib_seed ib_out ib_sid ib_leg ib_rc ib_want ib_greet rc
+  ib_seed="$(hook_mktemp /tmp/mnlib.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[defaults.session]\npackages = ["base", "coreutils"]\n'
+    # shellcheck disable=SC2016 # $n is the task's, expanded in its sandbox
+    printf '\n[tasks.slow]\nbash = "n=0; while :; do n=$((n+1)); echo $n > /workbench/.e2e-beat; sleep 1; done"\n'
+    printf '\n[tasks.greet]\necho = "E2E-GREET-OK"\n'
+  } > "$ib_seed/minimal.toml"
+  mkdir "$ib_seed/.git"
+  ib_out="$(cd "$ib_seed" && mnl session start --detach --no-input --name e2e-inbox-int \
+    </dev/null 2>"$WORK/inbox-int-start.err")" || {
+    echo "::error::'min session start' for the in-box task run interrupt proof failed"
+    cat "$WORK/inbox-int-start.err" 2>/dev/null || true
+    rm -rf "$ib_seed"
+    fail
+  }
+  ib_sid="$(printf '%s\n' "$ib_out" | tail -n1 | tr -d '\r')"
+  for ib_leg in ctrl-c sigint sigterm sighup; do
+    case "$ib_leg" in
+      ctrl-c | sigint) ib_want=130 ;;
+      sigterm) ib_want=143 ;;
+      sighup) ib_want=129 ;;
+    esac
+    # The leg is the script's $1, and the box's shell sends its signal.
+    # shellcheck disable=SC2016 # expanded in the box's shell
+    mnl box exec --timeout 180s "$ib_sid" -- bash -c '
+set -m
+cd /workbench || exit 90
+rm -f .e2e-beat
+min task run slow >/tmp/e2e-slow.out 2>/tmp/e2e-slow.err </dev/null &
+p=$!
+for _ in $(seq 1 240); do [ -s .e2e-beat ] && break; sleep 0.5; done
+if ! [ -s .e2e-beat ]; then
+  echo "NO-BEAT"; cat /tmp/e2e-slow.err; kill -KILL "$p"; exit 91
+fi
+case "$1" in
+  ctrl-c) kill -INT -- "-$p" ;;
+  sigint) kill -INT "$p" ;;
+  sigterm) kill -TERM "$p" ;;
+  sighup) kill -HUP "$p" ;;
+esac
+wait "$p"
+echo "RC=$?"
+deadline=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$deadline" ]; do
+  b1="$(cat .e2e-beat)"; sleep 3; b2="$(cat .e2e-beat)"
+  if [ "$b1" = "$b2" ]; then echo "TASK-GONE"; exit 0; fi
+done
+echo "TASK-RUNS"
+cat /tmp/e2e-slow.err
+' bash "$ib_leg" </dev/null >"$WORK/inbox-int-$ib_leg.out" 2>&1
+    ib_rc="$(grep -o '^RC=[0-9]*' "$WORK/inbox-int-$ib_leg.out" | head -n1)"
+    if [ "$ib_rc" != "RC=$ib_want" ] || ! grep -qx 'TASK-GONE' "$WORK/inbox-int-$ib_leg.out"; then
+      echo "::error::an in-box 'min task run slow' ended by $ib_leg exited '${ib_rc#RC=}' (expected $ib_want), or its task kept running (expected TASK-GONE)"
+      cat "$WORK/inbox-int-$ib_leg.out" 2>/dev/null || true
+      mnl box rm --force "$ib_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$ib_seed"
+      fail
+    fi
+    # The next in-box run starts and completes. Before the fix it waited
+    # behind the task that ran on, until this timeout ended it with 124.
+    ib_greet="$(mnl box exec --timeout 90s "$ib_sid" -- bash -c 'cd /workbench && min task run greet' \
+      </dev/null 2>"$WORK/inbox-int-$ib_leg-greet.err")"
+    rc=$?
+    if [ "$rc" -ne 0 ] || [[ "$ib_greet" != *E2E-GREET-OK* ]]; then
+      echo "::error::the in-box 'min task run greet' after the $ib_leg leg exited $rc (expected 0 and E2E-GREET-OK)"
+      printf '%s\n' "$ib_greet"
+      cat "$WORK/inbox-int-$ib_leg-greet.err" 2>/dev/null || true
+      mnl box rm --force "$ib_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$ib_seed"
+      fail
+    fi
+    echo "in-box task run $ib_leg: exit $ib_want, task stopped, next run completes OK"
+  done
+  mnl box rm --force "$ib_sid" </dev/null >/dev/null 2>&1 || true
+  rm -rf "$ib_seed"
+  echo "::endgroup::"
+fi
 }
 
 # gominimal/minimal#4279: `min box stop` of a box still being created is
@@ -35166,6 +35265,7 @@ case "${1:-}" in
     proof_own_ip_egress_declared_and_enforced
     proof_task_run
     proof_task_run_parity
+    proof_in_box_task_run_interrupt
     proof_box_rm_refuses_commits_made_in_the_box
     proof_box_stop_while_creating_is_refused
     proof_task_network_inherits_session
@@ -35296,7 +35396,7 @@ case "${1:-}" in
     # rely on the lane's daemon or the host's packet filter as it found them.
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
-  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
+  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
     | project_box_type_network | box_start_attaches_a_box_entry | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
@@ -35380,7 +35480,7 @@ case "${1:-}" in
   *)
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
-    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
+    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
     echo "         project_box_type_network box_start_attaches_a_box_entry project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
