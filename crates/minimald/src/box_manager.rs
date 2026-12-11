@@ -1263,17 +1263,18 @@ impl BoxManagerHandle {
     /// `min box rm` makes: a box whose answer is not
     /// [`minimald_rpc::SessionDeltaResponse::nothing_at_risk`] is kept, with
     /// the answer. The check gets `rm`'s bound, [`PRUNE_CHECK_TIMEOUT`],
-    /// and none once `deadline` has passed. A check that runs out reads as
-    /// one that could not be made, so the box is kept.
+    /// or what is left of `budget` when that is less, and the time it
+    /// takes comes off `budget`. A check that runs out reads as one that
+    /// could not be made, so the box is kept. Once `budget` is spent, the
+    /// box is kept unchecked and marked `out_of_time`.
     async fn prune_keeps(
         &self,
         record: &boxes::Record,
-        deadline: tokio::time::Instant,
+        budget: &mut std::time::Duration,
     ) -> Option<minimald_rpc::PruneKept> {
         let box_id = record.box_id.unwrap_or(record.id);
-        let bound = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(PRUNE_CHECK_TIMEOUT);
+        let bound = (*budget).min(PRUNE_CHECK_TIMEOUT);
+        let out_of_time = bound.is_zero();
         // The store keys a box's actor by its record's id, which differs
         // from `box_id` for a retained VM record.
         let check = async {
@@ -1284,12 +1285,15 @@ impl BoxManagerHandle {
         };
         // Once the budget is spent, the check is not started at all: even a
         // timeout of zero polls it once, and that can start the box's actor.
-        let at_risk = if bound.is_zero() {
+        let at_risk = if out_of_time {
             minimald_rpc::SessionDeltaResponse::Unavailable
         } else {
-            tokio::time::timeout(bound, check)
+            let started = tokio::time::Instant::now();
+            let answer = tokio::time::timeout(bound, check)
                 .await
-                .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable)
+                .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable);
+            *budget = budget.saturating_sub(started.elapsed());
+            answer
         };
         if at_risk.nothing_at_risk() {
             return None;
@@ -1303,6 +1307,7 @@ impl BoxManagerHandle {
         Some(minimald_rpc::PruneKept {
             record: box_listing_entry(record, false, None, type_root),
             at_risk,
+            out_of_time,
         })
     }
 
@@ -1375,13 +1380,14 @@ impl BoxManagerHandle {
             let matched = self.prune_candidates(older_than, parent, now).await?;
             tracing::Span::current().record("matched", matched.len());
             let mut reply = minimald_rpc::PruneBoxesResponse::default();
-            let deadline = tokio::time::Instant::now() + minimald_rpc::PRUNE_CHECKS_BUDGET;
+            // Only the checks spend it: the disk reads and the reaps do not.
+            let mut budget = minimald_rpc::PRUNE_CHECKS_BUDGET;
             for record in matched {
                 let box_id = record.box_id.unwrap_or(record.id);
                 // Each box is checked just before its reap, so a box that
                 // gains work while the boxes before it are handled is
                 // still kept.
-                if !force && let Some(kept) = self.prune_keeps(&record, deadline).await {
+                if !force && let Some(kept) = self.prune_keeps(&record, &mut budget).await {
                     reply.kept.push(kept);
                     continue;
                 }
@@ -1480,12 +1486,13 @@ impl BoxManagerHandle {
         );
         async {
             let matched = self.prune_candidates(older_than, parent, now).await?;
-            let deadline = tokio::time::Instant::now() + minimald_rpc::PRUNE_CHECKS_BUDGET;
+            // Only the checks spend it: the disk reads and the reaps do not.
+            let mut budget = minimald_rpc::PRUNE_CHECKS_BUDGET;
             let mut reply = minimald_rpc::PreviewPruneResponse::default();
             for record in matched {
                 // The preview keeps the boxes the prune keeps, by the same
                 // check and the same bounds.
-                if !force && let Some(kept) = self.prune_keeps(&record, deadline).await {
+                if !force && let Some(kept) = self.prune_keeps(&record, &mut budget).await {
                     reply.kept.push(kept);
                     continue;
                 }

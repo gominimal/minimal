@@ -873,6 +873,10 @@ It keeps a box that has work that removing it deletes. It also keeps a box
 that it cannot check. It names each box that it kept, with that work. The dry
 run names the same boxes. `--force` removes these boxes too.
 
+The checks of one prune share a time limit. A prune that reaches the limit
+keeps each box that it did not check, and says that it ran out of time.
+`min box rm <box>` checks one such box.
+
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--older-than <AGE>` | | Remove only the boxes that stopped or exited at least this long ago: a whole number of days, hours, minutes or seconds, such as `7d`, `12h`, `30m` or `90s` |

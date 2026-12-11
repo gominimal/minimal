@@ -4001,8 +4001,9 @@ pub struct PruneBoxesRequest {
 }
 
 /// How long all the work checks of one [`PruneBoxes`] or [`PreviewPrune`]
-/// may take together (gominimal/minimal#4276). A box not checked by then
-/// is kept, as one whose check could not be made. A client waits this much
+/// may take together (gominimal/minimal#4276). Only the checks count
+/// against it. A box not checked by then is kept, marked
+/// [`PruneKept::out_of_time`]. A client waits this much
 /// longer for either answer than for another call, so the reaps keep the
 /// time they had before the checks.
 pub const PRUNE_CHECKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
@@ -4016,6 +4017,10 @@ pub struct PruneKept {
     pub record: BoxListingEntry,
     /// What the check found, as a [`SessionDelta`] for the box answers.
     pub at_risk: SessionDeltaResponse,
+    /// The prune had spent [`PRUNE_CHECKS_BUDGET`] before it came to this
+    /// box, so it kept the box without checking it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_time: bool,
 }
 
 /// A box that a [`PruneBoxes`] matched and did not reap.

@@ -2313,6 +2313,7 @@ fn reap_and_prune_requests_round_trip() {
                 unpushed_commits: 1,
                 commits: vec!["precious".to_string()],
             },
+            out_of_time: true,
         }],
     };
     assert_eq!(round_trip(&prune), prune);

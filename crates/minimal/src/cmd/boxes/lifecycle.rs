@@ -1396,6 +1396,10 @@ pub(crate) fn kept_lines(
             .as_deref()
             .map_or_else(|| entry.record.box_id.to_string(), escape_controls);
         lines.push(format!("  {name}"));
+        if entry.out_of_time {
+            lines.push("    The prune ran out of time before it could check this box.".to_owned());
+            continue;
+        }
         let work = match assess_at_risk(Some(entry.at_risk.clone())) {
             AtRiskState::Dirty { lines, .. } => lines,
             AtRiskState::Unreadable(failure) => vec![
@@ -1407,6 +1411,29 @@ pub(crate) fn kept_lines(
             }
         };
         lines.extend(work.into_iter().map(|line| format!("    {line}")));
+    }
+    let rm_plain = |target: &str| {
+        let mut command = "min ".to_owned();
+        if let Some(hosts) = selectors.hosts {
+            command.push_str(hosts);
+            command.push(' ');
+        }
+        format!("{command}box rm {target}")
+    };
+    // Without --force, `min box rm` checks the box first. It removes a box
+    // that holds no work, asks on a terminal before it removes one that
+    // does, and refuses without one.
+    let late: Vec<_> = kept.iter().filter(|entry| entry.out_of_time).collect();
+    if !late.is_empty() {
+        let target = match late.as_slice() {
+            [entry] => entry.record.box_id.to_string(),
+            _ => "<box>".to_owned(),
+        };
+        lines.push(format!(
+            "Run {} to check a box that the prune ran out of time for. It removes a box \
+             that holds work only if you confirm it.",
+            rm_plain(&target)
+        ));
     }
     let forced = PruneSelectors {
         force: true,
@@ -1420,14 +1447,7 @@ pub(crate) fn kept_lines(
     } else {
         format!("Run {} to remove {them} anyway.", forced.command("--yes"))
     });
-    let rm = |target: &str| {
-        let mut command = "min ".to_owned();
-        if let Some(hosts) = selectors.hosts {
-            command.push_str(hosts);
-            command.push(' ');
-        }
-        format!("{command}box rm {target} --force")
-    };
+    let rm = |target: &str| format!("{} --force", rm_plain(target));
     // The id, not the name: another host can hold a box of that name.
     lines.push(match ids.as_slice() {
         [id] => format!("Or run {} to remove only that box.", rm(&id.to_string())),

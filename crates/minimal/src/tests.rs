@@ -18069,6 +18069,7 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
                 unpushed_commits: 1,
                 commits: vec!["precious".to_owned()],
             },
+            out_of_time: false,
         },
         minimald_rpc::PruneKept {
             record: address_entry("0199e0a0-0000-7000-8000-000000000002", "old", "exited"),
@@ -18077,6 +18078,7 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
                 error: "there is no readable record of the files from when the box started"
                     .to_owned(),
             },
+            out_of_time: false,
         },
     ];
     let selectors = PruneSelectors {
@@ -18127,6 +18129,29 @@ fn prune_names_the_boxes_it_keeps_with_their_work() {
         "{failed:?}"
     );
     assert!(kept_lines(&[], false, PruneSelectors::default(), false).is_empty());
+
+    // A box the prune ran out of time for says so, and the first step
+    // checks it without --force, so nobody is sent to --force for a box
+    // that was never checked.
+    let late = vec![minimald_rpc::PruneKept {
+        record: address_entry("0199e0a0-0000-7000-8000-000000000003", "late", "stopped"),
+        at_risk: minimald_rpc::SessionDeltaResponse::Unavailable,
+        out_of_time: true,
+    }];
+    assert_eq!(
+        kept_lines(&late, false, PruneSelectors::default(), false),
+        [
+            "Kept 1 box, because removing it could delete work:",
+            "  late",
+            "    The prune ran out of time before it could check this box.",
+            "Run min box rm 0199e0a0-0000-7000-8000-000000000003 to check a box that the \
+             prune ran out of time for. It removes a box that holds work only if you confirm \
+             it.",
+            "Run min box prune --yes --force to remove it anyway.",
+            "Or run min box rm 0199e0a0-0000-7000-8000-000000000003 --force to remove only \
+             that box.",
+        ]
+    );
 
     // A run that removed nothing and kept a box says what it kept, not that
     // no box is stopped.
